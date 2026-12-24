@@ -98,9 +98,11 @@ fn answered(response: MetadataTransportMessage) -> PidTurn {
         Err(MetadataReadError::Unauthorized) => Err(MetadataApiError::Unauthorized),
         Err(MetadataReadError::Forbidden) => Err(MetadataApiError::Forbidden),
         Err(MetadataReadError::NotFound) => Err(MetadataApiError::NotFound),
-        Err(MetadataReadError::Unavailable | MetadataReadError::TooLarge) => {
-            Err(MetadataApiError::ServiceUnavailable)
-        }
+        Err(
+            MetadataReadError::Unavailable
+            | MetadataReadError::TooLarge
+            | MetadataReadError::Refused,
+        ) => Err(MetadataApiError::ServiceUnavailable),
     }
 }
 

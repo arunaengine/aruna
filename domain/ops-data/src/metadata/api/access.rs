@@ -16,9 +16,7 @@ use aruna_core::types::GroupId;
 
 use super::MetadataApiError;
 use super::read_types::metadata_read_request;
-use aruna_ops_identity::auth::enforcement::{
-    POLICY_BULK_LIMIT, PolicyBulkOperation, PolicyEvaluators,
-};
+use aruna_ops_identity::auth::enforcement::{PolicyBulkOperation, PolicyEvaluators};
 use aruna_ops_identity::auth::error::PolicyEnforcementError;
 use aruna_ops_identity::auth::permission_rules::{
     GroupPermissionRules, PermissionRules, PermissionRulesConfig, PermissionRulesOperation,
@@ -174,8 +172,6 @@ pub struct ReadAccessOperation {
     auth: Option<AuthContext>,
     scopes: BTreeSet<(RealmId, GroupId)>,
     rule_groups: Vec<GroupId>,
-    /// The members of the group that load policies, each those of a part of the scopes.
-    policy_members: usize,
 }
 
 impl ReadAccessOperation {
@@ -207,7 +203,6 @@ impl ReadAccessOperation {
             auth,
             scopes,
             rule_groups: Vec::new(),
-            policy_members: 0,
         }
     }
 
@@ -225,11 +220,8 @@ impl Operation for ReadAccessOperation {
         if self.scopes.is_empty() {
             return Ok(Next::Done(ReadAccess::default()));
         }
-        let scopes: Vec<_> = self.scopes.iter().copied().collect();
-        let mut members: Vec<_> = (scopes.chunks(POLICY_BULK_LIMIT))
-            .map(|scopes| member(PolicyBulkOperation::new(scopes.iter().copied())))
-            .collect();
-        self.policy_members = members.len();
+        let policies = PolicyBulkOperation::new(self.scopes.iter().copied());
+        let mut members = vec![member(policies)];
         if let Some(auth) = self.rules_auth().cloned() {
             let groups = self.scopes.iter().map(|(_, group_id)| *group_id);
             self.rule_groups = groups.collect::<BTreeSet<_>>().into_iter().collect();
@@ -252,14 +244,10 @@ impl Operation for ReadAccessOperation {
             )));
         };
         let mut results = results.into_iter();
-        let mut evaluators = PolicyEvaluators::new();
-        for policies in results.by_ref().take(self.policy_members) {
-            let Some(Ok::<PolicyEvaluators, PolicyEnforcementError>(part)) = child_result(policies)
-            else {
-                return Err(MetadataApiError::ServiceUnavailable);
-            };
-            evaluators.extend(part);
-        }
+        let policies = results.next().and_then(child_result);
+        let Some(Ok::<_, PolicyEnforcementError>(evaluators)) = policies else {
+            return Err(MetadataApiError::ServiceUnavailable);
+        };
         let mut groups = HashMap::new();
         for (group_id, member) in self.rule_groups.iter().zip(results) {
             if let Some(Ok::<PermissionRules, AuthorizationError>(rules)) = child_result(member) {

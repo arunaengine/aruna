@@ -218,7 +218,9 @@ impl Operation for SaveBundleOperation {
                     return Err(AutomationError::Forbidden);
                 }
                 // Table bucket writes are refused once the caller is authorized.
-                if let Some(check) = RefuseTablesOperation::new(&self.input.automation.spec) {
+                let owner = (self.input.group_id, self.local);
+                let spec = &self.input.automation.spec;
+                if let Some(check) = RefuseTablesOperation::new(spec, owner) {
                     self.step = SaveStep::Tables;
                     return Ok(Next::Call(IoCall::child(check)));
                 }

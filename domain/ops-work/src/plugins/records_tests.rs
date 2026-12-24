@@ -2,8 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::ChildOutcome;
-use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::keyspaces::AUTH_KEYSPACE;
+use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
 use aruna_core::user::id::UserId;
 
 use super::*;
@@ -29,8 +30,14 @@ fn config(expected: Option<u64>) -> InstallEntryConfig {
     }
 }
 
-fn allowed(allowed: Result<bool, AuthorizationError>) -> IoResult {
-    IoResult::Child(ChildOutcome::new(allowed))
+/// The rows of the check: the rights of the realm and those of the group, whose admin is `admin`.
+fn rights(admin: UserId) -> IoResult {
+    let config = config(None);
+    let (actor, realm_id) = (&config.actor, config.actor.realm_id);
+    let realm = RealmAuthorizationDocument::default_realm_doc(realm_id);
+    let group = GroupAuthorizationDocument::default_group_doc(admin, realm_id, config.group_id);
+    let rows = [realm.to_bytes(actor), group.to_bytes(actor)];
+    IoResult::Values(rows.map(|row| Some(row.unwrap().into())).into())
 }
 
 #[test]
@@ -43,14 +50,21 @@ fn checks_before_reading() {
         write.transaction(),
         aruna_core::operation::TransactionMode::Write
     );
-    assert!(matches!(write.first(), Ok(Next::Call(IoCall::Child(_)))));
+    // The check reads its rows by itself: a child would run outside of the transaction.
+    let Ok(Next::Call(IoCall::Read(check))) = write.first() else {
+        panic!("the check reads the rights");
+    };
+    assert!(check.iter().all(|(space, _)| *space == AUTH_KEYSPACE));
     let mut refused = InstallEntryOperation::new(config(None));
     refused.first().unwrap();
     assert_eq!(
-        refused.next(allowed(Ok(false))),
+        refused.next(rights(UserId::local(
+            Ulid::from_parts(9, 9),
+            config(None).actor.realm_id
+        ))),
         Err(RecordError::Unauthorized)
     );
-    let Ok(Next::Call(IoCall::Read(reads))) = write.next(allowed(Ok(true))) else {
+    let Ok(Next::Call(IoCall::Read(reads))) = write.next(rights(config(None).actor.user_id)) else {
         panic!("an allowed caller reads the config and its reducer state");
     };
     assert_eq!(reads.len(), 2);

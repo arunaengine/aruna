@@ -10,6 +10,7 @@ use crate::routes::access::credentials::{
     CreatePathRestriction, build_credential_restrictions, serialize_restrictions,
 };
 use crate::server::state::ServerState;
+use aruna_api_core::routes::management_relay::relay_management;
 use aruna_clock::unix_timestamp_secs;
 use aruna_core::structs::identity::auth::{
     Actor, AuthContext, PathRestriction, Permission, SessionKind,
@@ -20,8 +21,9 @@ use aruna_ops_identity::session::limit::MakeRoomOperation;
 use aruna_ops_identity::session::list::ListSessionOperation;
 use aruna_ops_identity::session::revoke::RevokeSessionOperation;
 use aruna_runner::driver::drive;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -29,6 +31,9 @@ use ulid::Ulid;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
+
+/// The route that ends one session, as the relay names it.
+const SESSION: &str = "/access/sessions/{session_id}";
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
@@ -271,13 +276,18 @@ pub async fn list_sessions(
 **Behavior**
 - Every token bound to the session is refused from here on, including the one the request itself
   was made with.
-- Revoking an already revoked session, or an id that is not a ULID, still answers 204.
-- The revocation is node-local, like the session it ends."#,
+- A management node issues the sessions of `POST /access/sessions` and `GET /access/token`. Any
+  other node ends a session it issued itself and relays every other call to a management node.
+- Revoking an already revoked session, or an id that is not a ULID, still answers 204. The next
+  session creation prunes a revoked session, which then answers 404.
+- The revocation reaches the other nodes with the realm configuration."#,
     params(("session_id" = String, Path, description = "Session ULID")),
     responses(
         (status = 204, description = "Session revoked, or already revoked by an earlier call"),
         (status = 403, description = "Token is path-restricted, or belongs to another realm", body = ErrorResponse),
-        (status = 404, description = "The session belongs to another user", body = ErrorResponse)
+        (status = 404, description = "No node that was asked holds the session, or it belongs to another user", body = ErrorResponse),
+        (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = ErrorResponse),
+        (status = 503, description = "No node that was asked holds the session, and a management node could not be asked; code `no_management_node`", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -285,11 +295,12 @@ pub async fn delete_session(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(session_id): Path<String>,
-) -> ServerResult<StatusCode> {
+    request: Request,
+) -> ServerResult<Response> {
     if Ulid::from_string(&session_id).is_err() {
-        return Ok(StatusCode::NO_CONTENT);
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    drive(
+    let ended = drive(
         RevokeSessionOperation::new(
             Actor {
                 node_id: state.get_node_id(),
@@ -303,7 +314,12 @@ pub async fn delete_session(
     )
     .await
     .map_err(ServerError::from)?;
-    Ok(StatusCode::NO_CONTENT)
+    match ended {
+        Some(_) => Ok(StatusCode::NO_CONTENT.into_response()),
+        // The management node that issued a relayed session holds its row.
+        None if !state.is_management_node() => Ok(relay_management(&state, SESSION, request).await),
+        None => Err(ServerError::NotFound),
+    }
 }
 
 #[cfg(test)]
@@ -563,6 +579,7 @@ mod tests {
             State(state.clone()),
             UnrestrictedAuth(auth),
             Path(created.session_id),
+            Request::default(),
         )
         .await
         .unwrap();
@@ -597,6 +614,7 @@ mod tests {
             State(state),
             UnrestrictedAuth(stranger),
             Path(created.session_id),
+            Request::default(),
         )
         .await
         .unwrap_err();

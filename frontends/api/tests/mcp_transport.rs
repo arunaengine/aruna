@@ -1308,3 +1308,157 @@ async fn forwards_to_holder() {
     other_task.await.unwrap().unwrap();
     fixture.net.shutdown().await;
 }
+
+/// A deny policy with `expression`.
+fn deny(expression: &str) -> Vec<RequestPolicy> {
+    vec![RequestPolicy {
+        policy_id: Ulid::from_bytes([40u8; 16]),
+        name: "deny-tools".to_string(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: expression.to_string(),
+        enabled: true,
+    }]
+}
+
+/// The tools of `calls` that answer `Forbidden`.
+async fn forbidden<'a>(
+    client: &RunningService<RoleClient, ClientConfig>,
+    calls: &[(&'a str, Value)],
+) -> Vec<&'a str> {
+    let mut refused = Vec::new();
+    for (tool, args) in calls {
+        if code(&call(client, tool, args.clone()).await) == "Forbidden" {
+            refused.push(*tool);
+        }
+    }
+    refused
+}
+
+// A realm policy on the operation name of a tool also stops the tools whose work a REST
+// handler does; without a policy none of these calls is forbidden.
+#[tokio::test]
+async fn realm_policy_stops() {
+    let fixture = setup_fixture().await;
+    let (url, shutdown, task) = start_server(fixture.state.clone()).await;
+    let client = connect(&url, &fixture.token).await;
+    let (group, id) = (fixture.group_id.to_string(), Ulid::from_bytes([41u8; 16]));
+    let applet = json!({ "applet_id": id });
+    let draft = json!({ "applet_id": id, "build_id": "build" });
+    let automation = json!({ "automation_id": id });
+    let calls = [
+        (
+            "applet_create",
+            json!({ "group_id": group, "name": "a", "slug": "a" }),
+        ),
+        ("applet_get", applet.clone()),
+        ("applet_source", applet.clone()),
+        (
+            "applet_commit",
+            json!({ "applet_id": id, "base": "main", "message": "m" }),
+        ),
+        ("applet_release", applet.clone()),
+        ("applet_build", applet.clone()),
+        ("applet_drafts", applet),
+        ("applet_keep_draft", draft.clone()),
+        ("applet_delete_draft", draft),
+        (
+            "applet_request_approval",
+            json!({ "applet_id": id, "version": 1, "access": "private" }),
+        ),
+        ("applet_catalogue", Value::Null),
+        (
+            "automation_create",
+            json!({ "group_id": group, "name": "a", "spec": {} }),
+        ),
+        (
+            "automation_update",
+            json!({ "automation_id": id, "expected_revision": 1 }),
+        ),
+        ("automation_get", automation.clone()),
+        ("automation_check", automation.clone()),
+        ("automation_request_approval", automation.clone()),
+        ("automation_pause", automation),
+        (
+            "inspect_file",
+            json!({ "bucket": "mcp-data", "key": "rows.csv" }),
+        ),
+        (
+            "query_sql",
+            json!({ "bucket": "mcp-data", "sql": "SELECT 1", "tables": {} }),
+        ),
+    ];
+    assert!(forbidden(&client, &calls).await.is_empty());
+
+    let realm = GetConfigOperation::new(fixture.state.get_realm_id());
+    let mut realm = drive(realm, &fixture.state.get_ctx()).await.unwrap();
+    realm.request_policies = deny("operation.startsWith(\"mcp:\")");
+    let key = fixture.state.get_realm_id().as_bytes().to_vec();
+    let realm = realm.to_bytes(&fixture.actor).unwrap();
+    write_value(&fixture.state, REALM_CONFIG_KEYSPACE, key, realm).await;
+    let names: Vec<&str> = calls.iter().map(|(tool, _)| *tool).collect();
+    assert_eq!(forbidden(&client, &calls).await, names);
+
+    client.cancel().await.unwrap();
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+    fixture.net.shutdown().await;
+}
+
+// The policies of the bucket's group reach the two file tools too, and a stored result counts
+// as a write.
+#[tokio::test]
+async fn group_policy_stops() {
+    let fixture = setup_fixture().await;
+    let (url, shutdown, task) = start_server(fixture.state.clone()).await;
+    let client = connect(&url, &fixture.token).await;
+    let query = json!({ "bucket": "mcp-data", "sql": "SELECT 1", "tables": {} });
+    let mut stored = query.clone();
+    stored["output"] = json!({ "bucket": "mcp-data", "format": "csv" });
+    let mut report = query.clone();
+    report["output"] = json!({ "bucket": "mcp-data", "key": "reports/a.csv", "format": "csv" });
+    let mut whole = query.clone();
+    whole["tables"] = json!({ "rows": { "prefix": "", "format": "csv" } });
+    let calls = [
+        (
+            "inspect_file",
+            json!({ "bucket": "mcp-data", "key": "rows.csv" }),
+        ),
+        ("query_sql", query),
+        ("query_sql", whole),
+        ("query_sql", stored),
+        ("query_sql", report),
+    ];
+    let (realm_id, group_id) = (fixture.actor.realm_id, fixture.group_id);
+    let mut answers = Vec::new();
+    for expression in [
+        "operation == \"mcp:inspect_file\"",
+        "operation == \"mcp:query_sql\"",
+        "operation == \"mcp:query_sql\" && permission == \"write\"",
+        // The result is judged where it is stored, not by its bucket.
+        "permission == \"write\" && !path.contains(\"/reports/\")",
+        // An empty prefix names the bucket itself.
+        "path.endsWith(\"/\")",
+    ] {
+        let owner = fixture.actor.user_id;
+        let mut group = GroupAuthorizationDocument::default_group_doc(owner, realm_id, group_id);
+        group.policies = deny(expression);
+        let group = group.to_bytes(&fixture.actor).unwrap();
+        let key = group_id.to_bytes().to_vec();
+        write_value(&fixture.state, AUTH_KEYSPACE, key, group).await;
+        answers.push(forbidden(&client, &calls).await);
+    }
+    let expected = [
+        vec!["inspect_file"],
+        vec!["query_sql", "query_sql", "query_sql", "query_sql"],
+        vec!["query_sql", "query_sql"],
+        vec!["query_sql"],
+        vec![],
+    ];
+    assert_eq!(answers, expected);
+
+    client.cancel().await.unwrap();
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+    fixture.net.shutdown().await;
+}

@@ -319,9 +319,17 @@ impl ReadDocumentsOperation {
         if !is_sync_eligible(&config, node_ids(self.ids)?.0) {
             return Err(SyncRefusal::Unavailable);
         }
+        // The copy a device asks with may still name the owner before an account merge, and this
+        // answer is how it learns the new one; it gets nothing but its present owner's documents.
+        let owner = (config.node_kind(&self.peer)).and_then(RealmNodeKind::owner);
+        let token = match (self.auth_token.take(), owner) {
+            (Some(AuthToken::Internal(auth)), Some(user_id)) => {
+                AuthToken::internal(AuthContext { user_id, ..auth })
+            }
+            (token, _) => token.ok_or(SyncRefusal::Unauthorized)?,
+        };
         self.config = Some(config);
         self.step = DocumentsStep::Peer;
-        let token = self.auth_token.take().ok_or(SyncRefusal::Unauthorized)?;
         Ok(Next::Call(IoCall::child(WritePeerOperation::new(
             self.peer, token,
         ))))
@@ -512,7 +520,8 @@ struct ReadGraphOperation {
     auth: Option<AuthContext>,
     record: Option<Document>,
     snapshot: Option<GraphReplicaSnapshot>,
-    scaffold: Option<String>,
+    /// The displayed text, its digest and its findings.
+    shown: Option<(String, Option<[u8; 32]>, u32)>,
 }
 
 /// What the pending call of reading a graph answers.
@@ -610,10 +619,8 @@ impl Operation for ReadGraphOperation {
                 if current.last_event_id != self.record()?.last_event_id {
                     return Err(SyncRefusal::Unavailable);
                 }
-                let jsonld = self.scaffold.take().ok_or(IoError::Unfinished)?;
-                let digest =
-                    (craqle::canonicalize_jsonld(&jsonld).ok()).map(|canonical| canonical.digest);
-                self.finish(jsonld, digest, 0)
+                let (jsonld, digest, findings) = self.shown.take().ok_or(IoError::Unfinished)?;
+                self.finish(jsonld, digest, findings)
             }
         }
     }
@@ -631,7 +638,7 @@ impl ReadGraphOperation {
             auth: None,
             record: None,
             snapshot: None,
-            scaffold: None,
+            shown: None,
         }
     }
 
@@ -669,7 +676,8 @@ impl ReadGraphOperation {
         };
         let revision = raw.revision;
         let findings = revision.merged.map_or(0, |merged| merged.findings);
-        self.finish(revision.jsonld, revision.dataset_digest, findings)
+        self.shown = Some((revision.jsonld, revision.dataset_digest, findings));
+        self.live_call(GraphStep::Current)
     }
 
     /// Anything that may have moved between the snapshot and the render is refused, so the
@@ -685,7 +693,8 @@ impl ReadGraphOperation {
         if version != graph_version(&snapshot.clock) {
             return Err(SyncRefusal::Unavailable);
         }
-        self.scaffold = Some(jsonld);
+        let digest = (craqle::canonicalize_jsonld(&jsonld).ok()).map(|canonical| canonical.digest);
+        self.shown = Some((jsonld, digest, 0));
         self.live_call(GraphStep::Current)
     }
 }

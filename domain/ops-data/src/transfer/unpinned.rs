@@ -141,6 +141,7 @@ impl PurgeVersionsOperation {
                 .map(|query| BulkDeleteEntry {
                     key: query.key.clone(),
                     version_id: Some(query.version_id),
+                    if_match: None,
                 })
                 .collect(),
             group_id: input.info.group_id,

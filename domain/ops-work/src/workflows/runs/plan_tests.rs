@@ -5,6 +5,7 @@
 
 use aruna_core::calls::ChildOutcome;
 use aruna_core::compute::ExecutionTargetId;
+use aruna_core::events::Event;
 use aruna_core::scheduling::eligibility::RejectionVerdict;
 use aruna_core::scheduling::inputs::TargetScore;
 use aruna_core::scheduling::{PlannedInput, RejectedTarget, Selection};
@@ -12,6 +13,7 @@ use aruna_core::structs::execution::job::input::InputContent;
 use aruna_core::structs::execution::workflow_run::WorkflowCacheRecord;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::user::id::UserId;
+use aruna_core::workflow::WorkflowAnswer;
 
 use super::*;
 
@@ -54,6 +56,54 @@ fn operation(inputs: Vec<PinnedInput>) -> PlanRunOperation {
         secrets: BTreeMap::new(),
     };
     PlanRunOperation::new(&auth, node, request)
+}
+
+// The preview reads a composed workflow with the files of the tools its steps use, and no others,
+// and with the scripts that lowering made.
+#[test]
+fn lowered_keeps_tools() {
+    use aruna_workflow_contract::preflight::{
+        ComposedLowering, GraphNode, NodeKind, SourceFile, WorkflowGraph,
+    };
+
+    let file = |path: &str| SourceFile {
+        path: path.into(),
+        content: b"cwlVersion: v1.2".to_vec(),
+        executable: false,
+    };
+    let files = vec![file("say/1/say.cwl"), file("say/2/say.cwl")];
+    let step = GraphNode {
+        id: "first".into(),
+        label: "first".into(),
+        kind: NodeKind::Step,
+        tool: Some("say".into()),
+        version: Some("2".into()),
+        file: None,
+        line: None,
+    };
+    let lowering = ComposedLowering {
+        graph: WorkflowGraph {
+            nodes: vec![step],
+            edges: Vec::new(),
+        },
+        wir_json: Some(json!({"wir_version": "1"})),
+        files: vec![file("generated/f00.nf")],
+        ..ComposedLowering::default()
+    };
+    let mut plan = operation(Vec::new());
+    plan.step = PlanStep::Lower(WorkflowSource { files });
+    plan.next(preflighted(PreflightResult::LowerComposed(lowering)))
+        .unwrap();
+    let (source, entry, _) = plan.source.unwrap();
+    let paths: Vec<_> = source.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, ["say/2/say.cwl", "generated/f00.nf", WIR_ENTRY]);
+    assert_eq!(entry, WIR_ENTRY);
+}
+
+fn preflighted(result: PreflightResult) -> IoResult {
+    IoResult::Event(Box::new(Event::Workflow(Box::new(
+        WorkflowAnswer::Preflight(Ok(result)),
+    ))))
 }
 
 /// A round that chose `target`, with each input's size, holder it stages from and time.
@@ -363,6 +413,19 @@ fn pins_restricted_previews() {
         let spec = &planning.previews[0].1;
         assert_eq!(spec.target_node_id, target, "restricted {restricted}");
     }
+}
+
+// Slurm takes only an image named by its digest, so steps that differ in this alone are previewed
+// one by one.
+#[test]
+fn previews_each_image() {
+    let reads = pin("reads", 1, node(2));
+    let mut pinned = task(2, "call", &[&reads]);
+    pinned["task"]["image"] = json!(format!("tool@sha256:{}", "a".repeat(64)));
+    let graph = json!({"nodes": [task(1, "align", &[&reads]), pinned], "edges": []});
+    let mut planning = operation(vec![reads]);
+    planning.simulated(&graph, &[]).unwrap();
+    assert_eq!(planning.previews.len(), 1, "the second image waits");
 }
 
 // Vault secret bindings propagate onto preview specs and keys, and fall back to runtime placement

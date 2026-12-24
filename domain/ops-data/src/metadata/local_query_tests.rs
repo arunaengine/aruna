@@ -228,3 +228,18 @@ fn hidden_graph_fails() {
     let (_, lookup) = filtered(filter, vec![record(1)]);
     assert_eq!(lookup, Err(MetadataError::GraphNotFound));
 }
+
+// Another reader may have stored what a listed document got after it closed. So a cached result
+// counts only once the records stand, and starts again when one of them moved.
+#[test]
+fn listed_hit_rechecks() {
+    let results = MetadataQueryResults::Boolean(true);
+    for stands in [true, false] {
+        let (mut query, _) = filtered(vec![record(1).graph_iri], vec![record(1)]);
+        let hit = Some((results.clone(), 0));
+        assert!(runs_child(query.next(entry(hit))));
+        let checked = query.next(child(Ok::<_, MetadataError>(stands)));
+        let stamp = Ok(Next::Call(graph_call(MetadataEffect::QueryCacheStamp)));
+        assert_eq!(checked == stamp, !stands);
+    }
+}

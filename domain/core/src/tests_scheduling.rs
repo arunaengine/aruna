@@ -106,6 +106,7 @@ pub(crate) fn request(inputs: Vec<ResolvedInput>) -> PlanRequest {
             gpus: 0,
         },
         group_id: Ulid::from_bytes([3u8; 16]),
+        image: format!("alpine@sha256:{}", "0".repeat(64)),
         executor_constraint: None,
         backend: None,
         target_node_id: None,

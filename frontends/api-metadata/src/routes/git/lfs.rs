@@ -120,7 +120,8 @@ pub async fn batch(
     description = "Uploads and verifies one Git LFS object.\n\n**Authentication**: Aruna bearer token, directly or as an HTTP Basic password, with repository and destination-object WRITE.\n\n**Behavior**: the transfer uses Aruna quota, routing and checksum operations. SHA-256 and Content-Length must match before publication.",
     params(("repository" = String, Path, description = "Document ID followed by .git"), ("oid" = String, Path, description = "Lowercase SHA-256")),
     responses((status = 200, description = "Verified object stored"), (status = 400, description = "Invalid content"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied")))]
+              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 409, description = "The group's quota or the storage backend is full, or a placement rule refuses the object")))]
 pub async fn upload(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,

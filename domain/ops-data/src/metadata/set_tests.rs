@@ -438,6 +438,8 @@ fn random_changes(seed: u64) -> Vec<Change> {
                     4.. if !broken => mention(document_id, turn),
                     _ => MetadataEventPayload::Checkpoint { snapshot: None },
                 };
+                // Without a graph each of them fails, and an opening waits for all before it.
+                event.record.public &= !broken;
             }
             1..=2 => {
                 let jsonld = "{\"@graph\": 7}".to_string();

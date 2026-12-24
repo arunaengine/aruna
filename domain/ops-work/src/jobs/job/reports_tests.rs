@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::compute::runtimes::{SESSION_TAG, SESSION_TAG_NOTEBOOK};
 use aruna_core::structs::execution::job::input::{
     ImportMetadataTarget, ImportRoCrateSource, ImportRoCrateSpec, ImportRoCrateTarget,
     RoCrateLimits,
@@ -12,6 +13,7 @@ use super::*;
 use crate::jobs::job::reads::tests::{
     auth_of, child, is_child, job_id, node, owner, probe, realm, record_of, stranger,
 };
+use crate::tests::records::payload;
 
 const DIGEST: [u8; 32] = [7u8; 32];
 
@@ -143,6 +145,26 @@ fn page_guards_apply() {
     assert!(matches!(
         read(long, limited, 5),
         Ok(Next::Done(JobReportLookup::CursorConflict))
+    ));
+}
+
+// An import that gave up has its final report; a session may still start on another node.
+#[test]
+fn exhausted_report_read() {
+    let mut import = import_record();
+    import.state = JobState::Indeterminate;
+    import.finished_at_ms = None;
+    import.locally_exhausted = true;
+    assert!(is_child(&read(query(), import.clone(), 5).unwrap()));
+    let mut spec = payload();
+    let notebook = SESSION_TAG_NOTEBOOK.to_string();
+    spec.tags.insert(SESSION_TAG.to_string(), notebook);
+    import.payload = JobPayload::Execution(spec);
+    assert!(matches!(
+        read(query(), import, 5),
+        Ok(Next::Done(JobReportLookup::Pending(
+            JobState::Indeterminate
+        )))
     ));
 }
 

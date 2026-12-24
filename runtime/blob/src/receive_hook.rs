@@ -92,7 +92,7 @@ pub async fn validate(roots: &ExtraRoots) -> std::io::Result<()> {
             .split(|byte| *byte == 0)
             .filter(|entry| !entry.is_empty())
         {
-            if paths.len() >= 10_000 {
+            if paths.len() >= crate::arc::MAX_PATHS {
                 return Err(invalid());
             }
             let entry = std::str::from_utf8(entry).map_err(|_| invalid())?;

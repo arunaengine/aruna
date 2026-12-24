@@ -43,6 +43,8 @@ futures-util = { workspace = true }
 http = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
+blake3 = { workspace = true }
 aruna-api-s3 = { workspace = true }
 aruna-api-core = { workspace = true, features = ["test-hooks"] }
 aruna-core = { workspace = true, features = ["test-hooks"] }

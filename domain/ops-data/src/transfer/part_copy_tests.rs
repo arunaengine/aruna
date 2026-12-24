@@ -38,11 +38,8 @@ async fn keep_part_policies(
     target: (&str, &str),
     policies: &[PlacementPolicyRef],
 ) -> Result<(), PartCopyError> {
-    drive(
-        KeepPoliciesOperation::new(upload, target, policies),
-        context,
-    )
-    .await
+    let kept = (policies.to_vec(), false);
+    drive(KeepPoliciesOperation::new(upload, target, kept), context).await
 }
 
 async fn stored_upload(context: &DriverContext, upload_id: Ulid) -> MultipartUpload {
@@ -99,7 +96,7 @@ fn missing_upload_refused() {
 #[test]
 fn no_policies_finish() {
     let upload = (RealmId::from_bytes([1; 32]), Ulid::from_bytes([3; 16]));
-    let mut keep = KeepPoliciesOperation::new(upload, ("dest", "b"), &[]);
+    let mut keep = KeepPoliciesOperation::new(upload, ("dest", "b"), (Vec::new(), false));
     assert_eq!(keep.first(), Ok(Next::Done(())));
 }
 

@@ -13,10 +13,12 @@ use aruna_core::keyspaces::{
     DOCUMENT_LIFECYCLE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
     METADATA_AUDIT_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
-use aruna_core::metadata::MetadataLifecycleRecord;
+use aruna_core::metadata::{EventSize, MetadataLifecycleRecord};
 use aruna_core::storage_entries::{shard_revision_read, shard_revision_value};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::RealmId;
+
+use crate::metadata::checkpoint_window::{CheckpointWindowOperation, due};
 
 type Rows = Vec<(&'static str, Key, Value)>;
 
@@ -124,7 +126,7 @@ fn create_event(record: &MetadataRegistryRecord) -> MetadataEventRecord {
         payload: MetadataEventPayload::Scaffold {
             name: "name".to_string(),
             description: "description".to_string(),
-            date_published: "date".to_string(),
+            date_published: "2026-01-01".to_string(),
             license: None,
         },
         occurred_at_ms: record.created_at_ms,
@@ -351,13 +353,12 @@ fn update_plans_outside() {
     );
 }
 
-// The row holds back the readers of the newest event until its graph is there. An update that
-// names no visibility keeps what the event says and holds its own readers back too.
+// The row holds back the readers of the newest event until its graph is there. An update holds its
+// own readers back too, and one that names no visibility keeps a closed document closed.
 #[test]
 fn waiting_readers_kept() {
     let mut stored = record(&actor());
     for (newest, asked, kept) in [
-        (true, None, true),
         (false, None, false),
         (true, Some(false), false),
         (false, Some(true), true),
@@ -424,6 +425,56 @@ fn logged_close_stays() {
             .unwrap();
         update.next(logged(&closing)).unwrap();
         assert!(!update.update_event().unwrap().record.public);
+    }
+}
+
+/// The event of a crate that replaces the one of `record` and names this visibility.
+fn replacement(record: &MetadataRegistryRecord, public: bool) -> MetadataEventRecord {
+    let mut update = commit(record, replace(record, "Replaced"));
+    update.config.public = Some(public);
+    let rows = written(commit_rows(&mut update, record));
+    update_event(&rows, |payload| {
+        matches!(payload, MetadataEventPayload::ApplyBatch { .. })
+    })
+}
+
+/// The changes that name no visibility: a checkpoint and the edit of a device.
+fn unnamed_changes(record: &MetadataRegistryRecord) -> [UpdateDocumentMutation; 2] {
+    let edit = UpdateDocumentMutation::ApplyBatch {
+        batch: Box::new(batch(record)),
+        authored: MetadataBatchSource::RemoveDataEntity {
+            id: "./a".to_string(),
+        },
+    };
+    [UpdateDocumentMutation::Checkpoint, edit]
+}
+
+// The change that opens a document is logged, but its graph is not built yet. A change that names
+// no visibility waits for it, as its own graph would show everybody the content from before. Only
+// one that names it as its base was planned on its graph.
+#[test]
+fn logged_opening_waits() {
+    let stored = record(&actor());
+    let opening = replacement(&stored, true);
+    let answer = |mutation, base| {
+        let mut update = commit(&stored, mutation);
+        update.config.public = None;
+        update.config.expected_revision = base;
+        update.snapshot = Some(None);
+        update.first().unwrap();
+        let read = update.next(IoResult::Values(vec![encoded(&stored)]));
+        assert!(matches!(read, Ok(Next::Call(_))));
+        update.next(logged(&opening)).err()
+    };
+    let expected = opening.event_id;
+    let pending = || Some(UpdateDocumentError::GraphPending { expected });
+    for (base, refused) in [
+        (None, [pending(), pending()]),
+        (Some(stored.last_event_id), [pending(), pending()]),
+        (Some(expected), [None, None]),
+    ] {
+        let answers = unnamed_changes(&stored).map(|mutation| answer(mutation, base));
+        assert_eq!(answers, refused, "{base:?}");
     }
 }
 
@@ -740,6 +791,38 @@ fn checks_expected_revision() {
     ));
 }
 
+// An entry can arrive before its event. A change with an older base conflicts with it, and one
+// that names no base is planned again behind it, once this holder has all of a closed document.
+#[test]
+fn newer_row_conflicts() {
+    let old = record(&actor());
+    let mut row = old.clone();
+    (row.last_event_id, row.updated_at_ms) =
+        (Ulid::from_parts(fixed_ms() + 1_000, 1), fixed_ms() + 1_000);
+    let (expected, current) = (old.last_event_id, row.last_event_id);
+    let revision = UpdateDocumentError::RevisionConflict { expected, current };
+    let pending = || UpdateDocumentError::GraphPending { expected: current };
+    let conflict = UpdateDocumentError::from(IoError::Conflict);
+    for (planned, public, base, answer) in [
+        (&old, false, Some(expected), Some(revision)),
+        (&old, false, None, Some(pending())),
+        (&row, false, None, Some(pending())),
+        (&old, true, None, Some(conflict)),
+        (&row, true, None, None),
+    ] {
+        let row = MetadataRegistryRecord {
+            public,
+            ..row.clone()
+        };
+        let mut write = commit(planned, replace(planned, "Edit"));
+        write.config.expected_revision = base;
+        to_sidecars(&mut write, &row).unwrap();
+        let sidecars = sidecars(&old);
+        write.next(IoResult::Values(sidecars)).unwrap();
+        assert_eq!(write.next(sizes()).err(), answer);
+    }
+}
+
 // The entry keeps one row in each index: that of the time before goes in the same commit.
 #[test]
 fn update_moves_rows() {
@@ -961,6 +1044,68 @@ fn checkpoint_opens_window() {
     written(commit.next(page(vec![(key, size)], None)));
 }
 
+// The largest checkpoint asks for no other one. Behind it each origin keeps room until the next one
+// is due: its writer half a share, the others a fifth.
+#[test]
+fn checkpoint_leaves_room() {
+    let largest = RAW_BYTES_LIMIT as usize / 4;
+    let snapshot = craqle::GraphReplicaSnapshot {
+        graph: craqle::GraphId::new(&"g".repeat(largest - 6)),
+        clock: craqle::VectorClock::default(),
+        quads: Vec::new(),
+    };
+    let encoded_size = postcard::experimental::serialized_size(&snapshot);
+    assert_eq!(encoded_size, Ok(largest));
+    for holders in [1u8, 2, 3, 10] {
+        let mut record = record(&actor());
+        let origins = 1..=holders;
+        record.holder_node_ids = origins
+            .map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public())
+            .collect();
+        // The longest path that a key can hold.
+        (record.document_path, record.permission_path) = ("p".repeat(1024), "p".repeat(1024));
+        let checkpoint = MetadataEventRecord {
+            node_id: record.holder_node_ids[0],
+            payload: MetadataEventPayload::Checkpoint {
+                snapshot: Some(Box::new(snapshot.clone())),
+            },
+            ..create_event(&record)
+        };
+        let bytes = postcard::experimental::serialized_size(&checkpoint).unwrap() as u64;
+        let (origins, writer) = (&record.holder_node_ids, checkpoint.node_id);
+        let quotas = raw_quotas(record.document_id, origins, writer, bytes).unwrap();
+        let count = u64::from(holders);
+        let share = (u64::from(EVENT_LIMIT - 1) / count, RAW_BYTES_LIMIT / count);
+        let is_due = |changes: &[(NodeId, u64)]| {
+            let sizes = [(writer, bytes)].into_iter().chain(changes.iter().copied());
+            let sizes = sizes.map(|(node_id, bytes)| EventSize { node_id, bytes });
+            let rows = sizes.map(|size| (Key::from(Vec::new()), encoded(&size).unwrap()));
+            let mut window = CheckpointWindowOperation::new(record.document_id, None);
+            window.first().unwrap();
+            window
+                .next(page(vec![(Vec::new().into(), Vec::new().into())], None))
+                .unwrap();
+            let Ok(Next::Done(used)) = window.next(page(rows.collect(), None)) else {
+                panic!("expected the use of the window");
+            };
+            due(used, share, true)
+        };
+        assert!(!is_due(&[]), "{holders} holders, the checkpoint alone");
+        for quota in quotas {
+            let kept = share.1 / if quota.node_id == writer { 2 } else { 5 };
+            for part in 0..64 {
+                let change = share.1 / 64 * part;
+                let left = quota.byte_limit.checked_sub(quota.encoded_bytes + change);
+                let roomy = left.is_some_and(|left| left >= kept);
+                assert!(
+                    roomy || is_due(&[(quota.node_id, change)]),
+                    "{holders} holders, {part} parts used, {left:?} left"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn reuses_node_actor() {
     let record = record(&actor());
@@ -1152,6 +1297,124 @@ async fn retry_keeps_private() {
         let (expected, edited) = edit_closed(1 << 42, skew_ms).await;
         assert_eq!(edited, Err(UpdateDocumentError::GraphPending { expected }));
     }
+}
+
+/// The event of a change of `record` that the holder of `seed` starts and stores at these times.
+fn holder_change(
+    record: &MetadataRegistryRecord,
+    seed: u8,
+    [started_ms, stored_ms]: [u64; 2],
+) -> MetadataEventRecord {
+    let node_id = iroh::SecretKey::from_bytes(&[seed; 32]).public();
+    let writer = Actor { node_id, ..actor() };
+    let mut operation = UpdateDocumentOperation::new(config(writer, record, upsert()));
+    operation.stamp(fixed_ms() + started_ms);
+    operation.seed(run_entropy(seed.into(), 1));
+    operation.first().unwrap();
+    operation
+        .next(IoResult::Values(vec![encoded(record)]))
+        .unwrap();
+    operation.next(IoResult::Values(vec![None, None])).unwrap();
+    operation.planned_batch = Some(MetadataBatch {
+        actor: [seed; 32],
+        ..batch(record)
+    });
+    let mut commit = operation.commit_operation().unwrap();
+    commit.stamp(fixed_ms() + stored_ms);
+    let rows = written(commit_rows(&mut commit, record));
+    update_event(&rows, is_data_upsert)
+}
+
+// Two holders open a closed document at once, and the change that started first is stored last.
+// Once both are built everybody may read it, and its entry and its status name the same change.
+#[tokio::test]
+async fn both_openings_finish() {
+    use aruna_core::metadata::{MaterializationState, MaterializationStatusRecord};
+    use aruna_core::storage_entries as entries;
+    use aruna_rdf_graph::{GraphHandle, GraphOptions};
+    use aruna_runner::testing::{read_value, test_context, write_entries};
+    use aruna_storage::storage::memory::MemoryStorage;
+    use aruna_test_harness::metadata::{materialization_jobs_exist, process_materialization_batch};
+    use aruna_test_harness::projection::project_create_events;
+
+    let mut closed = record(&actor());
+    let holders = [7u8, 8].map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public());
+    closed.holder_node_ids.extend(holders);
+    sort_node_ids(&mut closed.holder_node_ids);
+    let first = holder_change(&closed, 7, [1, 4]);
+    let second = holder_change(&closed, 8, [2, 3]);
+    for arriving in [[&first, &second], [&second, &first]] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = MemoryStorage::open();
+        storage.install_metadata_indexes(directory.path());
+        let options = GraphOptions::default();
+        let graph = GraphHandle::open(
+            directory.path(),
+            actor().node_id,
+            None,
+            storage.clone(),
+            options,
+        );
+        let mut context = test_context(storage.clone());
+        context.graph_handle = Some(graph.unwrap());
+        for event in [&create_event(&closed), arriving[0], arriving[1]] {
+            write_entries(&storage, entries::logged_event_entries(event).unwrap()).await;
+            let projected = project_create_events(&context, vec![event.clone()], None).await;
+            projected.unwrap();
+        }
+        for _ in 0..3 {
+            process_materialization_batch(&context).await.unwrap();
+        }
+        assert!(!materialization_jobs_exist(&context).await.unwrap());
+
+        let key = entries::metadata_document_key(closed.document_id).to_vec();
+        let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+        let row: MetadataRegistryRecord = postcard::from_bytes(&row.unwrap()).unwrap();
+        let key = entries::materialization_status_key(closed.document_id).to_vec();
+        let status = read_value(&storage, MATERIALIZATION_STATUS_KEYSPACE, key).await;
+        let status: MaterializationStatusRecord = postcard::from_bytes(&status.unwrap()).unwrap();
+        assert_eq!(status.state, MaterializationState::Materialized);
+        assert_eq!(row.last_event_id, status.event_id);
+        assert!(row.public, "the document stays closed");
+    }
+}
+
+// A change that a device made and a checkpoint come after the last event too, also with a clock
+// behind it, so that the next change can name them as its base.
+#[test]
+fn device_revision_advances() {
+    let mut record = record(&actor());
+    record.last_event_id = Ulid::from_parts(fixed_ms() + 1_000, ENTROPY);
+    let device = UpdateDocumentMutation::ApplyBatch {
+        batch: Box::new(batch(&record)),
+        authored: batch_source(&upsert()).expect("a batch source"),
+    };
+    for mutation in [device, UpdateDocumentMutation::Checkpoint] {
+        let mut operation = UpdateDocumentOperation::new(config(actor(), &record, mutation));
+        to_plan(&mut operation, &record).unwrap();
+        assert!(operation.event_id > record.last_event_id);
+    }
+}
+
+// An event that came since the change was planned is the newest of the log, so the change is
+// planned again after it.
+#[test]
+fn later_event_replans() {
+    let record = record(&actor());
+    let later = MetadataEventRecord {
+        event_id: Ulid::from_parts(fixed_ms() + 1, 1),
+        node_id: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
+        payload: MetadataEventPayload::Checkpoint { snapshot: None },
+        ..create_event(&record)
+    };
+    // The log counts a create without a size row, so only the later event has one.
+    let entries = aruna_core::storage_entries::logged_event_entries(&later).unwrap();
+    let size = (entries[1].1.clone(), entries[1].2.clone());
+    let mut commit = commit(&record, upsert());
+    to_sidecars(&mut commit, &record).unwrap();
+    commit.next(IoResult::Values(sidecars(&record))).unwrap();
+    let refused = commit.next(page(vec![size], None));
+    assert_eq!(refused, Err(IoError::Conflict.into()));
 }
 
 fn fixed_ms() -> u64 {

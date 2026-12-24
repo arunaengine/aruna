@@ -28,6 +28,7 @@ async fn shared_node_scenario() -> TestResult<()> {
         run_step("same_bucket_etag", same_bucket_etag(&seed)).await?;
         run_step("version_copy_old", version_copy_old(&seed)).await?;
         run_step("metadata_roundtrip", metadata_roundtrip(&seed)).await?;
+        run_step("link_copy_metadata", link_copy_metadata(&seed)).await?;
         run_step("matching_etag_rejected", matching_etag_rejected(&seed)).await?;
         run_step("range_copy_assembles", range_copy_assembles(&seed)).await?;
         run_step("self_copy_rejected", self_copy_rejected(&seed)).await?;
@@ -303,6 +304,56 @@ async fn metadata_roundtrip(seed: &SeedNode) -> TestResult<()> {
         Ok(())
     }
     .await
+}
+
+// A copy of a link to a file with new metadata answers a GET with it, as it does a HEAD.
+async fn link_copy_metadata(seed: &SeedNode) -> TestResult<()> {
+    let bucket = "s3-copy-link-metadata";
+    let client = s3_group(seed, bucket).await?;
+    client.create_bucket().bucket(bucket).send().await?;
+    client
+        .put_object()
+        .bucket(bucket)
+        .key("target")
+        .content_type("text/plain")
+        .body(ByteStream::from_static(b"linked bytes"))
+        .send()
+        .await?;
+    client
+        .copy_object()
+        .bucket(bucket)
+        .key("link")
+        .copy_source(format!("{bucket}/target"))
+        .customize()
+        .mutate_request(|request| {
+            request.headers_mut().insert("x-aruna-copy-mode", "link");
+        })
+        .send()
+        .await?;
+    client
+        .copy_object()
+        .bucket(bucket)
+        .key("copy")
+        .copy_source(format!("{bucket}/link"))
+        .metadata_directive(MetadataDirective::Replace)
+        .content_type("text/csv")
+        .metadata("lab", "spire")
+        .send()
+        .await?;
+    for (key, content_type, lab) in [
+        ("copy", "text/csv", Some("spire")),
+        ("link", "text/plain", None),
+    ] {
+        let head = client.head_object().bucket(bucket).key(key).send().await?;
+        let get = client.get_object().bucket(bucket).key(key).send().await?;
+        assert_eq!(head.content_type(), Some(content_type), "{key}");
+        assert_eq!(get.content_type(), Some(content_type), "{key}");
+        let stored = get.metadata().and_then(|metadata| metadata.get("lab"));
+        assert_eq!(stored.map(String::as_str), lab, "{key}");
+        let bytes = get.body.collect().await?.into_bytes();
+        assert_eq!(bytes.as_ref(), b"linked bytes", "{key}");
+    }
+    Ok(())
 }
 
 async fn matching_etag_rejected(seed: &SeedNode) -> TestResult<()> {

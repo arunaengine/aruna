@@ -30,6 +30,7 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 typetag = { workspace = true }
 url = { workspace = true }
@@ -53,3 +54,4 @@ arrow-schema = { workspace = true }
 flate2 = { workspace = true }
 iroh = { workspace = true }
 parquet = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

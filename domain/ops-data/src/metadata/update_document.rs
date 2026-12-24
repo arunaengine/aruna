@@ -581,12 +581,7 @@ impl Operation for UpdateCommitOperation {
 }
 
 impl UpdateCommitOperation {
-    fn updated_record(
-        &self,
-        mut record: MetadataRegistryRecord,
-        public: bool,
-    ) -> MetadataRegistryRecord {
-        record.public = public;
+    fn updated_record(&self, mut record: MetadataRegistryRecord) -> MetadataRegistryRecord {
         // Readers take the newest record by time and the newest graph by event id, so the time is
         // that of the event and never below the time of the record before.
         record.updated_at_ms = (record.updated_at_ms).max(self.event_id.timestamp_ms());
@@ -911,11 +906,11 @@ impl UpdateCommitOperation {
             .ok_or(UpdateDocumentError::DocumentNotFound)?;
         let record: MetadataRegistryRecord =
             postcard::from_bytes(&bytes).map_err(ConversionError::from)?;
+        self.stored = Some(record);
         if let Some(public) = self.config.public {
-            return self.open_window(record, public);
+            return self.open_window(public);
         }
         // The row may hold back readers until its graph is there, or lack a change logged already.
-        self.stored = Some(record);
         self.stage = CommitStage::Newest;
         let last = StorageEffect::Last {
             key_space: EVENT_LOG_KEYSPACE,
@@ -926,21 +921,33 @@ impl UpdateCommitOperation {
     }
 
     fn newest_read(&mut self, result: IoResult) -> CommitTurn {
-        let stored = (self.stored.take()).ok_or(UpdateDocumentError::DocumentNotFound)?;
         let (rows, _) = result.page()?;
         let newest = (rows.first())
             .map(|(_, event)| postcard::from_bytes::<MetadataEventRecord>(event))
             .transpose()
             .map_err(ConversionError::from)?;
+        let stored = (self.stored.as_ref()).ok_or(UpdateDocumentError::DocumentNotFound)?;
         let known = newest.filter(|event| event.record.freshness() >= stored.freshness());
-        let public = known.map_or(stored.public, |event| event.record.public);
-        self.open_window(stored, public)
+        let public = known
+            .as_ref()
+            .map_or(stored.public, |event| event.record.public);
+        let base = self.config.expected_revision;
+        // Until the change that opens the document is built, the graph shows the content before it.
+        // Only a change that names it as its base was planned on its graph.
+        let opening =
+            known.filter(|event| public && !stored.public && base != Some(event.event_id));
+        if let Some(opening) = opening {
+            let expected = opening.event_id;
+            return Err(UpdateDocumentError::GraphPending { expected });
+        }
+        self.open_window(public)
     }
 
-    /// Prepares the event on `stored` and reads the checkpoint that opens its history window.
-    fn open_window(&mut self, stored: MetadataRegistryRecord, public: bool) -> CommitTurn {
-        let record = self.updated_record(stored.clone(), public);
-        self.stored = Some(stored);
+    /// Prepares the event and reads the checkpoint that opens the document's history window.
+    fn open_window(&mut self, public: bool) -> CommitTurn {
+        let stored = (self.stored.as_ref()).ok_or(UpdateDocumentError::DocumentNotFound)?;
+        let mut record = self.updated_record(stored.clone());
+        record.public = public;
         self.update_event = Some(self.update_event_record(&record)?);
         self.fenced = self.fenced_buckets(&record);
         self.stage = CommitStage::Window;
@@ -1054,17 +1061,23 @@ impl UpdateCommitOperation {
             self.history_budget(&values, next_start_after.as_ref())?;
         // Size keys end in the event id, so the last one is the newest event after the create.
         let create = self.accepted_create.as_ref().map(|create| create.event_id);
-        let current = values
+        let logged = values
             .last()
             .and_then(|(key, _)| key.get(16..32))
             .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
             .map(Ulid::from_bytes)
             .or(create)
             .unwrap_or(Ulid::nil());
+        // An entry can arrive before its event, and a change has to follow that one as well.
+        let current = (self.stored.as_ref()).map_or(logged, |row| logged.max(row.last_event_id));
         if let Some(expected) = self.config.expected_revision
             && expected != current
         {
             return Err(UpdateDocumentError::RevisionConflict { expected, current });
+        }
+        // What this holder does not have yet of a closed document, no change here can take back.
+        if current > logged && self.stored.as_ref().is_some_and(|row| !row.public) {
+            return Err(UpdateDocumentError::GraphPending { expected: current });
         }
         // A later event came since the change was planned, which then has to follow that one.
         if self.event_id <= current {

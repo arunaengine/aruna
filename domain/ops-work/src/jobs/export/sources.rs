@@ -9,6 +9,7 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::AuthorizationError;
 use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobEffect, JobReport, JobStops};
+use aruna_core::keyspaces::PATHS_INDEX_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::input::{
     ExportReportSource, ExportRoCrateSpec, ReasonCode,
@@ -17,7 +18,7 @@ use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::HashIndex;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
-use aruna_core::types::GroupId;
+use aruna_core::types::{GroupId, Key, Value};
 use ulid::Ulid;
 
 use super::resolve::{
@@ -26,7 +27,7 @@ use super::resolve::{
 };
 use super::{ExportEntity, ExportFailure, MAX_LOCAL_CANDIDATES, REMOTE_ATTEMPTS, SourceScope};
 use crate::jobs::import::{job_call, stops_of};
-use aruna_core::blob_paths::{MAX_HASH_ALIASES, ResolvePathsError, ResolvePathsOperation};
+use aruna_core::blob_paths::MAX_HASH_ALIASES;
 use aruna_core::request_policy::{PolicyRequestExtras, policy_request_with};
 use aruna_ops_data::blob::holders::{GetHoldersError, GetHoldersOperation};
 use aruna_ops_data::s3::object::head::{
@@ -45,41 +46,11 @@ use aruna_ops_identity::auth::permission_rules::{
 pub struct AliasState {
     policies: BTreeMap<GroupId, PolicyEvaluator>,
     rules: BTreeMap<GroupId, PermissionRules>,
-    paths: BTreeSet<(GroupId, String)>,
-    keys: BTreeSet<([u8; 32], String, Ulid)>,
-    cache: BTreeMap<[u8; 32], Vec<HashIndex>>,
     resolved: BTreeMap<[u8; 32], (Vec<ExportCandidate>, bool)>,
     authorized: BTreeMap<(GroupId, String), bool>,
 }
 
 impl AliasState {
-    /// The state a resumed export starts from: the aliases its candidates already use.
-    pub(super) fn of(entities: &[ExportEntity]) -> Self {
-        let mut state = Self::default();
-        let candidates = entities.iter().flat_map(|entity| &entity.candidates);
-        for candidate in candidates.filter(|it| it.report_source == ExportReportSource::Hash) {
-            let CandidateSource::Local {
-                group_id,
-                permission_path,
-                ..
-            } = &candidate.source
-            else {
-                continue;
-            };
-            state.paths.insert((*group_id, permission_path.clone()));
-            if let (Some(hash), Some(version)) =
-                (candidate.expected_blake3, candidate.resolved_version)
-            {
-                state.keys.insert((hash, permission_path.clone(), version));
-            }
-        }
-        state
-    }
-
-    pub(super) fn over_limit(&self) -> bool {
-        self.paths.len() > MAX_HASH_ALIASES || self.keys.len() > MAX_HASH_ALIASES
-    }
-
     fn missing_policies(&self, groups: impl IntoIterator<Item = GroupId>) -> BTreeSet<GroupId> {
         (groups.into_iter())
             .filter(|group_id| !self.policies.contains_key(group_id))
@@ -134,66 +105,6 @@ pub(super) fn export_failure(error: ResolveError) -> ExportFailure {
         ResolveError::Retryable(message) => ExportFailure::Retryable(message),
         ResolveError::Permanent(message) => ExportFailure::Permanent(message),
     }
-}
-
-pub(super) fn cache_aliases(
-    alias_cache: &mut BTreeMap<[u8; 32], Vec<HashIndex>>,
-    hash: [u8; 32],
-    aliases: Vec<HashIndex>,
-) -> Result<(), ExportFailure> {
-    if aliases.len() > MAX_HASH_ALIASES {
-        return Err(ExportFailure::Retryable(
-            "hash alias limit exceeded".to_string(),
-        ));
-    }
-    let cached = alias_cache
-        .values()
-        .try_fold(0usize, |total, aliases| {
-            total.checked_add(aliases.len().max(1))
-        })
-        .ok_or_else(|| ExportFailure::Retryable("export alias limit exceeded".to_string()))?;
-    let cost = aliases.len().max(1);
-    if cached
-        .checked_add(cost)
-        .is_none_or(|total| total > MAX_HASH_ALIASES)
-    {
-        return Err(ExportFailure::Retryable(
-            "export alias limit exceeded".to_string(),
-        ));
-    }
-    alias_cache.insert(hash, aliases);
-    Ok(())
-}
-
-pub(super) fn collect_aliases(
-    aliases: &[HashIndex],
-    realm_id: RealmId,
-    seen: &mut BTreeSet<(GroupId, String)>,
-    alias_keys: &mut BTreeSet<([u8; 32], String, Ulid)>,
-) -> Result<BTreeMap<(GroupId, String), Vec<HashIndex>>, ExportFailure> {
-    if aliases.len() > MAX_HASH_ALIASES {
-        return Err(ExportFailure::Retryable(
-            "hash alias limit exceeded".to_string(),
-        ));
-    }
-    let mut distinct = BTreeMap::new();
-    for alias in aliases.iter().filter(|alias| alias.realm_id == realm_id) {
-        let key = (alias.group_id, alias.permission_path());
-        if !alias_keys.insert((alias.blake3_hash, key.1.clone(), alias.version_id)) {
-            continue;
-        }
-        distinct
-            .entry(key.clone())
-            .or_insert_with(Vec::new)
-            .push(alias.clone());
-        seen.insert(key);
-    }
-    if seen.len() > MAX_HASH_ALIASES || alias_keys.len() > MAX_HASH_ALIASES {
-        return Err(ExportFailure::Retryable(
-            "export alias limit exceeded".to_string(),
-        ));
-    }
-    Ok(distinct)
 }
 
 pub(super) fn merge_candidates(
@@ -663,6 +574,8 @@ pub struct HashCandidatesOperation {
     denied: bool,
     aliases: AliasState,
     distinct: BTreeMap<(GroupId, String), Vec<HashIndex>>,
+    /// Where the places of the content go on after the page in work.
+    after: Option<Key>,
     rule_groups: VecDeque<GroupId>,
     queue: VecDeque<HashIndex>,
     resolved: Vec<ExportCandidate>,
@@ -689,21 +602,15 @@ impl Operation for HashCandidatesOperation {
         if self.aliases.resolved.contains_key(&self.hash) {
             return self.use_resolved();
         }
-        if self.aliases.cache.contains_key(&self.hash) {
-            return self.plan_aliases();
-        }
-        Ok(Next::Call(IoCall::child(ResolvePathsOperation::new(
-            self.hash,
-        ))))
+        self.read_places(None)
     }
 
     fn next(&mut self, result: IoResult) -> HashTurn {
         match std::mem::replace(&mut self.step, HashStep::Alias) {
             HashStep::Paths => {
-                let aliases = (result.child::<Vec<HashIndex>, ResolvePathsError>()?)
-                    .map_err(|error| ExportFailure::Retryable(error.to_string()))?;
-                cache_aliases(&mut self.aliases.cache, self.hash, aliases)?;
-                self.plan_aliases()
+                let (rows, after) = result.page()?;
+                self.after = after;
+                self.plan_aliases(rows)
             }
             HashStep::Rules(group_id) => {
                 let rules = match result.child::<PermissionRules, AuthorizationError>()? {
@@ -760,6 +667,7 @@ impl HashCandidatesOperation {
             denied: false,
             aliases,
             distinct: BTreeMap::new(),
+            after: None,
             rule_groups: VecDeque::new(),
             queue: VecDeque::new(),
             resolved: Vec::new(),
@@ -781,11 +689,31 @@ impl HashCandidatesOperation {
         })
     }
 
-    fn plan_aliases(&mut self) -> HashTurn {
+    /// Reads the next places of the content. One page is held at a time, so neither the files of
+    /// an export nor the copies of one content need a limit here.
+    fn read_places(&mut self, after: Option<Key>) -> HashTurn {
+        let prefix = HashIndex::hash_prefix(&self.hash)
+            .map_err(|error| ExportFailure::Retryable(error.to_string()))?;
+        self.step = HashStep::Paths;
+        Ok(Next::Call(IoCall::Page {
+            space: PATHS_INDEX_KEYSPACE,
+            prefix: prefix.into(),
+            after,
+            limit: MAX_HASH_ALIASES,
+        }))
+    }
+
+    fn plan_aliases(&mut self, rows: Vec<(Key, Value)>) -> HashTurn {
         let realm_id = self.realm_id();
-        let state = &mut self.aliases;
-        let aliases = state.cache.get(&self.hash).ok_or_else(lost_cache)?;
-        self.distinct = collect_aliases(aliases, realm_id, &mut state.paths, &mut state.keys)?;
+        self.aliases.authorized.clear();
+        for (key, _) in rows {
+            let alias = HashIndex::from_bytes(&key)
+                .map_err(|error| ExportFailure::Retryable(error.to_string()))?;
+            if alias.realm_id == realm_id {
+                let key = (alias.group_id, alias.permission_path());
+                self.distinct.entry(key).or_default().push(alias);
+            }
+        }
         let groups: BTreeSet<GroupId> = self.distinct.keys().map(|key| key.0).collect();
         self.rule_groups = (groups.into_iter())
             .filter(|group_id| !self.aliases.rules.contains_key(group_id))
@@ -846,6 +774,10 @@ impl HashCandidatesOperation {
     }
 
     fn next_alias(&mut self) -> HashTurn {
+        if self.resolved.len() >= MAX_LOCAL_CANDIDATES {
+            self.queue.clear();
+            self.after = None;
+        }
         while let Some(alias) = self.queue.pop_front() {
             let key = (alias.group_id, alias.permission_path());
             let Some(allowed) = self.aliases.authorized.get(&key) else {
@@ -861,6 +793,9 @@ impl HashCandidatesOperation {
             let resolve = ResolveLocalOperation::new(auth, LocalSource::Alias(alias));
             self.step = HashStep::Alias;
             return Ok(Next::Call(IoCall::child(resolve)));
+        }
+        if let Some(after) = self.after.take() {
+            return self.read_places(Some(after));
         }
         let found = (std::mem::take(&mut self.resolved), self.alias_denied);
         self.aliases.resolved.insert(self.hash, found);

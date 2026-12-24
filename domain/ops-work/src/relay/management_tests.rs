@@ -26,6 +26,7 @@ fn call(method: MemberMethod, route: &'static str, targets: &[&str]) -> Manageme
         headers: vec![("authorization".to_string(), b"Bearer token".to_vec())],
         body: Bytes::from_static(b"sent"),
         targets: targets.iter().map(|target| target.to_string()).collect(),
+        named: targets.len(),
     })
 }
 
@@ -200,6 +201,35 @@ fn promotion_fits_relay() {
     let margin = Duration::from_secs(5);
     let budget = aruna_ops_identity::realm::promote_node::CALL_BUDGET;
     assert!(budget + margin <= RELAY_TIMEOUT);
+}
+
+#[test]
+fn session_asks_all() {
+    // One management node holds the row, and a recent failure may have moved it to the end.
+    let targets = ["http://a", "http://b", "http://c", "http://d"];
+    let ended = "/access/sessions/{session_id}";
+    let mut relay = call(MemberMethod::Delete, ended, &targets);
+    sent(relay.first());
+    let asked = [(); 3].map(|()| sent(relay.next(reply_of(404))).url);
+    assert!(asked[2].starts_with("http://d/"), "{asked:?}");
+
+    // A node that was not reached may hold the row, so the others cannot say it is gone.
+    let mut relay = call(MemberMethod::Delete, ended, &targets[..2]);
+    sent(relay.first());
+    sent(relay.next(reply_of(404)));
+    let outcome = done(relay.next(answered(MemberAnswer::Silent)));
+    assert_eq!(outcome.end, RelayEnd::NoNode);
+
+    // Nor can they while the realm names a node without an address. Other routes answer.
+    let device = "/access/users/me/devices/{id}";
+    for (route, unsure) in [(ended, true), (device, false)] {
+        let mut relay = call(MemberMethod::Delete, route, &targets[..1]);
+        relay.call.named = 2;
+        sent(relay.first());
+        let answer = relay.next(reply_of(404));
+        let silent = matches!(&answer, Ok(Next::Done(outcome)) if outcome.end == RelayEnd::NoNode);
+        assert_eq!((silent, is_read(answer)), (unsure, !unsure), "{route}");
+    }
 }
 
 #[test]

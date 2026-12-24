@@ -22,6 +22,7 @@ use aruna_core::structs::storage::replication_queue::{ReplicateScopeInput, Repli
 use aruna_core::structs::sync_relationship::{
     ReferenceHandling, SyncMode, SyncRelationship, SyncState, SyncStatusSnapshot,
 };
+use aruna_ops_data::distribution::routing::bound_view;
 use aruna_ops_data::replication::mirror_repair::kick::KickRepairOperation;
 use aruna_ops_data::replication::mirror_repair::record::MirrorRecordOperation;
 use aruna_ops_data::replication::mirror_repair::remove::RemoveMirrorOperation;
@@ -291,6 +292,8 @@ node checks WRITE on the target bucket before it accepts its half of the relatio
 **Limits**
 - Source and target must differ.
 - Bucket names must be non-empty and free of `/`, and workspace buckets are refused.
+- A bucket stored on several nodes is refused as source and as target. A distributed bucket with
+  one member node is refused as target only.
 - A prefix, when given, must be a confined relative path.
 - A create that reaches the target more than 10 s after this node gave up on it can store the
   target's mirror again after the rollback removed it. That mirror receives no data."#,
@@ -357,8 +360,9 @@ node checks WRITE on the target bucket before it accepts its half of the relatio
             )
         ),
         (status = 404, description = "The source bucket is unknown to this node, or the target node does not know the target bucket", body = ErrorResponse),
-        (status = 409, description = "An enabled relationship with the same source, target and mode already exists", body = ErrorResponse),
-        (status = 502, description = "The target node could not be reached to store its mirror; nothing was created, a partial mirror is repaired in the background, and the caller may retry", body = ErrorResponse)
+        (status = 409, description = "An enabled relationship with the same source, target and mode already exists, or the source or target bucket is stored on several nodes", body = ErrorResponse),
+        (status = 502, description = "The target node could not be reached to store its mirror; nothing was created, a partial mirror is repaired in the background, and the caller may retry", body = ErrorResponse),
+        (status = 503, description = "This node has no readable record of the members of the source bucket yet; the caller may retry", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -405,6 +409,12 @@ pub async fn create_sync(
         Permission::READ,
     )
     .await?;
+    if let Some(binding) = &source_info.distribution {
+        let view = drive(bound_view(binding), state.get_ctx().as_ref()).await?;
+        if !view.snapshot().sole_member(binding.member_id) {
+            return Err(SyncRelationshipError::Distributed.into());
+        }
+    }
     let plaintext = match request.plaintext {
         true => plaintext_holder(&state, &request.source.bucket, auth.user_id).await?,
         false => false,
@@ -646,7 +656,10 @@ creator may read a relationship, so one created by somebody else is refused rath
 - `pending_jobs` and `oldest_lag_ms` come from this node's own replication queue: the jobs still
   queued for this relationship, and the age in milliseconds of the oldest of them.
 - `pending_jobs` reaching zero with no `last_error` is how a caller sees an accepted run finish; the
-  counters advance only as replication reports back, so they lag the objects already written."#,
+  counters advance only as replication reports back, so they lag the objects already written.
+- A linked file whose source gives no ETag, date or checksum to verify it with is not copied. A run
+  that left such files out still ends, and `last_error` then says how many, until the next run or
+  copied object succeeds."#,
     params(("id" = String, Path, description = "Relationship id as a 26-character ULID, as returned when the relationship was created")),
     responses(
         (
@@ -790,6 +803,7 @@ creator may change a relationship, and READ on the source bucket is checked as w
         (status = 400, description = "Malformed body, the path segment is not a valid relationship ULID, or the relationship is in reference mode and the request asked for anything other than preserve", body = ErrorResponse),
         (status = 403, description = "Token from another realm or path-restricted, the relationship was created by another user, or no READ on the source bucket", body = ErrorResponse),
         (status = 404, description = "This node holds no source-side relationship with that id, or the source bucket has gone", body = ErrorResponse),
+        (status = 409, description = "The target bucket is stored on several nodes and takes no sync; the relationship can only be deleted", body = ErrorResponse),
         (status = 500, description = "The change could not be stored, or a resume stored the new state but failed to queue its catch-up backfill; that backfill is then queued with the run endpoint", body = ErrorResponse),
         (status = 502, description = "The target node could not be reached to update its mirror; the stored handling is unchanged and the caller may retry", body = ErrorResponse)
     ),
@@ -1140,6 +1154,9 @@ async fn create_mirror(
             PolicyRequestExtras::operation("s3.PutBucketReplication"),
         )
         .await?;
+        if bucket_info.distribution.is_some() {
+            return Err(SyncRelationshipError::Distributed.into());
+        }
         return store_relationship(state, relationship, SyncRelationshipDirection::Incoming)
             .await
             .map(|_| ());
@@ -1228,6 +1245,7 @@ fn map_mirror_error(error: MetadataError) -> ServerError {
         "access_denied" => ServerError::Forbidden,
         "not_found" => ServerError::NotFound,
         "invalid_relationship" => ServerError::BadRequest,
+        "distributed_bucket" => SyncRelationshipError::Distributed.into(),
         _ => ServerError::BadGatewayReason(format!("the target did not store the mirror: {error}")),
     }
 }

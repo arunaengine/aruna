@@ -11,8 +11,8 @@ use crate::job_service::{cancel_job_routed, list_owned_jobs, read_job_routed};
 use crate::jobs::family_report;
 use crate::routes::storage::writes::WriteObjectInput;
 use aruna_core::compute::runtimes::{
-    QUICK_RUNTIMES, QuickRuntime, SESSION_RUNTIMES, SESSION_TAG, SESSION_TAG_NOTEBOOK,
-    SessionRuntime, quick_runtime,
+    QUICK_RUNTIMES, QuickRuntime, SCRIPTS_FOLDER, SESSION_RUNTIMES, SESSION_TAG,
+    SESSION_TAG_NOTEBOOK, SessionRuntime, quick_runtime,
 };
 use aruna_core::compute::session::{EndReason, SessionAnswer, SessionRequest};
 use aruna_core::structs::execution::job::input::JobPayload;
@@ -1085,7 +1085,7 @@ fn build_script(input: RunScriptInput, run_id: &str) -> Result<ScriptPlan, CallT
              or deno runtime",
         ));
     }
-    let prefix = format!(".aruna/scripts/{run_id}");
+    let prefix = format!("{SCRIPTS_FOLDER}{run_id}");
     let script_key = format!("{prefix}/{}", runtime.file);
     let script_path = format!("{WORKDIR}/{}", runtime.file);
     let mut script_text = input.script;

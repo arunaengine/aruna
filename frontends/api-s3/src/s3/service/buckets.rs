@@ -4,9 +4,10 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::ArunaS3Service;
+use super::bucket::bound_refusal;
 use super::view::InputView;
 use crate::s3::cors::{map_bucket_cors, parse_bucket_cors};
-use crate::s3::error::IntoS3Error;
+use crate::s3::error::{IntoS3Error, guard_error};
 use aruna_core::bucket_read::GetBucketOperation;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
@@ -16,6 +17,7 @@ use aruna_core::structs::storage::replication::ArunaArn;
 use aruna_core::structs::sync_relationship::{
     SyncMode, SyncRelationship, SyncState, SyncStatusSnapshot,
 };
+use aruna_ops_data::distribution::routing::bound_view;
 use aruna_ops_data::replication::mirror_repair::kick::KickRepairOperation;
 use aruna_ops_data::replication::mirror_repair::record::MirrorRecordOperation;
 use aruna_ops_data::replication::sync_relationship::SyncRelationshipDirection;
@@ -308,6 +310,14 @@ pub(super) async fn put_bucket_replication(
             error!(error = "Missing policy context");
             s3_error!(InternalError, "Missing policy context")
         })?;
+    let info = req.extensions.get::<BucketInfo>();
+    if let Some(binding) = info.and_then(|info| info.distribution.as_ref()) {
+        let view = drive(bound_view(binding), &adapter.state).await;
+        let view = view.map_err(|error| guard_error(&error))?;
+        if !view.snapshot().sole_member(binding.member_id) {
+            return Err(bound_refusal());
+        }
+    }
     let bucket = req.input.bucket;
     let targets =
         adapter.parse_replication_targets(&bucket, &req.input.replication_configuration)?;

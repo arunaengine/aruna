@@ -19,9 +19,9 @@ use serde_json::{Value, json};
 use ulid::Ulid;
 
 use super::import::{
-    GitInput, ObjectFilesOperation, ObjectsInput, WIR_ENTRY, catalog_tools, check_git,
-    checked_files, git_fetch_answer, git_fetch_call, git_source_files, infer_entrypoint,
-    lowering_report, support_report,
+    GitInput, ObjectFilesOperation, ObjectsInput, StepPlaces, WIR_ENTRY, catalog_tools, check_git,
+    checked_files, composed_graph, git_fetch_answer, git_fetch_call, git_source_files,
+    infer_entrypoint, lowering_report, place_steps, step_places, support_report,
 };
 use super::versions::{GetVersionOperation, VersionView};
 use super::{
@@ -349,7 +349,7 @@ enum DraftStage {
     Git(Option<String>),
     Objects,
     Check(WorkflowSource, String),
-    Inspect,
+    Inspect(StepPlaces),
 }
 
 impl Operation for ValidateDraftOperation {
@@ -423,7 +423,7 @@ impl Operation for ValidateDraftOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<DraftReport>, CatalogError> {
-        match std::mem::replace(&mut self.stage, DraftStage::Inspect) {
+        match std::mem::replace(&mut self.stage, DraftStage::Access) {
             DraftStage::Access => {
                 let group_id = self.draft.group_id.ok_or(IoError::Unfinished)?;
                 let access = access_answer(result)?
@@ -456,10 +456,7 @@ impl Operation for ValidateDraftOperation {
                 };
                 Ok(Next::Done(DraftReport {
                     check: lowering_report(&lowering),
-                    graph: Some(GraphView {
-                        graph: lowering.graph,
-                        complete: true,
-                    }),
+                    graph: Some(composed_graph(lowering.graph)),
                     wir: lowering.wir_json,
                     schema: None,
                 }))
@@ -476,12 +473,17 @@ impl Operation for ValidateDraftOperation {
                 self.check_files(files, entrypoint)
             }
             DraftStage::Check(source, entrypoint) => {
-                match preflight_answer(result)? {
+                let places = match preflight_answer(result)? {
                     Ok(PreflightResult::Check {
                         runnable,
                         report_json,
                         ..
-                    }) => self.report.check = support_report(runnable, &report_json),
+                    }) => {
+                        self.report.check = support_report(runnable, &report_json);
+                        let files = source.files.iter();
+                        let files: Vec<&str> = files.map(|file| file.path.as_str()).collect();
+                        step_places(&report_json, &files, &entrypoint)
+                    }
                     Ok(_) => return Err(super::unexpected("PreflightResult::Check")),
                     Err(WorkflowError::Refused(refusal)) => {
                         let found = diagnostic(Severity::Error, refusal.to_string());
@@ -494,17 +496,21 @@ impl Operation for ValidateDraftOperation {
                         }));
                     }
                     Err(error) => return Err(CatalogError::Coordinator(error)),
-                }
-                self.stage = DraftStage::Inspect;
+                };
+                self.stage = DraftStage::Inspect(places);
                 Ok(Next::Call(preflight_call(PreflightKind::Inspect {
                     source,
                     language: self.draft.language.contract(),
                     entrypoint,
                 })?))
             }
-            DraftStage::Inspect => {
+            DraftStage::Inspect(places) => {
                 match preflight_answer(result)? {
-                    Ok(PreflightResult::Inspect { form_json, graph }) => {
+                    Ok(PreflightResult::Inspect {
+                        form_json,
+                        mut graph,
+                    }) => {
+                        place_steps(&mut graph, &places);
                         self.report.graph = Some(GraphView {
                             graph,
                             complete: false,
@@ -552,8 +558,8 @@ impl ValidateDraftOperation {
     }
 
     fn lower(&mut self, tools: &[ToolRecord]) -> Result<Next<DraftReport>, CatalogError> {
-        let (catalog_tools, tool_files) = catalog_tools(tools)?;
         let uwe_yaml = self.draft.uwe_yaml.clone().unwrap_or_default();
+        let (catalog_tools, tool_files) = catalog_tools(tools, &uwe_yaml)?;
         self.stage = DraftStage::Lower;
         Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
             uwe_yaml,

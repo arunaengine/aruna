@@ -391,6 +391,7 @@ async fn keeps_shared_copies() {
         version_id: Ulid::from_parts(10, 1),
         version: "p1".to_string(),
         has_blob: context.blob_handle.is_some(),
+        purged: false,
     });
     assert!(drive(release, &context).await.unwrap());
     let row = read(

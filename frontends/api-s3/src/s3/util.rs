@@ -100,11 +100,14 @@ pub(crate) fn parse_checksum_hint(
         .as_ref()
         .map(parse_checksum_algorithm)
         .transpose()?;
-    let checksum_type = input
-        .checksum_type
-        .as_ref()
-        .map(parse_checksum_type)
-        .unwrap_or(MultipartChecksumType::FullObject);
+    let checksum_type = match (&input.checksum_type, algorithm) {
+        (Some(checksum_type), _) => parse_checksum_type(checksum_type),
+        // S3 checks an upload in parts by SHA only as a composite of its parts.
+        (None, Some(ChecksumAlgorithm::Sha1 | ChecksumAlgorithm::Sha256)) => {
+            MultipartChecksumType::Composite
+        }
+        (None, _) => MultipartChecksumType::FullObject,
+    };
 
     Ok(
         (algorithm.is_some() || input.checksum_type.is_some()).then_some(MultipartChecksumHint {
@@ -297,8 +300,8 @@ pub(crate) fn map_checksum_algorithm(algorithm: ChecksumAlgorithm) -> Option<S3C
 mod tests {
     use super::{
         S3ChecksumAlgorithm, anonymous_read_allowed, bucket_name_reason, checksum_response_hashes,
-        declared_trailer_algorithm, operation_permission, parse_copy_source, parse_part_number,
-        parse_source_range, validate_object_key,
+        declared_trailer_algorithm, operation_permission, parse_checksum_hint, parse_copy_source,
+        parse_part_number, parse_source_range, validate_object_key,
     };
     use crate::s3::auth::Action;
     use crate::s3::checksum::parse_upload_checksum;
@@ -307,9 +310,36 @@ mod tests {
     use aruna_core::structs::storage::object_read::ObjectRangeRequest;
     use http::HeaderMap;
     use s3s::S3ErrorCode;
-    use s3s::dto::CopySource;
+    use s3s::dto::{ChecksumType, CopySource, CreateMultipartUploadInput};
     use std::collections::HashMap;
     use ulid::Ulid;
+
+    #[test]
+    fn sha_defaults_composite() {
+        // S3 offers no full-object SHA for an upload in parts, so a client that names none
+        // must not be taken to ask for one.
+        let hinted = |algorithm, checksum_type| {
+            let input = CreateMultipartUploadInput {
+                checksum_algorithm: Some(S3ChecksumAlgorithm::from_static(algorithm)),
+                checksum_type,
+                ..Default::default()
+            };
+            parse_checksum_hint(&input).unwrap().unwrap().checksum_type
+        };
+        for (algorithm, expected) in [
+            ("SHA1", MultipartChecksumType::Composite),
+            ("SHA256", MultipartChecksumType::Composite),
+            ("CRC32", MultipartChecksumType::FullObject),
+            ("CRC64NVME", MultipartChecksumType::FullObject),
+        ] {
+            assert_eq!(hinted(algorithm, None), expected, "{algorithm}");
+        }
+        let full = ChecksumType::from_static(ChecksumType::FULL_OBJECT);
+        assert_eq!(
+            hinted("SHA256", Some(full)),
+            MultipartChecksumType::FullObject
+        );
+    }
 
     #[test]
     fn accepts_untrailered_streaming() {

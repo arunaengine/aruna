@@ -171,6 +171,221 @@ mod coverage {
         }
     }
 
+    #[test]
+    fn marker_keeps_key() {
+        // A key of a file may look like a sealed marker, but only a marker comes without an id.
+        let key = "~_workspace_export_2026_12_24_unprocessed_measurements_backup".to_string();
+        assert!(is_sealed(&key));
+        let marker = (Some(key), Some(Ulid::from_bytes([1; 16])));
+        let opened = open_marker(marker.0.clone(), marker.1);
+        assert_eq!(opened.ok(), Some(marker));
+    }
+
+    #[tokio::test]
+    async fn hides_denied_keys() {
+        // Keys below a denied folder are neither counted nor named by a marker, and the pages
+        // still pass over more of them than one page reads.
+        use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, UPLOAD_KEYSPACE};
+        use aruna_core::structs::identity::auth::PathRestriction;
+        use aruna_core::structs::storage::blob::{
+            BackendRef, BlobHeadKey, BlobVersion, CurrentVersionPointer, VersionKey,
+        };
+        use aruna_core::structs::storage::multipart::{MultipartUpload, MultipartUploadStatus};
+
+        let node = node_state().await;
+        let user_id = node.owner.user_id;
+        let hidden = (0..=MAX_PREFLIGHT_LIMIT).map(|index| format!("secret/{index:04}"));
+        let shown = ["a.txt", "z.txt"].map(str::to_string);
+        let mut writes = Vec::new();
+        for (index, key) in shown.into_iter().chain(hidden).enumerate() {
+            let id = Ulid::from_parts(1, index as u128);
+            let version_key = VersionKey::new(BUCKET, key.clone(), id).to_bytes().unwrap();
+            let version = BlobVersion::deleted(SystemTime::UNIX_EPOCH, user_id);
+            let head_key = BlobHeadKey::new(BUCKET, key.clone()).to_bytes().unwrap();
+            let head = CurrentVersionPointer::new(id).to_bytes().unwrap();
+            let upload = MultipartUpload {
+                upload_id: id,
+                backend: BackendRef::node_default(),
+                storage_class: None,
+                bucket: BUCKET.to_string(),
+                key,
+                group_id: node.group_id,
+                created_by: user_id,
+                created_at: SystemTime::UNIX_EPOCH,
+                status: MultipartUploadStatus::Open,
+                checksum_hint: None,
+                metadata: Default::default(),
+                placement_policies: Vec::new(),
+                subject_generation: 0,
+                completing_since_ms: None,
+                backend_upload: None,
+                encryption: None,
+            };
+            for (space, key, value) in [
+                (
+                    BLOB_VERSIONS_KEYSPACE,
+                    version_key,
+                    version.to_bytes().unwrap(),
+                ),
+                (BLOB_HEAD_KEYSPACE, head_key, head),
+                (
+                    UPLOAD_KEYSPACE,
+                    id.to_bytes().to_vec(),
+                    upload.to_bytes().unwrap(),
+                ),
+            ] {
+                writes.push((space, key.into(), value.into()));
+            }
+        }
+        let write = StorageEffect::BatchWrite {
+            writes,
+            txn_id: None,
+        };
+        let storage = &node.state.get_ctx().storage_handle;
+        let event = storage.send_storage_effect(write).await;
+        assert!(matches!(
+            event,
+            Event::Storage(StorageEvent::BatchWriteResult { .. })
+        ));
+
+        let (realm_id, node_id) = (node.state.get_realm_id(), node.state.get_node_id());
+        let path = bucket_permission_path(realm_id, node.group_id, node_id, BUCKET);
+        let rule = |pattern: String, permission| PathRestriction {
+            pattern,
+            permission,
+        };
+        let mut member = node.owner.clone();
+        member.path_restrictions = Some(vec![
+            rule(path.clone(), Permission::READ),
+            rule(format!("{path}/**"), Permission::READ),
+            rule(format!("{path}/secret/**"), Permission::DENY),
+        ]);
+        let mut request = DeletionPreflightRequest {
+            scope: PurgeScopeRequest::Bucket {
+                bucket: BUCKET.to_string(),
+            },
+            limit: Some(1),
+            version_key_marker: None,
+            version_id_marker: None,
+            multipart_key_marker: None,
+            multipart_upload_marker: None,
+        };
+        let (mut versions, mut uploads) = ((0, true), (0, true));
+        while versions.1 || uploads.1 {
+            let (_, Json(page)) = deletion_preflight(
+                State(node.state.clone()),
+                RealmAuth(member.clone()),
+                Extension(None),
+                JsonBody(request.clone()),
+            )
+            .await
+            .unwrap();
+            let next = page.truncation;
+            for name in [&next.next_version_key, &next.next_multipart_key] {
+                assert!(
+                    !name.as_ref().is_some_and(|name| name.contains("secret")),
+                    "a marker names {name:?}"
+                );
+            }
+            if versions.1 {
+                versions = (
+                    versions.0 + page.counts.delete_markers,
+                    next.versions_truncated,
+                );
+            }
+            if uploads.1 {
+                uploads = (
+                    uploads.0 + page.counts.open_multipart_uploads,
+                    next.multipart_uploads_truncated,
+                );
+            }
+            request.version_key_marker = next.next_version_key;
+            request.version_id_marker = next.next_version_marker;
+            request.multipart_key_marker = next.next_multipart_key;
+            request.multipart_upload_marker = next.next_multipart_marker;
+        }
+        assert_eq!((versions.0, uploads.0), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn hides_link_targets() {
+        // A link to a target the caller may not read is neither counted nor named by a marker,
+        // here as the last of the versions one call reads.
+        use crate::tests::distributed::{hidden_link, write, write_link};
+        use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE};
+        use aruna_core::structs::storage::blob::{
+            BlobHeadKey, BlobVersion, CurrentVersionPointer, VersionKey,
+        };
+        let node = node_state().await;
+        let markers = (2..MAX_PREFLIGHT_LIMIT).map(|index| format!("a/{index:04}"));
+        for key in markers.chain(["c.txt".to_string()]) {
+            let id = Ulid::generate();
+            let version = BlobVersion::deleted(SystemTime::UNIX_EPOCH, node.owner.user_id);
+            let at = VersionKey::new(BUCKET, key.clone(), id).to_bytes().unwrap();
+            let version = version.to_bytes().unwrap();
+            write(&node.state, BLOB_VERSIONS_KEYSPACE, at, version).await;
+            let at = BlobHeadKey::new(BUCKET, key).to_bytes().unwrap();
+            let head = CurrentVersionPointer::new(id).to_bytes().unwrap();
+            write(&node.state, BLOB_HEAD_KEYSPACE, at, head).await;
+        }
+        write_link(&node, "a/open", node.group_id).await;
+        hidden_link(&node, "b.txt").await;
+
+        let (mut counted, mut named) = ((0, 0), Vec::new());
+        let mut marker = (None, None);
+        loop {
+            let request = DeletionPreflightRequest {
+                scope: PurgeScopeRequest::Bucket {
+                    bucket: BUCKET.to_string(),
+                },
+                limit: None,
+                version_key_marker: marker.0.take(),
+                version_id_marker: marker.1.take(),
+                multipart_key_marker: None,
+                multipart_upload_marker: None,
+            };
+            let (_, Json(page)) = deletion_preflight(
+                State(node.state.clone()),
+                RealmAuth(node.owner.clone()),
+                Extension(None),
+                JsonBody(request),
+            )
+            .await
+            .unwrap();
+            counted.0 += page.counts.current_heads;
+            counted.1 += page.counts.delete_markers;
+            let next = page.truncation;
+            marker = (next.next_version_key, next.next_version_marker);
+            named.extend(marker.0.clone());
+            if !next.versions_truncated {
+                break;
+            }
+        }
+        let link_named = named.iter().any(|key| key == "b.txt");
+        let read = (counted, named.len(), link_named);
+        assert_eq!(read, ((1, MAX_PREFLIGHT_LIMIT as u64 - 1), 1, false));
+
+        // The preview of the same deletion does not list it either.
+        for (filter, listed) in [("a/open", 1), ("b.txt", 0)] {
+            let request = DeleteImpactRequest {
+                kind: "bucket".to_string(),
+                key: String::new(),
+                limit: None,
+                after: None,
+                filter: Some(filter.to_string()),
+            };
+            let Json(page) = delete_preview(
+                State(node.state.clone()),
+                RealmAuth(node.owner.clone()),
+                axum::extract::Path(BUCKET.to_string()),
+                JsonBody(request),
+            )
+            .await
+            .unwrap();
+            assert_eq!(page.items.len(), listed, "{filter}");
+        }
+    }
+
     /// An ordinary bucket's references are not evaluated; a distributed bucket asks the set's
     /// postings on the metadata nodes.
     #[tokio::test]

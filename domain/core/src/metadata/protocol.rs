@@ -872,6 +872,10 @@ pub enum MetadataTransportMessage {
     RecordRead {
         result: Result<Option<Box<MetadataRegistryRecord>>, MetadataReadError>,
     },
+    /// The faults for which a holder refused the crate of a forwarded create or update.
+    ForwardedValidation {
+        violations: Vec<super::MetadataValidationViolation>,
+    },
 }
 
 /// PKCS8 PEM of the realm signing key; Debug never prints it.
@@ -1012,6 +1016,8 @@ pub enum MetadataReadError {
     Unavailable,
     /// Even the smallest page of the answer is larger than the asked byte bound.
     TooLarge,
+    /// The store refuses the query itself, such as one over a limit, so no node answers it.
+    Refused,
 }
 
 /// A runner failure is no verdict about the request, so the peer may ask again.
@@ -1021,11 +1027,13 @@ impl From<crate::calls::IoError> for MetadataReadError {
     }
 }
 
-/// The read verdict of a failed graph effect: a missing graph is not found, all else unavailable.
+/// The read verdict of a failed graph effect: a missing graph is not found, invalid input is
+/// refused, all else is unavailable.
 pub fn metadata_read_error(error: MetadataError) -> MetadataReadError {
     match error {
         MetadataError::GraphNotFound => MetadataReadError::NotFound,
-        MetadataError::InvalidInput(_)
+        MetadataError::InvalidInput(_) => MetadataReadError::Refused,
+        MetadataError::TimedOut(_)
         | MetadataError::ChannelClosed
         | MetadataError::InvalidEffect
         | MetadataError::HandleMissing
@@ -1337,6 +1345,7 @@ pub fn transport_message_kind(message: &MetadataTransportMessage) -> &'static st
         MetadataTransportMessage::ForwardedProfileValidation { .. } => {
             "forwarded_profile_validation"
         }
+        MetadataTransportMessage::ForwardedValidation { .. } => "forwarded_validation",
         MetadataTransportMessage::ForwardValidationStatus { .. } => {
             "forward_profile_validation_status"
         }

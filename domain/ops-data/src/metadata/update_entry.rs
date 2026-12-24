@@ -5,12 +5,12 @@
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::{Effect, StorageEffect};
-use aruna_core::errors::StorageReadError;
+use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE,
+    DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::{
     MaterializationState, MaterializationStatusRecord, MetadataEffect, MetadataError,
@@ -20,7 +20,7 @@ use aruna_core::operation::{HoldScope, Operation};
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
     document_job_prefix, event_log_prefix, logged_event_reads, logged_event_value,
-    materialization_status_key, pending_projection_target,
+    materialization_status_key, metadata_document_key, pending_projection_target,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::Key;
@@ -32,7 +32,6 @@ use crate::metadata::profile::rules::stale_status;
 use crate::metadata::profile::validation::{
     MetadataProfilePreview, ProfileAssessOperation, submission_verdict,
 };
-use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::update_document::{UpdateDocumentError, UpdateDocumentOperation};
 use aruna_core::metadata::api::UpdateDocumentMutation;
 
@@ -70,8 +69,12 @@ impl Operation for UpdateEntryOperation {
             return self.first();
         }
         let updated = result.child::<MetadataRegistryRecord, UpdateDocumentError>()?;
-        // A caller that names its base retries on its own.
-        let waits = self.operation.config.expected_revision.is_none() && self.waits < GRAPH_WAITS;
+        // A caller that names its base retries on its own. A checkpoint runs within a build, which
+        // its wait would hold up; the next build checks the window again.
+        let config = &self.operation.config;
+        let waits = config.expected_revision.is_none()
+            && !matches!(config.mutation, UpdateDocumentMutation::Checkpoint)
+            && self.waits < GRAPH_WAITS;
         if waits && matches!(updated, Err(UpdateDocumentError::GraphPending { .. })) {
             let wait = FIRST_WAIT * 2u32.pow(self.waits);
             self.waits += 1;
@@ -145,13 +148,7 @@ impl Operation for HeldUpdateOperation {
             EntryStage::Validate => self.validated(result),
             EntryStage::Generation => self.generation_read(result),
             EntryStage::Update => self.updated(result),
-            EntryStage::Row => {
-                match result.child::<Option<MetadataRegistryRecord>, StorageReadError>()? {
-                    Ok(Some(row)) => self.cache(row),
-                    // The row is committed; the cache refills from storage.
-                    Ok(None) | Err(_) => self.done(),
-                }
-            }
+            EntryStage::Row => self.cache(result),
             EntryStage::Cache => {
                 // The row is committed; a cache that missed it refills from storage.
                 let _ = result.event();
@@ -242,21 +239,22 @@ impl HeldUpdateOperation {
 
     fn updated(&mut self, result: IoResult) -> EntryTurn {
         let updated = result.child::<MetadataRegistryRecord, UpdateDocumentError>()??;
-        self.updated = Some(updated.clone());
         if self.generation.is_none() {
-            return self.done();
+            return Ok(Next::Done(updated));
         }
-        if !updated.public {
-            return self.cache(updated);
-        }
+        let key = metadata_document_key(updated.document_id);
+        self.updated = Some(updated);
         self.stage = EntryStage::Row;
-        let read = DocumentRecordOperation::new(updated.document_id);
-        Ok(Next::Call(IoCall::child(read)))
+        Ok(Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, key)))
     }
 
-    fn cache(&mut self, row: MetadataRegistryRecord) -> EntryTurn {
+    /// Caches the row as it is stored; without it the cache refills from storage.
+    fn cache(&mut self, result: IoResult) -> EntryTurn {
+        let row = result.value().ok().flatten();
         let cache = MetadataEffect::CacheRecords {
-            records: vec![row],
+            records: (row.iter())
+                .filter_map(|row| postcard::from_bytes(row).ok())
+                .collect(),
             generation: self.generation,
         };
         self.stage = EntryStage::Cache;
@@ -293,6 +291,10 @@ enum BaseStage {
     Marker(Ulid, Vec<Key>, Option<Key>),
     /// Asking the graph whether one marker's event is applied.
     Dot(Ulid, Vec<Key>, Option<Key>),
+    /// Looking for a job that is set aside until its next try, from where it goes to the queue.
+    Parked,
+    /// Reading whether the document is closed, for the event of a job that is set aside.
+    Entry(Ulid),
     /// Looking for a queued materialization job.
     Jobs,
 }
@@ -323,6 +325,25 @@ impl Operation for ReadyBaseOperation {
                 self.marker_read(result, event_id, (keys, next))
             }
             BaseStage::Dot(event_id, keys, next) => self.dot_read(result, event_id, (keys, next)),
+            BaseStage::Parked => {
+                let (parked, _) = result.page()?;
+                let Some((key, _)) = parked.first() else {
+                    return self.jobs(BaseStage::Jobs, DOCUMENT_JOB_KEYSPACE);
+                };
+                self.stage = BaseStage::Entry(named_event(key));
+                let row = metadata_document_key(self.document_id);
+                Ok(Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, row)))
+            }
+            // An open document goes on without the change that is set aside.
+            BaseStage::Entry(parked) => {
+                let row = (result.value()?).map(|row| postcard::from_bytes(&row));
+                let row: Option<MetadataRegistryRecord> =
+                    row.transpose().map_err(ConversionError::from)?;
+                match row {
+                    Some(row) if !row.public => Err(self.pending(parked)),
+                    _ => self.jobs(BaseStage::Jobs, DOCUMENT_JOB_KEYSPACE),
+                }
+            }
             BaseStage::Jobs => {
                 let (queued, _) = result.page()?;
                 match queued.first() {
@@ -412,7 +433,7 @@ impl ReadyBaseOperation {
         if keys.is_empty() {
             return match next {
                 Some(after) => self.markers(Some(after)),
-                None => self.jobs(),
+                None => self.jobs(BaseStage::Parked, DEAD_LETTER_KEYSPACE),
             };
         }
         let event_id = named_event(&keys.remove(0));
@@ -465,10 +486,10 @@ impl ReadyBaseOperation {
         }
     }
 
-    fn jobs(&mut self) -> BaseTurn {
-        self.stage = BaseStage::Jobs;
+    fn jobs(&mut self, stage: BaseStage, space: &'static str) -> BaseTurn {
+        self.stage = stage;
         Ok(Next::Call(IoCall::Page {
-            space: DOCUMENT_JOB_KEYSPACE,
+            space,
             prefix: document_job_prefix(self.document_id),
             after: None,
             limit: 1,
@@ -596,23 +617,56 @@ mod tests {
         );
     }
 
+    /// Steps on through empty pages to the page of queued jobs.
+    fn ready_at_jobs() -> ReadyBaseOperation {
+        let mut ready = ready_at_markers();
+        for looked in [DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE] {
+            assert_eq!(ready.next(page(Vec::new())), job_page(looked));
+        }
+        ready
+    }
+
+    fn job_page(space: &'static str) -> BaseTurn {
+        Ok(Next::Call(IoCall::Page {
+            space,
+            prefix: document_job_prefix(document()),
+            after: None,
+            limit: 1,
+        }))
+    }
+
     #[test]
     fn applied_base_ready() {
-        let mut ready = ready_at_markers();
-        let Ok(Next::Call(IoCall::Page { space, limit, .. })) = ready.next(page(Vec::new())) else {
-            panic!("expected the job page");
-        };
-        assert_eq!((space, limit), (DOCUMENT_JOB_KEYSPACE, 1));
+        let mut ready = ready_at_jobs();
         assert_eq!(ready.next(page(Vec::new())), Ok(Next::Done(())));
 
-        let mut queued = ready_at_markers();
-        queued.next(page(Vec::new())).unwrap();
+        let mut queued = ready_at_jobs();
         assert_eq!(
             queued.next(page(vec![Key::from(vec![1])])),
             Err(UpdateDocumentError::GraphPending {
                 expected: expected()
             })
         );
+    }
+
+    // A change whose build is set aside is missing from the graph. A closed document waits for it,
+    // while an open one goes on without it.
+    #[test]
+    fn closed_base_pends() {
+        let aside = || page(vec![document_event_key(document(), Ulid::from_parts(2, 2))]);
+        let pending = Err(UpdateDocumentError::GraphPending {
+            expected: expected(),
+        });
+        for (public, answer) in [(false, pending), (true, job_page(DOCUMENT_JOB_KEYSPACE))] {
+            let mut ready = ready_at_markers();
+            ready.next(page(Vec::new())).unwrap();
+            let entry = metadata_document_key(document());
+            let read = Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, entry));
+            assert_eq!(ready.next(aside()), Ok(read));
+            let row = MetadataRegistryRecord { public, ..record() };
+            let row = postcard::to_allocvec(&row).unwrap().into();
+            assert_eq!(ready.next(IoResult::Values(vec![Some(row)])), answer);
+        }
     }
 
     #[test]
@@ -641,7 +695,8 @@ mod tests {
             ready.first(),
             ReadyBaseOperation::known(document()).markers(None)
         );
-        assert_eq!(ready.next(page(Vec::new())), ready_at_markers().jobs());
+        assert_eq!(ready.next(page(Vec::new())), job_page(DEAD_LETTER_KEYSPACE));
+        ready.next(page(Vec::new())).unwrap();
         let waiting = Ulid::from_parts(6, 6);
         assert_eq!(
             ready.next(page(vec![document_event_key(document(), waiting)])),
@@ -668,9 +723,12 @@ mod tests {
         }
         assert_eq!(entry.next(refused()), Err(pending()));
 
-        let mut named = UpdateEntryOperation::new(planned(removal(), Some(expected())), node);
-        named.first().unwrap();
-        assert_eq!(named.next(refused()), Err(pending()));
+        let named = planned(removal(), Some(expected()));
+        for unwaited in [named, planned(UpdateDocumentMutation::Checkpoint, None)] {
+            let mut entry = UpdateEntryOperation::new(unwaited, node);
+            entry.first().unwrap();
+            assert_eq!(entry.next(refused()), Err(pending()));
+        }
     }
 
     fn update(
@@ -744,9 +802,20 @@ mod tests {
             entry.next(generation),
             Ok(Next::Call(IoCall::Child(_)))
         ));
-        let updated = child(Ok::<_, UpdateDocumentError>(record()));
+        // The caller hears of its public event; the cache takes the row, which still holds back
+        // the new readers.
+        let public = || MetadataRegistryRecord {
+            public: true,
+            ..record()
+        };
+        let key = metadata_document_key(document());
         assert_eq!(
-            entry.next(updated),
+            entry.next(child(Ok::<_, UpdateDocumentError>(public()))),
+            Ok(Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, key)))
+        );
+        let row = Some(postcard::to_allocvec(&record()).unwrap().into());
+        assert_eq!(
+            entry.next(IoResult::Values(vec![row])),
             Ok(Next::Call(metadata_call(MetadataEffect::CacheRecords {
                 records: vec![record()],
                 generation: Some(7),
@@ -755,7 +824,7 @@ mod tests {
         let cached = event(Event::Metadata(MetadataEvent::CacheGeneration {
             generation: 8,
         }));
-        assert_eq!(entry.next(cached), Ok(Next::Done(record())));
+        assert_eq!(entry.next(cached), Ok(Next::Done(public())));
     }
 
     #[test]

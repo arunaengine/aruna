@@ -88,6 +88,8 @@ fn finds_step_lines() {
     assert_eq!(step_line(TEXT, "count", Some("aruna")), Some(6));
     assert_eq!(step_line(TEXT, "sort", Some("tool")), Some(10));
     assert_eq!(step_line(TEXT, "missing", None), None);
+    let fed = "steps:\n  count:\n    in:\n      sort: count\n  sort:\n    tool: sort\n";
+    assert_eq!(step_line(fed, "sort", None), Some(5));
     let nested = "\
 uwe_version: \"1\"
 name: nested_extra

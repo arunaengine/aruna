@@ -413,6 +413,7 @@ async fn scoped_fence_isolates() {
             entries: vec![BulkDeleteEntry {
                 key: "blocked/batch-delete.txt".to_string(),
                 version_id: None,
+                if_match: None,
             }],
             group_id: context.group_id,
             realm_id: context.realm_id,

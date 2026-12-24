@@ -31,6 +31,7 @@ use super::COMMIT_ATTEMPTS;
 use crate::auth::check_permissions::{
     CheckPermissionsConfig, CheckPermissionsOperation, check_verdict,
 };
+use crate::auth::checked_write::CheckedWrite;
 use crate::realm::mutate_placement::is_management;
 use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{
@@ -124,27 +125,23 @@ impl Operation for SetFederationOperation {
 
     /// The node itself acts without a caller context, so only a caller's change is checked.
     fn first(&mut self) -> Result<Next<Self::Output>, SetFederationError> {
-        let Some(auth_context) = self.config.auth_context.clone() else {
+        let Some(check) = self.check() else {
             self.authorized = true;
             return Ok(Next::Call(self.change()));
         };
-        if auth_context.realm_id != self.config.actor.realm_id {
+        if check.auth_context.realm_id != self.config.actor.realm_id {
             return Err(SetFederationError::Unauthorized);
         }
-        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context,
-                path: policy_admin_path(self.config.actor.realm_id),
-                required_permission: Permission::WRITE,
-            },
-        ))))
+        let check = CheckPermissionsOperation::new(check);
+        Ok(Next::Call(IoCall::child(check)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, SetFederationError> {
         if self.authorized {
             return result
-                .child::<RealmConfigDocument, SetFederationError>()?
-                .map(Next::Done);
+                .child::<Option<RealmConfigDocument>, SetFederationError>()??
+                .map(Next::Done)
+                .ok_or(SetFederationError::Unauthorized);
         }
         let verdict = result.child::<bool, AuthorizationError>()?;
         if !check_verdict(verdict, "Realm federation")? {
@@ -163,10 +160,20 @@ impl SetFederationOperation {
         }
     }
 
+    fn check(&self) -> Option<CheckPermissionsConfig> {
+        Some(CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone()?,
+            path: policy_admin_path(self.config.actor.realm_id),
+            required_permission: Permission::WRITE,
+        })
+    }
+
     fn change(&self) -> IoCall {
         let config = Arc::clone(&self.config);
         let seed = self.config.actor.user_id.to_bytes();
-        let build = move || FederationWrite::new(Arc::clone(&config));
+        let check = self.check();
+        let build =
+            move || CheckedWrite::new(check.clone(), FederationWrite::new(Arc::clone(&config)));
         IoCall::retry_with(build, &seed)
     }
 }

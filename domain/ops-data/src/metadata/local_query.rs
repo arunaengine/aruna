@@ -212,6 +212,17 @@ impl LocalQueryOperation {
         })))
     }
 
+    /// Reads the listed records again before `results` over their graphs count.
+    fn recheck(&mut self, results: MetadataQueryResults) -> Turn {
+        let records = match &self.scope {
+            GraphScope::Listed(records) => records.clone(),
+            GraphScope::Checked(_) => Vec::new(),
+        };
+        self.stage = QueryStage::Recheck(results);
+        let recheck = RecheckScopeOperation::new(records, self.stamp[1]);
+        Ok(Next::Call(IoCall::child(recheck)))
+    }
+
     fn store(&mut self, results: MetadataQueryResults) -> Turn {
         let store = MetadataEffect::QueryCachePut {
             key: self.key,
@@ -327,7 +338,12 @@ impl LocalQueryOperation {
                 } => {
                     let (results, _) = *cached;
                     self.timing.note("cache", "hit");
-                    Ok(Next::Done(results))
+                    // The key of listed records names no rights, so another reader may have stored
+                    // what a document got after it closed.
+                    match self.scope {
+                        GraphScope::Checked(_) => Ok(Next::Done(results)),
+                        GraphScope::Listed(_) => self.recheck(results),
+                    }
                 }
                 MetadataEvent::QueryCacheEntry { entry: None, .. } => self.query(),
                 other => Err(unexpected(&other)),
@@ -337,10 +353,8 @@ impl LocalQueryOperation {
                 (MetadataEvent::QueryResult { results }, GraphScope::Checked(_)) => {
                     self.store(results)
                 }
-                (MetadataEvent::QueryResult { results }, GraphScope::Listed(records)) => {
-                    let recheck = RecheckScopeOperation::new(records.clone(), self.stamp[1]);
-                    self.stage = QueryStage::Recheck(results);
-                    Ok(Next::Call(IoCall::child(recheck)))
+                (MetadataEvent::QueryResult { results }, GraphScope::Listed(_)) => {
+                    self.recheck(results)
                 }
                 (MetadataEvent::ScopeMoved, _) => self.moved(),
                 (other, _) => Err(unexpected(&other)),

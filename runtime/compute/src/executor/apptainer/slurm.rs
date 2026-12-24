@@ -22,9 +22,9 @@ use super::state::{
     AttemptRecord, BindMount, ControlGuard, StateRoot, read_json, read_optional, write_json,
 };
 use super::{
-    attempt_logs, commit_attempt, declared_outputs, host_path, io_error, list_workspace,
-    process_identity, remove_staging_temps, remove_tree, stage_attempt, stage_files, stream_file,
-    validate_control, validate_spec,
+    attempt_logs, commit_attempt, declared_outputs, diskless, host_path, io_error, list_workspace,
+    output_error, process_identity, remove_staging_temps, remove_tree, stage_attempt, stage_files,
+    stream_file, validate_control, validate_spec,
 };
 use crate::executor::channel::ChannelStream;
 use crate::executor::config::SlurmConfig;
@@ -200,7 +200,7 @@ impl ExecutorBackend for SlurmBackend {
                 location: location.to_string(),
                 labels: self.config.execution_labels.clone(),
             }),
-            limits: self.config.envelope,
+            limits: diskless(self.config.envelope),
             ..BackendCaps::default()
         }
     }
@@ -334,7 +334,7 @@ impl ExecutorBackend for SlurmBackend {
         let normalized = normalize_container_path(path).map_err(BackendError::InvalidSpec)?;
         let candidate = host_path(&root, &normalized)
             .canonicalize()
-            .map_err(io_error)?;
+            .map_err(|error| output_error(error, path))?;
         if !candidate.starts_with(&root) || !candidate.is_file() {
             return Err(BackendError::InvalidSpec(
                 "output is not a regular workspace file".to_string(),

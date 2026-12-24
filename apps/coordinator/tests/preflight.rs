@@ -255,6 +255,146 @@ async fn extracts_tool_cards() {
     host.shutdown().await.expect("a clean end");
 }
 
+/// A tool that uwe runs from its file, since the card cannot express its input stream.
+const SHOUT_CWL: &str = r#"cwlVersion: v1.2
+class: CommandLineTool
+baseCommand: [tr, a-z, A-Z]
+hints:
+  DockerRequirement:
+    dockerPull: debian:stable-slim
+inputs:
+  text: File
+stdin: $(inputs.text.path)
+outputs:
+  shouted:
+    type: stdout
+stdout: shouted.txt
+"#;
+
+const SHOUT_NF: &str = r#"process SHOUT {
+    container 'debian:stable-slim'
+
+    input:
+    path text
+
+    output:
+    path 'shouted.txt', emit: shouted
+
+    script:
+    """
+    tr a-z A-Z < $text > shouted.txt
+    """
+}
+
+workflow {
+    SHOUT(channel.fromPath(params.text))
+}
+"#;
+
+const SHOUT_RULE: &str = r#"rule shout:
+    input:
+        text="text.txt"
+    output:
+        shouted="shouted.txt"
+    container:
+        "docker://debian:stable-slim"
+    shell:
+        "tr a-z A-Z < {input.text} > {output.shouted}"
+"#;
+
+/// A rule that runs a script of its own beside it.
+const SCRIPT_RULE: &str = r#"rule shout:
+    input:
+        text="text.txt"
+    output:
+        shouted="shouted.txt"
+    container:
+        "docker://debian:stable-slim"
+    script:
+        "scripts/shout.py"
+"#;
+
+/// Lowers a workflow with two steps of the tool in the first of `files` and plays it with the wir
+/// and `beside`. Answers the scripts that lowering made, or nothing when it does not play.
+async fn plays_beside(
+    host: &mut FakeHost,
+    files: &[(&str, &str)],
+    beside: &[(&str, &str)],
+) -> Option<String> {
+    let catalog_tools = tool_cards(host, files, files[0].0).await;
+    let (id, version) = (&catalog_tools[0]["id"], &catalog_tools[0]["version"]);
+    let uwe_yaml = format!(
+        "uwe_version: \"1\"\nname: loud\ninputs:\n  text:\n    type: file\nsteps:\n  first:\n    \
+         tool: {id}\n    version: {version}\n    in:\n      text: text\n  second:\n    \
+         tool: {id}\n    version: {version}\n    in:\n      text: text\n"
+    );
+    let result = host
+        .preflight(PreflightKind::LowerComposed {
+            uwe_yaml,
+            catalog_tools,
+            tool_files: source(files),
+        })
+        .await;
+    let Ok(PreflightResult::LowerComposed(lowering)) = result else {
+        panic!("{result:?}");
+    };
+    let wir = lowering.wir_json.expect("a wir document").to_string();
+    let mut files = vec![("workflow.wir.json", wir.as_str())];
+    files.extend(beside);
+    let mut source = source(&files);
+    let scripts = lowering.files.iter().map(|file| file.content.as_slice());
+    let scripts = String::from_utf8(scripts.collect::<Vec<_>>().concat()).expect("text");
+    source.files.extend(lowering.files);
+    let result = host
+        .preflight(PreflightKind::DryRun {
+            source,
+            language: Some(WorkflowLanguage::Wir),
+            entrypoint: "workflow.wir.json".into(),
+            inputs: json!({"text": "aruna://object/text"}),
+            params: Default::default(),
+        })
+        .await;
+    let Ok(PreflightResult::DryRun { diagnostics, .. }) = result else {
+        return None;
+    };
+    let failed = (diagnostics.iter()).any(|diagnostic| diagnostic.severity == Severity::Error);
+    (!failed).then_some(scripts)
+}
+
+// The wir of a composed workflow names the file of a tool by its relative path, so the node sends
+// that file with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lowered_reads_tools() {
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Preflight, "pre-files").await;
+    let file = ("shout/1/shout.cwl", SHOUT_CWL);
+    assert!(plays_beside(&mut host, &[file], &[]).await.is_none());
+    assert!(plays_beside(&mut host, &[file], &[file]).await.is_some());
+    host.shutdown().await.expect("a clean end");
+}
+
+// Argo, Nextflow and Snakemake tools run from a script that lowering made, which comes back with
+// the wir and names the tool from its own folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lowered_brings_wrappers() {
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Preflight, "pre-wrap").await;
+    let script = ("shout/3/scripts/shout.py", "print('SHOUT')");
+    let tools: [(&[_], &str); 4] = [
+        (&[("reverse/1/reverse.yaml", REVERSE_TOOL)], "reverse"),
+        (&[("shout/1/main.nf", SHOUT_NF)], "../shout/1/main.nf"),
+        (&[("shout/2/Snakefile", SHOUT_RULE)], "rule shout"),
+        (
+            &[("shout/3/Snakefile", SCRIPT_RULE), script],
+            "../shout/3/scripts/shout.py",
+        ),
+    ];
+    for (files, named) in tools {
+        let scripts = plays_beside(&mut host, files, files).await;
+        let scripts = scripts.unwrap_or_else(|| panic!("{} does not play", files[0].0));
+        assert!(scripts.contains(named), "{scripts}");
+    }
+    host.shutdown().await.expect("a clean end");
+}
+
 const TOOL_FILES: [(&str, &str); 2] = [
     ("tools/reverse.yaml", REVERSE_TOOL),
     ("tools/shout.yaml", SHOUT_TOOL),
@@ -293,6 +433,8 @@ async fn lowers_composed_workflows() {
     let site = lowering.step_settings["second"].placement.site.as_deref();
     assert_eq!(site, Some("giessen"));
     assert_eq!(lowering.graph.nodes.len(), 4);
+    let lines: Vec<_> = lowering.graph.nodes.iter().map(|node| node.line).collect();
+    assert_eq!(lines, [None, Some(12), Some(22), None]);
     assert!(lowering.check_json.is_some());
 
     let broken = COMPOSED

@@ -166,6 +166,7 @@ fn bao_frames_roundtrip() {
         blake3: [8u8; 32],
         etag: Some("etag-1".to_string()),
         hashes: BTreeMap::from([(HASH_SHA256.to_string(), vec![9u8; 32])]),
+        encrypted: true,
     };
     let refused = VersionReplicationMessage::BaoReadRefused(BaoReadRefusal::ReadDenied);
 
@@ -240,6 +241,7 @@ proptest::proptest! {
                 blake3: [8u8; 32],
                 etag: Some("etag-1".to_string()),
                 hashes: BTreeMap::from([(HASH_SHA256.to_string(), vec![9u8; 32])]),
+                encrypted: true,
             },
         };
         let bytes = message.to_bytes().unwrap();
@@ -311,6 +313,7 @@ fn accepted_hashes_bounded() {
         blake3: [8u8; 32],
         etag: None,
         hashes,
+        encrypted: false,
     };
 
     assert!(VersionReplicationMessage::from_bytes(&message.to_bytes().unwrap()).is_err());
@@ -323,6 +326,7 @@ fn accepted_truncation_rejected() {
         blake3: [8u8; 32],
         etag: None,
         hashes: BTreeMap::from([(HASH_SHA256.to_string(), vec![9u8; 32])]),
+        encrypted: false,
     }
     .to_bytes()
     .unwrap();

@@ -6,8 +6,7 @@ use super::archive::*;
 use super::assemble::tests::{ReadyEntry, write_archive};
 use super::resolve::CandidateSource;
 use super::sources::{
-    AliasState, HashCandidatesOperation, HashFound, cache_aliases, collect_aliases,
-    learn_probe_hash, merge_candidates,
+    AliasState, HashCandidatesOperation, HashFound, learn_probe_hash, merge_candidates,
 };
 use super::*;
 use crate::jobs::repository::test_support::{
@@ -26,7 +25,6 @@ use aruna_core::events::BlobEvent;
 use aruna_core::stream::BackendStream;
 use aruna_core::stream::StreamError;
 use aruna_core::structs::storage::blob::BackendLocation;
-use aruna_core::structs::storage::blob::HashIndex;
 use aruna_core::structs::storage::format::StoredFormat;
 use aruna_runner::driver::DriverContext;
 use aruna_runner::driver::drive;
@@ -46,7 +44,7 @@ use aruna_core::rocrate_archive::{file_id_candidates, payload_entries, signature
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::blob::BackendRef;
-use aruna_core::structs::storage::data::identity::{ObjectLocation, normalized_id};
+use aruna_core::structs::storage::data::identity::{ObjectLocation, content_id, normalized_id};
 use aruna_core::user::id::UserId;
 use aruna_storage::storage::memory::MemoryStorage;
 use aruna_test_harness::staging::setup_driver_context;
@@ -613,72 +611,6 @@ fn learns_probe_hash() {
 }
 
 #[test]
-fn deduplicates_aliases() {
-    let realm_id = RealmId::from_bytes([11; 32]);
-    let alias = HashIndex::new(
-        [12; 32],
-        Ulid::from_bytes([13; 16]),
-        realm_id,
-        Ulid::from_bytes([14; 16]),
-        iroh::SecretKey::from_bytes(&[15; 32]).public(),
-        "bucket",
-        "key",
-    );
-    let aliases = vec![alias; MAX_HASH_ALIASES];
-    let mut paths = BTreeSet::new();
-    let mut keys = BTreeSet::new();
-    let distinct = collect_aliases(&aliases, realm_id, &mut paths, &mut keys).unwrap();
-    assert_eq!(distinct.len(), 1);
-    assert_eq!(paths.len(), 1);
-    assert_eq!(keys.len(), 1);
-    let repeated = collect_aliases(&aliases, realm_id, &mut paths, &mut keys).unwrap();
-    assert!(repeated.is_empty());
-}
-
-#[test]
-fn bounds_alias_cache() {
-    let realm_id = RealmId::from_bytes([11; 32]);
-    let alias = HashIndex::new(
-        [12; 32],
-        Ulid::from_bytes([13; 16]),
-        realm_id,
-        Ulid::from_bytes([14; 16]),
-        iroh::SecretKey::from_bytes(&[15; 32]).public(),
-        "bucket",
-        "key",
-    );
-    let mut cache = BTreeMap::new();
-    cache_aliases(&mut cache, [16; 32], vec![alias; MAX_HASH_ALIASES]).unwrap();
-
-    let mut cross_realm = HashIndex::new(
-        [17; 32],
-        Ulid::from_bytes([18; 16]),
-        RealmId::from_bytes([19; 32]),
-        Ulid::from_bytes([20; 16]),
-        iroh::SecretKey::from_bytes(&[21; 32]).public(),
-        "bucket",
-        "key",
-    );
-    cross_realm.realm_id = RealmId::from_bytes([22; 32]);
-    assert!(matches!(
-        cache_aliases(&mut cache, [23; 32], vec![cross_realm]),
-        Err(ExportFailure::Retryable(message)) if message == "export alias limit exceeded"
-    ));
-}
-
-#[test]
-fn bounds_empty_cache() {
-    let mut cache = BTreeMap::new();
-    for index in 0..MAX_HASH_ALIASES {
-        let mut hash = [0; 32];
-        hash[..2].copy_from_slice(&(index as u16).to_be_bytes());
-        cache_aliases(&mut cache, hash, Vec::new()).unwrap();
-    }
-    assert_eq!(cache.len(), MAX_HASH_ALIASES);
-    assert!(cache_aliases(&mut cache, [255; 32], Vec::new()).is_err());
-}
-
-#[test]
 fn caps_repeated_hashes() {
     let realm_id = RealmId::from_bytes([24; 32]);
     let group_id = Ulid::from_bytes([25; 16]);
@@ -721,36 +653,6 @@ fn caps_repeated_hashes() {
         merge_candidates(&mut candidates, &aliases, MAX_LOCAL_CANDIDATES);
         assert_eq!(candidates.len(), MAX_LOCAL_CANDIDATES);
     }
-}
-
-#[test]
-fn rejects_alias_budget() {
-    let realm_id = RealmId::from_bytes([11; 32]);
-    let alias = HashIndex::new(
-        [12; 32],
-        Ulid::from_bytes([13; 16]),
-        realm_id,
-        Ulid::from_bytes([14; 16]),
-        iroh::SecretKey::from_bytes(&[15; 32]).public(),
-        "bucket",
-        "key",
-    );
-    let aliases = (0..MAX_HASH_ALIASES)
-        .map(|index| {
-            let mut alias = alias.clone();
-            alias.key = format!("key-{index}");
-            alias
-        })
-        .collect::<Vec<_>>();
-    let mut paths = BTreeSet::new();
-    // The budget is cumulative across pages: a primed entry pushes this
-    // in-cap page over the limit.
-    paths.insert((Ulid::from_bytes([21; 16]), "primed/path".to_string()));
-    let mut keys = BTreeSet::new();
-    assert!(matches!(
-        collect_aliases(&aliases, realm_id, &mut paths, &mut keys),
-        Err(ExportFailure::Retryable(message)) if message == "export alias limit exceeded"
-    ));
 }
 
 async fn sample_archive() -> Vec<u8> {
@@ -974,6 +876,34 @@ fn rejects_report_collision() {
         Err(ExportFailure::Permanent(message))
             if message.contains("reserved export report")
     ));
+}
+
+#[test]
+fn replaces_own_report() {
+    // An import gives the report file a data id and keeps the entity that describes it.
+    let mut document = crate_document(&[]);
+    add_report(&mut document).unwrap();
+    let stored = BTreeMap::from([(REPORT_PATH.to_string(), content_id([1; 32]))]);
+    rewrite_ids(&mut document, &stored);
+    document["@graph"][3]["@type"] = json!("CreativeWork");
+
+    add_report(&mut document).unwrap();
+
+    let report = json!({"@id": "#aruna-export-report"});
+    let graph = document["@graph"].as_array().unwrap();
+    let named = |id: &str| graph.iter().filter(|entity| entity["@id"] == id).count();
+    assert_eq!((named("#aruna-export-report"), named(REPORT_PATH)), (1, 1));
+    assert_eq!(graph[0]["subjectOf"], report);
+    // Any other entity under the reserved id is still refused, also a changed report.
+    let (mut other, mut changed) = (graph[4].clone(), graph[4].clone());
+    let mut described = graph[4].clone();
+    described["about"]["identifier"] = json!("dataset-42");
+    other["about"] = json!([{"@id": "./"}, {"@id": "https://example.org/other"}]);
+    changed["author"] = json!("Ada");
+    for entity in [report, other, changed, described] {
+        let mut foreign = crate_document(std::slice::from_ref(&entity));
+        assert!(add_report(&mut foreign).is_err(), "{entity}");
+    }
 }
 
 fn stored_file(hash: u8, location: &str) -> JsonValue {

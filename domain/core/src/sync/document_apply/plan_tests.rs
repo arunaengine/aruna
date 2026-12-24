@@ -1114,6 +1114,36 @@ fn accepted_update(create: &PendingCreateApply, actor_seq: u64) -> PendingCreate
     update
 }
 
+// Two concurrent changes of a document in one pass leave the newer revision, in either order, as
+// two passes do.
+#[test]
+fn newer_revision_stays() {
+    let (create, stored) = accepted_create();
+    let document_id = create.record.record.document_id;
+    let placement = create.record.record.placement;
+    let update = |actor_seq: u64, generation: u64| {
+        let mut update = accepted_update(&create, actor_seq);
+        let mut revision = change(DocumentChangeKind::Upsert, placement);
+        revision.current.generation = generation;
+        update.record.event_id = Ulid::from_parts(8, u128::from(actor_seq));
+        update.record.record.last_event_id = update.record.event_id;
+        update.target = DocumentTarget::MetadataDocumentLifecycle { document_id };
+        update.lifecycle_revision = Some(revision);
+        update
+    };
+    let (older, newer) = (update(2, 5), update(3, 6));
+    for order in [[&older, &newer], [&newer, &older]] {
+        let pending = [&create].into_iter().chain(order).cloned().collect();
+        let plan = CreateBatchPlan::new(pending, Vec::new(), Vec::new()).unwrap();
+        let ran = run(plan, &stored);
+        let revision = newer.lifecycle_revision.unwrap();
+        let entry = shard_revision_entry(&newer.target, &revision).unwrap();
+        let mut rows = ran.writes.iter();
+        let row = rows.rfind(|(space, key, _)| (*space, key) == (entry.0, &entry.1));
+        assert_eq!(row, Some(&entry));
+    }
+}
+
 // Batches of one document that separate transactions accept are queued in that order under
 // their own ids, so the drain projects the update after its create whatever the ids sort as.
 #[test]

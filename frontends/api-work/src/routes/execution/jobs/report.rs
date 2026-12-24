@@ -66,7 +66,8 @@ answers 404.
 
 **Behavior**
 - RO-Crate imports, exports and notebook sessions keep per-entry reports; other jobs answer 404.
-- The report exists only once the job is terminal, so while it is still running the answer is a 404
+- The report exists only once the job is terminal, or once an import or export gave up, which its
+  status shows as `indeterminate` with `locally_exhausted`. Until then the answer is a 404
   carrying a pending marker with the job's current state, and the caller should poll.
 - It is then frozen and immutable, and disappears again once the job's retention window passes.
 - Paging is stable against that frozen snapshot: `report_digest` names it and a cursor carries
@@ -116,7 +117,7 @@ answers 404.
             body = ReportUnavailableResponse,
             examples(
                 ("Report pending" = (
-                    summary = "The job has not reached a terminal state, so no report is frozen yet",
+                    summary = "The job has not ended, so no report is frozen yet",
                     value = json!({
                         "code": "report_pending",
                         "state": "running"

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::id_mint::IdMint;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::SystemTime;
 
 use crate::connectors::descriptor::{build_source_binding, build_source_descriptor};
@@ -290,6 +290,8 @@ pub struct WriteReferenceOperation {
     rolled_back: bool,
     condition: WritePrecondition,
     matched_head: Option<BlobVersion>,
+    /// User metadata a copy sets; a write without it stores none and keeps an equal head as is.
+    user_metadata: Option<HashMap<String, String>>,
 }
 
 impl Operation for WriteReferenceOperation {
@@ -485,11 +487,17 @@ impl WriteReferenceOperation {
             rolled_back: false,
             condition: WritePrecondition::default(),
             matched_head: None,
+            user_metadata: None,
         }
     }
 
     pub fn with_condition(mut self, condition: WritePrecondition) -> Self {
         self.condition = condition;
+        self
+    }
+
+    pub fn with_metadata(mut self, metadata: HashMap<String, String>) -> Self {
+        self.user_metadata = Some(metadata);
         self
     }
 
@@ -623,13 +631,15 @@ impl WriteReferenceOperation {
         self.call(WriteState::Pointer, IoCall::Read(reads))
     }
 
-    /// Whether `version` already references the same source with the same observation.
+    /// Whether `version` already references the same source with the same observation, and
+    /// carries the metadata this write sets.
     fn same_reference(&self, version: &BlobVersion) -> bool {
         matches!(
             &version.state,
             BlobVersionState::Reference { source, cached_metadata, .. }
                 if RootEntry::same_source(source, &self.write.version_source)
                     && source_metadata_matches(cached_metadata, &self.write.metadata)
+                    && self.user_metadata.as_ref().is_none_or(|set| *set == version.metadata)
         )
     }
 
@@ -677,6 +687,7 @@ impl WriteReferenceOperation {
         .with_origin(Some(VersionOrigin::Source {
             job_id: write.job_id,
         }))
+        .with_metadata(self.user_metadata.clone().unwrap_or_default())
         .with_policies(std::mem::take(&mut self.policies))?;
         let version = stamp_version(version, self.binding.as_ref(), generation, self.epoch);
         let now_ms = self

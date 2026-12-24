@@ -119,8 +119,8 @@ pub struct NodeSnapshotBody {
     pub reserved: ResourceTotalsBody,
     /// Logical admitted demand groups this publisher observes.
     pub demand_groups: usize,
-    /// The publisher holds more nonterminal families than it reports, so the
-    /// merged view understates it instead of guessing.
+    /// The publisher holds more nonterminal families than it names one by one, or
+    /// more groups than it names at all.
     pub demand_truncated: bool,
     /// Whether the reservation and demand come from a fresh or stale heartbeat, or from the last
     /// published document because no heartbeat is held.
@@ -390,7 +390,7 @@ pub async fn put_compute_config(
   `fresh` or `stale` with `telemetry_age_ms`, or `absent` when no heartbeat is held yet, in which
   case the values are those of the last published advertisement.
 - `group_id` adds that group's merged demand next to the standing quota it is judged against; a
-  family several holders admitted still counts once.
+  family several holders name still counts once.
 - `departure` is present only when this node itself departed, and lists the executions it could not
   resolve. Unresolved is not finished: a departing node never declares a remotely observed
   execution terminal, and removal is never blocked because those executions exist.
@@ -398,8 +398,9 @@ pub async fn put_compute_config(
 **Limits**
 - All totals are approximate: they merge what this node has replicated, so a partition may overshoot
   a cap before convergence.
-- `demand_truncated` marks a publisher whose snapshot understates it, either because a group holds
-  more nonterminal families than the snapshot names or because whole groups could not be named.
+- `demand_truncated` marks a publisher that does not name every nonterminal family. Those of a group
+  it names are added as a sum, so a family counts once for each holder that leaves it unnamed. A
+  group it does not name at all is `truncated` in its merged demand.
 - `group_id` must be a ULID."#,
     params(
         ("group_id" = Option<String>, Query, description = "Merge one group's demand and report the standing quota it is judged against")
@@ -496,10 +497,8 @@ pub async fn get_compute_snapshots(
                 leaving: document.leaving,
                 reserved: reservation.reserved.into(),
                 demand_groups: demand.groups.len(),
-                // Whole groups the snapshot could not name understate it just as a
-                // truncated group does.
                 demand_truncated: demand.truncated
-                    || demand.groups.iter().any(|group| group.truncated),
+                    || demand.groups.iter().any(|group| group.rest.count > 0),
                 telemetry: TelemetryState::of(held),
                 telemetry_age_ms: held.map(|held| held.age_ms),
             }

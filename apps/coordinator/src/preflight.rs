@@ -22,7 +22,7 @@ use uwe::run::{Run, RunRequest, SecretValues};
 use uwe::tools::ToolLibrary;
 use workflow_graph::{CancellationToken, ExecutionGraph, MORE_TASKS};
 
-use crate::changes::{Relocation, replay_pages};
+use crate::changes::{Relocation, has_times, replay_pages};
 use crate::composed;
 use crate::run_store::{ReportReader, memory_store};
 use crate::source::{Workspace, io_error};
@@ -284,6 +284,8 @@ fn step_graph(graph: &ExecutionGraph) -> WorkflowGraph {
                 kind: NodeKind::Step,
                 tool: None,
                 version: None,
+                file: None,
+                line: None,
             })
             .collect(),
         edges: (steps.edges.iter())
@@ -456,7 +458,11 @@ fn answer_report(
         PreflightKind::ComputeTime { run_id, log_pages } => {
             let store = replayed(&[staged, &log_pages], Path::new(REPLAY_ROOT))?;
             known_run(&store, &run_id)?;
-            let time = store.time_spent(&run_id).map_err(read_error)?;
+            // Without logged times the node answers from its own records.
+            let time = match has_times(staged) && has_times(&log_pages) {
+                true => store.time_spent(&run_id).map_err(read_error)?,
+                false => None,
+            };
             Ok(PreflightResult::ComputeTime {
                 time_json: time.map(|time| to_json(&time)).transpose()?,
             })

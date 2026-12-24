@@ -14,7 +14,7 @@ use rmcp::model::CallToolResult;
 use rmcp::{schemars, tool, tool_router};
 use serde::{Deserialize, Serialize};
 
-use super::{JsonPayload, McpServer, request_auth, server_error};
+use super::{JsonPayload, McpServer, server_error};
 use crate::auth::{RealmAuth, UnrestrictedAuth};
 use crate::error::JsonBody;
 use crate::routes::applets::{builds, lifecycle, node, records, source, wire};
@@ -164,7 +164,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<CreateInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "applet_create", &input, Permission::WRITE)
+            .await?;
         let request: wire::CreateAppletRequest =
             serde_json::from_value(serde_json::json!(input)).map_err(super::bad_request)?;
         let created = records::create_applet(
@@ -198,7 +200,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<AppletInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "applet_get", &input, Permission::READ)
+            .await?;
         let applet = records::get_applet(
             State(self.state.clone()),
             RealmAuth(auth),
@@ -222,7 +226,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<SourceInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "applet_source", &input, Permission::READ)
+            .await?;
         let query = source::SourceQuery {
             revision: input.revision,
             root: input.root,
@@ -263,7 +269,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<CommitInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "applet_commit", &input, Permission::WRITE)
+            .await?;
         let mut files: BTreeMap<String, Option<String>> = (input.files.into_iter())
             .map(|(path, text)| (path, Some(STANDARD.encode(text))))
             .collect();
@@ -293,7 +301,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<ReleaseInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "applet_release", &input, Permission::WRITE)
+            .await?;
         let body = source::ReleaseRequest {
             revision: input.revision,
             root: input.root,
@@ -318,7 +328,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<ReleaseInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "applet_build", &input, Permission::WRITE)
+            .await?;
         let bearer = super::compute::request_bearer(&parts);
         let body = source::ReleaseRequest {
             revision: input.revision,
@@ -349,7 +361,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<AppletInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "applet_drafts", &input, Permission::WRITE)
+            .await?;
         let listed = builds::list_drafts(
             State(self.state.clone()),
             UnrestrictedAuth(auth.clone()),
@@ -396,7 +410,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<DraftInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "applet_keep_draft", &input, Permission::WRITE)
+            .await?;
         let kept = builds::keep_draft(
             State(self.state.clone()),
             UnrestrictedAuth(auth),
@@ -420,7 +436,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<DraftInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "applet_delete_draft", &input, Permission::WRITE)
+            .await?;
         builds::delete_draft(
             State(self.state.clone()),
             UnrestrictedAuth(auth),
@@ -440,7 +458,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<ApprovalInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "applet_request_approval", &input, Permission::WRITE)
+            .await?;
         let body: wire::ApprovalRequestBody = serde_json::from_value(serde_json::json!({
             "version": input.version, "access": input.access, "origins": input.origins
         }))
@@ -468,7 +488,14 @@ impl McpServer {
         &self,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(
+                &parts,
+                "applet_catalogue",
+                &serde_json::json!({}),
+                Permission::READ,
+            )
+            .await?;
         let settings = node::applet_settings(
             State(self.state.clone()),
             RealmAuth(auth),

@@ -80,6 +80,7 @@ async fn shared_node_scenario() -> TestResult<()> {
             workspace_credential_writes(&seed),
         )
         .await?;
+        run_step("tags_need_head", tags_need_head(&seed)).await?;
         Ok(())
     }
     .await;
@@ -333,6 +334,59 @@ async fn protocol_errors_mapped(seed: &SeedNode) -> TestResult<()> {
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await
+}
+
+// The answer for the tags of a file tells that it exists, so a policy that denies its HEAD
+// denies them too, with one answer for a kept and a missing key.
+async fn tags_need_head(seed: &SeedNode) -> TestResult<()> {
+    let token = create_bearer_token(
+        seed.context.as_ref(),
+        seed.user_id,
+        seed.realm_id,
+        seed.capabilities.clone(),
+    )
+    .await?;
+    let bucket = "s3-sec-tags";
+    let group = create_group_http(&seed.base_url, &token, bucket).await?;
+    let credentials = create_s3_credentials(&seed.base_url, &token, &group.group_id).await?;
+    let client = client(seed, &credentials)?;
+    client.create_bucket().bucket(bucket).send().await?;
+    client
+        .put_object()
+        .bucket(bucket)
+        .key("kept")
+        .body(ByteStream::from_static(b"kept"))
+        .send()
+        .await?;
+    let policies = format!(
+        "{}/api/v1/access/policies/group/{}",
+        seed.base_url, group.group_id
+    );
+    for (denied, head_allowed, tags_allowed) in [
+        ("s3.HeadObject", false, false),
+        ("s3.GetObjectTagging", true, false),
+        ("s3.DeleteObject", true, true),
+    ] {
+        let policy = serde_json::json!({"policies": [{
+            "name": "deny-one", "kind": "deny", "enabled": true,
+            "expression": format!("operation == '{denied}'"),
+        }]});
+        let set = reqwest::Client::new().put(&policies).bearer_auth(&token);
+        set.json(&policy).send().await?.error_for_status()?;
+        let head = client.head_object().bucket(bucket).key("kept").send().await;
+        assert_eq!(head.is_ok(), head_allowed, "{denied}");
+        for (key, found) in [("kept", None), ("missing", Some("NoSuchKey"))] {
+            let expected = if tags_allowed {
+                found
+            } else {
+                Some("AccessDenied")
+            };
+            let tags = client.get_object_tagging().bucket(bucket).key(key);
+            let code = service_error_code(&tags.send().await);
+            assert_eq!(code.as_deref(), expected, "{denied} {key}");
+        }
+    }
+    Ok(())
 }
 
 // The credential a batch run inside its bucket gets reads and writes that bucket through the

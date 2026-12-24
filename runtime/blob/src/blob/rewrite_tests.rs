@@ -591,3 +591,101 @@ async fn sealed_on_receipt() {
     assert_eq!(location.get_blake3(), source.get_blake3());
     assert_eq!(opened(&handler, &location, private).await.unwrap(), data);
 }
+
+#[tokio::test]
+async fn waits_for_hashing() {
+    // The sender hashes the whole file before its first message, longer than a control message
+    // may take.
+    let context = setup_two_backends().await;
+    let handler = context.blob_handle.handler.clone();
+    let data = b"hashed for more than the control limit".repeat(2000);
+    let source = plain(&handler, &data).await;
+    let (sending, inbound) = loopback(&handler).await;
+    let target = (ResolvedBackend::node_default(), None);
+    let mut received = Box::pin(handler.handle_incoming_replication(None, inbound, target, true));
+    assert!(futures::poll!(&mut received).is_pending());
+
+    tokio::time::pause();
+    tokio::time::advance(handler.io_timeout() * 2).await;
+    tokio::time::resume();
+    let sending = handler.replicate_blob(Ulid::generate(), sending, source, true);
+    let (received, _) = tokio::join!(received, sending);
+
+    let BlobEvent::ReplicationFinished { location } = received else {
+        panic!("receive failed: {received:?}")
+    };
+    assert_eq!(super::read_back(&handler, location).await, data);
+}
+
+#[tokio::test]
+async fn answer_awaits_bytes() {
+    // The holder hashes the whole file before its first byte, and an S3 answer that has already
+    // started ends as idle meanwhile.
+    let context = setup_two_backends().await;
+    let handler = context.blob_handle.handler.clone();
+    let data = b"read from its holder".repeat(1000);
+    let source = plain(&handler, &data).await;
+    let (size, hash) = (source.blob_size, *blake3::hash(&data).as_bytes());
+    let (reading, inbound) = loopback(&handler).await;
+
+    let mut read = Box::pin(handler.receive_read(reading, size, hash, None));
+    let started = futures::poll!(&mut read).is_ready();
+    assert!(!started, "the answer started before the holder sent a byte");
+    let serving = handler.serve_read(inbound, (source, hash, None));
+    let (read, served) = tokio::join!(read, serving);
+
+    assert!(matches!(served, BlobEvent::ReadServed { .. }), "{served:?}");
+    let BlobEvent::ReadFinished { blob, .. } = read else {
+        panic!("read failed: {read:?}")
+    };
+    let chunks: Vec<_> = blob.0.try_collect().await.unwrap();
+    assert_eq!(chunks.concat(), data);
+}
+
+#[tokio::test]
+async fn arrived_blocks_pass() {
+    // A slow line delivers a file bit by bit, and its reader gets the part that has arrived.
+    use bao_tree::ByteRanges;
+    use bao_tree::io::fsm::{CreateOutboard, encode_ranges_validated};
+    use bao_tree::io::outboard::PreOrderOutboard;
+    use bao_tree::io::round_up_to_chunks;
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let context = setup_two_backends().await;
+    let handler = context.blob_handle.handler.clone();
+    let data = bytes::Bytes::from(vec![7u8; 8 << 20]);
+    let (size, hash) = (data.len() as u64, *blake3::hash(&data).as_bytes());
+    let block = crate::blob::BAO_BLOCK_SIZE;
+    let mut tree = PreOrderOutboard::<bytes::BytesMut>::create(&mut data.clone(), block)
+        .await
+        .unwrap();
+    let ranges = round_up_to_chunks(&ByteRanges::from(0..size));
+    let mut encoded = Vec::new();
+    encode_ranges_validated(data, &mut tree, &ranges, &mut encoded)
+        .await
+        .unwrap();
+    let (sending, inbound) = loopback(&handler).await;
+    let stream = handler.connection_handle(sending).await.unwrap();
+
+    let half = async {
+        let mut stream = stream.lock().await;
+        let arrived = &encoded[..encoded.len() / 2];
+        stream.0.write_all(arrived).await.unwrap();
+        stream.0.finish().unwrap();
+    };
+    let read = async {
+        let read = handler.receive_read(inbound, size, hash, None).await;
+        let BlobEvent::ReadFinished { blob, .. } = read else {
+            panic!("read failed: {read:?}")
+        };
+        let chunks: Vec<_> = blob.0.collect().await;
+        chunks.into_iter().flatten().map(|chunk| chunk.len()).sum()
+    };
+    let ((), passed): ((), usize) = tokio::join!(half, read);
+
+    assert!(
+        passed as u64 >= size / 4,
+        "{passed} bytes passed on after half of {size} arrived"
+    );
+}

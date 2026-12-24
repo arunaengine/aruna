@@ -112,6 +112,44 @@ fn body(expression: &str) -> SetPoliciesRequest {
     }
 }
 
+/// A group the fixture's administrator owns.
+async fn owned_group(fx: &Fixture) -> Ulid {
+    let (group, _) = drive(
+        CreateGroupOperation::new(CreateGroupConfig {
+            actor: fx.actor.clone(),
+            display_name: "policy group".to_string(),
+            owner_cap: None,
+        }),
+        &fx.state.get_ctx(),
+    )
+    .await
+    .unwrap();
+    group.group_id
+}
+
+/// Stores the set of the group, or the realm's set without one, as the administrator.
+async fn store(
+    fx: &Fixture,
+    group_id: Option<Ulid>,
+    request: SetPoliciesRequest,
+) -> ServerResult<()> {
+    let (state, auth) = (State(fx.state.clone()), RealmAuth(fx.admin.clone()));
+    match group_id {
+        Some(id) => set_group_policies(state, auth, Path(id.to_string()), JsonBody(request)).await,
+        None => set_realm_policies(state, auth, JsonBody(request)).await,
+    }
+    .map(|_| ())
+}
+
+fn assert_refused(result: ServerResult<()>) {
+    match result {
+        Err(ServerError::BadRequestMessage(reason)) => {
+            assert!(reason.contains("no-group-writes"), "{reason}");
+        }
+        other => panic!("the set must be refused with its policy named, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn stores_and_enforces() {
     // The stored set is served back and denies a previously allowed write.
@@ -142,7 +180,7 @@ async fn stores_and_enforces() {
 #[tokio::test]
 async fn stale_hash_conflicts() {
     let fx = setup().await;
-    let mut request = body("permission == 'write'");
+    let mut request = body("path.contains('/data/')");
     // A well-formed but stale digest must abort the write transaction as 409.
     request.expected_hash = Some("ff".repeat(32));
     let result = set_realm_policies(
@@ -158,22 +196,13 @@ async fn stale_hash_conflicts() {
 async fn group_authz_boundary() {
     // The owning group's config admin may set the group set; a stranger cannot.
     let fx = setup().await;
-    let (group, _) = drive(
-        CreateGroupOperation::new(CreateGroupConfig {
-            actor: fx.actor.clone(),
-            display_name: "policy group".to_string(),
-            owner_cap: None,
-        }),
-        &fx.state.get_ctx(),
-    )
-    .await
-    .unwrap();
+    let group_id = owned_group(&fx).await;
 
     let (_, Json(stored)) = set_group_policies(
         State(fx.state.clone()),
         RealmAuth(fx.admin.clone()),
-        Path(group.group_id.to_string()),
-        JsonBody(body("permission == 'write'")),
+        Path(group_id.to_string()),
+        JsonBody(body("path.contains('/data/')")),
     )
     .await
     .unwrap();
@@ -188,7 +217,7 @@ async fn group_authz_boundary() {
     let result = set_group_policies(
         State(fx.state.clone()),
         RealmAuth(stranger),
-        Path(group.group_id.to_string()),
+        Path(group_id.to_string()),
         JsonBody(body("true")),
     )
     .await;
@@ -322,13 +351,17 @@ async fn deny_covers_routes() {
     // A realm `permission == "write"` deny must block write, delete, and
     // admin routes the admin could otherwise reach, while reads still pass.
     let fx = setup().await;
-    let (_, Json(_stored)) = set_realm_policies(
-        State(fx.state.clone()),
-        RealmAuth(fx.admin.clone()),
-        JsonBody(body("permission == 'write'")),
-    )
-    .await
-    .unwrap();
+    // The route refuses to store this deny, but a replicated or older set can hold it.
+    let policies = body("permission == 'write'").policies;
+    let config = SetPoliciesConfig {
+        actor: fx.actor.clone(),
+        auth_context: fx.admin.clone(),
+        policies: vec![to_request_policy(&policies[0]).unwrap()],
+        expected_hash: None,
+    };
+    drive(SetPoliciesOperation::new(config), &fx.state.get_ctx())
+        .await
+        .unwrap();
 
     let realm = fx.realm_id;
     let write_routes = [
@@ -391,4 +424,60 @@ async fn requires_admin() {
     )
     .await;
     assert!(matches!(result, Err(ServerError::Forbidden)));
+}
+
+#[tokio::test]
+async fn refuses_realm_lockout() {
+    // No route could take back a set that denies the next change of it.
+    let fx = setup().await;
+    let deny = body("permission == 'write' && path.contains('/admin/')");
+    assert_refused(store(&fx, None, deny).await);
+}
+
+#[tokio::test]
+async fn refuses_misspelled_policy() {
+    // An unknown variable compiles, and then every evaluation fails and denies.
+    let fx = setup().await;
+    assert_refused(store(&fx, None, body("permision == 'write'")).await);
+}
+
+#[tokio::test]
+async fn refuses_group_lockout() {
+    let fx = setup().await;
+    let group_id = owned_group(&fx).await;
+    let deny = body("permission == 'write'");
+    assert_refused(store(&fx, Some(group_id), deny).await);
+}
+
+#[tokio::test]
+async fn examples_stay_editable() {
+    // An administrator who stores the documented example can still remove it.
+    let fx = setup().await;
+    let group_id = owned_group(&fx).await;
+    let doc = serde_json::to_value(router().into_openapi()).unwrap();
+    let mut failed = Vec::new();
+    for (path, scope) in [
+        ("/access/policies/group/{group_id}", Some(group_id)),
+        ("/access/policies/realm", None),
+    ] {
+        let body = &doc["paths"][path]["put"]["requestBody"]["content"]["application/json"];
+        let mut example: SetPoliciesRequest =
+            serde_json::from_value(body["example"].clone()).unwrap();
+        example.expected_hash = None;
+        // A file whose name ends like the path of the settings gets no way around the example.
+        let policies: ServerResult<Vec<_>> =
+            example.policies.iter().map(to_request_policy).collect();
+        let file = format!("/realm/g/{group_id}/data/node/bucket/admin/config");
+        let denied = refuse_lockout(&policies.unwrap(), &fx.admin, &file);
+        assert!(denied.is_err(), "{path} lets a file through");
+        store(&fx, scope, example).await.unwrap();
+        let empty = SetPoliciesRequest {
+            policies: Vec::new(),
+            expected_hash: None,
+        };
+        if let Err(error) = store(&fx, scope, empty).await {
+            failed.push((path, error));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
 }

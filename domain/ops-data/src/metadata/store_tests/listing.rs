@@ -1,4 +1,4 @@
-//! Tests the group record listing: live records only, refused past its candidate budget.
+//! Tests that the group record listing answers with live records only.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 

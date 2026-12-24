@@ -894,6 +894,7 @@ mod tests {
             source_policies: Vec::new(),
             served_source: None,
             reference_bound: false,
+            holder_encrypted: false,
         };
         let local_err = read.next(IoResult::Child(aruna_core::calls::ChildOutcome::new(Ok::<
             GetObjectResult,

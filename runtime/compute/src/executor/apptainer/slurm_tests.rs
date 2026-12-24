@@ -4,6 +4,7 @@
 
 use super::scheduler::quote;
 use super::*;
+use crate::executor::apptainer::tests::disk_request;
 use aruna_core::compute::{AttemptRef, TaskInput};
 use bytes::Bytes;
 use std::os::unix::fs::PermissionsExt;
@@ -109,6 +110,14 @@ fn spec(context: &FenceContext) -> TaskSpec {
     spec
 }
 
+#[test]
+fn offers_no_disk() {
+    // The backend refuses every task with a disk size, so its offer must not take one.
+    let limits = Fixture::new().backend.capabilities().limits;
+    assert!(limits.fits(&disk_request(0)));
+    assert!(!limits.fits(&disk_request(1)));
+}
+
 #[tokio::test]
 async fn runs_to_exit() {
     let fixture = Fixture::new();
@@ -150,6 +159,28 @@ async fn runs_to_exit() {
     assert_eq!(logs.unwrap().stdout, b"hello");
     backend.cleanup(&context).await.unwrap();
     assert!(!directory.join("workspace").exists());
+}
+
+#[tokio::test]
+async fn missing_output_permanent() {
+    // The ended job never wrote its output, and a second read finds the same workspace.
+    let fixture = Fixture::new();
+    let context = context();
+    let backend = &fixture.backend;
+    let cancel = CancellationToken::new();
+    (backend.submit(&context, &spec(&context), &cancel).await).unwrap();
+    fixture.set_job(
+        "100",
+        "COMPLETED|0:0|2026-11-03T10:00:00|2026-11-03T10:01:00",
+    );
+
+    let fetched = backend.fetch_output(&context, "/out/result.txt").await;
+
+    let error = fetched.unwrap_err();
+    assert!(
+        matches!(&error, BackendError::InvalidSpec(reason) if reason.contains("/out/result.txt")),
+        "{error}"
+    );
 }
 
 #[tokio::test]

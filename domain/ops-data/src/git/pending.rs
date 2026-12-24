@@ -481,6 +481,9 @@ mod tests {
     fn failure_keeps_order() {
         let failed = child(Err::<(), _>(GitError::Unavailable));
         assert_eq!(applying().next(failed), Err(GitError::Unavailable));
+        // A full group has room again later, so its merge is never dropped.
+        let full = || GitError::WriteRefused("full".to_string());
+        assert_eq!(applying().next(child(Err::<(), _>(full()))), Err(full()));
     }
 
     fn exported() -> IoResult {

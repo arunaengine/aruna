@@ -16,6 +16,7 @@ use aruna_scheduler::TaskHandle;
 
 use crate::jobs::demand::{DemandSnapshotOperation, merge_view};
 use crate::jobs::lifecycle::held::HeldReservations;
+use crate::jobs::quota::QuotaCheckOperation;
 use crate::node::info::flows::DepartureStateOperation;
 use crate::node::info::flows::{
     GroupDemandOperation, ObservePlacementOperation, OperatorDrainOperation, RefreshInfoOperation,
@@ -26,7 +27,8 @@ use crate::node::info::write::PUBLISH_OWED_KEY;
 use aruna_core::compute::quota::ComputeDemandSnapshot;
 use aruna_core::compute::quota::ComputeReservationSnapshot;
 use aruna_core::compute::quota::{
-    DemandFamily, DemandGroup, JobReservationRecord, MAX_DEMAND_FAMILIES,
+    DemandFamily, DemandGroup, JobReservationRecord, MAX_DEMAND_FAMILIES, MAX_DEMAND_GROUPS,
+    QuotaDenied,
 };
 use aruna_core::document::DocumentTarget;
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
@@ -48,7 +50,8 @@ use aruna_core::placement::held_buckets;
 use aruna_core::placement::resolver::build_view;
 use aruna_core::storage_entries::metadata_registry_key;
 use aruna_core::structs::execution::job::family::{
-    JobFamilyId, JobFamilyRecord, JobRecordEnvelope, JobRecordKind, LogicalJobState,
+    EffectiveResources, JobFamilyId, JobFamilyRecord, JobRecordEnvelope, JobRecordKind,
+    LogicalJobState,
 };
 use aruna_core::structs::execution::job::input::WORKFLOW_RUN_TAG;
 use aruna_core::structs::execution::job::record_keys::kind_prefix;
@@ -824,7 +827,7 @@ async fn publishes_separate_snapshots() {
     let stored = node_info_row(&ctx, local).await.unwrap().expect("document");
     let group = stored.demand.group(&group_id).expect("group demand");
     assert_eq!(group.families.len(), 2);
-    assert!(!group.truncated);
+    assert_eq!(group.rest.count, 0);
     assert_eq!(stored.demand.epoch, stored.epoch);
     // Reservations are exact and local; they never enter logical demand.
     assert_eq!(stored.reservation.reserved.count, 1);
@@ -856,7 +859,7 @@ fn held_demand(node_id: NodeId, group_id: Ulid, families: Vec<DemandFamily>) -> 
                 groups: vec![DemandGroup {
                     group_id,
                     families,
-                    truncated: false,
+                    rest: ResourceTotals::default(),
                 }],
                 truncated: false,
             },
@@ -1143,8 +1146,8 @@ fn indexed_family(index: usize) -> JobFamilyId {
 
 #[tokio::test]
 async fn truncates_busy_group() {
-    // A group that overflows the shared family budget is flagged alone: a
-    // quiet group keeps a complete view and admits normally.
+    // A group that overflows the shared family budget sums up its other
+    // families alone: a quiet group keeps every family it named.
     let ctx = test_ctx();
     let realm_id = RealmId::from_bytes([14u8; 32]);
     let busy = Ulid::from_bytes([1u8; 16]);
@@ -1166,10 +1169,10 @@ async fn truncates_busy_group() {
     assert!(!snapshot.truncated);
     assert!(snapshot.validate().is_ok());
     let busy_group = snapshot.group(&busy).expect("busy group");
-    assert!(busy_group.truncated);
+    assert_eq!(busy_group.rest.count, 2);
     assert_eq!(busy_group.families.len(), MAX_DEMAND_FAMILIES - 1);
     let quiet_group = snapshot.group(&quiet).expect("quiet group");
-    assert!(!quiet_group.truncated);
+    assert_eq!(quiet_group.rest.count, 0);
     assert_eq!(quiet_group.families.len(), 1);
 }
 
@@ -1206,7 +1209,7 @@ async fn groups_run_tasks() {
 
     assert!(snapshot.validate().is_ok());
     let view = snapshot.group(&group).expect("group");
-    assert!(!view.truncated);
+    assert_eq!(view.rest.count, 0);
     assert_eq!(view.families.len(), 3);
     let cpu: u32 = view
         .families
@@ -1214,6 +1217,76 @@ async fn groups_run_tasks() {
         .map(|family| family.resources.cpu_cores)
         .sum();
     assert_eq!(cpu as usize, 2 * (tasks + 1));
+}
+
+/// What the quota check says to one more job of `group_id` when its limit is `max_jobs`.
+async fn quota_denial(
+    ctx: &DriverContext,
+    group_id: Ulid,
+    max_jobs: usize,
+    fresh: &BTreeMap<NodeId, HeldHeartbeat>,
+) -> Option<QuotaDenied> {
+    let members: Vec<NodeId> = [node(1)].iter().chain(fresh.keys()).copied().collect();
+    let mut config = realm_config(RealmId::from_bytes([14u8; 32]), &members);
+    config.compute.default_group_quota.max_jobs = Some(max_jobs as u32);
+    let resources = EffectiveResources {
+        cpu_cores: 1,
+        ram_bytes: 0,
+        disk_bytes: 0,
+        max_walltime_ms: 1,
+        preemptible: false,
+        gpus: 0,
+    };
+    let check = QuotaCheckOperation::new(config, node(1), group_id, resources, fresh.clone());
+    drive(check, ctx).await.expect("the view is readable").0
+}
+
+/// The heartbeat of node 2 with the demand `ctx` publishes.
+async fn published_demand(ctx: &DriverContext) -> BTreeMap<NodeId, HeldHeartbeat> {
+    let mut held = held_demand(node(2), Ulid::nil(), Vec::new());
+    held.heartbeat.demand = demand_snapshot(ctx).await;
+    BTreeMap::from([(node(2), held)])
+}
+
+#[tokio::test]
+async fn counts_unnamed_jobs() {
+    // Open jobs past the ones a snapshot names still count one by one against the group's
+    // limit, on the node that holds them and on a peer that reads its heartbeat.
+    let ctx = test_ctx();
+    let realm_id = RealmId::from_bytes([14u8; 32]);
+    let group = Ulid::from_bytes([1u8; 16]);
+    let open = MAX_DEMAND_FAMILIES + 1;
+    for index in 0..open {
+        let family = indexed_family(index);
+        write_family(&ctx, realm_id, family, group, LogicalJobState::Queued).await;
+    }
+    let fresh = published_demand(&ctx).await;
+
+    for (ctx, fresh) in [(&ctx, &BTreeMap::new()), (&test_ctx(), &fresh)] {
+        assert_eq!(quota_denial(ctx, group, 500, fresh).await, None);
+        let denied = quota_denial(ctx, group, open, fresh).await.expect("full");
+        assert_eq!((denied.observed, denied.limit), (open as u64, open as u64));
+    }
+}
+
+#[tokio::test]
+async fn admits_idle_group() {
+    // Open jobs of many other groups never refuse the first job of a group that has none.
+    let ctx = test_ctx();
+    let realm_id = RealmId::from_bytes([14u8; 32]);
+    let idle = Ulid::from_parts(9_999, 0);
+    let mut fresh = BTreeMap::new();
+    for index in 0..=MAX_DEMAND_GROUPS.max(40) {
+        if index == 40 {
+            fresh = published_demand(&ctx).await;
+        }
+        let (family, group) = (indexed_family(index), Ulid::from_parts(index as u64 + 1, 0));
+        write_family(&ctx, realm_id, family, group, LogicalJobState::Queued).await;
+    }
+
+    let local = quota_denial(&ctx, idle, 4, &BTreeMap::new()).await;
+    let peer = quota_denial(&test_ctx(), idle, 4, &fresh).await;
+    assert_eq!((local, peer), (None, None));
 }
 
 #[tokio::test]

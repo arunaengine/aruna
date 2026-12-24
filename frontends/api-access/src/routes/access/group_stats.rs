@@ -22,6 +22,7 @@ use aruna_ops_data::s3::realm_usage::RealmUsageScope;
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::groups::admin_check::{AdminCheckOperation, realm_groups_path};
 use aruna_ops_identity::groups::list_groups::ListGroupOperation;
+use aruna_ops_identity::users::resolve_users::{ResolveUsersInput, ResolveUsersOperation};
 use aruna_ops_work::jobs::recent::RecentJobsOperation;
 use aruna_runner::driver::drive;
 use axum::Json;
@@ -91,6 +92,7 @@ pub struct GroupStatsList {
 **Behavior**
 - Members, admins, buckets, objects, bytes, quota use and job counts only. No bucket, object,
   dataset or metadata name is returned, and the route grants no read access to the group's data.
+- Members and admins leave out service accounts, such as those of automations and applets.
 - Bucket, object and byte figures are realm-wide totals from the usage summaries the nodes
   publish, so they trail recent writes. Quota use counts like `GET /access/groups/{id}/usage`.
 - `running_jobs`, `recent_jobs` and `active_tokens` count what this node holds."#,
@@ -283,12 +285,22 @@ async fn group_stats(
 ) -> ServerResult<GroupStatsResponse> {
     let realm_id = state.get_realm_id();
     let group_id = group.group_id;
-    let members: HashSet<UserId> = auth_doc
+    let mut members: HashSet<UserId> = auth_doc
         .roles
         .values()
         .flat_map(|role| role.assigned_users.iter().copied())
         .filter(|user| !user.is_nil())
         .collect();
+    let accounts = ResolveUsersOperation::new(ResolveUsersInput {
+        realm_id,
+        user_ids: members.iter().copied().collect(),
+    });
+    let accounts = drive(accounts, &state.get_ctx())
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    for account in accounts.users.iter().filter(|account| account.service) {
+        members.remove(&account.user_id);
+    }
     let admins = members
         .iter()
         .filter(|user| auth_doc.is_admin(realm_id, **user))

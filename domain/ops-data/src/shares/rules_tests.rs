@@ -54,6 +54,8 @@ fn uploads_need_folder() {
     assert_eq!(validate_link(&link(object, ShareMode::Read), 100), Ok(()));
     let dataset = ShareTarget::Dataset {
         document_id: Ulid::from_bytes([7; 16]),
+        places: None,
+        contents: Vec::new(),
     };
     let upload = link(dataset, ShareMode::ReadUpload);
     assert_eq!(
@@ -175,4 +177,62 @@ fn numbering_keeps_extension() {
     assert_eq!(numbered_key("report", 1), "report (1)");
     assert_eq!(numbered_key(".env", 1), ".env (1)");
     assert_eq!(numbered_key("in/a.tar.gz", 3), "in/a.tar (3).gz");
+}
+
+// Only the scripts of runs at the root of a whole shared bucket are hidden: paths that merely look
+// alike are the users' own, and a link into the folder shows it.
+#[test]
+fn only_scripts_hidden() {
+    let bucket = "shared".to_string();
+    let whole = ShareTarget::Bucket {
+        bucket: bucket.clone(),
+    };
+    for key in [".aruna/scripts/", ".aruna/scripts/run/script.sh"] {
+        assert!(hidden_key(&whole, key), "{key}");
+        let folder = ShareTarget::Folder {
+            bucket: bucket.clone(),
+            prefix: ".aruna/scripts/".to_string(),
+        };
+        assert!(!hidden_key(&folder, key), "{key}");
+    }
+    for key in [
+        ".aruna",
+        ".aruna/",
+        ".aruna/notes.txt",
+        ".aruna/scripts",
+        ".aruna/scripts-old/a.sh",
+        ".aruna-notes",
+        "data/.aruna/scripts/run/script.sh",
+    ] {
+        assert!(!hidden_key(&whole, key), "{key}");
+    }
+}
+
+#[test]
+fn noted_places_open() {
+    let target = |places| ShareTarget::Dataset {
+        document_id: Ulid::from_bytes([7; 16]),
+        places: Some(places),
+        contents: vec![[8; 32]],
+    };
+    let object = ShareTarget::Object {
+        bucket: "data".into(),
+        key: "in".into(),
+    };
+    let shared = link(target(vec![object, folder("runs/")]), ShareMode::Read);
+    let other = Ulid::from_bytes([31; 16]);
+    let opens = |key, below| opens_place(&shared, other, ("data", key), None, below);
+    assert!(opens("in", false) && opens("runs/", true) && opens("runs/1/a.txt", false));
+    // A noted file opens no folder of its name, and a noted folder none above it.
+    assert!(!opens("in", true) && !opens("", true) && !opens("run.txt", false));
+    assert!(opens_place(
+        &shared,
+        shared.group_id,
+        ("data", ""),
+        None,
+        true
+    ));
+    // Noted content opens at any key, but only as that content.
+    let holds = |hash| opens_place(&shared, other, ("data", "b.txt"), Some([hash; 32]), false);
+    assert!(holds(8) && !holds(9) && !opens("b.txt", false));
 }

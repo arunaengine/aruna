@@ -223,7 +223,7 @@ pub(super) fn failure(error: GitError) -> Response {
         GitError::Stale => (StatusCode::PRECONDITION_FAILED, "stale"),
         GitError::Exists => (StatusCode::CONFLICT, "exists"),
         GitError::Locked(_) => (StatusCode::CONFLICT, "locked"),
-        GitError::Conflict => (StatusCode::CONFLICT, "conflict"),
+        GitError::Conflict | GitError::WriteRefused(_) => (StatusCode::CONFLICT, "conflict"),
         GitError::Refused(_) => (StatusCode::BAD_REQUEST, "refused"),
         GitError::Invalid => (StatusCode::BAD_REQUEST, "invalid"),
         GitError::NotHook => (StatusCode::FORBIDDEN, "forbidden"),

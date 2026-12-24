@@ -22,6 +22,7 @@ use aruna_runner::driver::drive;
 use aruna_runner::position::seal_cursor;
 use s3s::dto::{ETag, ETagCondition, GetObjectOutput, StreamingBlob};
 use s3s::{S3Response, S3Result, s3_error};
+use std::collections::HashMap;
 
 use super::ArunaS3Service;
 use super::object::object_range_request;
@@ -100,10 +101,14 @@ impl ArunaS3Service {
         &self,
         (access, admitted): (&UserAccess, Option<&AuthContext>),
         bucket: &str,
-        linked: &(VersionSourceBinding, SourceMetadata),
+        linked: &(
+            VersionSourceBinding,
+            SourceMetadata,
+            HashMap<String, String>,
+        ),
         (range, conditions): (Option<s3s::dto::Range>, ReadConditions),
     ) -> S3Result<S3Response<GetObjectOutput>> {
-        let (binding, recorded) = linked;
+        let (binding, recorded, metadata) = linked;
         let target = LinkTarget::of(binding, self.realm_id)
             .ok_or_else(|| s3_error!(InternalError, "The link record is malformed"))?;
         let caller = self.link_caller(access, bucket, admitted).await;
@@ -146,6 +151,9 @@ impl ArunaS3Service {
             Some(resolved) => resolved.content_length,
             None => i64::try_from(recorded.content_length).unwrap_or(i64::MAX),
         };
+        // As on HEAD, what is set on the link itself wins over what its target recorded.
+        let fields =
+            self.build_response_fields(None, None, Some(metadata), Some(recorded), None, None);
         let output = GetObjectOutput {
             body: Some(StreamingBlob::wrap(blob)),
             accept_ranges: Some("bytes".to_string()),
@@ -153,8 +161,9 @@ impl ArunaS3Service {
             content_range: resolved
                 .as_ref()
                 .map(|resolved| resolved.content_range.clone()),
-            content_type: recorded.content_type.clone(),
+            content_type: fields.content_type,
             e_tag,
+            metadata: fields.metadata,
             ..Default::default()
         };
         Ok(match resolved.is_some() {

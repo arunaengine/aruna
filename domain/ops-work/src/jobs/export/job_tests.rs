@@ -2,12 +2,15 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::blob_paths::MAX_HASH_ALIASES;
 use aruna_core::events::Event;
 use aruna_core::jobs::JobEvent;
+use aruna_core::structs::execution::job::input::ExportReportSource;
 use aruna_core::structs::execution::job::local::JobError;
 
 use super::super::OpenStatus;
-use super::super::tests::{export_scope, plain_entity};
+use super::super::resolve::CandidateSource;
+use super::super::tests::{export_scope, plain_entity, stored_candidate};
 use super::*;
 use crate::jobs::repository::test_support::{artifact, child};
 
@@ -66,6 +69,34 @@ fn resumed_job_reports() {
         checkpoint: false,
     }));
     assert_eq!(run.next(answer), Ok(Next::Call(report)));
+}
+
+// A resumed export goes on, however many contents its candidates already name.
+#[test]
+fn resumes_many_contents() {
+    let entities = (0..=MAX_HASH_ALIASES).map(|index| {
+        let mut candidate = stored_candidate();
+        candidate.report_source = ExportReportSource::Hash;
+        if let CandidateSource::Local {
+            permission_path, ..
+        } = &mut candidate.source
+        {
+            permission_path.push_str(&index.to_string());
+        }
+        let mut entity = plain_entity("a");
+        entity.candidates = vec![candidate];
+        entity
+    });
+    let stored = ExportCheckpoint {
+        entities: entities.collect(),
+        phase: ExportPhase::Plan,
+        ..Default::default()
+    };
+    let mut run = ExportRunOperation::new(export_scope());
+    run.resumed(Some(stored)).unwrap();
+    let next = run.stopped(JobStops::default());
+    assert!(matches!(next, Ok(Next::Call(_))), "{next:?}");
+    assert!(matches!(run.step, Step::Policies(_)));
 }
 
 // An unreadable checkpoint leaves the job to a later attempt.

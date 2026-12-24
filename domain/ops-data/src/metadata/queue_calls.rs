@@ -32,9 +32,10 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::git::{CaptureMark, GitAnswer, GitNode, schedule_capture_drain};
 use aruna_core::keyspaces::{
-    CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE, IRI_INDEX_KEYSPACE,
-    MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE, RAW_REVISION_KEYSPACE, REPOSITORY_LINK_KEYSPACE,
+    CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
+    DOCUMENT_JOB_KEYSPACE, IRI_INDEX_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, RAW_REVISION_KEYSPACE,
+    REPOSITORY_LINK_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord,
@@ -48,7 +49,7 @@ use aruna_core::rows::SettleRowsOperation;
 use aruna_core::storage_entries::{
     capture_key, create_event_entry, dead_letter_entry, dead_letter_key, document_job_entry,
     document_job_key, document_job_prefix, graph_lifecycle_entry, logged_event_reads,
-    materialization_job_key, materialization_status_entry,
+    materialization_job_key, materialization_status_entry, registry_write_entries,
 };
 use aruna_core::task::{TaskEvent, TaskKey};
 use aruna_core::types::{Key, Value};
@@ -595,6 +596,70 @@ fn applied_scaffold_marked() {
     let created = IoResult::Event(Box::new(Event::Metadata(created)));
     let export = MetadataEffect::ExportRoCrate { graph_iri };
     assert_eq!(operation.next(created), Ok(graph_call(export)));
+}
+
+// The commit that stores the graph and the raw text of the newest event also lets in the readers
+// the row held back; an event before the newest one lets in nobody.
+#[test]
+fn finish_opens_row() {
+    for newest in [true, false] {
+        let mut row = event().record;
+        row.public = false;
+        if !newest {
+            row.last_event_id = row.last_event_id.increment().unwrap();
+        }
+        let status = materialization_success_status(&job(1), &event(), None, 50);
+        let raw = materialized(None).raw_state_write.expect("a state row");
+        let mut stored = CompletedMaterializationJob::without_rows(job_key(), sidecar_key(), None);
+        stored.status = Some(status);
+        stored.raw_state_write = Some(raw.clone());
+        stored.opens = true;
+        let mut commit =
+            CommitFinishOperation::new(vec![FinishedMaterializationJob::Completed(stored)]);
+        commit.first().unwrap();
+        let held = Some(postcard::to_allocvec(&row).unwrap().into());
+        let asked = commit.next(IoResult::Values(vec![None, held]));
+        let written = linked(&mut commit, asked, false);
+        let Ok(Next::Call(IoCall::Write(writes))) = written else {
+            panic!("expected the finish writes, got {written:?}");
+        };
+        assert!(writes.contains(&raw));
+        row.public = true;
+        for entry in registry_write_entries(&row).unwrap() {
+            assert_eq!(writes.contains(&entry), newest, "{}", entry.0);
+        }
+        commit.next(IoResult::Done).unwrap();
+        let done = CommitOutcome {
+            opened: Vec::from_iter(newest.then_some(row)),
+            marked: false,
+        };
+        assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(done)));
+    }
+}
+
+// One finish of an older public change and the newest private one keeps the document closed.
+#[test]
+fn close_wins_batch() {
+    let mut first = captured(ids().1, "open", true);
+    let FinishedMaterializationJob::Completed(job) = &mut first else {
+        panic!("a completed job");
+    };
+    job.opens = true;
+    let id = ids().1.increment().unwrap();
+    let mut last = create_event(ids().0, id, "closed");
+    last.record.public = false;
+    let pending = MaterializationStatusRecord::pending(&last, 45);
+    let row = postcard::to_allocvec(&last.record).unwrap().into();
+    let status = materialization_status_entry(&pending).unwrap().2;
+
+    let mut finish = CommitFinishOperation::new(vec![first, captured(id, "closed", true)]);
+    finish.first().unwrap();
+    let asked = finish.next(IoResult::Values(vec![Some(status), Some(row), None]));
+    let written = linked(&mut finish, asked, false);
+    let Ok(Next::Call(IoCall::Write(writes))) = written else {
+        panic!("expected the finish writes, got {written:?}");
+    };
+    assert!((writes.iter()).all(|(space, _, _)| *space != DOCUMENT_INDEX_KEYSPACE));
 }
 
 // The finish that stores a create's graph queues its capture mark as the document's first and
@@ -1326,6 +1391,12 @@ fn readers_follow_content() {
         for (change, answer) in changes {
             same_call(turn, Ok(Next::Call(metadata_call(change))));
             turn = run.next(answer);
+            // An opening looks for an earlier change that is set aside before it lets readers in.
+            if matches!(turn, Ok(Next::Call(IoCall::Page { .. }))) {
+                assert!(public, "only an opening waits");
+                let (rows, next) = (Vec::new(), None);
+                turn = run.next(IoResult::Page { rows, next });
+            }
         }
         let export = MetadataEffect::ExportRoCrate { graph_iri };
         same_call(turn, Ok(Next::Call(metadata_call(export))));

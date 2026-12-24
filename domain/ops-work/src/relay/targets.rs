@@ -289,12 +289,13 @@ impl Operation for CoordinatorTargetOperation {
     }
 }
 
-/// The urls relayed routes go to: the management peers, or the list installed on a device.
+/// The urls relayed routes go to: the management peers, or the list installed on a device. Beside
+/// them the number of management peers the realm names, also of those without a known url.
 #[derive(Debug, PartialEq)]
 pub struct PeerTargetsOperation {
     realm_id: RealmId,
     here: NodeId,
-    peers: Option<Vec<String>>,
+    peers: Option<(Vec<String>, usize)>,
 }
 
 impl PeerTargetsOperation {
@@ -308,24 +309,26 @@ impl PeerTargetsOperation {
 }
 
 impl Operation for PeerTargetsOperation {
-    type Output = Vec<String>;
+    type Output = (Vec<String>, usize);
     type Error = TargetError;
 
-    fn first(&mut self) -> Result<Next<Vec<String>>, TargetError> {
+    fn first(&mut self) -> Result<Next<Self::Output>, TargetError> {
         Ok(Next::Call(IoCall::child(RealmNodesOperation::new(
             self.realm_id,
         ))))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Vec<String>>, TargetError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, TargetError> {
         match self.peers.take() {
-            Some(peers) => {
+            Some((peers, named)) => {
                 let installed = result.child::<Vec<String>, IoError>()?.unwrap_or_default();
-                Ok(Next::Done(relay_targets(peers, installed)))
+                Ok(Next::Done((relay_targets(peers, installed), named)))
             }
             None => {
                 let nodes = result.child::<RealmNodes, TargetError>()??;
-                self.peers = Some(peer_management_urls(self.here, &nodes));
+                let managers = management_node_urls(&nodes.config, |_| None);
+                let named = (managers.iter()).filter(|(node, _)| *node != self.here);
+                self.peers = Some((peer_management_urls(self.here, &nodes), named.count()));
                 let installed = installed_management_urls(self.realm_id);
                 Ok(Next::Call(IoCall::child(installed)))
             }

@@ -313,6 +313,79 @@ async fn visit_stays_scoped() {
     assert_eq!(code(error), "read_only");
 }
 
+fn bucket_request(mode: ShareModeBody) -> CreateShareRequest {
+    CreateShareRequest {
+        target: ShareTargetBody::Bucket {
+            bucket: BUCKET.to_string(),
+        },
+        ..folder_request("", mode)
+    }
+}
+
+// A link to a whole bucket neither lists nor serves the scripts of runs, and takes no upload
+// among them; a link to the folder itself shows them.
+#[tokio::test]
+async fn run_scripts_hidden() {
+    let node = node_state().await;
+    put_text(&node, ".aruna/scripts/run/script.sh", "secret").await;
+    put_text(&node, "table.csv", "1,2").await;
+    let request = bucket_request(ShareModeBody::ReadUpload);
+    let shared = create(&node, &node.owner, request).await.unwrap();
+    let visit = open(&node, &shared.token, None).await.unwrap();
+    assert_eq!(list(&node, &visit, "").await.unwrap(), ["table.csv"]);
+    for folder in [".aruna/", ".aruna/scripts/", ".aruna/scripts/run/"] {
+        let listed = list(&node, &visit, folder).await.unwrap();
+        assert!(listed.is_empty(), "{folder}: {listed:?}");
+    }
+    let script = ".aruna/scripts/run/script.sh";
+    let refused = download(&node, &visit, script).await.unwrap_err();
+    assert_eq!(code(refused), "not_found");
+    let refused = upload(&node, &visit, script, "mine").await.unwrap_err();
+    assert_eq!(code(refused), "bad_request");
+
+    let request = folder_request(".aruna/scripts/", ShareModeBody::Read);
+    let inside = create(&node, &node.owner, request).await.unwrap();
+    let visit = open(&node, &inside.token, None).await.unwrap();
+    assert_eq!(
+        list(&node, &visit, "run/").await.unwrap(),
+        ["run/script.sh"]
+    );
+    let (_, bytes) = download(&node, &visit, "run/script.sh").await.unwrap();
+    assert_eq!(bytes, b"secret");
+}
+
+// A user's own files at such paths stay visible beside the scripts, and nothing replaces them.
+#[tokio::test]
+async fn own_paths_shown() {
+    let node = node_state().await;
+    let nested = "data/.aruna/scripts/run/script.sh";
+    for key in [
+        ".aruna/scripts/run/script.sh",
+        ".aruna/notes.txt",
+        ".aruna-notes",
+        nested,
+    ] {
+        put_text(&node, key, key).await;
+    }
+    let request = bucket_request(ShareModeBody::ReadUpload);
+    let shared = create(&node, &node.owner, request).await.unwrap();
+    let visit = open(&node, &shared.token, None).await.unwrap();
+    assert_eq!(
+        list(&node, &visit, "").await.unwrap(),
+        [".aruna-notes", ".aruna/", "data/"]
+    );
+    let own = list(&node, &visit, ".aruna/").await.unwrap();
+    assert_eq!(own, [".aruna/notes.txt"]);
+    for key in [".aruna/notes.txt", ".aruna-notes", nested] {
+        let (_, bytes) = download(&node, &visit, key).await.unwrap();
+        assert_eq!(bytes, key.as_bytes());
+    }
+    let placed = upload(&node, &visit, ".aruna/notes.txt", "other").await;
+    assert_eq!(placed.unwrap(), ".aruna/notes (1).txt");
+    let (_, kept) = download(&node, &visit, ".aruna/notes.txt").await.unwrap();
+    assert_eq!(kept, b".aruna/notes.txt");
+}
+
 #[tokio::test]
 async fn password_opens_once() {
     let node = node_state().await;
@@ -392,6 +465,70 @@ async fn upload_never_overwrites() {
         .await
         .unwrap();
     assert_eq!(uploaded, b"new");
+}
+
+/// Lets the node hold datasets, and stores one of its group whose root names `file`.
+async fn describe_file(node: &Node, file: serde_json::Value) -> Ulid {
+    use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
+    let (realm_id, node_id) = (node.owner.realm_id, node.state.get_node_id());
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.seed_default_placement();
+    config.ensure_node(node_id, RealmNodeKind::Server);
+    config.seed_job_control(node_id, 0);
+    let actor = Actor {
+        node_id,
+        user_id: node.owner.user_id,
+        realm_id,
+    };
+    let config = config.to_bytes(&actor).unwrap();
+    let key = realm_id.as_bytes().to_vec().into();
+    let context = node.state.get_ctx();
+    crate::tests::routes::write_doc(&context, REALM_CONFIG_KEYSPACE, key, config.into()).await;
+    let owner = (&node.state, &node.owner, node.group_id);
+    crate::tests::datasets::describe_entities(owner, "/shared", false, vec![file]).await
+}
+
+// A dataset file named by its content and its path is served with that content, also after the
+// path holds other bytes.
+#[tokio::test]
+async fn named_content_served() {
+    use super::dataset::{DatasetTicketRequest, dataset_ticket};
+    use aruna_core::structs::storage::data::identity::content_id;
+    let node = node_state().await;
+    put_text(&node, "data/a.csv", "first").await;
+    let entity_id = content_id(*blake3::hash(b"first").as_bytes());
+    let file = serde_json::json!({
+        "@id": entity_id,
+        "@type": "File",
+        "contentUrl": format!("s3://{BUCKET}/data/a.csv"),
+    });
+    let document_id = describe_file(&node, file).await;
+    let request = CreateShareRequest {
+        target: ShareTargetBody::Dataset {
+            dataset_id: document_id.to_string(),
+        },
+        ..folder_request("", ShareModeBody::Read)
+    };
+    let link = create(&node, &node.owner, request).await.unwrap();
+    let visit = open(&node, &link.token, None).await.unwrap();
+    let served = async || {
+        let request = JsonBody(DatasetTicketRequest {
+            entity_id: entity_id.clone(),
+            name: None,
+        });
+        let state = State(node.state.clone());
+        let Json(ticket) = dataset_ticket(state, share_headers(&visit), request)
+            .await
+            .unwrap();
+        fetch(&node, ticket.path.split_once("ticket=").unwrap().1)
+            .await
+            .unwrap()
+    };
+    assert_eq!(served().await, b"first");
+    put_text(&node, "data/a.csv", "second").await;
+    assert_eq!(served().await, b"first");
 }
 
 /// Gives `user` a role in the node's group with exactly `rules` below the bucket.

@@ -40,7 +40,7 @@ pub struct PinnedCreate {
     pub message: Option<String>,
 }
 
-/// Mints the id of a new private document at `path` and pins the node that creates it: this
+/// Mints the id of a new document at `path` and pins the node that creates it: this
 /// node when it holds the id's bucket, else the first other holder of that bucket.
 #[derive(Debug, PartialEq)]
 pub struct PinnedMintOperation {

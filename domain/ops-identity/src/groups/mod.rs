@@ -18,6 +18,8 @@ pub mod join_request;
 pub mod list_groups;
 pub mod list_requests;
 #[cfg(test)]
+mod lost_rights_tests;
+#[cfg(test)]
 mod named_clocks_tests;
 pub mod remove_member;
 pub mod remove_role;

@@ -124,7 +124,7 @@ applet bucket on the applet's host node and READ on its repository document.
         (status = 400, description = "Malformed body, an empty folder or too many bytes", body = ErrorResponse),
         (status = 403, description = "No WRITE on the held bucket", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
-        (status = 409, description = "No room for a draft, no repository, taken down, hosted elsewhere, or applets are off", body = ErrorResponse),
+        (status = 409, description = "No room for a draft, no repository, taken down, hosted elsewhere, applets are off, or the group's storage is full", body = ErrorResponse),
         (status = 503, description = "This node builds no applets", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -245,7 +245,7 @@ applet bucket on the applet's host node.
         (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "No WRITE on the held bucket", body = ErrorResponse),
         (status = 404, description = "No such applet or draft", body = ErrorResponse),
-        (status = 409, description = "The build still runs or was captured already", body = ErrorResponse)
+        (status = 409, description = "The build still runs or was captured already, or the group's storage is full", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -345,7 +345,7 @@ applet bucket on the applet's host node.
         (status = 201, description = "The new private version", body = ReleasedVersion),
         (status = 403, description = "No WRITE on the held bucket", body = ErrorResponse),
         (status = 404, description = "No such applet or draft", body = ErrorResponse),
-        (status = 409, description = "The draft is not ready, the applet is taken down, or the version number moved", body = ErrorResponse)
+        (status = 409, description = "The draft is not ready, the applet is taken down, the version number moved, or the group's storage is full", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

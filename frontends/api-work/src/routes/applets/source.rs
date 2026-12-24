@@ -246,7 +246,7 @@ applet bucket on the applet's host node and READ on its repository document.
         (status = 400, description = "Malformed body, no index.html, an invalid path, or too many bytes", body = ErrorResponse),
         (status = 403, description = "No WRITE on the held bucket", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
-        (status = 409, description = "The applet has no repository, is taken down or hosted elsewhere, or applets are off", body = ErrorResponse)
+        (status = 409, description = "The applet has no repository, is taken down or hosted elsewhere, applets are off, or the group's storage is full", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

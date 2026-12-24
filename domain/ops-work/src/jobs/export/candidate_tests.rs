@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::tests::hash_lookup;
+use super::tests::{hash_lookup, plain_entity};
 use super::*;
 use crate::jobs::export::archive::failure_outcome;
 use crate::jobs::export::consent::UnheldBucketOperation;
@@ -12,6 +12,7 @@ use crate::jobs::export::sources::{AliasState, ResolveEntriesOperation, alias_al
 use crate::tests::export::{
     crate_document, job_context, open_candidate, probe_sources, recognized_entities, scope_of,
 };
+use aruna_core::blob_paths::MAX_HASH_ALIASES;
 use aruna_core::effects::BlobEffect;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::BlobEvent;
@@ -22,7 +23,8 @@ use aruna_core::jobs::JobRunOutcome;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE, GROUP_KEYSPACE, PATHS_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
-use aruna_core::keyspaces::{BLOB_VERSIONS_KEYSPACE, S3_BUCKET_KEYSPACE};
+use aruna_core::keyspaces::{BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, S3_BUCKET_KEYSPACE};
+use aruna_core::structs::checksum::HASH_BLAKE3;
 use aruna_core::structs::execution::job::input::{ExportReportSource, ExportRoCrateSpec};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
@@ -621,6 +623,145 @@ async fn denies_foreign_alias() {
         &candidate.source,
         CandidateSource::Local { group_id, .. } if *group_id == foreign
     )));
+    node.net.shutdown().await;
+}
+
+/// Writes `writes` to the storage of the node in one batch.
+async fn write_rows(node: &BaoNode, writes: Vec<(&'static str, Vec<u8>, Vec<u8>)>) {
+    let rows = writes.into_iter();
+    let write = StorageEffect::BatchWrite {
+        writes: rows
+            .map(|row| (row.0, row.1.into(), row.2.into()))
+            .collect(),
+        txn_id: None,
+    };
+    assert!(matches!(
+        node.driver.storage_handle.send_storage_effect(write).await,
+        Event::Storage(StorageEvent::BatchWriteResult { .. })
+    ));
+}
+
+/// An export into another realm, which reads local copies only and asks no other node.
+fn local_spec(owner: UserId) -> ExportRoCrateSpec {
+    let mut spec = remote_spec(owner.realm_id, owner);
+    spec.selection = Some(
+        aruna_core::structs::execution::job::input::ExportSelection {
+            files: Vec::new(),
+            audience: RealmId::from_bytes([109; 32]),
+            intent_digest: String::new(),
+        },
+    );
+    spec
+}
+
+#[tokio::test]
+async fn resolves_many_contents() {
+    // The number of files is bounded by the entry limit of the export, not by its lookups.
+    let (node, owner, candidate) = local_candidate().await;
+    let CandidateSource::Local {
+        location,
+        group_id,
+        node_id,
+        ..
+    } = &candidate.source
+    else {
+        panic!("expected a local candidate")
+    };
+    let mut writes = Vec::new();
+    let mut entities = Vec::new();
+    for index in 0..=MAX_HASH_ALIASES {
+        let hash = *blake3::hash(&index.to_le_bytes()).as_bytes();
+        let (version_id, key) = (Ulid::from_parts(1, index as u128), format!("file-{index}"));
+        let mut location = location.clone();
+        location
+            .hashes
+            .insert(HASH_BLAKE3.to_string(), hash.to_vec());
+        let version = BlobVersion::materialized(
+            hash,
+            location.backend.clone(),
+            location.format.encoding(),
+            std::time::SystemTime::UNIX_EPOCH,
+            owner,
+            None,
+        );
+        let place = HashIndex::new(
+            hash,
+            version_id,
+            owner.realm_id,
+            *group_id,
+            *node_id,
+            "remote",
+            &key,
+        );
+        let version_key = VersionKey::new("remote", key, version_id);
+        writes.push((
+            BLOB_VERSIONS_KEYSPACE,
+            version_key.to_bytes().unwrap(),
+            version.to_bytes().unwrap(),
+        ));
+        writes.push((
+            BLOB_LOCATIONS_KEYSPACE,
+            location.location_key().unwrap().to_bytes(),
+            location.to_bytes().unwrap(),
+        ));
+        writes.push((PATHS_INDEX_KEYSPACE, place.to_bytes().unwrap(), Vec::new()));
+        let mut entity = plain_entity(&format!("file-{index}"));
+        entity.hash = Some(hash);
+        entities.push(entity);
+    }
+    write_rows(&node, writes).await;
+
+    let ctx = job_context(node.driver.clone(), node.net.node_id());
+    let scope = scope_of(&ctx, &local_spec(owner));
+    let resolve = ResolveEntriesOperation::new(scope, entities, AliasState::default());
+    let resolved = drive(resolve, ctx.driver.as_ref()).await.unwrap();
+    assert_eq!(resolved.entities.len(), MAX_HASH_ALIASES + 1);
+    let found = |entity: &ExportEntity| entity.omission.is_none() && entity.candidates.len() == 1;
+    assert!(resolved.entities.iter().all(found));
+    node.net.shutdown().await;
+}
+
+#[tokio::test]
+async fn finds_crowded_content() {
+    // Many places of one content the caller may not read come before the one copy it may read.
+    let (node, owner, candidate) = local_candidate().await;
+    let hash = candidate.expected_blake3.unwrap();
+    let CandidateSource::Local {
+        group_id, node_id, ..
+    } = &candidate.source
+    else {
+        panic!("expected a local candidate")
+    };
+    let place = |version_id, group_id, key: String| {
+        let realm_id = owner.realm_id;
+        let place = HashIndex::new(
+            hash, version_id, realm_id, group_id, *node_id, "remote", key,
+        );
+        (PATHS_INDEX_KEYSPACE, place.to_bytes().unwrap(), Vec::new())
+    };
+    let foreign = Ulid::from_bytes([200; 16]);
+    let mut writes: Vec<_> = (0..=MAX_HASH_ALIASES)
+        .map(|index| {
+            place(
+                Ulid::from_parts(1, index as u128),
+                foreign,
+                format!("copy-{index}"),
+            )
+        })
+        .collect();
+    let version_id = candidate.resolved_version.unwrap();
+    writes.push(place(version_id, *group_id, "payload".to_string()));
+    write_rows(&node, writes).await;
+
+    let ctx = job_context(node.driver.clone(), node.net.node_id());
+    let found = hash_lookup(&ctx, &local_spec(owner), hash).await.unwrap();
+    let [found] = found.candidates.as_slice() else {
+        panic!(
+            "expected the one readable copy, got {}",
+            found.candidates.len()
+        )
+    };
+    assert_eq!(found.resolved_version, Some(version_id));
     node.net.shutdown().await;
 }
 

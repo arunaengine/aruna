@@ -14,13 +14,14 @@ use crate::transfer::copy::{
 use crate::transfer::read::{ReadSourceOperation, TokenRead};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::UPLOAD_KEYSPACE;
+use aruna_core::keyspaces::{BUCKET_ENCRYPTION_KEYSPACE, UPLOAD_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::{PlacementPolicyError, PlacementPolicyRef};
 use aruna_core::structs::storage::blob::BackendLocation;
+use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::multipart::{MultipartUpload, MultipartUploadStatus};
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_core::types::{GroupId, Key, Value};
@@ -70,6 +71,8 @@ pub enum PartCopyError {
     Gate(#[from] GateContextError),
     #[error("At least one of the preconditions you specified did not hold.")]
     PreconditionFailed,
+    #[error("copying from an encrypted bucket into an unencrypted bucket is not allowed")]
+    EncryptionDowngrade,
 }
 
 impl From<IoError> for PartCopyError {
@@ -118,11 +121,22 @@ impl Operation for PartCopyOperation {
             PartCopyStep::Fence => {
                 (result.child::<(), PurgeFenceError>()?).map_err(UploadPartError::PurgeFence)?;
                 self.step = PartCopyStep::Upload;
-                Ok(Next::Call(read_upload(self.input.upload_id)))
+                let upload = Key::from(self.input.upload_id.to_bytes().to_vec());
+                let source = Key::from(self.input.source_bucket.as_bytes().to_vec());
+                Ok(Next::Call(IoCall::Read(vec![
+                    (UPLOAD_KEYSPACE, upload),
+                    (BUCKET_ENCRYPTION_KEYSPACE, source),
+                ])))
             }
             PartCopyStep::Upload => {
-                let upload = upload_record(result.value()?)?;
+                let mut rows = result.values()?.into_iter();
+                let upload = upload_record(rows.next().flatten())?;
                 check_target(&upload, (&self.input.dest_bucket, &self.input.dest_key))?;
+                let source = BucketEncryption::from_row(rows.next().flatten().as_deref())
+                    .map_err(UploadPartError::from)?;
+                if source.is_encrypted() && upload.encryption.is_none() {
+                    return Err(PartCopyError::EncryptionDowngrade);
+                }
                 self.upload = Some(upload);
                 self.read_source()
             }
@@ -190,6 +204,9 @@ impl PartCopyOperation {
         evaluate_source_conditions(&self.input.conditions, etag.as_deref(), self.modified, true)
             .map_err(|_| PartCopyError::PreconditionFailed)?;
         let upload = self.upload.as_ref().ok_or(IoError::Unfinished)?;
+        if source.holder_encrypted && upload.encryption.is_none() {
+            return Err(PartCopyError::EncryptionDowngrade);
+        }
         let refs = union_refs(&upload.placement_policies, &source.source_policies)
             .map_err(UploadPartError::from)?;
         let realm_id = self.input.source_auth_context.realm_id;
@@ -235,7 +252,8 @@ impl PartCopyOperation {
 }
 
 /// Admits this node for the refs a part copied on another member carries and merges them into
-/// the upload before its bytes land, as a part copied here does.
+/// the upload before its bytes land, as a part copied here does. An unencrypted upload takes no
+/// part of an encrypted bucket.
 #[derive(Debug, PartialEq)]
 pub struct KeepPoliciesOperation {
     realm_id: RealmId,
@@ -243,6 +261,7 @@ pub struct KeepPoliciesOperation {
     bucket: String,
     key: String,
     policies: Vec<PlacementPolicyRef>,
+    encrypted: bool,
     step: KeepStep,
 }
 
@@ -258,7 +277,7 @@ impl Operation for KeepPoliciesOperation {
     type Error = PartCopyError;
 
     fn first(&mut self) -> CopyTurn<()> {
-        if self.policies.is_empty() {
+        if self.policies.is_empty() && !self.encrypted {
             return Ok(Next::Done(()));
         }
         Ok(Next::Call(read_upload(self.upload_id)))
@@ -269,6 +288,9 @@ impl Operation for KeepPoliciesOperation {
             KeepStep::Upload => {
                 let upload = upload_record(result.value()?)?;
                 check_target(&upload, (&self.bucket, &self.key))?;
+                if self.encrypted && upload.encryption.is_none() {
+                    return Err(PartCopyError::EncryptionDowngrade);
+                }
                 let refs = union_refs(&upload.placement_policies, &self.policies)
                     .map_err(UploadPartError::from)?;
                 let gate = GatePartOperation::new(self.realm_id, refs, upload.group_id);
@@ -294,14 +316,15 @@ impl KeepPoliciesOperation {
     pub fn new(
         (realm_id, upload_id): (RealmId, Ulid),
         (bucket, key): (&str, &str),
-        policies: &[PlacementPolicyRef],
+        (policies, encrypted): (Vec<PlacementPolicyRef>, bool),
     ) -> Self {
         Self {
             realm_id,
             upload_id,
             bucket: bucket.to_string(),
             key: key.to_string(),
-            policies: policies.to_vec(),
+            policies,
+            encrypted,
             step: KeepStep::Upload,
         }
     }

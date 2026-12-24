@@ -177,6 +177,16 @@ pub(super) fn copied_attributes(
     (copied, skipped)
 }
 
+/// The logins of other realms linked to `user`, in id order.
+pub(super) fn linked_logins(user: &User) -> Vec<UserId> {
+    let logins = user.alias_user_ids.iter().copied();
+    let mut logins: Vec<_> = logins
+        .filter(|alias| alias.realm_id != user.user_id.realm_id)
+        .collect();
+    logins.sort();
+    logins
+}
+
 /// The owners of one subject once it moved from `merged` to `survivor`.
 pub(super) fn moved_claims(
     mut claims: BTreeSet<UserId>,

@@ -20,13 +20,14 @@ use aruna_core::events::{Event, SubOperationEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE,
-    SYNC_REVISION_KEYSPACE,
+    AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, FEDERATION_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE,
+    SUBJECT_INDEX_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState, decode_reducer_state};
 use aruna_core::rows::PrefixPages;
+use aruna_core::secret_registers::{SecretEntry, SecretOwner};
 use aruna_core::storage_entries::{reducer_state_key, subject_index_key, sync_revision_key};
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Role};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
@@ -49,9 +50,10 @@ use crate::auth::epoch_due::DueMarks;
 use crate::auth::revoke_token::{
     Revocation, RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenError, RevokeTokenOperation,
 };
+use crate::secrets::owner::{OwnerSecretError, OwnerSecretsOperation};
 use crate::sync::outbox::record::schedule_drain_effect;
 use crate::users::vault::read::{ReadVaultConfig, ReadVaultOperation};
-use aruna_core::link::fresh_local;
+use aruna_core::link::{alias_claims_key, fresh_local};
 
 /// Group authorization documents read per scan page.
 const SCAN_PAGE: usize = 256;
@@ -124,6 +126,11 @@ pub enum MergeError {
     RoleConflict(String),
     #[error("the other account holds a vault that differs from this account's; copy it here first")]
     VaultPresent,
+    #[error(
+        "the other account still holds named secrets; store copies in this account, then delete \
+         the originals in the other account"
+    )]
+    SecretsPresent,
     #[error("the vault of the other account could not be read: {0}")]
     Vault(String),
     #[error("this node does not coordinate account merges; retry the request")]
@@ -183,6 +190,8 @@ pub struct MergeUsersOperation {
     pages: PrefixPages,
     revocation: Option<Revocation>,
     marks: Option<DueMarks>,
+    /// Reads whether the merged account still has a named secret, inside the merge transaction.
+    secrets: OwnerSecretsOperation,
     /// Payload digests of the merged account's vault that the checks found on the survivor.
     vault: Vec<[u8; 32]>,
     now_ms: u64,
@@ -207,6 +216,7 @@ enum MergeState {
     JoinedCutoff,
     /// The merged account's vault, read again after the cutoff inside the merge transaction.
     RecheckVault,
+    CheckSecrets,
     ReadDocuments,
     ScanGroups,
     ReadDetails,
@@ -266,7 +276,9 @@ impl Operation for MergeUsersOperation {
 
 impl MergeUsersOperation {
     pub fn new(config: MergeUsersConfig) -> Self {
+        let owner = SecretOwner::User(config.merged.user_id);
         Self {
+            secrets: OwnerSecretsOperation::new(config.actor.realm_id, owner, None, 1),
             config,
             phase: Phase::Check,
             state: MergeState::ReadAccounts,
@@ -380,6 +392,19 @@ impl MergeUsersOperation {
         Next::Call(IoCall::child(write))
     }
 
+    /// Nobody could read or change the merged account's named secrets again, so none may be left.
+    fn secrets_read(
+        &mut self,
+        turn: Result<Next<(Vec<SecretEntry>, bool)>, OwnerSecretError>,
+    ) -> MergeTurn {
+        match turn.map_err(|error| StorageError::ReadError(error.to_string()))? {
+            Next::Call(call) => Ok(Next::Call(call)),
+            Next::Done((entries, _)) if entries.is_empty() => Ok(self.read_documents()),
+            Next::Done(_) => Err(MergeError::SecretsPresent),
+            Next::Then { .. } | Next::Wait => Err(MergeError::NotFinished),
+        }
+    }
+
     fn read_documents(&mut self) -> Next<MergeOutcome> {
         self.state = MergeState::ReadDocuments;
         let realm_id = self.config.actor.realm_id;
@@ -491,6 +516,8 @@ impl MergeUsersOperation {
             reads.push((SUBJECT_CLAIMS_KEYSPACE, key.clone()));
             reads.push((SUBJECT_INDEX_KEYSPACE, key));
         }
+        let logins = (self.documents.iter()).flat_map(|held| plan::linked_logins(&held.merged));
+        reads.extend(logins.map(|alias| (FEDERATION_KEYSPACE, alias_claims_key(&alias).into())));
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
@@ -663,7 +690,13 @@ impl MergeUsersOperation {
                 if !held.iter().all(|digest| self.vault.contains(digest)) {
                     return Err(MergeError::VaultPresent);
                 }
-                Ok(self.read_documents())
+                self.state = MergeState::CheckSecrets;
+                let turn = self.secrets.first();
+                self.secrets_read(turn)
+            }
+            (MergeState::CheckSecrets, result) => {
+                let turn = self.secrets.next(result);
+                self.secrets_read(turn)
             }
             (MergeState::ReadDocuments, IoResult::Values(values)) => self.accept_documents(values),
             (MergeState::ScanGroups, result) => self.accept_groups(result),

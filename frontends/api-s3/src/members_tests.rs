@@ -4,19 +4,27 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use aruna_blob::blob::BlobHandler;
+use aruna_core::alpn::Alpn;
 use aruna_core::bucket_read::GetBucketOperation;
 use aruna_core::credential_encryption::{CredentialEncryptionKey, EncryptedS3Secret};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{DISTRIBUTION_KEYSPACE, NODE_INFO_KEYSPACE};
+use aruna_core::keyspaces::{BLOB_VERSIONS_KEYSPACE, DISTRIBUTION_KEYSPACE, NODE_INFO_KEYSPACE};
 use aruna_core::metrics::NodeMetrics;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
+use aruna_core::structs::execution::source_access::SourceMetadata;
+use aruna_core::structs::execution::source_connector::SourceConnectorKind;
+use aruna_core::structs::execution::staging::{
+    PortableSourceDescriptor, StagingStrategy, VersionSourceBinding,
+};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
-use aruna_core::structs::storage::blob::{Backend, BackendConfig, BucketInfo, UserAccess};
+use aruna_core::structs::storage::blob::{
+    Backend, BackendConfig, BlobVersion, BucketInfo, UserAccess, VersionKey,
+};
 use aruna_core::structs::storage::distribution::capacity::with_unopened;
 use aruna_core::structs::storage::distribution::presets::shard_layout;
 use aruna_core::structs::storage::distribution::request::{DistributionRequest, next_snapshot};
@@ -25,18 +33,23 @@ use aruna_core::structs::storage::distribution::snapshot::{
 };
 use aruna_core::structs::storage::distribution::statement::SetRoot;
 use aruna_core::structs::storage::distribution::{
-    DistributionBinding, DistributionConfig, DistributionSettings,
+    DataStrategy, DistributionBinding, DistributionConfig, DistributionSettings,
 };
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::node_info::{
     AdvertisementEpoch, NodeInfoDocument, NodeUrls, NodeUtilization, node_info_key,
 };
 use aruna_core::user::id::UserId;
+use aruna_ops_data::connectors::resolver::NATIVE_SET_ID;
 use aruna_ops_data::distribution::admit::{AdmitConfig, AdmitOperation};
+use aruna_ops_data::replication::incoming::stream::{
+    BaoAdmission, BaoPeerStream, ServeBaoOperation,
+};
 use aruna_ops_data::s3::bucket::create::CreateBucketOperation;
-use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
-use aruna_runner::driver::{DriverContext, drive};
+use aruna_p2p::streams::BiStream;
+use aruna_p2p::{InboundEventHandler, NetHandle};
+use aruna_runner::driver::{DriverContext, drive, node_routing};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -159,12 +172,111 @@ impl Members {
         write_doc(&node.context, key, group, value.into()).await;
     }
 
+    /// Gives node `to`, which keeps bytes by `strategy`, only the record of `version` of `key`;
+    /// node `from` serves it the bytes, whose content is `body`.
+    pub async fn keep_record(
+        &self,
+        (from, to, strategy): (usize, usize, DataStrategy),
+        (key, version): (&str, &str),
+        body: &[u8],
+    ) {
+        let (from, to) = (&self.nodes[from], &self.nodes[to]);
+        let mut snapshot = self.snapshot.clone();
+        for member in &mut snapshot.config.members {
+            if member.node_id == to.node_id() {
+                member.strategy = strategy;
+            }
+        }
+        let set_id = snapshot.set_id();
+        let view = DistributionView {
+            head: SignedSnapshot::sign(snapshot, self.realm_id, &self.nodes[0].secret).unwrap(),
+            conflict: None,
+        };
+        let record = view.to_bytes().unwrap();
+        let set_key = set_id.to_bytes().to_vec();
+        write_doc(
+            &to.context,
+            DISTRIBUTION_KEYSPACE,
+            set_key.into(),
+            record.into(),
+        )
+        .await;
+        let source = VersionSourceBinding {
+            strategy: StagingStrategy::Reference,
+            descriptor: PortableSourceDescriptor {
+                kind: SourceConnectorKind::ArunaNative,
+                public_config: HashMap::from([(NATIVE_SET_ID.to_string(), set_id.to_string())]),
+                source_path: format!("{BUCKET}/{key}"),
+                version_selector: Some(format!("version:{version}")),
+                capabilities: Vec::new(),
+                origin_node_id: Some(from.node_id()),
+                namespace: None,
+                root: None,
+            },
+            connector_id: None,
+            mirrors: Vec::new(),
+        };
+        let observed = SourceMetadata {
+            content_length: body.len() as u64,
+            content_type: None,
+            etag: None,
+            last_modified: None,
+            source_version: None,
+            digests: Default::default(),
+        };
+        let (now, owner) = (SystemTime::now(), self.user.user_identity);
+        let record = BlobVersion::reference(source, observed, now, owner, now)
+            .with_identity(Some(*blake3::hash(body).as_bytes()));
+        let version = Ulid::from_string(version).unwrap();
+        let version_key = VersionKey::new(BUCKET, key, version).to_bytes().unwrap();
+        let record = record.to_bytes().unwrap();
+        write_doc(
+            &to.context,
+            BLOB_VERSIONS_KEYSPACE,
+            version_key.into(),
+            record.into(),
+        )
+        .await;
+        let nets = [from, to].map(|node| node.context.net_handle.as_ref().unwrap());
+        nets[0].set_inbound_handler(Arc::new(PeerReads(Arc::downgrade(&from.context))));
+        nets[0].add_peer_addr(nets[1].endpoint_addr()).await;
+        nets[1].add_peer_addr(nets[0].endpoint_addr()).await;
+    }
+
     /// The caller's credential as the node it is used on issued it.
     pub fn user_on(&self, node: usize) -> UserAccess {
         UserAccess {
             issued_by: *self.nodes[node].node_id().as_bytes(),
             ..self.user.clone()
         }
+    }
+}
+
+/// Serves the bytes other members read from one node, as its peer handler does.
+#[derive(Debug)]
+struct PeerReads(Weak<DriverContext>);
+
+#[async_trait::async_trait]
+impl InboundEventHandler for PeerReads {
+    async fn handle_incoming_stream(&self, alpn: Alpn, stream: BiStream, peer: NodeId) {
+        let Some(context) = self.0.upgrade().filter(|_| alpn == Alpn::Bao) else {
+            return;
+        };
+        let net = context.net_handle.as_ref().unwrap();
+        let blob = context.blob_handle.as_ref().unwrap();
+        let limit = Duration::from_secs(60);
+        let stream_id = blob.accept_stream(peer, stream, limit).await.unwrap();
+        let payload = blob.first_frame(stream_id, limit).await.unwrap();
+        let stream = BaoPeerStream {
+            realm_id: *net.realm_id(),
+            local_node: net.node_id(),
+            peer,
+            stream_id,
+        };
+        let (routing, limits) = (node_routing(&context), RoCrateLimits::default());
+        let serve = ServeBaoOperation::new(stream, BaoAdmission::Infra, payload, routing, &limits);
+        // A reader that drops the stream early fails the serve, which closes it.
+        drive(serve, &context).await.ok();
     }
 }
 

@@ -74,10 +74,10 @@ fn read_link(id: Ulid) -> IoCall {
 }
 
 fn parse_link(value: Option<Value>, id: Ulid) -> Result<Option<ShareLink>, ShareError> {
-    let Some(bytes) = value else {
+    // A record that cannot be read opens nothing, like a missing one.
+    let Some(link) = value.and_then(|bytes| ShareLink::from_bytes(&bytes).ok()) else {
         return Ok(None);
     };
-    let link = ShareLink::from_bytes(&bytes).map_err(ShareStoreError::from)?;
     match link.id == id {
         true => Ok(Some(link)),
         false => Err(ShareError::UnexpectedEvent("read")),

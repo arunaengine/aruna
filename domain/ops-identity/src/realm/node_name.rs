@@ -29,6 +29,7 @@ use tracing::warn;
 
 use super::COMMIT_ATTEMPTS;
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::checked_write::CheckedWrite;
 use crate::realm::mutate_placement::is_management;
 use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{
@@ -161,19 +162,16 @@ impl Operation for NodeNameOperation {
             return Ok(self.change());
         }
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: self.config.auth_context.clone(),
-                path: policy_admin_path(self.config.actor.realm_id),
-                required_permission: Permission::WRITE,
-            },
+            self.check(),
         ))))
     }
 
     fn next(&mut self, result: IoResult) -> NameTurn {
         if self.authorized {
             return result
-                .child::<NodeDisplay, NodeNameError>()?
-                .map(Next::Done);
+                .child::<Option<NodeDisplay>, NodeNameError>()??
+                .map(Next::Done)
+                .ok_or(NodeNameError::Unauthorized);
         }
         match result.child::<bool, AuthorizationError>()? {
             Ok(true) => Ok(self.change()),
@@ -201,11 +199,20 @@ impl NodeNameOperation {
         NameWrite::new(Arc::new(self.config.clone()))
     }
 
+    fn check(&self) -> CheckPermissionsConfig {
+        CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: policy_admin_path(self.config.actor.realm_id),
+            required_permission: Permission::WRITE,
+        }
+    }
+
     fn change(&mut self) -> Next<NodeDisplay> {
         self.authorized = true;
         let config = Arc::new(self.config.clone());
         let seed = self.config.actor.user_id.to_bytes();
-        let build = move || NameWrite::new(Arc::clone(&config));
+        let check = (self.config.scope == NameScope::RealmAdmin).then(|| self.check());
+        let build = move || CheckedWrite::new(check.clone(), NameWrite::new(Arc::clone(&config)));
         Next::Call(IoCall::retry_with(build, &seed))
     }
 }

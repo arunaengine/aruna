@@ -113,7 +113,7 @@ async fn secret_kept(context: &aruna_runner::driver::DriverContext, enrollment_i
 }
 
 // Signing out works past the 64 self-service revocations a user may hold: the rest move
-// the user's cutoff, and the next sign-in still works. The cutoff retires no enrollment secret.
+// the session cutoff, and the next sign-in still works. The cutoff retires no enrollment secret.
 #[tokio::test]
 async fn revokes_past_capacity() {
     use crate::session::revoke::RevokeSessionOperation;
@@ -145,7 +145,7 @@ async fn revokes_past_capacity() {
         assert!(revoked.is_some_and(|revoked| revoked.revoked));
     }
     let cutoff = drive(
-        UserCutoffOperation::new(config.realm_id, &config.user_id),
+        UserCutoffOperation::new(config.realm_id, &config.user_id).sessions(),
         &context,
     )
     .await
@@ -201,7 +201,7 @@ async fn service_keeps_limit() {
             Err(CreateSessionError::LimitReached { oldest: base })
         );
         let cutoff = drive(
-            UserCutoffOperation::new(config.realm_id, &config.user_id),
+            UserCutoffOperation::new(config.realm_id, &config.user_id).sessions(),
             &context,
         )
         .await
@@ -280,12 +280,15 @@ async fn full_user_login() {
         .unwrap();
 
     let cutoff = drive(
-        UserCutoffOperation::new(config.realm_id, &config.user_id),
+        UserCutoffOperation::new(config.realm_id, &config.user_id).sessions(),
         &context,
     )
     .await
     .unwrap();
     assert_eq!(cutoff, Some(base + 1));
+    // The user's own cutoff would end the user's S3 credentials too.
+    let own = UserCutoffOperation::new(config.realm_id, &config.user_id);
+    assert_eq!(drive(own, &context).await.unwrap(), None);
     assert!(first.unwrap().created_at < base + 1);
     assert!(secret_kept(&context, secret).await);
 }

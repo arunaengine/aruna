@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::s3::multipart::create::{CreateMultipartInput, CreateMultipartOperation};
 use crate::s3::object::get::GetObjectOperation;
 use crate::testing_objects::put_config;
 use crate::tests::policy::{seed_gate, subject};
+use crate::transfer::part_copy::{PartCopyInput, PartCopyOperation};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE};
@@ -233,7 +235,7 @@ fn pins_head_version() {
         source_version: None,
         step: BytesStep::Source,
     };
-    let stale_read = GetObjectResult {
+    let stale_read = |holder_encrypted| GetObjectResult {
         blob: aruna_core::stream::BackendStream::empty(),
         location: None,
         metadata: HashMap::new(),
@@ -256,10 +258,16 @@ fn pins_head_version() {
         source_policies: Vec::new(),
         served_source: None,
         reference_bound: true,
+        holder_encrypted,
     };
     assert_eq!(
-        bytes.next(child::<_, GetObjectError>(Ok(stale_read))),
+        bytes.next(child::<_, GetObjectError>(Ok(stale_read(false)))),
         Err(CopyObjectError::PreconditionFailed)
+    );
+    // An unencrypted bucket takes no bytes that another member reads from an encrypted one.
+    assert_eq!(
+        bytes.next(child::<_, GetObjectError>(Ok(stale_read(true)))),
+        Err(CopyObjectError::EncryptionDowngrade)
     );
 }
 
@@ -727,6 +735,7 @@ async fn copy_preserves_reference() {
         connector_id: None,
         mirrors: Vec::new(),
     };
+    let columns = HashMap::from([("column".to_string(), "value".to_string())]);
     write_version(
         &context,
         "bucket",
@@ -744,34 +753,31 @@ async fn copy_preserves_reference() {
             SystemTime::UNIX_EPOCH,
             user_id,
             SystemTime::UNIX_EPOCH,
-        ),
+        )
+        .with_metadata(columns.clone()),
     )
     .await;
 
-    let result = copy_object(
-        &context,
-        CopyObjectInput {
-            source_bucket: "bucket".to_string(),
-            source_key: "ref.txt".to_string(),
-            source_version_id: None,
-            source_group_id: group_id,
-            source_auth_context: auth_context(user_id),
-            dest_bucket: "bucket".to_string(),
-            dest_key: "dest.txt".to_string(),
-            user_id,
-            group_id,
-            realm_id,
-            node_id,
-            quota_ceiling: None,
-            conditions: CopySourceConditions::default(),
-            metadata: None,
-            restrictions: None,
-            references: CopyReferences::Preserve,
-            job_id: None,
-        },
-    )
-    .await
-    .unwrap();
+    let input = CopyObjectInput {
+        source_bucket: "bucket".to_string(),
+        source_key: "ref.txt".to_string(),
+        source_version_id: None,
+        source_group_id: group_id,
+        source_auth_context: auth_context(user_id),
+        dest_bucket: "bucket".to_string(),
+        dest_key: "dest.txt".to_string(),
+        user_id,
+        group_id,
+        realm_id,
+        node_id,
+        quota_ceiling: None,
+        conditions: CopySourceConditions::default(),
+        metadata: None,
+        restrictions: None,
+        references: CopyReferences::Preserve,
+        job_id: None,
+    };
+    let result = copy_object(&context, input.clone()).await.unwrap();
     assert!(result.location.is_none());
     assert_eq!(result.size, 15);
     assert!(result.source_version_id.is_some());
@@ -781,6 +787,23 @@ async fn copy_preserves_reference() {
     let binding = dest_version.source_binding().expect("a reference binding");
     assert_eq!(binding.strategy, StagingStrategy::Reference);
     assert_eq!(binding.descriptor, source.descriptor);
+
+    // New metadata makes a copy of the file onto itself a new version, once.
+    let replaced = HashMap::from([("a".to_string(), "1".to_string())]);
+    let onto_itself = CopyObjectInput {
+        dest_key: "ref.txt".to_string(),
+        metadata: Some(replaced.clone()),
+        ..input
+    };
+    let changed = copy_object(&context, onto_itself.clone()).await.unwrap();
+    assert_ne!(Some(changed.version_id), result.source_version_id);
+    let version = read_dest_version(&context, "bucket", "ref.txt", changed.version_id).await;
+    assert_eq!(version.metadata, replaced);
+    assert_eq!(version.source_binding(), Some(binding));
+    let again = copy_object(&context, onto_itself).await.unwrap();
+    assert_eq!(again.version_id, changed.version_id);
+    // A copy without new metadata carries that of its source.
+    assert_eq!(dest_version.metadata, columns);
 }
 
 #[tokio::test]
@@ -1547,6 +1570,39 @@ async fn cross_bucket_encryption() {
     // Default encrypted -> plain is refused.
     let refused = copy_object(&context, make("enc-a", "secret.txt", "plain", "leak.txt")).await;
     assert_eq!(refused, Err(CopyObjectError::EncryptionDowngrade));
+
+    // Clients copy large files in parts, so a part follows the same rule.
+    let part_copy = async |bucket: &str| {
+        let create = CreateMultipartOperation::new(CreateMultipartInput {
+            bucket: bucket.to_string(),
+            key: "parts.txt".to_string(),
+            group_id,
+            created_by: user_id,
+            checksum_hint: None,
+            routing: RoutingSnapshot::single(group_id),
+        });
+        let upload = drive(create, &context).await.unwrap().record;
+        let input = PartCopyInput {
+            source_bucket: "enc-a".to_string(),
+            source_key: "secret.txt".to_string(),
+            source_version_id: None,
+            source_group_id: group_id,
+            dest_bucket: bucket.to_string(),
+            dest_key: upload.key,
+            upload_id: upload.upload_id,
+            part_number: 1,
+            range: None,
+            user_id,
+            node_id,
+            source_auth_context: auth_context(user_id),
+            conditions: CopySourceConditions::default(),
+        };
+        let part = drive(PartCopyOperation::new(input, None), &context).await;
+        part.map(drop).map_err(|error| error.to_string())
+    };
+    assert_eq!(part_copy("enc-b").await, Ok(()));
+    let downgrade = CopyObjectError::EncryptionDowngrade.to_string();
+    assert_eq!(part_copy("plain").await, Err(downgrade));
 
     // Explicit opt-in allows encrypted -> plain and writes unencrypted bytes.
     let op = CopyObjectOperation::new(

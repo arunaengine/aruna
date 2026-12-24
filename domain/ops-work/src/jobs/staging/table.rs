@@ -1427,7 +1427,7 @@ fn put_failure(error: PutObjectError) -> ItemFailure {
 }
 
 /// Whether a put fails the same way when it runs again.
-fn lasting_put(error: &PutObjectError) -> bool {
+pub(super) fn lasting_put(error: &PutObjectError) -> bool {
     use PutObjectError as Put;
     match error {
         Put::QuotaExceeded { .. }

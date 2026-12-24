@@ -325,7 +325,7 @@ impl FinishTableOperation {
             Ok(false) => {
                 let (realm_id, _) = self.ids;
                 let cutoff = UserCutoffOperation::new(realm_id, &self.finish.job.auth.user_id);
-                self.call(Step::Cutoff, IoCall::child(cutoff))
+                self.call(Step::Cutoff, IoCall::child(cutoff.sessions()))
             }
             Ok(true) => Err(refused("the job's owner is deactivated")),
             Err(error) => Err(retry(error)),

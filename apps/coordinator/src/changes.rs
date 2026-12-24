@@ -7,10 +7,13 @@ use std::path::PathBuf;
 
 use aruna_workflow_contract::ContractError;
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
-use run_database::{Change, MemoryStore, RemoteFile, RunStart, RunStore, Source, SourceKind};
+use run_database::{Change, MemoryStore, RemoteFile, RunStart, Source, SourceKind, now};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use workflow_graph::{Edge, Language, Outcome, Task, TaskId};
+
+/// The key of a record's time, beside the fields of the start or the change.
+const TIME_KEY: &str = "time";
 
 /// The start record of a run, field by field as `RunStart` holds it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -232,8 +235,9 @@ impl LoggedChange {
         }
     }
 
-    /// Applies the change to a store, borrowing what `Change` needs from this record.
-    pub fn apply_to(&self, store: &dyn RunStore, run: &str) -> Result<(), ContractError> {
+    /// Applies the change, made at `time`, to a store, borrowing what `Change` needs from this
+    /// record.
+    pub fn apply_to(&self, store: &MemoryStore, run: &str, time: i64) -> Result<(), ContractError> {
         let sources: Vec<Source>;
         let files: Vec<RemoteFile>;
         let change = match self {
@@ -293,7 +297,7 @@ impl LoggedChange {
                 stopped: *stopped,
             },
         };
-        store.apply(run, change).map_err(replay_error)
+        store.apply_at(run, change, time).map_err(replay_error)
     }
 }
 
@@ -395,6 +399,17 @@ pub fn replay_pages(
     pages: &[RunLogPage],
     relocation: Option<&Relocation>,
 ) -> Result<(), ContractError> {
+    let starts = pages.iter().flat_map(|page| &page.entries);
+    let starts = starts.filter_map(|entry| match entry {
+        RunLogEntry::Begin { run_start_json } => run_start_json[TIME_KEY].as_i64(),
+        RunLogEntry::Change { .. } => None,
+    });
+    // A run without times ran before every run of its lineage that has them.
+    let untimed = starts.min().map(|first| first - 1);
+    let logged_time = |record: &Value| {
+        let time = record[TIME_KEY].as_i64().or(untimed);
+        time.unwrap_or_else(now)
+    };
     let mut run: Option<String> = None;
     let mut last_seq: Option<u64> = None;
     for entry in pages.iter().flat_map(|page| &page.entries) {
@@ -406,7 +421,7 @@ pub fn replay_pages(
                     relocation.apply(&mut start);
                 }
                 store
-                    .begin(&RunStart::from(start.clone()))
+                    .begin_at(&RunStart::from(start.clone()), logged_time(run_start_json))
                     .map_err(replay_error)?;
                 run = Some(start.id);
                 last_seq = None;
@@ -421,11 +436,26 @@ pub fn replay_pages(
                 last_seq = Some(*seq);
                 let change: LoggedChange = serde_json::from_value(change_json.clone())
                     .map_err(|error| invalid_log(format!("change {seq}: {error}")))?;
-                change.apply_to(store, current)?;
+                change.apply_to(store, current, logged_time(change_json))?;
             }
         }
     }
     Ok(())
+}
+
+/// Adds to a record of the run log when it was made, in milliseconds since the Unix epoch.
+pub fn timed(mut record: Value, time: i64) -> Value {
+    record[TIME_KEY] = time.into();
+    record
+}
+
+/// Whether every run in the pages has its times; logs from before `timed` have none.
+pub fn has_times(pages: &[RunLogPage]) -> bool {
+    let mut entries = pages.iter().flat_map(|page| &page.entries);
+    entries.all(|entry| match entry {
+        RunLogEntry::Begin { run_start_json } => run_start_json[TIME_KEY].is_i64(),
+        RunLogEntry::Change { .. } => true,
+    })
 }
 
 fn invalid_log(message: String) -> ContractError {

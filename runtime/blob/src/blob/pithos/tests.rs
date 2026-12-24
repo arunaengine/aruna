@@ -2,11 +2,15 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{TestContext, failing_close, setup_two_backends, stream_from_bytes, test_user_id};
+use super::{
+    TestContext, failing_close, setup_blob_handle, setup_two_backends, stream_from_bytes,
+    test_user_id,
+};
+use crate::blob::BlobHandler;
 use crate::blob::pithos::{OBJECT_PATH, read};
 use aruna_core::errors::BlobError;
 use aruna_core::events::BlobEvent;
-use aruna_core::stream::BackendStream;
+use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::Hasher;
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef, ResolvedBackend};
 use aruna_core::structs::storage::encryption::{BlockCipher, BlockKeys, BucketKeyRef, SealPlan};
@@ -1089,6 +1093,126 @@ async fn rewrites_never_deadlock() {
     }
     drop(held);
     assert_eq!(handler.pithos_budget.available_permits(), budget_permits());
+}
+
+/// A small sealed copy whose bucket key is unlocked, and the plan that sealed it.
+async fn unlocked_copy(handler: &BlobHandler) -> (BackendLocation, SealPlan) {
+    use aruna_core::compute::{SecretBytes, SharedSecret};
+    use aruna_core::effects::BlobEffect;
+
+    let seal = plan(
+        &PrivateKey::from_raw(zeroize::Zeroizing::new([5; 32])),
+        BlockCipher::ChaCha20Poly1305,
+        BlockKeys::ContentDerived,
+    );
+    let backend = ResolvedBackend::node_default().with_encryption(Some(seal));
+    let body = stream_from_bytes(&content(100_000));
+    let written = handler
+        .write_blob("bucket", "sealed.bin", backend, test_user_id(), body)
+        .await;
+    let BlobEvent::WriteFinished { location } = written else {
+        panic!("write failed: {written:?}")
+    };
+    let prepare = BlobEffect::PrepareKey {
+        key: seal.key,
+        public_key: seal.public_key,
+        private_key: SharedSecret::new(SecretBytes::new(vec![5; 32])),
+        duration: None,
+        max: None,
+    };
+    let BlobEvent::KeyPrepared { ticket } = handler.unlock_effect(prepare) else {
+        panic!("prepare failed")
+    };
+    handler.unlock_effect(BlobEffect::ActivateKey { ticket });
+    (location, seal)
+}
+
+/// Reads `source` like a copy, or like another node that copies it when `remote`.
+async fn copy_source(
+    handler: &BlobHandler,
+    source: BackendLocation,
+    remote: bool,
+) -> BackendStream<Result<Bytes, StreamError>> {
+    use aruna_core::structs::storage::blob::ArchiveKey;
+    use iroh_io::AsyncSliceReader;
+
+    let key = source.format.bucket_key().unwrap();
+    let admitted = handler.admit_read(key, ArchiveKey::of(&source)).await;
+    let BlobEvent::ReadAdmitted { lease } = admitted else {
+        panic!("admission failed")
+    };
+    if remote {
+        let mut reader = handler.sealed_reader(&source, lease).await.unwrap();
+        let size = source.blob_size as usize;
+        let bytes = reader.read_exact_at(0, size).await.unwrap();
+        return BackendStream::once(bytes).keep(reader);
+    }
+    let read = handler.read_sealed(source, None, lease).await;
+    let BlobEvent::ReadFinished { blob, .. } = read else {
+        panic!("read failed: {read:?}")
+    };
+    blob
+}
+
+#[tokio::test]
+async fn copies_never_deadlock() {
+    use crate::blob::pithos::{budget_permits, working_set};
+
+    // Twice the copies whose reads fill the budget: each holds its read until its write ends.
+    let context = setup_blob_handle(1_000).await;
+    let handler = context.blob_handle.handler.clone();
+    let (source, seal) = unlocked_copy(&handler).await;
+    let share = working_set(source.blob_size).div_ceil(1 << 20) as usize;
+    let mut copies = Vec::new();
+    for index in 0..2 * budget_permits() / share {
+        let (handler, source) = (handler.clone(), source.clone());
+        let target = ResolvedBackend::node_default().with_encryption(Some(seal));
+        copies.push(tokio::spawn(async move {
+            let body = copy_source(&handler, source, index % 2 == 1).await;
+            handler
+                .write_blob("bucket", "copy.bin", target, test_user_id(), body)
+                .await
+        }));
+    }
+    // A generous cap that only a hang reaches.
+    let finished = tokio::time::timeout(
+        Duration::from_secs(300),
+        futures::future::try_join_all(copies),
+    )
+    .await
+    .expect("copies must not wait for each other's reads");
+    for event in finished.unwrap() {
+        assert!(
+            matches!(event, BlobEvent::WriteFinished { .. }),
+            "{event:?}"
+        );
+    }
+    assert_eq!(handler.pithos_budget.available_permits(), budget_permits());
+}
+
+#[tokio::test]
+async fn large_share_waits() {
+    use aruna_core::structs::storage::pithos::WORKING_SET;
+    use futures::FutureExt;
+
+    // A share that needs the room of an open read must not hold back the write that ends it.
+    let context = setup_two_backends().await;
+    let handler = context.blob_handle.handler.clone();
+    let (source, seal) = unlocked_copy(&handler).await;
+    let body = copy_source(&handler, source, false).await;
+    let mut large = Box::pin(handler.reserve_pithos(WORKING_SET));
+    assert!((&mut large).now_or_never().is_none());
+    let target = ResolvedBackend::node_default().with_encryption(Some(seal));
+    let write = handler.write_blob("bucket", "copy.bin", target, test_user_id(), body);
+    // A generous cap that only a hang reaches.
+    let written = tokio::time::timeout(Duration::from_secs(300), write)
+        .await
+        .expect("the write must not wait behind the large share");
+    assert!(
+        matches!(written, BlobEvent::WriteFinished { .. }),
+        "{written:?}"
+    );
+    assert!(large.await.is_ok());
 }
 
 #[tokio::test]

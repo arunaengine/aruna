@@ -195,9 +195,9 @@ impl LookupPathOperation {
             MetadataReadError::Unauthorized => MetadataApiError::Unauthorized,
             MetadataReadError::Forbidden => MetadataApiError::Forbidden,
             MetadataReadError::NotFound => MetadataApiError::NotFound,
-            MetadataReadError::Unavailable | MetadataReadError::TooLarge => {
-                MetadataApiError::ServiceUnavailable
-            }
+            MetadataReadError::Unavailable
+            | MetadataReadError::TooLarge
+            | MetadataReadError::Refused => MetadataApiError::ServiceUnavailable,
         })?;
         let (group_id, path) = (self.request.group_id, &self.request.document_path);
         validate_path_resolution(self.realm_id, group_id, path, &result)?;

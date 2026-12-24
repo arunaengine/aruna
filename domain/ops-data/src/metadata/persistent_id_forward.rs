@@ -200,9 +200,9 @@ impl PidRouteOperation {
                     MetadataReadError::Unauthorized => MetadataApiError::Unauthorized,
                     MetadataReadError::Forbidden => MetadataApiError::Forbidden,
                     MetadataReadError::NotFound => MetadataApiError::NotFound,
-                    MetadataReadError::Unavailable | MetadataReadError::TooLarge => {
-                        MetadataApiError::ServiceUnavailable
-                    }
+                    MetadataReadError::Unavailable
+                    | MetadataReadError::TooLarge
+                    | MetadataReadError::Refused => MetadataApiError::ServiceUnavailable,
                 })
             }
             _ => Err(MetadataApiError::ServiceUnavailable),

@@ -79,6 +79,8 @@ pub struct UserCutoffOperation {
     realm_id: RealmId,
     user_id: UserId,
     now_ms: u64,
+    /// Whether the cutoff of the user's bearer tokens is read, which signing out moves too.
+    sessions: bool,
 }
 
 impl UserCutoffOperation {
@@ -87,7 +89,14 @@ impl UserCutoffOperation {
             realm_id,
             user_id: *user_id,
             now_ms: 0,
+            sessions: false,
         }
+    }
+
+    /// Reads the cutoff of the user's bearer tokens instead of that of every credential.
+    pub fn sessions(mut self) -> Self {
+        self.sessions = true;
+        self
     }
 }
 
@@ -104,8 +113,11 @@ impl Operation for UserCutoffOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Option<u64>>, ArunaBearerError> {
-        let cutoff = read_config(result.value()?)?
-            .and_then(|config| config.user_cutoff(&self.user_id, now_secs(self.now_ms)));
+        let now = now_secs(self.now_ms);
+        let cutoff = read_config(result.value()?)?.and_then(|config| match self.sessions {
+            true => config.session_cutoff(&self.user_id, now),
+            false => config.user_cutoff(&self.user_id, now),
+        });
         Ok(Next::Done(cutoff))
     }
 }
@@ -259,7 +271,7 @@ impl Operation for GrantValidOperation {
         };
         let now = now_secs(self.now_ms);
         let issued = self.grant.issued_at_secs;
-        let cut = |user: &UserId| config.user_cutoff(user, now).is_some_and(|at| issued < at);
+        let cut = |user: &UserId| (config.session_cutoff(user, now)).is_some_and(|at| issued < at);
         if config.token_revoked(&self.grant.token_hash, now) || cut(&self.user_id) {
             return Ok(Next::Done(false));
         }
@@ -464,7 +476,7 @@ impl DecodeTokenOperation {
             return Err(ArunaBearerError::TokenRevoked);
         }
         let cut = |user: &UserId| {
-            (config.user_cutoff(user, now)).is_some_and(|cutoff| claims.iat < cutoff)
+            (config.session_cutoff(user, now)).is_some_and(|cutoff| claims.iat < cutoff)
         };
         let (user, via) = token_users(&claims)?;
         if cut(&user) || via.as_ref().is_some_and(cut) {

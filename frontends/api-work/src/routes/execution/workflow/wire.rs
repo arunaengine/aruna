@@ -300,6 +300,12 @@ pub struct WorkflowGraphNode {
     pub tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The workflow file that holds the step, as the version's files name it; left out if unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// The line of the step in `file`, counting from 1; left out if unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
 }
 
 /// One end of an edge: a node and its port.
@@ -680,6 +686,8 @@ impl From<GraphView> for WorkflowGraphBody {
                 label: node.label,
                 tool: node.tool,
                 version: node.version,
+                file: node.file,
+                line: node.line,
             })
             .collect();
         let edges = (view.graph.edges.into_iter())

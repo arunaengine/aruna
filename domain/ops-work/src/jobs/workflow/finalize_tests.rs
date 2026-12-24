@@ -715,7 +715,8 @@ fn failed_inventory_judged() {
     let error = JobError::permanent("bad");
     let refused = child(Err::<Vec<OutputObject>, _>(error.clone()));
     assert_eq!(finalize.next(refused), Ok(read_job()));
-    let empty = execution_result("", None, Vec::new(), LogTails::default());
+    // The program itself ended well, so the failure is none of its own.
+    let empty = execution_result("", Some(0), Vec::new(), LogTails::default());
     assert_eq!(
         finalize.next(job_read(record())),
         Ok(ended(RunEnding::Fail {

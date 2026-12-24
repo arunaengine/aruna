@@ -102,7 +102,8 @@ pub struct ImportPreview {
     pub selected_sheet: Option<String>,
     pub columns: Vec<TableColumn>,
     pub row_count: u64,
-    /// The first rows as JSON objects.
+    /// The first rows as JSON objects. A decimal is text when it has more than 15 digits, not
+    /// counting zeros at the end of its fraction.
     #[schema(value_type = Vec<Object>)]
     pub sample_rows: Vec<serde_json::Value>,
 }
@@ -298,6 +299,7 @@ created.
 - The data file is stored create-only in the table; the pointer moves by compare-and-swap and a
   commit that lost to another writer is built again, up to five times.
 - A file with only a header creates an empty table; an append needs at least one row.
+- When the rows cannot be appended to a new table, the table is dropped again.
 
 **Limits**
 - The file holds at most 32 MiB; larger files are uploaded to a bucket and ingested by a job."#,

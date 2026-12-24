@@ -21,10 +21,12 @@ use aruna_ops_data::replication::mirror_repair::kick::KickRepairOperation;
 use aruna_ops_data::replication::mirror_repair::record::MirrorRecordOperation;
 use aruna_ops_data::replication::mirror_repair::remove::RemoveMirrorOperation;
 use aruna_ops_data::replication::mirror_repair::request::MirrorRequestOperation;
-use aruna_ops_data::replication::sync_relationship::SyncRelationshipDirection;
 use aruna_ops_data::replication::sync_relationship::delete::DeleteRelationshipOperation;
 use aruna_ops_data::replication::sync_relationship::list::ListRelationshipsOperation;
 use aruna_ops_data::replication::sync_relationship::store::StoreRelationshipOperation;
+use aruna_ops_data::replication::sync_relationship::{
+    SyncRelationshipDirection, SyncRelationshipError,
+};
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::GetConfigOperation;
@@ -33,7 +35,7 @@ use s3s::dto::{
     DeleteMarkerReplication, DeleteMarkerReplicationStatus, Destination, ReplicationConfiguration,
     ReplicationRule, ReplicationRuleStatus,
 };
-use s3s::{S3Result, s3_error};
+use s3s::{S3Error, S3Result, s3_error};
 use std::collections::BTreeSet;
 use tracing::{error, warn};
 
@@ -134,6 +136,13 @@ impl ArunaS3Service {
         for rule in &configuration.rules {
             if rule.status.as_str() != ReplicationRuleStatus::ENABLED {
                 continue;
+            }
+            // The source is always the whole bucket, so files the rule leaves out would be sent.
+            if names_part(rule) {
+                return Err(s3_error!(
+                    InvalidArgument,
+                    "Replication covers the whole bucket, a rule cannot name a prefix or tags"
+                ));
             }
             let arn = ArunaArn::parse(&rule.destination.bucket)
                 .map_err(|err| s3_error!(InvalidArgument, "{}", err.to_string()))?;
@@ -335,6 +344,9 @@ impl ArunaS3Service {
             )
             .await
             .map_err(map_authorize_error)?;
+            if bucket_info.distribution.is_some() {
+                return Err(bound_refusal());
+            }
             return self
                 .store_sync_relationship(relationship.clone(), SyncRelationshipDirection::Incoming)
                 .await;
@@ -366,6 +378,11 @@ impl ArunaS3Service {
                 }
                 aruna_core::metadata::MetadataError::Backend(message) if message == "not_found" => {
                     s3_error!(NoSuchBucket, "Replication target bucket does not exist")
+                }
+                aruna_core::metadata::MetadataError::Backend(message)
+                    if message == "distributed_bucket" =>
+                {
+                    bound_refusal()
                 }
                 error => s3_error!(InternalError, "Replication target error: {}", error),
             })
@@ -427,4 +444,19 @@ impl ArunaS3Service {
             );
         }
     }
+}
+
+/// The refusal of a replication rule from or to a bucket that is stored on several nodes.
+pub(super) fn bound_refusal() -> S3Error {
+    s3_error!(InvalidRequest, "{}", SyncRelationshipError::Distributed)
+}
+
+/// Whether the rule is for a part of its bucket; clients send an empty prefix for all of it.
+fn names_part(rule: &ReplicationRule) -> bool {
+    let named = |prefix: &Option<String>| prefix.as_ref().is_some_and(|prefix| !prefix.is_empty());
+    let filter = rule.filter.as_ref();
+    named(&rule.prefix)
+        || filter.is_some_and(|filter| {
+            named(&filter.prefix) || filter.tag.is_some() || filter.and.is_some()
+        })
 }

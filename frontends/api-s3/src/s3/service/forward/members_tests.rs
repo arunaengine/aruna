@@ -12,6 +12,7 @@ use s3s::{S3, S3Request};
 use aruna_ops_data::s3::object::delete::bulk::BulkDeleteEntry;
 
 use super::reads::STALE_HEADER;
+use crate::s3::server::body::DeleteObjectsBody;
 use crate::tests::members::{BUCKET, Members, members};
 
 /// The distribution record a member holds for `binding`.
@@ -136,6 +137,32 @@ async fn head_through_holder() {
     assert_eq!(output.version_id.as_deref(), Some(version.as_str()));
 }
 
+// The AWS command line asks for the tags of a file before it copies it in parts: a version a
+// HEAD describes has none, here and through the member that holds it.
+#[tokio::test]
+async fn empty_tag_set() {
+    let members = members(3, &["h", "p"], 0).await;
+    let version = put(&members, 1, "q/far", b"held").await;
+    for on in [2, 0] {
+        let node = &members.nodes[on];
+        let tags = async |key: &str| {
+            let input = s3s::dto::GetObjectTaggingInput {
+                bucket: BUCKET.to_string(),
+                key: key.to_string(),
+                ..Default::default()
+            };
+            let get = request(input, Method::GET, members.user_on(on), node.bucket().await);
+            let answer = node.service.get_object_tagging(at(get, key, "tagging"));
+            answer.await.map(|response| response.output)
+        };
+        let output = tags("q/far").await.unwrap();
+        assert!(output.tag_set.is_empty());
+        assert_eq!(output.version_id.as_deref(), Some(version.as_str()));
+        let missing = tags("q/none").await.unwrap_err();
+        assert_eq!(missing.status_code(), Some(http::StatusCode::NOT_FOUND));
+    }
+}
+
 // A delete of a key another member coordinates sets its marker there, and a bulk delete
 // keeps local keys and exact versions here while each foreign key goes to its coordinator.
 #[tokio::test]
@@ -166,6 +193,7 @@ async fn deletes_reach_coordinators() {
     let entries = ["a/near", "k/two", "q/far", "k/pinned"].map(|key| BulkDeleteEntry {
         key: key.to_string(),
         version_id: (key == "k/pinned").then(ulid::Ulid::nil),
+        if_match: None,
     });
     let info = node.bucket().await;
     let target = (BUCKET, Some(&info));
@@ -187,6 +215,72 @@ async fn deletes_reach_coordinators() {
         let gone = get_error(&members, on, key).await;
         assert_eq!(*gone.code(), s3s::S3ErrorCode::NoSuchKey, "{key}");
     }
+}
+
+/// Bulk deletes `keys` through node 0 while each has `tag`: the keys deleted and the error codes.
+async fn delete_tagged(members: &Members, keys: &[&str], tag: &ETag) -> (Vec<String>, Vec<String>) {
+    use s3s::dto::{Delete, DeleteObjectsInput, ObjectIdentifier};
+    let node = &members.nodes[0];
+    let objects = keys.iter().map(|key| ObjectIdentifier {
+        key: key.to_string(),
+        e_tag: Some(tag.clone()),
+        ..Default::default()
+    });
+    let input = DeleteObjectsInput::builder()
+        .bucket(BUCKET.to_string())
+        .delete(Delete {
+            objects: objects.collect(),
+            quiet: None,
+        })
+        .build()
+        .unwrap();
+    let user = members.user_on(0);
+    let mut delete = request(input, Method::POST, user, node.bucket().await);
+    delete.extensions.insert(DeleteObjectsBody::default());
+    let empty = "1B2M2Y8AsgTpgAmY7PhCfg==";
+    delete.headers.insert("content-md5", empty.parse().unwrap());
+    let output = node.service.delete_objects(delete).await.unwrap().output;
+    let deleted = output.deleted.unwrap_or_default().into_iter();
+    let errors = output.errors.unwrap_or_default().into_iter();
+    (
+        deleted.filter_map(|entry| entry.key).collect(),
+        errors.filter_map(|error| error.code).collect(),
+    )
+}
+
+// A bulk delete takes a key only while the ETag named for it holds, for a key of this node and
+// for one another member coordinates.
+#[tokio::test]
+async fn bulk_checks_etag() {
+    let members = members(3, &["h", "p"], 0).await;
+    let keys = ["a/near", "k/far"];
+    let refused = ["PreconditionFailed"; 2];
+    for key in keys {
+        put(&members, 0, key, b"first").await;
+    }
+    let stale = read(&members, 0, keys[0]).await.1.e_tag.unwrap();
+    for key in keys {
+        put(&members, 0, key, b"second").await;
+    }
+    let (deleted, errors) = delete_tagged(&members, &keys, &stale).await;
+    assert!(deleted.is_empty(), "changed keys were deleted: {deleted:?}");
+    assert_eq!(errors, refused);
+    for key in keys {
+        assert_eq!(read(&members, 0, key).await.0, b"second", "{key}");
+    }
+
+    let current = read(&members, 0, keys[0]).await.1.e_tag.unwrap();
+    let mut deleted = delete_tagged(&members, &keys, &current).await.0;
+    deleted.sort();
+    assert_eq!(deleted, keys);
+
+    // `*` in the body asks only that the key has a live version.
+    let any = ETag::Strong("*".to_string());
+    assert_eq!(delete_tagged(&members, &keys, &any).await.1, refused);
+    for key in keys {
+        put(&members, 0, key, b"third").await;
+    }
+    assert_eq!(delete_tagged(&members, &keys, &any).await.0.len(), 2);
 }
 
 // An unreachable coordinator fails the write at once with the degraded-range hint, and a
@@ -221,6 +315,7 @@ async fn unreachable_coordinator_fails() {
     let entries = vec![BulkDeleteEntry {
         key: "k/lost".to_string(),
         version_id: None,
+        if_match: None,
     }];
     let info = node.bucket().await;
     let target = (BUCKET, Some(&info));
@@ -266,6 +361,7 @@ async fn put_if_absent() {
     let entries = vec![BulkDeleteEntry {
         key: "k/forwarded".to_string(),
         version_id: None,
+        if_match: None,
     }];
     let info = members.nodes[0].bucket().await;
     let target = (BUCKET, Some(&info));
@@ -839,7 +935,9 @@ async fn part_copy_paths() {
         copy.headers
             .insert("x-amz-copy-source", header.parse().unwrap());
         let output = node.service.upload_part_copy(copy).await.unwrap().output;
-        assert!(output.copy_part_result.is_some(), "{source}");
+        // The completion of an upload with a composite SHA256 has to name each part's checksum.
+        let part = output.copy_part_result.expect("a part result");
+        assert!(part.checksum_sha256.is_some(), "{source}");
     }
     assert_eq!(
         listed(&members, 0, key, &upload_id).await,
@@ -875,6 +973,157 @@ async fn part_copy_paths() {
     );
     let error = coordinator.service.list_parts(list).await.unwrap_err();
     assert_eq!(*error.code(), s3s::S3ErrorCode::NoSuchUpload);
+}
+
+/// Encrypts `bucket` on node `on` alone.
+async fn seal_bucket(members: &Members, on: usize, bucket: &str) {
+    use s3s::dto::{PutBucketEncryptionInput, ServerSideEncryptionConfiguration};
+    use s3s::dto::{ServerSideEncryption, ServerSideEncryptionByDefault, ServerSideEncryptionRule};
+    let node = &members.nodes[on];
+    let rule = ServerSideEncryptionRule {
+        apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
+            sse_algorithm: ServerSideEncryption::from_static(ServerSideEncryption::AES256),
+            kms_master_key_id: None,
+        }),
+        ..Default::default()
+    };
+    let input = PutBucketEncryptionInput::builder()
+        .bucket(bucket.to_string())
+        .server_side_encryption_configuration(ServerSideEncryptionConfiguration {
+            rules: vec![rule],
+        })
+        .build()
+        .unwrap();
+    let enable = request(input, Method::PUT, members.user_on(on), node.bucket().await);
+    node.service.put_bucket_encryption(enable).await.unwrap();
+}
+
+/// A copy source: its bucket, key and version.
+type Source<'a> = (&'a str, &'a str, Option<&'a str>);
+
+fn copy_source((bucket, key, version): Source<'_>) -> s3s::dto::CopySource {
+    s3s::dto::CopySource::Bucket {
+        bucket: bucket.into(),
+        key: key.into(),
+        version_id: version.map(Into::into),
+    }
+}
+
+/// Whether a copy was refused for losing its encryption.
+fn downgrade_refused(answer: s3s::S3Result<()>) -> bool {
+    let text = "Copying from an encrypted bucket into an unencrypted bucket is not allowed.";
+    match answer {
+        Ok(()) => false,
+        Err(error) if (error.message()).is_some_and(|message| message.contains(text)) => true,
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+/// Copies `source` through node `on` into the folder `dest`, whole and as a part, and returns
+/// whether each was refused for losing its encryption.
+async fn refused_copies(
+    members: &Members,
+    (on, dest): (usize, &str),
+    source: Source<'_>,
+) -> [bool; 2] {
+    let (node, user) = (&members.nodes[on], members.user_on(on));
+    let copy = s3s::dto::CopyObjectInput::builder()
+        .bucket(BUCKET.to_string())
+        .key(format!("{dest}/whole"))
+        .copy_source(copy_source(source))
+        .build()
+        .unwrap();
+    let copy = request(copy, Method::PUT, user, node.bucket().await);
+    let whole = node.service.copy_object(copy).await.map(drop);
+    let part = refused_part(members, (on, dest), source).await;
+    [downgrade_refused(whole), part]
+}
+
+/// The part of [`refused_copies`].
+async fn refused_part(members: &Members, (on, dest): (usize, &str), source: Source<'_>) -> bool {
+    let (node, user) = (&members.nodes[on], members.user_on(on));
+    let key = format!("{dest}/parts");
+    let part = s3s::dto::UploadPartCopyInput::builder()
+        .bucket(BUCKET.to_string())
+        .key(key.clone())
+        .copy_source(copy_source(source))
+        .part_number(1)
+        .upload_id(create_upload(members, on, &key).await)
+        .build()
+        .unwrap();
+    let part = request(part, Method::PUT, user, node.bucket().await);
+    downgrade_refused(node.service.upload_part_copy(part).await.map(drop))
+}
+
+// A source of an encrypted bucket is streamed to the coordinator of an unencrypted one neither
+// whole nor as a part, as a copy on one node refuses it.
+#[tokio::test]
+async fn refuses_encrypted_source() {
+    let members = members(2, &["h"], 0).await;
+    let (node, user) = (&members.nodes[0], members.user_on(0));
+    let (owner, group) = (user.user_identity, members.group_id);
+    aruna_runner::testing::seed_bucket(&node.context, "sealed", group, owner, vec![]).await;
+    seal_bucket(&members, 0, "sealed").await;
+    let sealed = aruna_core::bucket_read::GetBucketOperation::new("sealed".to_string());
+    let sealed = aruna_runner::driver::drive(sealed, &node.context).await;
+    let input = PutObjectInput {
+        bucket: "sealed".to_string(),
+        key: "src".to_string(),
+        content_length: Some(6),
+        body: Some(StreamingBlob::from(bytes::Bytes::from_static(b"secret"))),
+        ..Default::default()
+    };
+    let put = request(input, Method::PUT, user, sealed.unwrap());
+    node.service.put_object(put).await.unwrap();
+    let refused = refused_copies(&members, (0, "k"), ("sealed", "src", None)).await;
+    assert_eq!(refused, [true; 2]);
+}
+
+// Each member encrypts its bucket on its own: the one that reads the source and the one that
+// writes the copy decide, whatever the one between them knows.
+#[tokio::test]
+async fn reading_member_decides() {
+    let mut refused = Vec::new();
+    for (key, sealed) in [("a/src", &[0][..]), ("q/src", &[2]), ("q/src", &[1, 2])] {
+        let members = members(3, &["h", "p"], 0).await;
+        for on in sealed {
+            seal_bucket(&members, *on, BUCKET).await;
+        }
+        put(&members, 0, key, b"secret").await;
+        refused.push(refused_copies(&members, (0, "k"), (BUCKET, key, None)).await);
+    }
+    // Streamed from the member asked, passed on from a holder, and into an encrypted bucket.
+    assert_eq!(refused, [[true; 2], [true; 2], [false; 2]]);
+
+    // Node 3 has only the record of the source, whose bytes node 2 holds: it streams the copy,
+    // node 0 reads the source through it, and it writes a part of the copy itself.
+    use aruna_core::structs::storage::distribution::DataStrategy::{CopyOnUse, Stream};
+    for (strategy, sealed, passed, own) in [
+        (Stream, &[][..], [false; 2], false),
+        (Stream, &[2], [true; 2], true),
+        (CopyOnUse, &[2], [true; 2], true),
+        (Stream, &[1, 2], [false; 2], true),
+    ] {
+        let members = members(4, &["h", "p", "t"], 1).await;
+        for on in sealed {
+            seal_bucket(&members, *on, BUCKET).await;
+        }
+        let version = put(&members, 2, "q/src", b"secret").await;
+        let record = ("q/src", version.as_str());
+        members
+            .keep_record((2, 3, strategy), record, b"secret")
+            .await;
+        let source = (BUCKET, "q/src", Some(version.as_str()));
+        let streamed = refused_copies(&members, (3, "k"), source).await;
+        let relayed = refused_copies(&members, (0, "k"), source).await;
+        let written = refused_part(&members, (3, "t"), source).await;
+        let case = format!("{strategy:?} with {sealed:?} encrypted");
+        assert_eq!(
+            (streamed, relayed, written),
+            (passed, passed, own),
+            "{case}"
+        );
+    }
 }
 
 /// One merged object page through node `on`: keys, prefixes and the next token.
@@ -1660,6 +1909,15 @@ async fn copies_answer_stale() {
         let answer = node.service.head_object(head).await.unwrap();
         assert_eq!(answer.output.content_length, Some(3));
         assert_eq!(answer.headers.get(STALE_HEADER).unwrap(), stale.as_str());
+        let input = s3s::dto::GetObjectTaggingInput {
+            bucket: BUCKET.to_string(),
+            key: "k/1".to_string(),
+            ..Default::default()
+        };
+        let tags = request(input, Method::GET, members.user_on(on), node.bucket().await);
+        let answer = node.service.get_object_tagging(at(tags, "k/1", "tagging"));
+        let mark = answer.await.unwrap().headers.remove(STALE_HEADER);
+        assert_eq!(mark.expect("the tags are marked"), stale.as_str());
 
         let error = get_error(&members, on, "k/none").await;
         assert_eq!(*error.code(), s3s::S3ErrorCode::NoSuchKey);
@@ -1735,4 +1993,70 @@ async fn copy_read_marked() {
         .await;
     let text = service.answer_text(answer.unwrap()).await.unwrap();
     assert_eq!(text, "k/1");
+}
+
+/// The errors of a replication rule from and to a bucket whose set has `count` members.
+async fn rule_errors(count: u8, boundaries: &[&str]) -> Vec<Option<String>> {
+    use aruna_core::structs::storage::replication::ArunaArn;
+    use s3s::dto::{
+        Destination, PutBucketReplicationInput, ReplicationConfiguration, ReplicationRule,
+        ReplicationRuleStatus,
+    };
+    let members = members(count, boundaries, 0).await;
+    let node = &members.nodes[0];
+    let bound = node.bucket().await;
+    let mut plain = bound.clone();
+    plain.distribution = None;
+    let create = aruna_ops_data::s3::bucket::create::CreateBucketOperation::new;
+    let create = create("plain".to_string(), plain.clone());
+    let created = aruna_runner::driver::drive(create, node.service.state.as_ref()).await;
+    created.unwrap();
+    let mut codes = Vec::new();
+    for (source, target, info) in [(BUCKET, "plain", bound), ("plain", BUCKET, plain)] {
+        let target = ArunaArn::s3_bucket(members.realm_id, node.node_id(), target).unwrap();
+        let rule = ReplicationRule {
+            delete_marker_replication: None,
+            destination: Destination {
+                access_control_translation: None,
+                account: None,
+                bucket: target.to_string(),
+                encryption_configuration: None,
+                metrics: None,
+                replication_time: None,
+                storage_class: None,
+            },
+            existing_object_replication: None,
+            filter: None,
+            id: None,
+            prefix: None,
+            priority: None,
+            source_selection_criteria: None,
+            status: ReplicationRuleStatus::from_static(ReplicationRuleStatus::ENABLED),
+        };
+        let input = PutBucketReplicationInput {
+            bucket: source.to_string(),
+            replication_configuration: ReplicationConfiguration {
+                role: "arn:aruna:replication-role".to_string(),
+                rules: vec![rule],
+            },
+            checksum_algorithm: None,
+            content_md5: None,
+            expected_bucket_owner: None,
+            token: None,
+        };
+        let put = request(input, Method::PUT, members.user_on(0), info);
+        let answer = node.service.put_bucket_replication(put).await;
+        codes.push(answer.err().map(|error| error.code().as_str().to_string()));
+    }
+    codes
+}
+
+// A bucket stored on several nodes is neither the source nor the target of a replication rule.
+// The only member of a set has every file, so its bucket is a source.
+#[tokio::test]
+async fn replication_refused() {
+    let refused = Some("InvalidRequest".to_string());
+    let several = rule_errors(2, &["h"]).await;
+    assert_eq!(several, [refused.clone(), refused.clone()]);
+    assert_eq!(rule_errors(1, &[]).await, [None, refused]);
 }

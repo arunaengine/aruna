@@ -1043,13 +1043,17 @@ impl ProjectEventsOperation {
             self.writes.extend(audited_entries(&source)?);
         }
         let audit = (!current.audited).then(|| event_audit(&event, message.as_deref()));
-        // An older event may still owe its outbox row or its job, but the newer entry stays.
+        // An older event may still owe its outbox row or its job, but the newer entry stays. While
+        // the graph of an older private change is built, it lets nobody new in either.
         let newer = (current.registry.as_ref()).filter(|stored| {
             (stored.updated_at_ms, stored.last_event_id)
                 > (event.record.updated_at_ms, event.event_id)
         });
         let record = match (newer, self.has_graph(&event)) {
-            (Some(stored), _) => stored.clone(),
+            (Some(stored), _) => MetadataRegistryRecord {
+                public: stored.public && (event.record.public || !current.needs_materialization),
+                ..stored.clone()
+            },
             (None, true) => event.record.clone(),
             (None, false) => {
                 let stored = current.registry.as_ref().or(current.moved.as_ref());

@@ -798,7 +798,7 @@ fn covered(state: Option<&AdminDocumentState>, clock: &AdminDocumentClock) -> bo
 
 /// Whether the event already counts here. A pass that lost its last commit reads its events again,
 /// and a later one of them may have taken the author's right.
-fn installed(state: Option<&AdminDocumentState>, event: &AdminDocumentEvent) -> bool {
+pub(super) fn installed(state: Option<&AdminDocumentState>, event: &AdminDocumentEvent) -> bool {
     state.is_some_and(|state| {
         state.target == event.target && state.applied_event_ids.contains(&event.event_id)
     })

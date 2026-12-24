@@ -20,6 +20,7 @@ use aruna_core::id::NodeId;
 use aruna_core::member_read::{MemberBody, MemberMethod, TrailerValue};
 use aruna_core::outbound::xml_field;
 use aruna_core::stream::BackendStream;
+use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use aruna_core::structs::storage::distribution::delegation::{
     COPY_CONTEXT_HEADER, CopyContext, DIGEST_HEADERS, PASSED_HEADERS, Payload, bound_header,
@@ -115,18 +116,20 @@ pub(super) fn copy_context(
     }
 }
 
-/// The header a holder answers a delegated read with when the version carries placement refs.
+/// The header a holder answers a delegated read with when the version carries placement refs or
+/// its bucket is encrypted.
 pub(super) fn copy_policies(
     extensions: &http::Extensions,
-    policies: &[aruna_core::structs::placement::policy::PlacementPolicyRef],
+    (policies, encrypted): (&[PlacementPolicyRef], bool),
 ) -> Option<http::HeaderValue> {
     extensions.get::<DelegatedRequest>()?;
-    if policies.is_empty() {
+    if policies.is_empty() && !encrypted {
         return None;
     }
     let context = CopyContext {
         policies: policies.to_vec(),
         origin: None,
+        encrypted,
     };
     http::HeaderValue::from_str(&context.encode().ok()?).ok()
 }

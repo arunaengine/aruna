@@ -332,6 +332,7 @@ mod tests {
             blake3: [2u8; 32],
             etag: None,
             hashes: Default::default(),
+            encrypted: false,
         }));
         assert!(matches!(
             staged.next(answer),

@@ -158,14 +158,16 @@ impl From<aruna_core::calls::IoError> for MetadataApiError {
 
 fn map_event_error(error: MetadataError) -> MetadataApiError {
     match error {
-        MetadataError::GraphNotFound => MetadataApiError::ServiceUnavailable,
+        MetadataError::GraphNotFound | MetadataError::LocalUnavailable(_) => {
+            MetadataApiError::ServiceUnavailable
+        }
         other => MetadataApiError::Internal(other.to_string()),
     }
 }
 
 fn map_query_error(error: MetadataError) -> MetadataApiError {
     match error {
-        MetadataError::InvalidInput(_) => MetadataApiError::BadRequest,
+        MetadataError::InvalidInput(_) | MetadataError::TimedOut(_) => MetadataApiError::BadRequest,
         other => map_event_error(other),
     }
 }
@@ -178,6 +180,9 @@ fn map_read_error(error: MetadataReadError) -> MetadataApiError {
             MetadataApiError::ServiceUnavailable
         }
         MetadataReadError::TooLarge => MetadataApiError::TooLarge,
+        MetadataReadError::Refused => MetadataApiError::InvalidQuery(
+            "the query is over a size limit or not supported; narrow it or add a LIMIT".to_string(),
+        ),
     }
 }
 

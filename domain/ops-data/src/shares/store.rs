@@ -52,7 +52,7 @@ pub fn save_rows(link: &ShareLink) -> Result<Vec<(&'static str, Key, Value)>, Co
     ])
 }
 
-/// Reads one link record; `None` when the id is unknown.
+/// Reads one link record; `None` when the id is unknown or its record cannot be read.
 #[derive(Debug, PartialEq)]
 pub struct GetShareOperation {
     id: Ulid,
@@ -85,8 +85,7 @@ impl Operation for GetShareOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ShareStoreError> {
-        let link = result.value()?.map(|bytes| ShareLink::from_bytes(&bytes));
-        let link = link.transpose()?;
+        let link = (result.value()?).and_then(|bytes| ShareLink::from_bytes(&bytes).ok());
         if link.as_ref().is_some_and(|link| link.id != self.id) {
             return Err(ShareStoreError::UnexpectedEvent);
         }
@@ -163,9 +162,11 @@ impl Operation for ListSharesOperation {
             self.next = next;
             return Ok(Next::Call(self.index_page(values)?));
         }
-        // An index row whose record is gone is skipped.
+        // An index row whose record is gone or cannot be read is skipped.
         for value in result.values()?.into_iter().flatten() {
-            let link = ShareLink::from_bytes(&value)?;
+            let Ok(link) = ShareLink::from_bytes(&value) else {
+                continue;
+            };
             if link.created_by != self.owner {
                 return Err(ShareStoreError::UnexpectedEvent);
             }

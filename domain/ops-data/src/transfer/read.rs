@@ -1234,6 +1234,7 @@ fn routed_result(
         source_policies: read.source_policies,
         served_source: None,
         reference_bound: true,
+        holder_encrypted: false,
     }
 }
 
@@ -1517,6 +1518,7 @@ mod tests {
             blake3: [9u8; 32],
             etag: None,
             hashes: HashMap::new(),
+            encrypted: false,
         }));
 
         assert!(matches!(

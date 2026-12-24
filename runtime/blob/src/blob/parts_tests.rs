@@ -57,7 +57,7 @@ async fn sealing_keeps_share() {
     // A cancelled part does not free its share while the detached sealing task still runs.
     let budget = Arc::new(Semaphore::new(budget_permits()));
     let permit = Arc::clone(&budget).acquire_many_owned(64).await.unwrap();
-    let share: Share = Arc::new(Mutex::new(permit));
+    let share: Share = Arc::new(Mutex::new((permit, None)));
     let (release, wait) = std::sync::mpsc::channel::<()>();
     let (started, running) = tokio::sync::oneshot::channel();
     let mut task = Box::pin(blocking(&share, move || {

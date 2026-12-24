@@ -257,6 +257,10 @@ pub struct Here {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compute::quota::{
+        DemandFamily, DemandGroup, MAX_DEMAND_FAMILIES, MAX_DEMAND_GROUPS, ResourceTotals,
+    };
+    use crate::structs::execution::job::family::{EffectiveResources, SubmissionId};
 
     fn heartbeat(sequence: u64) -> NodeHeartbeat {
         let epoch = AdvertisementEpoch {
@@ -317,6 +321,46 @@ mod tests {
     fn heartbeat_roundtrips() {
         let beat = heartbeat(3);
         let bytes = beat.to_bytes().expect("heartbeat encodes");
+        assert_eq!(NodeHeartbeat::from_bytes(&bytes), Ok(beat));
+    }
+
+    #[test]
+    fn full_demand_fits() {
+        // A node whose snapshot is at both bounds, with every number at its longest encoding,
+        // can still send its heartbeat.
+        let resources = EffectiveResources {
+            cpu_cores: u32::MAX,
+            ram_bytes: u64::MAX,
+            disk_bytes: u64::MAX,
+            max_walltime_ms: u64::MAX,
+            preemptible: true,
+            gpus: u32::MAX,
+        };
+        let families = (0..MAX_DEMAND_FAMILIES).map(|index| DemandFamily {
+            submission_id: SubmissionId([u8::MAX; 32]),
+            request_digest: [index as u8; 32],
+            resources,
+        });
+        let mut groups: Vec<DemandGroup> = (0..MAX_DEMAND_GROUPS)
+            .map(|index| DemandGroup {
+                group_id: ulid::Ulid::from_parts(index as u64, 0),
+                families: Vec::new(),
+                rest: ResourceTotals {
+                    count: u32::MAX,
+                    cpu_cores: u64::MAX,
+                    ram_bytes: u64::MAX,
+                    disk_bytes: u64::MAX,
+                },
+            })
+            .collect();
+        groups[0].families = families.collect();
+        let mut beat = heartbeat(u64::MAX);
+        beat.demand.groups = groups;
+        beat.availability = (0..MAX_ADVERTISED_EXECUTORS)
+            .map(|index| (index.to_string().repeat(MAX_KIND_LEN), availability()))
+            .collect();
+
+        let bytes = beat.to_bytes().expect("the heartbeat fits");
         assert_eq!(NodeHeartbeat::from_bytes(&bytes), Ok(beat));
     }
 

@@ -390,6 +390,29 @@ fn stale_hints_rank() {
 }
 
 #[test]
+fn refused_disk_ranks() {
+    // A backend that takes no disk size still ranks by the capacity it does have.
+    let mut idle = candidate(node(2), "apptainer");
+    idle.capability.limits = ResourceEnvelope {
+        max_cpu_cores: Some(8),
+        max_disk_bytes: Some(0),
+        ..Default::default()
+    };
+    idle.capability.availability = Some(ExecutorAvailability {
+        free_cpu_cores: Some(8),
+        free_ram_bytes: None,
+        free_disk_bytes: Some(0),
+        active_executions: 0,
+        observed_at_ms: NOW_MS,
+    });
+    let mut plan_request = request(Vec::new());
+    plan_request.resources.disk_bytes = 0;
+
+    let chosen = selected(&plan_request, vec![idle], &config(Vec::new()));
+    assert_eq!(chosen.score.availability_pressure_permille, 0);
+}
+
+#[test]
 fn drops_draining_targets() {
     // Administrative and policy draining both remove a target.
     let (administrative, transitioning, healthy) = (node(2), node(3), node(4));

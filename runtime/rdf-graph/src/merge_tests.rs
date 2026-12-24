@@ -208,6 +208,30 @@ fn join_refuses_oversize() {
 }
 
 #[test]
+fn unlimited_join_refused() {
+    // Without a `LIMIT` a join past the row limit is refused, as one store refuses its query.
+    let side = |name: &str, rows: usize| -> Vec<Row> {
+        (0..rows)
+            .map(|index| solution_row(&[(name, &format!("<urn:{index}>")), ("file", "<urn:f>")]))
+            .collect()
+    };
+    let unlimited = JOIN_QUERY.trim_end_matches(" LIMIT 10");
+    let joined = |query: &str, datasets: usize| {
+        let sides = (side("dataset", datasets), side("name", 100));
+        let plan = join_plan(query).unwrap();
+        join_rows(&plan, sides.0, sides.1, &Default::default()).map(|rows| rows.len())
+    };
+    let limited = format!("{unlimited} LIMIT {QUERY_MAX_ROWS}");
+    assert_eq!(joined(&limited, 101), Ok(QUERY_MAX_ROWS));
+    assert_eq!(joined(unlimited, 100), Ok(QUERY_MAX_ROWS));
+    let refused = joined(unlimited, 101);
+    assert!(
+        matches!(refused, Err(MergeError::Refused(_))),
+        "{refused:?}"
+    );
+}
+
+#[test]
 fn plan_names_sides() {
     // A bounded join answers its side queries; any other query has none.
     let sides = join_plan(JOIN_QUERY).map(|plan| plan.sides);

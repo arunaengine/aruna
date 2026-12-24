@@ -267,7 +267,7 @@ async fn allow_delete(context: &TestContext) {
 }
 
 /// Deletes version `id` of `key` for good.
-async fn purge(context: &TestContext, key: &str, id: Ulid) {
+pub(super) async fn purge(context: &TestContext, key: &str, id: Ulid) {
     let delete = DeleteObjectOperation::new(DeleteObjectInput {
         bucket: BUCKET.to_string(),
         key: key.to_string(),

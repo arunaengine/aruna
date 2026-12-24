@@ -8,13 +8,14 @@ use std::path::Path;
 
 use aruna_workflow_contract::preflight::{
     ComposedLowering, Diagnostic, DiagnosticPointer, EdgePointer, GraphEdge, GraphNode, NodeKind,
-    Severity, WorkflowGraph,
+    Severity, SourceFile, WorkflowGraph,
 };
 use aruna_workflow_contract::settings::{ArunaStepSettings, SETTINGS_KEY};
 use serde_json::Value;
+use task_model::Digest;
 use tool_definition::{Definition, Fit};
 use uwe::tools::composed::{ComposedWorkflow, from_json};
-use uwe::tools::{LoweringError, ToolLibrary, lower};
+use uwe::tools::{Lowered, LoweringError, ToolLibrary, lower};
 use wir::{Content, Document, Kind, Op, Type, TypeDef};
 
 /// A composed workflow without its `aruna` keys, and what they held.
@@ -131,13 +132,13 @@ pub fn lower_composed(text: &str, catalog: &[Value], folder: &Path) -> ComposedL
             .diagnostics
             .push(warning(message, DiagnosticPointer::default()));
     }
-    lowering.graph = graph_of(&workflow);
+    lowering.graph = placed_graph(&workflow, text);
     if let Err(message) = workflow.resolve(&mut library, None) {
         let pointer = pointer_of(text, &message);
         lowering.diagnostics.push(error(message, pointer));
         return lowering;
     }
-    lowering.graph = graph_of(&workflow);
+    lowering.graph = placed_graph(&workflow, text);
     let tools = workflow.used_tools(&library);
     let report = tool_definition::graph::check(&workflow.graph_with(&tools), &tools);
     lowering.check_json = serde_json::to_value(&report).ok();
@@ -191,6 +192,7 @@ pub fn lower_composed(text: &str, catalog: &[Value], folder: &Path) -> ComposedL
     let generated = folder.join("generated");
     match lower(&workflow, &library, (folder, &generated)) {
         Ok(mut lowered) => {
+            lowering.files = wrapper_files(folder, &mut lowered);
             let default_errors = prepare_file_defaults(text, &workflow, &mut lowered.document);
             if !default_errors.is_empty() {
                 lowering.diagnostics.extend(default_errors);
@@ -226,6 +228,34 @@ pub fn lower_composed(text: &str, catalog: &[Value], folder: &Path) -> ComposedL
         }
     }
     lowering
+}
+
+/// The scripts that lowering made around tools, named from the folder of the wir, as are the tools
+/// inside them: a run writes both beside the wir, while `folder` is gone by then.
+fn wrapper_files(folder: &Path, lowered: &mut Lowered) -> Vec<SourceFile> {
+    let inside = format!("{}/", folder.display());
+    let mut files = Vec::with_capacity(lowered.files.len());
+    for (path, script) in &lowered.files {
+        let content = script.replace(&inside, "../").into_bytes();
+        let digest = Digest::sha256(&content);
+        let ending = path.extension().unwrap_or_default().display();
+        let named = format!("generated/{}.{ending}", &digest.hex()[..12]);
+        for source in &mut lowered.document.sources {
+            if Path::new(&source.location) == path {
+                source.location = named.clone();
+                source.digest = Some(digest.to_string());
+            }
+        }
+        // Steps of one tool with the same inputs share their script.
+        if files.iter().all(|file: &SourceFile| file.path != named) {
+            files.push(SourceFile {
+                path: named,
+                content,
+                executable: false,
+            });
+        }
+    }
+    files
 }
 
 fn stripped_errors(lowering: &ComposedLowering) -> bool {
@@ -396,7 +426,18 @@ fn node(id: &str, label: &str, kind: NodeKind) -> GraphNode {
         kind,
         tool: None,
         version: None,
+        file: None,
+        line: None,
     }
+}
+
+/// The step graph with the line of each step in the composed text.
+fn placed_graph(workflow: &ComposedWorkflow, text: &str) -> WorkflowGraph {
+    let mut graph = graph_of(workflow);
+    for step in (graph.nodes.iter_mut()).filter(|node| node.kind == NodeKind::Step) {
+        step.line = step_line(text, &step.id, None);
+    }
+    graph
 }
 
 /// The line of a step in the `steps` mapping, or of one of its keys, counting from 1.
@@ -418,12 +459,18 @@ pub fn step_line(text: &str, step: &str, key: Option<&str>) -> Option<u32> {
         .iter()
         .position(|line| indent(line) == 0 && opens(line, "steps"))?;
     let mut found = None;
+    let mut step_depth = None;
     for (number, line) in lines.iter().enumerate().skip(steps + 1) {
-        if !line.trim().is_empty() && !line.trim_start().starts_with('#') && indent(line) == 0 {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let current = indent(line);
+        if current == 0 {
             break;
         }
-        if indent(line) > 0 && opens(line, step) {
-            found = Some((number, indent(line)));
+        // A step may hold a key with the name of another step.
+        if current == *step_depth.get_or_insert(current) && opens(line, step) {
+            found = Some((number, current));
             break;
         }
     }

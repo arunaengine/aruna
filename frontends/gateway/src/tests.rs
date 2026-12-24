@@ -323,7 +323,7 @@ fn answer(applet_id: &str, max_age_s: u32) -> Arc<Answer> {
 }
 
 /// Settings of a gateway whose node is never asked, since no test here sends a request.
-fn settings() -> Settings {
+pub(crate) fn settings() -> Settings {
     Settings {
         edge_key: "edge-secret".to_string(),
         upstreams: vec!["http://127.0.0.1:9".to_string()],

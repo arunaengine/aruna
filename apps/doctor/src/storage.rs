@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::backup::publish_file;
 use crate::error::CliError;
 use crate::repair::node_layout::open_stopped;
 use aruna_config::identity::IdentityStore;
@@ -102,19 +103,16 @@ pub async fn import(
     Ok(())
 }
 
+/// Writes the snapshot through [`publish_file`], as it holds the private keys of the node.
 pub fn snapshot_database(
     db_path: impl AsRef<Path>,
     snapshot_path: impl AsRef<Path>,
 ) -> Result<BackupStats, BackupError> {
-    let snapshot_path = snapshot_path.as_ref();
-    if snapshot_path.exists() {
-        return Err(path_taken(snapshot_path).into());
-    }
-
-    let db = open_stopped(db_path, OpenOptions::new().read_only(true))?;
-    let file = File::create_new(snapshot_path)?;
-    let stats = backup_database(&db, &file, unix_now()?)?;
-    file.sync_all()?;
+    let (_, stats) = publish_file(snapshot_path.as_ref(), |file| {
+        let db = open_stopped(db_path, OpenOptions::new().read_only(true))?;
+        backup_database(&db, &file, unix_now()?)?;
+        Ok(())
+    })?;
     Ok(stats)
 }
 
@@ -173,7 +171,7 @@ mod tests {
     };
     use aruna_core::testing::EnvGuard;
     use commonstorage::backup::BackupError;
-    use commonstorage::{KeyspaceOptions, Readable};
+    use commonstorage::{Database, KeyspaceOptions, OpenOptions, Readable};
     use std::collections::BTreeMap;
     use tempfile::tempdir;
 
@@ -194,6 +192,22 @@ mod tests {
         }
         let staged = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(staged, 1, "only the snapshot file is left");
+    }
+
+    // The snapshot holds the private node key, so no other user of the host may read the file.
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (database, target) = (
+            dir.path().join("database"),
+            dir.path().join("node.snapshot"),
+        );
+        drop(Database::open(DatabaseKind::Fjall, &database, OpenOptions::new()).unwrap());
+        snapshot_database(&database, &target).unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
     }
 
     // A store the node marked but left without an identity is refused too, and stays without one.

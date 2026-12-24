@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+#[cfg(any(feature = "apptainer", feature = "docker", feature = "kubernetes"))]
+pub(crate) use aruna_core::compute::digest_pinned;
 use aruna_core::compute::offer::{BackendCaps, WorkerSite};
 use aruna_core::compute::{
     AttemptStatus, BackendError, CancelEvidence, ExecutorKind, FenceContext, GrantedResources,
@@ -68,17 +70,6 @@ pub(crate) fn host_capabilities(limits: aruna_core::compute::ResourceEnvelope) -
         limits,
         ..BackendCaps::default()
     }
-}
-
-#[cfg(any(feature = "apptainer", feature = "docker", feature = "kubernetes"))]
-pub(crate) fn digest_pinned(image: &str) -> bool {
-    image
-        .rsplit_once("@sha256:")
-        .is_some_and(|(repository, digest)| {
-            !repository.is_empty()
-                && digest.len() == 64
-                && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
 }
 
 pub fn dispatch_helper() -> Option<i32> {

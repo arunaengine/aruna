@@ -4,12 +4,13 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::plugins::account::{EnsureAccount, EnsureRole};
+use crate::plugins::account::{EnsureAccount, EnsureRole, ReadGroupAuth};
 use crate::plugins::calls::*;
 use crate::plugins::test_support::{
-    group_role, group_roles, install_as, install_request, prepared_only,
+    ChangedAfter, group_role, group_roles, install_as, install_request, prepared_only,
 };
 use aruna_core::effects::StorageEffect;
+use aruna_core::keyspaces::AUTH_KEYSPACE;
 use aruna_core::structs::identity::auth::{Permission as Access, Role};
 use aruna_core::structs::identity::user::User;
 use aruna_ops_identity::groups::add_role::{AddRoleConfig, AddRoleOperation};
@@ -387,6 +388,44 @@ async fn copy_needs_both() {
         request.grants.insert("write".into(), Vec::new());
         assert!(install_as(&fixture, &request).await.is_ok(), "{denied}");
     }
+}
+
+// The right goes after the check and before the record is stored. The install stays as it was.
+#[tokio::test]
+async fn lost_right_refused() {
+    let fixture = Fixture::new().await;
+    let (ctx, actor, auth) = (&fixture.ctx, &fixture.actor, fixture.auth());
+    let group_id = fixture.group_id;
+    let installed = install_as(&fixture, &install_request(&fixture, None)).await;
+    let installed = installed.unwrap();
+    let mut changed = installed.clone();
+    changed.revision += 1;
+    let write = InstallEntryOperation::new(InstallEntryConfig {
+        actor: actor.clone(),
+        auth_context: auth.clone(),
+        install_id: installed.install_id,
+        group_id,
+        expected: Some(installed.revision),
+        install: Some(changed.clone()),
+        audit: None,
+        proven: Default::default(),
+    });
+    let mut without = drive(ReadGroupAuth(group_id), ctx).await.unwrap().unwrap();
+    for role in without.roles.values_mut() {
+        role.assigned_users.clear();
+    }
+    let without = without.to_bytes(actor).unwrap();
+    let key = group_id.to_bytes().to_vec().into();
+    let row = (AUTH_KEYSPACE, key, without.into());
+    let late = ChangedAfter::new(write, vec![row]);
+    let conflict = RecordError::from(IoError::Conflict);
+    assert_eq!(drive(late, ctx).await, Err(conflict));
+    assert_eq!(fixture.installs().await, std::slice::from_ref(&installed));
+    let again = write_record(ctx, actor, &auth, Some(installed.revision), changed, None).await;
+    assert!(matches!(
+        again,
+        Err(InstallError::Record(RecordError::Unauthorized))
+    ));
 }
 
 #[tokio::test]

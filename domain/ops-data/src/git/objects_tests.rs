@@ -4,6 +4,7 @@
 
 use super::super::testing::{auth, child, dataset, node};
 use super::*;
+use aruna_core::structs::storage::blob::BackendRef;
 
 fn stored() -> StoredObject {
     StoredObject {
@@ -107,4 +108,34 @@ fn known_content_reused() {
     store.first().unwrap();
     let answer = store.next(child(Ok::<_, GitError>(Some(stored()))));
     assert_eq!(answer, Ok(Next::Done(stored())));
+}
+
+/// The answer of a write whose put failed with `error`.
+fn failed_put(error: PutObjectError) -> PutTurn {
+    let mut write = put(
+        (Some(node(1)), &NodeRouting::default()),
+        &auth(),
+        ("bucket", bucket(dataset().group_id)),
+        ("key".to_string(), 4, None),
+        BackendStream::empty(),
+    );
+    write.step = PutStep::Put;
+    write.next(child(Err::<PutObjectResult, _>(error)))
+}
+
+// A full group is no outage: the answer names the quota, so nobody retries for nothing.
+#[test]
+fn full_group_named() {
+    let backend = BackendRef::Node("default".to_string());
+    let policy_ids = Vec::new();
+    for refused in [
+        PutObjectError::QuotaExceeded { limit: 1, usage: 2 },
+        PutObjectError::RoutingFailed(RoutingError::BackendFull(backend)),
+        PutObjectError::PolicyGate(PolicyGateError::Denied { policy_ids }),
+    ] {
+        let text = refused.to_string();
+        assert_eq!(failed_put(refused), Err(GitError::WriteRefused(text)));
+    }
+    let passing = failed_put(PutObjectError::UsageRebuilding);
+    assert_eq!(passing, Err(GitError::Unavailable));
 }

@@ -62,9 +62,9 @@ const READ_LIMITS: ReadLimits = ReadLimits {
     max_request_bytes: 8 << 20,
 };
 
-/// A working-set reservation shared by an operation and every blocking task it starts, so the
-/// reservation ends only when the last of them releases its allocations.
-pub(super) type Share = Arc<Mutex<OwnedSemaphorePermit>>;
+/// A working-set reservation, with its part of the half that reads share. An operation and every
+/// blocking task it starts share it, so it ends only when the last of them frees its allocations.
+pub(super) type Share = Arc<Mutex<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)>>;
 
 /// Content an unsized write reserves for at first, and each later growth step.
 pub(super) const GROWTH: u64 = 64 << 30;
@@ -112,7 +112,8 @@ impl BlobHandler {
         let path = self.object_path(location)?;
         let idle = self.transfer_idle_timeout();
         let size = range.end.saturating_sub(range.start);
-        let share = self.reserve_pithos(working_set(location.blob_size)).await?;
+        let bytes = working_set(location.blob_size);
+        let share = self.reserve_read(bytes, bytes).await?;
         let opening = Opening {
             original: location.blob_size,
             share: Some(Arc::clone(&share)),
@@ -143,7 +144,8 @@ impl BlobHandler {
         let keys = self.sealed_keys(location, &lease)?;
         let operator = self.operator_from_location(location)?;
         let path = self.object_path(location)?;
-        let share = self.reserve_pithos(working_set(location.blob_size)).await?;
+        let bytes = working_set(location.blob_size);
+        let share = self.reserve_read(bytes, bytes).await?;
         let opening = Opening {
             original: location.blob_size,
             share: Some(Arc::clone(&share)),
@@ -162,15 +164,24 @@ impl BlobHandler {
     /// waits for the whole share at once, so no operation holds part of it while waiting.
     /// Work above the whole node budget is refused rather than clipped to fit.
     pub(super) async fn reserve_pithos(&self, bytes: u64) -> Result<Share, BlobError> {
+        self.reserve_read(0, bytes).await
+    }
+
+    /// Reserves `bytes`, of which `read` belong to a read. A copy keeps its read open while it
+    /// waits for its write, so reads share one half and a write always finds room in the other.
+    pub(super) async fn reserve_read(&self, read: u64, bytes: u64) -> Result<Share, BlobError> {
         if bytes > WORKING_SET {
             return Err(BlobError::SizeLimitExceeded { limit: WORKING_SET });
         }
+        let closed = |_| BlobError::ReadError("the Pithos working set is closed".to_string());
+        let (units, half) = (budget_units(bytes), budget_units(WORKING_SET / 2));
+        // Only ended reads free what a share takes beyond one half, so that part queues with them.
+        let queued = budget_units(read).max(units.saturating_sub(half)).min(half);
+        let reads = Arc::clone(&self.pithos_reads);
+        let reads = reads.acquire_many_owned(queued).await.map_err(closed)?;
         let budget = Arc::clone(&self.pithos_budget);
-        let permit = budget
-            .acquire_many_owned(budget_units(bytes))
-            .await
-            .map_err(|_| BlobError::ReadError("the Pithos working set is closed".to_string()))?;
-        Ok(Arc::new(Mutex::new(permit)))
+        let permit = budget.acquire_many_owned(units).await.map_err(closed)?;
+        Ok(Arc::new(Mutex::new((permit, Some(reads)))))
     }
 
     /// Streams `range` of a Pithos copy within the node's working set, for keyless or leased work.
@@ -604,6 +615,7 @@ impl ArchiveEncoder {
         share
             .lock()
             .map_err(|_| BlobError::WriteError("the Pithos working set is poisoned".to_string()))?
+            .0
             .merge(extra);
         self.covered = self.covered.saturating_add(GROWTH);
         Ok(())
@@ -829,7 +841,7 @@ mod tests {
         // The budget holds the first share only, so growth past it fails instead of waiting.
         let budget = Arc::new(Semaphore::new(64));
         let permit = Arc::clone(&budget).acquire_many_owned(64).await.unwrap();
-        let share = Arc::new(Mutex::new(permit));
+        let share = Arc::new(Mutex::new((permit, None)));
         let mut sealing = encoder().with_budget(Arc::clone(&budget), share, BATCH as u64);
         sealing.push(&vec![7; BATCH]).await.unwrap();
         let exhausted = sealing.push(&vec![7; BATCH]).await;
@@ -838,7 +850,7 @@ mod tests {
         // With room, the reservation grows by one step and keeps it.
         let budget = Arc::new(Semaphore::new(budget_permits()));
         let permit = Arc::clone(&budget).acquire_many_owned(64).await.unwrap();
-        let share = Arc::new(Mutex::new(permit));
+        let share = Arc::new(Mutex::new((permit, None)));
         let mut sealing = encoder().with_budget(Arc::clone(&budget), share, BATCH as u64);
         sealing.push(&vec![7; 2 * BATCH]).await.unwrap();
         assert_eq!(sealing.covered, BATCH as u64 + GROWTH);
@@ -1023,7 +1035,7 @@ mod tests {
     async fn finish_keeps_share() {
         let budget = Arc::new(Semaphore::new(budget_permits()));
         let permit = Arc::clone(&budget).acquire_many_owned(64).await.unwrap();
-        let share: Share = Arc::new(Mutex::new(permit));
+        let share: Share = Arc::new(Mutex::new((permit, None)));
         let mut sealing = encoder().with_budget(Arc::clone(&budget), share, BATCH as u64);
         sealing.push(&vec![7; 1000]).await.unwrap();
         let (closing, _, _, share) = sealing.finish().await.unwrap();
@@ -1040,7 +1052,7 @@ mod tests {
 
         let budget = Arc::new(Semaphore::new(budget_permits()));
         let permit = Arc::clone(&budget).acquire_many_owned(64).await.unwrap();
-        let share: Share = Arc::new(Mutex::new(permit));
+        let share: Share = Arc::new(Mutex::new((permit, None)));
         let hook = TokioBlocking(Some(Arc::clone(&share)));
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let (started, running) = tokio::sync::oneshot::channel();

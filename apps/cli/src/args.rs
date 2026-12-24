@@ -112,7 +112,8 @@ pub struct LoginArgs {
     /// A Bearer token from Settings, Access, Sign-ins; read from standard input when omitted.
     #[arg(long, env = "ARUNA_LOGIN_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
-    /// The realm website for share links; defaults to the API's origin.
+    /// The realm website for share links; defaults to the portal the realm publishes, else the
+    /// API's origin.
     #[arg(long)]
     pub website: Option<String>,
 }
@@ -416,7 +417,7 @@ pub enum JobsCommand {
     Status { id: String },
     /// Cancel a task.
     Cancel { id: String },
-    /// Poll a task until it ends.
+    /// Poll a task until it ends, and fail unless it completed.
     Watch {
         id: String,
         /// Seconds between polls.

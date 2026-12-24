@@ -10,7 +10,6 @@ use aruna_core::id::NodeId;
 use aruna_core::member_read::{MemberBody, MemberMethod};
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::CONTENT_TYPE_KEY;
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::delegation::{COPY_CONTEXT_HEADER, CopyContext};
@@ -23,6 +22,7 @@ use crate::distribution::guard::GuardError;
 use crate::distribution::routing::{
     bound_view, read_coordinator, route_read, route_upload, route_write,
 };
+use crate::s3::object::delete::DeleteIfMatch;
 use crate::s3::object::delete::bulk::BulkDeleteEntry;
 use crate::s3::object::member::read::{
     Header, MemberCallOperation, MemberFailure, MemberPayload, MemberRefusal, MemberRequest,
@@ -178,13 +178,19 @@ impl Operation for ForwardDeletesOperation {
                 match result.child::<Option<MemberTarget>, GuardError>()? {
                     Ok(None) => self.done.local.push(entry),
                     Ok(Some(target)) => {
+                        let if_match = entry.if_match.map(|etag| match etag {
+                            DeleteIfMatch::Any => "*".to_string(),
+                            DeleteIfMatch::Strong(value) => format!("\"{value}\""),
+                            DeleteIfMatch::Weak => "W/\"\"".to_string(),
+                        });
+                        let headers = if_match.map(|etag| ("if-match".to_string(), etag));
                         let request = MemberRequest {
                             method: MemberMethod::Delete,
                             operation: "DeleteObject",
                             bucket: self.bucket.clone(),
                             key: entry.key.clone(),
                             query: None,
-                            headers: Vec::new(),
+                            headers: headers.into_iter().collect(),
                             body: MemberPayload::Empty,
                         };
                         let caller = self.caller.clone();
@@ -377,13 +383,11 @@ pub fn answered_metadata(body: &MemberBody) -> HashMap<String, String> {
     metadata
 }
 
-/// The placement refs a holder answered a copy source read with; `None` when unreadable.
-pub fn answered_policies(body: &MemberBody) -> Option<Vec<PlacementPolicyRef>> {
+/// What a holder answered a copy source read with for the copy to keep; `None` when unreadable.
+pub fn answered_context(body: &MemberBody) -> Option<CopyContext> {
     match body.header(COPY_CONTEXT_HEADER) {
-        Some(value) => CopyContext::decode(value)
-            .ok()
-            .map(|context| context.policies),
-        None => Some(Vec::new()),
+        Some(value) => CopyContext::decode(value).ok(),
+        None => Some(CopyContext::default()),
     }
 }
 
@@ -443,6 +447,7 @@ mod tests {
         BulkDeleteEntry {
             key: key.to_string(),
             version_id,
+            if_match: None,
         }
     }
 

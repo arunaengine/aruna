@@ -11,13 +11,13 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::api::MetadataRawView;
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataEventRecord,
-    MetadataLifecycleRecord, MetadataRawRevision, resolve_raw_revision,
+    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataError,
+    MetadataEventRecord, MetadataLifecycleRecord, MetadataRawRevision, resolve_raw_revision,
 };
 use aruna_core::operation::Operation;
 use aruna_core::storage_entries::{
-    create_event_key, document_lifecycle_key, graph_lifecycle_key, materialization_status_key,
-    raw_revision_key,
+    create_event_key, document_event_key, document_lifecycle_key, graph_lifecycle_key,
+    materialization_status_key, raw_revision_key,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::{Key, TxnId, Value};
@@ -60,6 +60,10 @@ enum ViewStep {
     Document,
     Graph,
     Raw,
+    /// Reading the event of a valid text that was kept beside a later, invalid one.
+    Kept(MetadataRawRevision),
+    /// The same for a text that no later event has, so it is that of the create.
+    KeptCreate(MetadataRawRevision),
     Events,
 }
 
@@ -74,6 +78,8 @@ pub struct RawViewOperation {
     events: Option<RawEventsOperation>,
     /// The newest event the view shows.
     until: Option<Ulid>,
+    /// Whether the reader may only have come with the newest change.
+    open: bool,
     step: ViewStep,
     log_empty: bool,
 }
@@ -89,6 +95,7 @@ impl RawViewOperation {
             status: None,
             events: None,
             until: None,
+            open: false,
             step: ViewStep::Document,
             log_empty: false,
         }
@@ -97,6 +104,12 @@ impl RawViewOperation {
     /// Reads only the raw revision of a live document, outside any transaction.
     pub fn revision(document_id: Ulid) -> Self {
         Self::new(document_id, None, false)
+    }
+
+    /// Replays no event after `event_id`.
+    pub fn until(mut self, event_id: Ulid) -> Self {
+        self.until = Some(event_id);
+        self
     }
 
     /// Whether the replay found no event at all: this node holds no copy of the document.
@@ -146,7 +159,13 @@ impl RawViewOperation {
         if let Some(state) = decode::<RawRevisionState>(value)?
             && state.merged
         {
-            return self.done(state.revision);
+            return match state.revision {
+                Some(kept) if self.open && kept.merged.is_some() => {
+                    let key = document_event_key(self.document_id, kept.winning_event_id);
+                    self.read(ViewStep::Kept(kept), EVENT_LOG_KEYSPACE, key)
+                }
+                revision => self.done(revision),
+            };
         }
         let budget = RawLoadBudget::default();
         let mut events =
@@ -166,6 +185,7 @@ impl RawViewOperation {
             Next::Done(events) | Next::Then { output: events, .. } => {
                 self.events = None;
                 self.log_empty = events.is_empty();
+                named_last(&events, self.until)?;
                 let revision = resolve_raw_revision(&events)?;
                 self.done(revision)
             }
@@ -194,7 +214,18 @@ impl Operation for RawViewOperation {
             return self.events_turn(turn);
         }
         let value = result.value()?;
-        match self.step {
+        match std::mem::replace(&mut self.step, ViewStep::Raw) {
+            ViewStep::Kept(kept) if value.is_none() => {
+                let key = create_event_key(self.document_id);
+                self.read(ViewStep::KeptCreate(kept), EVENT_LOG_KEYSPACE, key)
+            }
+            ViewStep::Kept(kept) | ViewStep::KeptCreate(kept) => {
+                let event = decode::<MetadataEventRecord>(value)?;
+                let open = event.is_some_and(|event| {
+                    event.event_id == kept.winning_event_id && event.record.public
+                });
+                self.done(open.then_some(kept))
+            }
             ViewStep::Status => {
                 self.status = decode(value)?;
                 self.read_document()
@@ -203,6 +234,18 @@ impl Operation for RawViewOperation {
             ViewStep::Graph => self.graph_read(value),
             _ => self.raw_read(value),
         }
+    }
+}
+
+/// Fails while the event `until` names is not logged here. A row can come before its event, and an
+/// earlier text may be for fewer readers.
+fn named_last(events: &[MetadataEventRecord], until: Option<Ulid>) -> Result<(), MetadataError> {
+    match (until, events.last()) {
+        (Some(until), Some(last)) if last.event_id != until => {
+            let message = "the newest change of the document is not here yet";
+            Err(MetadataError::LocalUnavailable(message.to_string()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -225,6 +268,7 @@ impl RawDisplayOperation {
     pub fn of_record(record: &MetadataRegistryRecord) -> Self {
         let mut display = Self::new(record.document_id);
         display.view.until = Some(record.last_event_id);
+        display.view.open = record.public;
         display
     }
 

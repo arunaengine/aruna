@@ -476,11 +476,12 @@ impl WriteContentOperation {
 
     fn put(&mut self, size: u64, body: Blob) -> WriteTurn {
         let bucket = self.bucket.take().ok_or(IoError::Unfinished)?;
+        let key = std::mem::take(&mut self.key);
         let put = objects::put(
             (self.node.node(), &self.node.routing),
             &self.auth,
             (self.name.as_str(), bucket),
-            (std::mem::take(&mut self.key), size, self.sha256.as_str()),
+            (key, size, Some(self.sha256.as_str())),
             body,
         );
         self.step = WriteStep::Put;

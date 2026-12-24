@@ -18,7 +18,7 @@ use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
 use aruna_workflow_contract::message::{CoordinatorMode, CoordinatorToHost, HostToCoordinator};
-use aruna_workflow_contract::preflight::RunLogPage;
+use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
 use aruna_workflow_contract::{ContractError, PreflightKind, PreflightResult};
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -550,13 +550,15 @@ impl Operation for RunTimeOperation {
             TimeStep::Access => {
                 let (record, _) = access_of(result)?;
                 self.step = TimeStep::Log(Box::new(record));
-                Ok(Next::Call(IoCall::child(LoadLogOperation::new(
-                    self.run_id,
-                ))))
+                let lineage = LineageLogOperation::new(self.run_id);
+                Ok(Next::Call(IoCall::child(lineage)))
             }
             TimeStep::Log(record) => {
                 let log_pages = pages_answer(result)?;
-                if log_pages.is_empty() {
+                // uwe takes a run without a logged end, such as a stopped coordinator leaves, for
+                // one that goes on.
+                let goes_on = !record.state.is_terminal();
+                if log_pages.is_empty() || !(goes_on || logged_end(&log_pages)) {
                     return self.tasks(record);
                 }
                 let kind = PreflightKind::ComputeTime {
@@ -589,10 +591,19 @@ impl Operation for RunTimeOperation {
     }
 }
 
+/// Whether the last run in the pages has its end.
+fn logged_end(pages: &[RunLogPage]) -> bool {
+    let entries = pages.iter().flat_map(|page| &page.entries);
+    entries.fold(false, |ended, entry| match entry {
+        RunLogEntry::Begin { .. } => false,
+        RunLogEntry::Change { change_json, .. } => ended || change_json["change"] == "ended",
+    })
+}
+
 /// The time facet from the run's records, in the fields of uwe's time report; waits and the
 /// critical path are unknown without the run log.
 pub fn time_json(record: &WorkflowRunRecord, tasks: &[WorkflowTaskRecord], now_ms: u64) -> Value {
-    let started = record.created_at_ms;
+    let started = record.started_at_ms.unwrap_or(record.created_at_ms);
     let ended = record.finished_at_ms.unwrap_or(now_ms).max(started);
     let length = |task: &WorkflowTaskRecord| match (task.started_at_ms, task.finished_at_ms) {
         (Some(start), Some(end)) if !task.cached => end.saturating_sub(start),

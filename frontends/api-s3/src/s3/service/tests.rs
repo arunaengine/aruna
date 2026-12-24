@@ -67,7 +67,8 @@ use hyper::{HeaderMap, Method, Uri, body::Bytes};
 use s3s::S3ErrorCode;
 use s3s::dto::{
     ChecksumType, DeleteMarkerReplication, DeleteMarkerReplicationStatus, Destination,
-    ReplicationConfiguration, ReplicationRule, ReplicationRuleStatus,
+    ReplicationConfiguration, ReplicationRule, ReplicationRuleAndOperator, ReplicationRuleFilter,
+    ReplicationRuleStatus, Tag,
 };
 use s3s::dto::{EncodingType, MetadataDirective};
 use std::collections::HashMap;
@@ -133,6 +134,19 @@ fn tracks_content_type() {
         fields.metadata,
         Some(HashMap::from([("user".to_string(), "value".to_string())]))
     );
+    // A type set on a reference wins over the one its source names.
+    let source = SourceMetadata {
+        content_type: Some("text/plain".to_string()),
+        ..source_metadata(1, "etag")
+    };
+    let typed = |stored| {
+        (service.build_response_fields(None, None, stored, Some(&source), None, None)).content_type
+    };
+    assert_eq!(
+        typed(Some(&metadata)).as_deref(),
+        Some("application/vnd.eln+zip")
+    );
+    assert_eq!(typed(None).as_deref(), Some("text/plain"));
 }
 
 #[test]
@@ -388,6 +402,55 @@ fn rejects_prefix_target() {
             .parse_replication_targets("source-bucket", &replication_config(target.to_string()),)
             .is_err()
     );
+}
+
+#[test]
+fn rejects_filtered_rule() {
+    // A rule always replicates its whole bucket, so one that names a part of it is refused.
+    let realm_id = RealmId([86u8; 32]);
+    let source_node = iroh::SecretKey::from_bytes(&[87u8; 32]).public();
+    let target_node = iroh::SecretKey::from_bytes(&[88u8; 32]).public();
+    let (_storage_dir, service) = parser_service(realm_id, source_node);
+    let target = ArunaArn::s3_bucket(realm_id, target_node, "target-bucket").unwrap();
+    let parse = |prefix: Option<&str>, filter: Option<ReplicationRuleFilter>| {
+        let mut configuration = replication_config(target.to_string());
+        configuration.rules[0].prefix = prefix.map(str::to_string);
+        configuration.rules[0].filter = filter;
+        service.parse_replication_targets("source-bucket", &configuration)
+    };
+    let prefixed = |prefix: &str| ReplicationRuleFilter {
+        prefix: Some(prefix.to_string()),
+        ..Default::default()
+    };
+    let tagged = ReplicationRuleFilter {
+        tag: Some(Tag {
+            key: Some("kind".to_string()),
+            value: Some("log".to_string()),
+        }),
+        ..Default::default()
+    };
+    let both = ReplicationRuleFilter {
+        and: Some(ReplicationRuleAndOperator {
+            prefix: Some("logs/".to_string()),
+            tags: None,
+        }),
+        ..Default::default()
+    };
+    for (name, prefix, filter) in [
+        ("rule prefix", Some("logs/"), None),
+        ("filter prefix", None, Some(prefixed("logs/"))),
+        ("filter tag", None, Some(tagged)),
+        ("filter and", None, Some(both)),
+    ] {
+        match parse(prefix, filter) {
+            Ok(_) => panic!("{name}: the whole bucket would be replicated"),
+            Err(error) => assert_eq!(*error.code(), S3ErrorCode::InvalidArgument, "{name}"),
+        }
+    }
+    // Clients name the whole bucket by an empty prefix or filter.
+    assert!(parse(Some(""), None).is_ok());
+    assert!(parse(None, Some(prefixed(""))).is_ok());
+    assert!(parse(None, Some(Default::default())).is_ok());
 }
 
 #[test]
@@ -1755,6 +1818,62 @@ async fn relink_hides_length() {
     };
     let error = service.get_object(request).await.unwrap_err();
     assert_eq!(error.code(), &s3s::S3ErrorCode::AccessDenied);
+}
+
+#[tokio::test]
+async fn attributes_ask_target() {
+    // The attributes of a link are the recorded ones of its target, so they need READ there.
+    use s3s::dto::{GetObjectAttributesInput, ObjectAttributes};
+    let (_storage_dir, service, user_access, group_id) = subpath_node().await;
+    grant_group_owner(&service, &user_access, group_id).await;
+    let open = ("study", "imaging/scan-a", group_id);
+    write_link(&service, (&user_access, "links/open"), open, "v1").await;
+    let hidden = ("hidden", "db", Ulid::generate());
+    write_link(&service, (&user_access, "links/db"), hidden, "v2").await;
+    let attributes = async |key: &str| {
+        let input = GetObjectAttributesInput {
+            bucket: "study".to_string(),
+            key: key.to_string(),
+            object_attributes: [ObjectAttributes::ETAG, ObjectAttributes::OBJECT_SIZE]
+                .map(ObjectAttributes::from_static)
+                .to_vec(),
+            ..Default::default()
+        };
+        let info = test_bucket_info(group_id, user_access.user_identity);
+        let request = test_copy_request(input, user_access.clone(), info);
+        let answer = service.get_object_attributes(request).await;
+        answer.map(|answer| answer.output.object_size)
+    };
+    assert_eq!(attributes("links/open").await.unwrap(), Some(4));
+    let error = attributes("links/db").await.unwrap_err();
+    assert_eq!(*error.code(), S3ErrorCode::AccessDenied);
+}
+
+#[tokio::test]
+async fn link_copy_asks() {
+    // A copied link answers the ETag it records, which names the version of its target.
+    let (_storage_dir, service, user_access, group_id) = subpath_node().await;
+    grant_group_owner(&service, &user_access, group_id).await;
+    let open = ("study", "imaging/scan-a", group_id);
+    write_link(&service, (&user_access, "links/open"), open, "v1").await;
+    let hidden = ("hidden", "db", Ulid::generate());
+    write_link(&service, (&user_access, "links/db"), hidden, "v2").await;
+    let copy = async |source: &str| {
+        let input = CopyObjectInput::builder()
+            .bucket("study".to_string())
+            .key("links/copied".to_string())
+            .copy_source(s3s::dto::CopySource::parse(source).unwrap())
+            .build()
+            .unwrap();
+        let info = test_bucket_info(group_id, user_access.user_identity);
+        let request = test_copy_request(input, user_access.clone(), info);
+        let answer = service.copy_object(request).await;
+        answer.map(|answer| answer.output.copy_object_result.unwrap().e_tag)
+    };
+    let tag = s3s::dto::ETag::Strong("v1".to_string());
+    assert_eq!(copy("study/links/open").await.unwrap(), Some(tag));
+    let error = copy("study/links/db").await.unwrap_err();
+    assert_eq!(*error.code(), S3ErrorCode::AccessDenied);
 }
 
 #[tokio::test]

@@ -318,12 +318,17 @@ fn net_key_checked() {
 
 #[test]
 fn cutoff_denies_ids() {
-    // A cutoff of the user or of the linked login ends the session.
+    // A cutoff of the user, of its sessions or of the linked login ends the session.
+    use aruna_core::auth::{session_cutoff_hash, user_cutoff_hash};
     let minted = linked_token();
-    for cut in [minted.via, minted.local] {
+    for token_hash in [
+        user_cutoff_hash(&minted.via),
+        user_cutoff_hash(&minted.local),
+        session_cutoff_hash(&minted.local),
+    ] {
         let mut config = RealmConfigDocument::new(minted.realm_id, Vec::new(), 2);
         config.revoked_tokens.push(TokenRevocation {
-            token_hash: aruna_core::auth::user_cutoff_hash(&cut),
+            token_hash,
             expires_at: aruna_core::auth::user_cutoff_expiry(minted.now + 1),
         });
         let mut operation = decoding(&minted, RevocationCheck::Realm);

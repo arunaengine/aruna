@@ -5,6 +5,7 @@
 use super::*;
 use crate::plugins::calls::*;
 use crate::plugins::runs::tests::opened;
+use crate::plugins::test_support::ChangedAfter;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::id::NodeId;
@@ -145,6 +146,33 @@ async fn entry_refusals() {
         Err(EntryError::Unauthorized)
     );
     assert!(published(&ctx).await.is_empty());
+}
+
+// The right goes after the check and before the entry is stored. Nothing is published then.
+#[tokio::test]
+async fn lost_right_refused() {
+    let (_dir, ctx) = opened();
+    let actor = actor();
+    seed(&ctx, &actor, RealmNodeKind::Management, 0, true).await;
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let without = RealmAuthorizationDocument::default_realm_doc(actor.realm_id);
+    let without = without.to_bytes(&actor).unwrap();
+    let key = (*actor.realm_id.as_bytes()).into();
+    let row = (AUTH_KEYSPACE, key, without.into());
+    let write = PublishEntryOperation::new(PublishEntryConfig {
+        auth_context: auth(&actor),
+        actor,
+        plugin: entry(&digest),
+        copies: BTreeSet::from([node(1)]),
+    });
+    let late = ChangedAfter::new(write, vec![row]);
+    assert_eq!(
+        drive(late, &ctx).await,
+        Err(EntryError::from(IoError::Conflict))
+    );
+    assert!(published(&ctx).await.is_empty());
+    let again = write_entry(&ctx, entry(&digest)).await;
+    assert_eq!(again, Err(EntryError::Unauthorized));
 }
 
 #[tokio::test]

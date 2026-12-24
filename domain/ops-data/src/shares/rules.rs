@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::compute::runtimes::SCRIPTS_FOLDER;
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::auth::{
     AuthContext, PathRestriction, Permission, SessionKind, SessionRef,
@@ -120,6 +121,30 @@ pub fn scope_pattern(link: &ShareLink, realm_id: RealmId, nodes: NodeScope) -> O
     }
 }
 
+/// Whether a dataset link opens a part at `key` of `bucket`, a bucket of `group_id`, or a file of
+/// `content` there. What others add to the dataset opens nothing new in buckets of other groups.
+pub fn opens_place(
+    link: &ShareLink,
+    group_id: GroupId,
+    (bucket, key): (&str, &str),
+    content: Option<[u8; 32]>,
+    folder: bool,
+) -> bool {
+    let ShareTarget::Dataset {
+        places: Some(places),
+        contents,
+        ..
+    } = &link.target
+    else {
+        return true;
+    };
+    let noted =
+        |place: &ShareTarget| place.covers(bucket, key) && (!folder || place.prefix().is_some());
+    group_id == link.group_id
+        || places.iter().any(noted)
+        || content.is_some_and(|content| contents.contains(&content))
+}
+
 /// A pattern that matches exactly `path`, whatever characters its key holds.
 pub fn exact_pattern(path: &str) -> String {
     globset::escape(path)
@@ -154,6 +179,12 @@ pub fn upload_key(target: &ShareTarget, name: &str) -> Result<String, ShareRuleE
     relative_path(name)?;
     let prefix = target.prefix().ok_or(ShareRuleError::UploadTarget)?;
     Ok(format!("{prefix}{name}"))
+}
+
+/// Whether a link to a whole bucket keeps `key` from its visitors, as the scripts of runs are. A
+/// link that names a folder or file there itself shows it.
+pub fn hidden_key(target: &ShareTarget, key: &str) -> bool {
+    matches!(target, ShareTarget::Bucket { .. }) && key.starts_with(SCRIPTS_FOLDER)
 }
 
 /// The `n`th alternative to a taken key: `a/report (2).pdf` for `a/report.pdf`.

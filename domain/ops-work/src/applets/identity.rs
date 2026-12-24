@@ -16,17 +16,16 @@ use aruna_core::user::id::UserId;
 use aruna_ops_identity::groups::add_role::{AddRoleConfig, AddRoleOperation};
 use aruna_ops_identity::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
 use aruna_ops_identity::users::account_status::{AccountStatusConfig, AccountStatusOperation};
-use aruna_ops_identity::users::install_account::{read_user_call, read_user_result};
 use aruna_ops_identity::users::service_account::create::{
     CreateServiceConfig, CreateServiceOperation,
 };
 
 use super::AppletError;
 use super::change::{AppletChange, WriteChangeOperation};
-use crate::plugins::account::{approver_actor, step};
+use crate::plugins::account::{AccountError, AccountStanding, approver_actor, step};
 
 /// Makes the account and role match [`Applet::wants_account`], acting as the approver who
-/// granted them, and records their ids. A step its approver may no longer take fails it.
+/// granted them, and records their ids. A grant its approver may no longer make fails it.
 #[derive(Debug, PartialEq)]
 pub struct SyncIdentityOperation {
     applet: Applet,
@@ -58,13 +57,21 @@ impl Operation for SyncIdentityOperation {
     }
 
     fn first(&mut self) -> Result<Next<Applet>, AppletError> {
-        Ok(Next::Call(read_user_call(self.account)))
+        Ok(Next::Call(IoCall::child(AccountStanding {
+            account: self.account,
+            group_id: self.applet.group_id,
+            approver: self.actor.clone(),
+            wanted: self.applet.wants_account(),
+            asking: None,
+        })))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AppletError> {
         let Some(done) = self.tasks.pop_front() else {
-            let user = read_user_result(result)?;
-            self.tasks = self.plan(user.map(|user| !user.is_deactivated()));
+            let standing = result.child::<(Option<bool>, Option<Actor>), AccountError>()?;
+            let active;
+            (active, self.actor) = standing.map_err(|error| AppletError::Storage(error.0))?;
+            self.tasks = self.plan(active);
             return self.next_task();
         };
         match done {
@@ -84,9 +91,12 @@ impl Operation for SyncIdentityOperation {
 impl SyncIdentityOperation {
     pub fn new(applet: &Applet, (node_id, realm_id): (NodeId, RealmId)) -> Self {
         let (account, role_id) = identity_ids(applet, realm_id);
+        // The versions that name an approver can be gone when only rights are taken away.
+        let granter =
+            (applet.granter()).or_else(|| (!applet.wants_account()).then_some(applet.created_by));
         Self {
             applet: applet.clone(),
-            actor: approver_actor(applet.granter(), (node_id, realm_id)),
+            actor: approver_actor(granter, (node_id, realm_id)),
             account,
             role_id,
             tasks: VecDeque::new(),

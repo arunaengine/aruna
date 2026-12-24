@@ -223,6 +223,9 @@ impl IntoS3Error for PartCopyError {
             // never learn: the refusal is reported without them.
             PartCopyError::Policy(_) => placement_denied_error("UploadPartCopy"),
             PartCopyError::Gate(err) => gate_context_error(err),
+            PartCopyError::EncryptionDowngrade => {
+                CopyObjectError::EncryptionDowngrade.into_s3_error()
+            }
         }
     }
 }

@@ -264,7 +264,7 @@ impl FederatedLoginOperation {
         let now = self.config.now;
         self.realm
             .as_ref()
-            .and_then(|realm| realm.user_cutoff(user, now))
+            .and_then(|realm| realm.session_cutoff(user, now))
             .is_some_and(|cutoff| now < cutoff)
     }
 

@@ -51,6 +51,8 @@ pub const MANAGEMENT_URL_TTL: Duration = Duration::from_secs(60);
 pub struct ManagementUrlCache {
     /// The management nodes' API URLs, as last read.
     pub urls: Vec<String>,
+    /// How many management peers the realm names, also those without a url.
+    named: usize,
     refreshed_at: Option<Instant>,
     /// Targets whose last connect failed, and when; they are tried last while fresh.
     pub failed: BTreeMap<String, Instant>,
@@ -268,6 +270,7 @@ async fn relay(
         headers,
         body,
         targets,
+        named: state.management_url_cache().read().await.named,
     };
     let Ok(outcome) = drive(ManagementRelayOperation::new(call), &state.get_ctx()).await else {
         return ServerError::RelayFailed.into_response();
@@ -373,7 +376,7 @@ async fn management_targets(state: &Arc<ServerState>) -> Vec<String> {
     }
     let peers = PeerTargetsOperation::new(state.get_realm_id(), state.get_node_id());
     match drive(peers, &state.get_ctx()).await {
-        Ok(urls) => cached.urls = urls,
+        Ok(targets) => (cached.urls, cached.named) = targets,
         Err(error) => debug!(error = %error, "Management relay reuses cached management urls"),
     }
     cached.refreshed_at = Some(Instant::now());

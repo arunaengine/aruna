@@ -49,7 +49,8 @@ kind that produces no crate.
   `Content-Disposition: attachment` naming the crate file with both an ASCII fallback and a UTF-8
   form; a partial answer adds `Content-Range`.
 - While the export job has not finished the crate is a 404 coded `artifact_pending` with the job's
-  current state, so the caller should poll the status instead of retrying blindly.
+  current state, so the caller should poll the status instead of retrying blindly. An export that
+  failed or gave up (`indeterminate` with `locally_exhausted`) is a 404 without that code.
 - Downloads are admission-limited, so a saturated node refuses rather than queueing.
 
 **Limits**
@@ -98,8 +99,8 @@ in header `x-aruna-export-grant` is accepted as for the download.
   quoted hex BLAKE3 digest, an attachment `Content-Disposition`, and `Content-Range` when a range
   was asked for.
 - Readiness behaves as it does for the download: a crate whose export has not finished is a 404
-  coded `artifact_pending` with the job's current state, and one past its retention window is a
-  410.
+  coded `artifact_pending` with the job's current state, one whose export failed or gave up is a
+  404 without that code, and one past its retention window is a 410.
 - Probing does not consume download capacity.
 
 **Limits**

@@ -33,7 +33,7 @@ fn retire_failed(error: impl std::fmt::Display) -> CreateSessionError {
     CreateSessionError::Retire(error.to_string())
 }
 
-/// Creates a session for the user. At the session limit the user's cutoff moves past the
+/// Creates a session for the user. At the session limit the user's session cutoff moves past the
 /// oldest active sessions, which signs them out, and creation runs again. A service account
 /// keeps the plain limit, so renewing never ends the sessions its automation uses.
 #[derive(Debug, PartialEq)]
@@ -56,7 +56,7 @@ impl MakeRoomOperation {
 
     fn read_cutoff(&self) -> IoCall {
         let (realm_id, user_id) = (self.config.realm_id, self.config.user_id);
-        IoCall::child(UserCutoffOperation::new(realm_id, &user_id))
+        IoCall::child(UserCutoffOperation::new(realm_id, &user_id).sessions())
     }
 
     /// A token issued before the cutoff would be refused at once, so it is issued at it.

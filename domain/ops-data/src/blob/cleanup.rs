@@ -715,6 +715,7 @@ impl CleanupWorkOperation {
                 version_id,
                 version,
                 has_blob: self.node.has_blob,
+                purged: false,
             }),
             BlobCleanupWork::ReleasePlanned {
                 job_id,
@@ -729,6 +730,7 @@ impl CleanupWorkOperation {
                     version_id,
                     version,
                     has_blob: self.node.has_blob,
+                    purged: true,
                 };
                 // A purge job id that cannot exist has no purge left to wait for.
                 let Ok(job_id) = JobId::try_from_bytes(job_id.to_bytes()) else {

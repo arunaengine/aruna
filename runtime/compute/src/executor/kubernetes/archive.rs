@@ -12,6 +12,7 @@ use aruna_core::compute::{
 use bytes::Bytes;
 use futures_util::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Status;
 use kube::ResourceExt;
 use kube::api::AttachParams;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -26,6 +27,9 @@ use super::{
 };
 use crate::executor::channel::ChannelStream;
 use crate::executor::staging::StagePlan;
+
+/// Exit code of the helper's `fetch` for an output that is missing or no regular file.
+const MISSING_OUTPUT: &str = "3";
 
 impl KubernetesBackend {
     pub(super) async fn stage_archive(
@@ -188,7 +192,7 @@ impl KubernetesBackend {
             BackendError::Api("fetch exec did not expose standard output".to_string())
         })?;
         let mut reader: RangeBody = Box::pin(stdout);
-        let (size, join) = read_size(&mut reader, Box::pin(join_exec(attached))).await?;
+        let (size, join) = read_size(path, &mut reader, Box::pin(join_exec(attached))).await?;
         Ok((size, reader, join))
     }
 }
@@ -351,12 +355,19 @@ pub(super) type ExecJoin = Pin<Box<dyn Future<Output = Result<(), BackendError>>
 /// Read the file size the fetch helper writes first. A torn read reports the exec
 /// status, which holds its real cause.
 pub(super) async fn read_size(
+    path: &str,
     reader: &mut RangeBody,
     join: ExecJoin,
 ) -> Result<(u64, ExecJoin), BackendError> {
     let mut size = [0u8; 8];
     if let Err(error) = reader.read_exact(&mut size).await {
-        return Err(joined_error(join, io_error(error)).await);
+        return Err(match joined_error(join, io_error(error)).await {
+            // The task has ended, so a later fetch finds the same workspace.
+            BackendError::NotFound(_) => BackendError::InvalidSpec(format!(
+                "output path `{path}` does not exist or is no regular file"
+            )),
+            error => error,
+        });
     }
     // No file reaches 64 PiB; an older helper starts with a tar path instead of a size.
     if size[0] != 0 {
@@ -502,13 +513,23 @@ async fn join_exec(mut attached: kube::api::AttachedProcess) -> Result<(), Backe
     let status = tokio::time::timeout(EXEC_JOIN_TIMEOUT, joined)
         .await
         .map_err(|_| BackendError::Timeout("Kubernetes exec did not finish".to_string()))??;
+    exec_result(status)
+}
+
+/// `NotFound` stands for an output the fetch helper did not find, any other failure for the exec.
+pub(super) fn exec_result(status: Status) -> Result<(), BackendError> {
     if status.status.as_deref() == Some("Success") {
         return Ok(());
     }
-    Err(BackendError::Api(
-        status
-            .message
-            .or(status.reason)
-            .unwrap_or_else(|| "Kubernetes exec failed".to_string()),
-    ))
+    let mut causes = (status.details.iter()).flat_map(|details| details.causes.iter().flatten());
+    let missing = causes.any(|cause| {
+        cause.reason.as_deref() == Some("ExitCode")
+            && cause.message.as_deref() == Some(MISSING_OUTPUT)
+    });
+    let message =
+        (status.message.or(status.reason)).unwrap_or_else(|| "Kubernetes exec failed".to_string());
+    Err(match missing {
+        true => BackendError::NotFound(message),
+        false => BackendError::Api(message),
+    })
 }

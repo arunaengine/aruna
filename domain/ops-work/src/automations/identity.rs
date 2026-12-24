@@ -15,14 +15,13 @@ use aruna_core::user::id::UserId;
 use aruna_ops_identity::groups::add_role::{AddRoleConfig, AddRoleOperation};
 use aruna_ops_identity::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
 use aruna_ops_identity::users::account_status::{AccountStatusConfig, AccountStatusOperation};
-use aruna_ops_identity::users::install_account::{read_user_call, read_user_result};
 use aruna_ops_identity::users::service_account::create::{
     CreateServiceConfig, CreateServiceOperation,
 };
 
 use super::AutomationError;
 use super::change::{AutomationChange, WriteAutoOperation};
-use crate::plugins::account::{approver_actor, step};
+use crate::plugins::account::{AccountError, AccountStanding, approver_actor, step};
 
 /// Synchronizes an automation's service account and role using its human approver's authority.
 #[derive(Debug, PartialEq)]
@@ -55,13 +54,21 @@ impl Operation for SyncIdentityOperation {
     }
 
     fn first(&mut self) -> Result<Next<Automation>, AutomationError> {
-        Ok(Next::Call(read_user_call(self.account)))
+        Ok(Next::Call(IoCall::child(AccountStanding {
+            account: self.account,
+            group_id: self.auto.group_id,
+            approver: self.actor.clone(),
+            wanted: self.auto.wants_account(),
+            asking: None,
+        })))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutomationError> {
         let Some(done) = self.tasks.pop_front() else {
-            let user = read_user_result(result)?;
-            self.tasks = self.plan(user.map(|user| !user.is_deactivated()));
+            let standing = result.child::<(Option<bool>, Option<Actor>), AccountError>()?;
+            let active;
+            (active, self.actor) = standing.map_err(|error| AutomationError::Storage(error.0))?;
+            self.tasks = self.plan(active);
             return self.next_task();
         };
         match done {

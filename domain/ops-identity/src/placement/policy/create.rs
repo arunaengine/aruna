@@ -27,6 +27,7 @@ use tracing::warn;
 use ulid::Ulid;
 
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::checked_write::CheckedWrite;
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
@@ -128,31 +129,26 @@ impl Operation for CreatePolicyOperation {
 
     fn first(&mut self) -> PolicyTurn {
         VerifiedPolicy::verify(self.config.policy.clone())?;
-        let auth_config = CheckPermissionsConfig {
-            auth_context: self.config.auth_context.clone(),
-            path: policy_authority_path(
-                self.config.actor.realm_id,
-                self.config.policy.owner_group_id,
-            ),
-            required_permission: Permission::WRITE,
-        };
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            auth_config,
+            self.check(),
         ))))
     }
 
     fn next(&mut self, result: IoResult) -> PolicyTurn {
         if self.authorized {
             return result
-                .child::<PlacementPolicyDocument, CreatePolicyError>()?
-                .map(Next::Done);
+                .child::<Option<PlacementPolicyDocument>, CreatePolicyError>()??
+                .map(Next::Done)
+                .ok_or(CreatePolicyError::Unauthorized);
         }
         match result.child::<bool, AuthorizationError>()? {
             Ok(true) => {
                 self.authorized = true;
                 let config = self.config.clone();
                 let seed = config.policy.policy_id.to_bytes();
-                let build = move || PolicyWrite::new(config.clone());
+                let check = Some(self.check());
+                let build =
+                    move || CheckedWrite::new(check.clone(), PolicyWrite::new(config.clone()));
                 Ok(Next::Call(IoCall::retry_with(build, &seed)))
             }
             Ok(false) => Err(CreatePolicyError::Unauthorized),
@@ -178,6 +174,17 @@ impl CreatePolicyOperation {
         Self {
             config,
             authorized: false,
+        }
+    }
+
+    fn check(&self) -> CheckPermissionsConfig {
+        CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: policy_authority_path(
+                self.config.actor.realm_id,
+                self.config.policy.owner_group_id,
+            ),
+            required_permission: Permission::WRITE,
         }
     }
 }

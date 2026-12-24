@@ -76,7 +76,7 @@ pub(crate) async fn list_http_autoindex(
                 fetches += 1;
                 let (base_path, html) = client.fetch_index(&directory).await?;
                 let parsed = parse_autoindex(&base_path, &html).ok_or_else(|| {
-                    StagingSourceError::ListError(
+                    StagingSourceError::NoIndex(
                         "http source response is not a recognizable directory index".to_string(),
                     )
                 })?;
@@ -208,7 +208,7 @@ impl<'guard> HttpIndexClient<'guard> {
             .to_ascii_lowercase();
         if !content_type.starts_with("text/html") && !content_type.starts_with("application/xhtml")
         {
-            return Err(StagingSourceError::ListError(format!(
+            return Err(StagingSourceError::NoIndex(format!(
                 "http source returned `{}` instead of an HTML directory index",
                 if content_type.is_empty() {
                     "an unknown content type"

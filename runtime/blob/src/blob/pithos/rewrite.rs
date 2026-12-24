@@ -94,7 +94,7 @@ impl BlobHandler {
         };
         let mut permit = match read_share + write_share {
             0 => None,
-            share => Some(self.reserve_pithos(share).await?),
+            share => Some(self.reserve_read(read_share, share).await?),
         };
         let plain = match &source.format.layout {
             StoredLayout::Pithos(layout) => {

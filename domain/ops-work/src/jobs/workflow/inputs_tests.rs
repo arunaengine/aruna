@@ -229,6 +229,19 @@ fn read_seeks_copies() {
     assert_eq!(find.next(none), Ok(Next::Call(stage_call(&job, &selected))));
 }
 
+// A plan counts this node as a holder for a copy under any name, so the name that the object has
+// on its own node is never looked up here: the copy is found by content, else the source serves.
+#[test]
+fn copy_ignores_name() {
+    let job = with_input(hashed());
+    let mut find = find(job.clone(), input(Some(node()), Some(version())));
+    let paths = ResolvePathsOperation::new([8; 32]);
+    assert_eq!(find.first(), Ok(Next::Call(IoCall::child(paths))));
+    let none = child(Ok::<Vec<HashIndex>, ResolvePathsError>(Vec::new()));
+    let source = input(Some(holder()), Some(version()));
+    assert_eq!(find.next(none), Ok(Next::Call(stage_call(&job, &source))));
+}
+
 // When no holder serves either, the local read's error says the most.
 #[test]
 fn local_failure_reported() {

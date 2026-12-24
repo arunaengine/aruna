@@ -26,6 +26,8 @@ pub struct ResolvedUser {
     pub attributes: HashMap<String, String>,
     /// The primary a merged account resolves to; name and attributes are the primary's.
     pub merged_into: Option<UserId>,
+    /// Whether this is a service account, which a group owns and no person uses.
+    pub service: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +115,7 @@ impl ResolveUsersOperation {
                 name: user.public_name(),
                 attributes: user.public_attributes(),
                 merged_into: user.merged_into(),
+                service: user.service_group().is_some(),
             });
         }
         let mut primaries: Vec<UserId> = users.iter().filter_map(|user| user.merged_into).collect();
@@ -246,6 +249,7 @@ mod pure_tests {
                 name: "Local".to_string(),
                 attributes: HashMap::new(),
                 merged_into: None,
+                service: false,
             }]
         );
     }

@@ -6,13 +6,21 @@ use super::*;
 
 use super::super::distributed::ordered_query;
 use super::super::query_fanout::{Partition, TieFetchOperation};
+use super::super::title::DocumentTitleOperation;
+use super::export::seed_policy_docs;
 use crate::metadata::api::access::tests::realm;
 use crate::metadata::local_query::LocalQueryOperation;
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
-use aruna_core::metadata::{MergeJob, MergeOutput, MetadataEffect, MetadataError, MetadataEvent};
-use aruna_core::operation::Operation;
+use aruna_core::metadata::{
+    ApplyRoCrateRequest, MergeJob, MergeOutput, MetadataEffect, MetadataError, MetadataEvent,
+    MetadataGraphPolicy, MetadataRequestDurability,
+};
+use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::storage_entries::registry_write_entries;
+use aruna_runner::testing::{send_metadata_effect, write_entries};
+use std::collections::VecDeque;
 
 const INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 
@@ -99,6 +107,30 @@ fn reapplies_select_limit() {
         panic!("expected solutions");
     };
     assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn unlimited_merge_refused() {
+    // Each node stays within the row limit and only the merged rows exceed it.
+    let part = |node: &str, rows: usize| {
+        let row = |index| solution_row(&[("s", &format!("<urn:{node}{index}>"))]);
+        MetadataQueryResults::Solutions((0..rows).map(row).collect())
+    };
+    let merged = |extra: usize, limit: Option<usize>| {
+        let parts = vec![part("a", QUERY_MAX_ROWS), part("b", extra)];
+        let merged = aggregate_query_results(parts, MetadataQueryForm::Select, limit)?;
+        let MetadataQueryResults::Solutions(rows) = merged else {
+            panic!("expected solutions");
+        };
+        Ok::<_, MetadataApiError>(rows.len())
+    };
+    assert_eq!(merged(0, None), Ok(QUERY_MAX_ROWS));
+    assert_eq!(merged(1, Some(QUERY_MAX_ROWS)), Ok(QUERY_MAX_ROWS));
+    let refused = merged(1, None);
+    assert!(
+        matches!(refused, Err(MetadataApiError::InvalidQuery(_))),
+        "{refused:?}"
+    );
 }
 
 #[test]
@@ -551,11 +583,15 @@ fn unordered_runs_once() {
 #[test]
 fn failed_fetch_unavailable() {
     let query = ordered_query("SELECT DISTINCT ?s WHERE { ?s ?p ?o } ORDER BY ?s LIMIT 1");
-    let (fetched, runs) = run_fetch(&query.unwrap().unwrap(), Some(1), |_| {
-        Err(MetadataError::Backend("storage".to_string()))
-    });
-    assert_eq!(runs.len(), 1);
-    assert_eq!(fetched, Err(MetadataReadError::Unavailable));
+    let query = query.unwrap().unwrap();
+    for error in [
+        MetadataError::Backend("storage".to_string()),
+        MetadataError::TimedOut("too slow".to_string()),
+    ] {
+        let (fetched, runs) = run_fetch(&query, Some(1), |_| Err(error.clone()));
+        assert_eq!(runs.len(), 1);
+        assert_eq!(fetched, Err(MetadataReadError::Unavailable));
+    }
 }
 
 /// Runs a partition like craqle, which refuses results over its row limit instead of cutting them.
@@ -603,4 +639,121 @@ fn ties_stop_limit() {
         panic!("expected solutions");
     };
     assert_eq!(rows.len(), QUERY_MAX_ROWS);
+}
+
+/// Runs a read and makes `changes` right before its call that names `at`.
+#[derive(Debug, PartialEq)]
+struct Interrupted<O> {
+    read: O,
+    at: &'static str,
+    changes: VecDeque<IoCall>,
+    held: Option<IoCall>,
+}
+
+impl<O: Operation> Interrupted<O> {
+    fn turn(&mut self, next: Next<O::Output>) -> Result<Next<O::Output>, O::Error> {
+        match next {
+            Next::Call(call) if format!("{call:?}").contains(self.at) => {
+                self.held = Some(call);
+                Ok(Next::Call(self.release()))
+            }
+            next => Ok(next),
+        }
+    }
+
+    /// The next change, then the held call.
+    fn release(&mut self) -> IoCall {
+        let change = self.changes.pop_front();
+        change.or_else(|| self.held.take()).expect("a held call")
+    }
+}
+
+impl<O: Operation> Operation for Interrupted<O> {
+    type Output = O::Output;
+    type Error = O::Error;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
+    fn first(&mut self) -> Result<Next<O::Output>, O::Error> {
+        let next = self.read.first()?;
+        self.turn(next)
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<O::Output>, O::Error> {
+        if self.held.is_some() {
+            return Ok(Next::Call(self.release()));
+        }
+        let next = self.read.next(result)?;
+        self.turn(next)
+    }
+}
+
+/// Stores a crate with this name as the graph of `record`.
+pub(super) fn named_crate(record: &MetadataRegistryRecord, name: &str) -> MetadataEffect {
+    let graph_iri = &record.graph_iri;
+    let jsonld = format!(
+        r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+            {{"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+              "conformsTo": {{"@id": "https://w3id.org/ro/crate/1.2"}},
+              "about": {{"@id": "{graph_iri}"}}}},
+            {{"@id": "{graph_iri}", "@type": "Dataset", "name": "{name}",
+              "description": "A revision", "datePublished": "2026-12-24",
+              "license": {{"@id": "https://creativecommons.org/licenses/by/4.0/"}}}}]}}"#
+    );
+    let request = ApplyRoCrateRequest {
+        graph_iri: graph_iri.clone(),
+        jsonld,
+        policy: MetadataGraphPolicy {
+            public: record.public,
+            permission_paths: vec![record.permission_path.clone()],
+        },
+        durability: MetadataRequestDurability::Durable,
+        deterministic_actor: None,
+    };
+    MetadataEffect::ApplyRoCrate { request }
+}
+
+// The rights to a document are decided before its graph is read. A document that closed in between
+// does not show what it got since, and a repeated query no longer lists it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_since_listed() {
+    let test = metadata_test();
+    let record = public_record(Ulid::from_parts(3, 3), Ulid::from_parts(9, 1));
+    let rows = |record| registry_write_entries(record).expect("registry entries");
+    seed_policy_docs(&test, record.group_id).await;
+    write_entries(&test.context.storage_handle, rows(&record)).await;
+    send_metadata_effect(&test.context, named_crate(&record, "open")).await;
+    let sparql = "SELECT ?name WHERE { ?s <http://schema.org/name> ?name }".to_string();
+    let query = || LocalQueryOperation::new((TEST_REALM_ID, None), None, sparql.clone());
+    let shown = drive(query(), &test.context).await;
+    assert!(format!("{shown:?}").contains("open"), "{shown:?}");
+
+    let mut closed = record.clone();
+    closed.public = false;
+    let changes = |name| {
+        let change = IoCall::from(Effect::Metadata(named_crate(&closed, name)));
+        VecDeque::from([IoCall::Write(rows(&closed)), change])
+    };
+    // The change of the graph also ends the cached result.
+    send_metadata_effect(&test.context, named_crate(&record, "open again")).await;
+    let query = Interrupted {
+        read: query(),
+        at: "QueryScope",
+        changes: changes("secret"),
+        held: None,
+    };
+    let answer = drive(query, &test.context).await;
+    assert_eq!(answer, Ok(MetadataQueryResults::Solutions(Vec::new())));
+
+    write_entries(&test.context.storage_handle, rows(&record)).await;
+    let title = Interrupted {
+        read: DocumentTitleOperation::new(&record),
+        at: "DescribeTitle",
+        changes: changes("secret again"),
+        held: None,
+    };
+    let title = drive(title, &test.context).await;
+    assert_eq!(title, Ok(Some(record.document_path)));
 }

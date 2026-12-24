@@ -74,9 +74,12 @@ pub async fn jobs(context: &mut Context<'_>, command: JobsCommand) -> Result<(),
                     context.out.line(format!("{id}: {state}"))?;
                 }
                 if TES_ENDED.contains(&state.as_str()) {
-                    return match context.out.json {
-                        true => context.out.json(&task),
-                        false => Ok(()),
+                    if context.out.json {
+                        context.out.json(&task)?;
+                    }
+                    return match state.as_str() {
+                        "COMPLETE" => Ok(()),
+                        _ => Err(CliError::usage(format!("task {id} ended as {state}"))),
                     };
                 }
                 last = state;

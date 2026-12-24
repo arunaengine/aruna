@@ -638,6 +638,11 @@ impl ValidationStatusOperation {
                 "validation_status_missing",
             )));
         };
+        // A later change may be for fewer readers than this record.
+        if status.dataset_revision > self.record.last_event_id {
+            let stale = stale_status(self.record.document_id, "dataset_revision_changed");
+            return Ok(Next::Done(stale));
+        }
         let has_digest = status.dataset_digest.is_some();
         let current = status.dataset_revision == self.record.last_event_id;
         self.status = Some(status);
@@ -717,9 +722,9 @@ impl Operation for RevalidateOperation {
     type Error = MetadataError;
 
     fn first(&mut self) -> StatusTurn {
-        Ok(Next::Call(IoCall::child(RawViewOperation::revision(
-            self.record.document_id,
-        ))))
+        let view = RawViewOperation::revision(self.record.document_id);
+        let view = view.until(self.record.last_event_id);
+        Ok(Next::Call(IoCall::child(view)))
     }
 
     fn next(&mut self, result: IoResult) -> StatusTurn {
@@ -994,11 +999,16 @@ fn profile_from_iri(iri: &str) -> Option<Ulid> {
 
 fn profile_shapes(dataset: &Dataset) -> Result<Vec<String>, String> {
     let mut candidates = HashSet::new();
+    // A media type has no case and may carry parameters such as a charset.
+    let turtle = |format: &str| {
+        let kind = format.split(';').next().unwrap_or_default();
+        kind.trim().eq_ignore_ascii_case("text/turtle")
+    };
     for predicate in [SCHEMA_ENCODING_FORMAT, HTTPS_ENCODING_FORMAT] {
         let predicate = NamedNode::new_unchecked(predicate);
         for quad in dataset.quads_for_predicate(&predicate) {
             if quad.graph_name.is_default_graph()
-                && matches!(quad.object, oxrdf::TermRef::Literal(value) if value.value() == "text/turtle")
+                && matches!(quad.object, oxrdf::TermRef::Literal(value) if turtle(value.value()))
             {
                 candidates.insert(quad.subject.into_owned());
             }

@@ -187,7 +187,7 @@ pub(super) type FanoutParts<T> = (Vec<(NodeId, T)>, MetadataFanoutStats);
 
 /// Asks this node alone in local mode, else the nodes of its scope within its deadline. A scope
 /// over shards asks few nodes that serve them all, then others for each shard that failed; any
-/// other scope asks `QUERY_MAX_NODES` realm nodes by rank. A forbidden answer fails the fanout.
+/// other scope asks `QUERY_MAX_NODES` realm nodes by rank. A forbidden or refused answer fails it.
 #[derive(Debug, PartialEq)]
 pub(super) struct NodeFanoutOperation<C: NodeCalls> {
     realm_id: RealmId,
@@ -472,8 +472,10 @@ impl<C: NodeCalls> NodeFanoutOperation<C> {
                     self.shards.open.remove(&shards, &refused);
                     self.shards.parts.push((ask.node, part));
                 }
-                // An authenticated denial anywhere fails the whole query.
-                Err(error @ MetadataReadError::Forbidden) => return Err(map_read_error(error)),
+                // As in `answers`: another holder of the shards would refuse the query too.
+                Err(error @ (MetadataReadError::Forbidden | MetadataReadError::Refused)) => {
+                    return Err(map_read_error(error));
+                }
                 Err(error) => {
                     warn!(node_id = ?ask.node, operation = self.label.label(), ?error, "metadata shards are asked of another holder");
                     self.shards.holders.exclude(ask.node, &shards);
@@ -608,8 +610,9 @@ impl<C: NodeCalls> NodeFanoutOperation<C> {
                     stats.failed_partitions.push(node);
                     warn!(node_id = ?node, operation = self.label.label(), "distributed metadata skipped unauthorized node result");
                 }
-                // An authenticated denial anywhere fails the whole query.
-                Err(error @ MetadataReadError::Forbidden) => {
+                // An authenticated denial anywhere fails the whole query. So does a refusal, since
+                // one store with the rows of all nodes would refuse the query too.
+                Err(error @ (MetadataReadError::Forbidden | MetadataReadError::Refused)) => {
                     stats.nodes_failed += 1;
                     stats.failed_partitions.push(node);
                     auth_error.get_or_insert(map_read_error(error));

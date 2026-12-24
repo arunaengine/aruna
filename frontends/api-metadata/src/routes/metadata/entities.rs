@@ -100,7 +100,9 @@ pub async fn search_entities(
     let result = drive(op, &state.get_ctx())
         .await
         .map_err(|error| match error {
-            MetadataError::InvalidInput(reason) => ServerError::BadRequestReason(reason),
+            MetadataError::InvalidInput(reason) | MetadataError::TimedOut(reason) => {
+                ServerError::BadRequestReason(reason)
+            }
             _ => ServerError::ServiceUnavailable,
         })?;
     let mut rows = entity_rows(result).map_err(|error| ServerError::InternalError(error.into()))?;

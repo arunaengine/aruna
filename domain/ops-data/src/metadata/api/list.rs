@@ -396,7 +396,7 @@ impl Operation for RecordSummaryOperation {
             return Ok(Next::Then { output, calls });
         }
         self.checked = true;
-        let summary = SummaryOperation::new(&self.record.graph_iri, self.record.last_event_id);
+        let summary = SummaryOperation::new(&self.record);
         Ok(Next::Call(IoCall::child(summary)))
     }
 }

@@ -162,6 +162,7 @@ fn copy_context_bound() {
             digest: [5; 32],
         }],
         origin: None,
+        encrypted: true,
     };
     let encoded = context.encode().unwrap();
     let copied = headers(&[(COPY_CONTEXT_HEADER, &encoded)]);
@@ -175,7 +176,8 @@ fn copy_context_bound() {
     assert!(passed.iter().all(|(name, _)| name != COPY_CONTEXT_HEADER));
     let mut extensions = http::Extensions::new();
     assert_eq!(copy_context(&extensions, &copied).unwrap(), None);
-    assert_eq!(copy_policies(&extensions, &context.policies), None);
+    let kept = (&context.policies[..], true);
+    assert_eq!(copy_policies(&extensions, kept), None);
     extensions.insert(DelegatedRequest {
         issuer: forward().node_id,
         nonce: [6; 16],
@@ -187,10 +189,10 @@ fn copy_context_bound() {
         copy_context(&extensions, &copied).unwrap(),
         Some(context.clone())
     );
-    let answered = copy_policies(&extensions, &context.policies).unwrap();
+    let answered = copy_policies(&extensions, kept).unwrap();
     let answered = CopyContext::decode(answered.to_str().unwrap()).unwrap();
-    assert_eq!(answered.policies, context.policies);
-    assert_eq!(copy_policies(&extensions, &[]), None);
+    assert_eq!(answered, context);
+    assert_eq!(copy_policies(&extensions, (&[], false)), None);
     let broken = headers(&[(COPY_CONTEXT_HEADER, "!")]);
     assert!(copy_context(&extensions, &broken).is_err());
 }

@@ -15,6 +15,7 @@ use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::node_info::NodeUrls;
+use aruna_core::user::id::UserId;
 use aruna_ops_identity::auth::revoke_token::{
     RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenOperation,
 };
@@ -156,6 +157,55 @@ async fn device_fetches_owner() -> TestResult<()> {
     )
     .await?;
     assert_eq!(fetched, owner);
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_follows_merge() -> TestResult<()> {
+    // An account merge gave the device to another account while its own copy names the old one.
+    let realm = Topology::spawn(MANAGEMENT_NODES, 0, REPLICATION_FACTOR).await?;
+    let device = join_device(&realm).await?;
+    let owner = User {
+        user_id: UserId::local(Ulid::generate(), realm.realm_id),
+        name: "Remaining Account".to_string(),
+        subject_ids: Vec::new(),
+        alias_user_ids: HashSet::new(),
+        attributes: HashMap::new(),
+    };
+    for node in &realm.nodes {
+        write(
+            node,
+            USER_KEYSPACE,
+            owner.user_id.to_bytes(),
+            owner.to_bytes(&realm.actor(node))?,
+        )
+        .await?;
+    }
+    set_listed(&realm, &device, Some(owner.user_id)).await?;
+
+    assert!(
+        drive(
+            fetch_realm_documents(device.context.node_and_realm(), FETCH_BUDGET),
+            &device.context
+        )
+        .await
+        .unwrap_or(false),
+        "a realm node must serve the device its new owner's documents"
+    );
+    let config = read_realm_config(&device, realm.realm_id).await?;
+    let kind = config.node_kind(&device.node_id()).cloned();
+    assert_eq!(
+        kind,
+        Some(RealmNodeKind::User {
+            owner: owner.user_id
+        })
+    );
+    let read = |user_id| drive(ReadUserOperation::new(user_id), device.context.as_ref());
+    assert_eq!(read(owner.user_id).await?, owner);
+    assert!(
+        read(realm.user_id).await.is_err(),
+        "the new owner's profile must not be stored as the old owner's"
+    );
     Ok(())
 }
 
@@ -353,7 +403,7 @@ async fn device_learns_removal() -> TestResult<()> {
         .unwrap_or(false)
     );
 
-    set_listed(&realm, &device, false).await?;
+    set_listed(&realm, &device, None).await?;
     assert!(
         !drive(
             fetch_realm_documents(device.context.node_and_realm(), FETCH_BUDGET),
@@ -386,7 +436,7 @@ async fn device_learns_removal() -> TestResult<()> {
         "nothing on the device is wiped"
     );
 
-    set_listed(&realm, &device, true).await?;
+    set_listed(&realm, &device, Some(realm.user_id)).await?;
     assert!(
         drive(
             fetch_realm_documents(device.context.node_and_realm(), FETCH_BUDGET),
@@ -409,7 +459,7 @@ async fn device_learns_removal() -> TestResult<()> {
 async fn offline_learns_removal() -> TestResult<()> {
     let realm = Topology::spawn(MANAGEMENT_NODES, 0, REPLICATION_FACTOR).await?;
     let device = join_device(&realm).await?;
-    set_listed(&realm, &device, false).await?;
+    set_listed(&realm, &device, None).await?;
     for _ in 0..2 {
         assert!(
             !drive(
@@ -428,18 +478,13 @@ async fn offline_learns_removal() -> TestResult<()> {
     Ok(())
 }
 
-/// Lists the device in every realm node's configuration, or removes it from all of them.
-async fn set_listed(realm: &Topology, device: &TestNode, listed: bool) -> TestResult<()> {
+/// Lists the device as `owner`'s in every realm node's configuration, or removes it from all.
+async fn set_listed(realm: &Topology, device: &TestNode, owner: Option<UserId>) -> TestResult<()> {
     for node in &realm.nodes {
         let mut known = read_realm_config(node, realm.realm_id).await?;
-        match listed {
-            true => known.ensure_node(
-                device.node_id(),
-                RealmNodeKind::User {
-                    owner: realm.user_id,
-                },
-            ),
-            false => known
+        match owner {
+            Some(owner) => known.ensure_node(device.node_id(), RealmNodeKind::User { owner }),
+            None => known
                 .nodes
                 .retain(|entry| entry.node_id != device.node_id().to_string()),
         }

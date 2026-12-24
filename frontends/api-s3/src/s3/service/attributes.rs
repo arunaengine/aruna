@@ -217,6 +217,7 @@ mod tests {
         GetAttributesResult {
             location: None,
             source_metadata: None,
+            source_binding: None,
             version_created_at: None,
             version_id: None,
             resolved_version_id: None,

@@ -451,13 +451,11 @@ fn missing_shards_reported() {
 
 #[test]
 fn shard_denial_fails() {
-    let mut fanout = sharded(6, true);
-    group(fanout.next(holder_facts(Vec::new())));
-    let results = (asks(&fanout).iter())
-        .map(|_| answer(Err(MetadataReadError::Forbidden)))
-        .collect();
-    assert_eq!(
-        fanout.next(finished(results)),
-        Err(MetadataApiError::Forbidden)
-    );
+    for error in [MetadataReadError::Forbidden, MetadataReadError::Refused] {
+        let mut fanout = sharded(6, true);
+        group(fanout.next(holder_facts(Vec::new())));
+        let results = (asks(&fanout).iter()).map(|_| answer(Err(error))).collect();
+        let failed = fanout.next(finished(results));
+        assert_eq!(failed, Err(map_read_error(error)));
+    }
 }

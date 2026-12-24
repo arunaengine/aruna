@@ -2,16 +2,21 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use craqle::{CraqleError, CreateEntityRequest, GraphId, PatchEntityRequest, RoCrateError, vocab};
+use craqle::{
+    CraqleError, CreateEntityRequest, GraphId, PatchEntityRequest, RoCrateError, RoCrateVersion,
+    canonicalize_jsonld, vocab,
+};
 use oxrdf::{BlankNode, Literal, NamedNode, Term};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// The Dublin Core `conformsTo` predicate a Profile tag uses.
 pub const DCTERMS_CONFORMS_IRI: &str = "http://purl.org/dc/terms/conformsTo";
 
 /// Reads `jsonld` as one entity for `graph`; every listed property replaces its stored values.
+/// Its words mean what they mean in a full crate of `version`.
 pub fn craqle_patch_request(
     graph: &GraphId,
+    version: RoCrateVersion,
     jsonld: &str,
 ) -> Result<PatchEntityRequest, CraqleError> {
     let value: Value = serde_json::from_str(jsonld).map_err(|error| {
@@ -31,6 +36,11 @@ pub fn craqle_patch_request(
 
     let entity_id = entity_identifier(object)?;
     let mut entity_types = entity_types(object)?;
+    for word in &mut entity_types {
+        if let Some(iri) = crate_term(version, word) {
+            *word = iri.into_string();
+        }
+    }
     let entity_type = entity_types.remove(0);
     let name = entity_name(object)?;
     let mut additional_triples = Vec::new();
@@ -46,8 +56,9 @@ pub fn craqle_patch_request(
         ) {
             continue;
         }
+        let listed = crate_term(version, property);
+        let predicate = listed.map_or_else(|| property_named_node(property), Ok)?;
         let property = normalize_property(property);
-        let predicate = property_named_node(&property)?;
         replaced_predicates.push(predicate.clone());
         for object in property_value_terms(&property, property_value)? {
             additional_triples.push((predicate.clone(), object));
@@ -64,6 +75,20 @@ pub fn craqle_patch_request(
         },
         replaced_predicates,
     })
+}
+
+/// The IRI the RO-Crate word list gives a word or a prefixed name; `None` for any other.
+fn crate_term(version: RoCrateVersion, word: &str) -> Option<NamedNode> {
+    let context = match version {
+        RoCrateVersion::V1_3 => "https://w3id.org/ro/crate/1.3/context",
+        // The 1.1 list lacks `localPath`; Aruna adds it to such crates as 1.2 has it.
+        _ => "https://w3id.org/ro/crate/1.2/context",
+    };
+    let entity = json!({ "@context": context, "@id": "#entity", word: "" });
+    let read = canonicalize_jsonld(&entity.to_string()).ok()?;
+    // The one statement is `<subject> <predicate> ""`; an unlisted prefix is read as itself.
+    let iri: NamedNode = read.nquads.split(' ').nth(1)?.parse().ok()?;
+    (iri.as_str() != word).then_some(iri)
 }
 
 fn entity_identifier(object: &serde_json::Map<String, Value>) -> Result<String, CraqleError> {
@@ -155,12 +180,8 @@ fn property_value_terms(property: &str, value: &Value) -> Result<Vec<Term>, Craq
         ))]),
         Value::Number(number) => Ok(vec![number_literal(number)]),
         Value::String(text) => {
-            let mapped = normalize_entity_id(text);
-            let value = if property_expects_identifier(property) {
-                mapped.as_str()
-            } else {
-                text
-            };
+            let mapped = property_expects_identifier(property).then(|| normalize_entity_id(text));
+            let value = mapped.as_deref().unwrap_or(text);
             Ok(vec![property_value_term(property, value)?])
         }
         Value::Array(values) => {
@@ -317,23 +338,9 @@ fn datatype_named_node(datatype: &str) -> Result<NamedNode, CraqleError> {
 }
 
 fn expand_compact_iri(value: &str) -> Result<NamedNode, CraqleError> {
-    if let Some(local) = value.strip_prefix("schema:") {
-        Ok(NamedNode::new_unchecked(format!(
-            "http://schema.org/{local}"
-        )))
-    } else if let Some(local) = value.strip_prefix("rdf:") {
-        Ok(NamedNode::new_unchecked(format!(
-            "http://www.w3.org/1999/02/22-rdf-syntax-ns#{local}"
-        )))
-    } else if let Some(local) = value.strip_prefix("rdfs:") {
-        Ok(NamedNode::new_unchecked(format!(
-            "http://www.w3.org/2000/01/rdf-schema#{local}"
-        )))
-    } else {
-        Err(CraqleError::RoCrate(RoCrateError::UnsupportedTerm(
-            value.to_string(),
-        )))
-    }
+    // The 1.2 and 1.3 lists have the same prefixes.
+    crate_term(RoCrateVersion::default(), value)
+        .ok_or_else(|| CraqleError::RoCrate(RoCrateError::UnsupportedTerm(value.to_string())))
 }
 
 fn normalize_property(property: &str) -> String {
@@ -349,7 +356,15 @@ fn normalize_term(term: &str) -> String {
     normalize_property(term)
 }
 
-fn normalize_entity_id(id: &str) -> String {
+/// The id under which an entity sent as `id` is stored.
+pub fn normalize_entity_id(id: &str) -> String {
+    // A full crate expands a known prefix also when a path follows, as in `prov:a/b`.
+    if let Some((_, local)) = id.split_once(':')
+        && !local.starts_with("//")
+        && let Ok(iri) = expand_compact_iri(id)
+    {
+        return iri.into_string();
+    }
     if id == "ro-crate-metadata.json"
         || id.starts_with("./")
         || id.starts_with("../")

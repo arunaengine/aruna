@@ -1,19 +1,24 @@
-//! Tests visible document listing: lifecycle filters, scan caps, policy visibility and order.
+//! Tests visible document listing: lifecycle filters, large realms, policy visibility and order.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::export::{seed_registry, write_entry};
+use super::export::{seed_policy_docs, seed_registry, write_entry, write_pending_marker};
+use super::query::named_crate;
 use super::*;
 use crate::metadata::api::export::VisibleRecordOperation;
 use crate::metadata::live_records::LiveRecordsOperation;
+use crate::metadata::local_query::LocalQueryOperation;
+use crate::metadata::text_search::LocalSearchOperation;
 use aruna_core::keyspaces::DOCUMENT_LIFECYCLE_KEYSPACE;
 use aruna_core::keyspaces::GRAPH_LIFECYCLE_KEYSPACE;
 use aruna_core::metadata::GraphLifecycleRecord;
 use aruna_core::metadata::MetadataLifecycleRecord;
 use aruna_core::storage_entries::document_lifecycle_key;
 use aruna_core::storage_entries::graph_lifecycle_key;
+use aruna_core::storage_entries::registry_write_entries;
 use aruna_core::structured_id::StructuredId;
 use aruna_runner::driver::drive;
+use aruna_runner::testing::{send_metadata_effect, write_entries};
 
 #[tokio::test]
 async fn filters_graph_delete() {
@@ -155,6 +160,107 @@ async fn foreign_lifecycle_rejected() {
         .await
         .is_err()
     );
+}
+
+/// Stores `documents` documents, `deleted` ones with an entry and a deletion mark and `pending`
+/// creates that wait for their projection, spread over `groups` groups. The last of the documents
+/// and the last deleted one have a graph. Answers the live documents, the newest first.
+async fn seed_realm(
+    test: &MetadataTest,
+    [documents, deleted, pending, groups]: [usize; 4],
+) -> Vec<Ulid> {
+    let groups: Vec<_> = (0..groups).map(|_| Ulid::generate()).collect();
+    for group_id in &groups {
+        seed_policy_docs(test, *group_id).await;
+    }
+    let record = |index: usize| {
+        let document_id = Ulid::from_parts(1_700_000_000_000 + index as u64, index as u128);
+        public_record(groups[index % groups.len()], document_id)
+    };
+    let mut entries = Vec::new();
+    for index in 0..documents + deleted {
+        entries.extend(registry_write_entries(&record(index)).expect("registry entries"));
+    }
+    for index in documents..documents + deleted {
+        let gone = record(index);
+        let (realm_id, group_id) = (gone.realm_id, gone.group_id);
+        let mark =
+            GraphLifecycleRecord::deleted(gone.graph_iri, realm_id, group_id, gone.document_id, 2);
+        entries.push(graph_lifecycle_entry(&mark).expect("lifecycle entry"));
+    }
+    write_entries(&test.context.storage_handle, entries).await;
+    if deleted > 0 {
+        let gone = named_crate(&record(documents + deleted - 1), "vanished");
+        send_metadata_effect(&test.context, gone).await;
+    }
+    let last = named_crate(&record(documents - 1), "reachable");
+    send_metadata_effect(&test.context, last).await;
+    let waiting = documents + deleted..documents + deleted + pending;
+    for index in waiting.clone() {
+        write_pending_marker(test, &record(index)).await;
+    }
+    let live = (0..documents).chain(waiting);
+    live.rev().map(|index| record(index).document_id).collect()
+}
+
+// A realm may hold more documents, deletion marks, waiting creates or groups than one read takes.
+// Search, query and listing still answer with what is behind the first read.
+#[tokio::test]
+async fn large_realm_answers() {
+    let many = 1_025;
+    for amounts in [
+        [many, 0, 0, 1],
+        [1, many, 0, 1],
+        [1, 0, many, 1],
+        [many, 0, 0, many],
+    ] {
+        let test = metadata_test();
+        let live = seed_realm(&test, amounts).await;
+        let list = || {
+            let request = ListVisibleRequest {
+                group_id: None,
+                path_prefix: None,
+                include_summary: false,
+                limit: Some(MAX_METADATA_LIMIT),
+                offset: None,
+                after: None,
+                order: MetadataListOrder::Recent,
+                auth: None,
+                bearer_token: None,
+            };
+            drive(
+                ListVisibleOperation::new((TEST_REALM_ID, None), request),
+                &test.context,
+            )
+        };
+        // Nothing has filled the cache of the entries before the first list.
+        let uncached = list().await;
+        let graphs = test.context.graph_handle.as_ref().expect("graph handle");
+        graphs.flush_search_updates().await.expect("search index");
+        let caller = (TEST_REALM_ID, None);
+        let words = ("reachable vanished".to_string(), 5);
+        let search = LocalSearchOperation::new(caller.clone(), (None, None), words, None);
+        let hits = drive(search, &test.context).await;
+        let hits = hits.unwrap_or_else(|error| panic!("{amounts:?}, search: {error}"));
+        let found: Vec<_> = hits.iter().map(|hit| hit.title.as_str()).collect();
+        assert_eq!(found, ["reachable"], "{amounts:?}");
+        let query = "SELECT ?name WHERE { ?s <http://schema.org/name> ?name }".to_string();
+        let names = drive(LocalQueryOperation::new(caller, None, query), &test.context).await;
+        let name = BTreeMap::from([("name".to_string(), "\"reachable\"".to_string())]);
+        let expected = MetadataQueryResults::Solutions(vec![name]);
+        assert_eq!(names, Ok(expected), "{amounts:?}");
+        for page in [uncached, list().await] {
+            let page = page.unwrap_or_else(|error| panic!("{amounts:?}, list: {error}"));
+            // The estimate counts entries, if the groups are not too many. A waiting create has none
+            // yet, and a deletion takes the entry along but for this test.
+            let entries = (amounts[0] + amounts[1]).max(page.documents.len());
+            let estimate = (amounts[3] < many).then_some(entries);
+            assert_eq!(page.total_estimate, estimate, "{amounts:?}");
+            let documents = page.documents.iter();
+            let shown: Vec<_> = documents.map(|listed| listed.record.document_id).collect();
+            assert_eq!(shown, live[..live.len().min(page.limit)], "{amounts:?}");
+        }
+    }
 }
 
 // The page window must not truncate the estimate, and paging must not move it.

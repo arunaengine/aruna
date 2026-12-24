@@ -73,6 +73,7 @@ fn checked(caller: UserId, admins: &[UserId]) -> (UnlockIntent, IntentTurn) {
         implicit: false,
         max: None,
         private_key: Some(private()),
+        owners: Vec::new(),
         record: None,
         ticket: None,
         intent: None,
@@ -92,7 +93,7 @@ fn checked(caller: UserId, admins: &[UserId]) -> (UnlockIntent, IntentTurn) {
     operation.next(IoResult::Values(values)).unwrap();
     let public = public_key_of(private().bytes()).unwrap();
     let record = BucketKeyRecord::new(key, Ulid::from_bytes([6; 16]), public, 1);
-    let answer = IoResult::Values(vec![Some(record.to_bytes().unwrap().into()), None]);
+    let answer = IoResult::Values(vec![Some(record.to_bytes().unwrap().into()), None, None]);
     let turn = operation.next(answer);
     (operation, turn)
 }

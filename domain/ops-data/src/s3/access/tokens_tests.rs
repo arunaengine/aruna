@@ -5,6 +5,7 @@
 use super::list::{GroupTokensConfig, ListTokensOperation, TokenPage};
 use super::revoke::{RevokeTarget, RevokeTokensConfig, RevokeTokensOperation};
 use super::{GroupTokensError, TokenCursor, TokenKind, TokenStatus};
+use crate::s3::access::admit::{AdmitOwnerConfig, AdmitOwnerOperation};
 use aruna_core::auth::bearer_token_hash;
 use aruna_core::credential_encryption::EncryptedS3Secret;
 use aruna_core::effects::StorageEffect;
@@ -26,6 +27,7 @@ use aruna_core::user::validation::SERVICE_GROUP_ATTRIBUTE;
 use aruna_ops_identity::auth::bearer_token::UserCutoffOperation;
 use aruna_ops_identity::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
 use aruna_ops_identity::session::index::encode_index;
+use aruna_ops_identity::session::revoke::RevokeSessionOperation;
 use aruna_ops_identity::users::revoke_all::{RevokeAllConfig, RevokeAllError, RevokeAllOperation};
 use aruna_runner::driver::{DriverContext, drive};
 use std::collections::{BTreeSet, HashMap};
@@ -600,4 +602,40 @@ async fn revoke_all_gated() {
         cutoff_of(&fixture, fixture.member).await,
         Some(fixture.now + 1)
     );
+}
+
+/// Past the 64 revocations a user may hold, signing out also ends the user's older sessions, but
+/// it leaves a credential that is older than all of them.
+#[tokio::test]
+async fn signout_keeps_credential() {
+    let fixture = fixture().await;
+    let (context, user) = (&fixture.context, fixture.account);
+    let actor = Actor {
+        node_id: fixture.node_id,
+        user_id: user,
+        realm_id: user.realm_id,
+    };
+    let credential = seed_credential(context, user, fixture.group_a).await;
+    for _ in 0..65 {
+        let sid = seed_session(context, user, fixture.now + 200).await;
+        let end = RevokeSessionOperation::new(actor.clone(), sid, fixture.now);
+        drive(end, context).await.unwrap();
+    }
+    let older = seed_session(context, user, fixture.now + 100).await;
+
+    let admit = AdmitOwnerOperation::new(AdmitOwnerConfig {
+        realm_id: user.realm_id,
+        access_key: credential.clone(),
+        user_id: user,
+        issued_by: *fixture.node_id.as_bytes(),
+        revoke: true,
+    });
+    assert_eq!(drive(admit, context).await, Ok(()));
+    let tokens = fixture
+        .list(fixture.admin_a, fixture.group_a)
+        .await
+        .unwrap();
+    let status = |id: &str| (tokens.iter().find(|token| token.id == id)).map(|token| token.status);
+    assert_eq!(status(&credential), Some(TokenStatus::Active));
+    assert_eq!(status(&older), Some(TokenStatus::Revoked));
 }

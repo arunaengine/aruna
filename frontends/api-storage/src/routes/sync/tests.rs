@@ -12,14 +12,16 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, BUCKET_KEY_KEYSPACE,
-    MIRROR_REPAIR_KEYSPACE, RELATIONSHIP_IN_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE,
-    REPLICATION_JOB_KEYSPACE, S3_BUCKET_KEYSPACE,
+    DISTRIBUTION_KEYSPACE, MIRROR_REPAIR_KEYSPACE, RELATIONSHIP_IN_KEYSPACE,
+    RELATIONSHIP_OUT_KEYSPACE, REPLICATION_JOB_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, PathRestriction};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::blob::{BackendRef, BlobVersion, VersionKey};
+use aruna_core::structs::storage::distribution::MemberState;
+use aruna_core::structs::storage::distribution::snapshot::{DistributionView, SignedSnapshot};
 use aruna_core::structs::storage::encryption::{
     BucketEncryption, BucketKeyRecord, BucketKeyRef, KeyState,
 };
@@ -27,6 +29,7 @@ use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::format::EncodingClass;
 use aruna_core::structs::storage::mirror_repair::SyncMirrorRecord;
 use aruna_core::user::id::UserId;
+use aruna_ops_data::distribution::test_record::{binding, realm, record, secret};
 use aruna_ops_data::replication::mirror_repair::drain::DrainRepairsOperation;
 use aruna_runner::testing::test_context;
 use tempfile::TempDir;
@@ -719,6 +722,54 @@ async fn delete_respects_policy() {
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn refuses_bound_buckets() {
+    // A bucket stored on several nodes is neither the source nor the target of a sync. Once this
+    // node is its only member that stays, it has every file and is a source again.
+    let mut accepted = Vec::new();
+    for (bound, other) in [
+        ("source", MemberState::Ready),
+        ("source", MemberState::Leaving),
+        ("target", MemberState::Leaving),
+    ] {
+        let (_storage_dir, state, auth, _) = test_state().await;
+        let (mut head, _) = record(true);
+        head.config.members[1].state = other;
+        if other == MemberState::Leaving {
+            // Its ranges move to the member that stays before a member leaves.
+            head.config.ranges[1].coordinator = head.config.members[0].member_id;
+        }
+        let mut info = bucket_info(&state, bound).await.unwrap();
+        info.distribution = Some(binding(&head, 1, 5));
+        let set_id = head.set_id().to_bytes();
+        let view = DistributionView {
+            head: SignedSnapshot::sign(head, realm(), &secret(1)).unwrap(),
+            conflict: None,
+        };
+        let context = state.get_ctx();
+        let row = view.to_bytes().unwrap().into();
+        write_doc(&context, DISTRIBUTION_KEYSPACE, set_id.into(), row).await;
+        let (key, value) = (bound.as_bytes().to_vec(), info.to_bytes().unwrap());
+        write_doc(&context, S3_BUCKET_KEYSPACE, key.into(), value.into()).await;
+        let created = create_sync(
+            State(state.clone()),
+            UnrestrictedAuth(auth),
+            Extension(Some(ValidatedBearer::new_for_test("sync-test-token"))),
+            JsonBody(create_request(state.get_node_id())),
+        )
+        .await;
+        let rows = row_count(&state, RELATIONSHIP_OUT_KEYSPACE).await
+            + row_count(&state, RELATIONSHIP_IN_KEYSPACE).await;
+        if rows > 0 || !matches!(created, Err(ServerError::Conflict(_))) {
+            assert!(created.is_ok(), "{:?}", created.err());
+            accepted.push((bound, other));
+        }
+    }
+    assert_eq!(accepted, [("source", MemberState::Leaving)]);
+    let remote = MetadataError::Backend("distributed_bucket".to_string());
+    assert!(matches!(map_mirror_error(remote), ServerError::Conflict(_)));
 }
 
 #[test]

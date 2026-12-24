@@ -13,6 +13,7 @@ use aruna_core::git_state::{GitState, Projection};
 use aruna_core::operation::{HoldScope, Operation};
 use aruna_core::repo_layout::{ARUNA_FILE, entity_path, git_copy, is_file};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::storage::data::identity::local_paths;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use bytes::Bytes;
 use serde_json::Value;
@@ -1129,7 +1130,7 @@ pub(super) fn copied(mut value: Value) -> Value {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|entity| is_file(entity) && entity.get("localPath").is_some())
+        .filter(|entity| is_file(entity) && !local_paths(entity).is_empty())
         .filter_map(|entity| Some((entity["@id"].as_str()?.to_owned(), entity_path(entity)?)))
         .collect();
     git_copy(&mut value, &paths);

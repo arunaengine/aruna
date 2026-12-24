@@ -103,6 +103,7 @@ pub async fn login(context: &mut Context<'_>, args: LoginArgs) -> Result<(), Cli
         }
         return Err(error);
     }
+    let website_given = args.website.is_some();
     let website = match args.website {
         Some(website) => website.trim_end_matches('/').to_string(),
         None => origin(api.base()),
@@ -110,6 +111,7 @@ pub async fn login(context: &mut Context<'_>, args: LoginArgs) -> Result<(), Cli
     let profile = Profile {
         api: api.base().to_string(),
         website,
+        website_given,
         node_id: info.node.peer_id,
         realm_id: Some(info.node.realm_id),
         user_id: Some(me.user.user_id.clone()),
@@ -239,7 +241,7 @@ fn host_name() -> String {
         .unwrap_or_else(|| "unknown-host".to_string())
 }
 
-/// The scheme, host and port of the API base, where a node serves its portal.
+/// The scheme, host and port of the API base, the stored website when a login names none.
 pub fn origin(base: &str) -> String {
     url::Url::parse(base)
         .map(|url| url.origin().ascii_serialization())
