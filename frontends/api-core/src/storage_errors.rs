@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::error::ServerError;
+use aruna_core::errors::BlobError;
 use aruna_core::errors::SourceResolutionError;
 use aruna_core::errors::StagingSourceError;
 use aruna_core::errors::StorageError;
 use aruna_core::structs::placement::policy::PlacementPolicyError;
 use aruna_core::structs::storage::distribution::request::PublishRefusal;
+use aruna_core::structs::storage::routing::RoutingError;
 use aruna_ops_data::connectors::create_connector::SourceConnectorError;
 use aruna_ops_data::connectors::delete_connector::DeleteSourceError;
 use aruna_ops_data::connectors::get_connector::GetSourceError;
@@ -24,6 +26,7 @@ use aruna_ops_data::s3::object::reference::MaterializeReferenceError;
 use aruna_ops_data::s3::policy::bulk::BulkError;
 use aruna_ops_data::s3::policy::mutation::PolicyMutationError;
 use aruna_ops_data::s3::policy::successor::SuccessorError;
+use aruna_ops_data::s3::purge_fence::PurgeFenceError;
 use aruna_ops_data::staging::list_source::ListStagingError;
 use aruna_ops_data::staging::read_source::ReadSourceError;
 use aruna_ops_data::staging::snapshot::MaterializeSnapshotError;
@@ -171,7 +174,7 @@ impl From<MaterializeSnapshotError> for ServerError {
             MaterializeSnapshotError::Write(PutObjectError::QuotaExceeded { .. }) => {
                 ServerError::Forbidden
             }
-            MaterializeSnapshotError::Write(error) => ServerError::InternalError(error.into()),
+            MaterializeSnapshotError::Write(error) => put_server_error(error),
             MaterializeSnapshotError::Storage(error) => ServerError::InternalError(error.into()),
             MaterializeSnapshotError::Conversion(error) => ServerError::InternalError(error.into()),
             MaterializeSnapshotError::Routing(error) => ServerError::InternalError(error.into()),
@@ -443,4 +446,81 @@ pub fn foreign_policy() -> ServerError {
     ServerError::BadRequestReason(
         "a placement policy owned by another group cannot govern this bucket".to_string(),
     )
+/// The answer to a refused object write over REST and MCP.
+pub fn put_server_error(error: PutObjectError) -> ServerError {
+    match error {
+        error @ (PutObjectError::MissingBody
+        | PutObjectError::IncompleteBody
+        | PutObjectError::MissingExpectedChecksum(_)
+        | PutObjectError::ChecksumMismatch(_)
+        | PutObjectError::Unmapped) => ServerError::BadRequestReason(error.to_string()),
+        error @ PutObjectError::QuotaExceeded { .. } => ServerError::Conflict(error.to_string()),
+        // Visitors of a share get this answer too, so it does not name the backend.
+        PutObjectError::RoutingFailed(RoutingError::BackendFull(_)) => {
+            ServerError::Conflict("the storage for this file has reached its quota".to_string())
+        }
+        error @ PutObjectError::UsageRebuilding => {
+            ServerError::ServiceUnavailableReason(error.to_string())
+        }
+        PutObjectError::Distribution(error)
+        | PutObjectError::PurgeFence(PurgeFenceError::Distribution(error)) => {
+            ServerError::from(error)
+        }
+        PutObjectError::PolicyGate(error) => ServerError::from(error),
+        PutObjectError::PurgeFence(error @ PurgeFenceError::Suspended) => {
+            ServerError::ServiceUnavailableReason(error.to_string())
+        }
+        PutObjectError::BlobWriteFailed(error @ BlobError::PathTaken) => {
+            ServerError::ServiceUnavailableReason(error.to_string())
+        }
+        PutObjectError::BlobWriteFailed(error @ BlobError::KeyTooLong) => {
+            ServerError::BadRequestReason(error.to_string())
+        }
+        PutObjectError::InvalidOperationState => {
+            ServerError::InternalError("invalid object write state".to_string().into())
+        }
+        PutObjectError::NoTransactionFound => {
+            ServerError::InternalError("object write transaction is missing".to_string().into())
+        }
+        PutObjectError::MissingOutput => {
+            ServerError::InternalError("object write output is missing".to_string().into())
+        }
+        PutObjectError::MissingHash(hash) => {
+            ServerError::InternalError(format!("object hash is missing: {hash}").into())
+        }
+        PutObjectError::InvalidPreassignedVersion => {
+            ServerError::InternalError("invalid object version".to_string().into())
+        }
+        PutObjectError::ObjectExists | PutObjectError::SameObject(_) => ServerError::Refused(
+            http::StatusCode::CONFLICT,
+            "name_taken",
+            "another file took this name during the upload; upload again".to_string(),
+        ),
+        PutObjectError::PreconditionFailed => ServerError::PreconditionFailed(
+            "object ETag did not match If-Match precondition".to_string(),
+        ),
+        PutObjectError::PutObjectFailed => {
+            ServerError::InternalError("object write failed".to_string().into())
+        }
+        error @ (PutObjectError::HeadChanged | PutObjectError::FenceTaken) => {
+            ServerError::Conflict(error.to_string())
+        }
+        PutObjectError::PurgeFence(PurgeFenceError::TableBucket) => ServerError::Forbidden,
+        error @ (PutObjectError::StorageError(_)
+        | PutObjectError::WriteFailed(_)
+        | PutObjectError::BlobWriteFailed(_)
+        | PutObjectError::ConversionError(_)
+        | PutObjectError::UsageUpdateError(_)
+        | PutObjectError::QuotaGateError(_)
+        | PutObjectError::RoutingFailed(_)
+        | PutObjectError::BackendFenceError(_)
+        | PutObjectError::ManagedCopyError(_)
+        | PutObjectError::PolicyError(_)
+        | PutObjectError::PurgeFence(_)
+        | PutObjectError::ImportRemoved
+        | PutObjectError::VersionExists
+        | PutObjectError::HistoryDeleted) => ServerError::InternalError(error.into()),
+    }
+}
+
 }

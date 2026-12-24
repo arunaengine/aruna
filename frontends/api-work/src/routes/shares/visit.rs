@@ -53,7 +53,7 @@ use utoipa_axum::routes;
 
 use super::relay::{
     UploadStream, counted_blob, listing_refusal, read_refusal, share_access, share_listing,
-    upload_error,
+    store_refusal, upload_error,
 };
 use super::{ShareModeBody, log_event, rfc3339};
 use crate::auth::ensure_permission_with;
@@ -63,7 +63,7 @@ use crate::forwarded::client_ip;
 use crate::lookup::{ObjectOutput, bucket_info};
 use crate::rate_limit::LocalKey;
 use crate::routes::storage::objects::{page_error, page_node};
-use crate::routes::storage::writes::store_stream;
+use crate::routes::storage::writes::put_stream;
 use crate::s3::service::ArunaS3Service;
 use crate::s3::service::forward::reads::delegated_caller;
 use crate::server::state::ServerState;
@@ -526,11 +526,11 @@ pub async fn download_file(
     request_body(content = Vec<u8>, content_type = "application/octet-stream"),
     responses(
         (status = 201, description = "Where the file landed", body = UploadResponse, example = json!({"name": "report (1).pdf", "size": 52344})),
-        (status = 400, description = "The name is not a valid relative path, or lies in `.aruna/scripts/` of a shared bucket", body = ErrorResponse),
+        (status = 400, description = "The name is not a valid relative path, lies in `.aruna/scripts/` of a shared bucket or is too long for the storage, or a placement rule refuses the file (`placement_policy_denied`)", body = ErrorResponse),
         (status = 403, description = "The link does not accept uploads, or the folder is read-only", body = ErrorResponse),
         (status = 404, description = "`share_unavailable`", body = ErrorResponse),
-        (status = 409, description = "The group storage quota is exhausted, or `name_taken`", body = ErrorResponse),
-        (status = 503, description = "`range_unavailable`: the member that coordinates the name cannot be reached", body = ErrorResponse)
+        (status = 409, description = "The group storage quota or the storage is exhausted, or `name_taken`", body = ErrorResponse),
+        (status = 503, description = "`range_unavailable`: the member that coordinates the name cannot be reached or changes; or the bucket takes no writes right now; retry later", body = ErrorResponse)
     ),
     security(("share_token" = []))
 )]
@@ -981,7 +981,7 @@ async fn store_upload(
     let Some(forward) = target.map_err(|error| upload_error(&error))? else {
         let metadata = [(CONTENT_TYPE_KEY.to_string(), content_type)].into();
         let upload = (stream, content_length);
-        let stored = store_stream(
+        let stored = put_stream(
             state,
             auth,
             info,
@@ -990,7 +990,7 @@ async fn store_upload(
             (metadata, true),
             |operation| operation,
         );
-        return Ok(stored.await?.location.blob_size);
+        return Ok(stored.await?.map_err(store_refusal)?.location.blob_size);
     };
     let counted = Arc::new(AtomicU64::new(0));
     let body = counted_blob(stream, counted.clone());
