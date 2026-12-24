@@ -15,7 +15,9 @@ use aruna_core::plugin_runs::CallIntent;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::data::identity::ObjectLocation;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_ops_data::metadata::api::MetadataApiError;
 use aruna_ops_data::metadata::api::export_types::GetVisibleRequest;
 use aruna_ops_data::metadata::forward::authorized_create::{
@@ -303,20 +305,16 @@ impl DatasetStageOp {
             .find(|s| s.name == self.from_stage)
         {
             for file in &stage.receipt.copied {
-                let id = format!(
-                    "aruna://{}/{}?version={}",
-                    file.dest_bucket, file.dest_key, file.dest_version
-                );
+                let place = (&*file.dest_bucket, &*file.dest_key);
+                let id = self.file_id(place, Some(file.dest_version), None);
                 parts.push(json!({"@id": id}));
                 graph.push(json!({"@id": id, "@type": "File", "contentSize": file.bytes}));
             }
             if parts.is_empty() {
                 for file in &stage.receipt.outputs {
                     if let (Some(bucket), Some(key)) = (&file.bucket, &file.key) {
-                        let id = match &file.version_id {
-                            Some(v) => format!("aruna://{bucket}/{key}?version={v}"),
-                            None => format!("aruna://{bucket}/{key}"),
-                        };
+                        let version = file.version_id.as_ref().and_then(|v| v.parse().ok());
+                        let id = self.file_id((bucket, key), version, file.node_id);
                         parts.push(json!({"@id": id}));
                         graph.push(json!({"@id": id, "@type": "File", "name": file.name}));
                     }
@@ -350,6 +348,23 @@ impl DatasetStageOp {
         let jsonld = serde_json::to_string(&crate_json)
             .map_err(|e| AutomationError::Storage(e.to_string()))?;
         Ok(CreateDocumentPayload::RoCrate { jsonld })
+    }
+
+    /// The id a share or an export resolves: the exact version, else the place in the bucket.
+    fn file_id(
+        &self,
+        (bucket, key): (&str, &str),
+        version: Option<Ulid>,
+        node: Option<NodeId>,
+    ) -> String {
+        let (realm, node) = (self.local.1, node.unwrap_or(self.local.0));
+        match version.map(|version| VersionedObjectArn::new(realm, node, bucket, key, version)) {
+            Some(Ok(exact)) => exact.to_w3id(),
+            _ => {
+                let (bucket, key) = (bucket.into(), key.into());
+                ObjectLocation { bucket, key }.to_url()
+            }
+        }
     }
 
     fn dispatch(&mut self) -> Result<Next<StageOutcome>, AutomationError> {
@@ -416,13 +431,19 @@ impl DatasetStageOp {
 mod tests {
     use std::collections::BTreeMap;
 
-    use aruna_core::automation::firing::{StageState, TriggerPayload};
+    use aruna_core::automation::firing::{CopiedFile, StageState, TriggerPayload};
     use aruna_core::automation::record::{Spec, Stage, Trigger, When};
     use aruna_core::automation::scope::Scope;
+    use aruna_core::metadata::api::{ExportMetadataResult, RoCrateExportView};
     use aruna_core::structs::execution::workflow_run::RunFile;
     use aruna_core::structs::identity::features::{Feature, FeatureMode};
+    use aruna_core::structs::storage::data::identity::DataIdentity;
+    use aruna_ops_data::metadata::api::export::ExportOperation;
+    use aruna_ops_data::metadata::api::export_types::ExportMetadataRequest;
     use aruna_ops_data::metadata::live_records::LiveRecordOperation;
+    use aruna_ops_data::metadata::public_preview::is_file;
     use aruna_runner::driver::drive;
+    use aruna_test_harness::metadata::process_materialization_batch;
     use aruna_test_harness::plugins::{Fixture, edit_config};
     use aruna_test_harness::projection::drain_projection_queue;
 
@@ -430,8 +451,9 @@ mod tests {
     use crate::automations::flow_tests::Env;
 
     #[tokio::test]
-    async fn dataset_visibility_kept() {
-        // A dataset is stored as public exactly when its approved stage says so.
+    async fn dataset_matches_stage() {
+        // A dataset is stored as public exactly when its approved stage says so, and names the
+        // files of the stage so that a share or an export finds them.
         let fixture = Fixture::new().await;
         edit_config(&fixture, |config| {
             let on = FeatureMode::Scoped {
@@ -513,13 +535,28 @@ mod tests {
                 10,
             );
             firing.stages[0].state = StageState::Succeeded;
-            firing.stages[0].receipt.outputs = vec![RunFile {
-                name: "report.html".into(),
+            let version = Ulid::from_bytes([7; 16]);
+            let output = |key: &str, version_id| RunFile {
+                name: key.into(),
                 bucket: Some("out".into()),
-                key: Some("runs/report.html".into()),
-                version_id: Some(Ulid::from_bytes([7; 16]).to_string()),
+                key: Some(key.into()),
+                version_id,
                 ..RunFile::default()
-            }];
+            };
+            firing.stages[0].receipt.outputs = vec![
+                output("runs/my report.html", Some(version.to_string())),
+                output("runs/log.txt", None),
+            ];
+            if !public {
+                firing.stages[0].receipt.copied = vec![CopiedFile {
+                    source_key: "runs/my report.html".into(),
+                    source_version: version,
+                    dest_bucket: "kept".into(),
+                    dest_key: "my report.html".into(),
+                    dest_version: version,
+                    bytes: 4,
+                }];
+            }
             let stage = DatasetStageOp::new(auto, firing, 1, (env.node, env.realm)).unwrap();
             let outcome = drive(stage, &env.ctx).await.unwrap();
             let StageOutcome::Dataset(document_id) = outcome else {
@@ -529,6 +566,43 @@ mod tests {
             let stored = drive(LiveRecordOperation::new(document_id), &env.ctx).await;
             let stored = stored.unwrap().map(|record| record.public);
             assert_eq!(stored, Some(public));
+
+            process_materialization_batch(&env.ctx).await.unwrap();
+            let request = ExportMetadataRequest {
+                document_id,
+                auth: Some(env.owner.clone()),
+                view: RoCrateExportView::Full,
+                limit: None,
+                offset: None,
+                after: None,
+            };
+            let export = drive(ExportOperation::new(env.realm, request), &env.ctx).await;
+            let Ok(ExportMetadataResult::Full { jsonld, .. }) = export else {
+                panic!("expected the stored crate: {export:?}");
+            };
+            let document: serde_json::Value = serde_json::from_str(&jsonld).unwrap();
+            let found = |entity: &serde_json::Value| {
+                let read = DataIdentity::read(entity["@id"].as_str().unwrap(), &[]);
+                (read.exact.map(|exact| exact.to_string()))
+                    .or(read.location.map(|place| place.to_url()))
+            };
+            let mut files: Vec<_> = (document["@graph"].as_array().unwrap().iter())
+                .filter(|entity| is_file(&entity["@type"]))
+                .map(found)
+                .collect();
+            files.sort();
+            let exact = |object: &str| {
+                let (realm, node) = (env.realm, env.node);
+                Some(format!("arn:aruna:{realm}:{node}:s3/{object}@{version}"))
+            };
+            let expected = match public {
+                true => vec![
+                    exact("out/runs/my%20report.html"),
+                    Some("s3://out/runs/log.txt".into()),
+                ],
+                false => vec![exact("kept/my%20report.html")],
+            };
+            assert_eq!(files, expected, "{jsonld}");
         }
     }
 }
