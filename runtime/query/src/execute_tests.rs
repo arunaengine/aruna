@@ -505,6 +505,20 @@ async fn text_table(
     }
 }
 
+/// The JSON rows of `text` as the node reads them, after the names of the columns.
+async fn json_rows(
+    worker: &Worker<'_>,
+    text: &str,
+    tables: Vec<InputTable>,
+) -> (Vec<String>, serde_json::Value) {
+    let answer = run(worker, &sql(text, tables, 1 << 20, None)).await;
+    let Ok(QueryOutput::Rows { columns, data, .. }) = answer else {
+        panic!("expected rows, got {answer:?}")
+    };
+    let names = columns.into_iter().map(|column| column.name).collect();
+    (names, serde_json::from_slice(&data).unwrap())
+}
+
 const SPECIAL_KEY: &str = "runs/Übersicht [50%~#1].parquet";
 
 #[tokio::test]
@@ -579,4 +593,22 @@ async fn inspects_in_order() {
     };
     let expected = [90_000, 90_001, 90_002].map(|id| serde_json::json!({ "id": id }));
     assert_eq!(report.rows, expected);
+}
+
+#[tokio::test]
+async fn counts_multiline_records() {
+    // A line end inside a quoted cell ends no record, so the file is never cut there.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    split_files(&worker);
+    let records = (0..2000).map(|id| format!("{id},\"first\nsecond, {id}\nthird\"\n"));
+    let text = format!("id,note\n{}", records.collect::<String>());
+    let files = [("runs/notes.csv", text.as_str())];
+    let table = text_table(&worker, "notes", FileFormat::Csv, &files).await;
+
+    let text = "SELECT count(*) AS n, max(id) AS last FROM notes";
+    let (_, rows) = json_rows(&worker, text, vec![table]).await;
+
+    assert_eq!(rows, serde_json::json!([{"n": 2000, "last": 1999}]));
 }

@@ -375,9 +375,11 @@ pub(crate) async fn read_files(
             } else {
                 b','
             };
+            // Without `newlines_in_values` a large file is cut at line ends, also inside a cell.
             let options = CsvReadOptions::new()
                 .delimiter(delimiter)
                 .has_header(has_header)
+                .newlines_in_values(true)
                 .file_extension("");
             let options = options.file_compression_type(compression);
             context.read_csv(urls, options).await
