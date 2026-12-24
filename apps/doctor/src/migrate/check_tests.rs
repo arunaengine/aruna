@@ -5,13 +5,13 @@
 
 use super::super::compare::Comparison;
 use super::super::tests::OldFolder;
+use super::super::{MigrateRequest, migrate};
 use super::*;
 use crate::bundle::tests::insert;
 use crate::copy::tests::{NodeRows, node_rows};
 use crate::tests::fixtures::{built_kinds, named_kind, open_database};
 use aruna_core::structs::placement::transition::TransitionStatus;
 use commonstorage::{DatabaseKind, KeyspaceOptions};
-use std::collections::BTreeSet;
 
 /// The groups that node 1 and node 2 of the old realm lost. Node 3 made all of them.
 static LOST_GROUPS: [[&str; 5]; 2] = [
@@ -80,33 +80,34 @@ impl Checked {
         path
     }
 
-    /// The rows of the node in the form of this release, as each step of the migration writes them.
+    /// Ends what makes a migration refuse the node: its open placement changes and unsent events.
+    fn settle(&self) {
+        let main = open_database(&self.old.from);
+        let configs = main.keyspace(names::REALM_CONFIG_KEYSPACE, KeyspaceOptions::default());
+        let config = configs.unwrap().iter().next().unwrap().into_inner();
+        let (key, config) = config.unwrap();
+        let mut config: RealmConfigDocument = decode(&config).unwrap();
+        config.placement_transitions.clear();
+        let config = encoded(&config).unwrap();
+        insert(&main, names::REALM_CONFIG_KEYSPACE, &key, &config);
+        let outbox = main.keyspace(names::SYNC_OUTBOX_KEYSPACE, KeyspaceOptions::default());
+        outbox.unwrap().clear().unwrap();
+    }
+
+    /// The rows of the node after its migration.
     fn new_rows(&self) -> NodeRows {
-        let mut rows = NodeRows::new();
-        let mut steps = BTreeSet::new();
-        for ((space, key), value) in node_rows(&self.old.from) {
-            match kind_of(&space) {
-                Some(Kind::Keep | Kind::Rights) => {
-                    rows.insert((space, key), value);
-                }
-                Some(Kind::Step(_)) => {
-                    steps.insert(space);
-                }
-                Some(Kind::Drop | Kind::Absent) | None => {}
-            }
-        }
-        for space in steps {
-            let step = self.old.step(&space);
-            assert_eq!(step.unreadable, Vec::<String>::new());
-            rows.extend(step.rows);
-        }
-        for ((space, key), value) in node_rows(&self.old.from.join("craqle/store")) {
-            let space = format!("{}{space}", names::GRAPH_SPACE_PREFIX);
-            rows.insert((space, key), value);
-        }
-        // The graph store of this release counts its quads.
-        rows.insert(("graph/qv3_counts".to_string(), vec![1]), Vec::new());
-        rows
+        let to = self.dir.path().join("migrated");
+        let request = MigrateRequest {
+            from: self.old.from.clone(),
+            to: Some(to.clone()),
+            craqle_path: None,
+            sync_path: None,
+            open_shards: None,
+            dry_run: false,
+        };
+        let output = migrate(&request, |_| Ok(u64::MAX)).unwrap();
+        assert_eq!(output.problems, Vec::<String>::new());
+        node_rows(&to)
     }
 }
 
@@ -163,6 +164,7 @@ fn migrated_node_agrees() {
         .flat_map(|kind| [(kind, 1), (kind, 5)])
     {
         let node = Checked::new(kind, number);
+        node.settle();
         let new = node.dir.path().join("new");
         write_rows(&new, &node.new_rows());
         let files = [
