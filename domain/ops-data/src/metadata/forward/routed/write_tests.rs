@@ -159,8 +159,11 @@ fn silent_holders_unreachable() {
         let [first, second] = answers;
         assert!(apply.next(answer(node(2), first)).is_ok());
         let end = apply.next(answer(node(3), second));
-        let found = matches!(end, Err(MetadataWriteError::Unreachable(_)));
-        assert_eq!(found, unreachable, "{end:?}");
+        let expected = match unreachable {
+            true => matches!(end, Err(MetadataWriteError::Unreachable(_))),
+            false => matches!(end, Err(MetadataWriteError::Undeliverable(_))),
+        };
+        assert!(expected, "{end:?}");
     }
 }
 

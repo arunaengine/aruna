@@ -167,8 +167,11 @@ fn refusal_before_timeout() {
         let mut route = forwarding(&[node(2), node(3), node(4)]);
         assert!(route.next(answered(node(2), first)).is_ok());
         let end = route.next(answered(node(3), second));
-        let found = matches!(end, Err(MetadataWriteError::Unreachable(_)));
-        assert_eq!(found, unreachable, "{end:?}");
+        let expected = match unreachable {
+            true => matches!(end, Err(MetadataWriteError::Unreachable(_))),
+            false => matches!(end, Err(MetadataWriteError::Undeliverable(_))),
+        };
+        assert!(expected, "{end:?}");
     }
 }
 
