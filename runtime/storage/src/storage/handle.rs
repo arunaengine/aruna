@@ -7,6 +7,7 @@ use crate::key_index::RangeIndexes;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -737,19 +738,25 @@ impl StorageHandle {
 
     /// Starts a transaction once a slot is free. The wait ends like that of any other request, so
     /// callers that all hold one transaction and start another do not wait for each other forever.
-    async fn start_slotted(&self, start: StorageEffect) -> StorageEvent {
-        let slot = self.transaction_slots.clone().acquire_owned();
-        let Ok(Ok(slot)) = tokio::time::timeout(STORAGE_REQUEST_TIMEOUT, slot).await else {
-            let error = StorageError::CleanupCapacity;
-            return self.observe_storage_event(StorageEvent::Error { error });
-        };
-        let event = self.dispatch_alone(start).await;
-        if let StorageEvent::TransactionStarted { txn_id } = &event
-            && let Some(entry) = self.transaction_cleanup.lock().get_mut(txn_id)
-        {
-            entry.slot = Some(slot);
-        }
-        event
+    /// Boxed, so that no other call carries this one on the small stack of a plugin.
+    fn start_slotted(
+        &self,
+        start: StorageEffect,
+    ) -> Pin<Box<dyn Future<Output = StorageEvent> + Send + '_>> {
+        Box::pin(async move {
+            let slot = self.transaction_slots.clone().acquire_owned();
+            let Ok(Ok(slot)) = tokio::time::timeout(STORAGE_REQUEST_TIMEOUT, slot).await else {
+                let error = StorageError::CleanupCapacity;
+                return self.observe_storage_event(StorageEvent::Error { error });
+            };
+            let event = self.dispatch_alone(start).await;
+            if let StorageEvent::TransactionStarted { txn_id } = &event
+                && let Some(entry) = self.transaction_cleanup.lock().get_mut(txn_id)
+            {
+                entry.slot = Some(slot);
+            }
+            event
+        })
     }
 
     pub(super) async fn dispatch_alone(&self, effect: StorageEffect) -> StorageEvent {
