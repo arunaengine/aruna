@@ -16,7 +16,7 @@ use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::dataset_location::default_bucket;
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
-use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
+use aruna_core::structs::storage::routing::{NodeRouting, RoutingError, RoutingSnapshot};
 use aruna_core::types::GroupId;
 use bytes::Bytes;
 use tracing::debug;
@@ -35,7 +35,9 @@ use crate::s3::object::put::{
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::groups::routing::{BucketRules, RoutingInputsError, SnapshotOperation};
-use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError, GateOperation};
+use aruna_ops_identity::placement::policy::gate::{
+    GateContext, GateContextError, GateOperation, PolicyGateError,
+};
 
 pub type Blob = BackendStream<Result<Bytes, StreamError>>;
 
@@ -403,6 +405,11 @@ impl Operation for PutBlobOperation {
                     PutObjectError::IncompleteBody
                     | PutObjectError::MissingBody
                     | PutObjectError::ChecksumMismatch(_) => GitError::Invalid,
+                    PutObjectError::QuotaExceeded { .. }
+                    | PutObjectError::RoutingFailed(RoutingError::BackendFull(_))
+                    | PutObjectError::PolicyGate(PolicyGateError::Denied { .. }) => {
+                        GitError::WriteRefused(error.to_string())
+                    }
                     _ => GitError::Unavailable,
                 })?;
                 self.step = PutStep::Describe;

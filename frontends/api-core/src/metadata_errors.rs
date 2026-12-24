@@ -52,6 +52,7 @@ impl From<GitError> for ServerError {
                 ServerError::Conflict(error.to_string())
             }
             GitError::Refused(reason) => ServerError::BadRequestMessage(reason),
+            GitError::WriteRefused(reason) => ServerError::Conflict(reason),
             GitError::NotHook => ServerError::Forbidden,
             GitError::BranchMissing => ServerError::NotFound,
         }

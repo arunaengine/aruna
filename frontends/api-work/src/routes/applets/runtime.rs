@@ -262,6 +262,7 @@ pub async fn session(
         (status = 401, description = "No valid edge key, or neither visitor nor allowed guest", body = ErrorResponse),
         (status = 403, description = "No submission folder, no approved account, or no access", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
+        (status = 409, description = "The group's storage is full, or a placement rule refuses it", body = ErrorResponse),
         (status = 413, description = "The file is larger than the session's `upload_bytes`", body = ErrorResponse),
         (status = 503, description = "The applet is paused", body = ErrorResponse)
     )
@@ -306,6 +307,7 @@ pub async fn upload(
         (status = 401, description = "No valid edge key, or neither visitor nor allowed guest", body = ErrorResponse),
         (status = 403, description = "No submission folder, no approved account, or no access", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
+        (status = 409, description = "The group's storage is full, or a placement rule refuses it", body = ErrorResponse),
         (status = 413, description = "The form is larger than the session's `upload_bytes`", body = ErrorResponse),
         (status = 503, description = "The applet is paused", body = ErrorResponse)
     )
@@ -903,6 +905,14 @@ mod tests {
         let (status, body) = guest_upload(4 << 20, None).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
         assert_eq!(body["code"], "Payload too large");
+    }
+
+    // A full group is told as such, as for an upload through a share link.
+    #[tokio::test]
+    async fn full_group_named() {
+        let (status, body) = guest_upload(10, Some(1)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("quota"), "{body}");
     }
 
     #[test]
