@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::admin_events::OpenChange;
 use super::compare::OpenShards;
 use crate::merge::refused;
 use crate::repair::node_layout::open_stopped;
@@ -30,6 +31,8 @@ pub(super) struct Run<'a> {
     /// The shards whose holders differ. Without a list nobody compared, and each one counts as open.
     pub(super) open_shards: Option<&'a OpenShards>,
     pub(super) counts: Vec<RowCount>,
+    /// Changes of rights that did not reach every node, for the decision over the realm.
+    pub(super) open_changes: Vec<OpenChange>,
     /// What the operator has to know, though the run goes on.
     pub(super) notes: Vec<String>,
     /// Why the node cannot be migrated.
@@ -43,6 +46,7 @@ impl<'a> Run<'a> {
             new,
             open_shards: None,
             counts: Vec::new(),
+            open_changes: Vec::new(),
             notes: Vec::new(),
             problems: Vec::new(),
         }
