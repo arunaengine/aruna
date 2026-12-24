@@ -662,3 +662,78 @@ async fn deleted_run_fires() {
             .any(|(key, _)| [AUTO_PENDING_ROW, FINISHED_RUN_ROW].contains(&key[0]))
     );
 }
+
+#[tokio::test]
+async fn keeps_started_replay() {
+    use super::AutomationError;
+    use aruna_core::automation::keys::kept_key;
+    use aruna_core::automation::record::KeptEvent;
+    use aruna_core::keyspaces::AUTOMATIONS_KEYSPACE;
+
+    let env = Env::new().await;
+    let mut spec = env.base_spec();
+    spec.triggers = vec![Trigger::DataUploaded {
+        bucket: "raw".into(),
+        prefix: "in/".into(),
+        pattern: None,
+    }];
+    spec.scope.limits.max_active_firings = Some(1);
+    let auto = env.create_active(spec).await;
+
+    let loc = (env.realm, env.group, env.node);
+    let path = group_permission_path(env.realm, env.group, env.node);
+    let mut ids = Vec::new();
+    for (seed, name) in [(101u8, "in/a.csv"), (102u8, "in/b.csv")] {
+        let event_id = Ulid::from_bytes([seed; 16]);
+        let version_id = Ulid::from_bytes([seed + 10; 16]);
+        let kept = KeptEvent {
+            event_id,
+            automation_id: auto.automation_id,
+            event: SourceEvent::data_uploaded(
+                loc,
+                ("raw", name),
+                version_id,
+                Some(env.owner.user_id),
+                u64::from(seed),
+            ),
+            reason: "rate_limited".into(),
+            kept_at_ms: u64::from(seed),
+            payload: TriggerPayload::DataUploaded {
+                bucket: "raw".into(),
+                key: name.into(),
+                version_id,
+                path: format!("{path}/raw/{name}"),
+                size_bytes: Some(12),
+            },
+        };
+        env.write_row(
+            AUTOMATIONS_KEYSPACE,
+            kept_key(auto.automation_id, event_id),
+            kept.to_bytes().unwrap(),
+        )
+        .await;
+        ids.push(event_id);
+    }
+
+    let started = drive(
+        StartEventsOperation::new(&env.owner, auto.automation_id, env.node, ids.clone()),
+        &env.ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(started.len(), 1);
+    let remaining = drive(
+        ListEventsOperation::new(&env.owner, auto.automation_id, env.node, 10),
+        &env.ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].event_id, ids[1]);
+    let blocked = drive(
+        StartEventsOperation::new(&env.owner, auto.automation_id, env.node, vec![ids[1]]),
+        &env.ctx,
+    )
+    .await;
+    assert!(matches!(blocked, Err(AutomationError::Limited { .. })));
+}
