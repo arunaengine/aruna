@@ -348,7 +348,7 @@ async fn share_website(api: &Api, profile: &Profile) -> Result<String, CliError>
             "note: the realm publishes no portal address, so the link uses the API's; \
              sign in again with --website <url> to name the portal"
         );
-        profile.website.clone()
+        account::origin(api.base())
     }))
 }
 
@@ -467,6 +467,29 @@ pub fn parse_expiry(raw: &str, now: chrono::DateTime<chrono::Utc>) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fallback_follows_api() {
+        // The realm of another --api publishes no portal, and the saved login names another realm.
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let asked = format!("http://{}", listener.local_addr().unwrap());
+        let answer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(stream.read(&mut [0u8; 4096]).unwrap() > 0);
+            let reply =
+                "HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}";
+            std::io::Write::write_all(&mut stream, reply.as_bytes()).unwrap();
+        });
+        let profile = Profile {
+            api: "https://saved.example/api/v1".into(),
+            website: "https://saved.example".into(),
+            ..Profile::default()
+        };
+        let api = Api::new(&asked, None).unwrap();
+        assert_eq!(share_website(&api, &profile).await.unwrap(), asked);
+        answer.join().unwrap();
+    }
 
     #[test]
     fn lifetime_in_seconds() {
