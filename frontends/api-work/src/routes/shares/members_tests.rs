@@ -1089,11 +1089,14 @@ async fn copies_skip_unreadable() {
 }
 
 // A part added after the link was made opens no other place in a bucket of another group, though
-// the link's creator may read it; the dataset's own group shares what it adds.
+// the link's creator may read it, nor the key where a file named by its content alone was found.
 #[tokio::test]
 async fn later_parts_closed() {
     use super::dataset::{DatasetTicketRequest, dataset_ticket};
     use crate::routes::metadata::rocrate::add_data_entity;
+    use aruna_core::keyspaces::PATHS_INDEX_KEYSPACE;
+    use aruna_core::structs::storage::blob::HashIndex;
+    use aruna_core::structs::storage::data::identity::content_id;
     use aruna_core::structs::storage::replication::VersionedObjectArn;
     let test = crate::tests::metadata_state::setup_state().await;
     let (creator, other) = (test.auth.user_id, Ulid::from_bytes([31; 16]));
@@ -1102,12 +1105,17 @@ async fn later_parts_closed() {
     crate::tests::datasets::store_bucket(&test, "own").await;
     let (realm, node) = (test.auth.realm_id, test.state.get_node_id());
     let folder = format!("arn:aruna:{realm}:{node}:s3/partner/in/");
-    let document_id = crate::tests::datasets::describe(&test, "/shared", false, &folder).await;
+    let (hash, first) = ([9; 32], Ulid::from_bytes([6; 16]));
+    let copy = HashIndex::new(hash, first, realm, other, node, "partner", "c.txt");
+    let key = copy.to_bytes().unwrap();
+    crate::tests::distributed::write(&test.state, PATHS_INDEX_KEYSPACE, key, Vec::new()).await;
+    let content = content_id(hash);
+    let parts = [(folder.as_str(), "Dataset"), (content.as_str(), "File")];
+    let document_id = crate::tests::datasets::describe_parts(&test, "/shared", false, &parts).await;
     let visit = dataset_visit(&test, document_id).await;
-    assert_eq!(
-        listed_parts(&test, &visit).await,
-        std::slice::from_ref(&folder)
-    );
+    let mut named = [folder.clone(), content.clone()];
+    named.sort();
+    assert_eq!(listed_parts(&test, &visit).await, named);
     let version = Ulid::from_bytes([7; 16]);
     let file = |bucket, key| {
         VersionedObjectArn::new(realm, node, bucket, key, version)
@@ -1130,7 +1138,7 @@ async fn later_parts_closed() {
         let _ = added.await.unwrap();
         crate::tests::metadata_fixtures::drain_metadata_background(&test.state).await;
     }
-    let mut expected = [folder, own, inside];
+    let mut expected = [folder, content, own, inside];
     expected.sort();
     assert_eq!(listed_parts(&test, &visit).await, expected);
     for id in [beside, private] {

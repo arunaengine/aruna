@@ -116,8 +116,8 @@ pub struct DatasetTicketRequest {
   only.
 - A file named by content hash is served with that content only, also when its `s3://` path
   holds other bytes now.
-- In buckets of other groups than the dataset's, only places the dataset named when the link was
-  made are listed.
+- In buckets of other groups than the dataset's, only places and content the dataset named when
+  the link was made are listed.
 - Files the creator can no longer read, and parts in buckets this node lacks, are left out."#,
     responses(
         (status = 200, description = "The dataset and its local parts", body = DatasetView, example = json!({"dataset_id": "01JMETADATA0123456789ABCDE", "rocrate": {"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": []}, "files": [{"entity_id": "https://w3id.org/aruna/data/<blake3>", "name": "table.csv", "kind": "file"}]})),
@@ -136,10 +136,10 @@ pub async fn read_dataset(
     for part in parts {
         // A part in a bucket this node does not hold is skipped, never the whole dataset.
         let readable = match part.folder {
-            true => part_scope(&state, &link, &part.bucket, &part.key, true)
+            true => part_scope(&state, &link, &part.bucket, &part.key, None, true)
                 .await
                 .is_ok(),
-            false => reads_object(&state, &link, &part.bucket, &part.key).await,
+            false => reads_object(&state, &link, &part.bucket, &part.key, part.content()).await,
         };
         if readable {
             visible.push(DatasetFileView {
@@ -186,7 +186,8 @@ pub async fn list_part(
             "this part is a file; request a ticket for it".into(),
         ));
     }
-    let (bucket, info, auth) = part_scope(&state, &link, &part.bucket, &part.key, true).await?;
+    let (bucket, info, auth) =
+        part_scope(&state, &link, &part.bucket, &part.key, None, true).await?;
     let list = VisitListQuery {
         prefix: query.prefix,
         cursor: query.cursor,
@@ -237,7 +238,8 @@ pub async fn dataset_ticket(
             ));
         }
     };
-    let (bucket, info, auth) = object_scope(&state, &link, &part.bucket, &key).await?;
+    let (bucket, info, auth) =
+        object_scope(&state, &link, &part.bucket, &key, part.content()).await?;
     let permission = (Permission::READ, "share.read");
     authorize_object(&state, &auth, (&bucket, &info), &key, permission).await?;
     let version = match part.version_id {
@@ -268,6 +270,7 @@ pub(crate) async fn resolve_dataset(
     let target = ShareTarget::Dataset {
         document_id,
         places: None,
+        contents: Vec::new(),
     };
     Ok((record.group_id, target, record.permission_path))
 }
@@ -277,11 +280,19 @@ pub(crate) async fn note_places(state: &ServerState, link: &mut ShareLink) -> Se
     let ShareTarget::Dataset { document_id, .. } = link.target else {
         return Ok(());
     };
-    let mut noted = Vec::new();
+    let (mut noted, mut contents) = (Vec::new(), Vec::new());
     for part in local_parts(state, link, None).await?.2 {
         let (bucket, key) = (part.bucket, part.key);
         let info = bucket_info(state, &bucket).await;
         if info.is_ok_and(|info| info.group_id != link.group_id) {
+            // The key of a copy that only the hash led to is no place the dataset names.
+            if let FilePlace::Hash(hash, path) = &part.file.place {
+                contents.push(*hash);
+                let named = |path: &ObjectLocation| path.bucket == bucket && path.key == key;
+                if !path.as_ref().is_some_and(named) {
+                    continue;
+                }
+            }
             noted.push(match part.folder {
                 true => ShareTarget::Folder {
                     bucket,
@@ -294,6 +305,7 @@ pub(crate) async fn note_places(state: &ServerState, link: &mut ShareLink) -> Se
     link.target = ShareTarget::Dataset {
         document_id,
         places: Some(noted),
+        contents,
     };
     Ok(())
 }
@@ -317,7 +329,7 @@ pub(crate) async fn ticket_scope(
         .await
         .map_err(|_| unavailable())?;
     match part.covers(&ticket.bucket, &ticket.key, ticket.version_id) {
-        true => object_scope(state, link, &ticket.bucket, &ticket.key).await,
+        true => object_scope(state, link, &ticket.bucket, &ticket.key, part.content()).await,
         false => Err(unavailable()),
     }
 }
@@ -332,6 +344,14 @@ struct LocalPart {
 }
 
 impl LocalPart {
+    /// The content hash the dataset names this file by.
+    fn content(&self) -> Option<[u8; 32]> {
+        match self.file.place {
+            FilePlace::Hash(hash, _) => Some(hash),
+            _ => None,
+        }
+    }
+
     fn covers(&self, bucket: &str, key: &str, version_id: Option<Ulid>) -> bool {
         self.bucket == bucket
             && match self.folder {
@@ -507,7 +527,7 @@ async fn held_content(
         if let Ok(head) = drive(head, &context).await
             && let (Some(version_id), Some(found)) = (head.version_id, head.location)
             && found.get_blake3() == Some(hash.as_slice())
-            && reads_object(state, link, bucket, key).await
+            && reads_object(state, link, bucket, key, Some(hash)).await
         {
             return Some((bucket.clone(), key.clone(), version_id));
         }
@@ -521,7 +541,7 @@ async fn held_content(
     });
     for copy in copies {
         let here = copy.realm_id == state.get_realm_id() && copy.node_id == state.get_node_id();
-        if here && reads_object(state, link, &copy.bucket, &copy.key).await {
+        if here && reads_object(state, link, &copy.bucket, &copy.key, Some(hash)).await {
             return Some((copy.bucket, copy.key, copy.version_id));
         }
     }
@@ -547,7 +567,7 @@ async fn member_content(
     for found in found.versions {
         let (bucket, key) = (found.bucket.as_str(), found.key.as_str());
         if bound_here(state, found.set_id, bucket).await
-            && reads_object(state, link, bucket, key).await
+            && reads_object(state, link, bucket, key, Some(hash)).await
         {
             return Some((found.bucket, found.key, found.version_id));
         }
@@ -568,8 +588,14 @@ async fn bound_here(state: &ServerState, set_id: Ulid, bucket: &str) -> bool {
 }
 
 /// Whether the link's creator may read `key` of `bucket` for this visit now.
-async fn reads_object(state: &ServerState, link: &ShareLink, bucket: &str, key: &str) -> bool {
-    let Ok((bucket, info, auth)) = object_scope(state, link, bucket, key).await else {
+async fn reads_object(
+    state: &ServerState,
+    link: &ShareLink,
+    bucket: &str,
+    key: &str,
+    content: Option<[u8; 32]>,
+) -> bool {
+    let Ok((bucket, info, auth)) = object_scope(state, link, bucket, key, content).await else {
         return false;
     };
     let permission = (Permission::READ, "share.read");
@@ -584,23 +610,25 @@ async fn object_scope(
     link: &ShareLink,
     bucket: &str,
     key: &str,
+    content: Option<[u8; 32]>,
 ) -> ServerResult<(String, BucketInfo, AuthContext)> {
-    part_scope(state, link, bucket, key, false).await
+    part_scope(state, link, bucket, key, content, false).await
 }
 
-/// The bucket of one part and the creator narrowed to `key` in it, or to every key below a
-/// `folder`, on every member of a distributed one.
+/// The bucket of one part, a file of `content` if given, and the creator narrowed to `key` in it,
+/// or to every key below a `folder`, on every member of a distributed one.
 async fn part_scope(
     state: &ServerState,
     link: &ShareLink,
     bucket: &str,
     key: &str,
+    content: Option<[u8; 32]>,
     folder: bool,
 ) -> ServerResult<(String, BucketInfo, AuthContext)> {
     let info = bucket_info(state, bucket)
         .await
         .map_err(|_| unavailable())?;
-    if !opens_place(link, info.group_id, (bucket, key), folder) {
+    if !opens_place(link, info.group_id, (bucket, key), content, folder) {
         return Err(unavailable());
     }
     let nodes = NodeScope::of(&info, state.get_node_id());

@@ -50,6 +50,9 @@ pub enum ShareTarget {
         /// Where its parts lay in buckets of other groups when the link was made, as folders and
         /// objects; the link opens nothing else there. `None` only until that is noted.
         places: Option<Vec<ShareTarget>>,
+        /// The hashes that led to files there. Such content opens wherever a readable copy lies,
+        /// but the key where one was found opens for nothing else.
+        contents: Vec<[u8; 32]>,
     },
 }
 

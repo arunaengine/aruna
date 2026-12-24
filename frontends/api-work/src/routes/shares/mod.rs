@@ -230,7 +230,7 @@ The caller needs READ on the target, or WRITE for `read_upload` and `upload`.
 - A link to a whole bucket leaves out `.aruna/scripts/`, where the scripts of runs lie, and takes
   no uploads there. A link to a folder or file inside it shows it.
 - A dataset link follows the dataset: visitors see parts that are added later, too. In buckets
-  of other groups than the dataset's it opens only the places named when the link was made.
+  of other groups than the dataset's it opens only places and content named when it was made.
 - A link to a distributed bucket is served by this node, which reads and writes the keys of
   other members' ranges there; each member checks the creator on its own path.
 - The returned `token` goes into the URL fragment (`/s/<node>#<token>`), never into a path.
