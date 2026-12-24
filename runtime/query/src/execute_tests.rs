@@ -612,3 +612,35 @@ async fn counts_multiline_records() {
 
     assert_eq!(rows, serde_json::json!([{"n": 2000, "last": 1999}]));
 }
+
+#[tokio::test]
+async fn refuses_other_headers() {
+    // CSV is read by position, so a file with its columns in another order would swap values.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let same = [
+        ("same/1.csv", "a,b\n1,2\n"),
+        ("same/2.csv", ""),
+        ("same/3.csv", "a,b\n3,4\n"),
+    ];
+    let table = text_table(&worker, "same", FileFormat::Csv, &same).await;
+    let (_, rows) = json_rows(&worker, "SELECT a, b FROM same ORDER BY a", vec![table]).await;
+    assert_eq!(
+        rows,
+        serde_json::json!([{"a": 1, "b": 2}, {"a": 3, "b": 4}])
+    );
+    let other = [("other/1.csv", "a,b\n1,2\n"), ("other/2.csv", "b,a\n2,1\n")];
+    let table = text_table(&worker, "other", FileFormat::Csv, &other).await;
+
+    let answer = run(
+        &worker,
+        &sql("SELECT a FROM other", vec![table], 1 << 20, None),
+    )
+    .await;
+
+    assert!(
+        matches!(&answer, Err(QueryError::Refused(reason)) if reason.contains("other/2.csv")),
+        "{answer:?}"
+    );
+}

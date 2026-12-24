@@ -47,6 +47,8 @@ const KEY_SAFE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'.')
     .remove(b'~');
+/// Files of one table whose headers are read at the same time.
+const HEADER_READS: usize = 16;
 
 fn refused(error: impl std::fmt::Display) -> QueryError {
     QueryError::Refused(error.to_string())
@@ -382,6 +384,7 @@ pub(crate) async fn read_files(
                 .newlines_in_values(true)
                 .file_extension("");
             let options = options.file_compression_type(compression);
+            check_headers(context, &urls, &options).await?;
             context.read_csv(urls, options).await
         }
         FileFormat::JsonLines => {
@@ -404,6 +407,38 @@ pub(crate) async fn read_files(
         FileFormat::Xlsx => return Err(refused("an XLSX file is read as a workbook")),
     };
     frame.map_err(failed)
+}
+
+/// Refuses text files whose header differs from the first one's: cells are read by position, so
+/// a column at another place would pass for the wrong one.
+async fn check_headers(
+    context: &SessionContext,
+    urls: &[String],
+    options: &CsvReadOptions<'_>,
+) -> Result<(), QueryError> {
+    if urls.len() < 2 {
+        return Ok(());
+    }
+    let headers = futures::stream::iter(urls).map(|url| async move {
+        let options = options.clone().schema_infer_max_records(0);
+        let file = context.read_csv(url, options).await.map_err(failed)?;
+        let fields = file.schema().fields().iter();
+        let names: Vec<_> = fields.map(|field| field.name().clone()).collect();
+        Ok::<_, QueryError>((url, names))
+    });
+    let mut headers = headers.buffered(HEADER_READS);
+    let mut first = None;
+    while let Some(header) = headers.next().await.transpose()? {
+        let (url, names) = header;
+        // An empty file has no header, and no row that could be misread.
+        if !names.is_empty() && *first.get_or_insert_with(|| names.clone()) != names {
+            return Err(refused(format!(
+                "`{url}` has another header than the files before it; the CSV or TSV files of \
+                 one table must share their column names and order"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The schema of the Arrow IPC file or stream at `url`: DataFusion assumes eight bytes after

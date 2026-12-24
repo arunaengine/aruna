@@ -436,6 +436,8 @@ result key when the result is stored.
   exist.
 - Every object a table names is listed and authorized before the worker starts; the worker reads
   each again with the caller's authority. One denied or unreadable file fails the whole query.
+- The first file below a prefix names the table's columns. A CSV or TSV file whose header line
+  differs from it is refused with 400.
 - Without `output` the answer is inline, at most `inline_max_bytes` encoded bytes (4 MiB by
   default). The node has the whole answer before it sends a header: a longer result is truncated
   (`truncated: true`, or the `x-aruna-truncated: true` header for the other formats), or refused
