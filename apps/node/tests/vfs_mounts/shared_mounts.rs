@@ -6,9 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aruna_api::routes::storage::nfs::StagePage;
+use aruna_api::routes::storage::nfs::{MountView, StagePage};
 use aruna_nfs::types::share;
-use aruna_nfs::{IoState, NfsBackend, NfsStat4, ObjectRef, OwnerKey, ShareRequest, StableHow};
+use aruna_nfs::{ArunaNfsBackend, Caller, IoState, NfsBackend, NfsStat4, ObjectRef, OwnerKey};
+use aruna_nfs::{ShareRequest, StableHow};
 use aruna_ops_data::vfs::recovery::{ColdStart, ColdStartOperation};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_smb::{ArunaSmbBackend, Disposition, ObjectKind, OpenRequest, Scope, SmbBackend};
@@ -770,5 +771,80 @@ async fn old_reader_steps(mounts: &Mounts) -> TestResult<()> {
     assert_eq!(kept_stages(mounts).await?, ["shared.txt: lost_life"]);
     assert_eq!(nfs.close(&caller, object, &writer.owner).await, Ok(()));
     assert_eq!(mounts.get("shared.txt").await?, b"SAVED version");
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoked_writer_retains() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = revoked_writer_steps(&mounts, Some(b"saved")).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn revoked_open_retains() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = revoked_writer_steps(&mounts, None).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// The NFS backend, its caller and the open `shared.txt` of a writer, which saves `data`.
+async fn nfs_writer(
+    mounts: &Mounts,
+    mount: &MountView,
+    data: Option<&'static [u8]>,
+) -> TestResult<(ArunaNfsBackend, Caller, ObjectRef, OwnerKey)> {
+    let context = mounts.seed.context.clone();
+    let (nfs, caller) = mounts.nfs_caller(context, mount).await?;
+    let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
+    let root = ObjectRef {
+        mount_id: caller.export.mount_id,
+        object_id: caller.export.root,
+    };
+    let found = nfs.lookup(&caller, root, "shared.txt").await;
+    let object = found.map_err(failed)?;
+    let owner = OwnerKey {
+        client_id: 1,
+        owner: b"writer"[..].into(),
+    };
+    let request = ShareRequest {
+        owner: owner.clone(),
+        access: share::BOTH,
+        deny: 0,
+    };
+    let opened = nfs.open(&caller, object, &request).await;
+    opened.map_err(failed)?;
+    let state = IoState::Open {
+        owner: owner.clone(),
+        lock_owner: None,
+    };
+    if let Some(data) = data {
+        let saved = nfs.write(&caller, object, &state, 0, data.into(), StableHow::FileSync);
+        saved.await.map_err(failed)?;
+    }
+    Ok((nfs, caller, object, owner))
+}
+
+/// An SMB user saves into a file that an NFS writer holds open, with `data` of its own or none.
+/// When the host of the writer is revoked, recovery keeps the file with what the user saved.
+async fn revoked_writer_steps(mounts: &Mounts, data: Option<&'static [u8]>) -> TestResult<()> {
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    mounts.put("shared.txt", b"first version").await?;
+    let (host, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let (nfs, caller, object, owner) = nfs_writer(mounts, &mount, data).await?;
+    let (smb, scope) = mounts.smb_caller(mounts.seed.context.clone()).await?;
+    let handle = smb_edit(&smb, &scope, "shared.txt", (6, b"EDIT")).await?;
+    smb.close(&scope, handle).await?;
+
+    mounts.revoke_host(&host.host_id).await?;
+    assert_eq!(nfs.close(&caller, object, &owner).await, Ok(()));
+    assert_eq!(kept_stages(mounts).await?, ["shared.txt: lost_life"]);
+    let files = checkpoints(&stage_dir)?;
+    let (path, _) = files.first().ok_or("the edit left no checkpoint")?;
+    let mut expected = b"first EDITion".to_vec();
+    expected[..5].copy_from_slice(data.unwrap_or(b"first"));
+    assert_eq!(std::fs::read(path)?, expected);
     Ok(())
 }

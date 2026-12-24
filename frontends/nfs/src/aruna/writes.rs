@@ -227,6 +227,18 @@ impl ArunaNfsBackend {
         object: ObjectRef,
         slot: &OpenSlot,
     ) -> Result<(), NfsStat4> {
+        let marker = self.marker_template(binding).await?;
+        // Others may have saved into this open file, so recovery gets all it holds now.
+        let found = self.shared_of(binding, object, slot).await?;
+        let unsealed = found
+            .is_some_and(|found| found.dirty && found.sealed_edit != Some(found.edit_generation));
+        if slot.write
+            && unsealed
+            && let Err(status @ (NfsStat4::Delay | NfsStat4::NoSpace | NfsStat4::Io)) =
+                self.live_commit(binding, object).await
+        {
+            return Err(status);
+        }
         let scope = bucket_scope(binding).map_err(status_of)?;
         let read = LiveStageOperation::new(scope.clone(), object.object_id);
         let stage = drive(read, &self.context).await.map_err(status_of)?;
@@ -245,7 +257,7 @@ impl ArunaNfsBackend {
         } else {
             close = close.with_reader();
         }
-        if let Some(put) = self.marker_template(binding).await? {
+        if let Some(put) = marker {
             close = close.with_parent_marker(put);
         }
         // An open that only read leaves waiting changes to their writer.
