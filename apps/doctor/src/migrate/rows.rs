@@ -80,15 +80,6 @@ impl<'a> Run<'a> {
         self.counts.push(count);
         Ok(())
     }
-
-    /// Stops the migration after this run if the keyspace `name` holds rows.
-    pub(super) fn refuse_rows(&mut self, name: &str, reason: &str) -> Result<(), BackupError> {
-        if self.old.holds_rows(name)? {
-            let problem = format!("the keyspace {name} holds rows, and this build {reason}");
-            self.problems.push(problem);
-        }
-        Ok(())
-    }
 }
 
 /// The three databases of the stopped node, open only for reads. The names of the keyspaces of the

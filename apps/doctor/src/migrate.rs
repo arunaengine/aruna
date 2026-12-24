@@ -1,5 +1,5 @@
 //! Brings a stopped node of release 3.0.0-alpha.159 into a new folder in the form of this release.
-//! The old folder is only read, and the new one appears once each of its rows was compared.
+//! The old folder keeps its rows, and the new one appears once each of its rows was compared.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 

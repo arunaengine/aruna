@@ -169,7 +169,8 @@ pub enum Commands {
     },
     /// Bring a stopped node of release 3.0.0-alpha.159 into a new folder in the form of this
     /// release. Run `migrate` of the image built from a7e94a903a on the old folder first. Compares
-    /// every row before the new folder appears, and never writes to the old one.
+    /// every row before the new folder appears. The old folder keeps its rows, but its database
+    /// tidies its own files when it is opened, so do not compare their checksums.
     Migrate {
         /// Folder of the stopped node (`DATABASE_DIR`, formerly `STORAGE_PATH`).
         #[arg(long)]
