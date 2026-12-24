@@ -268,6 +268,40 @@ async fn merge_moves_signin() {
 }
 
 #[tokio::test]
+async fn stored_secrets_refused() {
+    // Nobody opens the merged account again, so its named secrets must leave it first.
+    let key = generate_signing_key();
+    let (provider, oidc_task) = spawn_oidc_provider(ISSUER, KID, &key).await;
+    let node = spawn_test_node(provider, true).await;
+    let (_, alice_token) =
+        register_via_oidc(&node, ISSUER, KID, &key, "subject-a", "Alice", None).await;
+    let (_, bob_token) =
+        register_via_oidc(&node, ISSUER, KID, &key, "subject-b", "Bob", None).await;
+    let secrets = "/access/users/me/secrets";
+    let fields = json!({ "token": "placeholder" });
+    let secret = json!({ "name": "orcid", "kind": "bearer", "fields": fields, "readable": true });
+    let (status, body) = post(&node, secrets, &bob_token, secret).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let merge = "/access/users/me/merge";
+    let (status, body) = post(&node, merge, &alice_token, json!({ "token": bob_token })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "secrets_present");
+
+    // The refused merge cut nothing off: Bob deletes the secret, then the merge goes on.
+    let deleted = reqwest::Client::new()
+        .delete(format!("{}/api/v1{secrets}/orcid", node.base_url))
+        .bearer_auth(&bob_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let (status, body) = post(&node, merge, &alice_token, json!({ "token": bob_token })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    stop(node, oidc_task).await;
+}
+
+#[tokio::test]
 async fn one_merge_wins() {
     // A into B and B into A at once: exactly one commits and one account stays active.
     let key = generate_signing_key();

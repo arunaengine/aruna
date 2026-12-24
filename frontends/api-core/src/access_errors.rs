@@ -228,6 +228,9 @@ impl From<MergeError> for ServerError {
             MergeError::VaultPresent => {
                 ServerError::Refused(StatusCode::CONFLICT, "vault_present", message)
             }
+            MergeError::SecretsPresent => {
+                ServerError::Refused(StatusCode::CONFLICT, "secrets_present", message)
+            }
             MergeError::RoleConflict(_) => {
                 ServerError::Refused(StatusCode::CONFLICT, "role_conflict", message)
             }

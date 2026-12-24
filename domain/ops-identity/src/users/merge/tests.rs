@@ -421,7 +421,18 @@ fn cut_off(operation: &mut MergeUsersOperation, realm: Option<Value>) -> Turn {
     if operation.state != MergeState::RecheckVault {
         return turn;
     }
-    operation.next(vault(Ok(Vec::new())))
+    operation.next(vault(Ok(Vec::new()))).unwrap();
+    no_secrets(operation)
+}
+
+/// Answers the read of the merged account's named secrets with none.
+fn no_secrets(operation: &mut MergeUsersOperation) -> Turn {
+    assert_eq!(operation.state, MergeState::CheckSecrets);
+    operation.next(read(vec![None])).unwrap();
+    operation.next(IoResult::Page {
+        rows: Vec::new(),
+        next: None,
+    })
 }
 
 /// Answers the cutoff only, up to the vault read that follows it.
@@ -475,6 +486,8 @@ fn late_save_refused() {
     let mut operation = staged(checked.vault);
     let unchanged = operation.next(vault(Ok(vec![[1u8; 32]])));
     assert!(matches!(unchanged, Ok(Next::Call(IoCall::Read(_)))));
+    let clean = no_secrets(&mut operation);
+    assert!(matches!(clean, Ok(Next::Call(IoCall::Read(_)))));
     assert_eq!(operation.state, MergeState::ReadDocuments);
 }
 
