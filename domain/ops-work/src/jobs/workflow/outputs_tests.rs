@@ -5,8 +5,10 @@
 use std::collections::HashMap;
 
 use aruna_core::compute::BackendError;
+use aruna_core::effects::JobRecordFrame;
 use aruna_core::keyspaces::REPLICATION_OBLIGATION_KEYSPACE;
 use aruna_core::stream::BackendStream;
+use aruna_core::structs::execution::job::family::{JobFamilyRecord, OutputSet};
 use aruna_core::structs::execution::job::input::{
     InputMode, InputSelection, InputSource, OutputDestination, WORKFLOW_CONTROL_TAG,
     run_area_bucket,
@@ -30,6 +32,7 @@ use super::super::fixtures::{
     EPOCH, child, compute, control, fence, is_child, job, node, realm, record, spec, stops,
 };
 use super::*;
+use crate::tests::records::Family;
 
 const NOW: u64 = 11;
 const PATH: &str = "/out/a.txt";
@@ -297,6 +300,47 @@ fn keeps_many_files() {
         .map(|output| &output.container_path);
     assert!(saved.eq(&files));
     assert_eq!(capture.captured.excess, None);
+}
+
+// Files whose names are too long together for one output record are cut like too many files, so
+// the record of the kept ones can be published.
+#[test]
+fn long_names_cut() {
+    let files: Vec<_> = (0..9_000)
+        .map(|index| format!("/out/{index:05}-{}.txt", "n".repeat(400)))
+        .collect();
+    let capture = folder_capture(&files);
+    let kept = capture.selections.len();
+    let excess = capture.captured.excess.expect("some files are missing");
+    assert_eq!(excess.kind, JobErrorKind::Permanent);
+    assert_eq!(
+        excess.message,
+        format!(
+            "the job has 9000 output files, but the list of results holds at most 4 MiB, so \
+             {kept} are kept: only the first ones in sorted order were saved, the others are missing"
+        )
+    );
+
+    let family = Family::new([1; 32]);
+    let receipt = family.receipt(&family.launch(&family.spec(), family.holder.public(), 0), 1);
+    let published = |count: usize| {
+        let outputs = files[..count].iter().map(|path| OutputObject {
+            node_id: node(),
+            bucket: "out".to_string(),
+            key: format!("a.txt/{}", &path["/out/".len()..]),
+            version_id: version(),
+            execution_id: execution(),
+            container_path: path.clone(),
+            size: u64::MAX,
+            digest: Some("0".repeat(64)),
+        });
+        let mut record = family.output(&receipt);
+        record.outputs = OutputSet::canonical(outputs.collect()).unwrap();
+        let record = JobFamilyRecord::Output(Box::new(record));
+        JobRecordFrame::new(family.sign(&family.target, record))
+    };
+    assert!(published(kept).is_ok());
+    assert!(published(kept + 2).is_err());
 }
 
 // Of a folder with too many files the first ones in sorted order are saved, and the error names

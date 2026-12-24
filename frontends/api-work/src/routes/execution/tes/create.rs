@@ -95,9 +95,10 @@ belong to that group. Basic authentication takes the group from the credential a
   stripped from each match before it is appended to the destination url. Such outputs may share
   one url. A pattern that matches a directory captures every file below it, and a staged input it
   matches is never captured. A `DIRECTORY` output captures every file below its path under its url.
-  A task that leaves more than 10000 output files is not refused here: when its program ends with
-  exit code 0, it keeps the first 10000 in sorted order and then ends as `SYSTEM_ERROR`, and its
-  system log names the real number.
+  A task that leaves more than 10000 output files, or whose list of results exceeds 4 MiB because
+  of long names, is not refused here: when its program ends with exit code 0, it keeps the first
+  ones that fit in sorted order and then ends as `SYSTEM_ERROR`, and its system log names the
+  limit and the real number.
   Within a pattern, brace alternatives such as `*.{bam,bai}` select each listed form and a `**`
   component spans any number of directories, as in Nextflow.
 - An `aruna-engine.org/idempotency-key` tag value that starts with `workflow-task/`, which only a
