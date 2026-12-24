@@ -447,7 +447,7 @@ impl ReadCopyOperation {
     ) -> Self {
         Self {
             buckets: [input.bucket.clone(), dest_bucket.to_string()],
-            read: Some(ReadSourceOperation::new(input, restrictions, token)),
+            read: Some(ReadSourceOperation::new(input, restrictions, token).under(conditions)),
             conditions: conditions.clone(),
         }
     }
@@ -533,7 +533,8 @@ impl Operation for CopyBytesOperation {
                     node_id: input.node_id,
                 };
                 let restrictions = input.source_auth_context.path_restrictions.clone();
-                let read = ReadSourceOperation::new(source, restrictions, self.token.take());
+                let read = ReadSourceOperation::new(source, restrictions, self.token.take())
+                    .under(&self.input.conditions);
                 self.step = BytesStep::Source;
                 Ok(Next::Call(IoCall::child(read)))
             }

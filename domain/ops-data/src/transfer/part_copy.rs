@@ -189,7 +189,8 @@ impl PartCopyOperation {
             node_id: input.node_id,
         };
         let restrictions = input.source_auth_context.path_restrictions.clone();
-        let read = ReadSourceOperation::new(source, restrictions, self.token.take());
+        let read = ReadSourceOperation::new(source, restrictions, self.token.take())
+            .under(&input.conditions);
         self.step = PartCopyStep::Source;
         Ok(Next::Call(IoCall::child(read)))
     }

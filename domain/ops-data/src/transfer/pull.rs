@@ -163,12 +163,15 @@ impl PullThroughOperation {
             .resolved
             .as_ref()
             .map(|resolved| resolved.range.clone());
-        let plan = PullPlan::choose(
-            member.strategy,
-            member.behaviour,
-            self.range.is_some(),
-            member.keeping,
-        );
+        let plan = match self.request.streamed {
+            true => PullPlan::Stream,
+            false => PullPlan::choose(
+                member.strategy,
+                member.behaviour,
+                self.range.is_some(),
+                member.keeping,
+            ),
+        };
         self.holders = member.holders.clone();
         let range = self.range.clone();
         match plan {
