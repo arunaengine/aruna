@@ -22,11 +22,11 @@ use thiserror::Error;
 /// denial.
 pub const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10);
 
-/// Entries the cache retains. A definition is immutable, so eviction only costs
-/// a refetch and never changes what a subject is allowed to do.
+/// Entries up to which the cache keeps hints. An accepted rule is never evicted, because a
+/// refetch would judge its author and its publisher again.
 pub const MAX_CACHE_ENTRIES: usize = 256;
 
-/// Encoded bytes the cache retains across all of its entries.
+/// Encoded bytes of all entries up to which the cache keeps hints.
 pub const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Encoded bytes of one entry. A verified policy stays well below this through
@@ -208,15 +208,14 @@ pub fn lookup(
     }
 }
 
-/// Keys to delete so the scanned rows plus `incoming` stay inside both bounds.
-/// Unusable rows go first, then the oldest, so eviction is deterministic for
-/// any scan order and only ever costs a refetch.
+/// Keys to delete so the scanned rows plus `incoming` stay inside both bounds, or `None` when
+/// accepted rules leave no room. Unusable rows go first, then the oldest hint.
 pub fn plan_eviction(
     rows: &[(Key, Value)],
     incoming: &Key,
     incoming_bytes: usize,
     now_ms: u64,
-) -> Vec<Key> {
+) -> Option<Vec<Key>> {
     let mut entries = 1usize;
     let mut bytes = incoming_bytes;
     let mut candidates = Vec::with_capacity(rows.len());
@@ -227,6 +226,7 @@ pub fn plan_eviction(
         entries += 1;
         bytes += value.len();
         let live = match PolicyCacheEntry::from_bytes(value) {
+            Ok(PolicyCacheEntry::Verified { .. }) => continue,
             Ok(entry) if !entry.expired(now_ms) => Some(entry.stored_at_ms()),
             _ => None,
         };
@@ -244,7 +244,7 @@ pub fn plan_eviction(
         bytes -= size;
         evicted.push(key.clone());
     }
-    evicted
+    (entries <= MAX_CACHE_ENTRIES && bytes <= MAX_CACHE_BYTES).then_some(evicted)
 }
 
 #[cfg(test)]
@@ -366,12 +366,11 @@ mod pure_tests {
 
     #[test]
     fn eviction_drops_oldest() {
-        // An unusable row goes first, then the oldest live row; the incoming key
+        // An unusable row goes first, then the oldest live hint; the incoming key
         // replaces its own row, so it never counts twice.
-        let policy = policy(1, "eu-west");
         let mut rows: Vec<(Key, Value)> = (0..MAX_CACHE_ENTRIES)
             .map(|index| {
-                let entry = PolicyCacheEntry::verified(&document(&policy), 100 + index as u64);
+                let entry = PolicyCacheEntry::unavailable(100 + index as u64);
                 (row_key(index), stored(&entry))
             })
             .collect();
@@ -381,11 +380,12 @@ mod pure_tests {
             stored(&PolicyCacheEntry::unavailable(0)),
         ));
 
-        let evicted = plan_eviction(&rows, &row_key(MAX_CACHE_ENTRIES + 1), 64, 1_000_000);
-        assert_eq!(evicted, vec![expired_key, row_key(0)]);
+        let evicted = plan_eviction(&rows, &row_key(MAX_CACHE_ENTRIES + 1), 64, 10_050);
+        assert_eq!(evicted, Some(vec![expired_key.clone(), row_key(0)]));
 
-        assert!(
-            plan_eviction(&rows, &row_key(0), 64, 1_000_000).len() < evicted.len(),
+        assert_eq!(
+            plan_eviction(&rows, &row_key(0), 64, 10_050),
+            Some(vec![expired_key]),
             "replacing an existing key frees its own slot"
         );
     }
@@ -406,7 +406,7 @@ mod pure_tests {
         );
         assert_eq!(
             evicted,
-            vec![row_key(0)],
+            Some(vec![row_key(0)]),
             "the byte bound must evict even while the entry count fits"
         );
     }

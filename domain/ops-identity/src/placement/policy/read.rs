@@ -1,4 +1,4 @@
-//! Reads one immutable policy document by ref: local row first, then a bounded holder fetch.
+//! Reads one immutable policy document by ref: local row, then the cache, then a holder fetch.
 //! A document failing the hash or the admin authority check is refused, not returned.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
@@ -8,6 +8,7 @@ use aruna_core::document::DocumentTarget;
 use aruna_core::effects::{HolderList, MAX_FETCH_HOLDERS, PolicyFetchEffect};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, NetEvent, PolicyFetchEvent};
+use aruna_core::keyspaces::POLICY_CACHE_KEYSPACE;
 use aruna_core::operation::{Operation, SubOperation, boxed_suboperation};
 use aruna_core::rows::values;
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
@@ -26,6 +27,7 @@ use thiserror::Error;
 
 use aruna_core::placement::{PlacementResolveError, read_holder_sets};
 
+use super::cache::{CacheLookup, cache_key, lookup};
 use crate::forward::fetch::{Answer, Budget, Fetched, HolderFetchOperation, HolderRecord};
 use aruna_core::metadata::protocol::MetadataTransportMessage;
 
@@ -160,8 +162,8 @@ impl Operation for ReadPolicyOperation {
     type Output = (AuthenticPolicy, PolicySource);
     type Error = ReadPolicyError;
 
-    /// The realm view is read with the row: a local hit needs it to verify
-    /// publication authority, and a miss needs it to resolve the holders.
+    /// The realm view is read with the row: a miss needs it to resolve the
+    /// holders and to judge the publication they answer with.
     fn first(&mut self) -> ReadTurn {
         let target = self.target();
         let config = DocumentTarget::RealmConfig {
@@ -174,20 +176,21 @@ impl Operation for ReadPolicyOperation {
             (target.storage_keyspace(), target.storage_key()),
             (config.storage_keyspace(), config.storage_key()),
             (auth.storage_keyspace(), auth.storage_key()),
+            (POLICY_CACHE_KEYSPACE, cache_key(&self.config.policy_ref)),
         ])))
     }
 
     fn next(&mut self, result: IoResult) -> ReadTurn {
         match std::mem::replace(&mut self.state, ReadPolicyState::ReadLocal) {
             ReadPolicyState::ReadLocal => {
-                let [policy_value, config_value, auth_value] = values::<3>(result)?;
+                let [policy_value, config_value, auth_value, cached] = values::<4>(result)?;
                 self.store_realm(config_value, auth_value)?;
                 match policy_value {
                     Some(value) => {
                         let document = PlacementPolicyDocument::from_bytes(&value)?;
                         self.decide(document, PolicySource::Local, Vec::new())
                     }
-                    None => self.plan_fetch(),
+                    None => self.read_cached(cached),
                 }
             }
             ReadPolicyState::Fetch { asked } => match result.event()? {
@@ -293,6 +296,11 @@ impl ReadPolicyOperation {
             Ok(checked) => checked,
             Err(error) => return self.refuse(error, remaining),
         };
+        if source == PolicySource::Local {
+            // Author and publisher were judged when this node accepted the row.
+            document.verify_publication()?;
+            return Ok(Next::Done((AuthenticPolicy { document, policy }, source)));
+        }
         let Some(group_id) = document.policy.owner_group_id else {
             return match self.authenticate(document, policy, None) {
                 Ok(authentic) => Ok(Next::Done((authentic, source))),
@@ -347,7 +355,7 @@ impl ReadPolicyOperation {
         self.emit_fetch(remaining)
     }
 
-    /// Keeps the realm view every publication is verified against. Without it
+    /// Keeps the realm view a fetched publication is judged against. Without it
     /// nothing is authenticated, so the read reports unavailable.
     fn store_realm(
         &mut self,
@@ -367,6 +375,20 @@ impl ReadPolicyOperation {
             auth: RealmAuthorizationDocument::from_bytes(&auth_value)?,
         }));
         Ok(())
+    }
+
+    /// A rule this node accepted before needs no holder. A cached hint does not count here, so
+    /// the lookup needs no time.
+    fn read_cached(&mut self, value: Option<Value>) -> ReadTurn {
+        let (realm_id, policy_ref) = (self.config.realm_id, &self.config.policy_ref);
+        match lookup(value.as_ref(), realm_id, policy_ref, 0) {
+            CacheLookup::Hit { document, policy } => {
+                let (document, policy) = (*document, *policy);
+                let accepted = AuthenticPolicy { document, policy };
+                Ok(Next::Done((accepted, PolicySource::Cached)))
+            }
+            CacheLookup::Negative | CacheLookup::Miss => self.plan_fetch(),
+        }
     }
 
     fn plan_fetch(&mut self) -> ReadTurn {
@@ -519,7 +541,7 @@ mod pure_tests {
     /// fixture mints its own strategy ids.
     fn opened(config: &RealmConfigDocument, policy_row: Option<Value>) -> IoResult {
         let (config_value, auth_value) = realm_view(config, admin_user(realm_id()));
-        IoResult::Values(vec![policy_row, Some(config_value), Some(auth_value)])
+        IoResult::Values(vec![policy_row, Some(config_value), Some(auth_value), None])
     }
 
     /// Starts the read and answers its first batch.
@@ -665,6 +687,24 @@ mod pure_tests {
     }
 
     #[test]
+    fn local_survives_author() {
+        // This holder accepted the row while its author was still administrator.
+        let policy = policy("eu-west");
+        let successor = UserId::local(Ulid::from_bytes([6u8; 16]), realm_id());
+        let mut operation = operation(node(1), policy.policy_ref());
+        let (config_value, auth_value) = realm_view(&config(), successor);
+        let rows = vec![
+            Some(document(&policy)),
+            Some(config_value),
+            Some(auth_value),
+            None,
+        ];
+        let (_, source) =
+            ended(begin(&mut operation, IoResult::Values(rows))).expect("policy resolves");
+        assert_eq!(source, PolicySource::Local);
+    }
+
+    #[test]
     fn rejects_foreign_realm() {
         // A row published for another realm is not this realm's rule, however
         // well it hashes.
@@ -691,6 +731,13 @@ mod pure_tests {
         assert_eq!(
             ended(turn),
             Err(ReadPolicyError::Authority(PolicyAuthorityError::Signature))
+        );
+        let mut local = self::operation(node(1), requested.policy_ref());
+        let stored = opened(&config(), Some(encoded(&forged)));
+        assert_eq!(
+            ended(begin(&mut local, stored)),
+            Err(ReadPolicyError::Authority(PolicyAuthorityError::Signature)),
+            "a stored row still needs its signature"
         );
     }
 
@@ -771,7 +818,12 @@ mod pure_tests {
         let policy = policy("eu-west");
         let mut operation = operation(node(1), policy.policy_ref());
         let (config_value, _) = realm_view(&config(), admin_user(realm_id()));
-        let opened = IoResult::Values(vec![Some(document(&policy)), Some(config_value), None]);
+        let opened = IoResult::Values(vec![
+            Some(document(&policy)),
+            Some(config_value),
+            None,
+            None,
+        ]);
         assert!(matches!(
             ended(begin(&mut operation, opened)),
             Err(ReadPolicyError::Unavailable(_))
