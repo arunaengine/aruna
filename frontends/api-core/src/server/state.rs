@@ -9,6 +9,7 @@ use crate::routes::management_relay::ManagementUrlCache;
 use aruna_core::auth::{ADMIN_CLAIMED_KEY, REALMS_LIST_KEY};
 use aruna_core::credential_encryption::CredentialEncryptionKey;
 use aruna_core::device_wipe::DeviceWipe;
+use aruna_core::egress::EgressPolicy;
 use aruna_core::errors::StorageError;
 use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::id::NodeId;
@@ -115,7 +116,11 @@ impl ServerState {
             .as_ref()
             .map(|net| net.credential_encryption_key())
             .unwrap_or_else(|| CredentialEncryptionKey::derive(&rand::random()));
-        let assistant_client = outbound_client(&node_capabilities, &ExtraRoots::default());
+        let assistant_client = outbound_client(
+            &node_capabilities,
+            &ExtraRoots::default(),
+            &EgressPolicy::strict(),
+        );
         let download_slots = driver_ctx
             .net_handle
             .as_ref()
@@ -157,6 +162,7 @@ impl ServerState {
             },
             assistant: AssistantConnections {
                 proxy_enabled: true,
+                egress: EgressPolicy::strict(),
                 client: assistant_client,
                 chatgpt_refresh_locks: Arc::new(Mutex::new(HashMap::new())),
                 chatgpt_issuer: "https://auth.openai.com".to_string(),
@@ -181,9 +187,26 @@ impl ServerState {
     /// Sets the certificates that the outgoing API clients trust beside the system list and
     /// builds the assistant client again with them. Call before serving.
     pub fn with_extra_roots(mut self, roots: ExtraRoots) -> Self {
-        self.assistant.client = outbound_client(&self.identity.node_capabilities, &roots);
+        self.assistant.client = outbound_client(
+            &self.identity.node_capabilities,
+            &roots,
+            &self.assistant.egress,
+        );
         self.extra_roots = roots;
         self
+    }
+
+    /// Sets the screen of the assistant's outgoing connections on a server node and builds the
+    /// client again with it. Call before serving.
+    pub fn with_egress_policy(mut self, policy: EgressPolicy) -> Self {
+        self.assistant.client =
+            outbound_client(&self.identity.node_capabilities, &self.extra_roots, &policy);
+        self.assistant.egress = policy;
+        self
+    }
+
+    pub fn egress_policy(&self) -> &EgressPolicy {
+        &self.assistant.egress
     }
 
     pub fn extra_roots(&self) -> &ExtraRoots {
@@ -871,6 +894,7 @@ struct Interfaces {
 #[derive(Clone, Debug)]
 struct AssistantConnections {
     proxy_enabled: bool,
+    egress: EgressPolicy,
     // `None` when the platform client cannot be built; the proxy answers 500.
     client: Option<reqwest::Client>,
     // Guarded map of live per-provider refresh locks. The guard protects only

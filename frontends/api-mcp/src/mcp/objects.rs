@@ -223,7 +223,7 @@ impl McpServer {
         self.bucket_info(bucket).await
     }
 
-    async fn object_allowed(
+    pub(super) async fn object_allowed(
         &self,
         auth: &AuthContext,
         (info, bucket, key): (&BucketInfo, &str, &str),
