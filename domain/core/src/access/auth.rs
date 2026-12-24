@@ -39,6 +39,11 @@ pub fn user_cutoff_hash(user_id: &crate::user::id::UserId) -> String {
     credential_hash(format!("aruna user cutoff {user_id}"))
 }
 
+/// Like [`user_cutoff_hash`] for the user's bearer tokens alone: signing out spares S3 keys.
+pub fn session_cutoff_hash(user_id: &crate::user::id::UserId) -> String {
+    credential_hash(format!("aruna session cutoff {user_id}"))
+}
+
 /// Revocation expiry that keeps a user cutoff until every older token and its jobs have expired.
 pub fn user_cutoff_expiry(cutoff: u64) -> u64 {
     cutoff.saturating_add(MAX_TOKEN_LIFETIME + LASTING_GRANT_SECS)

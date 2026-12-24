@@ -327,6 +327,15 @@ fn user_cutoff_latest() {
     assert_eq!(config.user_cutoff(&other, 2_500), None);
     let lapsed = crate::auth::user_cutoff_expiry(2_000) + 1;
     assert_eq!(config.user_cutoff(&user, lapsed), None);
+
+    // Signing out moves the cutoff of the user's bearer tokens alone.
+    assert_eq!(config.session_cutoff(&user, 2_500), Some(2_000));
+    config.revoked_tokens.push(TokenRevocation {
+        token_hash: crate::auth::session_cutoff_hash(&user),
+        expires_at: crate::auth::user_cutoff_expiry(2_200),
+    });
+    assert_eq!(config.session_cutoff(&user, 2_500), Some(2_200));
+    assert_eq!(config.user_cutoff(&user, 2_500), Some(2_000));
 }
 
 #[test]

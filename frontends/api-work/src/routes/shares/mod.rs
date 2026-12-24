@@ -95,7 +95,7 @@ impl From<&ShareTarget> for ShareTargetBody {
                 bucket: bucket.clone(),
                 key: key.clone(),
             },
-            ShareTarget::Dataset { document_id } => Self::Dataset {
+            ShareTarget::Dataset { document_id, .. } => Self::Dataset {
                 dataset_id: document_id.to_string(),
             },
         }
@@ -230,6 +230,8 @@ The caller needs READ on the target, or WRITE for `read_upload` and `upload`.
 - Upload modes need a bucket or folder target.
 - A link to a whole bucket leaves out `.aruna/scripts/`, where the scripts of runs lie, and takes
   no uploads there. A link to a folder or file inside it shows it.
+- A dataset link follows the dataset: visitors see parts that are added later, too. In buckets
+  of other groups than the dataset's it opens only places and content named when it was made.
 - A link to a distributed bucket is served by this node, which reads and writes the keys of
   other members' ranges there; each member checks the creator on its own path.
 - The returned `token` goes into the URL fragment (`/s/<node>#<token>`), never into a path.
@@ -286,7 +288,7 @@ pub async fn create_share(
     };
     // As with a session, a link made before a cutoff that lies ahead would be closed at once.
     let created_at = now.max(links_cutoff(&state, &auth).await?.unwrap_or(0));
-    let link = ShareLink {
+    let mut link = ShareLink {
         id: Ulid::generate(),
         group_id,
         target,
@@ -302,6 +304,7 @@ pub async fn create_share(
         signing_key: rand::random(),
         revoked_at: None,
     };
+    dataset::note_places(&state, &mut link).await?;
     let config = CreateShareConfig {
         auth,
         link,

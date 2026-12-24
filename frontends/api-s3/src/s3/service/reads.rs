@@ -308,6 +308,13 @@ pub(super) async fn get_object_attributes(
     .await
     .map_err(IntoS3Error::into_s3_error)?;
 
+    // A link answers from its recorded target only to a caller who may read the target.
+    if let Some(binding) = result.source_binding.as_ref() {
+        let admitted = req.extensions.get::<AuthContext>();
+        adapter
+            .check_link((&user_access, admitted), &bucket, binding)
+            .await?;
+    }
     // A reference answers from its source observation without opening a source read.
     let remote_info = if result.location.is_none() && result.source_metadata.is_none() {
         Some(

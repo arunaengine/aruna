@@ -6,7 +6,7 @@
 use aruna_core::id::NodeId;
 use aruna_core::repo_layout::root_id;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::storage::data::identity::{DataIdentity, text_values};
+use aruna_core::structs::storage::data::identity::{DataIdentity, ObjectLocation, text_values};
 use aruna_core::structs::storage::data::link::DataLink;
 use aruna_core::structs::storage::global_id::GlobalId;
 use serde_json::Value as JsonValue;
@@ -23,8 +23,9 @@ pub enum FilePlace {
         key: String,
         version_id: Option<Ulid>,
     },
-    /// Only a content hash; the local hash index or a member set's content index names it.
-    Hash([u8; 32]),
+    /// A content hash, and the path and version the entity names beside it. Other bytes there are
+    /// not the file; the local hash index or a member set's content index finds it then.
+    Hash([u8; 32], Option<ObjectLocation>, Option<Ulid>),
     /// A folder or a whole bucket of this node; every key below `prefix` belongs to it.
     Prefix { bucket: String, prefix: String },
     /// A distributed bucket's version by its global id; its set must be one in `sets`.
@@ -185,7 +186,14 @@ pub fn dataset_files(
             if !is_file(kind) {
                 return None;
             }
-            let identity = DataIdentity::read(entity_id, &text_values(entity.get("contentUrl")));
+            // The id decides what the file is: saving moves a path in `contentUrl` to the
+            // version that is there by then.
+            let own = DataIdentity::read(entity_id, &[]);
+            let urls = match own.exact.is_some() || own.global.is_some() {
+                true => Vec::new(),
+                false => text_values(entity.get("contentUrl")),
+            };
+            let identity = DataIdentity::read(entity_id, &urls);
             let version = match identity.global {
                 Some(GlobalId::Version {
                     realm_id: realm,
@@ -194,6 +202,17 @@ pub fn dataset_files(
                 _ => None,
             };
             let place = match (&identity.exact, &identity.location, version, identity.hash) {
+                (exact, path, version, _) if own.hash.is_some() => {
+                    let version = version.or(exact.as_ref().map(|exact| exact.version));
+                    let here = exact.as_ref().filter(|exact| {
+                        exact.realm_id == realm_id && served(exact.node_id, &exact.bucket)
+                    });
+                    let named = here.map(|exact| ObjectLocation {
+                        bucket: exact.bucket.clone(),
+                        key: exact.key.clone(),
+                    });
+                    FilePlace::Hash(own.hash?, path.clone().or(named), version)
+                }
                 (Some(exact), ..) => (exact.realm_id == realm_id
                     && served(exact.node_id, &exact.bucket))
                 .then(|| FilePlace::Object {
@@ -201,13 +220,13 @@ pub fn dataset_files(
                     key: exact.key.clone(),
                     version_id: Some(exact.version),
                 })?,
-                (None, Some(location), ..) => FilePlace::Object {
+                (None, _, Some(version), _) => FilePlace::Version(version),
+                (None, path, None, Some(hash)) => FilePlace::Hash(hash, path.clone(), None),
+                (None, Some(location), None, None) => FilePlace::Object {
                     bucket: location.bucket.clone(),
                     key: location.key.clone(),
                     version_id: None,
                 },
-                (None, None, Some(version), _) => FilePlace::Version(version),
-                (None, None, None, Some(hash)) => FilePlace::Hash(hash),
                 (None, None, None, None) => return None,
             };
             Some(DatasetFile {
@@ -368,6 +387,54 @@ mod tests {
                 .iter()
                 .all(|file| matches!(file.place, FilePlace::Version(_)))
         );
+    }
+
+    // A global version names one version; what stands beside it would follow later writes.
+    #[test]
+    fn version_outranks_path() {
+        let realm = RealmId::from_bytes([1; 32]);
+        let here = iroh::SecretKey::from_bytes(&[2; 32]).public();
+        let version_id = Ulid::from_bytes([4; 16]);
+        let url = |version_id| {
+            let realm_id = realm;
+            GlobalId::Version {
+                realm_id,
+                version_id,
+            }
+            .to_url()
+        };
+        let (global, later) = (url(version_id), url(Ulid::from_bytes([5; 16])));
+        let crate_json = json!({"@graph": [
+            {"@id": "./", "@type": "Dataset", "hasPart": [{"@id": global}]},
+            {"@id": global, "@type": "File", "contentUrl": ["s3://data/a.txt", later]},
+        ]});
+        let files = dataset_files(&crate_json, "https://w3id.org/aruna/x", (realm, here), &[]);
+        let places: Vec<_> = files.into_iter().map(|file| file.place).collect();
+        assert_eq!(places, [FilePlace::Version(version_id)]);
+    }
+
+    // A content hash in the id decides, also beside a version of this or another node.
+    #[test]
+    fn hash_outranks_version() {
+        use aruna_core::structs::storage::data::identity::content_id;
+        let realm = RealmId::from_bytes([1; 32]);
+        let node = |seed| iroh::SecretKey::from_bytes(&[seed; 32]).public();
+        for seed in [2, 3] {
+            let version = Ulid::from_bytes([4; 16]);
+            let exact = VersionedObjectArn::new(realm, node(seed), "data", "a.txt", version);
+            let id = content_id([7; 32]);
+            let crate_json = json!({"@graph": [
+                {"@id": "./", "@type": "Dataset", "hasPart": [{"@id": id}]},
+                {"@id": id, "@type": "File", "contentUrl": exact.unwrap().to_string()},
+            ]});
+            let root = "https://w3id.org/aruna/x";
+            let files = dataset_files(&crate_json, root, (realm, node(2)), &[]);
+            let place = files.first().map(|file| &file.place);
+            assert!(
+                matches!(place, Some(FilePlace::Hash(hash, ..)) if *hash == [7; 32]),
+                "{place:?}"
+            );
+        }
     }
 
     #[test]
