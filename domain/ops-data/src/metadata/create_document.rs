@@ -159,14 +159,14 @@ impl Operation for CreateDocumentOperation {
     type Error = CreateDocumentError;
 
     fn first(&mut self) -> CreateTurn {
-        if self.conflict_recheck {
-            return self.commit();
-        }
         if let CreateDocumentPayload::RoCrate { jsonld } = &self.config.payload {
             profile_path_rule(&self.config.document_path, || crate_is_profile(jsonld))?;
             if self.route_profile_status.is_none() && !submission_profile_tag(jsonld) {
                 self.route_profile_status = Some(not_profiled_status(self.config.document_id));
             }
+        }
+        if self.conflict_recheck {
+            return self.commit();
         }
         let validation = self.graph_validation_effect();
         Ok(Next::Call(IoCall::Effect(Box::new(validation))))

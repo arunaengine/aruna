@@ -788,6 +788,11 @@ fn content_read_late() {
     operation.first().unwrap();
     let unprofiled = Some(not_profiled_status(config.document_id));
     assert_eq!(operation.route_profile_status, unprofiled);
+    // A fresh operation that starts with the rerun after a lost conflict reads it as well.
+    let mut retry = CreateDocumentOperation::new(config);
+    assert_eq!(retry.on_conflict(1), AfterConflict::Rerun);
+    retry.first().unwrap();
+    assert_eq!(retry.route_profile_status, unprofiled);
 }
 
 // The clock is paused only while creates wait, as none of them reaches the storage thread then.
