@@ -525,6 +525,18 @@ fn holds_create_cursor() {
     );
 }
 
+// Also an event that came beside a document that has to wait makes others ready.
+#[test]
+fn deferred_topic_releases() {
+    let mut pass = applying();
+    let outcome = BatchOutcome {
+        cross_topic: BTreeSet::from([dependency()]),
+        took_in: true,
+        ..BatchOutcome::default()
+    };
+    assert_eq!(pass.next(child(outcome)), ready_search());
+}
+
 #[test]
 fn records_new_overflow() {
     let mut pass = applying();
