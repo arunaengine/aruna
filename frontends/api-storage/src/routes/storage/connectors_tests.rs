@@ -371,14 +371,13 @@ fn cursor_round_trips() {
 
 #[test]
 fn list_preserves_reason() {
-    let error = map_list_error(ListStagingError::Staging(
-        aruna_core::errors::StagingSourceError::ListError("not an index".to_string()),
-    ));
-
-    assert!(matches!(
-        error,
-        ServerError::BadGatewayReason(message) if message == "List error: not an index"
-    ));
+    use aruna_core::errors::StagingSourceError::{ListError, NoIndex};
+    for error in [ListError, NoIndex].map(|kind| kind("not an index".to_string())) {
+        assert!(matches!(
+            map_list_error(ListStagingError::Staging(error)),
+            ServerError::BadGatewayReason(message) if message == "List error: not an index"
+        ));
+    }
 }
 
 #[test]

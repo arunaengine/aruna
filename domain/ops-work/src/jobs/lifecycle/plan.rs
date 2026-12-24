@@ -459,6 +459,7 @@ fn plan_request(
         admitted: true,
         resources: spec.resources,
         group_id: spec.group_id,
+        image: spec.payload.image.clone(),
         executor_constraint: spec.payload.executor_constraint.clone(),
         backend: spec.payload.backend.clone(),
         target_node_id: spec.payload.target_node_id,

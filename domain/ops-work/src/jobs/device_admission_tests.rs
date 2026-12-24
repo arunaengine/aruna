@@ -82,6 +82,23 @@ fn refuses_by_rule() {
     );
 }
 
+// Slurm refuses an image without a digest, so such a run goes to the next backend.
+#[test]
+fn slurm_needs_digest() {
+    let docker = offer("b", |_| {});
+    let named = ("a".to_string(), "slurm".to_string());
+    let slurm = ExecutorOffer::new(named, [1; 32], docker.caps().clone());
+    let offers = [slurm, docker];
+    let mut wanted = spec();
+    let taker = |spec: &ExecutionSpec| {
+        let offer = select_offer(&offers, spec).expect("one backend takes the run");
+        offer.name().to_string()
+    };
+    assert_eq!(taker(&wanted), "b");
+    wanted.image = format!("alpine@sha256:{}", "0".repeat(64));
+    assert_eq!(taker(&wanted), "a");
+}
+
 // A session needs a backend with the session channel; the same run without one starts there.
 #[test]
 fn session_needs_channel() {
