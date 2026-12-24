@@ -8,6 +8,7 @@ use aruna_core::document::{
     DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget,
 };
 use aruna_core::events::StorageEvent;
+use aruna_core::id_mint::run_entropy;
 use aruna_core::keyspaces::{
     COMMIT_MESSAGE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
     DOCUMENT_LIFECYCLE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
@@ -888,7 +889,7 @@ fn reuses_node_actor() {
         document_id: record.document_id,
         actor: [5u8; 32],
         counter: 41,
-        last_event_id: Ulid::from_parts(u64::MAX >> 16, 7),
+        last_event_id: Ulid::from_parts((u64::MAX >> 16) - 1, 7),
         rejected: Vec::new(),
     };
     operation.first().unwrap();
@@ -907,6 +908,45 @@ fn reuses_node_actor() {
     let next = operation.actor.clone().expect("actor advanced");
     assert_eq!(next.last_event_id, operation.event_id);
     assert_eq!(next.counter, 42);
+}
+
+// Two holders whose clocks are behind the document change it at once. Each change is an event of
+// its own, so that no log keeps only one of them.
+#[test]
+fn holders_keep_changes() {
+    let holders = [7u8, 8].map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public());
+    let mut record = record(&actor());
+    let newest = Ulid::from_parts(fixed_ms() + 1_000, ENTROPY);
+    (record.establishing_event_id, record.last_event_id) = (newest, newest);
+    record.holder_node_ids.extend(holders);
+    sort_node_ids(&mut record.holder_node_ids);
+    let [one, other] = [(1, holders[0]), (2, holders[1])].map(|(process, node_id)| {
+        let writer = Actor { node_id, ..actor() };
+        let mut operation = UpdateDocumentOperation::new(config(writer, &record, upsert()));
+        operation.stamp(fixed_ms());
+        operation.seed(run_entropy(process, 1));
+        operation.first().unwrap();
+        operation
+            .next(IoResult::Values(vec![encoded(&record)]))
+            .unwrap();
+        operation.next(IoResult::Values(vec![None, None])).unwrap();
+        operation.planned_batch = Some(batch(&record));
+        let mut commit = operation.commit_operation().unwrap();
+        let rows = written(commit_rows(&mut commit, &record, None));
+        update_event(&rows, is_data_upsert).event_id
+    });
+    assert!(one > newest && other > newest);
+    assert_ne!(one, other, "the logs keep one of the changes");
+}
+
+// An id cannot follow the last millisecond that ids can name.
+#[test]
+fn refuses_last_time() {
+    let mut record = record(&actor());
+    record.last_event_id = Ulid::from_parts(u64::MAX >> 16, 1);
+    let mut operation = UpdateDocumentOperation::new(config(actor(), &record, upsert()));
+    let refused = to_plan(&mut operation, &record);
+    assert_eq!(refused, Err(UpdateDocumentError::RawLimit));
 }
 
 fn fixed_ms() -> u64 {

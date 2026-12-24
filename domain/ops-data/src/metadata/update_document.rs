@@ -331,6 +331,19 @@ impl UpdateDocumentOperation {
         self.take_actor(values.next().flatten())
     }
 
+    /// Raises the event id above `last`, as a document's events apply in id order. It keeps the
+    /// random part of this run, so holders with a clock behind `last` never make the same id.
+    fn follow(&mut self, last: Ulid) -> Result<(), UpdateDocumentError> {
+        if self.event_id <= last {
+            let next_ms = last.timestamp_ms() + 1;
+            if next_ms >> Ulid::TIME_BITS != 0 {
+                return Err(UpdateDocumentError::RawLimit);
+            }
+            self.event_id = self.ids.mint(next_ms);
+        }
+        Ok(())
+    }
+
     /// Takes this node's next dot for the document. The event id is raised above the
     /// node's previous one, so materialization applies the actor's dots in order.
     fn take_actor(&mut self, value: Option<Value>) -> UpdateTurn {
@@ -339,21 +352,9 @@ impl UpdateDocumentOperation {
             .map(postcard::from_bytes::<MetadataActor>)
             .transpose()
             .map_err(ConversionError::from)?;
-        // Materialization runs a document's events in id order, so a new event
-        // must sort after every event its plan may depend on.
-        let floor = self
-            .record
-            .as_ref()
-            .map(|record| record.last_event_id)
-            .into_iter()
-            .chain(current.as_ref().map(|current| current.last_event_id))
-            .max();
-        if let Some(floor) = floor
-            && self.event_id <= floor
-        {
-            self.event_id = floor
-                .increment()
-                .map_err(|_| UpdateDocumentError::RawLimit)?;
+        self.follow(self.record()?.last_event_id)?;
+        if let Some(current) = &current {
+            self.follow(current.last_event_id)?;
         }
         self.actor = MetadataActor::next(
             current.as_ref(),
