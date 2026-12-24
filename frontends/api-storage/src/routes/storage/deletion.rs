@@ -713,7 +713,8 @@ pub struct DeleteImpact {
 - Pages follow key and version order; `next` resumes after the last version passed over and
   names only keys the caller may read. `filter` lists only keys that contain its text; the
   totals stay for the whole scope.
-- Keys the caller may not read are neither counted nor listed.
+- Keys the caller may not read are neither counted nor listed. A link whose target the caller may
+  not read is counted, but not listed.
 
 **Limits**
 - 1 to 1000 entries per page. Totals pass over at most 5,000 versions, hidden ones
@@ -818,6 +819,7 @@ pub async fn delete_preview(
         };
         let (page, truncated, next_key, next_version) = scoped_version_page(&scope, page);
         passed += page.len();
+        let hidden = hidden_links(&state, &auth, &page).await?;
         let mut last_seen = None;
         for item in page {
             let (ListVersionsItem::Version {
@@ -826,7 +828,7 @@ pub async fn delete_preview(
             | ListVersionsItem::DeleteMarker {
                 key, version_id, ..
             }) = &item;
-            if readable(key) {
+            if readable(key) && !hidden.contains(version_id) {
                 last_seen = Some((key.clone(), *version_id));
                 if request
                     .filter

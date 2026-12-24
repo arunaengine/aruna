@@ -364,6 +364,26 @@ mod coverage {
         let link_named = named.contains(&"b.txt".to_string());
         let read = (counted, named.len(), link_named);
         assert_eq!(read, ((1, MAX_PREFLIGHT_LIMIT as u64 - 1), 1, false));
+
+        // The preview of the same deletion does not list it either.
+        for (filter, listed) in [("a/open", 1), ("b.txt", 0)] {
+            let request = DeleteImpactRequest {
+                kind: "bucket".to_string(),
+                key: String::new(),
+                limit: None,
+                after: None,
+                filter: Some(filter.to_string()),
+            };
+            let Json(page) = delete_preview(
+                State(node.state.clone()),
+                RealmAuth(node.owner.clone()),
+                axum::extract::Path(BUCKET.to_string()),
+                JsonBody(request),
+            )
+            .await
+            .unwrap();
+            assert_eq!(page.items.len(), listed, "{filter}");
+        }
     }
 
     /// An ordinary bucket's references are not evaluated; a distributed bucket asks the set's
