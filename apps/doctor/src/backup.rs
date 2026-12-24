@@ -684,7 +684,7 @@ mod tests {
     /// The node info that `main` published last.
     fn published_info(main: &Database) -> NodeInfoDocument {
         let outbox = main.keyspace(SYNC_OUTBOX_KEYSPACE, KeyspaceOptions::default());
-        let last = main.snapshot().iter(&outbox.unwrap()).last().unwrap();
+        let last = main.snapshot().iter(outbox.unwrap()).last().unwrap();
         let record: DocumentOutboxRecord = postcard::from_bytes(&last.value().unwrap()).unwrap();
         match record.event {
             DocumentOutboxEvent::Upsert { bytes, .. } => NodeInfoDocument::from_bytes(&bytes),
