@@ -107,17 +107,20 @@ impl AdminDocumentState {
     /// order of their numbers, so the order of the states does not matter.
     pub(super) fn join_views(&mut self, states: &[Self]) {
         let mut found = BTreeMap::new();
-        for state in states {
-            let dot = (state.user_subject_ids.get(VIEW_PATH)).map(|version| version.dot);
-            let (Some(view), Some(dot)) = (state.distribution_view(), dot) else {
-                continue;
-            };
+        let views = states.iter().filter_map(|state| {
+            let version = state.user_subject_ids.get(VIEW_PATH)?;
+            Some((state.distribution_view()?, version.dot))
+        });
+        // A contradiction that one node recorded stays, whatever number the others have reached.
+        let kept = views.clone().filter(|(view, _)| view.conflicted());
+        let mut joined: Option<(DistributionView, AdminDocumentDot)> =
+            kept.min_by_key(|(_, dot)| *dot);
+        for (view, dot) in views {
             for signed in std::iter::once(view.head).chain(view.conflict) {
                 let key = (signed.snapshot.number, signed.snapshot.digest());
                 found.entry(key).or_insert((signed, dot));
             }
         }
-        let mut joined: Option<(DistributionView, AdminDocumentDot)> = None;
         for (signed, dot) in found.into_values() {
             let view = joined.as_ref().map(|(view, _)| view);
             if let Ok(Installed::Changed(view)) = install(view, signed) {

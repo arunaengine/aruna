@@ -126,6 +126,15 @@ fn joined_views_agree() {
     let other = state(&settings(&first, false));
     let joined = super::joined::joined(&[&states[1], &other, &states[0]]);
     assert!(joined.distribution_view().unwrap().conflicted());
+
+    // One node noted the contradiction two revisions later, so its own two do not show it.
+    let event = |seed, snapshot: &DistributionSnapshot| published(seed, 1, snapshot.clone(), 1);
+    let (one, two) = (event(2, &second), event(3, &settings(&first, false)));
+    let mut noted = state(&settings(&third, true));
+    noted.keep_equivocation(&one, &two).unwrap();
+    let joined = super::joined::joined(&[&states[0], &noted]);
+    assert_eq!(joined.distribution_view(), noted.distribution_view());
+    assert!(joined.distribution_view().unwrap().conflicted());
 }
 
 #[test]
