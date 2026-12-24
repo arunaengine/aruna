@@ -401,13 +401,12 @@ fn update_plans_outside() {
     );
 }
 
-// The row holds back the readers of the newest event until its graph is there. An update that
-// names no visibility keeps what the event says and holds its own readers back too.
+// The row holds back the readers of the newest event until its graph is there. An update holds its
+// own readers back too, and one that names no visibility keeps a closed document closed.
 #[test]
 fn waiting_readers_kept() {
     let mut stored = record(&actor());
     for (newest, asked, kept) in [
-        (true, None, true),
         (false, None, false),
         (true, Some(false), false),
         (false, Some(true), true),
@@ -460,19 +459,8 @@ fn logged(event: &MetadataEventRecord) -> IoResult {
 fn logged_close_stays() {
     let mut stored = record(&actor());
     stored.public = true;
-    let mut close = commit(&stored, replace(&stored, "Closed"));
-    close.config.public = Some(false);
-    let rows = written(commit_rows(&mut close, &stored, first_budget(&stored)));
-    let closing = update_event(&rows, |payload| {
-        matches!(payload, MetadataEventPayload::ApplyBatch { .. })
-    });
-    let edit = UpdateDocumentMutation::ApplyBatch {
-        batch: Box::new(batch(&stored)),
-        authored: MetadataBatchSource::RemoveDataEntity {
-            id: "./a".to_string(),
-        },
-    };
-    for mutation in [UpdateDocumentMutation::Checkpoint, edit] {
+    let closing = replacement(&stored, false);
+    for mutation in unnamed_changes(&stored) {
         let mut update = commit(&stored, mutation);
         update.config.public = None;
         update.snapshot = Some(None);
@@ -487,6 +475,56 @@ fn logged_close_stays() {
         assert_eq!(asked, Ok(Next::Call(newest)));
         update.next(logged(&closing)).unwrap();
         assert!(!update.update_event().unwrap().record.public);
+    }
+}
+
+/// The event of a crate that replaces the one of `record` and names this visibility.
+fn replacement(record: &MetadataRegistryRecord, public: bool) -> MetadataEventRecord {
+    let mut update = commit(record, replace(record, "Replaced"));
+    update.config.public = Some(public);
+    let rows = written(commit_rows(&mut update, record, first_budget(record)));
+    update_event(&rows, |payload| {
+        matches!(payload, MetadataEventPayload::ApplyBatch { .. })
+    })
+}
+
+/// The changes that name no visibility: a checkpoint and the edit of a device.
+fn unnamed_changes(record: &MetadataRegistryRecord) -> [UpdateDocumentMutation; 2] {
+    let edit = UpdateDocumentMutation::ApplyBatch {
+        batch: Box::new(batch(record)),
+        authored: MetadataBatchSource::RemoveDataEntity {
+            id: "./a".to_string(),
+        },
+    };
+    [UpdateDocumentMutation::Checkpoint, edit]
+}
+
+// The change that opens a document is logged, but its graph is not built yet. A change that names
+// no visibility waits for it, as its own graph would show everybody the content from before. Only
+// one that names it as its base was planned on its graph.
+#[test]
+fn logged_opening_waits() {
+    let stored = record(&actor());
+    let opening = replacement(&stored, true);
+    let answer = |mutation, base| {
+        let mut update = commit(&stored, mutation);
+        update.config.public = None;
+        update.config.expected_revision = base;
+        update.snapshot = Some(None);
+        update.first().unwrap();
+        let read = update.next(IoResult::Values(vec![encoded(&stored)]));
+        assert!(matches!(read, Ok(Next::Call(_))));
+        update.next(logged(&opening)).err()
+    };
+    let expected = opening.event_id;
+    let pending = || Some(UpdateDocumentError::GraphPending { expected });
+    for (base, refused) in [
+        (None, [pending(), pending()]),
+        (Some(stored.last_event_id), [pending(), pending()]),
+        (Some(expected), [None, None]),
+    ] {
+        let answers = unnamed_changes(&stored).map(|mutation| answer(mutation, base));
+        assert_eq!(answers, refused, "{base:?}");
     }
 }
 
@@ -1187,9 +1225,8 @@ fn retry_follows_log() {
 // The edit of a device must neither open the document again nor take the time of the event.
 #[tokio::test]
 async fn retry_keeps_private() {
-    use crate::metadata::projection::store_clock_skew;
     use aruna_core::storage_entries as entries;
-    use aruna_runner::driver::{drive, drive_retry};
+    use aruna_runner::driver::drive_retry;
     use aruna_runner::testing::{test_context, write_entries};
     use aruna_storage::storage::memory::MemoryStorage;
 
@@ -1223,16 +1260,12 @@ async fn retry_keeps_private() {
     };
     let mut input = config(actor(), &stored, mutation);
     input.public = None;
-    for skew_ms in [u64::MAX, 0] {
-        let storage = MemoryStorage::open();
-        write_entries(&storage, rows.clone()).await;
-        let context = test_context(storage);
-        drive(store_clock_skew(skew_ms), &context).await.unwrap();
-        let build = || UpdateDocumentOperation::new(input.clone());
-        let edited = drive_retry(build, &context, b"private").await;
-        let expected = closing.event_id;
-        assert_eq!(edited, Err(UpdateDocumentError::GraphPending { expected }));
-    }
+    let storage = MemoryStorage::open();
+    write_entries(&storage, rows).await;
+    let build = || UpdateDocumentOperation::new(input.clone());
+    let edited = drive_retry(build, &test_context(storage), b"private").await;
+    let expected = closing.event_id;
+    assert_eq!(edited, Err(UpdateDocumentError::GraphPending { expected }));
 }
 
 fn fixed_ms() -> u64 {

@@ -966,7 +966,19 @@ impl UpdateCommitOperation {
             .map_err(ConversionError::from)?;
         let stored = (self.stored.as_ref()).ok_or(UpdateDocumentError::DocumentNotFound)?;
         let known = newest.filter(|event| event.record.freshness() >= stored.freshness());
-        self.open_window(known.map_or(stored.public, |event| event.record.public))
+        let public = known
+            .as_ref()
+            .map_or(stored.public, |event| event.record.public);
+        let base = self.config.expected_revision;
+        // Until the change that opens the document is built, the graph shows the content before it.
+        // Only a change that names it as its base was planned on its graph.
+        let opening =
+            known.filter(|event| public && !stored.public && base != Some(event.event_id));
+        if let Some(opening) = opening {
+            let expected = opening.event_id;
+            return Err(UpdateDocumentError::GraphPending { expected });
+        }
+        self.open_window(public)
     }
 
     /// Prepares the event and reads the checkpoint that opens the document's history window.

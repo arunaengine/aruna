@@ -35,6 +35,8 @@ pub struct CheckpointOperation {
     /// This node's place among the origins and their share of the window, once read.
     origin: Option<(NodeId, usize)>,
     updating: bool,
+    /// Whether the checkpoint names the change of this build as its base.
+    based: bool,
 }
 
 type CheckpointTurn = Result<Next<()>, CheckpointError>;
@@ -46,6 +48,7 @@ impl CheckpointOperation {
             record,
             origin: None,
             updating: false,
+            based: false,
         }
     }
 
@@ -72,7 +75,7 @@ impl CheckpointOperation {
             document_id: self.record.document_id,
             public: None,
             mutation: UpdateDocumentMutation::Checkpoint,
-            expected_revision: None,
+            expected_revision: self.based.then_some(self.record.last_event_id),
         });
         self.updating = true;
         Ok(Next::Call(IoCall::child(UpdateEntryOperation::new(
@@ -105,7 +108,17 @@ impl Operation for CheckpointOperation {
         if !self.updating {
             return self.window_read(result);
         }
-        result.child::<MetadataRegistryRecord, UpdateDocumentError>()??;
+        let updated = result.child::<MetadataRegistryRecord, UpdateDocumentError>()?;
+        let pending = UpdateDocumentError::GraphPending {
+            expected: self.record.last_event_id,
+        };
+        // This build has just put the change that opens the document into the graph, so the
+        // checkpoint can name it as its base.
+        if !self.based && updated.as_ref() == Err(&pending) {
+            (self.based, self.updating) = (true, false);
+            return self.first();
+        }
+        updated?;
         Ok(Next::Done(()))
     }
 }
@@ -168,6 +181,36 @@ mod call_tests {
             vec![node(1)],
         ))));
         assert_eq!(checkpoint.next(done), Ok(Next::Done(())));
+    }
+
+    // The build of a change that opens the document checks the window before anybody new may read
+    // it. The checkpoint is tried once more on this change, and not on another one.
+    #[test]
+    fn opening_names_base() {
+        let refused = |expected| {
+            let pending = UpdateDocumentError::GraphPending { expected };
+            IoResult::Child(ChildOutcome::new(Err::<MetadataRegistryRecord, _>(pending)))
+        };
+        let failed = |expected| {
+            let pending = UpdateDocumentError::GraphPending { expected };
+            Err(CheckpointError::Update(pending))
+        };
+        let built = record(vec![node(1)]).last_event_id;
+        let newer = built.increment().unwrap();
+        let full = || used(u64::from(EVENT_LIMIT), 0);
+        let updating = || {
+            let mut checkpoint = CheckpointOperation::new(Some(node(1)), record(vec![node(1)]));
+            checkpoint.first().unwrap();
+            checkpoint.next(full()).unwrap();
+            checkpoint
+        };
+        assert_eq!(updating().next(refused(newer)), failed(newer));
+        let mut checkpoint = updating();
+        let window = checkpoint.next(refused(built));
+        assert!(matches!(window, Ok(Next::Call(IoCall::Child(_)))));
+        let again = checkpoint.next(full());
+        assert!(matches!(again, Ok(Next::Call(IoCall::Child(_)))));
+        assert_eq!(checkpoint.next(refused(built)), failed(built));
     }
 
     // Its update child holds the document; a hold here too would wait on itself forever.

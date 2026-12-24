@@ -20,8 +20,8 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MetadataEffect, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
-    MetadataQueryResults,
+    EVENT_LIMIT, GraphLifecycleRecord, MetadataEffect, MetadataEvent, MetadataEventPayload,
+    MetadataEventRecord, MetadataQueryResults, RAW_BYTES_LIMIT,
 };
 use aruna_core::operation::Operation;
 use aruna_core::placement::resolver::{
@@ -39,6 +39,7 @@ use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNo
 use aruna_core::structs::placement::record::{NodePlacementEntry, PlacementRef};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::StructuredId;
+use aruna_ops_data::metadata::checkpoint_window::{CheckpointWindowOperation, due};
 use aruna_ops_data::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentError, CreateDocumentOperation, mint_local_document,
 };
@@ -502,6 +503,52 @@ async fn readers_follow_content() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// A change that opens a document may fill the history. Its build makes room for the next change,
+// and everybody reads the new crate, and nothing before it, once that checkpoint is built too.
+#[tokio::test]
+async fn opening_checks_window() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/opening-window").await?;
+    seed_group(&test, record.group_id).await?;
+    // The log holds each text twice, in the crate and in its graph changes.
+    let text = |letter: &str, parts: u64| letter.repeat((RAW_BYTES_LIMIT / 64 * parts) as usize);
+    let window_due = async || {
+        let window = CheckpointWindowOperation::new(record.document_id);
+        let share = (u64::from(EVENT_LIMIT - 1), RAW_BYTES_LIMIT);
+        drive(window, context)
+            .await
+            .map(|used| due(used, share, true))
+    };
+    replace_crate(&test, &record, (false, &text("a", 8))).await?;
+    process_materialization_batch(context).await?;
+    assert!(!window_due().await?);
+    replace_crate(&test, &record, (true, &text("b", 10))).await?;
+    assert!(window_due().await?, "the opening fills the window");
+
+    process_materialization_batch(context).await?;
+    let events = read_create_events(&test, record.document_id).await?;
+    let kinds = events
+        .iter()
+        .map(|event| event.payload.materialization_kind());
+    let kinds: Vec<_> = kinds.collect();
+    assert_eq!(
+        kinds,
+        ["scaffold", "apply_batch", "apply_batch", "checkpoint"]
+    );
+    let early = open_names(&test).await?;
+    assert!(early.is_empty(), "{} names shown too early", early.len());
+
+    // A node that starts now reads its log again.
+    replay_event_log(context).await?;
+    process_materialization_batch(context).await?;
+    let shown = open_names(&test).await?;
+    let opened = format!("\"{}\"", text("b", 10));
+    assert!(shown == [opened], "{} names", shown.len());
+    replace_crate(&test, &record, (false, &text("c", 15))).await?;
+    Ok(())
+}
+
 // The list of documents in memory may be older than the change that closed one of them. A query
 // then does not show the crate that came with that change.
 #[tokio::test]
@@ -566,6 +613,7 @@ async fn handed_over_hidden() -> Result<(), Box<dyn std::error::Error>> {
 
     let graph = context.graph_handle.as_ref().ok_or("a graph store")?;
     assert!(graph.contains_graph(graph_iri).await?);
+    graph.flush_search_updates().await?;
     let names = open_names(&test).await?;
     let (stranger, asked) = ((test.actor.realm_id, None), ("Crate".to_string(), 5));
     let search = LocalSearchOperation::new(stranger, (None, None), asked, None);
