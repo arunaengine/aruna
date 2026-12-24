@@ -9,9 +9,10 @@ use aruna_core::events::StorageEvent;
 use aruna_core::handle::Handle;
 use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload, MetadataLifecycleRecord};
 use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW};
+use aruna_core::shard_records::leave_records;
 use aruna_core::storage_entries::{
-    commit_message_entry, create_event_entry, pending_projection_key, registry_index_entries,
-    shard_revision_read, shard_revision_value,
+    commit_message_entry, create_event_entry, lifecycle_revision_change, pending_projection_key,
+    registry_index_entries, shard_revision_entry, shard_revision_read, shard_revision_value,
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::persistent_id::PersistentIdRevision;
@@ -1811,6 +1812,56 @@ async fn mint_preserves_update() {
     let row = read_value(&storage, space, key.to_vec()).await.unwrap();
     let revision = shard_revision_value(space, &row).unwrap();
     assert_eq!(revision.event_id, update.event_id);
+}
+
+// The node leaves a shard, which keeps the manifest, and starts again while the shard is away. The
+// replay of its create publishes it once more, but the manifest still names a peer's newer change.
+#[tokio::test]
+async fn replay_keeps_manifest() {
+    let storage = MemoryStorage::open();
+    let context = test_context(storage.clone());
+    let event = create_event();
+    let live = realm_config(event.record.realm_id, &[node(1), node(2), node(3)]);
+    store_realm_config(&storage, &live).await;
+    let create = stamped(event, &live);
+    let local = Some(create.node_id);
+    write_entries(&storage, vec![create_event_entry(&create).unwrap()]).await;
+    project_create_event(&context, create.clone(), local)
+        .await
+        .unwrap();
+
+    let mut newer = create.clone();
+    newer.event_id = Ulid::from_parts(create.event_id.timestamp_ms() + 1, 7);
+    newer.record.updated_at_ms += 1;
+    newer.node_id = node(3);
+    let placement = create.record.placement;
+    let change = MetadataLifecycleRecord::for_event(newer.clone(), None);
+    let change = lifecycle_revision_change(&change, newer.node_id, placement);
+    let target = DocumentTarget::MetadataDocumentLifecycle {
+        document_id: create.record.document_id,
+    };
+    let revision = shard_revision_entry(&target, &change).unwrap();
+    write_entries(&storage, vec![revision]).await;
+
+    let key = metadata_document_key(create.record.document_id).to_vec();
+    let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+    let record: MetadataRegistryRecord = decode(&row.clone().unwrap()).unwrap();
+    let config = (NODE_STATE_KEYSPACE, Key::default(), None);
+    let left = leave_records(config, &[(record, row.unwrap())]);
+    let deleted = storage.send_storage_effect(StorageEffect::BatchDelete {
+        deletes: left.deletes,
+        txn_id: None,
+    });
+    deleted.await;
+    write_entries(&storage, left.writes).await;
+
+    let replayed = drive(ReplayPageOperation::new(None, local), &context).await;
+    assert_eq!(replayed.unwrap().0, 1);
+    assert!(!outbox_rows(&storage).await.is_empty());
+    let (space, key) = shard_revision_read(&target, &placement);
+    let row = read_value(&storage, space, key.to_vec()).await.unwrap();
+    let revision = shard_revision_value(space, &row).unwrap();
+    assert_eq!(revision.event_id, newer.event_id);
 }
 
 // Two holders change a document at the same time, and the older change arrives last. It names
