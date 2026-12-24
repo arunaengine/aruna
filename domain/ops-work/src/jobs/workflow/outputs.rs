@@ -172,6 +172,7 @@ impl Operation for CaptureOutputsOperation {
             CaptureStep::Control(output, name) => self.control_opened(result, output, name),
             CaptureStep::Collect(output, name) => self.control_read(result, output, name),
             CaptureStep::Resolve(output) => self.wildcard_listed(result, output),
+            CaptureStep::Unkept => opened_output(result).and_then(|_| self.check_unkept()),
             CaptureStep::Hint(bucket) => self.hint_read(result, bucket),
             CaptureStep::Reserve => self.commits_reserved(result),
             CaptureStep::Run => self.run_read(result),
@@ -314,6 +315,13 @@ impl CaptureOutputsOperation {
             };
             selections.sort_by_cached_key(rank);
             selections.truncate(MAX_EXECUTION_OUTPUTS);
+            // The listed files exist, but a declared one may be missing.
+            let mut declared = self.scope.spec.file_outputs.clone();
+            declared.retain(|output| {
+                let path = &output.container_path;
+                !has_wildcard(path) && !selections.iter().any(|kept| kept.container_path == *path)
+            });
+            self.declared = declared.into();
             self.captured.excess = Some(JobError::permanent(format!(
                 "the job has {found} output files, but at most {MAX_EXECUTION_OUTPUTS} are kept: \
                  only the first ones in sorted order were saved, the others are missing"
@@ -330,7 +338,20 @@ impl CaptureOutputsOperation {
             .map(|(_, bucket, _)| bucket.clone())
             .collect();
         self.buckets = local.into_iter().collect();
-        self.next_hint()
+        self.check_unkept()
+    }
+
+    /// Opens the next declared result that is not kept, so a missing one still fails the job.
+    fn check_unkept(&mut self) -> CaptureNext {
+        let Some(output) = self.declared.pop_front() else {
+            return self.next_hint();
+        };
+        let request = ComputeRequest::FetchOutput {
+            path: output.container_path,
+            until_stop: self.scope.until_stop,
+        };
+        let call = attempt_call(&self.scope.backend, &self.scope.fence, request);
+        self.call(CaptureStep::Unkept, call)
     }
 
     /// Reads the set hint of the next local destination bucket. A remote destination has no
@@ -532,6 +553,8 @@ enum CaptureStep {
     Control(OutputSelection, &'static str),
     Collect(OutputSelection, &'static str),
     Resolve(OutputSelection),
+    /// A declared result behind the kept ones is opened, but not saved.
+    Unkept,
     Hint(String),
     Reserve,
     /// The run record of a pinned workflow child names its creator's restrictions.
@@ -847,11 +870,7 @@ impl PutOutputOperation {
     }
 
     fn output_fetched(&mut self, result: IoResult) -> PutNext {
-        let body = match compute_answer(result)? {
-            ComputeAnswer::Output(body) => body.map_err(|error| output_read_error(&error))?,
-            ComputeAnswer::Stopped => return Err(capture_cancelled()),
-            _ => return Err(no_backend()),
-        };
+        let body = opened_output(result)?;
         self.size = body.size;
         self.failure = body.failure.clone();
         self.body = Some(body);
@@ -981,6 +1000,14 @@ fn manifest_paths(manifest: &[u8], work: &str) -> HashSet<PathBuf> {
         .filter(|(_, path)| !path.starts_with('/'))
         .filter_map(|(_, path)| normalize_container_path(&format!("{work}/{path}")).ok())
         .collect()
+}
+
+fn opened_output(result: IoResult) -> Result<OutputBody, JobError> {
+    match compute_answer(result)? {
+        ComputeAnswer::Output(body) => body.map_err(|error| output_read_error(&error)),
+        ComputeAnswer::Stopped => Err(capture_cancelled()),
+        _ => Err(no_backend()),
+    }
 }
 
 fn no_backend() -> JobError {

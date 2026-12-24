@@ -307,6 +307,52 @@ fn captures_large_folder() {
     assert!(excess.message.contains("1029 output files"), "{excess:?}");
 }
 
+// A declared file that is not kept is opened before the number is told: a missing one fails the
+// job like any missing result, and only one that exists counts.
+#[test]
+fn cut_result_opened() {
+    let mut folder = output("/out/**", node());
+    folder.path_prefix = Some("/out".to_string());
+    let mut spec = spec_with(folder);
+    for name in ["a", "z"] {
+        let mut declared = output(&format!("/{name}/summary.txt"), node());
+        declared.destination = OutputDestination::S3 {
+            bucket: "out".to_string(),
+            key: format!("{name}.txt"),
+        };
+        spec.file_outputs.push(declared);
+    }
+    let opened = |answer| {
+        let mut capture = CaptureOutputsOperation::new(scope_of(spec.clone(), false));
+        capture.first().unwrap();
+        let files = (0..MAX_EXECUTION_OUTPUTS).map(|index| format!("/out/{index:05}.txt"));
+        let next = capture.next(compute(ComputeAnswer::Outputs(Ok(files.collect()))));
+        let request = ComputeRequest::FetchOutput {
+            path: "/z/summary.txt".to_string(),
+            until_stop: false,
+        };
+        let open = attempt_call("docker", &fence(), request);
+        assert_eq!(next, Ok(Next::Call(open)));
+        let next = capture.next(compute(ComputeAnswer::Output(answer)));
+        (capture, next)
+    };
+    let missing = "output path `/z/summary.txt` does not exist".to_string();
+    let missing = BackendError::InvalidSpec(missing);
+    let (_, failed) = opened(Err(missing.clone()));
+    assert_eq!(failed, Err(output_read_error(&missing)));
+
+    let body = OutputBody {
+        size: 3,
+        bytes: BackendStream::empty(),
+        failure: OutputFailure::default(),
+    };
+    let (capture, next) = opened(Ok(body));
+    let read = GetBucketOperation::new("out".to_string());
+    assert_eq!(next, Ok(Next::Call(IoCall::child(read))));
+    let excess = capture.captured.excess.expect("some files are missing");
+    assert!(excess.message.contains("1026 output files"), "{excess:?}");
+}
+
 /// The capture of a step whose control folder holds the files `control`, and its turn after that
 /// folder was listed.
 fn step_capture(control: &[&str]) -> (CaptureOutputsOperation, CaptureNext) {
