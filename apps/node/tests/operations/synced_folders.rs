@@ -10,6 +10,7 @@ use std::time::SystemTime;
 
 use crate::convergence::wait_for_convergence;
 use aruna::tasks::incoming::folder_pass::{reconcile_folder, reconcile_folders};
+use aruna_api::routes::device::dto::{EntryStateName, entry_view};
 use aruna_clock::testing::poll_until;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::effects::StorageEffect;
@@ -1172,11 +1173,16 @@ async fn conflicting_edits(
         "a local edit always becomes the next realm version"
     );
 
+    // The portal sends back what it is shown, here after the owner's own edit is confirmed.
+    let base = entry_of(&device.context, folder.folder_id, "paper.txt").await?;
     let local = base.local.clone().ok_or("the entry names its local side")?;
+    let shown = entry_view("paper.txt".to_string(), base);
+    assert_eq!(shown.state, EntryStateName::Conflict);
+    let version = shown.remote.and_then(|side| side.version_id);
     let expected = ExpectedEntry {
-        fingerprint: local.fingerprint.clone().ok_or("a local fingerprint")?,
+        fingerprint: local.fingerprint.ok_or("a local fingerprint")?,
         blake3: local.blake3.ok_or("a local hash")?,
-        remote_version: None,
+        remote_version: version.map(|version| version.parse()).transpose()?,
     };
     let action = ApplyActionInput {
         folder_id: folder.folder_id,
