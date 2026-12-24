@@ -77,9 +77,9 @@ pub struct DocumentSyncService {
     /// The oplog op each local publish became, so a repeated publish appends nothing.
     published: Keyspace,
     publish_locks: Arc<Vec<Mutex<()>>>,
-    /// For each topic with more than one page left, the cursor its last page began at and how far
-    /// it was read since. A cursor that stays belongs to a page with an event that waits.
-    read_ahead: Arc<Mutex<BTreeMap<::irokle::TopicId, (Value, ::irokle::ActorClock)>>>,
+    /// For each topic with more than one page left, the cursor its last page began at, how far it
+    /// was read since and whether to its end. A cursor stays while an event of its page waits.
+    read_ahead: Arc<Mutex<BTreeMap<::irokle::TopicId, (Value, ::irokle::ActorClock, bool)>>>,
     delivery: Arc<undelivered::DeliveryWatch>,
     persist_policy: FjallPersistPolicy,
     pub(crate) storage: Arc<dyn StoragePort>,

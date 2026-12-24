@@ -769,3 +769,40 @@ async fn waiting_page_progresses() {
         service.shutdown().await;
     }
 }
+
+// The create of an update on the second page comes with the third one, and the first page waits for
+// good. The maintenance starts the scan again, which then finds the update.
+#[tokio::test]
+async fn retries_middle_page() {
+    let topic = packed_topic(SHARDS[0]);
+    let sender = packed_node(91, &[node(92)]).await.0;
+    let (service, storage) = packed_node(92, &[node(91)]).await;
+    sender.ensure_sync_topics(&[topic], Vec::new()).unwrap();
+    let create = created(SHARDS[0], 1);
+    let update = updated(&create, 1);
+    let waiting = updated(&created(SHARDS[0], 2), 1);
+    for (page, first) in (1..).zip([&waiting, &update, &create]) {
+        let others = (1..=512).map(|number| created(SHARDS[0], page * 1_000 + number));
+        let records = std::iter::once(first.clone()).chain(others);
+        let payloads = records.map(|record| payload(&lifecycle_event(&record)));
+        append_pack(&sender, topic, payloads.collect());
+    }
+    exchange(&sender, &service, &[topic], || false);
+    sender.shutdown().await;
+    for restarted in [false, true] {
+        let mut left = vec![topic];
+        for pass in 0..5 {
+            // A scan that has not reached the end yet goes on.
+            if pass < 3 {
+                service.restart_scans();
+            }
+            left = service.reconcile_document_topics(left).await.unwrap().left;
+        }
+        assert!(left.is_empty(), "the passes end");
+        assert!(row_of(&storage, &logged(&create)).await.is_some());
+        let applied = row_of(&storage, &logged(&update)).await.is_some();
+        assert_eq!(applied, restarted, "the update on the second page");
+        assert!(!cursor_advanced(&service, topic).await);
+    }
+    service.shutdown().await;
+}

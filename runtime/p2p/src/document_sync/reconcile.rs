@@ -253,21 +253,27 @@ impl DocumentSyncService {
         page: &mut DocumentEventBatch,
     ) -> Result<()> {
         let mut topics = self.read_ahead.lock();
-        let read = topics.remove(&topic_id).filter(|(from, _)| from == start);
-        let mut end = page.cursor.clone();
-        if let Some((_, ahead)) = read {
+        let read = topics.remove(&topic_id).filter(|(from, ..)| from == start);
+        let (mut end, mut ended) = (page.cursor.clone(), false);
+        if let Some((_, ahead, before)) = read {
             let next = self.document_event_batch(topic_id, &ahead, FRAME_LEN_LIMIT)?;
             // The page was applied before, so what still waits in it comes after what it waits for.
             page.events.splice(0..0, next.events);
             page.rejections.extend(next.rejections);
             // One more pass moves a cursor that this page let go, or reads nothing new and ends.
             page.more = next.cursor != ahead;
-            end = next.cursor;
+            (end, ended) = (next.cursor, before || !next.more);
         } else if !page.more {
             return Ok(());
         }
-        topics.insert(topic_id, (start.clone(), end));
+        topics.insert(topic_id, (start.clone(), end, ended));
         Ok(())
+    }
+
+    /// Lets each topic that was read to its end behind a waiting page be read again. An event of a
+    /// later page may wait too, and what it waits for came after it was read.
+    pub fn restart_scans(&self) {
+        (self.read_ahead.lock()).retain(|_, (_, _, ended)| !*ended);
     }
 
     /// Counts one durably stored Git record for the readers of its document.
