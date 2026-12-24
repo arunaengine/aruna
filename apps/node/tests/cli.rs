@@ -291,6 +291,11 @@ async fn share_names_portal() -> TestResult<()> {
         cli(&config, &[&login[..], &own].concat()).await?;
         let page = share_page(&config, "cli-share").await?;
         assert!(page.starts_with("https://www.example.org/s/"), "{page}");
+        // A website given at login counts also when it is the address of the API.
+        let own = ["--website", &seed.base_url];
+        cli(&config, &[&login[..], &own].concat()).await?;
+        let page = share_page(&config, "cli-share").await?;
+        assert!(page.starts_with(&format!("{}/s/", seed.base_url)), "{page}");
         Ok(())
     }
     .await;

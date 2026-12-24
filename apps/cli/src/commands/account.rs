@@ -103,6 +103,7 @@ pub async fn login(context: &mut Context<'_>, args: LoginArgs) -> Result<(), Cli
         }
         return Err(error);
     }
+    let website_given = args.website.is_some();
     let website = match args.website {
         Some(website) => website.trim_end_matches('/').to_string(),
         None => origin(api.base()),
@@ -110,6 +111,7 @@ pub async fn login(context: &mut Context<'_>, args: LoginArgs) -> Result<(), Cli
     let profile = Profile {
         api: api.base().to_string(),
         website,
+        website_given,
         node_id: info.node.peer_id,
         realm_id: Some(info.node.realm_id),
         user_id: Some(me.user.user_id.clone()),

@@ -331,10 +331,19 @@ pub async fn share(context: &mut Context<'_>, args: ShareArgs) -> Result<(), Cli
     }
 }
 
-/// The website given at login, else the portal the realm publishes. The API serves no share page.
+/// The website given at login to this realm, else the portal the realm publishes, else the API's.
 async fn share_website(api: &Api, profile: &Profile) -> Result<String, CliError> {
-    if profile.website != account::origin(&profile.api) {
-        return Ok(profile.website.clone());
+    // An older profile does not say whether the website was given.
+    if profile.website_given || profile.website != account::origin(&profile.api) {
+        // Another --api can belong to another realm, where this website opens no share.
+        let same_realm = api.base() == profile.api || {
+            let info: Value = api.get("system/info", &[]).await?;
+            let saved = profile.realm_id.as_deref();
+            saved.is_some_and(|realm| info["node"]["realm_id"] == realm)
+        };
+        if same_realm {
+            return Ok(profile.website.clone());
+        }
     }
     let portal = match api.get::<Value>("system/realm/descriptor", &[]).await {
         Ok(descriptor) => descriptor["payload"]["portal_url"]
@@ -468,27 +477,89 @@ pub fn parse_expiry(raw: &str, now: chrono::DateTime<chrono::Utc>) -> Result<Str
 mod tests {
     use super::*;
 
+    /// The origin of a node in the realm `asked`, which publishes `portal`.
+    async fn asked_node(portal: Option<&'static str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).await.unwrap();
+                let info = String::from_utf8_lossy(&request[..read]).contains("/system/info ");
+                let (status, body) = match (info, portal) {
+                    (true, _) => (200, serde_json::json!({ "node": { "realm_id": "asked" } })),
+                    (false, Some(portal)) => {
+                        let payload = serde_json::json!({ "portal_url": portal });
+                        (200, serde_json::json!({ "payload": payload }))
+                    }
+                    (false, None) => (404, Value::Null),
+                };
+                let body = body.to_string();
+                let length = body.len();
+                let reply = format!(
+                    "HTTP/1.1 {status} Reply\r\nconnection: close\r\n\
+                     content-length: {length}\r\n\r\n{body}"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        origin
+    }
+
+    /// The website of a share link at the node `asked` for a saved login.
+    async fn linked_website(asked: &str, login: Value) -> String {
+        let profile = serde_json::from_value(login).unwrap();
+        let api = Api::new(asked, None).unwrap();
+        share_website(&api, &profile).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn given_website_wins() {
+        // Also when it is the address of the API, and at another node of the same realm.
+        let asked = asked_node(Some("https://portal.example")).await;
+        let own = serde_json::json!({ "api": format!("{asked}/api/v1/"), "website": asked,
+            "website_given": true, "realm_id": "asked" });
+        assert_eq!(linked_website(&asked, own).await, asked);
+        let sibling = serde_json::json!({ "api": "https://saved.example/api/v1/",
+            "website": "https://saved.example", "website_given": true, "realm_id": "asked" });
+        let website = linked_website(&asked, sibling).await;
+        assert_eq!(website, "https://saved.example");
+    }
+
+    #[tokio::test]
+    async fn older_login_counts() {
+        // A login saved without the mark names a website when it differs from the API's address.
+        let asked = asked_node(Some("https://portal.example")).await;
+        for (website, expected) in [
+            ("https://www.example", "https://www.example"),
+            (asked.as_str(), "https://portal.example"),
+        ] {
+            let login = serde_json::json!({ "api": format!("{asked}/api/v1/"),
+                "website": website, "realm_id": "asked" });
+            assert_eq!(linked_website(&asked, login).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn other_realm_portal() {
+        // The website of the saved login opens no share of another realm.
+        let asked = asked_node(Some("https://portal.example")).await;
+        let login = serde_json::json!({ "api": "https://saved.example/api/v1/",
+            "website": "https://www.saved.example", "website_given": true, "realm_id": "saved" });
+        let website = linked_website(&asked, login).await;
+        assert_eq!(website, "https://portal.example");
+    }
+
     #[tokio::test]
     async fn fallback_follows_api() {
         // The realm of another --api publishes no portal, and the saved login names another realm.
-        use std::io::Read;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let asked = format!("http://{}", listener.local_addr().unwrap());
-        let answer = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            assert!(stream.read(&mut [0u8; 4096]).unwrap() > 0);
-            let reply =
-                "HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}";
-            std::io::Write::write_all(&mut stream, reply.as_bytes()).unwrap();
-        });
-        let profile = Profile {
-            api: "https://saved.example/api/v1".into(),
-            website: "https://saved.example".into(),
-            ..Profile::default()
-        };
-        let api = Api::new(&asked, None).unwrap();
-        assert_eq!(share_website(&api, &profile).await.unwrap(), asked);
-        answer.join().unwrap();
+        let asked = asked_node(None).await;
+        for website in ["https://saved.example", "https://www.saved.example"] {
+            let login = serde_json::json!({ "api": "https://saved.example/api/v1/",
+                "website": website, "realm_id": "saved" });
+            assert_eq!(linked_website(&asked, login).await, asked);
+        }
     }
 
     #[test]
