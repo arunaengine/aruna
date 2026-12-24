@@ -276,6 +276,15 @@ fn skips_invalid_listing() {
 }
 
 #[test]
+fn selects_large_folder() {
+    let names: Vec<_> = (0..=1024).map(|index| format!("/work/{index}")).collect();
+    let paths: Vec<_> = names.iter().map(|name| name.as_bytes()).collect();
+    let glob = OutputMatcher::new(["/work/**"]).expect("build matcher");
+    let matched = select_listed(&listing(&paths), &glob).unwrap();
+    assert_eq!(matched.len(), names.len());
+}
+
+#[test]
 fn selects_matched_directory() {
     // MultiQC's `*_data` names a directory, so the files below it are the outputs.
     let glob = OutputMatcher::new(["/work/*_data"]).expect("build matcher");

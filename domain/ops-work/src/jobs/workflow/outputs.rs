@@ -101,7 +101,15 @@ impl CaptureScope {
     }
 }
 
-type CaptureNext = Result<Next<Vec<OutputObject>>, JobError>;
+/// The outputs a capture saved. A run that wrote more files than one job keeps ends with
+/// `excess` once they are stored.
+#[derive(Debug, Default, PartialEq)]
+pub struct Captured {
+    pub outputs: Vec<OutputObject>,
+    pub excess: Option<JobError>,
+}
+
+type CaptureNext = Result<Next<Captured>, JobError>;
 
 /// Exports every declared file output under one write-ahead commit reservation, so an
 /// interrupted capture replays into the same versions.
@@ -118,13 +126,13 @@ pub struct CaptureOutputsOperation {
     control: Option<AttemptControl>,
     inherited: Vec<PlacementPolicyRef>,
     queue: VecDeque<(OutputSelection, (NodeId, String, String))>,
-    outputs: Vec<OutputObject>,
+    captured: Captured,
     now_ms: u64,
     step: CaptureStep,
 }
 
 impl Operation for CaptureOutputsOperation {
-    type Output = Vec<OutputObject>;
+    type Output = Captured;
     type Error = JobError;
 
     fn stamp(&mut self, now_ms: u64) {
@@ -181,7 +189,7 @@ impl CaptureOutputsOperation {
             control: None,
             inherited: Vec::new(),
             queue: VecDeque::new(),
-            outputs: Vec::new(),
+            captured: Captured::default(),
             now_ms: 0,
             step: CaptureStep::Reserve,
         }
@@ -212,10 +220,14 @@ impl CaptureOutputsOperation {
     }
 
     fn plan(&mut self) -> CaptureNext {
-        let selections = distinct_selections(std::mem::take(&mut self.selections))?;
-        if selections.len() > MAX_EXECUTION_OUTPUTS {
-            return Err(JobError::permanent(format!(
-                "output manifest exceeds {MAX_EXECUTION_OUTPUTS} objects"
+        let mut selections = distinct_selections(std::mem::take(&mut self.selections))?;
+        let found = selections.len();
+        if found > MAX_EXECUTION_OUTPUTS {
+            selections.sort_by(|left, right| left.container_path.cmp(&right.container_path));
+            selections.truncate(MAX_EXECUTION_OUTPUTS);
+            self.captured.excess = Some(JobError::permanent(format!(
+                "the job has {found} output files, but at most {MAX_EXECUTION_OUTPUTS} are kept: \
+                 only the first ones in sorted order were saved, the others are missing"
             )));
         }
         self.destinations = selections
@@ -285,7 +297,7 @@ impl CaptureOutputsOperation {
 
     fn next_output(&mut self) -> CaptureNext {
         if self.queue.is_empty() {
-            return Ok(Next::Done(std::mem::take(&mut self.outputs)));
+            return Ok(Next::Done(std::mem::take(&mut self.captured)));
         }
         if self.scope.until_stop {
             let stops = IoCall::Effect(Box::new(Effect::Job(JobEffect::Stops)));
@@ -298,7 +310,7 @@ impl CaptureOutputsOperation {
         let control = self.control.as_ref().ok_or(IoError::Unfinished)?;
         let execution_id = control.execution_id;
         let Some((output, (node, bucket, key))) = self.queue.pop_front() else {
-            return Ok(Next::Done(std::mem::take(&mut self.outputs)));
+            return Ok(Next::Done(std::mem::take(&mut self.captured)));
         };
         let version_id = (control.output_commits.iter())
             .find(|commit| commit.node_id == node && commit.bucket == bucket && commit.key == key)
@@ -414,7 +426,7 @@ impl CaptureOutputsOperation {
 
     fn output_put(&mut self, result: IoResult) -> CaptureNext {
         let output = result.child::<OutputObject, JobError>()??;
-        self.outputs.push(output);
+        self.captured.outputs.push(output);
         self.next_output()
     }
 }

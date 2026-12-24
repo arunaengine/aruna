@@ -10,7 +10,7 @@ use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::job::input::{
     InputMode, InputSelection, InputSource, OutputDestination, run_area_bucket,
 };
-use aruna_core::structs::execution::job::local::OutputCommitIntent;
+use aruna_core::structs::execution::job::local::{JobErrorKind, OutputCommitIntent};
 use aruna_core::structs::execution::workflow_run::{CacheScope, RunState};
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::storage::blob::{
@@ -118,7 +118,7 @@ fn binds_run_area() {
     assert_ne!(later.area, Some(elsewhere));
 }
 
-fn reserve_call(destinations: Vec<(NodeId, String, String)>) -> Next<Vec<OutputObject>> {
+fn reserve_call(destinations: Vec<(NodeId, String, String)>) -> Next<Captured> {
     let reserve = reserve_output_commits(job(), destinations, BTreeMap::new(), 0);
     Next::Call(IoCall::child(reserve))
 }
@@ -220,7 +220,7 @@ fn empty_capture_reserves() {
     assert_eq!(capture.first(), Ok(reserve_call(Vec::new())));
     assert_eq!(
         capture.next(reserved(control())),
-        Ok(Next::Done(Vec::new()))
+        Ok(Next::Done(Captured::default()))
     );
 }
 
@@ -271,6 +271,41 @@ fn wildcard_listed_first() {
     }
 }
 
+// Of a folder with too many files the first ones in sorted order are saved, and the error names
+// the real number; a staged input in the folder does not count.
+#[test]
+fn captures_large_folder() {
+    let mut folder = output("/out/**", node());
+    folder.path_prefix = Some("/out".to_string());
+    let mut spec = spec_with(folder);
+    spec.inputs.push(InputSelection {
+        source: InputSource::Inline { bytes: Vec::new() },
+        source_node_id: None,
+        dest_key: "/out/00000.txt".to_string(),
+        mode: InputMode::Snapshot,
+        container_path: Some("/out/00000.txt".to_string()),
+        name: None,
+        description: None,
+    });
+    let mut capture = CaptureOutputsOperation::new(scope_of(spec, false));
+    capture.first().unwrap();
+    let files = (0..=MAX_EXECUTION_OUTPUTS + 5).map(|index| format!("/out/{index:05}.txt"));
+    let listed = ComputeAnswer::Outputs(Ok(files.rev().collect()));
+    let next = capture.next(compute(listed));
+    assert!(next.is_ok(), "{next:?}");
+    let saved: Vec<_> = (capture.selections.iter())
+        .map(|output| output.container_path.clone())
+        .collect();
+    let first = (1..=MAX_EXECUTION_OUTPUTS).map(|index| format!("/out/{index:05}.txt"));
+    assert_eq!(saved, first.collect::<Vec<_>>());
+    let Ok(Next::Done(captured)) = capture.next_output() else {
+        panic!("no output is reserved yet");
+    };
+    let excess = captured.excess.expect("the run wrote too many files");
+    assert_eq!(excess.kind, JobErrorKind::Permanent);
+    assert!(excess.message.contains("1029 output files"), "{excess:?}");
+}
+
 // A local destination's bucket is read for its hint; a remote one has none here.
 #[test]
 fn only_local_hinted() {
@@ -291,7 +326,11 @@ fn stop_checked_first() {
     let mut running = reserved_capture(committed(), true);
     assert_put(running.next(stops(false)), true);
     let put = child(Ok::<_, JobError>(object(node())));
-    assert_eq!(running.next(put), Ok(Next::Done(vec![object(node())])));
+    let captured = Captured {
+        outputs: vec![object(node())],
+        excess: None,
+    };
+    assert_eq!(running.next(put), Ok(Next::Done(captured)));
 }
 
 // The stop check itself asks the job's host.
@@ -357,7 +396,7 @@ fn uncaptured_needs_device() {
         capture
     };
     let device = child(Ok::<_, IoError>(true));
-    assert_eq!(start().next(device), Ok(Next::Done(Vec::new())));
+    assert_eq!(start().next(device), Ok(Next::Done(Captured::default())));
     let refused = JobError::permanent("input `a.txt` has no captured inputs to inherit refs from");
     for reply in [
         child(Ok::<_, IoError>(false)),

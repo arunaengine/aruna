@@ -46,8 +46,9 @@ pub const MAX_BACKEND_GROUPS: usize = 64;
 /// TES 1.1 allows in `tesOutput.path`.
 const WILDCARDS: [char; 3] = ['*', '?', '['];
 
-/// Upper bound on the files a single wildcard output may expand to.
-pub const MAX_OUTPUT_MATCHES: usize = 1024;
+/// Upper bound on the files one listing names, the same as in the Kubernetes helper. It bounds
+/// the memory of a listing; a job keeps far fewer files.
+pub const MAX_OUTPUT_MATCHES: usize = 100_000;
 
 pub type InputStream = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
 pub type OutputChunks = Pin<Box<dyn Stream<Item = Result<Bytes, BackendError>> + Send + Sync>>;

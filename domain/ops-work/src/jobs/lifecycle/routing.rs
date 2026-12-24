@@ -95,8 +95,7 @@ pub(crate) fn status_view(
     }
 }
 
-/// Result of the canonical success or proven permanent failure. Only a success
-/// supplies outputs.
+/// Result of the canonical success or proven permanent failure.
 fn result_view(projection: &JobProjection, bucket: Option<String>) -> Option<serde_json::Value> {
     if !matches!(
         projection.state,
@@ -115,11 +114,7 @@ fn result_view(projection: &JobProjection, bucket: Option<String>) -> Option<ser
         JobResultPayload::Execution {
             exit_code: result.and_then(|result| result.exit_code),
             workspace_bucket: bucket,
-            outputs: if projection.state == LogicalJobState::Succeeded {
-                projection.outputs.as_slice().to_vec()
-            } else {
-                Vec::new()
-            },
+            outputs: projection.outputs.as_slice().to_vec(),
             stdout: tail_text(result.and_then(|result| result.stdout.as_ref())),
             stderr: tail_text(result.and_then(|result| result.stderr.as_ref())),
             output_digest: result.and_then(|result| result.output_digest),
@@ -162,7 +157,7 @@ fn local_state(state: LogicalJobState) -> JobState {
 #[cfg(test)]
 mod pure_tests {
     use aruna_core::structs::execution::job::family::{
-        ExecutionRole, JobFamilyId, PhysicalExecutionResult, SubmissionId,
+        ExecutionRole, JobFamilyId, OutputSet, PhysicalExecutionResult, SubmissionId,
     };
 
     use super::*;
@@ -208,6 +203,35 @@ mod pure_tests {
             observed_at_ms: Some(5),
             result: Some(result),
         }
+    }
+
+    #[test]
+    fn failure_shows_outputs() {
+        // A failed job that kept some of its files names them in its result.
+        let family = crate::tests::records::Family::new([2u8; 32]);
+        let spec = family.spec();
+        let launch = family.launch(&spec, family.holder.public(), 0);
+        let kept = family.output(&family.receipt(&launch, 1)).outputs;
+        let failed = ended(PhysicalExecutionState::Failed, "too many files");
+        let mut projection = JobProjection {
+            submission_id: spec.submission_id,
+            request_digest: spec.request_digest,
+            canonical_job_id: spec.job_id,
+            aliases: Vec::new(),
+            state: LogicalJobState::Failed,
+            canonical_execution_id: Some(failed.execution_id),
+            executions: vec![failed],
+            outputs: kept,
+            cancel_requested: false,
+            expiry_reason: None,
+        };
+        let shown = |projection: &JobProjection| {
+            let result = result_view(projection, None).expect("an ended job has a result");
+            result["outputs"].as_array().map(Vec::len)
+        };
+        assert_eq!(shown(&projection), Some(1));
+        projection.outputs = OutputSet::new(Vec::new()).expect("an empty set");
+        assert_eq!(shown(&projection), Some(0));
     }
 
     #[test]
