@@ -262,6 +262,11 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::live_version::{LiveVersionInput, LiveVersionOperation};
 use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+use aruna_core::structs::execution::source_access::SourceMetadata;
+use aruna_core::structs::execution::source_connector::SourceConnectorKind;
+use aruna_core::structs::execution::staging::{
+    PortableSourceDescriptor, StagingStrategy, VersionSourceBinding,
+};
 use aruna_core::structs::identity::auth::{Actor, AuthContext, PathRestriction, Permission};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{
@@ -283,6 +288,7 @@ use aruna_core::structs::storage::replication_queue::{
 use aruna_core::structs::storage::replication_queue::{
     ReferenceAdvance, ReplicationMode, SyncOrigin,
 };
+use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::sync_relationship::{
     ReferenceHandling, SyncStatusSnapshot, sync_relationship_key,
 };
@@ -1346,6 +1352,164 @@ async fn stopped_status_recovers() {
     assert_eq!((result.succeeded, result.failed), (1, 0));
     assert!(read_jobs(&storage).await.is_empty());
     assert_eq!(journaled(&context).await.len(), 1);
+}
+
+/// Runs one call as the runner does.
+#[derive(Debug, PartialEq)]
+struct OneCall(Option<IoCall>);
+
+impl Operation for OneCall {
+    type Output = IoResult;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<IoResult>, IoError> {
+        self.0.take().map(Next::Call).ok_or(IoError::Unfinished)
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<IoResult>, IoError> {
+        Ok(Next::Done(result))
+    }
+}
+
+#[tokio::test]
+async fn pause_stops_batch() {
+    // A sync paused while the batch works for another one copies nothing from that batch.
+    let storage = MemoryStorage::open();
+    let context = plain_context(&storage);
+    write_bucket(&storage, "bucket").await;
+    for id in [85, 86] {
+        let relationship = relationship(id, 2, None, true);
+        write_relationship(&storage, &relationship).await;
+        let queue = QueueBlobOperation::new_relationship(on_demand_input(), None, relationship.id);
+        drive(queue, &context).await.expect("queue succeeds");
+    }
+    let mut batch = ProcessBatchOperation::new(MetadataPages, NodeRouting::default(), None);
+    batch.stamp(unix_timestamp_millis());
+    let mut paused = None;
+    let mut turn = batch.first();
+    let result = loop {
+        let call = match turn.expect("the batch goes on") {
+            Next::Call(call) => call,
+            Next::Done(result) => break result,
+            other => panic!("unexpected turn: {other:?}"),
+        };
+        let answer = drive(OneCall(Some(call)), &context).await.unwrap();
+        let stored = read_relationships(&storage, "bucket").await.unwrap();
+        let ran = (stored.iter()).any(|link| link.state != SyncState::Enabled);
+        if ran && paused.is_none() {
+            let other = (stored.into_iter()).find(|link| link.state == SyncState::Enabled);
+            let mut other = other.expect("the second job has not started");
+            other.state = SyncState::Paused;
+            write_relationship(&storage, &other).await;
+            paused = Some(other);
+        }
+        turn = batch.next(answer);
+    };
+    // The caller of the first job is denied; the job of the paused sync only retires.
+    assert_eq!((result.succeeded, result.failed), (1, 1));
+    let stored = read_relationships(&storage, "bucket").await.unwrap();
+    assert!(stored.contains(&paused.expect("one sync was paused")));
+}
+
+#[tokio::test]
+async fn unverified_link_named() {
+    // A linked file whose server gives nothing to compare it with is left out, and the status
+    // of the finished run says so.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let route = axum::routing::get(|| async { "linked" });
+        let changed = axum::routing::get(|| async { ([("etag", "\"new\"")], "linked") });
+        let app = axum::Router::new()
+            .route("/file.txt", route)
+            .route("/changed.txt", changed);
+        axum::serve(listener, app).await.unwrap();
+    });
+    let files = tempfile::tempdir().unwrap();
+    let storage = MemoryStorage::open();
+    storage.open_vault(aruna_core::node::vault::NodeVaultKey::random());
+    let context = aruna_runner::testing::with_blob(&plain_context(&storage), files.path()).await;
+    let group_id = Ulid::from_parts(2, 2);
+    write_bucket(&storage, "bucket").await;
+    write_auth_docs(&storage, group_id).await;
+    write_group(&storage, group_id).await;
+    let mut source = VersionSourceBinding {
+        strategy: StagingStrategy::Reference,
+        descriptor: PortableSourceDescriptor {
+            kind: SourceConnectorKind::Http,
+            public_config: std::collections::HashMap::from([("endpoint".to_string(), endpoint)]),
+            source_path: "file.txt".to_string(),
+            version_selector: None,
+            capabilities: Vec::new(),
+            origin_node_id: None,
+            namespace: None,
+            root: None,
+        },
+        connector_id: Some(Ulid::from_parts(3, 3)),
+        mirrors: Vec::new(),
+    };
+    let mut recorded = SourceMetadata {
+        content_length: 6,
+        content_type: None,
+        etag: None,
+        last_modified: None,
+        source_version: None,
+        digests: Default::default(),
+    };
+    let epoch = SystemTime::UNIX_EPOCH;
+    let version = BlobVersion::reference(source.clone(), recorded.clone(), epoch, user(), epoch);
+    let key = VersionKey::new("bucket", "key", Ulid::from_parts(5, 5));
+    let row = (key.to_bytes().unwrap(), version.to_bytes().unwrap());
+    write_queue_record(&storage, BLOB_VERSIONS_KEYSPACE, row.0, row.1).await;
+    let relationship = relationship(87, 2, None, true);
+    write_relationship(&storage, &relationship).await;
+    let input = ReplicateScopeInput {
+        target: ReplicateScopeTarget::Bucket,
+        ..on_demand_input()
+    };
+    let queue = QueueBlobOperation::new_relationship(input, None, relationship.id);
+    drive(queue, &context).await.expect("queue succeeds");
+
+    let result = process_blob_batch(&context).await.expect("the run ends");
+
+    let mut stored = read_relationships(&storage, "bucket").await.unwrap();
+    let error = stored[0].status.last_error.as_deref();
+    assert_eq!((result.succeeded, result.failed), (1, 0), "{error:?}");
+    assert!(read_jobs(&storage).await.is_empty());
+    assert!(stored[0].status.last_synced_at.is_some());
+    assert!(
+        error.is_some_and(|error| error.contains("left out")),
+        "{error:?}"
+    );
+
+    // The next linked file changed at its source, so its own job copies nothing: the note stays,
+    // while the error of a failed attempt goes.
+    source.descriptor.source_path = "changed.txt".to_string();
+    recorded.etag = Some("old".to_string());
+    let version = BlobVersion::reference(source, recorded, epoch, user(), epoch);
+    let key = VersionKey::new("bucket", "changed", Ulid::from_parts(6, 6));
+    let row = (key.to_bytes().unwrap(), version.to_bytes().unwrap());
+    write_queue_record(&storage, BLOB_VERSIONS_KEYSPACE, row.0, row.1).await;
+    let mut relationship = stored.remove(0);
+    let note = relationship.status.last_error.clone();
+    for (failures, kept) in [(0, note), (1, None)] {
+        relationship.status.counters.consecutive_failures = failures;
+        write_relationship(&storage, &relationship).await;
+        let input = ReplicateScopeInput {
+            target: ReplicateScopeTarget::Version {
+                key: "changed".to_string(),
+                version_id: key.version_id,
+            },
+            ..on_demand_input()
+        };
+        let queue = QueueBlobOperation::new_relationship(input, None, relationship.id);
+        drive(queue, &context).await.expect("queue succeeds");
+        let result = process_blob_batch(&context).await.expect("the job ends");
+        assert_eq!((result.succeeded, result.failed), (1, 0));
+        let stored = read_relationships(&storage, "bucket").await.unwrap();
+        assert_eq!(stored[0].status.last_error, kept, "{failures} failures");
+    }
+    server.abort();
 }
 
 #[tokio::test]

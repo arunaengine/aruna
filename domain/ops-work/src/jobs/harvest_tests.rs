@@ -12,6 +12,7 @@ use crate::jobs::repository::test_support::{
 };
 use aruna_core::effects::Effect;
 use aruna_core::structs::execution::harvest::{HarvestGranularity, HarvestSelector};
+use aruna_ops_data::metadata::update_document::UpdateDocumentError;
 
 fn source() -> HarvestSource {
     HarvestSource {
@@ -634,6 +635,22 @@ fn rejected_record_permanent() {
         write_failure(rejected),
         permanent("harvest record rejected by validation: []")
     );
+}
+
+/// A record the crate check refuses is left out, so the records after it still arrive.
+#[test]
+fn refused_record_skips() {
+    let refused = || aruna_core::metadata::MetadataError::Validation(Vec::new());
+    let mut create = apply(false);
+    create.step = ApplyStep::Create(document());
+    let answer = child::<CreateDocumentResult, MetadataWriteError>(Err(
+        CreateDocumentError::MetadataError(refused()).into(),
+    ));
+    assert_eq!(create.next(answer), Ok(Next::Done(RecordApplied::Skipped)));
+    let mut update = updating();
+    update.next(stored_row()).unwrap();
+    let answer = updated(Err(UpdateDocumentError::MetadataError(refused()).into()));
+    assert_eq!(update.next(answer), Ok(Next::Done(RecordApplied::Skipped)));
 }
 
 /// An update of a live record, waiting for its access check.
