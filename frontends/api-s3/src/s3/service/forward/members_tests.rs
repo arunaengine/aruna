@@ -1861,10 +1861,10 @@ async fn part_refusal(
 // part, under the conditions a holder checks, also when it keeps the bytes it reads.
 #[tokio::test]
 async fn record_copies_here() {
-    for (strategy, key) in [
-        (DataStrategy::Stream, "t/dst"),
-        (DataStrategy::CopyOnUse, "t/dst"),
-        (DataStrategy::Stream, "a/dst"),
+    for (strategy, key, home) in [
+        (DataStrategy::Stream, "t/dst", 3),
+        (DataStrategy::CopyOnUse, "t/dst", 3),
+        (DataStrategy::Stream, "a/dst", 0),
     ] {
         let (members, version) = record_member(strategy).await;
         let tag = head_version(&members, 2, &version).await.e_tag.unwrap();
@@ -1892,7 +1892,7 @@ async fn record_copies_here() {
         assert_eq!(body, b"held");
         assert_eq!(copied.e_tag, Some(tag));
         assert_eq!(
-            origin_of(&members, 3, key).await,
+            origin_of(&members, home, key).await,
             global_copy(&members, &version)
         );
     }
