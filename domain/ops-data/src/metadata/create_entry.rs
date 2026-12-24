@@ -125,9 +125,8 @@ enum EntryStage {
 }
 
 /// A metadata document create from its entry: only a local create with the nil id mints one
-/// here, supplied and forwarded ids persist. It waits while this node cannot keep up, before any
-/// costly check. The Profile verdict is enforced before the create runs, retried after lost
-/// conflicts, and the projection and materialization drains wake after.
+/// here, supplied and forwarded ids persist. It waits on a busy node. The Profile verdict is
+/// enforced before the create runs, retried after lost conflicts, and the drains wake after.
 #[derive(Debug, PartialEq)]
 pub struct CreateEntryOperation {
     template: Option<CreateDocumentOperation>,
