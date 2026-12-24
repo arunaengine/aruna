@@ -11,7 +11,7 @@ use aruna_core::structs::storage::data::identity::content_id;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_runner::driver::drive;
 use aruna_workflow_contract::message::{
-    CoordinatorMode, CoordinatorToHost, HostToCoordinator, LiveWorkflowEvent, TaskChange,
+    CoordinatorMode, CoordinatorToHost, HostToCoordinator, LiveWorkflowEvent,
 };
 use aruna_workflow_contract::preflight::RunLogEntry;
 use aruna_workflow_contract::{PreflightKind, PreflightResult};
