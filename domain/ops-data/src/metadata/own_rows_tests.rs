@@ -438,3 +438,28 @@ fn own_create_wakes() {
     ];
     assert_eq!(calls, wakes);
 }
+
+// A repeated create whose event still waits for its projection wakes that one, not the outbox.
+#[tokio::test]
+async fn retry_wakes_projection() {
+    let mut random = 1;
+    let (actor, realm) = realm(&mut random);
+    let context = node(&actor, &realm).await;
+    let create = random_create(&mut random, (&actor, &realm), None);
+    let created = commit(&context, (&create, 1 << 40), false).await;
+    let mut retry = create.on_node(Some(actor.node_id)).commit_operation();
+    let Ok(Next::Call(IoCall::Read(reads))) = retry.first() else {
+        panic!("expected the fence reads");
+    };
+    let left = rows(&context);
+    let values = reads.iter().map(|read| left.get(read).cloned()).collect();
+    let Ok(Next::Then { output, calls }) = retry.next(IoResult::Values(values)) else {
+        panic!("expected the accepted document");
+    };
+    assert_eq!(Ok(output), created);
+    let wakes = [
+        IoCall::Effect(Box::new(schedule_projection(Duration::ZERO))),
+        IoCall::Effect(Box::new(schedule_materialization())),
+    ];
+    assert_eq!(calls, wakes);
+}
