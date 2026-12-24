@@ -15,7 +15,7 @@ use aruna_core::keyspaces::{
     COMMIT_MESSAGE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE,
     GRAPH_LIFECYCLE_KEYSPACE, ID_MAPPING_KEYSPACE, LEFT_RECORD_KEYSPACE,
     MATERIALIZATION_STATUS_KEYSPACE, METADATA_AUDIT_KEYSPACE, NODE_STATE_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataEffect,
@@ -34,7 +34,7 @@ use aruna_core::storage_entries::{
     delete_projection_entry, document_event_key, document_job_entry, graph_lifecycle_key,
     logged_event_reads, logged_event_value, materialization_job_entry, materialization_status_key,
     metadata_document_key, pending_projection_key, pending_projection_target,
-    registry_delete_entries, stale_index_deletes,
+    registry_delete_entries, shard_revision_value, stale_index_deletes,
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::persistent_id::{PersistentIdMapping, persistent_id_key};
@@ -1275,6 +1275,7 @@ impl Operation for ProjectionCommitOperation {
             .collect();
         reads.extend((self.held.iter()).map(|(space, key, _)| (*space, key.clone())));
         reads.extend(self.fence.reads());
+        reads.extend(self.revisions());
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
@@ -1289,14 +1290,15 @@ impl Operation for ProjectionCommitOperation {
         let read: Vec<Option<Value>> = result.values()?;
         let lifecycle_reads = self.graph_iris.len();
         let held_reads = lifecycle_reads + self.held.len();
-        if read.len() != held_reads + self.fence.reads().len() {
+        let fence_end = held_reads + self.fence.reads().len();
+        if read.len() != fence_end + self.revisions().len() {
             return Err(MetadataProjectionError::UnexpectedEvent(
                 "a short projection fence read".to_string(),
             ));
         }
         let fence_reads: Vec<(Key, Option<Value>)> = (self.fence.reads().into_iter())
             .map(|(_, key)| key)
-            .zip(read[held_reads..].iter().cloned())
+            .zip(read[held_reads..fence_end].iter().cloned())
             .collect();
         if !self.fence.admits(&fence_reads) {
             return Err(MetadataProjectionError::PlacementFenced);
@@ -1310,6 +1312,7 @@ impl Operation for ProjectionCommitOperation {
         if !held.eq(&read[lifecycle_reads..held_reads]) {
             return Err(StorageError::TransactionConflict.into());
         }
+        self.drop_older(&read[fence_end..])?;
         if !self.deletes.is_empty() {
             return Ok(Next::Call(IoCall::Delete(std::mem::take(
                 &mut self.deletes,
@@ -1317,6 +1320,39 @@ impl Operation for ProjectionCommitOperation {
         }
         Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.writes))))
     }
+}
+
+impl ProjectionCommitOperation {
+    /// The rows among the writes that name the newest revision of a document.
+    fn revisions(&self) -> Vec<Row> {
+        let rows = self.writes.iter().filter(|(space, ..)| is_revision(space));
+        rows.map(|(space, key, _)| (*space, key.clone())).collect()
+    }
+
+    /// Leaves out each revision older than its `stored` one or than another of the writes. The
+    /// change still goes out, but one planned late, as by the replay at a start, moves nothing back.
+    fn drop_older(&mut self, stored: &[Option<Value>]) -> Result<(), MetadataProjectionError> {
+        let mut stored = stored.iter();
+        let mut newest = BTreeMap::new();
+        for (space, key, value) in std::mem::take(&mut self.writes) {
+            if is_revision(space) {
+                let read = |row: &Value| shard_revision_value(space, row);
+                let row = stored.next().and_then(Option::as_ref).map(read);
+                let newest = newest.entry(key.clone()).or_insert(row.transpose()?);
+                let revision = Some(read(&value)?);
+                if *newest > revision {
+                    continue;
+                }
+                *newest = revision;
+            }
+            self.writes.push((space, key, value));
+        }
+        Ok(())
+    }
+}
+
+fn is_revision(space: &str) -> bool {
+    matches!(space, SYNC_REVISION_KEYSPACE | SHARD_MANIFEST_KEYSPACE)
 }
 
 /// Reads logged events by their targets and projects them. A marker whose event is gone is an
