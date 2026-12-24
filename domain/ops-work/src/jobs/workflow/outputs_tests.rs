@@ -8,7 +8,8 @@ use aruna_core::compute::BackendError;
 use aruna_core::keyspaces::REPLICATION_OBLIGATION_KEYSPACE;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::job::input::{
-    InputMode, InputSelection, InputSource, OutputDestination, run_area_bucket,
+    InputMode, InputSelection, InputSource, OutputDestination, WORKFLOW_OUTPUTS_TAG,
+    run_area_bucket,
 };
 use aruna_core::structs::execution::job::local::OutputCommitIntent;
 use aruna_core::structs::execution::workflow_run::{CacheScope, RunState};
@@ -268,6 +269,39 @@ fn wildcard_listed_first() {
         let list = attempt_call("docker", &fence(), request);
         assert_eq!(capture.first(), Ok(Next::Call(list)));
         assert_eq!(capture.next(compute(answer)), Err(expected));
+    }
+}
+
+// A staged input that a workflow task names as its output is captured as the task left it, beside
+// a new file; an input that no pattern names stays out.
+#[test]
+fn named_inputs_captured() {
+    let mut everything = output("/work/**", node());
+    everything.path_prefix = Some("/work".to_string());
+    let mut spec = spec_with(everything);
+    let paths = ["/work/in/x.bam", "/work/in/x.bam.bai", "/work/in/ref.fa"];
+    for path in [paths[0], paths[2]] {
+        let mut input = spec_with_input().inputs.remove(0);
+        input.container_path = Some(path.to_string());
+        spec.inputs.push(input);
+    }
+    let captured = |spec: &ExecutionSpec| -> Vec<String> {
+        let mut capture = CaptureOutputsOperation::new(scope_of(spec.clone(), false));
+        capture.first().unwrap();
+        let listed = ComputeAnswer::Outputs(Ok(paths.map(str::to_string).to_vec()));
+        capture.next(compute(listed)).unwrap();
+        (capture.selections.into_iter())
+            .map(|output| output.container_path)
+            .collect()
+    };
+    assert_eq!(captured(&spec), [paths[1]]);
+    for patterns in [
+        r#"["/work/in/x.bam","/work/in/x.bam.bai"]"#,
+        r#"["/work/in/*.{bam,bai}"]"#,
+    ] {
+        let tag = WORKFLOW_OUTPUTS_TAG.to_string();
+        spec.tags.insert(tag, patterns.to_string());
+        assert_eq!(captured(&spec), [paths[0], paths[1]], "{patterns}");
     }
 }
 

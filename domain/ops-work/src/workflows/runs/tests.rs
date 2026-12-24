@@ -19,8 +19,8 @@ use aruna_core::keyspaces::{
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{
-    InputMode, InputSelection, InputSource, OutputDestination, WORKFLOW_RUN_TAG, WORKFLOW_TASK_TAG,
-    is_run_area, node_tag,
+    InputMode, InputSelection, InputSource, OutputDestination, WORKFLOW_OUTPUTS_TAG,
+    WORKFLOW_RUN_TAG, WORKFLOW_TASK_TAG, is_run_area, node_tag,
 };
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::workflow_run::{
@@ -34,7 +34,8 @@ use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowError, WorkflowHost};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_workflow_contract::host::{
-    DirectInput, HostRpcRequest, HostRpcResult, StagedFile, StartTask, TaskFolders, TaskResources,
+    DirectInput, ExpectedOutput, HostRpcRequest, HostRpcResult, StagedFile, StartTask, TaskFolders,
+    TaskResources,
 };
 use aruna_workflow_contract::message::{
     CoordinatorToHost, HostToCoordinator, LiveWorkflowEvent, RunFinishedPayload, TaskChange,
@@ -1689,7 +1690,12 @@ pub(super) fn ingress() -> IngressNode {
 #[test]
 fn builds_child_spec() {
     let run = sample_run();
-    let request = start_task();
+    let mut request = start_task();
+    request.expected_outputs = ["in.txt", "out/"]
+        .map(|pattern| ExpectedOutput {
+            pattern: pattern.into(),
+        })
+        .to_vec();
     let key = task_key_of(&request.task_key_seed);
     let spec = task_spec(&run, &request, &key).unwrap();
     assert_eq!(spec.tags[WORKFLOW_RUN_TAG], run.run_id.to_string());
@@ -1717,6 +1723,10 @@ fn builds_child_spec() {
     };
     assert_eq!(*staged, format!("{area}staging/run-7-1/0"));
     assert_eq!(spec.file_outputs.len(), 2);
+    assert_eq!(
+        spec.tags[WORKFLOW_OUTPUTS_TAG],
+        r#"["/uwe/work/in.txt","/uwe/work/out"]"#
+    );
     assert_eq!(spec.resources.cpu_cores, Some(2));
     assert_eq!(
         child_key(run.run_id, &key, 7, 1),

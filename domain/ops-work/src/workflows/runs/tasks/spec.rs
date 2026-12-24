@@ -11,8 +11,8 @@ use aruna_core::compute::valid_vault_env;
 use aruna_core::job_request::LABEL_TAG_PREFIX;
 use aruna_core::structs::execution::job::input::{
     ComputeResources, ExecutionSpec, InputMode, InputSelection, InputSource, OutputDestination,
-    OutputSelection, TaskSecretBinding, WORKFLOW_RUN_TAG, WORKFLOW_SECRETS_TAG, WORKFLOW_TASK_TAG,
-    WORKFLOW_UNPROTECTED_TAG, encode_workflow_secrets,
+    OutputSelection, TaskSecretBinding, WORKFLOW_OUTPUTS_TAG, WORKFLOW_RUN_TAG,
+    WORKFLOW_SECRETS_TAG, WORKFLOW_TASK_TAG, WORKFLOW_UNPROTECTED_TAG, encode_workflow_secrets,
 };
 use aruna_core::structs::execution::workflow_run::{
     RunFile, RunState, WorkflowRunRecord, WorkflowTaskRecord, named_task,
@@ -177,6 +177,11 @@ pub fn task_spec(
         (WORKFLOW_RUN_TAG.to_owned(), record.run_id.to_string()),
         (WORKFLOW_TASK_TAG.to_owned(), task_key.to_owned()),
     ]);
+    let named: Vec<_> = (request.expected_outputs.iter())
+        .map(|output| container_path(&folders.work, output.pattern.trim_end_matches('/')))
+        .collect();
+    let named = serde_json::json!(named).to_string();
+    tags.insert(WORKFLOW_OUTPUTS_TAG.to_owned(), named);
     if !record.protected {
         tags.insert(WORKFLOW_UNPROTECTED_TAG.to_owned(), "1".to_owned());
     }

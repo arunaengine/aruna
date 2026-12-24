@@ -233,6 +233,9 @@ pub const WORKFLOW_RUN_TAG: &str = "aruna-engine.org/workflow-run";
 pub const WORKFLOW_TASK_TAG: &str = "aruna-engine.org/workflow-task";
 /// The vault secret bindings of a workflow child job, as JSON; never carries secret values.
 pub const WORKFLOW_SECRETS_TAG: &str = "aruna-engine.org/workflow-secrets";
+/// The patterns of the files a workflow child job gives back, as a JSON list; a staged input
+/// that one of them names is an output too, as the task left it.
+pub const WORKFLOW_OUTPUTS_TAG: &str = "aruna-engine.org/workflow-task-outputs";
 /// Marks an unprotected workflow child job so input staging refuses encrypted buckets.
 pub const WORKFLOW_UNPROTECTED_TAG: &str = "aruna-engine.org/workflow-unprotected";
 

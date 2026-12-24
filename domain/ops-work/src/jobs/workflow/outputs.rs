@@ -4,12 +4,13 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::effect::{ComputeAnswer, ComputeRequest, OutputBody, OutputFailure};
-use aruna_core::compute::{FenceContext, has_wildcard};
+use aruna_core::compute::{FenceContext, has_wildcard, output_glob};
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
@@ -19,7 +20,8 @@ use aruna_core::operation::Operation;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
 use aruna_core::structs::execution::job::input::{
-    ExecutionSpec, OutputSelection, WORKFLOW_RUN_TAG, is_run_area,
+    ExecutionSpec, InputSelection, OutputSelection, WORKFLOW_OUTPUTS_TAG, WORKFLOW_RUN_TAG,
+    is_run_area,
 };
 use aruna_core::structs::execution::job::local::{
     AttemptControl, JobError, JobRecord, OutputObject,
@@ -338,10 +340,29 @@ impl CaptureOutputsOperation {
             matched = matched.len(),
             "Expanded wildcard output"
         );
-        let inputs = &self.scope.spec.inputs;
-        let expanded = expand_selection(&output, matched, inputs)?;
+        let expanded = expand_selection(&output, matched, &self.unnamed_inputs())?;
         self.selections.extend(expanded);
         self.resolve_next()
+    }
+
+    /// The staged inputs that are no outputs: a workflow task may name one, which it then gives
+    /// back as it left it.
+    fn unnamed_inputs(&self) -> Vec<InputSelection> {
+        let spec = &self.scope.spec;
+        let patterns: Vec<String> = (spec.tags.get(WORKFLOW_OUTPUTS_TAG))
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or_default();
+        let globs: Vec<_> = (patterns.iter())
+            .filter_map(|pattern| output_glob(pattern).ok())
+            .collect();
+        // A named folder names what lies in it.
+        let named = |path: &str| {
+            (Path::new(path).ancestors()).any(|part| globs.iter().any(|glob| glob.is_match(part)))
+        };
+        (spec.inputs.iter())
+            .filter(|input| !input.container_path.as_deref().is_some_and(named))
+            .cloned()
+            .collect()
     }
 
     fn hint_read(&mut self, result: IoResult, bucket: String) -> CaptureNext {
