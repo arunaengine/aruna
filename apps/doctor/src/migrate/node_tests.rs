@@ -4,6 +4,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::migrate::check::{Check, CheckRequest};
+use crate::migrate::compare::Comparison;
 use aruna::inbound::{IncomingFixture, initialize_incoming_fixture};
 use aruna::tasks::incoming::outbox::drive_sync_drain;
 use aruna::tasks::incoming::restore::start_task_queues;
@@ -372,6 +374,23 @@ fn joined_node_proves() {
     }
 }
 
+/// The documents whose text `compare` finds to differ between two migrated folders.
+fn differing_texts(folders: [&Path; 2]) -> Vec<String> {
+    let files = folders.map(|folder| {
+        let request = CheckRequest {
+            database_path: folder.to_path_buf(),
+            ..CheckRequest::default()
+        };
+        let path = folder.with_extension("json");
+        let file = std::fs::File::create(&path).unwrap();
+        Check::read(request).unwrap().write(file).unwrap();
+        path
+    });
+    let mut found = Comparison::read(&files).unwrap().differences;
+    found.retain(|text| text.contains("another content of shown text"));
+    found
+}
+
 // The old release left a late edit out of a text of the second node. Once migrated and started, that
 // node shows the same text as the first one, which it makes from its own graph.
 #[test]
@@ -384,6 +403,7 @@ fn started_node_renews() {
     let (texts, rows) = (merged_texts(&node_rows(&first.to)), node_rows(&second.to));
     assert_eq!(texts.len(), 2);
     assert_ne!(merged_texts(&rows), texts);
+    assert_eq!(differing_texts([&first.to, &second.to]).len(), 1);
     let state = &rows[&(NODE_STATE_KEYSPACE.to_string(), NODE_STATE_KEY.to_vec())];
     let state: PersistedNodeState = decode(state).unwrap();
     let secret = iroh::SecretKey::from_bytes(&state.net_secret_key);
@@ -393,4 +413,8 @@ fn started_node_renews() {
         (shown != texts).then(|| format!("{shown:?}"))
     });
     node.stop(&second.to, kind);
+    assert_eq!(
+        differing_texts([&first.to, &second.to]),
+        Vec::<String>::new()
+    );
 }
