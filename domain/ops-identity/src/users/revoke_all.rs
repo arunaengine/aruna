@@ -61,7 +61,7 @@ impl RevokeAllOperation {
         Self { config }
     }
 
-    /// Moves the cutoff past now and past `ahead`, where a deactivation may have put it already.
+    /// Moves the cutoff past now and past `ahead`, where a deactivation or a sign-out put one.
     fn cutoff(&self, ahead: Option<u64>) -> Next<()> {
         let now = self.config.now;
         // The revocation set takes no cutoff that lies further ahead than the grace.
@@ -111,7 +111,8 @@ impl Operation for RevokeAllOperation {
                 match allowed {
                     Ok(true) => {
                         let target = &self.config.target;
-                        let read = UserCutoffOperation::new(target.realm_id, target);
+                        // Signing out can have moved the cutoff of the sessions further ahead.
+                        let read = UserCutoffOperation::new(target.realm_id, target).sessions();
                         Ok(Next::Call(IoCall::child(read)))
                     }
                     Ok(false) => Err(RevokeAllError::Refused),
