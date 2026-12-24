@@ -29,6 +29,7 @@ use aruna_core::structs::placement::transition::{
     BucketCompletion, BucketDrain, BucketPlan, PlacementTransition, TransitionLimits,
     TransitionPlan, TransitionStatus,
 };
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::shard::verify::ShardVerifiedOperation;
@@ -664,6 +665,79 @@ fn odd_documents_named() {
     assert!(problems[0].contains(&without), "{problems:?}");
     let deleted = Ulid::from_bytes(deleted.try_into().unwrap());
     assert!(problems[0].contains(&format!("{deleted} (it is deleted")));
+}
+
+// An edit from before release 3.0.0-alpha.134 stands for the state of its graph. Without that graph
+// it would get lost, unless the document is deleted or belongs to other nodes.
+#[test]
+fn lost_edit_named() {
+    let (folder, events) = changed_document();
+    let document_id = events[0].record.document_id;
+    let rows = node_rows(&folder.from);
+    let mut deletions = rows_of(&rows, DOCUMENT_LIFECYCLE_KEYSPACE);
+    let (deleted, _) = deletions.find(|(_, value)| value[0] == 1).unwrap();
+    let deleted = Ulid::from_bytes(deleted.try_into().unwrap());
+    let add = |document_id: Ulid, later: u64, payload: &[u8]| {
+        let mut log = rows_of(&rows, EVENT_LOG_KEYSPACE);
+        let (_, value) = log
+            .find(|(key, _)| key[..16] == document_id.to_bytes())
+            .unwrap();
+        type Head = (Ulid, MetadataRegistryRecord, UserId, NodeId);
+        let (mut head, _) = postcard::take_from_bytes::<Head>(value).unwrap();
+        head.0 = Ulid::from_parts(head.0.timestamp_ms() + later, 1);
+        let key = document_event_key(document_id, head.0);
+        let value = [&postcard::to_allocvec(&head).unwrap()[..], payload].concat();
+        insert(
+            &open_database(&folder.from),
+            EVENT_LOG_KEYSPACE,
+            &key,
+            &value,
+        );
+    };
+    let edit = postcard::to_allocvec(&(2_u8, "{}", 7_u64)).unwrap();
+    add(deleted, 1, &edit);
+    // A checkpoint of the old release from before the document had its graph.
+    add(
+        document_id,
+        1,
+        &postcard::to_allocvec(&(6_u8, None::<()>, 7_u64)).unwrap(),
+    );
+    add(document_id, 2, &edit);
+    let problems = || Announced::of(&folder, None).problems;
+    assert_eq!(problems(), Vec::<String>::new());
+
+    let store = open_database(folder.from.join("craqle/store"));
+    let graphs = store
+        .keyspace("graphs", KeyspaceOptions::default())
+        .unwrap();
+    let iri = format!("craqle-term/v1\0<{}>", events[0].record.graph_iri);
+    let id = blake3::hash(iri.as_bytes());
+    for prefix in [b"M", b"K"] {
+        graphs
+            .remove([&prefix[..], &id.as_bytes()[..16]].concat())
+            .unwrap();
+    }
+    drop((graphs, store));
+    let found = problems();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("1 documents cannot be announced"));
+    assert!(found[0].contains(&format!("{document_id} (it has no graph")));
+
+    let rows = node_rows(&folder.from);
+    let (key, value) = rows_of(&rows, REALM_CONFIG_KEYSPACE).next().unwrap();
+    let mut config: RealmConfigDocument = decode(value).unwrap();
+    let node = folder.open().node;
+    for map in &mut config.candidate_maps {
+        map.nodes.retain(|other| other.node_id != node);
+    }
+    let value = postcard::to_allocvec(&config).unwrap();
+    insert(
+        &open_database(&folder.from),
+        REALM_CONFIG_KEYSPACE,
+        key,
+        &value,
+    );
+    assert_eq!(problems(), Vec::<String>::new());
 }
 
 // A persistent id whose author is gone can be announced by nobody, so the command names it.

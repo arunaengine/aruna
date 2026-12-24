@@ -203,11 +203,7 @@ fn match_documents(run: &mut Run<'_>) -> Result<(), BackupError> {
         let document = <[u8; 16]>::try_from(&key[..]).map(Ulid::from_bytes);
         let document =
             document.map_err(|_| refused("a document has no readable id".to_string()))?;
-        let id = graph_id(&MetadataRegistryRecord::graph_iri_for(document));
-        if old
-            .get(CRAQLE_GRAPHS_KEYSPACE, &state_key(META_PREFIX, &id))?
-            .is_some()
-        {
+        if has_graph(old, document)? {
             continue;
         }
         let status = old.get(MATERIALIZATION_STATUS_KEYSPACE, &key)?;
@@ -228,6 +224,12 @@ fn match_documents(run: &mut Run<'_>) -> Result<(), BackupError> {
         ));
     }
     Ok(())
+}
+
+pub(super) fn has_graph(old: &OldNode, document: Ulid) -> Result<bool, BackupError> {
+    let id = graph_id(&MetadataRegistryRecord::graph_iri_for(document));
+    let meta = old.get(CRAQLE_GRAPHS_KEYSPACE, &state_key(META_PREFIX, &id))?;
+    Ok(meta.is_some())
 }
 
 /// What a graph holds. Two are equal if they show the same to everybody.

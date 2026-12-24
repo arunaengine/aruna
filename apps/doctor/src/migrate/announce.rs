@@ -6,6 +6,7 @@
 use super::admin_events::{OldOutboxEvent, OldOutboxRecord, OpenCause};
 use super::compare::OpenShards;
 use super::events::EventReader;
+use super::graphs::has_graph;
 use super::rows::{Fate, NewRows, OldNode, RowError, Run, decode};
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::document::{
@@ -21,7 +22,7 @@ use aruna_core::keyspaces::{
     SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE, VAULT_RETIRED_KEYSPACE,
     WATCH_INTEREST_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE,
 };
-use aruna_core::metadata::{MetadataEventRecord, MetadataLifecycleRecord};
+use aruna_core::metadata::{MetadataEventPayload, MetadataEventRecord, MetadataLifecycleRecord};
 use aruna_core::placement::try_resolve_holders;
 use aruna_core::repository::link::RepositoryLink;
 use aruna_core::storage_entries::{
@@ -303,6 +304,17 @@ impl<'a> Announcer<'a> {
             return Err(RowError::unreadable(
                 "it is deleted, and a later change brought it back. Delete it again with the old \
                  release",
+            ));
+        }
+        // The state of the graph stands for the first edit from before release 3.0.0-alpha.134.
+        let mut states = events.iter().filter_map(|event| match &event.payload {
+            MetadataEventPayload::Checkpoint { snapshot } => Some(snapshot.is_none()),
+            _ => None,
+        });
+        let is_lost = !is_deleted && states.next() == Some(true) && self.holds(&placement)?;
+        if is_lost && !has_graph(self.old, document_id)? {
+            return Err(RowError::unreadable(
+                "it has no graph, so an edit from before release 3.0.0-alpha.134 would get lost",
             ));
         }
         let mut newest: Option<DocumentSyncRevision> = None;
