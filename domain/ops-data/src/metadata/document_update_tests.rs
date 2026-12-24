@@ -1099,15 +1099,73 @@ fn retry_follows_log() {
         assert_eq!(retry.on_conflict(1), AfterConflict::Rerun);
         retry.stamp(fixed_ms());
         retry.seed(ENTROPY);
-        assert!(matches!(retry.first(), Ok(Next::Call(IoCall::Effect(_)))));
+        let last = StorageEffect::Last {
+            key_space: EVENT_LOG_KEYSPACE,
+            prefix: Some(event_log_prefix(record.document_id)),
+            txn_id: None,
+        };
+        let read = IoCall::Effect(Box::new(Effect::Storage(last)));
+        assert_eq!(retry.first(), Ok(Next::Call(read)));
         let row = (event_log_key(record.document_id, logged), Vec::new().into());
         let read = retry.next(page(vec![row], None));
         assert!(matches!(read, Ok(Next::Call(IoCall::Read(_)))));
         retry
-            .next(IoResult::Values(vec![encoded(&record)]))
+            .next(IoResult::Values(vec![encoded(&record), None]))
             .unwrap();
         retry.next(IoResult::Values(vec![None, None])).unwrap();
         assert!(retry.event_id > logged);
+    }
+}
+
+// A holder with a clock ahead closed the document, and that event waits here for its projection.
+// The edit of a device must neither open the document again nor take the time of the event.
+#[tokio::test]
+async fn retry_keeps_private() {
+    use crate::metadata::projection::store_clock_skew;
+    use aruna_core::storage_entries as entries;
+    use aruna_runner::driver::{drive, drive_retry};
+    use aruna_runner::testing::{test_context, write_entries};
+    use aruna_storage::storage::memory::MemoryStorage;
+
+    let mut stored = record(&actor());
+    stored.public = true;
+    let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    stored.holder_node_ids.push(peer);
+    sort_node_ids(&mut stored.holder_node_ids);
+    let create = create_event(&stored);
+    let ahead_ms = 1u64 << 42;
+    let mut closing = create.clone();
+    closing.node_id = peer;
+    closing.event_id = Ulid::from_parts(ahead_ms, 1);
+    closing.record.last_event_id = closing.event_id;
+    (closing.record.updated_at_ms, closing.occurred_at_ms) = (ahead_ms, ahead_ms);
+    closing.record.public = false;
+    closing.payload = MetadataEventPayload::ApplyBatch {
+        batch: batch(&stored),
+        authored: batch_source(&upsert()).unwrap(),
+    };
+    let mut rows = entries::registry_write_entries(&stored).unwrap();
+    rows.push(entries::create_acceptance_entry(&create).unwrap());
+    rows.extend(entries::logged_event_entries(&create).unwrap());
+    rows.extend(entries::create_projection_entries(&closing).unwrap());
+
+    let mut edit = batch(&stored);
+    edit.actor = [8; 32];
+    let mutation = UpdateDocumentMutation::ApplyBatch {
+        batch: Box::new(edit),
+        authored: batch_source(&upsert()).unwrap(),
+    };
+    let mut input = config(actor(), &stored, mutation);
+    input.public = None;
+    for skew_ms in [u64::MAX, 0] {
+        let storage = MemoryStorage::open();
+        write_entries(&storage, rows.clone()).await;
+        let context = test_context(storage);
+        drive(store_clock_skew(skew_ms), &context).await.unwrap();
+        let build = || UpdateDocumentOperation::new(input.clone());
+        let edited = drive_retry(build, &context, b"private").await;
+        let expected = closing.event_id;
+        assert_eq!(edited, Err(UpdateDocumentError::GraphPending { expected }));
     }
 }
 
