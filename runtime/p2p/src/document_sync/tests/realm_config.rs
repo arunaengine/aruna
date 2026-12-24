@@ -1289,7 +1289,7 @@ async fn rejects_user_origin() {
     assert!(matches!(
         validate_relayed(&fixture).await,
         AdminEventValidation::Rejected(reason)
-            if reason == "group admin event origin is not a publisher-capable realm node"
+            if reason == "group admin event origin was no publisher-capable realm node"
     ));
 }
 

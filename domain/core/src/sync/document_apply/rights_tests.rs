@@ -289,7 +289,8 @@ impl World {
             origin_node_id: node_id,
             origin_seq: observed.sequence_for(&node_id) + 1,
             observed,
-            known_clocks: None,
+            // The realm of these tests never changes, so its documents have no state to name.
+            known_clocks: Some(Default::default()),
             actor: Actor {
                 node_id,
                 user_id: match author {

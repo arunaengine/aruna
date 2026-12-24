@@ -21,7 +21,9 @@ use aruna_core::document_apply::reads::{
 use aruna_core::document_apply::reconcile::ReconcileTopicsOperation;
 use aruna_core::document_apply::registry::{DocumentLifecyclePlan, GraphLifecyclePlan};
 use aruna_core::document_apply::validate::{ConfigSnapshot, ValidateAdminPlan};
-use aruna_core::document_apply::validate::{validate_group_authority, validate_user_authority};
+use aruna_core::document_apply::validate::{
+    realm_snapshot, validate_group_authority, validate_user_authority,
+};
 use aruna_core::document_apply::{ApplyError, PlacementOutcome};
 use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::events::NetEvent;
@@ -264,9 +266,13 @@ impl RowPlan for CheckPlan {
     type Error = ApplyError;
 
     fn plan(&self, rows: &mut PlanRows) -> Step<Planned<AdminEventValidation>> {
+        let (Self::Group(event, state) | Self::User(event, state)) = self;
+        let known = event.known_clocks.clone().unwrap_or_default();
+        let realm = realm_snapshot(rows, &mut None, event.actor.realm_id, &known)?;
+        let state = state.as_ref();
         let validation = match self {
-            Self::Group(event, state) => validate_group_authority(rows, event, state.as_ref())?,
-            Self::User(event, state) => validate_user_authority(rows, event, state.as_ref())?,
+            Self::Group(..) => validate_group_authority(rows, event, state, &realm)?,
+            Self::User(..) => validate_user_authority(rows, event, state)?,
         };
         Ok(Planned::output(validation))
     }
@@ -474,18 +480,6 @@ pub(crate) async fn store_watch_change(
 }
 
 impl DocumentSyncService {
-    pub(crate) fn document_topic_ids(&self) -> Result<Vec<::irokle::TopicId>> {
-        let topics = self
-            .node
-            .list_topics()
-            .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-        Ok(topics
-            .into_iter()
-            .filter(|topic| topic.event_type_id == DocumentBatch::TYPE_ID)
-            .map(|topic| topic.topic_id)
-            .collect())
-    }
-
     pub(crate) fn document_events_after(
         &self,
         topic_id: ::irokle::TopicId,

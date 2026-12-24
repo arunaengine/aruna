@@ -23,6 +23,7 @@ use super::registry::{
     DocumentLifecyclePlan, GraphLifecyclePlan, PidMappingPlan, PolicyDocumentPlan, Row,
 };
 use super::{ApplyError, PlacementOutcome};
+use crate::admin_documents::{AdminDocumentOperation, AdminDocumentTarget, KnownClocks};
 use crate::calls::{IoCall, IoResult, Next};
 use crate::config_authority::AdminEventValidation;
 use crate::deferred_topics::DocumentSyncDependency;
@@ -51,7 +52,7 @@ use crate::structs::execution::job::identity::JobId;
 use crate::structs::identity::group_delete::{
     GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
 };
-use crate::structs::identity::realm::RealmConfigDocument;
+use crate::structs::identity::realm::{RealmConfigDocument, RealmId};
 use crate::structs::persistent_id::{
     PersistentIdMapping, PersistentIdRevision, persistent_id_change, persistent_id_key,
     persistent_id_target,
@@ -1279,6 +1280,39 @@ fn check_refuses_signature() {
         validation,
         AdminEventValidation::Invalid("admin event is not signed by its origin node".to_string())
     );
+}
+
+// A change of a group names its realm and what it is judged by, or it counts nowhere.
+#[test]
+fn check_needs_clocks() {
+    let group_id = Ulid::from_parts(5, 5);
+    let target = DocumentTarget::GroupAuthorization { group_id };
+    let refusal = |known_clocks: Option<KnownClocks>, realm_id: RealmId| {
+        let mut event = single_event(1);
+        event.target = AdminDocumentTarget::Group { group_id };
+        event.op = AdminDocumentOperation::DisplayNameSet {
+            display_name: "group".to_string(),
+        };
+        event.known_clocks = known_clocks;
+        (event.actor.realm_id, event.actor.user_id) = (realm_id, UserId::nil(realm_id));
+        let mut plan = check_plan(event);
+        plan.target = target.clone();
+        plan.placement.shard = 1;
+        plan.placement.strategy_id = Ulid::from_parts(4, 4);
+        plan.topic_id = target.sync_topic_id(realm(), &plan.placement);
+        let bytes = plan.event.signing_bytes(&plan.placement).unwrap();
+        plan.signature = iroh::SecretKey::from_bytes(&[2; 32]).sign(&bytes);
+        match run(plan, &nothing()).output().0 {
+            AdminEventValidation::Rejected(reason) => reason,
+            other => panic!("not refused: {other:?}"),
+        }
+    };
+    let named = Some(KnownClocks::default());
+    let unnamed = "admin event does not name what its target is judged by";
+    assert_eq!(refusal(None, realm()), unnamed);
+    assert_ne!(refusal(named.clone(), realm()), unnamed);
+    let elsewhere = refusal(named, RealmId::from_bytes([9; 32]));
+    assert_eq!(elsewhere, "admin event belongs to another realm");
 }
 
 #[test]

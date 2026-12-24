@@ -78,9 +78,15 @@ fn document_target(event: &AdminDocumentEvent) -> DocumentTarget {
 async fn receive(
     storage: &StorageHandle,
     realm_id: RealmId,
-    event: AdminDocumentEvent,
+    mut event: AdminDocumentEvent,
 ) -> AdminEventValidation {
     let target = document_target(&event);
+    if let AdminDocumentTarget::Group { .. } = event.target {
+        // Who changes the group here has seen all of it.
+        let state = read_reducer_state(storage, &event.target).await;
+        let state = state.expect("the group state reads");
+        event.observed = state.map(|state| state.clock).unwrap_or_default();
+    }
     let placement = admin_test_placement();
     let topic_id = target.sync_topic_id(realm_id, &placement);
     let outcome = validate_admin_event(
@@ -264,7 +270,7 @@ async fn admits_federated_membership() {
         .contains(&foreign)
     );
 
-    let own = realm.revocation(&realm.foreign, 3, foreign);
+    let own = realm.revocation(&realm.foreign, 1, foreign);
     let own_hash = match &own.op {
         AdminDocumentOperation::ConfigTokenRevoked { token_hash, .. } => token_hash.clone(),
         _ => unreachable!(),
@@ -275,7 +281,7 @@ async fn admits_federated_membership() {
     );
     let cutoff = realm.config(
         &realm.owner,
-        5,
+        1,
         AdminDocumentOperation::ConfigTokenRevoked {
             token_hash: user_cutoff_hash(&foreign),
             expires_at: user_cutoff_expiry(unix_timestamp_secs() + REVOCATION_GRACE_SECS),

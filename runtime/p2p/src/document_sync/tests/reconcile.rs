@@ -425,23 +425,31 @@ async fn management_preserves_genesis() {
     let (_auth_dir, auth_storage) = test_storage();
     let auth_target = DocumentTarget::RealmAuthorization { realm_id };
     let auth_topic = auth_target.sync_topic_id(realm_id, &PlacementRef::NIL);
-    let genesis_role = test_admin_event(
+    let mut genesis_role = test_admin_event(
         Ulid::from_parts(1_612, 1),
         AdminDocumentTarget::Realm { realm_id },
         &nil_actor,
         1,
         AdminDocumentOperation::RealmRoleCreated {
             role: admin_role(
-                Ulid::from_parts(1_613, 1),
+                named_id(realm_id.as_bytes(), "realm_admin"),
                 "realm_admin",
                 &format!("/{realm_id}/admin/**"),
                 Permission::WRITE,
             ),
         },
     );
-    assert_eq!(
-        validate_admin_event(
-            &auth_storage,
+    genesis_role.known_clocks = Some(KnownClocks {
+        nodes: AdminDocumentClock::default().with_observed(nil_actor.node_id, 1),
+        ..KnownClocks::default()
+    });
+    // The first role names the config event that made its node a member, and waits for it.
+    for (storage, verdict) in [
+        (&storage, AdminEventValidation::Accepted),
+        (&auth_storage, AdminEventValidation::Waiting),
+    ] {
+        let judged = validate_admin_event(
+            storage,
             auth_topic,
             &auth_target,
             &genesis_role,
@@ -450,10 +458,9 @@ async fn management_preserves_genesis() {
             &sign_as_origin(&genesis_role, &PlacementRef::NIL),
             &mut ConfigValidationCache::default(),
         )
-        .await
-        .expect("storage succeeds"),
-        AdminEventValidation::Accepted
-    );
+        .await;
+        assert_eq!(judged.expect("storage succeeds"), verdict);
+    }
 
     let server_actor = test_actor(66, UserId::local(Ulid::generate(), realm_id), realm_id);
     let mut server_config = RealmConfigDocument::new(realm_id, Vec::new(), 3);
