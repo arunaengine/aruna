@@ -563,6 +563,65 @@ async fn opening_checks_window() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Sets the queued build of a change aside, as after many failures.
+async fn set_aside(
+    context: &DriverContext,
+    change: &MetadataEventRecord,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let letter = DeadLetterRecord {
+        job: MetadataMaterializationRecord::new(change, 1),
+        last_error: "failed too often".to_string(),
+        parked_at_ms: 1,
+        parks: 1,
+        requeue_at_ms: 1,
+    };
+    let rows = vec![dead_letter_entry(&letter)?];
+    aruna_runner::testing::write_entries(&context.storage_handle, rows).await;
+    let queued = StorageEffect::Delete {
+        key_space: DOCUMENT_JOB_KEYSPACE,
+        key: document_job_key(change.record.document_id, change.event_id),
+        txn_id: None,
+    };
+    context.storage_handle.send_storage_effect(queued).await;
+    Ok(())
+}
+
+// The build of a change is set aside, so the graph lacks its words and a new crate could not take
+// them back. A closed document waits for that build, while an open one goes on as before.
+#[tokio::test]
+async fn closed_change_waits() -> Result<(), Box<dyn std::error::Error>> {
+    for open in [false, true] {
+        let test = build_offline_context().await?;
+        let context = test.context.as_ref();
+        let record = built_document(&test, "datasets/change-aside").await?;
+        seed_group(&test, record.group_id).await?;
+        replace_crate(&test, &record, (open, "Crate 1")).await?;
+        process_materialization_batch(context).await?;
+        let aside = replace_crate(&test, &record, (open, "Crate 2")).await?;
+        let events = read_create_events(&test, record.document_id).await?;
+        let aside = events
+            .into_iter()
+            .find(|event| event.event_id == aside.last_event_id)
+            .ok_or("the logged change")?;
+        set_aside(context, &aside).await?;
+
+        let planned = replace_crate(&test, &record, (true, "Crate 3")).await;
+        if open {
+            planned?;
+            continue;
+        }
+        let expected = aside.event_id;
+        assert_eq!(planned, Err(UpdateDocumentError::GraphPending { expected }));
+        let tried = drive(RequeueParkedOperation::new(), context).await?;
+        assert_eq!(tried, 1, "the change set aside is tried again");
+        process_materialization_batch(context).await?;
+        replace_crate(&test, &record, (true, "Crate 3")).await?;
+        process_materialization_batch(context).await?;
+        assert_eq!(open_names(&test).await?, ["\"Crate 3\""]);
+    }
+    Ok(())
+}
+
 // A checkpoint without a snapshot is built while the change before it waits for another try, or is
 // set aside after many. It opens no closed document on its own, but an open one goes on. Once both
 // are built, everybody reads the new crate.
@@ -598,21 +657,7 @@ async fn empty_checkpoint_waits() -> Result<(), Box<dyn std::error::Error>> {
             Ok::<_, Box<dyn std::error::Error>>(())
         };
         if aside {
-            let letter = DeadLetterRecord {
-                job: MetadataMaterializationRecord::new(&waiting, 1),
-                last_error: "failed too often".to_string(),
-                parked_at_ms: 1,
-                parks: 1,
-                requeue_at_ms: 1,
-            };
-            let rows = vec![dead_letter_entry(&letter)?];
-            aruna_runner::testing::write_entries(&context.storage_handle, rows).await;
-            let queued = StorageEffect::Delete {
-                key_space: DOCUMENT_JOB_KEYSPACE,
-                key: document_job_key(record.document_id, waiting.event_id),
-                txn_id: None,
-            };
-            context.storage_handle.send_storage_effect(queued).await;
+            set_aside(context, &waiting).await?;
         } else {
             due(&waiting, u64::MAX).await?;
         }
