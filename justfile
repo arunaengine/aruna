@@ -23,6 +23,10 @@ test:
 	cargo nextest run --workspace --all-targets --all-features --locked --profile ci
 	cargo test --workspace --all-features --locked --doc
 
+# The workspace tests on Fjall and SQLite at the same time, with one short summary.
+test-databases *args:
+	python3 scripts/dev/test_databases.py {{args}}
+
 # The fast editing loop: selects the core and operations crate lib test
 # targets, still compiles their transitive dependencies, and executes only the
 # audited no-I/O state-machine, pure, decision and reducer tests.

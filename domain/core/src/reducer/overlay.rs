@@ -322,6 +322,7 @@ pub fn materialize_group_authorization(
         }
         _ => {}
     }
+    settle_administrators(&mut auth_doc.roles, reducer_state);
 }
 
 /// Applies one replicated realm authorization event to the stored document.
@@ -357,6 +358,27 @@ pub fn materialize_realm_authorization(
             );
         }
         _ => {}
+    }
+    settle_administrators(&mut auth_doc.roles, reducer_state);
+}
+
+/// Sets the users of the administrator roles from the reduced state. Any change of such a role can
+/// bring in or drop the user who stays as its last one, so every writer of the document calls it.
+pub fn settle_administrators(
+    roles: &mut HashMap<RoleId, Role>,
+    reducer_state: &AdminDocumentState,
+) {
+    let assignments = match &reducer_state.target {
+        AdminDocumentTarget::Group { .. } => reducer_state.materialized_group_assignments(),
+        _ => reducer_state.materialized_realm_assignments(),
+    };
+    for (role_id, role) in roles.iter_mut() {
+        if !reducer_state.administrator_role(*role_id, None) {
+            continue;
+        }
+        (role.assigned_users).retain(|user_id| !reducer_state.records_user(*role_id, *user_id));
+        role.assigned_users
+            .extend(assignments.get(role_id).into_iter().flatten());
     }
 }
 

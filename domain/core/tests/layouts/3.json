@@ -158,6 +158,12 @@
       "value": "010197000000000000000000000000000e00000009"
     },
     {
+      "name": "metadata document in metadata_recent_index",
+      "keyspace": "metadata_recent_index",
+      "key": "000001a0c48efba00197000000000000000000000000000d",
+      "value": ""
+    },
+    {
       "name": "metadata document in metadata_path_claims",
       "keyspace": "metadata_path_claims",
       "key": "01970000000000000000000000000003757067726164652f636865636b000197000000000000000000000000000d",

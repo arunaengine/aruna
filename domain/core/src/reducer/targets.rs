@@ -197,6 +197,9 @@ impl AdminDocumentState {
         active_roles: BTreeSet<RoleId>,
         role_of: fn(&str) -> Option<RoleId>,
     ) -> BTreeMap<RoleId, BTreeSet<UserId>> {
+        let last = (active_roles.iter())
+            .filter_map(|role_id| Some((*role_id, self.last_administrator(*role_id, None)?)));
+        let last: Vec<_> = last.collect();
         self.user_subject_ids
             .iter()
             .filter_map(|(path, version)| {
@@ -210,6 +213,7 @@ impl AdminDocumentState {
                     .contains(&role_id)
                     .then_some((role_id, user_id))
             })
+            .chain(last)
             .fold(BTreeMap::new(), |mut assignments, (role_id, user_id)| {
                 assignments
                     .entry(role_id)

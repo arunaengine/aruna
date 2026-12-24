@@ -257,7 +257,8 @@ identity may read, an anonymous caller only public documents.
 - `total_estimate` is only present on a first page of 24 documents or more. It counts the
   documents visible to the caller across all pages of the same filter, and is up to a few seconds
   old when there are many. It is absent when the caller may read only a part of the private
-  documents of a group, or when a path prefix matches many documents."#,
+  documents of a group, when a path prefix matches many documents, or when the documents of a
+  node belong to more than 1,024 groups."#,
     params(
         ("group_id" = Option<String>, Query, description = "Optional group ULID filter. Restricts the listing to that group; omitted lists every group visible to the caller"),
         ("path_prefix" = Option<String>, Query, description = "Normalized metadata path prefix, for example profiles/. Matches the prefix itself and any path directly below it, never a partial path segment"),

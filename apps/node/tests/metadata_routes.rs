@@ -55,6 +55,8 @@ use serde_json::json;
 use std::collections::HashSet;
 use tempfile::TempDir;
 
+use crate::topology::limit_dials;
+
 #[tokio::test]
 async fn presence_tracks_config() {
     let realm_id = test_realm_id(31);
@@ -605,7 +607,13 @@ async fn pagination_survives_failure() {
     let cursor = page1.next_cursor.clone().expect("more pages remain");
 
     // Drop a non-coordinator holder mid-session; paging must continue.
-    cluster.nodes[2].net.shutdown().await;
+    let dropped = &cluster.nodes[2].net;
+    limit_dials(
+        cluster.nodes.iter().map(|node| &node.net),
+        dropped.node_id(),
+    )
+    .await;
+    dropped.shutdown().await;
 
     let page2 = search_cluster_page(&cluster, "Corpus", 3, Some(cursor)).await;
     assert!(

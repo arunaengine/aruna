@@ -19,9 +19,9 @@ use crate::keyspaces::{
     GROUP_UPDATED_KEYSPACE, IRI_INDEX_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
     MATERIALIZATION_STATUS_KEYSPACE, METADATA_INDEX_KEYSPACE, NOTIFICATION_INBOX_KEYSPACE,
     NOTIFICATION_OUTBOX_KEYSPACE, PATH_CLAIM_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    PRUNE_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SUBJECT_INDEX_KEYSPACE,
-    SYNC_CONFLICT_KEYSPACE, SYNC_REVISION_KEYSPACE, VALIDATION_STATUS_KEYSPACE,
-    WATCH_SUBSCRIPTIONS_KEYSPACE,
+    PRUNE_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE, RECENT_INDEX_KEYSPACE, SHARD_MANIFEST_KEYSPACE,
+    SUBJECT_INDEX_KEYSPACE, SYNC_CONFLICT_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    VALIDATION_STATUS_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE,
 };
 use crate::metadata::{
     DeadLetterRecord, EventSize, GraphLifecycleRecord, GraphPruneRecord, IriIndexRecord,
@@ -107,6 +107,21 @@ pub fn parse_group_updated(key: &[u8]) -> Result<(GroupId, u64, Ulid), Conversio
         updated_at_ms,
         document_id,
     ))
+}
+
+/// `updated_at_ms (big-endian) || document_id`.
+pub fn recent_index_key(updated_at_ms: u64, document_id: Ulid) -> Key {
+    let mut bytes = Vec::with_capacity(24);
+    bytes.extend_from_slice(&updated_at_ms.to_be_bytes());
+    bytes.extend_from_slice(&document_id.to_bytes());
+    ByteView::from(bytes)
+}
+
+/// The time and document of a [`recent_index_key`].
+pub fn parse_recent_key(key: &[u8]) -> Result<(u64, Ulid), ConversionError> {
+    let key: &[u8; 24] = key.try_into()?;
+    let updated_at_ms = u64::from_be_bytes(key[..8].try_into()?);
+    Ok((updated_at_ms, Ulid::from_bytes(key[8..].try_into()?)))
 }
 
 /// The value of a [`group_updated_key`] row: whether everybody may read the record, and its shard.
@@ -947,6 +962,7 @@ pub fn registry_write_entries(
             record_bytes,
         ),
         group_updated_entry(record),
+        recent_index_entry(record),
         path_claim_entry(record),
     ])
 }
@@ -964,18 +980,31 @@ pub fn registry_delete_entries(record: &MetadataRegistryRecord) -> Vec<(KeySpace
             GROUP_UPDATED_KEYSPACE,
             group_updated_key(group_id, record.updated_at_ms, document_id),
         ),
+        (
+            RECENT_INDEX_KEYSPACE,
+            recent_index_key(record.updated_at_ms, document_id),
+        ),
         (PATH_CLAIM_KEYSPACE, path_claim_key(record)),
     ]
 }
 
-/// The rows that find a record by its group and path.
-pub fn registry_index_entries(record: &MetadataRegistryRecord) -> [(KeySpace, Key, Value); 2] {
-    [group_updated_entry(record), path_claim_entry(record)]
+/// The rows that find a record by its group, its time and its path.
+pub fn registry_index_entries(record: &MetadataRegistryRecord) -> [(KeySpace, Key, Value); 3] {
+    [
+        group_updated_entry(record),
+        recent_index_entry(record),
+        path_claim_entry(record),
+    ]
 }
 
 fn group_updated_entry(record: &MetadataRegistryRecord) -> (KeySpace, Key, Value) {
     let key = group_updated_key(record.group_id, record.updated_at_ms, record.document_id);
     (GROUP_UPDATED_KEYSPACE, key, group_updated_value(record))
+}
+
+fn recent_index_entry(record: &MetadataRegistryRecord) -> (KeySpace, Key, Value) {
+    let key = recent_index_key(record.updated_at_ms, record.document_id);
+    (RECENT_INDEX_KEYSPACE, key, ByteView::from(Vec::new()))
 }
 
 /// The index rows of `before` that no longer lead to the record once it is `after`.

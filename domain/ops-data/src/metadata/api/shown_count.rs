@@ -22,10 +22,12 @@ type CountTurn = Result<Next<Option<usize>>, MetadataApiError>;
 
 /// Private documents with mixed rights that are looked at one by one.
 const LOOKED_AT: usize = 2_048;
+/// Groups whose rights one count reads. With more, a page would wait for its total alone.
+const COUNTED_GROUPS: usize = 1_024;
 
 /// How many documents of one group, or of all, in the asked shards the caller may read here.
 /// Where its rights part the documents of a group, they are looked at one by one. `None` when
-/// these are too many for that.
+/// these or the groups are too many for that.
 #[derive(Debug, PartialEq)]
 pub struct ShownCountOperation {
     realm_id: RealmId,
@@ -148,8 +150,12 @@ impl Operation for ShownCountOperation {
                     Err(MetadataError::HandleMissing) => return Ok(Next::Done(None)),
                     Err(error) => return Err(MetadataApiError::Internal(error.to_string())),
                 };
+                let groups = self.groups(&counts);
+                if groups.len() > COUNTED_GROUPS {
+                    return Ok(Next::Done(None));
+                }
                 let (realm_id, auth) = (self.realm_id, self.auth.clone());
-                let access = ReadAccessOperation::for_groups(realm_id, auth, self.groups(&counts));
+                let access = ReadAccessOperation::for_groups(realm_id, auth, groups);
                 self.stage = ShownStage::Access(counts);
                 Ok(Next::Call(IoCall::child(access)))
             }
@@ -162,5 +168,36 @@ impl Operation for ShownCountOperation {
                 self.looked(*mixed, page)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod call_tests {
+    use super::*;
+    use crate::metadata::api::access::tests::realm;
+    use crate::tests::calls::{child, runs_child};
+    use aruna_core::structs::placement::record::PlacementRef;
+    use ulid::Ulid;
+
+    // The rights of so many groups are not read for a total, but one group is always counted.
+    #[test]
+    fn many_groups_uncounted() {
+        let groups = |count: usize| {
+            let mut counts = RecordCounts::default();
+            for seed in 1..=count as u64 {
+                counts.add(Ulid::from_parts(seed, 1), true, PlacementRef::NIL);
+            }
+            child(Ok::<_, MetadataError>(Arc::new(counts)))
+        };
+        let count = |group_id| {
+            let mut count = ShownCountOperation::new((realm(), None), (group_id, None));
+            assert!(runs_child(count.first()), "the kept counts are read");
+            count
+        };
+        assert!(runs_child(count(None).next(groups(COUNTED_GROUPS))));
+        let many = count(None).next(groups(COUNTED_GROUPS + 1));
+        assert_eq!(many, Ok(Next::Done(None)));
+        let one = Some(Ulid::from_parts(1, 1));
+        assert!(runs_child(count(one).next(groups(COUNTED_GROUPS + 1))));
     }
 }

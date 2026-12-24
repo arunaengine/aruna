@@ -427,8 +427,7 @@ fn host_ceiling_kept() {
     let (budget, ceiling) = (Budget::default(), Limits::default().bytes);
     let body = |fill: &str| format!("<p>{}</p>", fill.repeat(400 << 10));
     let note = "n".repeat(150 << 10);
-    let mut most = 0;
-    for files in (40..=100).step_by(4) {
+    let edge = |files: usize| {
         let runner = Runner::new();
         let id = runner.world.experiment("Run 7", &body("b"), &["aruna"]);
         runner.poll();
@@ -447,7 +446,6 @@ fn host_ceiling_kept() {
             used <= budget.total.bytes && used < ceiling,
             "{files} files: {used} bytes"
         );
-        most = most.max(used);
         let mut runs = 0;
         while !runner.marks(id).is_null() {
             runs += 1;
@@ -460,7 +458,19 @@ fn host_ceiling_kept() {
             );
         }
         assert_eq!(runner.world.get(id)["title"], "Renamed");
-    }
+        used
+    };
+    // Each number of files is a world of its own, so four threads share them.
+    let sizes: Vec<usize> = (40..=100).step_by(4).collect();
+    let most = std::thread::scope(|scope| {
+        let edge = &edge;
+        let shares = sizes.chunks(sizes.len().div_ceil(4));
+        let threads: Vec<_> = shares
+            .map(|share| scope.spawn(move || share.iter().map(|files| edge(*files)).max()))
+            .collect();
+        let mosts = threads.into_iter().map(|thread| thread.join().unwrap());
+        mosts.max().flatten().unwrap()
+    });
     assert!(most > 10 << 20, "the runs went to the edge: {most} bytes");
 }
 

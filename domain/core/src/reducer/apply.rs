@@ -29,6 +29,9 @@ impl AdminDocumentState {
         if self.applied_event_ids.contains(&event.event_id) {
             return Ok(AdminApplyStatus::Duplicate);
         }
+        if self.redefines_administrator(event) {
+            return Err(AdminDocumentError::AdministratorRole);
+        }
         let all_paths_stale = !matches!(
             &event.op,
             AdminDocumentOperation::PlacementBindingAppended { .. }

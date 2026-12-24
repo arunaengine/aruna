@@ -12,6 +12,7 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::keyspaces::{AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::reducer::overlay::settle_administrators;
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, reducer_state_key, stale_conflict_deletes,
@@ -26,6 +27,7 @@ use tracing::warn;
 use super::COMMIT_ATTEMPTS;
 use crate::admin_roles::RoleScope;
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::checked_write::CheckedWrite;
 use crate::auth::epoch_due::DueMarks;
 use crate::realm::mutate_placement::is_management;
 use crate::sync::outbox::record::{
@@ -115,19 +117,16 @@ impl Operation for SetAdminOperation {
             return Err(SetAdminError::Unauthorized);
         }
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: self.config.auth_context.clone(),
-                path: format!("/{realm_id}/admin/roles/{user_id}"),
-                required_permission: Permission::WRITE,
-            },
+            self.check(),
         ))))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<HashSet<UserId>>, SetAdminError> {
         if self.authorized {
             return result
-                .child::<HashSet<UserId>, SetAdminError>()?
-                .map(Next::Done);
+                .child::<Option<HashSet<UserId>>, SetAdminError>()??
+                .map(Next::Done)
+                .ok_or(SetAdminError::Unauthorized);
         }
         match result.child::<bool, AuthorizationError>()? {
             Ok(true) => {
@@ -157,8 +156,18 @@ impl SetAdminOperation {
     fn change(&self) -> IoCall {
         let config = self.config.clone();
         let seed = self.config.user_id.to_bytes();
-        let build = move || SetAdminWrite::new(config.clone());
+        let check = Some(self.check());
+        let build = move || CheckedWrite::new(check.clone(), SetAdminWrite::new(config.clone()));
         IoCall::retry_with(build, &seed)
+    }
+
+    fn check(&self) -> CheckPermissionsConfig {
+        let (realm_id, user_id) = (self.config.actor.realm_id, self.config.user_id);
+        CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: format!("/{realm_id}/admin/roles/{user_id}"),
+            required_permission: Permission::WRITE,
+        }
     }
 }
 
@@ -328,7 +337,14 @@ impl SetAdminWrite {
         } else {
             role.assigned_users.remove(&user_id);
         }
-        if role.assigned_users.is_empty() {
+        settle_administrators(&mut auth_doc.roles, &reducer_state);
+        let role = auth_doc
+            .roles
+            .get(&role_id)
+            .ok_or(SetAdminError::RoleMissing)?;
+        // The reducer keeps the last administrator, so a removal that leaves its user changed nothing.
+        let kept = !self.config.admin && role.assigned_users.contains(&user_id);
+        if kept || role.assigned_users.is_empty() {
             return Err(SetAdminError::LastAdmin);
         }
         let admins = role.assigned_users.clone();

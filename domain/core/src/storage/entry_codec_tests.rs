@@ -9,11 +9,11 @@ use ulid::Ulid;
 use super::{
     conflict_write_entries, graph_revision_change, iri_object_prefix, iri_reference_document,
     iri_reference_entry, iri_reference_key, iri_reference_prefix, metadata_document_key,
-    metadata_registry_key, parse_group_updated, parse_path_claim, parse_updated_value,
-    reducer_conflict_key, reducer_conflict_prefix, reducer_state_entry, reducer_state_key,
-    registry_delete_entries, registry_write_entries, shard_manifest_entry, shard_manifest_key,
-    shard_manifest_prefix, stale_conflict_deletes, sync_conflict_entry, sync_conflict_key,
-    sync_revision_entry, sync_revision_key,
+    metadata_registry_key, parse_group_updated, parse_path_claim, parse_recent_key,
+    parse_updated_value, reducer_conflict_key, reducer_conflict_prefix, reducer_state_entry,
+    reducer_state_key, registry_delete_entries, registry_write_entries, shard_manifest_entry,
+    shard_manifest_key, shard_manifest_prefix, stale_conflict_deletes, sync_conflict_entry,
+    sync_conflict_key, sync_revision_entry, sync_revision_key,
 };
 use crate::admin_documents::{AdminDocumentClock, AdminDocumentDot, AdminDocumentTarget};
 use crate::document::ShardManifestEntry;
@@ -24,7 +24,7 @@ use crate::id::NodeId;
 use crate::keyspaces::{
     DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
     GROUP_UPDATED_KEYSPACE, IRI_INDEX_KEYSPACE, METADATA_INDEX_KEYSPACE, PATH_CLAIM_KEYSPACE,
-    SHARD_MANIFEST_KEYSPACE, SYNC_CONFLICT_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    RECENT_INDEX_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_CONFLICT_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::{GraphLifecycleRecord, IriIndexRecord};
 use crate::reducer::{AdminAttributeVersion, AdminConflict, AdminDocumentState};
@@ -542,6 +542,7 @@ fn registry_bytes_reused() {
             METADATA_INDEX_KEYSPACE,
             DOCUMENT_INDEX_KEYSPACE,
             GROUP_UPDATED_KEYSPACE,
+            RECENT_INDEX_KEYSPACE,
             PATH_CLAIM_KEYSPACE,
         ]
     );
@@ -554,7 +555,10 @@ fn registry_bytes_reused() {
         parse_updated_value(&entries[2].2).unwrap(),
         (record.public, record.placement)
     );
-    let claim = parse_path_claim((&entries[3].1, &entries[3].2)).unwrap();
+    let recent = parse_recent_key(&entries[3].1).unwrap();
+    assert_eq!(recent, (record.updated_at_ms, record.document_id));
+    assert!(entries[3].2.is_empty());
+    let claim = parse_path_claim((&entries[4].1, &entries[4].2)).unwrap();
     assert_eq!(claim.document_path, record.document_path);
     assert_eq!(claim.document_id, record.document_id);
     assert_eq!(claim.event_id, record.establishing_event_id);

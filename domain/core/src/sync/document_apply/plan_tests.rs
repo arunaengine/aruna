@@ -71,16 +71,16 @@ use crate::testing::batch_payload;
 use crate::types::{Key, KeySpace, Value};
 use crate::user::id::UserId;
 
-type Stored = BTreeMap<(KeySpace, Key), Value>;
+pub(super) type Stored = BTreeMap<(KeySpace, Key), Value>;
 
 const NOW_MS: u64 = 5_000;
 
 /// What a plan decided over the stored rows.
 #[derive(Debug)]
-struct Ran<T> {
-    output: Result<T, ApplyError>,
-    deletes: Vec<(KeySpace, Key)>,
-    writes: Vec<Row>,
+pub(super) struct Ran<T> {
+    pub(super) output: Result<T, ApplyError>,
+    pub(super) deletes: Vec<(KeySpace, Key)>,
+    pub(super) writes: Vec<Row>,
 }
 
 impl<T> Ran<T> {
@@ -123,7 +123,7 @@ fn scan_answer(effect: Effect, stored: &Stored) -> IoResult {
     })))
 }
 
-fn run<P>(plan: P, stored: &Stored) -> Ran<P::Output>
+pub(super) fn run<P>(plan: P, stored: &Stored) -> Ran<P::Output>
 where
     P: RowPlan<Error = ApplyError>,
     P::Output: PartialEq,
