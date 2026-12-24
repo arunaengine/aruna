@@ -4,14 +4,20 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::compare::OpenShards;
+use crate::merge::refused;
 use crate::repair::node_layout::open_stopped;
+use crate::repair::node_state;
+use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes};
 use aruna_core::errors::ConversionError;
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, SYNC_SPACE_PREFIX};
 use aruna_core::types::{Key, KeySpace, Value};
+use aruna_storage::storage::sealing::row_aad;
 use blake3::Hasher;
 use byteview::ByteView;
 use commonstorage::backup::{BackupError, RowWriter};
 use commonstorage::{Database, Durability, KeyspaceOptions, OpenOptions, Readable, Snapshot};
+use iroh::SecretKey;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
@@ -85,12 +91,17 @@ impl<'a> Run<'a> {
 /// document sync and graph databases begin with their prefix in one database.
 pub(super) struct OldNode {
     stores: [(&'static str, Database, Snapshot); 3],
+    /// Opens the rows that the node seals at rest.
+    row_key: CredentialEncryptionKey,
+    pub(super) node: NodeId,
 }
 
 impl OldNode {
     pub(super) fn open(main: Database, sync: &Path, graph: &Path) -> Result<Self, BackupError> {
         let open = |folder| open_stopped(folder, OpenOptions::new().read_only(true));
         let (sync, graph) = (open(sync)?, open(graph)?);
+        let state = node_state(&main)?;
+        let state = state.ok_or_else(|| refused("the node has no identity".to_string()))?;
         let stores = [
             (SYNC_SPACE_PREFIX, sync),
             (GRAPH_SPACE_PREFIX, graph),
@@ -101,6 +112,8 @@ impl OldNode {
                 let snapshot = store.snapshot();
                 (prefix, store, snapshot)
             }),
+            row_key: CredentialEncryptionKey::derive(&state.net_secret_key),
+            node: SecretKey::from_bytes(&state.net_secret_key).public(),
         })
     }
 
@@ -121,6 +134,16 @@ impl OldNode {
             Some(rows) => Ok(snapshot.get(&rows, key)?),
             None => Ok(None),
         }
+    }
+
+    /// The plain value of a row that the node sealed for its keyspace and key.
+    pub(super) fn open_sealed(
+        &self,
+        name: &str,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Vec<u8>, RowError> {
+        open_bytes(&self.row_key, value, &row_aad(name, key)).map_err(RowError::unreadable)
     }
 
     pub(super) fn holds_rows(&self, name: &str) -> Result<bool, BackupError> {

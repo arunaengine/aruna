@@ -10,7 +10,8 @@ use crate::merge::{free_space, refused};
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use crate::repair::node_state;
 use crate::storage::{STAGING_PREFIX, ensure_target_path};
-use aruna_core::keyspaces::GRAPH_SPACE_PREFIX;
+use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, NODE_STATE_KEYSPACE};
+use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
 use commonstorage::backup::BackupError;
 use commonstorage::staging::Staging;
 use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
@@ -26,6 +27,7 @@ pub mod compare;
 mod documents;
 mod earlier_rows;
 mod events;
+mod forms;
 mod graphs;
 mod kinds;
 mod postings;
@@ -83,7 +85,10 @@ pub async fn migrate_node(request: MigrateRequest) -> Result<(), CliError> {
         println!("Every row was read and can be migrated. Nothing was written.");
         return Ok(());
     };
-    println!("The new folder holds every row, which was compared. Next steps:");
+    println!(
+        "The new folder holds every row, which was compared. The node does not start on it before \
+         its realm has decided over rights, users and settings. Next steps:"
+    );
     println!(
         "1. Keep the node stopped. Move {from} aside and move {to} to {from}, since stored paths \
          of local files begin with that folder.",
@@ -117,7 +122,7 @@ fn migrate(
     // The old databases stay open, and so locked, until the new folder has its place.
     let main = open_stopped(from, OpenOptions::new().read_only(true))?;
     check_form(&main, from)?;
-    let node = hex::encode(node_id(&main)?);
+    node_id(&main)?;
     let open_shards = match (&request.open_shards, node_state(&main)?) {
         (Some(path), Some(state)) => Some(read_shards(path, &state.realm_id)?),
         _ => None,
@@ -135,7 +140,7 @@ fn migrate(
     let mut output = MigrateOutput {
         from: from.display().to_string(),
         to: None,
-        node,
+        node: hex::encode(old.node.as_bytes()),
         keyspaces: Vec::new(),
         written: Vec::new(),
         content,
@@ -194,6 +199,9 @@ impl MigrateOutput {
         let mut run = Run::new(old, new);
         run.open_shards = open_shards;
         move_rows(&mut run)?;
+        // The node does not start with this row, which goes once the realm has decided.
+        run.new
+            .write(NODE_STATE_KEYSPACE, MIGRATION_ROW, b"rights")?;
         self.problems.append(&mut run.problems);
         let unreadable = run.counts.iter().filter_map(RowCount::problem);
         self.problems.extend(unreadable);
@@ -207,10 +215,12 @@ impl MigrateOutput {
 /// Gives each row of the old node its place in the new one, or counts why it has none.
 fn move_rows(run: &mut Run<'_>) -> Result<(), BackupError> {
     for name in run.old.names()? {
+        let old = run.old;
         match kind_of(&name) {
             Some(Kind::Keep | Kind::Rights) => run.each_row(&name, |new, key, value| {
+                let is_known = forms::read_row(old, &name, key, value)?;
                 new.write(&name, key, value)?;
-                Ok(Fate::Kept)
+                Ok(if is_known { Fate::Kept } else { Fate::Unread })
             })?,
             Some(Kind::Step(step)) => step(run, &name)?,
             Some(Kind::Drop) => run.each_row(&name, |_, _, _| Ok(Fate::Dropped))?,
