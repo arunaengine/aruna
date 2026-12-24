@@ -494,7 +494,7 @@ impl ExecutorBackend for ApptainerBackend {
             .map_err(io_error)?;
         let candidate = host_path(&root, &normalized)
             .canonicalize()
-            .map_err(io_error)?;
+            .map_err(|error| output_error(error, path))?;
         if !candidate.starts_with(&root) || !candidate.is_file() {
             return Err(BackendError::InvalidSpec(
                 "output is not a regular workspace file".to_string(),
@@ -1238,6 +1238,16 @@ fn remove_cgroup(path: &Path) -> Result<(), BackendError> {
 
 fn io_error(error: std::io::Error) -> BackendError {
     BackendError::Api(format!("Apptainer backend: {error}"))
+}
+
+/// The task has ended, so a later fetch finds the same workspace and a missing output is final.
+fn output_error(error: std::io::Error, path: &str) -> BackendError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            BackendError::InvalidSpec(format!("output path `{path}` does not exist"))
+        }
+        _ => io_error(error),
+    }
 }
 
 fn declared_outputs(attempt: &AttemptRecord) -> Result<OutputMatcher, BackendError> {

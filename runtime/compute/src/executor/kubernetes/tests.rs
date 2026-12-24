@@ -8,7 +8,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::archive::{ExecJoin, RangeBody, read_size, select_listed, stream_ranges};
+use super::archive::{ExecJoin, RangeBody, exec_result, read_size, select_listed, stream_ranges};
 use super::pods::{pod_settled, same_pod_uid};
 use super::status::{pull_refused, task_started};
 use super::*;
@@ -2125,17 +2125,46 @@ async fn rejects_changed_size() {
 async fn torn_size_joins() {
     let (mut reader, join) = exec(&[0, 0, 0], dropped());
 
-    let Err(error) = read_size(&mut reader, join).await else {
+    let Err(error) = read_size("/out/data", &mut reader, join).await else {
         panic!("a short size must fail");
     };
     assert!(matches!(&error, BackendError::Api(message) if message == "websocket reset"));
 
     // An older helper answers with a tar header, whose path is no size.
     let (mut reader, join) = exec(b"out/data\0\0\0\0", Ok(()));
-    let Err(error) = read_size(&mut reader, join).await else {
+    let Err(error) = read_size("/out/data", &mut reader, join).await else {
         panic!("a tar header must not pass as a size");
     };
     assert!(matches!(error, BackendError::InvalidSpec(_)));
+}
+
+// The helper's own exit code for a missing output is a fact about the task; any other failed
+// exec may pass.
+#[tokio::test]
+async fn missing_output_permanent() {
+    let ended = |code: &str| {
+        let status = json!({
+            "status": "Failure", "reason": "NonZeroExitCode",
+            "message": format!("command terminated with non-zero exit code {code}"),
+            "details": {"causes": [{"reason": "ExitCode", "message": code}]}
+        });
+        exec_result(serde_json::from_value(status).expect("an exec status"))
+    };
+
+    let (mut reader, join) = exec(b"", ended("3"));
+    let Err(error) = read_size("/out/result.txt", &mut reader, join).await else {
+        panic!("a missing output must fail");
+    };
+    assert!(
+        matches!(&error, BackendError::InvalidSpec(reason) if reason.contains("/out/result.txt")),
+        "{error}"
+    );
+
+    let (mut reader, join) = exec(b"", ended("1"));
+    let Err(error) = read_size("/out/result.txt", &mut reader, join).await else {
+        panic!("a failed exec must fail");
+    };
+    assert!(error.retryable(), "{error}");
 }
 
 #[test]
