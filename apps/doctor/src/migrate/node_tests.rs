@@ -28,7 +28,7 @@ use std::path::Path;
 use tokio::runtime::Runtime;
 
 /// Makes the nodes known to each other and restores the topics they share, as a start does.
-fn meet(nodes: &[Peer], realm: RealmId) {
+pub(in crate::migrate) fn meet(nodes: &[Peer], realm: RealmId) {
     for node in nodes {
         node.runtime.block_on(async {
             for peer in nodes {
@@ -50,7 +50,7 @@ fn meet(nodes: &[Peer], realm: RealmId) {
     }
 }
 
-fn write_rows(root: &Path, kind: DatabaseKind, rows: &NodeRows) {
+pub(in crate::migrate) fn write_rows(root: &Path, kind: DatabaseKind, rows: &NodeRows) {
     let database = Database::open(kind, root, OpenOptions::new()).unwrap();
     let spaces: BTreeSet<_> = rows.keys().map(|(space, _)| space).collect();
     for space in spaces {
@@ -74,7 +74,7 @@ fn merged_texts(rows: &NodeRows) -> BTreeMap<Vec<u8>, String> {
 }
 
 /// Repeats `check` until it answers nothing. Until then it tells what is still open.
-fn wait_until(mut check: impl FnMut() -> Option<String>) {
+pub(in crate::migrate) fn wait_until(mut check: impl FnMut() -> Option<String>) {
     let mut open = None;
     // The check waits on the runtimes of the nodes, which a runtime allows only in this way.
     let waiting = Runtime::new().unwrap();
@@ -86,7 +86,7 @@ fn wait_until(mut check: impl FnMut() -> Option<String>) {
 }
 
 /// Waits until all `nodes` hold the same documents.
-fn wait_agreed(nodes: &[Peer]) {
+pub(in crate::migrate) fn wait_agreed(nodes: &[Peer]) {
     wait_until(|| {
         let found: Vec<_> = nodes.iter().map(|node| documents(&node.rows())).collect();
         let agree = found.windows(2).all(|pair| pair[0] == pair[1]);
@@ -98,14 +98,14 @@ fn wait_agreed(nodes: &[Peer]) {
     });
 }
 
-fn stored_config(rows: &NodeRows, realm: RealmId) -> RealmConfigDocument {
+pub(in crate::migrate) fn stored_config(rows: &NodeRows, realm: RealmId) -> RealmConfigDocument {
     decode(&rows[&(REALM_CONFIG_KEYSPACE.to_string(), realm.as_bytes().to_vec())]).unwrap()
 }
 
 /// Enters `joining` as a server and starts the change that makes it a holder of every shard with
 /// documents, as an administrator does on the management node `node`. Answers the strategy of the
 /// shards and the number of the new map.
-fn admit(node: &Peer, joining: NodeId, realm: RealmId) -> (Ulid, u64) {
+pub(in crate::migrate) fn admit(node: &Peer, joining: NodeId, realm: RealmId) -> (Ulid, u64) {
     let rows = node.rows();
     let (listed, _) = rows_of(&rows, SHARD_MANIFEST_KEYSPACE).next().unwrap();
     let strategy_id = listed_placement(listed).unwrap().strategy_id;
@@ -172,7 +172,11 @@ fn admit(node: &Peer, joining: NodeId, realm: RealmId) -> (Ulid, u64) {
 
 /// Runs rounds of the placement work of every node until each one has all shards of `strategy_id`
 /// on the map `epoch`: the new holder proved each of them.
-fn hand_over(nodes: &[Peer], realm: RealmId, (strategy_id, epoch): (Ulid, u64)) {
+pub(in crate::migrate) fn hand_over(
+    nodes: &[Peer],
+    realm: RealmId,
+    (strategy_id, epoch): (Ulid, u64),
+) {
     let settings = DocumentTarget::RealmConfig { realm_id: realm };
     let settings = settings.sync_topic_id(realm, &PlacementRef::NIL);
     let peers: Vec<_> = nodes.iter().map(|node| node.net.node_id()).collect();

@@ -37,7 +37,7 @@ use commonstorage::{Database, KeyspaceOptions};
 use std::collections::BTreeSet;
 
 #[path = "node_tests.rs"]
-mod nodes;
+pub(in crate::migrate) mod nodes;
 
 /// What every node has to hold in the same form after all announcements.
 const AGREED_SPACES: [&str; 10] = [
