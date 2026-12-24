@@ -890,7 +890,7 @@ impl Check {
                 if (self.node.get(names::CRAQLE_GRAPHS_KEYSPACE, &clock)?).is_some() {
                     return Ok(());
                 }
-                graph_meta(value).map_err(RowError::unreadable)?.clock
+                meta.clock
             }
             _ => return Ok(()),
         };
