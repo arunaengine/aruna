@@ -57,6 +57,9 @@ fn small_handle(capacity: usize) -> (StorageHandle, super::handle::StorageReceiv
         transaction_cleanup: std::sync::Arc::new(parking_lot::Mutex::new(
             std::collections::BTreeMap::new(),
         )),
+        transaction_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
+            super::handle::TRANSACTION_SLOTS,
+        )),
         worker: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         secret_key: std::sync::Arc::new(std::sync::OnceLock::new()),
         vault_key: std::sync::Arc::new(std::sync::OnceLock::new()),
@@ -591,6 +594,7 @@ fn worker_exit_latches() {
         priority: _,
         metrics,
         transaction_cleanup: _,
+        transaction_slots: _,
         worker: _,
         secret_key: _,
         vault_key: _,
@@ -1095,6 +1099,7 @@ async fn abort_fence() {
             kind: super::handle::CleanupKind::CommitUnknown,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
     assert!(handle.retain_transaction(txn_id, true));
@@ -1120,6 +1125,7 @@ fn unknown_open_keeps() {
             kind: super::handle::CleanupKind::Open,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
     let mut owner = super::owner::TransactionOwner::new(std::sync::Arc::new(handle), txn_id);
@@ -1149,6 +1155,7 @@ async fn disconnected_clears_open() {
             kind: super::handle::CleanupKind::Open,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
 
@@ -1174,6 +1181,7 @@ fn delivery_aborts_start() {
             kind: super::handle::CleanupKind::Open,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
     let effect = StorageEffect::StartTransaction { read: true };
@@ -1216,6 +1224,7 @@ fn delivery_finishes_commit() {
             kind: super::handle::CleanupKind::CommitQueued,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
     let effect = StorageEffect::CommitTransaction { txn_id };
@@ -1246,6 +1255,7 @@ fn token_aborts_write() {
             kind: super::handle::CleanupKind::Open,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
     let effect = StorageEffect::Write {
@@ -1277,6 +1287,7 @@ fn commit_aborts_open() {
             kind: super::handle::CleanupKind::Open,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
     let effect = StorageEffect::CommitTransaction { txn_id };
@@ -1303,6 +1314,7 @@ fn duplicate_commit_safe() {
             kind: super::handle::CleanupKind::CommitUnknown,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
 
@@ -1331,6 +1343,7 @@ fn cleanup_cap_distinct() {
                 kind: super::handle::CleanupKind::Open,
                 attempts: 0,
                 queued: false,
+                slot: None,
             },
         );
     }
@@ -1359,6 +1372,7 @@ fn unknown_commit_runs() {
             kind: super::handle::CleanupKind::CommitUnknown,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
     let mut storage = super::worker::FjallStorage {
@@ -1421,6 +1435,7 @@ fn unknown_commit_retires() {
             kind: super::handle::CleanupKind::CommitUnknown,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
     let mut storage = super::worker::FjallStorage {
@@ -1471,6 +1486,7 @@ fn retry_skips_queued() {
             kind: super::handle::CleanupKind::Abort,
             attempts: 0,
             queued: true,
+            slot: None,
         },
     );
     let mut storage = super::worker::FjallStorage {
@@ -1524,6 +1540,7 @@ fn handoff_marks_queued() {
             kind: super::handle::CleanupKind::Open,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
 
@@ -1548,6 +1565,7 @@ fn queued_commit_fences() {
             kind: super::handle::CleanupKind::Open,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
     assert!(
@@ -1576,6 +1594,7 @@ async fn commit_full_aborts() {
             kind: super::handle::CleanupKind::Open,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
     let filler = StorageEffect::Read {
@@ -1619,6 +1638,7 @@ fn dropped_commit_unknown() {
             kind: super::handle::CleanupKind::CommitQueued,
             attempts: 0,
             queued: true,
+            slot: None,
         },
     );
 
@@ -1643,6 +1663,7 @@ fn terminal_entry_frees() {
             kind: super::handle::CleanupKind::Committed(1),
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
 
@@ -1652,24 +1673,43 @@ fn terminal_entry_frees() {
     assert!(receivers.foreground.try_recv().is_err());
 }
 
+// With every slot taken a start waits for its turn, and each way to end a transaction frees one.
 #[tokio::test]
-async fn transaction_cap() {
+async fn full_slots_wait() {
     let dir = tempdir().unwrap();
     let handle = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
-    let mut owners = Vec::with_capacity(super::handle::MAX_TRANSACTION_CLEANUP);
-    for _ in 0..super::handle::MAX_TRANSACTION_CLEANUP {
-        let owner = handle.start_transaction(true).await.unwrap();
-        owners.push(owner);
+    let mut owners = std::collections::VecDeque::new();
+    for index in 0..super::handle::TRANSACTION_SLOTS {
+        let owner = handle.start_transaction(index % 2 == 0).await.unwrap();
+        owners.push_back(owner);
+    }
+    let mut waiting = std::collections::VecDeque::new();
+    for index in 0..4 {
+        let mut start = Box::pin(handle.start_transaction(index % 2 == 0));
+        poll_queued(&mut start).await;
+        waiting.push_back(start);
     }
 
-    assert!(matches!(
-        handle
-            .send_storage_effect(StorageEffect::StartTransaction { read: true })
-            .await,
-        Event::Storage(StorageEvent::Error {
-            error: StorageError::CleanupCapacity
-        })
-    ));
+    // The commit of a backend finds room beside them.
+    let db = handle.database().unwrap();
+    let part = Box::new(super::tests_fronts::Silent);
+    let attached = handle.attach(db.transaction().unwrap(), part).unwrap();
+    drop(attached);
+
+    let mut committed = owners.pop_front().unwrap();
+    commit_transaction(&handle, committed.id().unwrap()).await;
+    committed.finish();
+    let mut aborted = owners.pop_front().unwrap();
+    abort_transaction(&handle, aborted.id().unwrap()).await;
+    aborted.finish();
+    // Two owners leave without a word: one that reads, and one the storage thread never heard of.
+    drop((owners.pop_front(), owners.pop_front()));
+    for start in waiting {
+        owners.push_back(start.await.unwrap());
+    }
+    let mut late = Box::pin(handle.start_transaction(false));
+    poll_queued(&mut late).await;
+    drop(late);
 
     for mut owner in owners {
         let txn_id = owner.id().unwrap();
@@ -1682,7 +1722,25 @@ async fn transaction_cap() {
         }
     }
     assert_eq!(handle.pending_transactions(), 0);
+    let free = handle.transaction_slots.available_permits();
+    assert_eq!(free, super::handle::TRANSACTION_SLOTS);
     assert!(handle.start_transaction(true).await.is_ok());
+}
+
+// Callers that each hold a transaction and start another end after the usual time of a request.
+#[tokio::test(start_paused = true)]
+async fn endless_wait_ends() {
+    let handle = super::memory::MemoryStorage::open();
+    let mut owners = Vec::new();
+    for _ in 0..super::handle::TRANSACTION_SLOTS {
+        owners.push(handle.start_transaction(false).await.unwrap());
+    }
+    let started = tokio::time::Instant::now();
+    let error = handle.start_transaction(false).await.err();
+    assert_eq!(error, Some(StorageError::CleanupCapacity));
+    assert_eq!(started.elapsed(), super::handle::STORAGE_REQUEST_TIMEOUT);
+    drop(owners);
+    assert!(handle.start_transaction(false).await.is_ok());
 }
 
 pub(super) async fn commit_transaction(handle: &StorageHandle, txn_id: Ulid) {

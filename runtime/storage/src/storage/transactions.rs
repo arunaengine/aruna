@@ -398,6 +398,7 @@ pub(super) fn reserve_txn(
             kind: CleanupKind::Open,
             attempts: 0,
             queued: false,
+            slot: None,
         };
         pending.insert(candidate, entry);
         return Ok(candidate);
