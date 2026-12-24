@@ -7,17 +7,17 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{REALM_CONFIG_KEYSPACE, USER_KEYSPACE};
+use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE, USER_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
+use aruna_core::reducer::{AdminDocumentError, AdminDocumentState, decode_reducer_state};
 use aruna_core::rows::values;
-use aruna_core::storage_entries::{reducer_state_entry, sync_revision_entry};
+use aruna_core::storage_entries::{reducer_state_entry, reducer_state_key, sync_revision_entry};
 use aruna_core::structs::identity::admin_audit::{AdminAuditAction, AdminAuditRecord};
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::types::GroupId;
+use aruna_core::types::{GroupId, Value};
 use aruna_core::user::id::UserId;
 use aruna_core::user::validation::{INSTALL_ATTRIBUTE, SERVICE_GROUP_ATTRIBUTE};
 use byteview::ByteView;
@@ -202,16 +202,21 @@ impl Operation for ServiceWrite {
         let config = (REALM_CONFIG_KEYSPACE, ByteView::from(*realm_id.as_bytes()));
         let [nodes, rights] = clock_reads(realm_id);
         let group = group_read(self.config.group_id);
-        Ok(Next::Call(IoCall::Read(vec![config, nodes, rights, group])))
+        let user_id = self.config.user_id;
+        let user = (USER_KEYSPACE, ByteView::from(user_id.to_bytes()));
+        let target = AdminDocumentTarget::User { user_id };
+        let state = (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target));
+        let reads = vec![config, nodes, rights, group, user, state];
+        Ok(Next::Call(IoCall::Read(reads)))
     }
 
     fn next(&mut self, result: IoResult) -> ServiceTurn {
         match self.stage {
             Stage::Config => {
-                let [value, nodes, rights, group] = values::<4>(result)?;
+                let [value, nodes, rights, group, user, state] = values::<6>(result)?;
                 let known = known_clocks(nodes, rights)?;
                 let known = with_group(known, self.config.group_id, group)?;
-                self.handle_config(value, &known)
+                self.handle_config(value, &known, (user, state))
             }
             Stage::Write => {
                 result.done()?;
@@ -254,8 +259,9 @@ impl ServiceWrite {
 
     fn handle_config(
         &mut self,
-        value: Option<aruna_core::types::Value>,
+        value: Option<Value>,
         known: &KnownClocks,
+        (user, state): (Option<Value>, Option<Value>),
     ) -> ServiceTurn {
         let config = value
             .as_deref()
@@ -264,7 +270,21 @@ impl ServiceWrite {
         if (self.guard).is_some_and(|guard| !guard.admits(config.as_ref())) {
             return Err(CreateServiceError::Superseded);
         }
-        self.write_user(config.as_ref(), known)
+        // Another node may have created the account meanwhile, and its state must stay. If only a
+        // part of that creation is here, another try finds the rest.
+        if let Some(user) = user.map(|bytes| User::from_bytes(&bytes)).transpose()? {
+            let ours = (Some(self.config.group_id), self.config.install);
+            return match (user.service_group(), user.install()) == ours {
+                true => Ok(Next::Done(user)),
+                false => Err(IoError::Conflict.into()),
+            };
+        }
+        let state = state.map(|bytes| decode_reducer_state(&bytes)).transpose();
+        self.write_user(
+            config.as_ref(),
+            known,
+            state.map_err(ConversionError::from)?,
+        )
     }
 
     /// Writes the record, its sync revision and the admin events other nodes replay.
@@ -272,6 +292,7 @@ impl ServiceWrite {
         &mut self,
         config: Option<&RealmConfigDocument>,
         known: &KnownClocks,
+        state: Option<AdminDocumentState>,
     ) -> ServiceTurn {
         let group = self.config.group_id.to_string();
         let mut user = User {
@@ -295,9 +316,9 @@ impl ServiceWrite {
             self.fence.add(actor.realm_id, config, [placement]);
         }
         let generation = self.fence.generation(&actor.realm_id, &placement);
-        let mut reducer_state = AdminDocumentState::new(AdminDocumentTarget::User {
-            user_id: user.user_id,
-        });
+        let user_id = user.user_id;
+        let mut reducer_state =
+            state.unwrap_or_else(|| AdminDocumentState::new(AdminDocumentTarget::User { user_id }));
         let revision =
             initial_sync_change(actor, placement, self.now_ms, self.ids.mint(self.now_ms));
         let mut writes = vec![

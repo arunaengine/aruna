@@ -17,8 +17,8 @@ use super::passes::PassNode;
 use super::plan_tests::Stored;
 use super::waiting::WaitingEvent;
 use crate::admin_documents::{
-    AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminRoleDefinition,
-    KnownClocks,
+    AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+    AdminRoleDefinition, KnownClocks,
 };
 use crate::document::{BatchEvent, DocumentEvent};
 use crate::join_request::{JoinDecision, JoinDecisionKind, JoinRequest};
@@ -807,11 +807,16 @@ fn claim(
     observed: AdminDocumentClock,
     counts: bool,
 ) -> usize {
-    let (_, known) = world.clocks(0, Subject::Group);
-    let event = world.event(node, author, Subject::Group, op, observed, known);
+    let subject = match op {
+        AdminDocumentOperation::UserAttributeSet { .. }
+        | AdminDocumentOperation::UserAttributeRemoved { .. } => Subject::Account,
+        _ => Subject::Group,
+    };
+    let (_, known) = world.clocks(0, subject);
+    let event = world.event(node, author, subject, op, observed, known);
     world.rules.sent.push(Sent {
         event,
-        subject: Subject::Group,
+        subject,
         author,
         change: None,
         verdict: Some(counts),
@@ -854,27 +859,21 @@ fn equal_decision_stands() {
     let asked = claim(&mut world, (0, 2), request, start, true);
     let seen = AdminDocumentClock::default()
         .with_observed(public(0), world.rules.sent[asked].event.origin_seq);
-    let decide = |kind, role_ids| AdminDocumentOperation::GroupJoinDecided {
-        decision: JoinDecision {
-            request_id: Ulid::from_parts(6, 6),
-            user_id: user(2),
-            kind,
-            decided_by: user(0),
-            reason: None,
-            decided_at: 2,
-            role_ids,
-        },
+    let deny = || {
+        let mut denied = approved();
+        if let AdminDocumentOperation::GroupJoinDecided { decision } = &mut denied {
+            (decision.kind, decision.role_ids) = (JoinDecisionKind::Denied, BTreeSet::new());
+        }
+        denied
     };
     // The state keeps the smaller dot of two equal values as the first one.
     let mut nodes = [1, DISHONEST];
     nodes.sort_by_key(|node| public(*node));
     let [smaller, larger] = nodes;
-    let deny = || decide(JoinDecisionKind::Denied, BTreeSet::new());
     let one = claim(&mut world, (smaller, 0), deny(), seen.clone(), true);
     let other = claim(&mut world, (larger, 0), deny(), seen.clone(), true);
-    let approve = decide(JoinDecisionKind::Approved, [role_id(Subject::Group)].into());
     let known = seen.with_observed(public(larger), 1);
-    let again = claim(&mut world, (larger, 0), approve, known, false);
+    let again = claim(&mut world, (larger, 0), approved(), known, false);
     let orders = [
         vec![asked, one, other, again],
         vec![asked, other, again, one],
@@ -900,6 +899,108 @@ fn equal_request_stands() {
     let changed = claim(&mut world, (1, 2), changed, known, false);
     let orders = [vec![one, changed, other], vec![other, one, changed]];
     agree_ordered(world, orders);
+}
+
+/// Approves the request of the second user under the common id.
+fn approved() -> AdminDocumentOperation {
+    AdminDocumentOperation::GroupJoinDecided {
+        decision: JoinDecision {
+            request_id: Ulid::from_parts(6, 6),
+            user_id: user(2),
+            kind: JoinDecisionKind::Approved,
+            decided_by: user(0),
+            reason: None,
+            decided_at: 2,
+            role_ids: [role_id(Subject::Group)].into(),
+        },
+    }
+}
+
+// Who had seen a request, or two that stand against each other, cannot make it again. That would
+// replace what an approval names, which a node may hear of only afterwards.
+#[test]
+fn repeated_request_refused() {
+    let ask = |author, message| AdminDocumentOperation::GroupJoinRequested {
+        request: requested(author, message),
+    };
+    let mut world = World::new();
+    let start = world.state(0, Subject::Group).clock;
+    let one = claim(&mut world, (1, 2), ask(2, "please"), start.clone(), true);
+    let seen = start.clone().with_observed(public(1), 1);
+    let decided = claim(&mut world, (0, 0), approved(), seen.clone(), true);
+    let repeat = claim(
+        &mut world,
+        (DISHONEST, 2),
+        ask(2, "please"),
+        seen.clone(),
+        false,
+    );
+    let orders = [vec![one, decided, repeat], vec![one, repeat, decided]];
+    agree_ordered(world, orders);
+
+    let mut world = World::new();
+    let one = claim(&mut world, (1, 2), ask(2, "please"), start.clone(), true);
+    let other = claim(&mut world, (DISHONEST, 3), ask(3, "please"), start, true);
+    let decided = claim(&mut world, (0, 0), approved(), seen.clone(), true);
+    let both = seen.with_observed(public(DISHONEST), 1);
+    let third = claim(&mut world, (DISHONEST, 3), ask(3, "third"), both, false);
+    let orders = [
+        vec![one, decided, other, third],
+        vec![one, other, third, decided],
+    ];
+    agree_ordered(world, orders);
+}
+
+// The same for the creation of a group, which every change of the group names.
+#[test]
+fn repeated_group_refused() {
+    let mut world = World::new();
+    let start = world.state(0, Subject::Group).clock;
+    let grant = operation(Change::Role(Subject::Group, 2, true));
+    let added = claim(&mut world, (1, 0), grant, start.clone(), true);
+    let repeat = AdminDocumentOperation::GroupCreated {
+        realm_id: realm(),
+        display_name: "group".to_string(),
+        owner: user(0),
+    };
+    let repeated = claim(&mut world, (DISHONEST, 0), repeat, start, false);
+    agree_ordered(world, [vec![added, repeated], vec![repeated, added]]);
+}
+
+// The owner and the install of a service account stay as they were set, also against the account
+// itself and an administrator of the realm, so a change that names them counts everywhere.
+#[test]
+fn owner_set_once() {
+    let set = |key: &str, value: String| AdminDocumentOperation::UserAttributeSet {
+        key: key.to_string(),
+        value,
+    };
+    let changes = [
+        set(SERVICE_GROUP_ATTRIBUTE, group().to_string()),
+        AdminDocumentOperation::UserAttributeRemoved {
+            key: SERVICE_GROUP_ATTRIBUTE.to_string(),
+        },
+        set(INSTALL_ATTRIBUTE, "other".to_string()),
+    ];
+    let AdminDocumentTarget::User { user_id } = target(Subject::Account) else {
+        panic!("the account is a user");
+    };
+    for change in changes {
+        for author in [user(0), user_id] {
+            let mut world = without_account();
+            manage(&mut world, 0, set(INSTALL_ATTRIBUTE, "install".to_string()));
+            let seen = world.state(0, Subject::Account).clock;
+            let rest =
+                (0..world.rules.sent.len()).filter(|index| !world.nodes[1].1.contains(index));
+            world.give(1, &rest.collect::<Vec<_>>(), false);
+            let off = manage(&mut world, 1, set(DEACTIVATED_ATTRIBUTE, "5".to_string()));
+            let changed = claim(&mut world, (DISHONEST, 0), change.clone(), seen, false);
+            world.rules.sent[changed].event.actor.user_id = author;
+            world.give(1, &[changed], false);
+            world.give(0, &[changed, off], false);
+            assert_eq!(world.agreed(0), world.agreed(1));
+        }
+    }
 }
 
 proptest! {

@@ -119,6 +119,12 @@ impl AdminDocumentState {
         (!versions.is_empty()).then(|| seen.map(|version| version.value.clone()).collect())
     }
 
+    /// Whether an author whose clock was `known` had seen any version of `path`. What is set only
+    /// once must not be set again by them: that would replace the version other changes name.
+    pub fn path_observed(&self, path: &str, known: &AdminDocumentClock) -> bool {
+        (self.versions(path).iter()).any(|version| known.observes(&version.dot))
+    }
+
     /// The value of `path` as the author of `event` had seen it, with their own events before.
     pub(super) fn value_seen(&self, event: &AdminDocumentEvent, path: &str) -> Option<String> {
         let mut known = event.observed.clone();
