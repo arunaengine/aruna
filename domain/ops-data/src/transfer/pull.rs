@@ -35,6 +35,7 @@ use bytes::Bytes;
 use tracing::warn;
 use ulid::Ulid;
 
+use super::copy::source_etag;
 use super::purge_steps::{DropCopyOperation, PurgeError};
 use crate::distribution::held::{HeldElsewhere, PullRequest, admitted, held_answer, held_call};
 use crate::distribution::keep::{
@@ -49,6 +50,9 @@ use aruna_core::replication_protocol::{BaoReadRefusal, BaoReadRequest, BaoReadTa
 use aruna_core::structs::storage::object_read::ResolvedObjectRange;
 
 type Blob = BackendStream<Result<Bytes, StreamError>>;
+
+/// The bytes a holder streams and the ETag it names for them.
+type Served = (Blob, Option<String>);
 
 /// A read through the holders, with the fill the caller may run beside it.
 #[derive(Debug, PartialEq)]
@@ -68,6 +72,7 @@ pub struct PullThroughOperation {
     range: Option<Range<u64>>,
     fill: Option<FillOperation>,
     location: Option<BackendLocation>,
+    etag: Option<String>,
 }
 
 /// What the pending call of a read through the holders answers.
@@ -97,11 +102,13 @@ impl Operation for PullThroughOperation {
         match self.step {
             PullStep::Member => self.planned(result.child::<Member, GetObjectError>()??),
             PullStep::Serve => {
-                let blob = result.child::<Blob, GetObjectError>()??;
+                let (blob, etag) = result.child::<Served, GetObjectError>()??;
+                self.etag = etag;
                 self.finish(blob)
             }
             PullStep::Whole => {
-                let whole = result.child::<Blob, GetObjectError>()??;
+                let (whole, etag) = result.child::<Served, GetObjectError>()??;
+                self.etag = etag;
                 self.spool(whole)
             }
             PullStep::Spool => self.spooled(result.event()?),
@@ -115,6 +122,7 @@ impl Operation for PullThroughOperation {
             PullStep::Kept => match result.blob()? {
                 BlobEvent::ReadFinished { blob, .. } => {
                     let location = self.location.take().ok_or(IoError::Unfinished)?;
+                    self.etag = source_etag(Some(&location), None);
                     self.step = PullStep::Pin;
                     Ok(Next::Call(pin_call(&location.backend_path, blob)))
                 }
@@ -135,6 +143,7 @@ impl PullThroughOperation {
             range: None,
             fill: None,
             location: None,
+            etag: None,
         }
     }
 
@@ -223,11 +232,14 @@ impl PullThroughOperation {
 
     fn finish(&mut self, blob: Blob) -> PullTurn {
         let held = self.request.held.clone();
+        let mut info = held.info();
+        // The ETag of an external reference is its source's, which no holder names.
+        info.etag = self.etag.take().filter(|_| held.blake3.is_some());
         Ok(Next::Done(Pulled {
             result: GetObjectResult {
                 blob,
                 location: None,
-                info: held.info(),
+                info,
                 metadata: held.metadata,
                 source_metadata: None,
                 source_binding: None,
@@ -312,8 +324,8 @@ impl Operation for FillOperation {
                     Ok(Next::Done(None))
                 }
             },
-            FillStep::Holders => match result.child::<Blob, GetObjectError>()? {
-                Ok(whole) => self.spool(whole),
+            FillStep::Holders => match result.child::<Served, GetObjectError>()? {
+                Ok((whole, _)) => self.spool(whole),
                 Err(error) => self.failed(&error.to_string()),
             },
             FillStep::Spool => self.spooled(result.event()?),
@@ -775,10 +787,10 @@ struct FromHoldersOperation {
     now_ms: u64,
 }
 
-type HolderTurn = Result<Next<Blob>, GetObjectError>;
+type HolderTurn = Result<Next<Served>, GetObjectError>;
 
 impl Operation for FromHoldersOperation {
-    type Output = Blob;
+    type Output = Served;
     type Error = GetObjectError;
 
     fn stamp(&mut self, now_ms: u64) {
@@ -801,8 +813,8 @@ impl Operation for FromHoldersOperation {
             read,
             Err(BaoReadError::Blob(_) | BaoReadError::Refused(BaoReadRefusal::BackendFailure))
         );
-        if let Some(BaoReadOutput::Stream { blob, .. }) = self.failures.consider(read) {
-            return Ok(Next::Done(blob));
+        if let Some(BaoReadOutput::Stream { blob, etag, .. }) = self.failures.consider(read) {
+            return Ok(Next::Done((blob, etag)));
         }
         if !failed {
             return self.ask_next();

@@ -213,7 +213,8 @@ impl Operation for CopyObjectOperation {
                     bucket: input.source_bucket.clone(),
                     key: input.source_key.clone(),
                     version_id: input.source_version_id,
-                });
+                })
+                .with_records();
                 self.step = CopyStep::Head;
                 Ok(Next::Call(IoCall::child(head)))
             }
@@ -327,11 +328,14 @@ impl CopyObjectOperation {
         let (location, metadata) = (head.location.as_ref(), head.source_metadata.as_ref());
         let modified = source_modified(head.version_created_at, location, metadata);
         let etag = source_etag(location, metadata);
-        evaluate_source_conditions(&input.conditions, etag.as_deref(), modified, true)?;
+        // A record-only version of a distributed bucket is read through a holder, never kept. Its
+        // record names no ETag, so the conditions wait for the holder's answer.
+        let record_only = (head.source_binding.as_ref()).is_some_and(record_only);
+        if !record_only {
+            evaluate_source_conditions(&input.conditions, etag.as_deref(), modified, true)?;
+        }
         let stamp = self.stamp;
         self.step = CopyStep::Finish;
-        // A record-only version of a distributed bucket is read through a holder, never kept.
-        let record_only = (head.source_binding.as_ref()).is_some_and(record_only);
         if head.location.is_none() && input.references == CopyReferences::Preserve && !record_only {
             let keep = KeepReferenceOperation::new(
                 input,

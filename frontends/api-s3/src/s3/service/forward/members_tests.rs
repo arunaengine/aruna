@@ -1653,6 +1653,66 @@ async fn record_answers_head() {
     assert_eq!(alone.version_id, held.version_id);
 }
 
+/// Copies one version of `q/src` on node 3 to `t/dst`, which that node coordinates.
+async fn copy_version(
+    members: &Members,
+    version: &str,
+    (matching, changed): (Option<&ETag>, Option<&ETag>),
+) -> Result<s3s::dto::CopyObjectOutput, s3s::S3ErrorCode> {
+    let node = &members.nodes[3];
+    let input = s3s::dto::CopyObjectInput::builder()
+        .bucket(BUCKET.to_string())
+        .key("t/dst".to_string())
+        .copy_source(s3s::dto::CopySource::Bucket {
+            bucket: BUCKET.into(),
+            key: "q/src".into(),
+            version_id: Some(version.into()),
+        })
+        .copy_source_if_match(matching.cloned().map(ETagCondition::ETag))
+        .copy_source_if_none_match(changed.cloned().map(ETagCondition::ETag))
+        .build()
+        .unwrap();
+    let copy = request(input, Method::PUT, members.user_on(3), node.bucket().await);
+    let copied = node.service.copy_object(copy).await;
+    copied
+        .map(|response| response.output)
+        .map_err(|error| error.code().clone())
+}
+
+// The same member copies that version to a key it coordinates, under the conditions a holder
+// checks, also when it keeps the bytes it reads.
+#[tokio::test]
+async fn record_copies_here() {
+    for strategy in [DataStrategy::Stream, DataStrategy::CopyOnUse] {
+        let (members, version) = record_member(strategy).await;
+        let tag = head_version(&members, 2, &version).await.e_tag.unwrap();
+        let other = ETag::Strong("other".into());
+        let mut refusals = Vec::new();
+        for conditions in [
+            (Some(&tag), None),
+            (Some(&other), None),
+            (None, Some(&tag)),
+            (None, Some(&other)),
+            (None, None),
+        ] {
+            refusals.push(copy_version(&members, &version, conditions).await.err());
+        }
+        let refused = Some(s3s::S3ErrorCode::PreconditionFailed);
+        assert_eq!(
+            refusals,
+            [None, refused.clone(), refused, None, None],
+            "{strategy:?}"
+        );
+        let (body, copied) = read(&members, 3, "t/dst").await;
+        assert_eq!(body, b"held");
+        assert_eq!(copied.e_tag, Some(tag));
+        assert_eq!(
+            origin_of(&members, 3, "t/dst").await,
+            global_copy(&members, &version)
+        );
+    }
+}
+
 // A HEAD of a missing key the member keeps records of is a plain miss.
 #[tokio::test]
 async fn head_miss_local() {
