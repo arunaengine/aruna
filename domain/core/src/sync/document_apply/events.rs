@@ -283,7 +283,12 @@ impl ApplyEventPlan {
             if let Err(reason) = validate_pid_mapping(*document_id, mapping, &entered) {
                 return self.reject(format!("invalid persistent id mapping: {reason}"));
             }
-            if !published_by(self.topic_id, self.actor_id, &mapping.revision.actor) {
+            // A relay brings a create as its author made it, with the active id of that author.
+            let author = mapping.revision.actor;
+            let created = (lifecycle.upsert()).is_some_and(|create| create.node_id == author)
+                && change.current.actor == author
+                && mapping.is_active();
+            if !created && !published_by(self.topic_id, self.actor_id, &author) {
                 return self.reject("persistent id mapping revision actor is not its publisher");
             }
         }

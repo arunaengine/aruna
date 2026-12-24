@@ -33,6 +33,7 @@ use crate::document::{
 };
 use crate::effects::{Effect, StorageEffect};
 use crate::events::{Event, StorageEvent};
+use crate::id::NodeId;
 use crate::keyspaces::{
     APPLIED_OPS_KEYSPACE, APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE,
     DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE, GROUP_DELETE_KEYSPACE, ID_MAPPING_KEYSPACE,
@@ -45,7 +46,8 @@ use crate::metadata::{
 use crate::operation::{Operation, TransactionMode};
 use crate::row_plan::{PlanOperation, PlanRows, RowPlan};
 use crate::storage_entries::{
-    create_event_entry, document_lifecycle_key, shard_revision_entry, sync_revision_key,
+    create_event_entry, document_lifecycle_key, lifecycle_revision_change, shard_revision_entry,
+    sync_revision_key,
 };
 use crate::structs::execution::job::identity::JobId;
 use crate::structs::identity::group_delete::{
@@ -823,6 +825,53 @@ fn create_enters_mapping() {
     let alone = CreateBatchPlan::new(Vec::new(), Vec::new(), Vec::new()).unwrap();
     let ran = run(alone.applying(vec![newer]), &with_row(stored, row(&active)));
     assert_eq!(entered(ran), [withdrawn]);
+}
+
+// A relay brings a create as its author made it, so the active id in it may be the author's. An id
+// of a third node and a withdrawal in the author's name stay refused.
+#[test]
+fn relayed_create_vouches() {
+    let (pending, stored) = accepted_create();
+    let mut create = pending.record;
+    create.node_id = node();
+    let (document_id, placement) = (create.record.document_id, create.record.placement);
+    let [relay, third] = [8, 9].map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public());
+    let brought = |mapping: &PersistentIdMapping, publisher: NodeId| {
+        let lifecycle = MetadataLifecycleRecord::Create {
+            event: Box::new(create.clone()),
+            message: None,
+            mapping: Box::new(mapping.clone()),
+        };
+        let publisher = irokle::PeerId::from_bytes(*publisher.as_bytes());
+        let plan = ApplyEventPlan {
+            topic_id: config_topic(),
+            actor_id: irokle::actor_id_for(config_topic(), publisher),
+            realm_id: realm(),
+            identity: identity(),
+            event: DocumentEvent::Upsert {
+                event_id: create.event_id,
+                target: DocumentTarget::MetadataDocumentLifecycle { document_id },
+                bytes: postcard::to_allocvec(&lifecycle).unwrap(),
+                change: lifecycle_revision_change(&lifecycle, create.node_id, placement),
+            },
+        };
+        match run(plan, &stored).output() {
+            ApplyOutcome::Pending(pending) => pending.mapping,
+            ApplyOutcome::Rejected(_) => None,
+            other => panic!("a create waits for its batch or is refused: {other:?}"),
+        }
+    };
+    let active = active_mapping(document_id, 10);
+    let mut foreign = active.clone();
+    foreign.revision.actor = third;
+    let mut withdrawn = active.clone();
+    let revision = active_mapping(document_id, 20).revision;
+    assert!(withdrawn.admin_withdraw(UserId::nil(realm()), "retired".to_string(), revision));
+
+    assert_eq!(brought(&active, node()), Some(active.clone()));
+    assert_eq!(brought(&active, relay), Some(active));
+    assert_eq!(brought(&foreign, relay), None);
+    assert_eq!(brought(&withdrawn, relay), None);
 }
 
 // All rows that decide on a new document are read at once, so a pass over many documents replays
