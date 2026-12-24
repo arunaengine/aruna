@@ -9,16 +9,18 @@ use crate::error::CliError;
 use crate::explorer::ExplorerError;
 use crate::repair::floor_repair::clock_floor;
 use crate::repair::node_layout::{refuse_newer, stored_layout};
+use crate::repair::node_state;
 use crate::storage::{STAGING_PREFIX, ensure_target_path, path_taken};
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::keyspaces::{
     CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, METADATA_ACTOR_KEYSPACE, NFS_STATE_KEYSPACE,
-    S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_SPACE_PREFIX,
+    NODE_INFO_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_SPACE_PREFIX,
 };
 use aruna_core::metadata::MetadataActor;
 use aruna_core::node::state::author_series_row;
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor, restored_row};
 use aruna_core::structs::storage::broken::StorageCheck;
+use aruna_core::structs::storage::node_info::{NodeInfoDocument, node_info_key};
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, STAGE_TAG, VfsRecord};
 use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, METADATA_PREFIX, SYNC_PREFIX};
 use commonstorage::backup::{BackupError, BackupReader, BackupRecord, BackupStats, RowWriter};
@@ -242,6 +244,7 @@ fn restore_into(
     mark_restored(&main)?;
     start_series(&main)?;
     raise_floor(&main)?;
+    raise_announcement(&main)?;
     main.sync(Durability::SyncAll)?;
     Ok(bundle)
 }
@@ -319,6 +322,24 @@ fn raise_floor(main: &Database) -> Result<(), BackupError> {
     let floor = clock_floor(aruna_clock::unix_timestamp_secs());
     let floor = floor.max(stored.unwrap_or(0));
     rows.insert(HEARTBEAT_FLOOR_KEY, encode_floor(floor))?;
+    Ok(())
+}
+
+/// Raises the number of this node's info document, since peers may hold a later one. Without its
+/// drain the document differs from the one of the fenced start, which therefore publishes it.
+fn raise_announcement(main: &Database) -> Result<(), BackupError> {
+    let state = node_state(main).map_err(std::io::Error::other)?;
+    let Some(state) = state else { return Ok(()) };
+    let node_id = iroh::SecretKey::from_bytes(&state.net_secret_key).public();
+    let rows = main.keyspace(NODE_INFO_KEYSPACE, KeyspaceOptions::default())?;
+    let stored = rows.get(node_info_key(node_id))?;
+    if let Some(mut own) = stored.and_then(|row| NodeInfoDocument::from_bytes(&row).ok()) {
+        let number = &mut own.epoch.publisher_generation;
+        *number = (*number).max(aruna_clock::unix_timestamp_millis());
+        own.compute_draining = false;
+        let row = own.to_bytes().map_err(std::io::Error::other)?;
+        rows.insert(node_info_key(node_id), row)?;
+    }
     Ok(())
 }
 
@@ -409,17 +430,30 @@ mod tests {
         COMPUTE_DEPARTURE_KEYSPACE, HEARTBEAT_FLOOR_KEY, clock_floor, decode_floor, encode_floor,
     };
     use super::{DatabaseKind, restore_backup};
+    use crate::bundle::tests::identity;
     use crate::merge::tests::assert_old_graphs;
     use crate::tests::fixtures::{OLD_GRAPHS, built_kinds, named_kind};
     use crate::tests::fixtures::{open_database, open_graphs, open_sync};
     use aruna::backup::{BackupSources, write_backup};
+    use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
+    use aruna_core::id::NodeId;
     use aruna_core::keyspaces::{
-        CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, METADATA_ACTOR_KEYSPACE, S3_BUCKET_KEYSPACE,
-        STORAGE_CHECK_KEYSPACE, SYNC_SPACE_PREFIX,
+        CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, METADATA_ACTOR_KEYSPACE, NODE_STATE_KEY,
+        NODE_STATE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+        SYNC_SPACE_PREFIX,
     };
     use aruna_core::metadata::MetadataActor;
-    use aruna_core::node::state::{author_series_row, decode_series};
+    use aruna_core::node::state::{SetDrainOperation, author_series_row, decode_series};
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::node_state::PersistedNodeState;
+    use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
+    use aruna_core::structs::storage::node_info::{NodeInfoDocument, NodeUrls};
+    use aruna_core::user::id::UserId;
+    use aruna_ops_work::jobs::fence::RaiseFenceOperation;
+    use aruna_ops_work::node::info::flows::{RefreshInfoOperation, SeedInfoOperation};
+    use aruna_runner::driver::{DriverContext, drive, node_facts};
     use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, METADATA_PREFIX, SYNC_PREFIX};
+    use aruna_storage::storage::worker::FjallStorage;
     use commonstorage::backup::{BackupReader, BackupRecord, BackupWriter};
     use commonstorage::{Database, KeyspaceOptions, Readable};
     use std::path::Path;
@@ -637,6 +671,92 @@ mod tests {
     }
 
     // Peers may hold later numbers of this node than its backup, so it counts in a new series.
+    /// What a start of the node writes about itself, and what its first heartbeat then publishes.
+    async fn start_info(context: &DriverContext, node_id: NodeId, realm_id: RealmId) {
+        let (api, s3) = (None, None);
+        let (urls, facts) = (NodeUrls { api, s3 }, node_facts(context));
+        let seed = SeedInfoOperation::new(realm_id, node_id, urls, facts.clone(), false);
+        drive(seed, context).await.unwrap();
+        let refresh = RefreshInfoOperation::new(realm_id, node_id, 1, None, facts);
+        drive(refresh, context).await.unwrap();
+    }
+
+    /// The node info that `main` published last.
+    fn published_info(main: &Database) -> NodeInfoDocument {
+        let outbox = main.keyspace(SYNC_OUTBOX_KEYSPACE, KeyspaceOptions::default());
+        let last = main.snapshot().iter(&outbox.unwrap()).last().unwrap();
+        let record: DocumentOutboxRecord = postcard::from_bytes(&last.value().unwrap()).unwrap();
+        match record.event {
+            DocumentOutboxEvent::Upsert { bytes, .. } => NodeInfoDocument::from_bytes(&bytes),
+            event => panic!("not a node info document: {event:?}"),
+        }
+        .unwrap()
+    }
+
+    // Peers may hold a later announcement than the backup and send jobs here until a newer one.
+    #[tokio::test]
+    async fn restore_raises_announcement() {
+        let state: PersistedNodeState = postcard::from_bytes(&identity()).unwrap();
+        let node_id = iroh::SecretKey::from_bytes(&state.net_secret_key).public();
+        let realm_id = state.realm_id;
+        for draining in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("source");
+            let main = open_source(&root).main;
+            let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+            config.seed_default_placement();
+            config.ensure_node(node_id, RealmNodeKind::Server);
+            let actor = Actor {
+                node_id,
+                user_id: UserId::nil(realm_id),
+                realm_id,
+            };
+            let target = DocumentTarget::RealmConfig { realm_id };
+            for (space, key, value) in [
+                (NODE_STATE_KEYSPACE, NODE_STATE_KEY.to_vec(), identity()),
+                (
+                    target.storage_keyspace(),
+                    target.storage_key().to_vec(),
+                    config.to_bytes(&actor).unwrap(),
+                ),
+            ] {
+                let rows = main.keyspace(space, KeyspaceOptions::default()).unwrap();
+                rows.insert(key, value).unwrap();
+            }
+            drop(main);
+            let open = |folder: &Path| FjallStorage::open_test(folder.to_str().unwrap()).unwrap();
+            let context = DriverContext::storage_and_tasks(open(&root));
+            for drain in [!draining, draining] {
+                let drain = SetDrainOperation::new(drain);
+                drive(drain, &context).await.unwrap();
+                start_info(&context, node_id, realm_id).await;
+            }
+            let main = context.storage_handle.database().unwrap();
+            let mut peer = published_info(&main);
+            assert_eq!(peer.epoch.publisher_generation, 2);
+            assert_eq!(peer.compute_draining, draining);
+            peer.epoch.publisher_generation = 3;
+
+            let file = dir.path().join("node.backup");
+            std::fs::write(&file, backup_bytes(&root, &Source { main })).unwrap();
+            let mut last = peer;
+            for name in ["first", "second"] {
+                let target = dir.path().join(name);
+                restore_backup(&file, &target, named_kind()).unwrap();
+                let context = DriverContext::storage_and_tasks(open(&target));
+                let fence = RaiseFenceOperation::new(node_id, realm_id);
+                drive(fence, &context).await.unwrap();
+                start_info(&context, node_id, realm_id).await;
+                let published = published_info(&context.storage_handle.database().unwrap());
+                assert!(published.supersedes(&last), "{name}, draining {draining}");
+                assert!(published.compute_draining);
+                assert_eq!(published.demand.epoch, published.epoch);
+                assert_eq!(published.reservation.epoch, published.epoch);
+                last = published;
+            }
+        }
+    }
+
     #[test]
     fn restore_starts_series() {
         let dir = tempfile::tempdir().unwrap();
