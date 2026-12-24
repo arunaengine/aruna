@@ -25,7 +25,7 @@ use crate::operation::TransactionMode;
 use crate::reducer::overlay::reduced_admin_target;
 use crate::register::{Admission, admit_write};
 use crate::row_plan::{PlanRows, PlanStop, Planned, RowPlan};
-use crate::storage_entries::sync_revision_key;
+use crate::storage_entries::{sync_revision_entry, sync_revision_key};
 use crate::structs::execution::notification_watch::interest_dirty_key;
 use crate::structs::execution::setting::SettingChannel;
 use crate::structs::identity::realm::RealmId;
@@ -192,13 +192,31 @@ impl ApplyEventPlan {
         if let Err(reason) = shared_verdict(self.topic_id, self.actor_id, &self.event) {
             return self.reject(reason);
         }
-        let DocumentEvent::Upsert { target, bytes, .. } = &self.event else {
+        let DocumentEvent::Upsert {
+            target,
+            bytes,
+            change,
+            ..
+        } = &self.event
+        else {
             return Err(ApplyError::Invalid(
                 "shared realm document verdict admitted a non-upsert event".to_string(),
             )
             .into());
         };
-        let writes = plain_upsert(rows, target, bytes)?;
+        let mut writes = plain_upsert(rows, target, bytes)?;
+        // An event from before the restore of its node may come late. A node info has an epoch.
+        if !matches!(target, DocumentTarget::NodeInfo { .. }) {
+            let stored = rows
+                .read(SYNC_REVISION_KEYSPACE, sync_revision_key(target))?
+                .map(|value| postcard::from_bytes::<DocumentChange>(value.as_ref()))
+                .transpose()
+                .map_err(invalid)?;
+            if stored.is_some_and(|last| last.current.generation > change.current.generation) {
+                return Ok(Planned::output(ApplyOutcome::Skipped));
+            }
+            writes.push(sync_revision_entry(target, change).map_err(invalid)?);
+        }
         Ok(Planned::changes(
             ApplyOutcome::applied(target.clone()),
             Vec::new(),
@@ -793,13 +811,9 @@ pub(super) fn family_target(target: &DocumentTarget) -> bool {
     )
 }
 
-/// Documents written as they arrive need no transaction, and a Git row never changes under its
-/// key; every other family fences its write.
+/// A Git row never changes under its key; every other family fences its write.
 fn event_mode(target: &DocumentTarget) -> TransactionMode {
     match target {
-        DocumentTarget::NodeUsage { .. } | DocumentTarget::WatchInterest { .. } => {
-            TransactionMode::None
-        }
         DocumentTarget::GitRecord { .. } | DocumentTarget::GitPack { .. } => {
             TransactionMode::Separate
         }
