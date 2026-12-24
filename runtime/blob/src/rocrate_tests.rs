@@ -332,7 +332,7 @@ async fn follows_replaced_files() {
     advance(&live, &replaced, &mut refs).await;
     assert_eq!(held(&refs).await, pointer(&"b".repeat(64)).trim_end());
     let listing = tree(path, &refs["refs/heads/main"]).await;
-    assert!(listing.contains(&"notes.txt".to_string()));
+    assert!(listing.iter().any(|name| name == "notes.txt"));
 
     let client = pointer(&"c".repeat(64));
     let pushed = commit(path, &[("data/c.csv", client.as_str())], &[]).await;
