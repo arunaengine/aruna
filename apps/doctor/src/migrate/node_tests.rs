@@ -24,7 +24,7 @@ use aruna_ops_identity::sync::reconcile::SyncTopicsOperation;
 use aruna_runner::driver::drive_retry;
 use commonstorage::backup::RowWriter;
 use commonstorage::{DatabaseKind, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::runtime::Runtime;
 
 /// Makes the nodes known to each other and restores the topics they share, as a start does.
@@ -264,18 +264,21 @@ fn joined_node_proves() {
     }
 }
 
+/// Writes what `check` finds in `folder` into a file beside it.
+pub(in crate::migrate) fn check_folder(folder: &Path) -> PathBuf {
+    let request = CheckRequest {
+        database_path: folder.to_path_buf(),
+        ..CheckRequest::default()
+    };
+    let path = folder.with_extension("json");
+    let file = std::fs::File::create(&path).unwrap();
+    Check::read(request).unwrap().write(file).unwrap();
+    path
+}
+
 /// The documents whose text `compare` finds to differ between two migrated folders.
 fn differing_texts(folders: [&Path; 2]) -> Vec<String> {
-    let files = folders.map(|folder| {
-        let request = CheckRequest {
-            database_path: folder.to_path_buf(),
-            ..CheckRequest::default()
-        };
-        let path = folder.with_extension("json");
-        let file = std::fs::File::create(&path).unwrap();
-        Check::read(request).unwrap().write(file).unwrap();
-        path
-    });
+    let files = folders.map(check_folder);
     let mut found = Comparison::read(&files).unwrap().differences;
     found.retain(|text| text.contains("another content of shown text"));
     found

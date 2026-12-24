@@ -132,6 +132,18 @@ impl Comparison {
                 )));
             }
         }
+        // A holder leaves a document to its author. If nodes disagree about the holders of a shard,
+        // the author may turn out to be none, so all of them announce it.
+        let mut open = ShardSet::default();
+        for (id, held) in files.iter().flat_map(|file| &file.line.holders) {
+            let differs = |shard: &PlacementRef| {
+                files.iter().any(|file| {
+                    let known = file.line.holders.get(id);
+                    known.is_none_or(|known| !known.contains(shard))
+                })
+            };
+            open.merge(held.iter().filter(differs).collect());
+        }
         let nodes = files.iter().map(|file| Node {
             name: file.name.clone(),
             line: file.line.clone(),
@@ -145,7 +157,7 @@ impl Comparison {
             kinds: BTreeMap::new(),
             is_partial: false,
             is_moving: false,
-            open: ShardSet::default(),
+            open,
         };
         for form in [Form::Old, Form::New] {
             let present = comparison.of_form(form);
@@ -408,7 +420,7 @@ impl Comparison {
     }
 
     /// The shards whose holders differ, which only the files of several nodes tell.
-    fn open_shards(&self) -> Result<OpenShards, BackupError> {
+    pub(super) fn open_shards(&self) -> Result<OpenShards, BackupError> {
         let has_nodes = |form| self.of_form(form).len() > 1;
         if !has_nodes(Form::Old) && !has_nodes(Form::New) {
             return Err(refused(
@@ -795,8 +807,9 @@ fn write_sum<S: Serializer>(sum: &u128, serializer: S) -> Result<S::Ok, S::Error
     serializer.collect_str(&format_args!("{sum:032x}"))
 }
 
-/// The shards whose holders do not hold the same documents, so that each of them announces all it
-/// has. A JSON file: `{"realm": "<id>", "shards": {"<strategy id>": [3, 17]}}`.
+/// The shards whose holders lack documents of each other or are not the same by each node, so that
+/// every holder announces all it has. A JSON file: `{"realm": "<id>", "shards": {"<strategy id>":
+/// [3, 17]}}`.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OpenShards {
@@ -948,6 +961,33 @@ mod tests {
         assert!(two.notes[0].ends_with("are not here: c"), "{:?}", two.notes);
         // The third node may have the document of its shard.
         assert!(!two.differences.iter().any(|text| text.contains("away")));
+    }
+
+    #[test]
+    fn opens_disputed_shards() {
+        let folder = Folder::new();
+        let document = |on: u32| entry("document", "1", Place::Shard(shard(on)), &[(NEWEST, "5")]);
+        let one = [node("a", Form::Old), document(1), Line::End];
+        let two = [node("b", Form::Old), document(1), Line::End];
+        let open = |two: &[Line]| {
+            let files = [folder.write("one", &one), folder.write("two", two)];
+            let found = Comparison::read(&files).unwrap();
+            assert_eq!(found.differences, Vec::<String>::new());
+            found.open_shards().unwrap().shards
+        };
+        assert_eq!(open(&two), ShardSet::default());
+
+        // By the settings of the second node shard 1 moved from `a` to `d`.
+        let [Line::Node(mut other), document, end] = two else {
+            panic!("the first line is a node");
+        };
+        let mut left = other.holders["a"].clone();
+        left.remove(&[shard(1)].into_iter().collect(), &ShardSet::default());
+        other.holders.insert("a".to_string(), left);
+        let joined = [shard(1)].into_iter().collect();
+        other.holders.insert("d".to_string(), joined);
+        let expected = [shard(1)].into_iter().collect();
+        assert_eq!(open(&[Line::Node(other), document, end]), expected);
     }
 
     #[test]
