@@ -374,8 +374,19 @@ fn new_schema(
         .map_err(|error| refused(format!("the columns make no Iceberg schema: {error}")))
 }
 
+/// Whether a cast to integers can cut something off a column of this type without an error.
+pub(crate) fn holds_fractions(read: &DataType) -> bool {
+    match read {
+        DataType::Decimal32(_, scale)
+        | DataType::Decimal64(_, scale)
+        | DataType::Decimal128(_, scale)
+        | DataType::Decimal256(_, scale) => *scale > 0,
+        read => read.is_floating(),
+    }
+}
+
 /// The rows cast to `target`: columns matched by name, a missing optional one all null.
-fn fit(rows: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, QueryError> {
+pub(crate) fn fit(rows: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, QueryError> {
     let known: HashSet<&str> = target.fields().iter().map(|f| f.name().as_str()).collect();
     let incoming = rows.schema();
     if let Some(extra) = (incoming.fields().iter()).find(|f| !known.contains(f.name().as_str())) {
@@ -406,7 +417,7 @@ fn fit(rows: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, QueryError
         };
         // The cast cuts fractions off without an error, and a float rounds integers from 2^53 on.
         if let Some(read) = rows.column_by_name(name)
-            && read.data_type().is_floating()
+            && holds_fractions(read.data_type())
             && column.data_type().is_integer()
         {
             let read = cast_with_options(read, &DataType::Float64, &options).map_err(failed)?;

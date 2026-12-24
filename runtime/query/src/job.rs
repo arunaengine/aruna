@@ -29,6 +29,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use serde::{Deserialize, Serialize};
 
+use crate::import::{fit, holds_fractions};
 use crate::mapped::{MappedStorage, MappedStorageFactory};
 use crate::wire::WireTask;
 
@@ -416,16 +417,23 @@ async fn table_stream(frame: DataFrame, schema: &str) -> Result<Batches, QueryEr
     let arrow = Arc::new(arrow);
     let columns = arrow.fields().iter().map(|field| {
         let column = datafusion::prelude::ident(field.name());
+        // `fit` casts these itself, because a cast here would cut fractions off without an error.
+        let read = frame.schema().field_with_unqualified_name(field.name());
+        if field.data_type().is_integer()
+            && read.is_ok_and(|read| holds_fractions(read.data_type()))
+        {
+            return column;
+        }
         datafusion::prelude::cast(column, field.data_type().clone()).alias(field.name())
     });
-    let frame = frame.select(columns.collect::<Vec<_>>());
+    let columns: Vec<_> = columns.collect();
+    let frame = frame.select(columns);
     let frame = frame.map_err(|error| refused(error.to_string()))?;
     let stream = frame.execute_stream().await.map_err(failed)?;
     let fitted = arrow.clone();
-    let batches = stream.map_err(failed).and_then(move |batch| {
-        let fitted = RecordBatch::try_new(fitted.clone(), batch.columns().to_vec());
-        std::future::ready(fitted.map_err(|error| refused(error.to_string())))
-    });
+    let batches = stream
+        .map_err(failed)
+        .and_then(move |batch| std::future::ready(fit(&batch, &fitted)));
     Ok((Some(arrow), Box::pin(batches)))
 }
 
@@ -511,12 +519,39 @@ async fn put_json<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::arrow::array::{ArrayRef, Decimal128Array, Float64Array, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use object_store::memory::InMemory;
 
     use super::*;
+
+    #[tokio::test]
+    async fn refuses_cut_fractions() {
+        // A column of whole numbers takes no fraction, and no float that may have been rounded.
+        let target = r#"{"type":"struct","schema-id":0,"fields":[
+            {"id":1,"name":"id","required":false,"type":"long"}]}"#;
+        let floats = |values: Vec<f64>| Arc::new(Float64Array::from(values)) as ArrayRef;
+        let decimals = |values: Vec<i128>| {
+            let decimals = Decimal128Array::from(values).with_precision_and_scale(10, 2);
+            Arc::new(decimals.unwrap()) as ArrayRef
+        };
+        for (column, fits) in [
+            (floats(vec![7.0, -0.0]), true),
+            (floats(vec![7.0, 1.5]), false),
+            (floats(vec![9_007_199_254_740_992.0]), false),
+            (decimals(vec![700, 200]), true),
+            (decimals(vec![700, 150]), false),
+        ] {
+            let read = format!("{column:?}");
+            let batch = RecordBatch::try_from_iter([("id", column)]).unwrap();
+            let frame = SessionContext::new().read_batch(batch).unwrap();
+            let (_, batches) = table_stream(frame, target).await.unwrap();
+            let batches = batches.try_collect::<Vec<_>>().await;
+            let types = batches.map(|batches| batches[0].schema().field(0).data_type().clone());
+            assert_eq!(types.ok(), fits.then_some(DataType::Int64), "{read}");
+        }
+    }
 
     #[tokio::test]
     async fn streams_rotating_files() {
