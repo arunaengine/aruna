@@ -417,6 +417,22 @@ fn failed_step_kept() {
     assert_eq!(capture.next(answer), Err(output_read_error(&lost)));
 }
 
+// A result folder at an absolute path is copied below the control folder, before the logs in order.
+#[test]
+fn logs_outlast_folders() {
+    let copied: Vec<_> = (0..1100).map(|index| format!("root/{index:04}")).collect();
+    let mut control: Vec<_> = copied.iter().map(String::as_str).collect();
+    control.extend(["stderr", "stdout"]);
+    let (mut capture, _) = step_capture(&control);
+    step_saves(&mut capture);
+    let kept = |name: &str| {
+        let path = format!("/uwe/control/{name}");
+        (capture.selections.iter()).any(|output| output.container_path == path)
+    };
+    assert_eq!(capture.selections.len(), MAX_EXECUTION_OUTPUTS);
+    assert!(kept("stderr") && kept("stdout") && kept("root/0000"));
+}
+
 // A local destination's bucket is read for its hint; a remote one has none here.
 #[test]
 fn only_local_hinted() {

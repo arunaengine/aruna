@@ -304,7 +304,15 @@ impl CaptureOutputsOperation {
         let mut selections = distinct_selections(std::mem::take(&mut self.selections))?;
         let found = selections.len();
         if found > MAX_EXECUTION_OUTPUTS {
-            selections.sort_by(|left, right| left.container_path.cmp(&right.container_path));
+            // The logs of a step lie right in its control folder and are kept before all else.
+            let control = self.scope.spec.tags.get(WORKFLOW_CONTROL_TAG);
+            let rank = |output: &OutputSelection| {
+                let name = control.and_then(|control| output.container_path.strip_prefix(control));
+                let below = name.and_then(|name| name.strip_prefix('/'));
+                let copied = below.is_none_or(|name| name.contains('/'));
+                (copied, output.container_path.clone())
+            };
+            selections.sort_by_cached_key(rank);
             selections.truncate(MAX_EXECUTION_OUTPUTS);
             self.captured.excess = Some(JobError::permanent(format!(
                 "the job has {found} output files, but at most {MAX_EXECUTION_OUTPUTS} are kept: \
