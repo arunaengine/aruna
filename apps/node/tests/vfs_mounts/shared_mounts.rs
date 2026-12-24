@@ -408,7 +408,10 @@ pub(super) fn checkpoints(stage_dir: &Path) -> TestResult<Vec<(PathBuf, Ulid)>> 
 
 /// Opens a fresh file server state on the seed's stage folder, as a restarted node does, and
 /// runs the startup recovery against the seed's storage.
-async fn cold_start(mounts: &Mounts, stage_dir: &Path) -> TestResult<(DriverContext, ColdStart)> {
+pub(super) async fn cold_start(
+    mounts: &Mounts,
+    stage_dir: &Path,
+) -> TestResult<(DriverContext, ColdStart)> {
     let vfs = VfsHandle::open(VfsConfig {
         stage_dir: stage_dir.to_path_buf(),
         node_stage_bytes: 1 << 30,

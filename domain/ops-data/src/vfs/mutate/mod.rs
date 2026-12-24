@@ -365,6 +365,10 @@ fn moved_handle(
     if let Some(handle_id) = input.handle_id {
         let row = at(8);
         plan.guard(&VfsKey::Handle(scope.clone(), handle_id), row.clone())?;
+        // A checkpoint stored since the caller looked has to move too, so the caller comes back.
+        if input.stage.is_none() {
+            plan.guard(&VfsKey::LiveStage(scope.clone(), handle_id), None)?;
+        }
         if let Some(VfsHandleRow::Live(mut live)) = record_of::<VfsHandleRow>(row.as_ref())? {
             let position = aruna_core::structs::storage::vfs::CookiePosition {
                 directory_key: split_parent(&from).unwrap_or_default().0.to_string(),

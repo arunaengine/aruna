@@ -14,7 +14,7 @@ use aruna_core::structs::storage::vfs::{
     StageBase, VfsBootState, VfsKey, VfsRecord,
 };
 use aruna_core::vfs_effects::{ShareMode, VfsEffect, VfsEvent, VfsProtocol};
-use aruna_nfs::NfsBackend;
+use aruna_nfs::{NfsBackend, ObjectRef};
 use aruna_ops_data::s3::object::put::{PreparePutInput, PreparePutOperation, PutObjectConfig};
 use aruna_ops_data::vfs::io::{OpenInput, OpenResult, StageChange, WriteInput, WriteStable};
 use aruna_ops_data::vfs::mutate::RenameInput;
@@ -32,7 +32,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use ulid::Ulid;
 
-use super::shared_mounts::{checkpoints, kept_stages, nfs_writer, smb_edit};
+use super::shared_mounts::{checkpoints, cold_start, kept_stages, nfs_writer, smb_edit};
 use super::smb_client::WRITER;
 use super::{BUCKET, HostKey, Mounts, drop_publishing};
 use crate::shared::{TestResult, WAIT_CAP, wait_until};
@@ -132,13 +132,13 @@ impl<'a> SlowCopy<'a> {
         Ok(drive(prepare, context).await?.into_config(Some(body)))
     }
 
-    /// The move of `before.bin` with `data` to `after.bin`.
-    async fn rename(&self, data: &'static [u8]) -> TestResult<VfsRenameOperation> {
-        self.mounts.put("before.bin", data).await?;
-        let opened = self.open("before.bin", Ulid::generate()).await?;
+    /// The move of `from` with `data` to `after.bin`.
+    async fn rename(&self, from: &str, data: &'static [u8]) -> TestResult<VfsRenameOperation> {
+        self.mounts.put(from, data).await?;
+        let opened = self.open(from, Ulid::generate()).await?;
         let input = RenameInput {
             context: self.access()?,
-            from: "before.bin".to_string(),
+            from: from.to_string(),
             to: "after.bin".to_string(),
             kind: HandleKind::File,
             identity: opened.identity,
@@ -319,7 +319,7 @@ async fn rename_frees_bucket() -> TestResult<()> {
 async fn rename_steps(mounts: &Mounts) -> TestResult<()> {
     let slow = SlowCopy::new(mounts).await?;
     let data = b"bytes of a slow rename";
-    let renaming = slow.begin(slow.rename(data).await?).await?;
+    let renaming = slow.begin(slow.rename("before.bin", data).await?).await?;
     let worked = slow.work().await;
     slow.gate.add_permits(1);
     renaming.await??;
@@ -341,7 +341,8 @@ async fn deleted_source_refused() -> TestResult<()> {
 /// A file that S3 deletes while its bytes are copied is not renamed, and the copy goes.
 async fn deleted_steps(mounts: &Mounts) -> TestResult<()> {
     let slow = SlowCopy::new(mounts).await?;
-    let change = slow.rename(b"bytes of a deleted file").await?;
+    let change = slow.rename("before.bin", b"bytes of a deleted file");
+    let change = change.await?;
     let renaming = slow.begin(change).await?;
     mounts.delete("before.bin").await?;
     slow.gate.add_permits(1);
@@ -362,7 +363,8 @@ async fn revoked_rename_refused() -> TestResult<()> {
 /// The rights of the caller count when the rename commits, also after a long copy.
 async fn revoked_steps(mounts: &Mounts) -> TestResult<()> {
     let slow = SlowCopy::new(mounts).await?;
-    let change = slow.rename(b"bytes of a revoked key").await?;
+    let change = slow.rename("before.bin", b"bytes of a revoked key");
+    let change = change.await?;
     let renaming = slow.begin(change).await?;
     mounts.revoke_key().await?;
     slow.gate.add_permits(1);
@@ -401,6 +403,41 @@ async fn dropped_steps(mounts: &Mounts) -> TestResult<()> {
         mounts.exists("after.bin").await && slow.settled().await
     })
     .await
+}
+
+#[tokio::test]
+async fn late_checkpoint_moves() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = late_move_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// An NFS writer opens a file while a rename copies it, and its first edit is stored for good.
+/// The rename takes that edit along, so a restart shows it under the new name.
+async fn late_move_steps(mounts: &Mounts) -> TestResult<()> {
+    let slow = SlowCopy::new(mounts).await?;
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let change = slow.rename("shared.txt", b"first version").await?;
+    let renaming = slow.begin(change).await?;
+    let context = mounts.seed.context.clone();
+    let (nfs, caller, object, _) = nfs_writer(mounts, context, &mount, Some(b"EDIT!")).await?;
+    slow.gate.add_permits(1);
+    if renaming.await? == Err(VfsError::Conflict) {
+        // The server tells an NFS client to come back, which then renames the file as it is now.
+        let root = ObjectRef {
+            object_id: caller.export.root,
+            ..object
+        };
+        let renamed = nfs.rename(&caller, root, "shared.txt", root, "after.bin");
+        renamed.await.map_err(|status| format!("{status:?}"))?;
+    }
+    assert_eq!(mounts.get("after.bin").await?, b"first version");
+    let (_, report) = cold_start(mounts, &stage_dir).await?;
+    assert_eq!((report.restored, report.retained), (1, 0), "{report:?}");
+    assert!(slow.settled().await, "the rename leaves nothing behind");
+    Ok(())
 }
 
 #[tokio::test]
