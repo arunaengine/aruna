@@ -1,0 +1,458 @@
+//! Gives the changes of four admin documents to every node in random orders and compares the nodes
+//! with a plain reading of the rules.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use std::collections::BTreeSet;
+
+use proptest::prelude::*;
+use ulid::Ulid;
+
+use super::event_rules::{
+    Change, NODES, Rules, SUBJECTS, Sent, Subject, document, group, node_change, operation, public,
+    role_id, secret, target, user,
+};
+use super::fixtures::realm;
+use super::passes::PassNode;
+use super::plan_tests::Stored;
+use super::waiting::WaitingEvent;
+use crate::admin_documents::{
+    AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminRoleDefinition,
+    KnownClocks,
+};
+use crate::document::{BatchEvent, DocumentEvent};
+use crate::keyspaces::{
+    ADMIN_WAITING_KEYSPACE, APPLIED_OPS_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE,
+    DOCUMENT_STATE_KEYSPACE,
+};
+use crate::reducer::{AdminDocumentState, decode_reducer_state};
+use crate::storage_entries::reducer_state_key;
+use crate::structs::identity::auth::Actor;
+use crate::structs::identity::group::GroupAuthorizationDocument;
+use crate::structs::identity::realm::{
+    MetadataReplicationConfig, RealmAuthorizationDocument, RealmConfigDocument,
+    RealmDiscoveryConfig,
+};
+use crate::structs::identity::user::User;
+use crate::user::id::UserId;
+use crate::user::validation::SERVICE_GROUP_ATTRIBUTE;
+
+/// The last node belongs to the realm, but makes nothing.
+const HONEST: usize = NODES - 1;
+/// The first user owns the group and administers the realm for good.
+const USERS: u8 = 4;
+#[derive(Clone, Debug)]
+enum Turn {
+    Make {
+        node: usize,
+        author: u8,
+        change: Change,
+    },
+    /// Some of the events a node lacks arrive, whatever they name; a lost pass moves no cursor.
+    Give {
+        node: usize,
+        picks: Vec<usize>,
+        lost: bool,
+    },
+}
+
+fn change() -> impl Strategy<Value = Change> {
+    let kind = prop_oneof![Just(None), Just(Some(true)), Just(Some(false))];
+    let ranked = || prop_oneof![Just(Subject::Rights), Just(Subject::Group)];
+    let named = || prop_oneof![Just(Subject::Group), Just(Subject::Account)];
+    prop_oneof![
+        3 => (1..NODES, kind).prop_map(|(node, kind)| Change::Node(node, kind)),
+        4 => (ranked(), 1..USERS, prop::bool::weighted(0.6))
+            .prop_map(|(subject, user, given)| Change::Role(subject, user, given)),
+        4 => (named(), any::<u8>()).prop_map(|(subject, name)| Change::Name(subject, name)),
+    ]
+}
+
+fn turns() -> impl Strategy<Value = Vec<Turn>> {
+    let picks = prop::collection::vec(any::<usize>(), 1..6);
+    let turn = prop_oneof![
+        4 => (0..HONEST, 0..USERS, change())
+            .prop_map(|(node, author, change)| Turn::Make { node, author, change }),
+        5 => (0..HONEST, picks, prop::bool::weighted(0.2))
+            .prop_map(|(node, picks, lost)| Turn::Give { node, picks, lost }),
+    ];
+    prop::collection::vec(turn, 10..45)
+}
+
+struct World {
+    rules: Rules,
+    nodes: Vec<(PassNode, BTreeSet<usize>)>,
+}
+
+impl World {
+    /// Node 0 founds a realm with all nodes, a group, and a service account of the group.
+    fn new() -> Self {
+        let mut world = Self {
+            rules: Rules::default(),
+            nodes: vec![(PassNode::default(), BTreeSet::new()); HONEST],
+        };
+        use AdminDocumentOperation as Op;
+        let settings = Op::ConfigSettingsSet {
+            metadata_replication: MetadataReplicationConfig::new(1),
+            discovery: RealmDiscoveryConfig::Dynamic {
+                methods: Vec::new(),
+            },
+        };
+        let role = |subject| match subject {
+            Subject::Rights => {
+                let roles = RealmAuthorizationDocument::default_realm_doc(realm()).roles;
+                AdminRoleDefinition::from(&roles[&role_id(subject)])
+            }
+            _ => {
+                let owner = UserId::nil(realm());
+                let document =
+                    GroupAuthorizationDocument::default_group_doc(owner, realm(), group());
+                AdminRoleDefinition::from(&document.roles[&role_id(subject)])
+            }
+        };
+        let begin = [
+            (Subject::Config, node_change(0, Some(true))),
+            (Subject::Config, settings),
+            (Subject::Config, node_change(1, Some(true))),
+            (Subject::Config, node_change(2, Some(false))),
+            (Subject::Config, node_change(3, Some(true))),
+            (
+                Subject::Rights,
+                Op::RealmRoleCreated {
+                    role: role(Subject::Rights),
+                },
+            ),
+            (
+                Subject::Rights,
+                operation(Change::Role(Subject::Rights, 0, true)),
+            ),
+            (
+                Subject::Group,
+                Op::GroupCreated {
+                    realm_id: realm(),
+                    display_name: "group".to_string(),
+                    owner: user(0),
+                },
+            ),
+            (
+                Subject::Group,
+                Op::GroupRoleCreated {
+                    role: role(Subject::Group),
+                },
+            ),
+            (
+                Subject::Group,
+                operation(Change::Role(Subject::Group, 0, true)),
+            ),
+            (
+                Subject::Account,
+                Op::UserAttributeSet {
+                    key: SERVICE_GROUP_ATTRIBUTE.to_string(),
+                    value: group().to_string(),
+                },
+            ),
+            (
+                Subject::Account,
+                operation(Change::Name(Subject::Account, 0)),
+            ),
+        ];
+        for (subject, op) in begin {
+            let (own, known) = world.clocks(0, subject);
+            let event = world.event(0, 0, subject, op, own, known);
+            // The later nodes and the first administrators can change; the rest stays for good.
+            let change = match (&event.op, subject) {
+                (Op::ConfigNodeEnsured { .. }, _) => {
+                    let node = world.rules.sent.len().saturating_sub(1);
+                    Some(Change::Node(node, Some(node != 2)))
+                }
+                (Op::RealmAssignmentAdded { .. }, _) | (Op::GroupAssignmentAdded { .. }, _) => {
+                    Some(Change::Role(subject, 0, true))
+                }
+                _ => None,
+            };
+            world.send(event, subject, 0, change);
+            let index = world.rules.sent.len() - 1;
+            assert_eq!(world.rules.sent[index].verdict, Some(true));
+            world.give(0, &[index], false);
+        }
+        world
+    }
+
+    fn state(&self, node: usize, subject: Subject) -> AdminDocumentState {
+        let target = target(subject);
+        let key = (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target));
+        let stored = self.nodes[node].0.rows.get(&key);
+        let first = || AdminDocumentState::new(target.clone());
+        stored.map_or_else(first, |bytes| decode_reducer_state(bytes).unwrap())
+    }
+
+    /// What a node knows for a change of `subject`: the clock of that document, and the others.
+    fn clocks(&self, node: usize, subject: Subject) -> (AdminDocumentClock, Option<KnownClocks>) {
+        let clock = |subject| self.state(node, subject).clock;
+        let known = KnownClocks {
+            nodes: self.state(node, Subject::Config).node_clock(),
+            rights: match subject {
+                Subject::Rights => AdminDocumentClock::default(),
+                _ => clock(Subject::Rights),
+            },
+            group: (subject == Subject::Account).then(|| (group(), clock(Subject::Group))),
+        };
+        (
+            clock(subject),
+            (subject != Subject::Config).then_some(known),
+        )
+    }
+
+    fn event(
+        &self,
+        node: usize,
+        author: u8,
+        subject: Subject,
+        op: AdminDocumentOperation,
+        observed: AdminDocumentClock,
+        known_clocks: Option<KnownClocks>,
+    ) -> AdminDocumentEvent {
+        let node_id = public(node);
+        AdminDocumentEvent {
+            event_id: Ulid::from_parts(
+                self.rules.sent.len() as u64 + 1,
+                self.rules.sent.len() as u128,
+            ),
+            target: target(subject),
+            origin_node_id: node_id,
+            origin_seq: observed.sequence_for(&node_id) + 1,
+            observed,
+            known_clocks,
+            actor: Actor {
+                node_id,
+                user_id: user(author),
+                realm_id: realm(),
+            },
+            op,
+        }
+    }
+
+    fn send(
+        &mut self,
+        event: AdminDocumentEvent,
+        subject: Subject,
+        author: u8,
+        change: Option<Change>,
+    ) {
+        self.rules.sent.push(Sent {
+            event,
+            subject,
+            author,
+            change,
+            verdict: None,
+        });
+        self.rules.decide();
+    }
+
+    /// An honest node makes only what its author may.
+    fn make(&mut self, node: usize, author: u8, change: Change) {
+        let subject = change.subject();
+        let (own, known) = self.clocks(node, subject);
+        let event = self.event(node, author, subject, operation(change), own, known);
+        self.rules.sent.push(Sent {
+            event,
+            subject,
+            author,
+            change: Some(change),
+            verdict: None,
+        });
+        let index = self.rules.sent.len() - 1;
+        let verdict = self.rules.judged(index, &self.rules.decided());
+        match verdict.expect("an honest node names only what it took in") {
+            true => {
+                self.rules.decide();
+                self.give(node, &[index], false);
+            }
+            false => drop(self.rules.sent.pop()),
+        }
+    }
+
+    /// An event as it comes in its topic.
+    fn arrival(&self, index: usize) -> (irokle::TopicId, BatchEvent) {
+        let sent = &self.rules.sent[index];
+        let (target, placement) = document(sent.subject);
+        let topic = target.sync_topic_id(realm(), &placement);
+        let origin = sent.event.origin_node_id;
+        let key = (0..NODES).map(secret).find(|key| key.public() == origin);
+        let bytes = sent.event.signing_bytes(&placement).unwrap();
+        let event = BatchEvent {
+            event: DocumentEvent::AdminOperation {
+                target,
+                event: Box::new(sent.event.clone()),
+                placement,
+                origin_signature: key.unwrap().sign(&bytes),
+            },
+            actor: irokle::actor_id_for(topic, irokle::PeerId::from_bytes(*origin.as_bytes())),
+            actor_seq: index as u64 + 1,
+            position: 0,
+            // Who brings an event says nothing about it.
+            publisher_allowed: index % 2 == 0,
+        };
+        (topic, event)
+    }
+
+    /// Lets events arrive at a node, which then runs a pass.
+    fn give(&mut self, node: usize, indexes: &[usize], lost: bool) {
+        for index in indexes {
+            let (topic, event) = self.arrival(*index);
+            self.nodes[node]
+                .0
+                .topics
+                .entry(topic)
+                .or_default()
+                .push(event);
+            self.nodes[node].1.insert(*index);
+        }
+        let cursors = |rows: &Stored| -> Stored {
+            let cursors = rows
+                .iter()
+                .filter(|((space, _), _)| *space == APPLIED_OPS_KEYSPACE);
+            cursors
+                .map(|(row, value)| (row.clone(), value.clone()))
+                .collect()
+        };
+        let before = cursors(&self.nodes[node].0.rows);
+        let result = self.nodes[node].0.pass();
+        assert!(result.failed.is_none(), "{:?}", result.failed);
+        if lost {
+            let rows = &mut self.nodes[node].0.rows;
+            rows.retain(|(space, _), _| *space != APPLIED_OPS_KEYSPACE);
+            rows.extend(before);
+        }
+        self.check(node);
+    }
+
+    /// A node counts exactly what the rules count of the events it has all named ones of, and keeps
+    /// exactly the others waiting.
+    fn check(&self, node: usize) {
+        let (stored, arrived) = &self.nodes[node];
+        let (counted, waiting) = self.rules.expected(arrived);
+        let waits = stored
+            .rows
+            .iter()
+            .filter(|((space, _), _)| *space == ADMIN_WAITING_KEYSPACE);
+        let waits = waits.map(|(_, row)| WaitingEvent::from_bytes(row).unwrap().event.event_id());
+        let ids = |indexes: BTreeSet<usize>| -> BTreeSet<Ulid> {
+            (indexes
+                .into_iter()
+                .map(|index| self.rules.sent[index].event.event_id))
+            .collect()
+        };
+        assert_eq!(
+            waits.collect::<BTreeSet<_>>(),
+            ids(waiting),
+            "node {node} waits"
+        );
+        let applied = SUBJECTS.map(|subject| self.state(node, subject).applied_event_ids);
+        let applied: BTreeSet<Ulid> = applied.into_iter().flatten().collect();
+        assert_eq!(applied, ids(counted), "node {node} counts");
+    }
+
+    fn play(mut self, turns: Vec<Turn>) {
+        for turn in turns {
+            match turn {
+                Turn::Make {
+                    node,
+                    author,
+                    change,
+                } => self.make(node, author, change),
+                Turn::Give { node, picks, lost } => {
+                    let mut chosen = Vec::new();
+                    for pick in picks {
+                        let missing = (0..self.rules.sent.len())
+                            .filter(|index| !self.nodes[node].1.contains(index))
+                            .filter(|index| !chosen.contains(index));
+                        let missing: Vec<usize> = missing.collect();
+                        chosen.extend(missing.get(pick % missing.len().max(1)));
+                    }
+                    self.give(node, &chosen, lost);
+                }
+            }
+        }
+        // At the end every node gets the rest, each in another order.
+        for node in 0..self.nodes.len() {
+            let missing =
+                (0..self.rules.sent.len()).filter(|index| !self.nodes[node].1.contains(index));
+            let mut missing: Vec<usize> = missing.collect();
+            match node {
+                0 => {}
+                1 => missing.reverse(),
+                _ => missing.sort_by_key(|index| (index % 3, *index)),
+            }
+            self.give(node, &missing, false);
+        }
+        for sent in &self.rules.sent {
+            assert_eq!(sent.verdict, Some(true), "an honest change counts");
+        }
+        for node in 1..self.nodes.len() {
+            assert_eq!(self.agreed(node), self.agreed(0), "node {node} agrees");
+        }
+    }
+
+    /// All that the four documents say on a node.
+    fn agreed(&self, node: usize) -> Documents {
+        let rows = &self.nodes[node].0.rows;
+        let bytes = |subject| {
+            let (target, _) = document(subject);
+            rows.get(&(target.storage_keyspace(), target.storage_key()))
+                .unwrap()
+        };
+        let states = rows.iter().filter(|((space, _), _)| {
+            [DOCUMENT_STATE_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE].contains(space)
+        });
+        // The config lists its nodes in the order in which a node heard of them.
+        let mut config = RealmConfigDocument::from_bytes(bytes(Subject::Config)).unwrap();
+        config
+            .nodes
+            .sort_by(|one, other| one.node_id.cmp(&other.node_id));
+        Documents {
+            states: states
+                .map(|(row, value)| (row.clone(), value.clone()))
+                .collect(),
+            config,
+            rights: RealmAuthorizationDocument::from_bytes(bytes(Subject::Rights)).unwrap(),
+            group: GroupAuthorizationDocument::from_bytes(bytes(Subject::Group)).unwrap(),
+            account: User::from_bytes(bytes(Subject::Account)).unwrap(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Documents {
+    states: Stored,
+    config: RealmConfigDocument,
+    rights: RealmAuthorizationDocument,
+    group: GroupAuthorizationDocument,
+    account: User,
+}
+
+// A change counts by the right its author held, also where that right is gone by now.
+#[test]
+fn earlier_right_counts() {
+    let mut world = World::new();
+    world.make(0, 0, Change::Role(Subject::Rights, 1, true));
+    let all: Vec<usize> = (0..world.rules.sent.len()).collect();
+    world.give(1, &all, false);
+    world.make(1, 1, Change::Name(Subject::Group, 7));
+    let renamed = world.rules.sent.len() - 1;
+    world.make(0, 0, Change::Role(Subject::Rights, 1, false));
+    world.give(0, &[renamed], false);
+    let name = world.state(0, Subject::Group).materialized_group_name();
+    assert_eq!(name.as_deref(), Some("group 7"));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    // Whatever arrives in whatever order, every honest node counts what the rules count, keeps
+    // waiting what names something that is not there, and ends with the same four documents.
+    #[test]
+    fn documents_agree(turns in turns()) {
+        World::new().play(turns);
+    }
+}

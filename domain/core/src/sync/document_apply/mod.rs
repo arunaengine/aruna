@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 pub mod admin;
+#[cfg(test)]
+mod agreement_tests;
 pub mod batch;
 pub mod create;
 pub mod cursor;
