@@ -394,6 +394,14 @@ fn claim_keeps_folder() {
             let proof = lives.then(|| head(1, Some(8)));
             turn = operation.next(IoResult::Values(vec![proof, None]));
         }
+        // From now on the handle rests on what the lookup found, as a marker that is there now.
+        if let Ok(Next::Call(IoCall::Write(rows))) = &turn
+            && let [(_, _, row)] = rows.as_slice()
+        {
+            let row = VfsHandleRow::from_bytes(row).unwrap();
+            assert_eq!(row, VfsHandleRow::Live(live("d", rests("d/a", 4))));
+            turn = operation.next(IoResult::Done);
+        }
         let kept = matches!(&turn, Ok(Next::Done(found)) if found.handle_id == 5);
         assert_eq!(kept, lives, "{turn:?}");
     }

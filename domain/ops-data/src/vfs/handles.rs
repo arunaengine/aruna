@@ -483,12 +483,20 @@ impl ClaimHandleOperation {
         if !identity_holds(&live.identity, head.as_ref(), token) {
             return self.allocate(Some(handle_id));
         }
-        Ok(Next::Done(HandleAllocation {
+        self.allocated = Some(HandleAllocation {
             handle_id,
             cookie_id: live.cookie_id,
             created: false,
             exclusive_create: live.exclusive_create,
-        }))
+        });
+        // It rests on what the lookup found from now on, as a marker that appeared since.
+        let row = VfsHandleRow::Live(LiveHandle {
+            identity: self.claim.identity.clone(),
+            ..live
+        });
+        let key = VfsKey::Handle(self.claim.scope.clone(), handle_id);
+        self.step = ClaimStep::Written;
+        Ok(Next::Call(IoCall::Write(vec![state_row(&key, &row)?])))
     }
 
     fn allocate(&mut self, stale: Option<u64>) -> Result<Next<HandleAllocation>, VfsError> {

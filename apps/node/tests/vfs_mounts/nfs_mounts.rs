@@ -225,6 +225,13 @@ async fn renamed_steps(mounts: &Mounts) -> TestResult<()> {
     client.rename((&folder, "z"), (&root, "z")).await?;
     client.rename((&folder, "b"), (&root, "b")).await?;
     assert_eq!(client.listed(&folder).await?, Vec::new());
+    // A removal left a marker, and the file the handle rests on is still there.
+    mounts.put("m/a", b"uploaded").await?;
+    mounts.put("m/b", b"uploaded").await?;
+    let marked = client.lookup(&root, "m").await?;
+    client.remove(&marked, "b").await?;
+    client.lookup(&root, "m").await?;
+    client.modified(&marked).await?;
     // The marker a removal wrote is live when the file the handles rest on moves out.
     let upper = client.lookup(&root, "p").await?;
     let lower = client.lookup(&upper, "q").await?;
