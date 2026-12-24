@@ -725,5 +725,6 @@ async fn revision_survives_batching() {
     }
     first.shutdown().await;
     second.shutdown().await;
-    assert_eq!(revisions[0], revisions[1]);
+    let newest = updated(&create, 2).record.updated_at_ms;
+    assert_eq!(revisions, [newest; 2]);
 }
