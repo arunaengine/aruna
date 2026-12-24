@@ -175,6 +175,27 @@ fn reservation_skipped() {
     assert_eq!(import.first(), Ok(Next::Done(Outcome::Skipped)));
 }
 
+// A delete on purpose also holds for an older row, which records no key.
+#[test]
+fn deleted_file_stays() {
+    let mut run = run();
+    run.routing.catalog = (run.routing.catalog.clone()).with_group_backends([run.rule.backend_id]);
+    let mut import = import(run, "raw/a");
+    let listed = ExternalObject {
+        size: 9,
+        ..object("raw/a")
+    };
+    let row = ImportedObject::new(Ulid::from_bytes([1; 16]), &listed);
+    let row = row.to_bytes().unwrap().into();
+    import.first().unwrap();
+    import.next(IoResult::Values(vec![Some(row)])).unwrap();
+    // Neither a head of the key nor the recorded version is there.
+    import.next(IoResult::Values(vec![None])).unwrap();
+    import.next(IoResult::Values(vec![None])).unwrap();
+    let removed = answer(Ok::<bool, ItemError>(true));
+    assert_eq!(import.next(removed), Ok(Next::Done(Outcome::Skipped)));
+}
+
 // A hashed file brings its block hashes as the proof rows its version commits with.
 #[test]
 fn hash_keeps_proof() {
