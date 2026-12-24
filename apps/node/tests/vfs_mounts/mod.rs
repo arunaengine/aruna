@@ -6,6 +6,7 @@
 mod nfs_client;
 mod nfs_mounts;
 mod shared_mounts;
+mod slow_mounts;
 mod smb_client;
 mod smb_mounts;
 
