@@ -89,28 +89,6 @@ pub(crate) async fn root_id(root: &str) -> Result<u64, StagingSourceError> {
     .map_err(|error| StagingSourceError::ReadError(error.to_string()))?
 }
 
-/// The paths below `root` that a drive is mounted at. Other systems than Linux have no such
-/// list, and none is named there.
-pub(crate) async fn root_mounts(root: &str) -> Vec<String> {
-    let table = tokio::fs::read_to_string("/proc/self/mountinfo").await;
-    match (table, canonical_root(root).await) {
-        (Ok(table), Ok(root)) => mounts_below(&table, &root),
-        _ => Vec::new(),
-    }
-}
-
-/// The mount points of a `mountinfo` table below `root`, relative to it.
-fn mounts_below(table: &str, root: &Path) -> Vec<String> {
-    let points = (table.lines()).filter_map(|line| line.split(' ').nth(4));
-    let below = points.filter_map(|point| {
-        // The table writes a space, and the backslash of that escape, as octal numbers.
-        let point = point.replace("\\040", " ").replace("\\134", "\\");
-        let below = Path::new(&point).strip_prefix(root).ok()?.to_str()?;
-        (!below.is_empty()).then(|| below.to_string())
-    });
-    below.collect()
-}
-
 /// Opens one jailed file and fingerprints that handle before any bytes are read.
 pub(crate) async fn stable_source(
     access: &ResolvedSourceAccess,
@@ -652,18 +630,6 @@ pub(crate) mod tests {
         assert_eq!(root_id(path).await, Err(StagingSourceError::NotFound));
         std::fs::create_dir(&root).unwrap();
         assert_ne!(root_id(path).await.unwrap(), filled);
-    }
-
-    // Only mount points below the folder count, never the folder itself or one beside it.
-    #[test]
-    fn names_nested_mounts() {
-        let table = "40 1 0:34 / / rw shared:1 - btrfs /dev/vda3 rw\n\
-                     41 40 8:1 / /data rw shared:2 - ext4 /dev/sda1 rw\n\
-                     42 41 8:2 / /data/ext rw shared:3 - ext4 /dev/sdb1 rw\n\
-                     43 41 8:3 / /data/lab/my\\040drive rw - vfat /dev/sdc1 rw\n\
-                     44 40 8:4 / /data-old rw - ext4 /dev/sdd1 rw\n";
-        let below = mounts_below(table, Path::new("/data"));
-        assert_eq!(below, ["ext", "lab/my drive"]);
     }
 
     // The bound stops the scan of a wide directory itself, and names a page already passed get

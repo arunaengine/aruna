@@ -55,7 +55,6 @@ pub fn offer_directory(input: OfferDirectoryInput) -> OfferDirectoryOperation {
         step: OfferStep::Check,
         entries: Vec::new(),
         observed: Vec::new(),
-        away: BTreeSet::new(),
     }
 }
 
@@ -64,13 +63,12 @@ pub struct OfferDirectoryOperation {
     pub(crate) recover_kept: bool,
     /// Set for a synced folder, whose missing files must be the owner's doing.
     pub(crate) guard: Option<RootGuard>,
-    /// The file id of a guarded root and the drives mounted below it before the walk.
-    opened: Option<(u64, Vec<String>)>,
+    /// The file id of a guarded root before the walk.
+    opened: Option<u64>,
     input: OfferDirectoryInput,
     step: OfferStep,
     entries: Vec<SourceEntry>,
     observed: Vec<ObservedFile>,
-    away: BTreeSet<String>,
 }
 
 /// What the pending call of an offer answers.
@@ -113,7 +111,7 @@ impl Operation for OfferDirectoryOperation {
             }
             OfferStep::Walk => self.walked(source_answer(result)?),
             OfferStep::Guard => {
-                self.away = result.child::<BTreeSet<String>, OfferError>()??;
+                result.child::<(), OfferError>()??;
                 self.register()
             }
             OfferStep::Register => {
@@ -131,7 +129,6 @@ impl Operation for OfferDirectoryOperation {
                     files: self.entries.len(),
                     removed,
                     observed: std::mem::take(&mut self.observed),
-                    away: std::mem::take(&mut self.away),
                 }))
             }
         }
@@ -171,7 +168,7 @@ impl OfferDirectoryOperation {
         if next_cursor.is_some() {
             return self.list(next_cursor);
         }
-        let Some((guard, opened)) = self.guard.zip(self.opened.take()) else {
+        let Some((guard, opened)) = self.guard.zip(self.opened) else {
             return self.register();
         };
         self.step = OfferStep::Guard;

@@ -505,10 +505,7 @@ impl BlobHandle {
             }
             StagingSourceEffect::Health { accesses } => self.handler.source_health(&accesses),
             StagingSourceEffect::RootId { root } => match crate::fs_source::root_id(&root).await {
-                Ok(file_id) => StagingSourceEvent::RootId {
-                    file_id,
-                    mounts: crate::fs_source::root_mounts(&root).await,
-                },
+                Ok(file_id) => StagingSourceEvent::RootId { file_id },
                 Err(error) => source_error(error),
             },
         };

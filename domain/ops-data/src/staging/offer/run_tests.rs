@@ -104,10 +104,7 @@ fn guards_before_register() {
     offer.next(child(Ok::<_, OfferError>(()))).unwrap();
     assert_eq!(offer.step, OfferStep::Identify);
     offer
-        .next(source(StagingSourceEvent::RootId {
-            file_id: 5,
-            mounts: Vec::new(),
-        }))
+        .next(source(StagingSourceEvent::RootId { file_id: 5 }))
         .unwrap();
     let nothing = StagingSourceEvent::ListResult {
         entries: Vec::new(),
@@ -115,7 +112,7 @@ fn guards_before_register() {
     };
     offer.next(source(nothing)).unwrap();
     assert_eq!(offer.step, OfferStep::Guard);
-    let refused = offer.next(child(Err::<BTreeSet<String>, _>(OfferError::RootReplaced)));
+    let refused = offer.next(child(Err::<(), _>(OfferError::RootReplaced)));
     assert_eq!(refused, Err(OfferError::RootReplaced));
 }
 

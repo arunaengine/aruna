@@ -35,7 +35,7 @@ use ulid::Ulid;
 
 use crate::device::sync_status::ArmTimerOperation;
 use crate::replication::managed_read::LocalUserOperation;
-use crate::staging::offer::root_guard::{RootGuard, below_mount};
+use crate::staging::offer::root_guard::RootGuard;
 use crate::staging::offer::run::offer_directory;
 use crate::staging::offered_directory::{
     OfferDirectoryInput, OfferDirectoryResult, OfferedDirectoryError,
@@ -117,7 +117,6 @@ pub fn folder_pass(ids: Option<(NodeId, RealmId)>, folder: SyncedFolder) -> Fold
         folder,
         step: PassStep::Current,
         local: BTreeMap::new(),
-        away: BTreeSet::new(),
         removed: BTreeSet::new(),
         view: RemoteView::default(),
         pages: VecDeque::new(),
@@ -133,8 +132,6 @@ pub struct FolderPassOperation {
     stored: SyncedFolder,
     step: PassStep,
     local: BTreeMap<String, Observed>,
-    /// Paths below the folder whose drive is away.
-    away: BTreeSet<String>,
     /// Synced paths a complete walk of an upload-only folder no longer saw.
     removed: BTreeSet<String>,
     view: RemoteView,
@@ -282,7 +279,6 @@ impl FolderPassOperation {
 
     fn swept(&mut self, sweep: OfferDirectoryResult) -> PassTurn {
         self.stored.observed_files = sweep.files as u64;
-        self.away = sweep.away;
         self.local = (sweep.observed.into_iter())
             .map(|file| {
                 let observed = Observed {
@@ -314,17 +310,12 @@ impl FolderPassOperation {
     }
 
     /// Splits the keys this pass may judge into pages. It never judges a key it did not list:
-    /// that is how a folder larger than one listing converges without inventing deletions. Nor
-    /// does it judge a file that is missing with its drive.
+    /// that is how a folder larger than one listing converges without inventing deletions.
     fn decide_all(&mut self) -> PassTurn {
         let mut keys: Vec<String> = (self.local.keys())
             .chain(self.view.heads.keys())
             .chain(self.removed.iter())
             .filter(|key| self.view.covers(key))
-            .filter(|key| {
-                let away = self.away.iter().any(|mount| below_mount(key, mount));
-                self.local.contains_key(*key) || !away
-            })
             .cloned()
             .collect();
         keys.sort();
@@ -638,7 +629,6 @@ mod pure_tests {
             files: seen.len(),
             removed: 0,
             observed,
-            away: BTreeSet::from(["ext".to_string()]),
         };
         let swept = ChildOutcome::new(Ok::<_, OfferedDirectoryError>(sweep));
         let bases = pass.next(IoResult::Child(swept)).unwrap();
@@ -690,11 +680,6 @@ mod pure_tests {
             pass.removed,
             BTreeSet::from(["f-150".to_string(), "g.txt".to_string()])
         );
-
-        // A file missing with its drive waits; one that lies at the mount point is decided.
-        let mut pass = swept_pass(&["ext/new".to_string()]);
-        let decided = decided_paths(&mut pass, &["ext/old".to_string(), "extra".to_string()]);
-        assert_eq!(decided, ["ext/new", "extra"]);
 
         // The last file of the folder is gone: the walk sees nothing, the base still names it.
         let mut pass = swept_pass(&[]);
