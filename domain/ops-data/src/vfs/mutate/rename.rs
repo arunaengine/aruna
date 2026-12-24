@@ -182,7 +182,7 @@ impl Operation for VfsRenameOperation {
             RenameStep::ShareFrom => {
                 let own_smb = self.input.context.protocol == VfsProtocol::Smb;
                 // An open that came after the caller looked moves with the file.
-                if let Some(found) = share_checked(result, own_smb)? {
+                if let Some(found) = share_checked(result, own_smb, VfsError::Conflict)? {
                     self.input.handle_id = found.handle_id.or(self.input.handle_id);
                     self.input.instance_id = Some(found.instance_id);
                 }
@@ -191,7 +191,7 @@ impl Operation for VfsRenameOperation {
                 self.call(RenameStep::ShareTo, vfs_call(lookup))
             }
             RenameStep::ShareTo => {
-                share_checked(result, false)?;
+                share_checked(result, false, VfsError::Conflict)?;
                 self.shared()
             }
             RenameStep::Parent => self.parent_read(result),

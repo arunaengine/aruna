@@ -87,14 +87,20 @@ fn head_page(bucket: &str, below: &str, after: Option<Key>) -> Result<IoCall, Vf
 }
 
 /// An open whose holders do not all share delete access refuses a removal or a move; an SMB
-/// handle that is the sole open on the file may still rename itself.
-fn share_checked(result: IoResult, own_smb: bool) -> Result<Option<InstanceSummary>, VfsError> {
+/// handle that is the sole open on the file may still rename itself. A file that is being saved
+/// answers `saving`, since the save commits under the name it started with.
+fn share_checked(
+    result: IoResult,
+    own_smb: bool,
+    saving: VfsError,
+) -> Result<Option<InstanceSummary>, VfsError> {
     match vfs_event(result)? {
         VfsEvent::Instance(Some(summary))
             if !summary.allows_delete && !(own_smb && summary.open_count <= 1) =>
         {
             Err(VfsError::ShareViolation)
         }
+        VfsEvent::Instance(Some(summary)) if summary.saving => Err(saving),
         VfsEvent::Instance(found) => Ok(found),
         other => Err(unexpected(&other)),
     }

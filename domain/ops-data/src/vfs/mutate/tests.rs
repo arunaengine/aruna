@@ -832,6 +832,34 @@ fn share_delete_refused() {
     assert_eq!(remove.next(locked()), Err(VfsError::ShareViolation));
 }
 
+#[test]
+fn saving_file_stays() {
+    // A file that is being saved is neither moved, replaced nor removed; the caller comes back.
+    let saving = || {
+        let summary = InstanceSummary {
+            saving: true,
+            ..instance()
+        };
+        vfs(VfsEvent::Instance(Some(summary)))
+    };
+    let admitted = || {
+        let mut operation = VfsRenameOperation::new(moving(HandleKind::File));
+        operation.first().unwrap();
+        permit_taken(&mut operation).unwrap();
+        operation
+    };
+    assert_eq!(admitted().next(saving()), Err(VfsError::Conflict));
+    let mut operation = admitted();
+    operation.next(no_open()).unwrap();
+    assert_eq!(operation.next(saving()), Err(VfsError::Conflict));
+    let mut remove = VfsRemoveOperation::new(removing(HandleKind::File));
+    remove.first().unwrap();
+    remove.next(granted()).unwrap();
+    remove.next(permitted()).unwrap();
+    let turn = remove.next(saving());
+    assert!(matches!(turn, Err(VfsError::Unavailable(_))));
+}
+
 /// An NFS directory move onto the live marker `q/b/`, up to the probe of its destination.
 fn replacing_directory() -> VfsRenameOperation {
     let mut input = moving(HandleKind::Directory);

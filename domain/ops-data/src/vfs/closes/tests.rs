@@ -102,6 +102,7 @@ fn sample_summary(dirty: bool) -> InstanceSummary {
         allows_delete: true,
         sealed_edit: None,
         draft: None,
+        saving: false,
     }
 }
 

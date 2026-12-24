@@ -155,6 +155,7 @@ impl Instance {
             allows_delete: self.allows_delete(),
             sealed_edit: self.stage.sealed.map(|sealed| sealed.edits),
             draft: self.draft,
+            saving: false,
         }
     }
 
@@ -468,7 +469,11 @@ impl VfsHandle {
             let id = bucket.by_key.get(key)?;
             bucket.instances.get(id)
         });
-        Ok(VfsEvent::Instance(instance.map(Instance::summary)))
+        let summary = instance.map(|instance| InstanceSummary {
+            saving: state.permits.pending(&[instance.id]).is_some(),
+            ..instance.summary()
+        });
+        Ok(VfsEvent::Instance(summary))
     }
 
     pub(crate) fn lookup_handle(&self, scope: &BucketScope, handle_id: u64) -> Answer {

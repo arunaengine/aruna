@@ -1049,6 +1049,7 @@ impl PutObjectOperation {
         (self.now_ms, self.ids, self.ahead) = (now_ms, *ids, true);
         let turn = match result {
             Some(result) => self.next(result),
+            None if !self.unwritten() => return Ok(None),
             None => self.first(),
         };
         *ids = self.ids;
