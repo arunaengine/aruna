@@ -30,11 +30,11 @@ fn apply_operation_event() {
         .unwrap();
 
     assert_eq!(first.origin_seq, 1);
-    assert_eq!(first.observed.sequence_for(&actor.node_id), 0);
+    assert_eq!(first.observed.sequence_for(actor.node_id), 0);
     assert_eq!(second.origin_seq, 2);
-    assert_eq!(second.observed.sequence_for(&actor.node_id), 1);
+    assert_eq!(second.observed.sequence_for(actor.node_id), 1);
     assert!(second.observed.observes(&first.dot()));
-    assert_eq!(state.clock.sequence_for(&actor.node_id), 2);
+    assert_eq!(state.clock.sequence_for(actor.node_id), 2);
     assert_eq!(state.materialized_user_name().as_deref(), Some("Alice"));
     assert_eq!(
         state.materialized_user_attributes().get("department"),
@@ -283,7 +283,7 @@ fn same_origin_converge() {
             ("orcid".to_string(), "0000-0002-1825-0097".to_string()),
         ])
     );
-    assert_eq!(newer_first.clock.sequence_for(&origin), 2);
+    assert_eq!(newer_first.clock.sequence_for(origin), 2);
 }
 
 #[test]
@@ -512,6 +512,56 @@ fn observed_name_name() {
 
     assert_eq!(state.materialized_user_name().as_deref(), Some("Bob"));
     assert!(state.conflicts.is_empty());
+}
+
+// Two changes of an account's status that did not see each other leave it switched off, by an
+// administrator before its install. A later change that saw both settles it for good.
+#[test]
+fn contradicted_status_off() {
+    let status = |origin, observed: &[u8], value: Option<&str>| {
+        let key = DEACTIVATED_ATTRIBUTE.to_string();
+        let clock = (observed.iter()).fold(AdminDocumentClock::default(), |clock, seen| {
+            clock.with_observed(node(*seen), 1)
+        });
+        let operation = match value {
+            Some(value) => AdminDocumentOperation::UserAttributeSet {
+                key,
+                value: value.to_string(),
+            },
+            None => AdminDocumentOperation::UserAttributeRemoved { key },
+        };
+        event(origin, node(origin), 1, clock, operation)
+    };
+    let (admin, install) = (Some("true"), Some(STOPPED_BY_INSTALL));
+    for (one, other, expected) in [
+        (admin, install, admin),
+        (admin, None, admin),
+        (install, None, install),
+    ] {
+        for values in [[one, other], [other, one]] {
+            let mut state = user_state();
+            let mut user = None;
+            let mut change = |user: Option<User>, event: AdminDocumentEvent| {
+                assert_eq!(state.apply(&event), Ok(AdminApplyStatus::Applied));
+                materialize_user_operation(user_id(), user.as_ref(), &state, &event)
+            };
+            for (origin, value) in (1u8..).zip(values) {
+                user = Some(change(user, status(origin, &[], value)));
+            }
+            let stored = |user: &User| user.attributes.get(DEACTIVATED_ATTRIBUTE).cloned();
+            let mut user = user.expect("a stored account");
+            assert_eq!(stored(&user).as_deref(), expected, "{values:?}");
+
+            // An account that was stored as active before is put right with its next change.
+            user.attributes.clear();
+            let user = change(Some(user), set_name(3, 3, "Alice"));
+            assert_eq!(stored(&user).as_deref(), expected, "{values:?}");
+            let user = change(Some(user), status(4, &[1, 2], None));
+            assert!(!user.is_deactivated(), "{values:?}");
+            let user = change(Some(user), set_name(5, 5, "Bob"));
+            assert!(!user.is_deactivated(), "settled before: {values:?}");
+        }
+    }
 }
 
 #[test]

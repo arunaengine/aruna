@@ -249,14 +249,14 @@ impl QuotaWrite {
             AdminDocumentOperation::ConfigQuotaSet {
                 quota: self.config.quota.clone(),
             },
-            self.write.ids.mint(self.write.now_ms),
+            self.write.ids.mint_event(self.write.now_ms),
         )?;
         let replicas_event = reducer_state.apply_operation(
             &self.config.actor,
             AdminDocumentOperation::ConfigReplicasSet {
                 replicas: self.config.replicas.clone(),
             },
-            self.write.ids.mint(self.write.now_ms),
+            self.write.ids.mint_event(self.write.now_ms),
         )?;
         // Materialized reducer state keeps local and replicated quota conflict outcomes equal.
         apply_reducer_quota(&mut document, &reducer_state);

@@ -4,6 +4,7 @@
 
 use super::tests::{merge, merged_rows, split_node};
 use crate::bundle::tests::{identity, insert};
+use crate::copy::tests::NodeRows;
 use crate::tests::fixtures::{built_kinds, open_database};
 use aruna::inbound::{IncomingFixture, initialize_incoming_fixture};
 use aruna::tasks::incoming::restore::start_task_queues;
@@ -11,7 +12,10 @@ use aruna_clock::testing::poll_until;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE};
+use aruna_core::keyspaces::{
+    KEYSPACE_CATALOG, NODE_STATE_KEY, NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    SYNC_OUTBOX_KEYSPACE,
+};
 use aruna_core::metadata::MetadataQueryResults;
 use aruna_core::metadata::api::CreateDocumentPayload;
 use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
@@ -30,7 +34,7 @@ use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_runner::driver::{DriverContext, drive, drive_retry};
 use aruna_runner::jobs::runtime::JobsRuntime;
-use aruna_runner::testing::seed_open_access;
+use aruna_runner::testing::{scan_prefix, seed_open_access};
 use aruna_scheduler::TaskHandle;
 use aruna_scheduler::shutdown::Shutdown;
 use aruna_storage::storage::worker::FjallStorage;
@@ -45,7 +49,7 @@ use ulid::Ulid;
 
 const REALM: RealmId = RealmId([61; 32]);
 /// A hang cap, never a speed bound.
-const CAP: Duration = Duration::from_secs(180);
+pub(crate) const CAP: Duration = Duration::from_secs(300);
 const NAMES: &str = "SELECT ?name WHERE { ?s <http://schema.org/name> ?name }";
 
 fn group_id() -> GroupId {
@@ -53,16 +57,25 @@ fn group_id() -> GroupId {
 }
 
 /// A node on its own runtime, so a stop ends everything that holds its database.
-struct Peer {
-    runtime: Runtime,
-    context: Arc<DriverContext>,
-    net: NetHandle,
+pub(crate) struct Peer {
+    pub(crate) runtime: Runtime,
+    pub(crate) context: Arc<DriverContext>,
+    pub(crate) net: NetHandle,
     incoming: IncomingFixture,
     queues: Shutdown,
 }
 
 impl Peer {
     fn start(root: &Path, kind: DatabaseKind, seed: u8) -> Self {
+        Self::open(root, kind, iroh::SecretKey::from_bytes(&[seed; 32]), REALM)
+    }
+
+    pub(crate) fn open(
+        root: &Path,
+        kind: DatabaseKind,
+        secret: iroh::SecretKey,
+        realm_id: RealmId,
+    ) -> Self {
         let runtime = Runtime::new().unwrap();
         let (context, net, incoming, queues) = runtime.block_on(async {
             let policy = FjallPersistPolicy::Buffer;
@@ -71,8 +84,8 @@ impl Peer {
             let storage = storage.unwrap();
             let settings = NetConfig {
                 bind_addr: "127.0.0.1:0".parse().unwrap(),
-                secret_key: Some(iroh::SecretKey::from_bytes(&[seed; 32])),
-                realm_id: REALM,
+                secret_key: Some(secret),
+                realm_id,
                 discovery_method: DiscoveryMethod::None,
                 relay_method: RelayMethod::None,
                 ..NetConfig::default()
@@ -98,6 +111,31 @@ impl Peer {
             incoming,
             queues,
         }
+    }
+
+    pub(crate) fn rows(&self) -> NodeRows {
+        let mut rows = NodeRows::new();
+        self.runtime.block_on(async {
+            for space in KEYSPACE_CATALOG {
+                for (key, value) in scan_prefix(&self.context.storage_handle, space, b"").await {
+                    rows.insert((space.to_string(), key.to_vec()), value.to_vec());
+                }
+            }
+        });
+        rows
+    }
+
+    /// Waits until the outbox is empty and every other node confirmed all events of this one.
+    pub(crate) fn wait_delivered(&self) {
+        let mut seen = String::new();
+        let delivered = self.runtime.block_on(poll_until(CAP, async || {
+            let storage = &self.context.storage_handle;
+            let open = scan_prefix(storage, SYNC_OUTBOX_KEYSPACE, b"").await.len();
+            let lag = self.net.delivery_lag(1).await;
+            seen = format!("{open} rows, {lag:?}");
+            (open == 0 && lag.is_ok_and(|lag| lag.owed == 0)).then_some(())
+        }));
+        assert!(delivered.is_some(), "still open: {seen}");
     }
 
     fn actor(&self) -> Actor {
@@ -194,7 +232,7 @@ impl Peer {
     }
 
     /// Stops the node and waits until its database may be opened again.
-    fn stop(self, root: &Path, kind: DatabaseKind) {
+    pub(crate) fn stop(self, root: &Path, kind: DatabaseKind) {
         let Self {
             runtime,
             context,

@@ -19,8 +19,8 @@ use aruna_core::keyspaces::{
     SYNC_SPACE_PREFIX,
 };
 use aruna_core::metadata::MetadataActor;
-use aruna_core::node::state::author_series_row;
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor, restored_row};
+use aruna_core::node::state::{RESTORE_TIME_KEY, author_series_row};
 use aruna_core::structs::storage::broken::StorageCheck;
 use aruna_core::structs::storage::node_info::{NodeInfoDocument, node_info_key};
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, STAGE_TAG, VfsRecord};
@@ -288,7 +288,9 @@ fn queue_checks(main: &Database) -> Result<(), BackupError> {
 fn mark_restored(main: &Database) -> Result<(), BackupError> {
     let (space, key) = restored_row();
     let rows = main.keyspace(space, KeyspaceOptions::default())?;
-    rows.insert(&*key, aruna_clock::unix_timestamp_millis().to_be_bytes())?;
+    let now = aruna_clock::unix_timestamp_millis().to_be_bytes();
+    rows.insert(&*key, now)?;
+    rows.insert(RESTORE_TIME_KEY, now)?;
     Ok(())
 }
 
@@ -554,10 +556,13 @@ mod tests {
         let (space, key) = aruna_core::node::state::restored_row();
         let mark = read_value(&main, space, std::str::from_utf8(&key).unwrap());
         assert_eq!(
-            mark.map(|bytes| bytes.len()),
+            mark.as_ref().map(|bytes| bytes.len()),
             Some(8),
             "the restore time is marked"
         );
+        // The same time stays when an operator undrains the node, which deletes the mark.
+        let key = std::str::from_utf8(super::RESTORE_TIME_KEY).unwrap();
+        assert_eq!(read_value(&main, space, key), mark);
         assert_eq!(read_value(&main, SYNC_ROWS, "key").unwrap(), b"sync");
         assert!(!target.join("document-sync").exists() && !target.join("craqle/store").exists());
         let graphs = open_graphs(&main, &target.join("craqle"));

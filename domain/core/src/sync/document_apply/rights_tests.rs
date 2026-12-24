@@ -287,7 +287,7 @@ impl World {
             event_id: Ulid::from_parts(minted + 1, self.sent.len() as u128),
             target: self.admin_target(),
             origin_node_id: node_id,
-            origin_seq: observed.sequence_for(&node_id) + 1,
+            origin_seq: observed.sequence_for(node_id) + 1,
             observed,
             // The realm of these tests never changes, so its documents have no state to name.
             known_clocks: Some(Default::default()),

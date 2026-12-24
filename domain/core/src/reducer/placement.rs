@@ -1035,6 +1035,13 @@ enum TransitionPart {
     Drain(u32, NodeId),
 }
 
+/// Whether `path` holds a report of one node on a transition, of which only the first one counts.
+pub(super) fn is_report(path: &str) -> bool {
+    use TransitionPart::{Barrier, Drain, Proof, Stall};
+    let part = transition_part(path).map(|(_, part)| part);
+    matches!(part, Some(Barrier(..) | Proof(..) | Stall(..) | Drain(..)))
+}
+
 fn transition_part(path: &str) -> Option<(Ulid, TransitionPart)> {
     let rest = path.strip_prefix("realm_config.placement.transitions.")?;
     let mut parts = rest.split('.');

@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use aruna_core::admin_documents::{
-    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, KnownClocks,
 };
 use aruna_core::auth::bearer_token_hash;
 use aruna_core::document::{
@@ -15,7 +15,10 @@ use aruna_core::document::{
 };
 use aruna_core::document_apply::batch::{ApplyBatchOperation, BatchOutcome};
 use aruna_core::id::NodeId;
+use aruna_core::id_mint::NewEvent;
 use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
+use aruna_core::node::state::author_series_row;
+use aruna_core::placement::target_placement_ref;
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::{reducer_state_entry, reducer_state_key};
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission, Role};
@@ -62,6 +65,15 @@ pub(super) async fn copy_of(context: &DriverContext) -> Arc<DriverContext> {
         .map(|((space, key), value)| (space, key, value));
     write_entries(&storage, rows.collect()).await;
     task_context(storage)
+}
+
+/// The node `backup` was made of, after a restore: it numbers its events in `series`.
+pub(super) async fn restored(backup: &DriverContext, series: u32) -> Arc<DriverContext> {
+    let copy = copy_of(backup).await;
+    let (space, key) = author_series_row();
+    let row = (space, key, series.to_be_bytes().to_vec().into());
+    write_entries(&copy.storage_handle, vec![row]).await;
+    task_context(MemoryStorage::reopen(&copy.storage_handle))
 }
 
 /// A realm with two management nodes and a group of its first user.
@@ -130,14 +142,19 @@ pub(super) fn set_admin(actor: &Actor, user_id: UserId, admin: bool) -> SetAdmin
     })
 }
 
-/// The changes `context` queued for other nodes since it was copied from `base`.
+/// The changes `context` queued for other nodes since it was copied from `base`, by their numbers.
 pub(super) fn sent(base: &DriverContext, context: &DriverContext) -> Vec<DocumentOutboxRecord> {
     let known = MemoryStorage::rows(&base.storage_handle);
     let rows = MemoryStorage::rows(&context.storage_handle).into_iter();
     let rows = rows.filter(|((space, _), _)| *space == SYNC_OUTBOX_KEYSPACE);
-    (rows.filter(|(row, _)| !known.contains_key(row)))
+    let mut records: Vec<DocumentOutboxRecord> = (rows.filter(|(row, _)| !known.contains_key(row)))
         .map(|(_, value)| postcard::from_bytes(&value).unwrap())
-        .collect()
+        .collect();
+    records.sort_by_key(|record| match &record.event {
+        DocumentOutboxEvent::AdminOperation { event, .. } => event.origin_seq,
+        _ => 0,
+    });
+    records
 }
 
 /// The batch in which another node receives `records` of the node with the key `seed`.
@@ -463,6 +480,83 @@ async fn left_node_counts() {
             assert!(applied.unwrap().rejections.is_empty());
             assert!(counted(&context, &records).await, "{name} at call {at}");
         }
+    }
+}
+
+// A node forgets its last changes with a restore and changes the same role again. The number must
+// not be one that other nodes know already, or they would take the new change for an old one.
+#[tokio::test]
+async fn restored_node_counts() {
+    let (base, first, second, group_id, role_id) = two_nodes().await;
+    let realm_id = second.realm_id;
+    let member = UserId::local(Ulid::generate(), realm_id);
+    let add = |actor: &Actor, user_id| {
+        AddUserOperation::new(AddUserInput {
+            actor: actor.clone(),
+            group_id,
+            user_id,
+            role_ids: [role_id].into(),
+        })
+    };
+    drive(add(&first, second.user_id), &base).await.unwrap();
+    let node = copy_of(&base).await;
+    drive(add(&second, member), &node).await.unwrap();
+    let backup = copy_of(&node).await;
+    drive(remove(&second, group_id, member), &node)
+        .await
+        .unwrap();
+    drive(add(&second, member), &node).await.unwrap();
+    let peer = copy_of(&base).await;
+    receive(&peer, batch(realm_id, &sent(&base, &node), 2)).await;
+
+    let restored = restored(&backup, 7).await;
+    let again = remove(&second, group_id, member);
+    drive(again, &restored).await.unwrap();
+    let (lost, again) = (sent(&backup, &node), sent(&backup, &restored));
+    assert_eq!((lost.len(), again.len()), (2, 1));
+    receive(&peer, batch(realm_id, &again, 2)).await;
+    assert!(counted(&peer, &again).await);
+    receive(&restored, batch(realm_id, &lost, 2)).await;
+    assert!(counted(&restored, &lost).await);
+    let target = AdminDocumentTarget::Group { group_id };
+    let state = state_of(&peer, &target).await;
+    assert_eq!(state_of(&restored, &target).await, state);
+    let members = group_admins(&peer, group_id).await;
+    assert_eq!(group_admins(&restored, group_id).await, members);
+}
+
+// A management node may name a new account without a person behind it, also after a restore, where
+// its first number is a large one.
+#[tokio::test]
+async fn nameless_change_counts() {
+    let (base, first, ..) = two_nodes().await;
+    let realm_id = first.realm_id;
+    let nobody = Actor {
+        user_id: UserId::nil(realm_id),
+        ..first.clone()
+    };
+    let config = AdminDocumentTarget::RealmConfig { realm_id };
+    let rights = AdminDocumentTarget::Realm { realm_id };
+    let known = KnownClocks {
+        nodes: state_of(&base, &config).await.node_clock(),
+        rights: state_of(&base, &rights).await.clock,
+        group: None,
+    };
+    let config = drive(GetConfigOperation::new(realm_id), &base).await;
+    for series in [0, 7] {
+        let user_id = UserId::local(Ulid::generate(), realm_id);
+        let mut state = AdminDocumentState::new(AdminDocumentTarget::User { user_id });
+        let name = "somebody".to_string();
+        let id = Ulid::generate();
+        let op = AdminDocumentOperation::UserNameSet { name };
+        let event = state.apply_operation(&nobody, op, NewEvent { id, series });
+        let target = DocumentTarget::User { user_id };
+        let placement = target_placement_ref(config.as_ref().unwrap(), &target, Default::default());
+        let event = DocumentOutboxEvent::known_admin(event.unwrap(), &known);
+        let node_id = first.node_id;
+        let record = new_identified_record(id, node_id, target, Vec::new(), event, placement, true);
+        let applied = receive(&base, batch(realm_id, &[record], 1)).await;
+        assert!(applied.rejections.is_empty(), "series {series}");
     }
 }
 

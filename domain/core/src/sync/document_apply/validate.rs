@@ -14,12 +14,11 @@ use crate::admin_checks::{
 };
 use crate::admin_documents::{
     AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
-    AdminRoleDefinition, KnownClocks,
+    AdminRoleDefinition, EventOrigin, KnownClocks,
 };
 use crate::config_authority::{AdminEventValidation, known_node_kind, validate_config_authority};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::DocumentTarget;
-use crate::id::NodeId;
 use crate::keyspaces::{ADMIN_WAITING_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE};
 use crate::operation::TransactionMode;
 use crate::reducer::AdminDocumentState;
@@ -280,11 +279,11 @@ pub fn validate_user_authority(
         AdminDocumentOperation::UserAliasAdded { .. }
             | AdminDocumentOperation::UserAliasRemoved { .. }
     );
-    let alone = |origin: &NodeId| *origin == event.origin_node_id;
+    let alone = |origin: &EventOrigin| *origin == event.origin();
     let bootstrap = !alias
         && event.actor.user_id.is_nil_in(realm_id)
         && management
-        && event.origin_seq <= 2
+        && event.number() <= 2
         && event.observed.origins.keys().all(alone);
     if bootstrap {
         return Ok(AdminEventValidation::Accepted);
@@ -707,12 +706,8 @@ fn validate_admin_envelope(plan: &ValidateAdminPlan) -> AdminEventValidation {
     if event.event_id.is_nil() || event.origin_seq == 0 {
         return reject("event id and origin sequence must be non-zero");
     }
-    if event
-        .observed
-        .sequence_for(&event.origin_node_id)
-        .checked_add(1)
-        != Some(event.origin_seq)
-    {
+    let next = (event.observed).next_number(&event.origin_node_id, event.series());
+    if next != Some(event.origin_seq) {
         return reject("event origin sequence does not follow its observed clock");
     }
     AdminEventValidation::Accepted
@@ -786,7 +781,7 @@ fn want_realm(rows: &mut PlanRows, realm_id: RealmId) {
 /// The checked ones that apply together with it are here too.
 fn observed_here(state: Option<&AdminDocumentState>, plan: &ValidateAdminPlan) -> bool {
     let missing = (plan.event.observed.origins.iter())
-        .filter(|(origin, number)| plan.ahead.sequence_for(origin) < **number)
+        .filter(|(origin, number)| plan.ahead.sequence_for(**origin) < **number)
         .map(|(origin, number)| (*origin, *number));
     let missing = AdminDocumentClock {
         origins: missing.collect(),

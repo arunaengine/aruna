@@ -115,6 +115,8 @@ pub struct StorageHandle {
     pub(super) vault_key: Arc<OnceLock<NodeVaultKey>>,
     pub(super) realm_keys: Arc<OnceLock<RealmKeys>>,
     pub(super) database: Arc<OnceLock<OpenDatabase>>,
+    /// Read from the database as it opened; a restore from a backup writes a new one.
+    pub(super) author_series: u32,
     /// The key indexes of distributed bucket ranges, on a node that keeps them.
     pub(super) range_indexes: Arc<OnceLock<Arc<RangeIndexes>>>,
     /// Compiled request policy sets by content, shared by every clone of the handle.
@@ -206,6 +208,7 @@ impl StorageHandle {
                 vault_key: Arc::new(OnceLock::new()),
                 realm_keys: Arc::new(OnceLock::new()),
                 database: Arc::new(OnceLock::new()),
+                author_series: 0,
                 range_indexes: Arc::new(OnceLock::new()),
                 policies: Arc::new(PolicyPrograms::default()),
                 cache: None,
@@ -217,6 +220,11 @@ impl StorageHandle {
             },
             StorageReceivers { foreground, bulk },
         )
+    }
+
+    /// The series in which this node numbers its events, 0 when it was never restored.
+    pub fn author_series(&self) -> u32 {
+        self.author_series
     }
 
     /// Installs the range key indexes on first call; later calls get the installed ones.

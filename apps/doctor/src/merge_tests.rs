@@ -9,7 +9,9 @@ use super::{OwnMark, check_state};
 use crate::bundle::tests::{check_serves, insert, seed_stopped, stopped_node};
 use crate::repair::topic_rows::{self, persisted_node_state};
 use crate::tests::fixtures::{built_kinds, env_lock, node_env, open_database};
-use crate::tests::fixtures::{named_kind, open_graphs, open_sync, write_old_node};
+use crate::tests::fixtures::{
+    named_kind, open_graphs, open_sync, write_old_node, write_realm_node,
+};
 use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, CRAQLE_GRAPHS_KEYSPACE, GRAPH_SPACE_PREFIX, MATERIALIZATION_JOB_KEYSPACE,
@@ -624,6 +626,17 @@ fn unreadable_graphs_named() {
         ..MergeChecks::default()
     };
     assert_eq!(checks, expected);
+}
+
+/// `migrate` takes such a node, whose rows a merge alone makes readable for no release.
+#[test]
+fn refuses_retired_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    write_realm_node(dir.path(), named_kind(), 1);
+    let before = rows_at(dir.path());
+    let refused = merge(dir.path()).unwrap_err().to_string();
+    assert!(refused.contains("aruna-doctor migrate"), "{refused}");
+    assert_eq!(rows_at(dir.path()), before);
 }
 
 // A node whose databases were merged keeps its identity, opens its stored credentials and serves

@@ -8,16 +8,19 @@ use crate::bundle::tests::{check_serves, insert, leftovers, seed_stopped, stoppe
 use crate::tests::fixtures::{built_kinds, env_lock, named_kind, node_env};
 use crate::tests::fixtures::{open_database, open_graphs, open_sync};
 use commonstorage::backup::BackupError;
-use commonstorage::{DatabaseKind, ErrorKind, KeyspaceOptions};
+use commonstorage::{Database, DatabaseKind, ErrorKind, KeyspaceOptions};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Every row of a node, by keyspace and key.
-type NodeRows = BTreeMap<(String, Vec<u8>), Vec<u8>>;
+pub(crate) type NodeRows = BTreeMap<(String, Vec<u8>), Vec<u8>>;
 
-fn node_rows(root: &Path) -> NodeRows {
+pub(crate) fn node_rows(root: &Path) -> NodeRows {
+    database_rows(&open_database(root))
+}
+
+pub(crate) fn database_rows(database: &Database) -> NodeRows {
     let mut rows = NodeRows::new();
-    let database = open_database(root);
     for name in database.keyspace_names().unwrap() {
         let keyspace = database.keyspace(&name, KeyspaceOptions::default());
         for row in keyspace.unwrap().iter() {

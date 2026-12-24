@@ -289,7 +289,7 @@ fn group_rows() -> Vec<Sample> {
         policies: Vec::new(),
     };
     let mut state = AdminDocumentState::new(AdminDocumentTarget::Group { group_id: GROUP });
-    state.clock.origins.insert(node(), 4);
+    state.clock.origins.insert(node().into(), 4);
     state.applied_event_ids.insert(EVENT);
     state.revocation_floor = 5;
     state.revocation_next_expiry = Some(6);
@@ -1573,7 +1573,7 @@ fn distribution_rows() -> Vec<Sample> {
         origin_node_id: node(),
         origin_seq: seq,
         observed: AdminDocumentClock {
-            origins: BTreeMap::from([(node(), seq - 1)]),
+            origins: BTreeMap::from([(node().into(), seq - 1)]),
         },
         known_clocks: None,
         actor: actor(),

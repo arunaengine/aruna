@@ -126,7 +126,7 @@ async fn creates_user_index() {
             .contains(&subject_id)
     );
     assert_eq!(reducer_state.applied_event_ids.len(), 2);
-    assert_eq!(reducer_state.clock.sequence_for(&actor.node_id), 2);
+    assert_eq!(reducer_state.clock.sequence_for(actor.node_id), 2);
 
     let outbox_records: Vec<DocumentOutboxRecord> = writes
         .iter()

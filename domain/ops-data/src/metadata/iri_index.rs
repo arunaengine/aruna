@@ -377,7 +377,7 @@ pub(super) fn listed_rows(document_id: Ulid, (key, row): (Key, Value)) -> Vec<(&
 }
 
 /// The rows that list the postings `keys` of the document.
-fn list_rows(document_id: Ulid, keys: &[Key]) -> Vec<(&'static str, ByteView, ByteView)> {
+pub fn list_rows(document_id: Ulid, keys: &[Key]) -> Vec<(&'static str, ByteView, ByteView)> {
     let rows = (0u32..).zip(keys.chunks(LIST_POSTINGS));
     rows.map(|(number, keys)| {
         let postings = keys.iter().filter_map(|key| key.get(..POSTING_BYTES));

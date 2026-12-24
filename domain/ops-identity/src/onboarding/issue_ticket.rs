@@ -128,8 +128,11 @@ impl IssueSyncOperation {
                 continue;
             }
             let record = GroupDeleteRecord::from_bytes(&value)?;
+            // One without its event is older than the history of the realm. The new node gets it
+            // with the signed state of the group.
             if record.plan.realm_id == self.input.realm_id
                 && record.phase == GroupDeletePhase::Deleted
+                && record.event.is_some()
             {
                 self.deletions.push(record);
             }

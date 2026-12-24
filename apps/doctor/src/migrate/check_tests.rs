@@ -1,0 +1,719 @@
+//! Tests that the results of `check` tell every gap and change apart, between the nodes of the old
+//! realm and between a node before and after its migration.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use super::super::compare::Comparison;
+use super::super::tests::OldFolder;
+use super::super::{MigrateRequest, migrate};
+use super::*;
+use crate::bundle::tests::insert;
+use crate::copy::tests::{NodeRows, database_rows, node_rows};
+use crate::tests::fixtures::{built_kinds, named_kind, open_database};
+use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
+use aruna_core::structs::placement::transition::TransitionStatus;
+use commonstorage::{DatabaseKind, KeyspaceOptions};
+
+/// The groups that node 1 and node 2 of the old realm lost. Node 3 made all of them.
+static LOST_GROUPS: [[&str; 5]; 2] = [
+    [
+        "01MAKP28G0NFGK4B9TV8T3ZWWD",
+        "01MAKP2FJ8ESTY3S8F29G8YYJF",
+        "01MAKP3515Q6DQ473BWDQCZARC",
+        "01MAKP3K902Z02FSCXYK0JE9D0",
+        "01MAKP41V4G9GPQZJKFYR9SJ7X",
+    ],
+    [
+        "01MAKP2PP8XE7EPA81MAWGFZ6N",
+        "01MAKP2XQJ5B6TSB249MW552RS",
+        "01MAKP3C9M7S2W8WYWSEWM78ER",
+        "01MAKP3T85ECW2T4M5J526225W",
+        "01MAKP48WMPE6C1WRXKXP7YC2A",
+    ],
+];
+
+/// A node of the old realm with a file for each stored copy, and a folder for the results.
+struct Checked {
+    old: OldFolder,
+    dir: tempfile::TempDir,
+}
+
+impl Checked {
+    fn new(kind: DatabaseKind, number: u8) -> Self {
+        let checked = Self {
+            old: OldFolder::new(kind, number),
+            dir: tempfile::tempdir().unwrap(),
+        };
+        for ((space, _), value) in node_rows(&checked.old.from) {
+            if [
+                names::BLOB_LOCATIONS_KEYSPACE,
+                names::PENDING_LOCATION_KEYSPACE,
+            ]
+            .contains(&space.as_str())
+            {
+                let location: BackendLocation = decode(&value).unwrap();
+                let path = checked.files().join(location.get_storage_path().unwrap());
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let file = File::create(path).unwrap();
+                file.set_len(location.stored_size()).unwrap();
+            }
+        }
+        checked
+    }
+
+    fn files(&self) -> PathBuf {
+        self.dir.path().join("files")
+    }
+
+    fn request(&self, folder: &Path) -> CheckRequest {
+        CheckRequest {
+            database_path: folder.to_path_buf(),
+            files_at: Some(self.files()),
+            ..CheckRequest::default()
+        }
+    }
+
+    /// Writes the result for `folder` into the file `name`.
+    fn check(&self, folder: &Path, name: &str) -> PathBuf {
+        let path = self.dir.path().join(name);
+        let check = Check::read(self.request(folder)).unwrap();
+        check.write(File::create(&path).unwrap()).unwrap();
+        path
+    }
+
+    /// Ends what makes a migration refuse the node: its open placement changes and unsent events.
+    fn settle(&self) {
+        let main = open_database(&self.old.from);
+        let configs = main.keyspace(names::REALM_CONFIG_KEYSPACE, KeyspaceOptions::default());
+        let config = configs.unwrap().iter().next().unwrap().into_inner();
+        let (key, config) = config.unwrap();
+        let mut config: RealmConfigDocument = decode(&config).unwrap();
+        config.placement_transitions.clear();
+        let config = encoded(&config).unwrap();
+        insert(&main, names::REALM_CONFIG_KEYSPACE, &key, &config);
+        let outbox = main.keyspace(names::SYNC_OUTBOX_KEYSPACE, KeyspaceOptions::default());
+        outbox.unwrap().clear().unwrap();
+    }
+
+    /// Shortens the rows that the first step of the migration ended with empty fields.
+    fn shorten(&self) {
+        let main = open_database(&self.old.from);
+        for ((space, key), value) in database_rows(&main) {
+            let short = match space.as_str() {
+                names::REALM_CONFIG_KEYSPACE => value.strip_suffix(&[0; 6]).unwrap().to_vec(),
+                names::ID_MAPPING_KEYSPACE => value.strip_suffix(&[0]).unwrap().to_vec(),
+                names::BLOB_HEAD_KEYSPACE => {
+                    let head: CurrentVersionPointer = decode(&value).unwrap();
+                    encoded(&(head.version_id, head.generation, head.epoch)).unwrap()
+                }
+                _ => continue,
+            };
+            insert(&main, &space, &key, &short);
+        }
+    }
+
+    /// Makes the node as it was before the first step.
+    fn untouch(&self) {
+        self.shorten();
+        let main = open_database(&self.old.from);
+        let states = main.keyspace(names::NODE_STATE_KEYSPACE, KeyspaceOptions::default());
+        states.unwrap().remove(LAYOUT_ROW).unwrap();
+    }
+
+    /// The rows of the node after its migration.
+    fn new_rows(&self) -> NodeRows {
+        let to = self.dir.path().join("migrated");
+        let request = MigrateRequest {
+            from: self.old.from.clone(),
+            to: Some(to.clone()),
+            craqle_path: None,
+            sync_path: None,
+            open_shards: None,
+            dry_run: false,
+        };
+        let output = migrate(&request, |_| Ok(u64::MAX)).unwrap();
+        assert_eq!(output.problems, Vec::<String>::new());
+        node_rows(&to)
+    }
+}
+
+fn write_rows(folder: &Path, rows: &NodeRows) {
+    std::fs::create_dir_all(folder).unwrap();
+    let database = open_database(folder);
+    for ((space, key), value) in rows {
+        insert(&database, space, key, value);
+    }
+}
+
+fn of_kind(texts: &[String], kind: &str) -> Vec<String> {
+    let texts = texts.iter().filter(|text| text.starts_with(kind));
+    texts.cloned().collect()
+}
+
+#[test]
+fn finds_missing_groups() {
+    for kind in built_kinds() {
+        let nodes = [1, 2, 3].map(|number| Checked::new(kind, number));
+        let names = ["one", "two", "three"];
+        let files = std::array::from_fn::<_, 3, _>(|at| {
+            nodes[at].check(&nodes[at].old.from, &format!("{}.json", names[at]))
+        });
+
+        let found = Comparison::read(&files).unwrap();
+
+        let missing = |at: usize, other| {
+            let ids = LOST_GROUPS[at].iter();
+            let at = names[at];
+            ids.map(move |id| format!("group {id}: missing on {at}, there on {other} and three"))
+        };
+        let mut expected: Vec<_> = missing(0, "two").chain(missing(1, "one")).collect();
+        expected.sort();
+        assert_eq!(of_kind(&found.differences, "group "), expected);
+        for kind in [
+            "user ",
+            "realm ",
+            "revoked ",
+            "vault ",
+            "watch ",
+            "distributed ",
+        ] {
+            assert_eq!(of_kind(&found.differences, kind), Vec::<String>::new());
+        }
+    }
+}
+
+#[test]
+fn migrated_node_agrees() {
+    // The second one has revoked keys and encrypted buckets.
+    for (kind, number) in built_kinds()
+        .into_iter()
+        .flat_map(|kind| [(kind, 1), (kind, 5)])
+    {
+        let node = Checked::new(kind, number);
+        node.settle();
+        let new = node.dir.path().join("new");
+        write_rows(&new, &node.new_rows());
+        let files = [
+            node.check(&node.old.from, "before.json"),
+            node.check(&new, "after.json"),
+        ];
+
+        let found = Comparison::read(&files).unwrap();
+
+        assert_eq!(found.differences, Vec::<String>::new(), "node {number}");
+        assert_eq!(of_kind(&found.expected, "metadata_holders: ").len(), 1);
+        assert!(found.to_string().contains("YES"), "{found}");
+    }
+}
+
+type Damage = (&'static str, fn(&mut NodeRows), &'static str);
+
+/// Removes the first row of the keyspace `space`.
+fn remove_row(rows: &mut NodeRows, space: &str) {
+    let mut keys = rows.keys().filter(|(name, _)| name == space);
+    let key = keys.next().unwrap().clone();
+    rows.remove(&key);
+}
+
+/// Changes the last byte of the first value in the keyspace `space`.
+fn change_row(rows: &mut NodeRows, space: &str) {
+    let mut found = rows.iter_mut().filter(|((name, _), _)| name == space);
+    let (_, value) = found.next().unwrap();
+    *value.last_mut().unwrap() ^= 1;
+}
+
+/// Each case is a migration that went wrong, and what the operator reads then.
+const DAMAGES: &[Damage] = &[
+    (
+        "group",
+        |rows| remove_row(rows, names::GROUP_KEYSPACE),
+        "changed on after: record: 1 before, none after",
+    ),
+    (
+        "user",
+        |rows| remove_row(rows, names::USER_KEYSPACE),
+        "changed on after: record: 1 before, none after",
+    ),
+    (
+        "user",
+        |rows| remove_row(rows, names::SUBJECT_INDEX_KEYSPACE),
+        "logins: ",
+    ),
+    (
+        "document",
+        |rows| remove_row(rows, names::EVENT_LOG_KEYSPACE),
+        "events: ",
+    ),
+    (
+        "document",
+        |rows| remove_row(rows, names::CRAQLE_QUADS_KEYSPACE),
+        "quads: ",
+    ),
+    (
+        "document",
+        |rows| remove_row(rows, names::DOCUMENT_LIFECYCLE_KEYSPACE),
+        "delete: 1 before, none after",
+    ),
+    (
+        "document",
+        |rows| remove_row(rows, names::DOCUMENT_IRI_KEYSPACE),
+        "links: ",
+    ),
+    (
+        "persistent id",
+        |rows| remove_row(rows, names::ID_MAPPING_KEYSPACE),
+        "content: 1 before, none after",
+    ),
+    (
+        "revoked token",
+        |rows| {
+            let mut found = (rows.iter_mut()).filter(|((name, _), _)| name == "realm_config");
+            let (_, value) = found.next().unwrap();
+            let mut config: RealmConfigDocument = decode(value).unwrap();
+            config.revoked_tokens[0].expires_at -= LASTING_GRANT_SECS;
+            *value = encoded(&config).unwrap();
+        },
+        "refused until: ",
+    ),
+    (
+        "bucket",
+        |rows| remove_row(rows, names::BLOB_VERSIONS_KEYSPACE),
+        "versions: ",
+    ),
+    (
+        "keyspace jobs",
+        |rows| change_row(rows, names::JOB_KEYSPACE),
+        "another content of rows (before against after)",
+    ),
+    (
+        "keyspace notification_inbox",
+        |rows| remove_row(rows, names::NOTIFICATION_INBOX_KEYSPACE),
+        "rows: ",
+    ),
+    (
+        "keyspace job_schedule_index",
+        |rows| remove_row(rows, names::SCHEDULE_INDEX_KEYSPACE),
+        "rows: ",
+    ),
+    (
+        "after, metadata_recent_index",
+        |rows| remove_row(rows, names::RECENT_INDEX_KEYSPACE),
+        "documents that a list of documents lacks: 1,",
+    ),
+    (
+        "after, node:default",
+        |rows| {
+            // A copy whose row names another file.
+            let mut found = (rows.iter_mut()).filter(|((name, _), _)| name == "blob_locations");
+            let (_, value) = found.next().unwrap();
+            let mut location: BackendLocation = decode(value).unwrap();
+            location.backend_path.push_str("-other");
+            *value = encoded(&location).unwrap();
+        },
+        "stored copies without their file: 1,",
+    ),
+];
+
+#[test]
+fn names_each_damage() {
+    let node = Checked::new(named_kind(), 1);
+    let before = node.check(&node.old.from, "before.json");
+    let rows = node.new_rows();
+    for (number, (what, damage, text)) in DAMAGES.iter().enumerate() {
+        let mut rows = rows.clone();
+        damage(&mut rows);
+        let new = node.dir.path().join(format!("new-{number}"));
+        write_rows(&new, &rows);
+        let after = node.check(&new, "after.json");
+
+        let found = Comparison::read(&[before.clone(), after]).unwrap();
+
+        let told = of_kind(&found.differences, what);
+        assert!(
+            told.iter().any(|told| told.contains(text)),
+            "{what}, {text}: {found}"
+        );
+        assert!(found.to_string().contains("\nNO: "), "{found}");
+    }
+}
+
+#[test]
+fn tells_lost_files() {
+    let node = Checked::new(named_kind(), 1);
+    let rows = node_rows(&node.old.from);
+    let copies = rows
+        .iter()
+        .filter(|((space, _), _)| space == names::BLOB_LOCATIONS_KEYSPACE);
+    let copies: Vec<BackendLocation> = copies.map(|(_, value)| decode(value).unwrap()).collect();
+    let path = |copy: &BackendLocation| node.files().join(copy.get_storage_path().unwrap());
+    let mut filled = copies.iter().filter(|copy| copy.stored_size() > 1);
+    let (gone, cut) = (filled.next().unwrap(), filled.next().unwrap());
+    std::fs::remove_file(path(gone)).unwrap();
+    File::create(path(cut)).unwrap().set_len(1).unwrap();
+
+    let told = |request| {
+        let mut numbers = BTreeMap::<String, u64>::new();
+        for found in Check::read(request).unwrap().findings() {
+            *numbers.entry(found.what).or_default() += found.number;
+        }
+        numbers
+    };
+    let request = node.request(&node.old.from);
+    let found = told(request.clone());
+    assert_eq!(found[NO_FILE], 1);
+    assert_eq!(found["stored copies whose file has another size"], 1);
+    assert!(found["versions whose file is gone or damaged"] >= 2);
+
+    // The files hold zeros, so that no other copy has its content.
+    let hashed = told(CheckRequest {
+        hash_files: true,
+        ..request.clone()
+    });
+    assert!(hashed["stored copies whose file has another content"] > 1);
+
+    let moved = told(CheckRequest {
+        files_at: Some(node.dir.path().join("elsewhere")),
+        ..request
+    });
+    assert_eq!(moved[NO_FOLDER], copies.len() as u64);
+}
+
+/// Every file below `folder` with its content and the time of its last change.
+fn all_files(folder: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(all_files(&path));
+        } else {
+            let changed = path.metadata().unwrap().modified().unwrap();
+            files.insert(path.clone(), (std::fs::read(&path).unwrap(), changed));
+        }
+    }
+    files
+}
+
+#[test]
+fn leaves_node_alone() {
+    for kind in built_kinds() {
+        let node = Checked::new(kind, 1);
+        let new = node.dir.path().join("new");
+        write_rows(&new, &node.new_rows());
+        let rows = |folder: &Path| {
+            let stores = ["", "document-sync", "craqle/store"].map(|store| folder.join(store));
+            let stores = stores.into_iter().filter(|store| store.exists());
+            stores.map(|store| node_rows(&store)).collect::<Vec<_>>()
+        };
+        for folder in [&node.old.from, &new] {
+            let (rows_before, before) = (rows(folder), all_files(folder));
+            node.check(folder, "result.json");
+            // Fjall finishes at each opening what the last stop left open, which changes no row.
+            if kind != DatabaseKind::Fjall {
+                assert!(all_files(folder) == before, "{kind:?} changed its files");
+            }
+            assert!(rows(folder) == rows_before, "{kind:?} changed its rows");
+
+            let inside = CheckRequest {
+                output: Some(folder.join("result.json")),
+                ..node.request(folder)
+            };
+            let error = write_result(inside).unwrap_err().to_string();
+            assert!(error.contains("lies inside"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn refuses_running_node() {
+    for kind in built_kinds() {
+        let node = Checked::new(kind, 1);
+        for folder in ["", "document-sync", "craqle/store"] {
+            let running = open_database(node.old.from.join(folder));
+            let error = Check::read(node.request(&node.old.from)).err().unwrap();
+            assert!(error.to_string().contains("is in use"), "{error}");
+            drop(running);
+        }
+    }
+}
+
+#[test]
+fn refuses_unknown_data() {
+    let node = Checked::new(named_kind(), 1);
+    let main = open_database(&node.old.from);
+    drop(main.keyspace("later", KeyspaceOptions::default()).unwrap());
+    insert(&main, names::USER_KEYSPACE, b"odd", b"");
+    insert(&main, names::EVENT_LOG_KEYSPACE, &[0; 32], b"odd");
+    drop(main);
+
+    let new = node.dir.path().join("new");
+    let mut rows = Checked::new(named_kind(), 1).new_rows();
+    rows.insert(("later".to_string(), vec![1]), Vec::new());
+    write_rows(&new, &rows);
+    let error = Check::read(node.request(&new)).err().unwrap().to_string();
+    assert!(
+        error.ends_with("\n- this command does not know the keyspace later"),
+        "{error}"
+    );
+
+    let error = Check::read(node.request(&node.old.from)).err().unwrap();
+    let error = error.to_string();
+    for text in [
+        "does not know the keyspace later",
+        "1 rows of the keyspace users",
+        "1 rows of the keyspace metadata_event_log",
+    ] {
+        assert!(error.contains(text), "{error}");
+    }
+}
+
+#[test]
+fn enters_unlisted_documents() {
+    let node = Checked::new(named_kind(), 1);
+    let whole = node.check(&node.old.from, "whole.json");
+    let rows = node_rows(&node.old.from);
+    let entries = (rows.iter()).filter(|((space, _), _)| space == names::SHARD_MANIFEST_KEYSPACE);
+    let entries = entries.map(|((_, key), value)| (key, decode::<ShardManifestEntry>(value)));
+    let entries: Vec<_> = entries.map(|(key, entry)| (key, entry.unwrap())).collect();
+    let is_live = |entry: &ShardManifestEntry| match entry.target {
+        DocumentTarget::MetadataDocumentLifecycle { document_id } => {
+            let key = metadata_document_key(document_id).to_vec();
+            rows.contains_key(&(names::DOCUMENT_INDEX_KEYSPACE.to_string(), key))
+        }
+        _ => false,
+    };
+    let (document, _) = entries.iter().find(|(_, entry)| is_live(entry)).unwrap();
+    let is_save =
+        |entry: &ShardManifestEntry| matches!(entry.target, DocumentTarget::VaultRevision { .. });
+    let (_, save) = entries.iter().find(|(_, entry)| is_save(entry)).unwrap();
+    // A save that a later one replaced, of which only its entry is left.
+    let mut replaced = save.clone();
+    if let DocumentTarget::VaultRevision { revision_id, .. } = &mut replaced.target {
+        *revision_id = Ulid::from_bytes([1; 16]);
+    }
+    let placement = |key: &[u8]| PlacementRef {
+        strategy_id: Ulid::from_bytes(*key.first_chunk().unwrap()),
+        shard: u32::from_be_bytes(*key[24..].first_chunk().unwrap()),
+    };
+    let (save, _) = entries.iter().find(|(_, entry)| is_save(entry)).unwrap();
+    let main = open_database(&node.old.from);
+    let manifest = main.keyspace(names::SHARD_MANIFEST_KEYSPACE, KeyspaceOptions::default());
+    manifest.unwrap().remove(document.as_slice()).unwrap();
+    insert(
+        &main,
+        names::SHARD_MANIFEST_KEYSPACE,
+        &shard_manifest_key(&placement(save), &replaced.target),
+        &encoded(&replaced).unwrap(),
+    );
+    let gone = replaced.target.storage_key();
+    insert(&main, names::VAULT_RETIRED_KEYSPACE, &gone, b"");
+    drop(main);
+
+    let same = |path: &Path| {
+        let text = std::fs::read_to_string(path).unwrap();
+        let lines = text.lines().filter(|line| line.starts_with("{\"entry\""));
+        let lines = lines.filter(|line| !line.contains("vault_retired"));
+        lines.map(String::from).collect::<Vec<_>>()
+    };
+    let after = node.check(&node.old.from, "after.json");
+    assert_eq!(same(&after), same(&whole));
+
+    // A migrated node has to list the document.
+    let mut rows = node.new_rows();
+    rows.remove(&(
+        names::SHARD_MANIFEST_KEYSPACE.to_string(),
+        document.to_vec(),
+    ));
+    let new = node.dir.path().join("new");
+    write_rows(&new, &rows);
+    let found = Check::read(node.request(&new)).unwrap().findings();
+    let mut lost = found.iter().filter(|found| found.weight == Weight::Lost);
+    assert!(lost.any(|found| found.what == "documents that their shard does not list"));
+}
+
+#[test]
+fn names_undefined_administrators() {
+    let node = Checked::new(named_kind(), 1);
+    let undefined = |folder: &Path| {
+        let mut found = Check::read(node.request(folder)).unwrap().findings();
+        found.retain(|found| found.what == NO_DEFINITION);
+        found
+    };
+    assert!(undefined(&node.old.from).is_empty());
+
+    // An old state may know the administrator roles of a group and of the realm only by their ids.
+    let rows = node_rows(&node.old.from);
+    let main = open_database(&node.old.from);
+    let mut expected = Vec::new();
+    let documents = rows
+        .iter()
+        .filter(|((space, _), _)| space == names::AUTH_KEYSPACE);
+    let (mut groups, realms): (Vec<_>, Vec<_>) =
+        documents.partition(|((_, key), _)| key.len() == 16);
+    groups.truncate(1);
+    for ((_, key), value) in groups.into_iter().chain(realms) {
+        let (target, roles, of) = match <[u8; 16]>::try_from(key.as_slice()) {
+            Ok(group) => {
+                let group_id = Ulid::from_bytes(group);
+                let rights: GroupAuthorizationDocument = decode(value).unwrap();
+                let target = AdminDocumentTarget::Group { group_id };
+                (target, rights.roles, format!("(admin) of group {group_id}"))
+            }
+            Err(_) => {
+                let rights: RealmAuthorizationDocument = decode(value).unwrap();
+                let realm_id = rights.realm_id;
+                let target = AdminDocumentTarget::Realm { realm_id };
+                (
+                    target,
+                    rights.roles,
+                    "(realm_admin) of the realm".to_string(),
+                )
+            }
+        };
+        let key = reducer_state_key(&target);
+        let state = &rows[&(names::DOCUMENT_STATE_KEYSPACE.to_string(), key.to_vec())];
+        let mut state: AdminDocumentState = decode(state).unwrap();
+        let mut roles = roles.values();
+        let role = roles.find(|role| role.name.ends_with("admin")).unwrap();
+        let version = (state.user_subject_ids.iter_mut())
+            .find(|(path, _)| path.ends_with(&format!(".roles.{}", role.role_id)));
+        version.unwrap().1.value = Some(role.role_id.to_string());
+        let state = postcard::to_allocvec(&state).unwrap();
+        insert(&main, names::DOCUMENT_STATE_KEYSPACE, &key, &state);
+        expected.push(format!("role {} {of}", role.role_id));
+    }
+    drop(main);
+    let new = node.dir.path().join("new");
+    write_rows(&new, &node.new_rows());
+
+    for (folder, weight) in [(&node.old.from, Weight::Left), (&new, Weight::Lost)] {
+        let found = undefined(folder);
+        assert_eq!(
+            (found.len(), found[0].weight, found[0].number),
+            (1, weight, 2)
+        );
+        assert_eq!(found[0].first, expected.join(", "));
+    }
+    let files = [
+        node.check(&node.old.from, "before.json"),
+        node.check(&new, "after.json"),
+    ];
+    let found = Comparison::read(&files).unwrap();
+    let text = format!(
+        "after, this node, {NO_DEFINITION}: 2: {}",
+        expected.join(", ")
+    );
+    assert_eq!(found.differences, [text]);
+}
+
+#[test]
+fn names_open_changes() {
+    let node = Checked::new(named_kind(), 1);
+    let open = || {
+        let mut found = Check::read(node.request(&node.old.from))
+            .unwrap()
+            .findings();
+        found.retain(|found| found.what == OPEN_CHANGES);
+        found
+    };
+    assert!(open().is_empty(), "the old realm had finished its changes");
+
+    let rows = node_rows(&node.old.from);
+    let mut configs = rows
+        .iter()
+        .filter(|((space, _), _)| space == names::REALM_CONFIG_KEYSPACE);
+    let ((_, key), value) = configs.next().unwrap();
+    let mut config: RealmConfigDocument = decode(value).unwrap();
+    let change = config.placement_transitions.first_mut().unwrap();
+    (change.status, change.completed) = (TransitionStatus::Active, Vec::new());
+    change.plan.buckets.truncate(2);
+    // One of the nodes that have to hand their shards over left the realm.
+    let gone = iroh::SecretKey::from_bytes(&[9; 32]).public();
+    change.plan.buckets[1].old_holders = vec![gone];
+    let shards = change.plan.buckets.iter().map(|plan| plan.bucket);
+    let shards = tell_ranges(shards.collect());
+    let change = change.plan.transition_id.to_string();
+    let main = open_database(&node.old.from);
+    insert(
+        &main,
+        names::REALM_CONFIG_KEYSPACE,
+        key,
+        &encoded(&config).unwrap(),
+    );
+    drop(main);
+
+    let found = open();
+    assert_eq!((found.len(), found[0].weight), (1, Weight::Lost));
+    assert_eq!(
+        (found[0].at.as_str(), found[0].number),
+        (change.as_str(), 2)
+    );
+    let text = &found[0].first;
+    assert!(
+        text.starts_with(&format!("shards {shards} of strategy")),
+        "{text}"
+    );
+    let gone = &gone.to_string()[..8];
+    assert!(
+        text.contains(&format!("{gone} (no node of the realm)")),
+        "{text}"
+    );
+    assert_eq!(text.matches("(no node of the realm)").count(), 1);
+}
+
+#[test]
+fn reads_untouched_nodes() {
+    let nodes = [1, 2, 3].map(|number| Checked::new(named_kind(), number));
+    let check = |kind: &str| {
+        let names = ["one", "two", "three"];
+        std::array::from_fn::<_, 3, _>(|at| {
+            let node = &nodes[at];
+            let path = node.check(&node.old.from, &format!("{}.json", names[at]));
+            let kept = node.dir.path().join(kind);
+            std::fs::create_dir_all(&kept).unwrap();
+            let kept = kept.join(path.file_name().unwrap());
+            std::fs::rename(path, &kept).unwrap();
+            kept
+        })
+    };
+    let prepared = check("prepared");
+    nodes.iter().for_each(Checked::untouch);
+    let untouched = check("untouched");
+
+    let found = Comparison::read(&untouched).unwrap();
+
+    assert!(of_kind(&found.differences, "group ").len() == 10);
+    let expected = Comparison::read(&prepared).unwrap().differences;
+    assert_eq!(found.differences, expected);
+    let mixed = [prepared[0].clone(), untouched[1].clone()];
+    let error = Comparison::read(&mixed).err().unwrap().to_string();
+    assert!(error.contains("the first step"), "{error}");
+}
+
+#[test]
+fn names_older_rows() {
+    let node = Checked::new(named_kind(), 1);
+    // A node after the first step has no shorter rows.
+    node.shorten();
+    let error = Check::read(node.request(&node.old.from)).err().unwrap();
+    assert!(error.to_string().contains("unknown form"), "{error}");
+
+    let node = Checked::new(named_kind(), 1);
+    node.untouch();
+    let main = open_database(&node.old.from);
+    drop(main.keyspace("former", KeyspaceOptions::default()).unwrap());
+    insert(&main, names::USER_KEYSPACE, b"odd", b"");
+    drop(main);
+    let mut found = Check::read(node.request(&node.old.from))
+        .unwrap()
+        .findings();
+    found.retain(|found| found.what == OTHER_ROWS);
+    let places: Vec<_> = found.iter().map(|found| found.at.as_str()).collect();
+    assert_eq!(places, ["former", names::USER_KEYSPACE]);
+    assert!(found.iter().all(|found| found.weight == Weight::Unchecked));
+}
+
+#[test]
+fn shortens_shard_lists() {
+    let numbers = [0, 1, 2, 5, 7, 8];
+    assert_eq!(tell_ranges(numbers.into_iter().collect()), "0-2 5 7-8");
+}

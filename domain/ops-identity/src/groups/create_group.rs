@@ -336,14 +336,14 @@ impl GroupCreate {
                 display_name: self.config.display_name.clone(),
                 owner: self.config.actor.user_id,
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?);
         admin_events.push(reducer_state.apply_operation(
             &self.config.actor,
             AdminDocumentOperation::GroupLocationSet {
                 location: Some(DatasetLocation::group_default(group_id)),
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?);
 
         for role in &roles {
@@ -352,7 +352,7 @@ impl GroupCreate {
                 AdminDocumentOperation::GroupRoleCreated {
                     role: AdminRoleDefinition::from(*role),
                 },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
 
@@ -367,7 +367,7 @@ impl GroupCreate {
                     role_id: admin_role.role_id,
                     user_id,
                 },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
 

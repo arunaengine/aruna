@@ -185,6 +185,9 @@ pub const HEARTBEAT_FLOOR_KEY: &[u8] = b"heartbeat_floor";
 /// Written by `aruna-doctor restore`: the wall time of the restore, eight big-endian bytes. While
 /// it exists the start fence stays up; undraining compute deletes it.
 pub const RESTORED_KEY: &[u8] = b"restored";
+/// Written by `aruna-doctor restore` and deleted by nobody: the same time as `RESTORED_KEY`. Until
+/// a later contact this node may lack changes that it made itself.
+pub const RESTORE_TIME_KEY: &[u8] = b"restore_time";
 /// Written by `aruna-doctor restore`: a random number, four big-endian bytes. This node numbers its
 /// events in the series of that name, since peers may hold later ones than the backup.
 pub const AUTHOR_SERIES_KEY: &[u8] = b"author_series";
@@ -202,6 +205,16 @@ pub fn decode_floor(bytes: &[u8]) -> Result<u64, std::array::TryFromSliceError> 
 /// The restore mark row of this node.
 pub fn restored_row() -> (KeySpace, Key) {
     (COMPUTE_DEPARTURE_KEYSPACE, Key::from(RESTORED_KEY))
+}
+
+/// The rows `is_behind` compares: the time of the restore, then the last contact.
+pub fn behind_rows() -> [(KeySpace, Key); 2] {
+    [RESTORE_TIME_KEY, LAST_CONTACT_KEY].map(|key| (COMPUTE_DEPARTURE_KEYSPACE, Key::from(key)))
+}
+
+/// Whether this node was restored and had no contact since.
+pub fn is_behind(restored: Option<Value>, contact: Option<Value>) -> bool {
+    restored.is_some_and(|restored| contact.is_none_or(|contact| contact < restored))
 }
 
 /// The row with the series in which this node numbers its events.

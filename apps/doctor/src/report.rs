@@ -121,7 +121,9 @@ pub struct WaitingEvent {
     pub document: String,
     pub event_id: String,
     pub origin_node_id: String,
-    pub number: u64,
+    /// 0 unless that node was restored from a backup.
+    pub series: u32,
+    pub number: u32,
     pub waiting_ms: u64,
 }
 
@@ -214,7 +216,8 @@ fn waiting_events(database: &Database, report: &mut Report) -> Result<(), CliErr
                 document: format!("{target:?}"),
                 event_id: event.event_id.to_string(),
                 origin_node_id: event.origin_node_id.to_string(),
-                number: event.origin_seq,
+                series: event.series(),
+                number: event.number(),
                 waiting_ms: report.now_ms.saturating_sub(row.since_ms),
             });
         }

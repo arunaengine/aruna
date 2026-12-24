@@ -21,6 +21,7 @@ use aruna_core::keyspaces::{
     DISTRIBUTION_LIFECYCLE_KEYSPACE, DISTRIBUTION_PUBLISHER_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
     NODE_STATS_KEYSPACE,
 };
+use aruna_core::node::state::{behind_rows, is_behind};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::reducer::{AdminApplyStatus, AdminDocumentError, AdminDocumentState};
 use aruna_core::rows::values;
@@ -77,6 +78,8 @@ pub enum PublishError {
     Conflicted,
     #[error("a newer admin revision made this automatic request stale")]
     Dropped,
+    #[error("the publisher was restored from a backup and catches up first; try again soon")]
+    Behind,
     #[error("realm config document missing")]
     ConfigMissing,
     #[error("the request id was already used for another request or requester")]
@@ -234,6 +237,7 @@ impl PublishOperation {
     fn read_state(&self) -> IoCall {
         let set_id = self.config.set_id;
         let document = self.config_target();
+        let [restored, contact] = behind_rows();
         IoCall::Read(vec![
             (DISTRIBUTION_KEYSPACE, set_id.to_bytes().to_vec().into()),
             (
@@ -242,12 +246,14 @@ impl PublishOperation {
             ),
             (document.storage_keyspace(), document.storage_key()),
             (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&self.target())),
+            restored,
+            contact,
         ])
     }
 
     /// Validates the request against the head; admin requests continue to authorization.
     fn decide(&mut self, result: IoResult) -> PublishNext {
-        let [view, accepted, config, reducer] = values::<4>(result)?;
+        let [view, accepted, config, reducer, restored, contact] = values::<6>(result)?;
         if let Some(accepted) = accepted {
             let accepted: AcceptedRequest =
                 postcard::from_bytes(accepted.as_ref()).map_err(ConversionError::from)?;
@@ -257,6 +263,12 @@ impl PublishOperation {
                 return Err(PublishError::RequestReused);
             }
             return Ok(Next::Done(accepted.revision));
+        }
+        // Until the first contact after a restore, peers may have later revisions of this set, and
+        // another one of the same number would end it for good. Only a new set has none.
+        let creates = matches!(self.config.request, DistributionRequest::Create { .. });
+        if is_behind(restored, contact) && (view.is_some() || !creates) {
+            return Err(PublishError::Behind);
         }
         self.stored = Stored {
             view: view

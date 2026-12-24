@@ -272,7 +272,7 @@ async fn revocation_follows_caller() {
         let token_hash = bearer_token_hash(&format!("joined-{commit}"));
         let config = revocation(&actor, &token_hash, 2_000, 1_000);
         let mut revocation = Revocation::new(config);
-        revocation.set_event(Ulid::from_parts(1_000, 1));
+        revocation.set_event(Ulid::from_parts(1_000, 1).into());
         let folded = Folded { revocation, commit };
         assert_eq!(drive(folded, &context).await.is_ok(), commit);
         let read = drive(GetConfigOperation::new(actor.realm_id), &context)

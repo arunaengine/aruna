@@ -237,10 +237,11 @@ impl DeleteGroupOperation {
             return Ok(Next::Call(IoCall::child(forward)));
         }
         if let Some(record) = (record.as_ref()).filter(|r| r.phase == GroupDeletePhase::Deleted) {
-            let event = record.event.as_deref().ok_or_else(|| {
-                GroupDeletionError::Unavailable("committed deletion event is missing".into())
-            })?;
-            return self.publish(record.plan.clone(), event.clone());
+            // Without its event the deletion is older than the history of the realm, so all know it.
+            return match record.event.as_deref() {
+                Some(event) => self.publish(record.plan.clone(), event.clone()),
+                None => Ok(Next::Done(())),
+            };
         }
         let group = self.group.take().ok_or(GroupDeletionError::NotFound)?;
         if group.realm_id != self.auth.realm_id || group.group_id != self.group_id {

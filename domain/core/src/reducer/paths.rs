@@ -54,10 +54,11 @@ pub const REVOKED_TOKENS_PATH: &str = "realm_config.revoked_tokens";
 
 pub(super) fn event_observes_dot(event: &AdminDocumentEvent, dot: &AdminDocumentDot) -> bool {
     event.observed.observes(dot)
-        || (event.origin_node_id == dot.origin_node_id && event.origin_seq > dot.origin_seq)
+        || (event.origin() == dot.origin() && event.origin_seq > dot.origin_seq)
 }
 
-pub(super) fn operation_paths(op: &AdminDocumentOperation) -> Vec<String> {
+/// The places in the state of a document that `op` sets.
+pub fn operation_paths(op: &AdminDocumentOperation) -> Vec<String> {
     match op {
         AdminDocumentOperation::GroupRoleAdded { role_id }
         | AdminDocumentOperation::GroupRoleCreated {

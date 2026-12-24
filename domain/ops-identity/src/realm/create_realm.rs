@@ -252,7 +252,7 @@ impl CreateRealmOperation {
             AdminDocumentOperation::RealmRoleCreated {
                 role: AdminRoleDefinition::from(realm_admin_role),
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?;
 
         let config_target = AdminDocumentTarget::RealmConfig { realm_id };
@@ -263,21 +263,21 @@ impl CreateRealmOperation {
                 node_id: self.config.actor.node_id,
                 kind: RealmNodeKind::Management,
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?;
         let mut config_events = vec![config_node_event];
         for pool in &config_doc.band_pools {
             config_events.push(config_state.apply_operation(
                 &self.config.actor,
                 AdminDocumentOperation::BandPoolAssigned { pool: *pool },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
         for range in &config_doc.placement_handle_ranges {
             config_events.push(config_state.apply_operation(
                 &self.config.actor,
                 AdminDocumentOperation::HandleRangeGranted { range: *range },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
         let mut oidc_providers = self.config.oidc_providers.clone();
@@ -286,7 +286,7 @@ impl CreateRealmOperation {
             config_events.push(config_state.apply_operation(
                 &self.config.actor,
                 AdminDocumentOperation::OidcProviderUpserted { provider },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
         config_events.push(config_state.apply_operation(
@@ -295,14 +295,14 @@ impl CreateRealmOperation {
                 metadata_replication: config_doc.metadata_replication.clone(),
                 discovery: config_doc.discovery.clone(),
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?);
         config_events.push(config_state.apply_operation(
             &self.config.actor,
             AdminDocumentOperation::ConfigDescriptionSet {
                 description: config_doc.description.clone(),
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?);
         config_events.extend(seed_placement_events(
             &mut config_state,
@@ -316,13 +316,13 @@ impl CreateRealmOperation {
             AdminDocumentOperation::NodePlacementSet {
                 entry: self.creating_node_placement()?,
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?);
         for map in &config_doc.candidate_maps {
             config_events.push(config_state.apply_operation(
                 &self.config.actor,
                 AdminDocumentOperation::CandidateMapPublished { map: map.clone() },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
             for strategy in &config_doc.strategies {
                 config_events.push(config_state.apply_operation(
@@ -331,7 +331,7 @@ impl CreateRealmOperation {
                         strategy_id: strategy.strategy_id,
                         candidate_map_epoch: map.epoch,
                     },
-                    self.ids.mint(self.now_ms),
+                    self.ids.mint_event(self.now_ms),
                 )?);
             }
         }
@@ -341,7 +341,7 @@ impl CreateRealmOperation {
             AdminDocumentOperation::MergeCoordinatorSet {
                 node_id: self.config.actor.node_id,
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?);
 
         let realm_auth_target = DocumentTarget::RealmAuthorization { realm_id };
@@ -406,7 +406,7 @@ pub fn seed_placement_events(
             AdminDocumentOperation::PlacementStrategyUpserted {
                 strategy: strategy.clone(),
             },
-            ids.mint(now_ms),
+            ids.mint_event(now_ms),
         )?);
     }
     for binding in &document.placement_bindings {
@@ -415,14 +415,14 @@ pub fn seed_placement_events(
             AdminDocumentOperation::PlacementBindingAppended {
                 binding: binding.clone(),
             },
-            ids.mint(now_ms),
+            ids.mint_event(now_ms),
         )?);
     }
     if let Some(strategy_id) = document.default_strategy_id {
         events.push(state.apply_operation(
             actor,
             AdminDocumentOperation::ConfigStrategySet { strategy_id },
-            ids.mint(now_ms),
+            ids.mint_event(now_ms),
         )?);
     }
     events.push(state.apply_operation(
@@ -430,7 +430,7 @@ pub fn seed_placement_events(
         AdminDocumentOperation::JobFamilySet {
             strategy_id: document.family_strategy_id,
         },
-        ids.mint(now_ms),
+        ids.mint_event(now_ms),
     )?);
     for binding in &document.strategy_bindings {
         events.push(state.apply_operation(
@@ -438,7 +438,7 @@ pub fn seed_placement_events(
             AdminDocumentOperation::StrategyBindingSet {
                 binding: binding.clone(),
             },
-            ids.mint(now_ms),
+            ids.mint_event(now_ms),
         )?);
     }
     Ok(events)

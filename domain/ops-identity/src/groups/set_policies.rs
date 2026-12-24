@@ -279,7 +279,7 @@ impl GroupPoliciesWrite {
             AdminDocumentOperation::GroupPoliciesSet {
                 policies: self.config.policies.clone(),
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?;
         apply_reducer_policies(&mut document, &reducer_state);
 

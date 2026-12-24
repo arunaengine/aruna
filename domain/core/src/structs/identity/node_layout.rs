@@ -13,6 +13,10 @@ pub const LAYOUT_ROW: &[u8] = b"layout_number";
 /// an earlier release was merged into this one. The prefix of its keyspaces here follows.
 pub const MERGE_ROWS: &[u8] = b"merged_store/";
 
+/// The row of the node state keyspace that `aruna-doctor migrate` leaves until the realm has decided
+/// over its rights, users and settings. Its value names what is open.
+pub const MIGRATION_ROW: &[u8] = b"open_migration";
+
 /// The row of [`MERGE_ROWS`] for the keyspaces that begin with `prefix`.
 pub fn merge_row(prefix: &str) -> Vec<u8> {
     [MERGE_ROWS, prefix.as_bytes()].concat()

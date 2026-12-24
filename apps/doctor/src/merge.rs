@@ -15,7 +15,8 @@ use aruna_core::document_apply::cursor::{AppliedCursor, OwnMark};
 use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, APPLIED_SYNC_KEYSPACE, GRAPH_SPACE_PREFIX, MATERIALIZATION_JOB_KEYSPACE,
     MATERIALIZATION_STATUS_KEYSPACE, METADATA_ACTOR_KEYSPACE, NODE_STATE_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_SPACE_PREFIX,
+    PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE, RETIRED_KEYSPACES, SYNC_OUTBOX_KEYSPACE,
+    SYNC_SPACE_PREFIX,
 };
 use aruna_core::metadata::{MaterializationState, MaterializationStatusRecord, MetadataActor};
 use aruna_core::node::state::{author_series_row, decode_series};
@@ -127,6 +128,7 @@ fn merge_node(
     let main = open_stopped(root, OpenOptions::new())?;
     refuse_newer(stored_layout(&main)?)?;
     node_id(&main)?;
+    refuse_retired(&main)?;
     let stores = open_old(request, &main)?;
     let mut waiting = Vec::new();
     for store in &stores {
@@ -179,6 +181,20 @@ fn merge_node(
         stores: merged,
         checks,
     })
+}
+
+/// Refuses rows of a release whose three databases `migrate` takes together. A merge alone would
+/// leave a node that neither release reads.
+fn refuse_retired(main: &Database) -> Result<(), BackupError> {
+    for name in RETIRED_KEYSPACES {
+        if holds_rows(main, name)? {
+            return Err(refused(format!(
+                "the rows in {name} are of an earlier release. Use `aruna-doctor migrate`, which \
+                 brings all three databases into a new folder; nothing was changed"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Opens the databases an earlier release left, only for reads, and hashes their rows.
@@ -554,7 +570,7 @@ fn move_aside(folder: &Path) -> Result<PathBuf, BackupError> {
 }
 
 /// The free space of the file system that holds `folder`, as Irokle measures it for its writes.
-fn free_space(folder: &Path) -> Result<u64, BackupError> {
+pub(crate) fn free_space(folder: &Path) -> Result<u64, BackupError> {
     let scratch = tempfile::tempdir_in(folder)?;
     let database = Database::open(DatabaseKind::Fjall, scratch.path(), OpenOptions::new())?;
     let pressure = StoragePressure::default();
@@ -564,7 +580,7 @@ fn free_space(folder: &Path) -> Result<u64, BackupError> {
     Ok(measured.filesystem_available)
 }
 
-fn refused(message: String) -> BackupError {
+pub(crate) fn refused(message: String) -> BackupError {
     std::io::Error::other(message).into()
 }
 
@@ -580,7 +596,7 @@ fn step(_name: &'static str) {
 
 #[cfg(test)]
 #[path = "peer_tests.rs"]
-mod peer_tests;
+pub(crate) mod peer_tests;
 #[cfg(test)]
 #[path = "merge_tests.rs"]
 pub(crate) mod tests;

@@ -14,12 +14,14 @@ use crate::admin_documents::{
 };
 use crate::auth::valid_token_hash;
 use crate::id::NodeId;
+use crate::id_mint::NewEvent;
 use crate::structs::identity::auth::Actor;
 use crate::structs::placement::record::MAX_SHARD_COUNT;
 use crate::user::id::UserId;
 use crate::user::validation::UserAttributeError;
 
 mod apply;
+mod join;
 pub mod overlay;
 pub mod paths;
 pub mod placement;
@@ -83,24 +85,14 @@ impl AdminDocumentState {
         }
     }
 
-    /// Applies `op` by `actor` as a new event with the id `event_id`, which the caller's run mints.
+    /// Applies `op` by `actor` as a new event, which the caller's run mints.
     pub fn apply_operation(
         &mut self,
         actor: &Actor,
         op: AdminDocumentOperation,
-        event_id: Ulid,
+        minted: impl Into<NewEvent>,
     ) -> Result<AdminDocumentEvent, AdminDocumentError> {
-        let observed = self.clock.clone();
-        let event = AdminDocumentEvent {
-            event_id,
-            target: self.target.clone(),
-            origin_node_id: actor.node_id,
-            origin_seq: observed.sequence_for(&actor.node_id) + 1,
-            observed,
-            known_clocks: None,
-            actor: actor.clone(),
-            op,
-        };
+        let event = self.next_event(actor, op, minted.into())?;
         self.apply(&event)?;
         Ok(event)
     }
@@ -110,21 +102,31 @@ impl AdminDocumentState {
         actor: &Actor,
         op: AdminDocumentOperation,
         index: &mut RevocationIndex,
-        event_id: Ulid,
+        minted: impl Into<NewEvent>,
     ) -> Result<AdminDocumentEvent, AdminDocumentError> {
-        let observed = self.clock.clone();
-        let event = AdminDocumentEvent {
-            event_id,
+        let event = self.next_event(actor, op, minted.into())?;
+        self.apply_revocation_event(&event, index)?;
+        Ok(event)
+    }
+
+    /// The event that follows all this state has seen, in the series of its node.
+    fn next_event(
+        &self,
+        actor: &Actor,
+        op: AdminDocumentOperation,
+        NewEvent { id, series }: NewEvent,
+    ) -> Result<AdminDocumentEvent, AdminDocumentError> {
+        let next = self.clock.next_number(&actor.node_id, series);
+        Ok(AdminDocumentEvent {
+            event_id: id,
             target: self.target.clone(),
             origin_node_id: actor.node_id,
-            origin_seq: observed.sequence_for(&actor.node_id) + 1,
-            observed,
+            origin_seq: next.ok_or(AdminDocumentError::SeriesFull)?,
+            observed: self.clock.clone(),
             known_clocks: None,
             actor: actor.clone(),
             op,
-        };
-        self.apply_revocation_event(&event, index)?;
-        Ok(event)
+        })
     }
 
     pub fn apply_revocation_event(
@@ -251,7 +253,7 @@ impl AdminDocumentState {
 
     fn event_path_stale(&self, event: &AdminDocumentEvent, path: &str) -> bool {
         let origin_not_before = |dot: &AdminDocumentDot| {
-            dot.origin_node_id == event.origin_node_id && dot.origin_seq >= event.origin_seq
+            dot.origin() == event.origin() && dot.origin_seq >= event.origin_seq
         };
 
         self.version_for_path(path)
@@ -348,6 +350,8 @@ pub enum AdminDocumentError {
     TargetMismatch,
     #[error("admin document event operation is not supported for target")]
     UnsupportedTarget,
+    #[error("this node has given every number of its series for this document")]
+    SeriesFull,
     #[error("the administrator role cannot be removed or changed")]
     AdministratorRole,
     #[error("invalid group join request or decision")]

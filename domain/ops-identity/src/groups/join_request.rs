@@ -462,8 +462,11 @@ impl JoinWrite {
         } else {
             Vec::new()
         };
-        let event =
-            state.apply_operation(&self.input.actor, op, self.ids.mint(self.input.now_ms))?;
+        let event = state.apply_operation(
+            &self.input.actor,
+            op,
+            self.ids.mint_event(self.input.now_ms),
+        )?;
         settle_administrators(&mut auth.roles, &state);
         let config =
             RealmConfigDocument::from_bytes(config.as_deref().ok_or(GroupJoinError::NotFound)?)?;

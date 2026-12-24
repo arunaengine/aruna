@@ -8,7 +8,7 @@ use crate::backup::{backup, restore};
 use crate::bundle::{BundleSources, bundle};
 use crate::cli::{
     Cli, Commands, ExploreCommands, HeartbeatCommands, IrohCommands, MetadataCommands,
-    PortalCommands, ReclaimCommands, TopicCommands, TopicsCommands,
+    PortalCommands, RealmCommands, ReclaimCommands, TopicCommands, TopicsCommands,
 };
 use crate::copy::{CopyRequest, copy_database};
 use crate::error::{CliError, error_text};
@@ -21,6 +21,12 @@ use crate::export::export_bucket;
 use crate::info::print_info;
 use crate::iroh_check::print_iroh_check;
 use crate::merge::{MergeRequest, merge_databases};
+use crate::migrate::check::{CheckRequest, check_node};
+use crate::migrate::compare::{CompareRequest, compare_nodes};
+use crate::migrate::decide::{DecideRequest, decide_realm};
+use crate::migrate::export::{ExportRequest, export_states};
+use crate::migrate::take::{TakeRequest, take_decision};
+use crate::migrate::{MigrateRequest, migrate_node};
 use crate::portal::update_portal;
 use crate::raw_export::{RawExport, export_raw};
 use crate::reclaim::{print_status as reclaim_status, seed_backend};
@@ -43,6 +49,7 @@ mod export;
 mod info;
 mod iroh_check;
 mod merge;
+mod migrate;
 mod portal;
 mod raw_export;
 mod reclaim;
@@ -218,6 +225,74 @@ async fn run_command() -> Result<(), CliError> {
             })
             .await?
         }
+        Commands::Migrate {
+            from,
+            to,
+            craqle_path,
+            sync_path,
+            open_shards,
+            dry_run,
+        } => {
+            migrate_node(MigrateRequest {
+                from,
+                to,
+                craqle_path,
+                sync_path,
+                open_shards,
+                dry_run,
+            })
+            .await?
+        }
+        Commands::Check {
+            database_path,
+            craqle_path,
+            sync_path,
+            output,
+            files_at,
+            hash_files,
+        } => {
+            check_node(CheckRequest {
+                database_path,
+                craqle_path,
+                sync_path,
+                output,
+                files_at,
+                hash_files,
+            })
+            .await?
+        }
+        Commands::Compare { files, shards } => {
+            compare_nodes(CompareRequest { files, shards }).await?
+        }
+        Commands::Realm { command } => match command {
+            RealmCommands::Export {
+                database_path,
+                output,
+            } => {
+                export_states(ExportRequest {
+                    database_path,
+                    output,
+                })
+                .await?
+            }
+            RealmCommands::Decide {
+                database_path,
+                files,
+                output,
+                confirm,
+            } => {
+                decide_realm(DecideRequest {
+                    database_path,
+                    files,
+                    output,
+                    confirm,
+                })
+                .await?
+            }
+            RealmCommands::Take { database_path, cut } => {
+                take_decision(TakeRequest { database_path, cut }).await?
+            }
+        },
         Commands::Iroh { command } => match command {
             IrohCommands::Check {
                 info_url,

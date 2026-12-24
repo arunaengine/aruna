@@ -1,0 +1,397 @@
+//! Decides over the documents of a realm from what all its nodes hold, and signs the result.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use super::export::{NodeStates, read_checked, write_checked};
+use super::join::{Differences, Values, assignment, document_name, holds, new_values, old_values};
+use crate::bundle::{check_target_path, node_id};
+use crate::error::CliError;
+use crate::merge::refused;
+use crate::repair::node_layout::open_stopped;
+use crate::repair::node_state;
+use aruna_core::admin_documents::{
+    AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
+};
+use aruna_core::document::DocumentTarget;
+use aruna_core::federation::Signed;
+use aruna_core::id::NodeId;
+use aruna_core::id_mint::NewEvent;
+use aruna_core::reducer::AdminDocumentState;
+use aruna_core::state_event::{StateEvent, StatedDocument};
+use aruna_core::storage_entries::reducer_state_key;
+use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, Role};
+use aruna_core::structs::identity::features::{Feature, FeatureMode};
+use aruna_core::structs::identity::node_state::PersistedNodeIdentity;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::structs::identity::user::User;
+use aruna_core::types::Key;
+use aruna_core::user::id::UserId;
+use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
+use commonstorage::backup::BackupError;
+use commonstorage::{Database, OpenOptions};
+use ed25519_dalek::SigningKey;
+use ed25519_dalek::pkcs8::DecodePrivateKey;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use ulid::Ulid;
+
+/// The first bytes of a file with the decided documents of a realm.
+const CUT_FORM: &[u8] = b"aruna-realm-cut-v1\n";
+/// How often this realm left its earlier events behind.
+const CUT: u64 = 1;
+
+/// One `realm decide` invocation.
+#[derive(Clone, Debug)]
+pub struct DecideRequest {
+    /// Folder of the stopped management node that decides.
+    pub database_path: PathBuf,
+    /// What `realm export` wrote on each node.
+    pub files: Vec<PathBuf>,
+    /// The new file for `realm take`.
+    pub output: PathBuf,
+    /// The code of the list of differences, once somebody has agreed to it.
+    pub confirm: Option<String>,
+}
+
+/// The decided documents of a realm, for each of its nodes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct RealmCut {
+    pub(super) realm_id: RealmId,
+    /// The nodes that had a part in it, each with the sum of the states it held.
+    pub(super) nodes: Vec<(NodeId, [u8; 32])>,
+    pub(super) events: Vec<Signed<StateEvent>>,
+}
+
+impl RealmCut {
+    pub(super) fn open(path: &Path) -> Result<Self, BackupError> {
+        read_checked(path, CUT_FORM)
+    }
+
+    pub(super) fn write(&self, path: &Path) -> Result<(), BackupError> {
+        write_checked(path, CUT_FORM, self)
+    }
+}
+
+/// The joined documents and what they change.
+#[derive(Debug, PartialEq)]
+struct Decision {
+    states: Vec<AdminDocumentState>,
+    differences: Differences,
+}
+
+pub async fn decide_realm(request: DecideRequest) -> Result<(), CliError> {
+    let output = request.output.display().to_string();
+    let run = move || decide(&request);
+    let documents = tokio::task::spawn_blocking(run).await??;
+    println!(
+        "{output} holds {documents} documents, signed with the key of the realm. It holds personal \
+         data and sealed secrets. Every node of the realm needs it for `realm take`."
+    );
+    Ok(())
+}
+
+/// Answers how many documents it signed. Without the right code it writes nothing.
+fn decide(request: &DecideRequest) -> Result<usize, BackupError> {
+    check_target_path(&[&request.database_path], &request.output)?;
+    let database = open_stopped(&request.database_path, OpenOptions::new().read_only(true))?;
+    let (key, decider) = realm_key(&database)?;
+    let nodes = read_nodes(&request.files)?;
+    let decision = Decision::new(&nodes, decider)?;
+    let events = decision.sign(&key, nodes[0].realm_id)?;
+    let sum = |node: &NodeStates| Ok((node.node_id, node.sum()?));
+    let members: Vec<_> = nodes.iter().map(sum).collect::<Result<_, BackupError>>()?;
+    if !decision.differences.is_empty() {
+        let list = decision.differences.to_string();
+        print!("{list}");
+        // It also names the files, since not all that they hold is in the list.
+        let mut sums: Vec<_> = members.iter().map(|(_, sum)| *sum).collect();
+        sums.sort_unstable();
+        let code = blake3::hash(&[list.as_bytes(), sums.as_flattened()].concat());
+        let code = code.to_hex()[..8].to_string();
+        if request.confirm.as_ref() != Some(&code) {
+            return Err(refused(format!(
+                "nothing was written, since somebody has to agree to this list first. If it is \
+                 right, run this command again with `--confirm {code}`. If an entry is wrong, \
+                 either confirm, start the nodes and make that change once more as an ordinary one, \
+                 or do not confirm and solve it on the old release first. For a right that must not \
+                 come back even for a moment only the second way is safe"
+            )));
+        }
+    }
+    let cut = RealmCut {
+        realm_id: nodes[0].realm_id,
+        nodes: members,
+        events,
+    };
+    cut.write(&request.output)?;
+    Ok(cut.events.len())
+}
+
+/// The key of the realm and the id of the node that holds it.
+pub(super) fn realm_key(node: &Database) -> Result<(NodeCapabilities, NodeId), BackupError> {
+    let state = node_state(node)?.ok_or_else(|| refused("the node has no realm".to_string()))?;
+    let PersistedNodeIdentity::Management { realm_private_pem } = &state.identity else {
+        return Err(refused(
+            "only a management node holds the key of the realm".to_string(),
+        ));
+    };
+    let key = SigningKey::from_pkcs8_pem(realm_private_pem).map_err(std::io::Error::other)?;
+    let key = NodeCapabilities::management_node(key).map_err(std::io::Error::other)?;
+    let node_id = NodeId::from_bytes(&node_id(node)?).map_err(std::io::Error::other)?;
+    Ok((key, node_id))
+}
+
+fn read_nodes(files: &[PathBuf]) -> Result<Vec<NodeStates>, BackupError> {
+    let mut nodes = Vec::new();
+    for file in files {
+        nodes.push(NodeStates::open(file)?);
+    }
+    // The order of the files must not matter, not even for the code of the list.
+    nodes.sort_by_key(|node| node.node_id);
+    for pair in nodes.windows(2) {
+        if pair[0].realm_id != pair[1].realm_id {
+            return Err(refused("the files are of different realms".to_string()));
+        }
+        if pair[0].node_id == pair[1].node_id {
+            let node_id = pair[0].node_id;
+            return Err(refused(format!("two files are of node {node_id}")));
+        }
+    }
+    match nodes.is_empty() {
+        true => Err(refused("no file was named".to_string())),
+        false => Ok(nodes),
+    }
+}
+
+impl Decision {
+    /// Joins what the `nodes` hold, as a decision of the node `decider`.
+    fn new(nodes: &[NodeStates], decider: NodeId) -> Result<Self, BackupError> {
+        if !nodes.iter().any(|node| node.node_id == decider) {
+            return Err(refused("the file of this node is missing".to_string()));
+        }
+        let mut documents: BTreeMap<Key, Vec<AdminDocumentState>> = BTreeMap::new();
+        for state in nodes.iter().flat_map(|node| &node.states) {
+            let states = documents
+                .entry(reducer_state_key(&state.target))
+                .or_default();
+            states.push(state.clone());
+        }
+        let joined = (documents.into_values()).filter_map(|held| AdminDocumentState::joined(&held));
+        // Of some documents only the clock of refused changes is left.
+        let mut states: Vec<_> = joined.filter(|state| !state.unwritten()).collect();
+        let mut differences = Differences::default();
+        for state in &mut states {
+            while let Some(path) = state.settle(decider, new_event()) {
+                let document = document_name(state);
+                differences.added.push(format!(
+                    "{document}: two changes gave `{path}` side by side, and the later one counts"
+                ));
+            }
+        }
+        let config = states.iter().find_map(whole_config);
+        let config =
+            config.ok_or_else(|| refused("the realm has no readable settings".to_string()))?;
+        check_nodes(&config, nodes)?;
+        let mut changes = config.placement_transitions.iter();
+        if changes.any(|change| !change.is_terminal()) {
+            let reason =
+                "the joined settings of the realm hold an unfinished change of the placement";
+            return Err(refused(reason.to_string()));
+        }
+        let off = states.iter().filter_map(|state| match state.target {
+            AdminDocumentTarget::User { user_id } => Some(state.whole_user(user_id)),
+            _ => None,
+        });
+        let off = off.filter(User::is_deactivated).map(|user| user.user_id);
+        let off: BTreeSet<UserId> = off.collect();
+        let before = nodes.iter().map(|node| off_before(node, &off, &config));
+        let before = before.collect::<Result<Vec<_>, _>>()?;
+        for state in &mut states {
+            let joined = state.clone();
+            complete(state, nodes, decider, &mut differences.added)?;
+            differences.compare(&joined, state, nodes, &config)?;
+            check_administrators(state, &off, nodes.iter().zip(&before))?;
+        }
+        differences.find_lost(&states, nodes);
+        Ok(Self {
+            states,
+            differences,
+        })
+    }
+
+    fn sign(
+        &self,
+        key: &NodeCapabilities,
+        realm_id: RealmId,
+    ) -> Result<Vec<Signed<StateEvent>>, BackupError> {
+        let sign = |state: &AdminDocumentState| {
+            let event = StateEvent {
+                event_id: Ulid::generate(),
+                realm_id,
+                cut: CUT,
+                state: state.clone(),
+            };
+            let name = document_name(state);
+            (event.sign(key)).map_err(|error| refused(format!("{name}: {error}")))
+        };
+        self.states.iter().map(sign).collect()
+    }
+}
+
+/// Refuses a decision without a node of the realm, since nobody would see what it lacks.
+fn check_nodes(config: &RealmConfigDocument, nodes: &[NodeStates]) -> Result<(), BackupError> {
+    let members = config.sync_eligible_nodes();
+    let members: BTreeSet<_> = (members.map_err(std::io::Error::other)?)
+        .into_iter()
+        .collect();
+    let nodes: BTreeSet<_> = nodes.iter().map(|node| node.node_id).collect();
+    if let Some(node_id) = members.difference(&nodes).next() {
+        return Err(refused(format!("the file of node {node_id} is missing")));
+    }
+    match nodes.difference(&members).next() {
+        Some(node_id) => Err(refused(format!("node {node_id} is not in this realm"))),
+        None => Ok(()),
+    }
+}
+
+/// Gives a joined document what the old release left out, each time with a line about it.
+fn complete(
+    joined: &mut AdminDocumentState,
+    nodes: &[NodeStates],
+    decider: NodeId,
+    added: &mut Vec<String>,
+) -> Result<(), BackupError> {
+    let roles = nodes.iter().flat_map(|node| &node.roles);
+    let roles = roles.filter(|(target, _)| *target == joined.target);
+    let roles: Vec<&Role> = roles.flat_map(|(_, roles)| roles).collect();
+    for role in &roles {
+        if joined.define_role(role) {
+            let other = |other: &&Role| {
+                other.role_id == role.role_id
+                    && AdminRoleDefinition::from(*other) != AdminRoleDefinition::from(*role)
+            };
+            let differ = match roles.iter().any(other) {
+                true => "; the nodes store different ones, and that of the first node counts",
+                false => "",
+            };
+            let (document, name) = (document_name(joined), &role.name);
+            added.push(format!(
+                "{document}: the role {} ({name:?}) gets the definition stored beside it{differ}",
+                role.role_id
+            ));
+        }
+    }
+    let Some(config) = whole_config(joined) else {
+        return Ok(());
+    };
+    // This release would read a hidden compute page as a realm without runs.
+    let hidden = config.portal_features.get("compute") == Some(&false);
+    if hidden && !config.features.contains_key(&Feature::Runs) {
+        let mut features = config.features;
+        let on = FeatureMode::Scoped {
+            default: true,
+            groups: BTreeMap::new(),
+        };
+        features.insert(Feature::Runs, on);
+        let actor = Actor {
+            node_id: decider,
+            user_id: UserId::nil(config.realm_id),
+            realm_id: config.realm_id,
+        };
+        let op = AdminDocumentOperation::ConfigFeaturesSet { features };
+        (joined.apply_operation(&actor, op, new_event())).map_err(std::io::Error::other)?;
+        added.push(
+            "The portal of this realm hides the compute page. This release would read that as no \
+             runs, so runs were kept on. To turn them off, set `runs` to `forced_off` in \
+             `PUT /system/realm/features`, which replaces the whole list"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn new_event() -> NewEvent {
+    NewEvent {
+        id: Ulid::generate(),
+        series: 0,
+    }
+}
+
+/// The accounts that were switched off for this node. Contradicting changes left one active in the
+/// old release. Of an account in the shard of others the node may know nothing, so `off` counts.
+fn off_before(
+    node: &NodeStates,
+    off: &BTreeSet<UserId>,
+    config: &RealmConfigDocument,
+) -> Result<BTreeSet<UserId>, BackupError> {
+    let mut before = BTreeSet::new();
+    for state in &node.states {
+        if let AdminDocumentTarget::User { user_id } = state.target
+            && (state.materialized_user_attributes()).contains_key(DEACTIVATED_ATTRIBUTE)
+        {
+            before.insert(user_id);
+        }
+    }
+    for user_id in off {
+        let user_id = *user_id;
+        let target = AdminDocumentTarget::User { user_id };
+        let is_known = node.states.iter().any(|state| state.target == target);
+        if !is_known && !holds(config, &DocumentTarget::User { user_id }, node.node_id)? {
+            before.insert(user_id);
+        }
+    }
+    Ok(before)
+}
+
+/// Refuses a document that nobody could administer any more, where accounts that are `off` do not
+/// count. Each node kept an administrator, but the old release did not note whom a removal took, so
+/// none of them can stay by the joining. Beside each node stand the accounts that were off there.
+fn check_administrators<'a>(
+    joined: &AdminDocumentState,
+    off: &BTreeSet<UserId>,
+    mut nodes: impl Iterator<Item = (&'a NodeStates, &'a BTreeSet<UserId>)>,
+) -> Result<(), BackupError> {
+    let administered = |values: Values, off: &BTreeSet<UserId>| {
+        let live = values.iter().filter(|(_, value)| value.is_some());
+        let mut assigned = live.filter_map(|(path, _)| assignment(path));
+        assigned.any(|(role_id, user_id)| {
+            joined.administrator_role(role_id, None) && !off.contains(&user_id)
+        })
+    };
+    let mut had_one = nodes.any(|(node, before)| {
+        let mut held = node.states.iter();
+        held.any(|state| state.target == joined.target && administered(old_values(state), before))
+    });
+    had_one &= joined.group_deletion().is_none();
+    let lost = had_one && !administered(new_values(joined, joined), off);
+    match lost {
+        true => Err(refused(format!(
+            "{} would have no administrator with an active account any more, since the nodes \
+             removed or switched off different ones",
+            document_name(joined)
+        ))),
+        false => Ok(()),
+    }
+}
+
+/// The settings of the realm, if `state` is their document.
+pub(super) fn whole_config(state: &AdminDocumentState) -> Option<RealmConfigDocument> {
+    let AdminDocumentTarget::RealmConfig { realm_id } = state.target else {
+        return None;
+    };
+    let event = StateEvent {
+        event_id: Ulid::nil(),
+        realm_id,
+        cut: CUT,
+        state: state.clone(),
+    };
+    match event.document(0) {
+        Ok(StatedDocument::Config(config)) => Some(*config),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[path = "decide_tests.rs"]
+pub(super) mod tests;
