@@ -32,6 +32,8 @@ struct Fake {
     after_reserve: Option<(String, Stored)>,
     /// A foreign write that lands at its key right after the next look at that key.
     after_head: Option<(String, Stored)>,
+    /// A request the storage refuses, as a read of an archived object.
+    refused: Option<(Method, String)>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -117,6 +119,9 @@ async fn serve(
         return refuse(StatusCode::NOT_FOUND, "NoSuchKey");
     }
     let copied = copied.flatten();
+    if fake.refused == Some((method.clone(), key.clone())) {
+        return refuse(StatusCode::FORBIDDEN, "InvalidObjectState");
+    }
     let head = method == Method::HEAD;
     match (method, param("uploadId")) {
         (Method::GET, _) if param("list-type").is_some() => listed(&fake, &key, param("prefix")),
@@ -561,6 +566,22 @@ async fn hash_skips_reservations() {
             _ => None,
         };
         assert_eq!(answer, Some(file), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn archived_file_unreadable() {
+    // The provider shows an archived file but refuses to read it, which concerns this file
+    // alone; a login that may not even look at a file still counts as a failing storage.
+    let (_context, handler, resolved, fake) = tenant().await;
+    let key = "tenant/raw/a.bin".to_string();
+    place(&fake, &key, stored(b"bytes", &[]));
+    for (method, alone) in [(Method::GET, true), (Method::HEAD, false)] {
+        fake.lock().unwrap().refused = Some((method, key.clone()));
+        let hashed = handler.hash_external(resolved.clone(), "raw/a.bin".into(), test_user_id());
+        let hashed = hashed.await;
+        let unreadable = matches!(hashed, BlobEvent::Error(BlobError::Unreadable(_)));
+        assert_eq!(unreadable, alone, "{hashed:?}");
     }
 }
 
