@@ -943,8 +943,8 @@ async fn started_txn(
     }
 }
 
-// The worker retry may commit a timed-out commit ahead of its queued original, so it
-// must never run before effects the owner awaited, and the original must stay inert.
+// A commit that ran into the time limit still waits in the queue. The worker leaves it there,
+// takes no abort for it meanwhile, and commits it in its turn.
 #[tokio::test(start_paused = true)]
 async fn retry_keeps_order() {
     let dir = tempdir().unwrap();
@@ -988,10 +988,15 @@ async fn retry_keeps_order() {
     assert_eq!(handle.in_flight(), 2, "blocker and commit stay queued");
 
     serve_next(&mut storage, &receivers.foreground);
-    assert!(storage.txns.is_empty(), "retry commits after the blocker");
-    assert_eq!(handle.pending_transactions(), 0);
+    assert_eq!(
+        storage.txns.len(),
+        1,
+        "nothing commits ahead of the original"
+    );
+    assert_eq!(handle.pending_transactions(), 1);
     assert_eq!(handle.in_flight(), 1, "original commit is still queued");
     serve_next(&mut storage, &receivers.foreground);
+    assert!(storage.txns.is_empty());
     assert_eq!(handle.in_flight(), 0);
     assert_eq!(handle.pending_transactions(), 0);
     assert!(matches!(

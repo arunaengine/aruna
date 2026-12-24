@@ -407,8 +407,8 @@ impl FjallStorage {
                 self.retire_fenced_txn(txn_id);
                 continue;
             }
-            // A commit with an unknown outcome is re-issued, never aborted: the
-            // original commit may still sit in the queue behind this retry.
+            // A commit with an unknown outcome is re-issued, never aborted: it may
+            // have been applied. One that still waits in the queue is left alone.
             let event = match kind {
                 CleanupKind::CommitUnknown => self.commit_transaction(txn_id),
                 _ => self.abort_transaction(txn_id),

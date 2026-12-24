@@ -1291,7 +1291,11 @@ pub(super) fn observe_cleanup(
         return false;
     };
     let mut pending = pending.lock();
-    if let Some(entry) = pending.get_mut(&txn_id) {
+    // After the time limit the effect still waits, a commit with the last writes of its caller.
+    let error = StorageError::Timeout;
+    if *event != (StorageEvent::Error { error })
+        && let Some(entry) = pending.get_mut(&txn_id)
+    {
         entry.queued = false;
     }
     if pending

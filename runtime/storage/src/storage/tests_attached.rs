@@ -525,3 +525,51 @@ async fn rebuild_commits_group() {
     })
     .await;
 }
+
+// The last writes of the node travel with the commit. A caller that runs into the time limit or
+// goes away leaves it in the queue, and nothing commits the rest of the transaction before it.
+#[tokio::test(start_paused = true)]
+async fn late_commits_whole() {
+    every_kind(async |kind| {
+        for (name, times_out) in [("timeout", true), ("dropped", false)] {
+            let mut node = Node::open(kind);
+            let mut owner = node.attach(name, &[]);
+            let mut read = Box::pin(send_read(node.handle.clone(), owner.id()));
+            poll_queued(&mut read).await;
+            node.serve();
+            read.await;
+
+            let handle = node.handle.clone();
+            let mut earlier = Box::pin(handle.send_storage_effect(StorageEffect::SyncAll));
+            poll_queued(&mut earlier).await;
+            let active = node.receivers.foreground.try_recv().unwrap();
+            let commit = node.commit(name, owner.id().unwrap()).await;
+            match times_out {
+                true => {
+                    assert_eq!(failed(commit.await), StorageError::Timeout);
+                    owner.unknown();
+                }
+                false => drop(commit),
+            }
+            drop(owner);
+            let slow = &mut SlowQueueAggregator::default();
+            node.storage.process_single(active, slow);
+            assert!(!node.holds(name) && node.taken().is_empty());
+            node.serve();
+            assert!(node.holds(name));
+            let ended = ["published", "ended"].map(|end| format!("{name} {end}"));
+            assert_eq!(node.taken(), ended);
+            assert_eq!(node.handle.pending_transactions(), 0);
+        }
+    })
+    .await;
+}
+
+async fn send_read(handle: StorageHandle, txn_id: Option<Ulid>) -> Event {
+    let read = StorageEffect::Read {
+        key_space: SPACE,
+        key: ByteView::from(&b"other"[..]),
+        txn_id,
+    };
+    handle.send_storage_effect(read).await
+}
