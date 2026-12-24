@@ -582,7 +582,7 @@ fn plan_rows(
                         ready = Some(status.document_id);
                         // Only the newest event decides who may read.
                         let held = records.get(&status.document_id).filter(|record| {
-                            !record.public && record.last_event_id == status.event_id
+                            job.public && !record.public && record.last_event_id == status.event_id
                         });
                         if let Some(held) = held {
                             let mut record = held.clone();

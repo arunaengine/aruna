@@ -434,10 +434,12 @@ async fn kept_marker_passes() -> Result<(), Box<dyn std::error::Error>> {
         value: ByteView::from(Vec::new()),
         txn_id: None,
     };
-    test.context
-        .storage_handle
-        .send_storage_effect(marker)
-        .await;
+    let storage = &test.context.storage_handle;
+    let written = storage.send_storage_effect(marker).await;
+    assert!(matches!(
+        written,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
     replace_crate(&test, &record, (false, "Crate 1")).await?;
     Ok(())
 }

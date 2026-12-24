@@ -4,7 +4,7 @@
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::events::Event;
-use aruna_core::metadata::{MaterializationState, MetadataEffect, MetadataEvent};
+use aruna_core::metadata::{MaterializationState, MetadataEffect, MetadataError, MetadataEvent};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 
@@ -524,7 +524,10 @@ pub(super) fn raw_identity_matches(
 
 fn raw_error(error: RawReadError) -> MetadataApiError {
     match error {
-        RawReadError::LimitExceeded(_) => MetadataApiError::ServiceUnavailable,
+        RawReadError::LimitExceeded(_)
+        | RawReadError::Metadata(MetadataError::LocalUnavailable(_)) => {
+            MetadataApiError::ServiceUnavailable
+        }
         error => MetadataApiError::Internal(error.to_string()),
     }
 }
@@ -535,7 +538,7 @@ mod call_tests {
 
     use super::*;
     use aruna_core::calls::ChildOutcome;
-    use aruna_core::metadata::{MetadataError, MetadataRawRevision, raw_context_digest};
+    use aruna_core::metadata::{MetadataRawRevision, raw_context_digest};
 
     fn realm() -> RealmId {
         RealmId::from_bytes([1; 32])

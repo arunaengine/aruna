@@ -29,8 +29,9 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::git::{CaptureMark, GitNode, schedule_capture_drain};
 use aruna_core::keyspaces::{
-    CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
-    MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, RAW_REVISION_KEYSPACE,
+    CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
+    DOCUMENT_JOB_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
+    RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, MaterializationState, MaterializationStatusRecord, MetadataBatch,
@@ -577,6 +578,30 @@ fn finish_opens_row() {
         };
         assert_eq!(commit.next(IoResult::Done), Ok(done));
     }
+}
+
+// One finish of an older public change and the newest private one keeps the document closed.
+#[test]
+fn close_wins_batch() {
+    let mut first = captured(ids().1, "open", true);
+    let FinishedMaterializationJob::Completed(job) = &mut first else {
+        panic!("a completed job");
+    };
+    job.public = true;
+    let id = ids().1.increment().unwrap();
+    let mut last = create_event(ids().0, id, "closed");
+    last.record.public = false;
+    let pending = MaterializationStatusRecord::pending(&last, 45);
+    let row = postcard::to_allocvec(&last.record).unwrap().into();
+    let status = materialization_status_entry(&pending).unwrap().2;
+
+    let mut finish = CommitFinishOperation::new(vec![first, captured(id, "closed", true)]);
+    finish.first().unwrap();
+    let written = finish.next(IoResult::Values(vec![Some(status), Some(row), None]));
+    let Ok(Next::Call(IoCall::Write(writes))) = written else {
+        panic!("expected the finish writes, got {written:?}");
+    };
+    assert!((writes.iter()).all(|(space, _, _)| *space != DOCUMENT_INDEX_KEYSPACE));
 }
 
 // The finish that stores a job's graph queues its capture mark under the document's next
