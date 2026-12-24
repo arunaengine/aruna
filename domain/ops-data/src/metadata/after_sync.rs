@@ -77,6 +77,7 @@ impl AfterSyncOperation {
             metadata_create_events,
             metadata_graph_tombstones,
             failed: _,
+            failed_topics: _,
             left: _,
         } = result;
         Self {

@@ -3,13 +3,16 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::{DocumentSyncService, FRAME_LEN_LIMIT, REPLAY_BATCH_LIMIT, node_to_peer};
+use super::whole_commits::proxied;
 use super::*;
+use crate::document_sync::cursor::applied_cursor_value;
 use crate::test_support::sync_options;
 use ::irokle::oplog::Oplog;
 use aruna_core::document::DocumentBatch;
 use aruna_core::document::DocumentEvent;
 use aruna_core::effects::StorageEffect;
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
 use byteview::ByteView;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -232,7 +235,7 @@ async fn pid_placement_fence() {
         "persistent id mapping revision actor is not its publisher"
     );
     for topic_id in [valid_topic, forged_topic, other_topic] {
-        assert!(cursor_advanced(&service, &storage, topic_id).await);
+        assert!(cursor_advanced(&service, topic_id).await);
     }
 
     service.shutdown().await;
@@ -297,7 +300,7 @@ async fn capacity_holds_cursor() {
         .expect("a full quarantine store is not a reconcile failure");
     assert!(quarantine_rows(&storage).await.is_empty());
     assert_eq!(quarantine_usage(&storage).await, full);
-    assert!(!cursor_advanced(&service, &storage, topic_id).await);
+    assert!(!cursor_advanced(&service, topic_id).await);
 
     // Reclaimed capacity lets the redelivered event persist and advance.
     write_usage(&storage, SyncQuarantineUsage::default()).await;
@@ -307,7 +310,7 @@ async fn capacity_holds_cursor() {
         .expect("the redelivered event is quarantined");
     assert_eq!(quarantine_rows(&storage).await.len(), 1);
     assert_eq!(quarantine_usage(&storage).await.records, 1);
-    assert!(cursor_advanced(&service, &storage, topic_id).await);
+    assert!(cursor_advanced(&service, topic_id).await);
 
     service.shutdown().await;
 }
@@ -380,11 +383,197 @@ async fn shard_membership_exact() {
     service.shutdown().await;
 }
 
-/// Events published while a reconcile runs move the cursor in their own commit. The reconcile
-/// neither applies them again nor moves the cursor back, whatever it had read before.
+fn info_change(node_id: NodeId, event_id: Ulid) -> DocumentChange {
+    DocumentChange {
+        base: None,
+        current: DocumentSyncRevision {
+            generation: 1,
+            event_id,
+            actor: node_id,
+            updated_at_ms: 1,
+        },
+        kind: DocumentChangeKind::Upsert,
+        placement: PlacementRef::NIL,
+    }
+}
+
+/// Appends the info of the node with seed 87 to `topic_id`, signed by it as a received event is.
+fn remote_info(
+    service: &DocumentSyncService,
+    topic_id: ::irokle::TopicId,
+) -> (DocumentTarget, ::irokle::Op) {
+    use ::irokle::{Ed25519Signer, Signer as _};
+    let (realm_id, node_id) = (service.realm_id, node(87));
+    let event_id = Ulid::from_parts(1_727_000_000_000, 1);
+    let target = DocumentTarget::NodeInfo { realm_id, node_id };
+    let event = DocumentEvent::Upsert {
+        event_id,
+        target: target.clone(),
+        bytes: node_info_bytes(node_id, 1),
+        change: info_change(node_id, event_id),
+    };
+    let signer = Ed25519Signer::from_bytes(&[87; 32]);
+    let op = Oplog::with_storage(service.node().storage().clone())
+        .create_event_op(
+            topic_id,
+            ::irokle::actor_id_for(topic_id, signer.peer_id()),
+            DocumentBatch::single(&event),
+            &signer,
+        )
+        .expect("remote event appends");
+    (target, op)
+}
+
+/// The info of this node as its publish number `seed`.
+fn own_info(service: &DocumentSyncService, seed: u128) -> DocumentSyncPublish {
+    let node_id = service.local_node_id().expect("local node");
+    let event_id = Ulid::from_parts(1_727_000_000_000, seed);
+    DocumentSyncPublish::Upsert {
+        event_id,
+        target: DocumentTarget::NodeInfo {
+            realm_id: service.realm_id,
+            node_id,
+        },
+        bytes: node_info_bytes(node_id, 1),
+        change: info_change(node_id, event_id),
+        allow_genesis: true,
+    }
+}
+
+/// This node publishes to the topic of a pass right before each commit of that pass. The pass still
+/// commits with its first try, or a busy node would never apply what it received.
+#[tokio::test]
+async fn publish_spares_pass() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let (_dir, real) = test_storage();
+    let (realm_id, node_id) = (restart_realm(), node(87));
+    let topic_id =
+        DocumentTarget::NodeInfo { realm_id, node_id }.sync_topic_id(realm_id, &PlacementRef::NIL);
+    let tries = Arc::new(AtomicU64::new(0));
+    let passes = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+    let publisher = Arc::new(std::sync::OnceLock::<DocumentSyncService>::new());
+    let (seen, opened) = (tries.clone(), publisher.clone());
+    let storage = proxied(&real, move |real, effect| {
+        // The pass reads the cursor in the transaction that moves it. A publish may read it too,
+        // but always together with the realm config.
+        if let StorageEffect::BatchRead {
+            reads,
+            txn_id: Some(txn_id),
+        } = &effect
+            && reads.contains(&(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id)))
+            && !reads
+                .iter()
+                .any(|(space, _)| *space == REALM_CONFIG_KEYSPACE)
+        {
+            passes.lock().unwrap().insert(*txn_id);
+        }
+        let of_pass = matches!(&effect, StorageEffect::CommitTransaction { txn_id }
+            if passes.lock().unwrap().contains(txn_id));
+        let (seen, opened) = (seen.clone(), opened.clone());
+        async move {
+            if of_pass {
+                let number = seen.fetch_add(1, Ordering::SeqCst);
+                let service = opened.get().expect("the service is open");
+                let own = own_info(service, 100 + u128::from(number));
+                let event = service.publish_documents(vec![own], Vec::new()).await;
+                assert!(
+                    matches!(event, DocumentNetEvent::DocumentsPublished { .. }),
+                    "{event:?}"
+                );
+            }
+            real.send_storage_effect(effect).await
+        }
+    });
+    let service = DocumentSyncService::open_with_policy(
+        test_endpoint(86).await,
+        storage,
+        &[],
+        sync_options(),
+        realm_id,
+    )
+    .expect("document sync service opens");
+    assert!(publisher.set(service.clone()).is_ok());
+    service
+        .ensure_sync_topics(&[topic_id], vec![node_id])
+        .expect("topic exists");
+    let first = service.publish_documents(vec![own_info(&service, 2)], Vec::new());
+    assert!(matches!(
+        first.await,
+        DocumentNetEvent::DocumentsPublished { .. }
+    ));
+    let (remote_target, _) = remote_info(&service, topic_id);
+    let pass = service.reconcile_document_topics([topic_id]).await;
+    let pass = pass.expect("no publish voids the pass");
+    assert_eq!(pass.targets, [remote_target]);
+    assert_eq!(tries.load(Ordering::SeqCst), 1, "the pass had to try again");
+    assert!(cursor_advanced(&service, topic_id).await);
+    service.shutdown().await;
+}
+
+/// Earlier versions kept the own position in the cursor and none in the mark. The node reads it
+/// there, and own events that neither row holds wait for a pass, also after another publish.
+#[tokio::test]
+async fn old_rows_read() {
+    let (_dir, storage) = test_storage();
+    let service = DocumentSyncService::open_with_policy(
+        test_endpoint(88).await,
+        storage,
+        &[],
+        sync_options(),
+        restart_realm(),
+    )
+    .expect("document sync service opens");
+    let own = own_info(&service, 1);
+    let topic_id = own
+        .target()
+        .sync_topic_id(service.realm_id, &PlacementRef::NIL);
+    let publish = async |seed| {
+        let own = own_info(&service, seed);
+        let event = service.publish_documents(vec![own], Vec::new()).await;
+        assert!(
+            matches!(event, DocumentNetEvent::DocumentsPublished { .. }),
+            "{event:?}"
+        );
+    };
+    let shorten_mark = || {
+        let mark = service.published.get(topic_id.as_bytes()).unwrap();
+        let mark = mark.expect("the publish left a mark");
+        let old = &mark[..40];
+        service.published.insert(topic_id.as_bytes(), old).unwrap();
+    };
+    publish(1).await;
+    let clock = service.applied_test_clock(topic_id).await;
+    let genesis = service.topic_genesis(topic_id).unwrap().expect("a topic");
+    let cursor = applied_cursor_value(service.node().storage(), topic_id, genesis, &clock);
+    let write = service.storage_write(
+        APPLIED_OPS_KEYSPACE,
+        topic_cursor_key(topic_id),
+        cursor.unwrap(),
+    );
+    write.await.expect("the cursor is stored");
+    shorten_mark();
+    assert!(cursor_advanced(&service, topic_id).await);
+    let pass = service.reconcile_document_topics([topic_id]).await.unwrap();
+    assert!(pass.targets.is_empty(), "{:?}", pass.targets);
+    publish(2).await;
+    assert!(cursor_advanced(&service, topic_id).await);
+
+    reset_test_cursor(&service, topic_id).await;
+    publish(3).await;
+    shorten_mark();
+    publish(4).await;
+    assert!(!cursor_advanced(&service, topic_id).await);
+    let pass = service.reconcile_document_topics([topic_id]).await.unwrap();
+    assert_eq!(pass.targets, [own.target().clone()]);
+    assert!(cursor_advanced(&service, topic_id).await);
+    service.shutdown().await;
+}
+
+/// Events published while a reconcile runs count as applied with their own commit. The reconcile
+/// neither applies them again nor takes that back, whatever it had read before.
 #[tokio::test]
 async fn reconcile_keeps_publish() {
-    use ::irokle::{Ed25519Signer, Signer as _};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let (_dir, real) = test_storage();
@@ -412,7 +601,6 @@ async fn reconcile_keeps_publish() {
                 receivers.foreground.recv()
             {
                 let cursor = (APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id));
-                // A publish reads the cursor in its transaction, a pass outside of one.
                 let reads = match &effect {
                     StorageEffect::Read { key_space, key, .. } => {
                         (*key_space, key.clone()) == cursor
@@ -456,51 +644,12 @@ async fn reconcile_keeps_publish() {
     service
         .ensure_sync_topics(&[topic_id], vec![remote_node])
         .expect("topic exists");
-    let change = |node_id: NodeId, event_id| DocumentChange {
-        base: None,
-        current: DocumentSyncRevision {
-            generation: 1,
-            event_id,
-            actor: node_id,
-            updated_at_ms: 1,
-        },
-        kind: DocumentChangeKind::Upsert,
-        placement: PlacementRef::NIL,
-    };
-    let event_id = Ulid::from_parts(1_727_000_000_000, 1);
-    let remote_target = DocumentTarget::NodeInfo {
-        realm_id,
-        node_id: remote_node,
-    };
-    let event = DocumentEvent::Upsert {
-        event_id,
-        target: remote_target.clone(),
-        bytes: node_info_bytes(remote_node, 1),
-        change: change(remote_node, event_id),
-    };
-    let remote_signer = Ed25519Signer::from_bytes(&[87; 32]);
-    let remote_actor = ::irokle::actor_id_for(topic_id, remote_signer.peer_id());
-    let remote_op = Oplog::with_storage(service.node().storage().clone())
-        .create_event_op(
-            topic_id,
-            remote_actor,
-            DocumentBatch::single(&event),
-            &remote_signer,
-        )
-        .expect("remote event appends");
+    let (remote_target, remote_op) = remote_info(&service, topic_id);
+    let remote_actor = remote_op.signed.body.actor_id;
     let publish = async |seed| {
-        let event_id = Ulid::from_parts(1_727_000_000_000, seed);
-        let document = DocumentSyncPublish::Upsert {
-            event_id,
-            target: DocumentTarget::NodeInfo {
-                realm_id,
-                node_id: local_node,
-            },
-            bytes: node_info_bytes(local_node, 1),
-            change: change(local_node, event_id),
-            allow_genesis: true,
-        };
-        let event = service.publish_documents(vec![document], Vec::new()).await;
+        let event = service
+            .publish_documents(vec![own_info(&service, seed)], Vec::new())
+            .await;
         assert!(
             matches!(event, DocumentNetEvent::DocumentsPublished { .. }),
             "a publish never waits for a reconcile: {event:?}"
@@ -514,18 +663,13 @@ async fn reconcile_keeps_publish() {
     });
     let release = holding.recv().await.expect("the pass reads its cursor");
     publish(2).await;
-    armed.store(true, Ordering::Release);
-    release.send(()).expect("the proxy holds the read");
-    let release = holding.recv().await.expect("the batch reads the cursor");
     publish(3).await;
     release.send(()).expect("the proxy holds the read");
     let result = reconcile.await.expect("reconcile task ends");
     let targets = result.expect("reconcile succeeds").targets;
     assert_eq!(targets, [remote_target], "own events were applied again");
 
-    let cursor = read_test_cursor(&real, topic_id)
-        .await
-        .expect("cursor stored");
+    let cursor = service.applied_test_clock(topic_id).await;
     let local_actor = ::irokle::actor_id_for(topic_id, node_to_peer(&local_node));
     let own_tip = service.node().storage().actor_tip(&topic_id, &local_actor);
     let (own_seq, _) = own_tip.expect("own tip reads").expect("own events exist");

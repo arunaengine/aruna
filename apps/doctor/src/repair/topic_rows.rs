@@ -21,6 +21,8 @@ const PURGE_STEP: usize = 250_000;
 pub(super) const PURGE_CACHE: u64 = 1 << 30;
 /// Fan-out cursors of document sync.
 const FANOUT_KEYSPACE: &str = "document-sync-fanout";
+/// Marks of the events this node published, by topic id.
+pub(crate) const PUBLISHED_KEYSPACE: &str = "document-sync-published";
 
 /// Rows of the node database to delete, and the topics to purge after they are gone.
 #[derive(Default)]
@@ -40,7 +42,7 @@ pub(super) struct InfoRows<'a> {
     pub(super) outbox: &'a Keyspace,
 }
 
-pub(super) fn cursor_key(topic_id: &TopicId) -> Vec<u8> {
+pub(crate) fn cursor_key(topic_id: &TopicId) -> Vec<u8> {
     [b"topic-cursor/".as_slice(), topic_id.as_bytes()].concat()
 }
 
@@ -50,7 +52,7 @@ pub(super) fn node_realm(db: &Database) -> Result<Option<RealmId>, ExplorerError
 }
 
 /// The node's stored identity, or `None` before it has one.
-pub(super) fn persisted_node_state(
+pub(crate) fn persisted_node_state(
     db: &Database,
 ) -> Result<Option<PersistedNodeState>, ExplorerError> {
     let Some(states) = db.existing_keyspace(NODE_STATE_KEYSPACE)? else {
@@ -123,8 +125,8 @@ pub(super) fn open_sync(db: &Database) -> Result<Option<DatabaseStorage>, Explor
     Ok(Some(sync))
 }
 
-/// Purges `topics` and their fan-out cursors from the document sync rows, in order. Returns ops
-/// and cursors deleted.
+/// Purges `topics` with their fan-out cursors and marks from the document sync rows, in order.
+/// Returns ops and cursors deleted.
 pub(super) fn purge_topics(
     storage: &DatabaseStorage,
     topics: &[TopicId],
@@ -134,6 +136,8 @@ pub(super) fn purge_topics(
     }
     let name = format!("{SYNC_SPACE_PREFIX}{FANOUT_KEYSPACE}");
     let fanout = (storage.database()).keyspace(&name, KeyspaceOptions::default())?;
+    let name = format!("{SYNC_SPACE_PREFIX}{PUBLISHED_KEYSPACE}");
+    let marks = (storage.database()).keyspace(&name, KeyspaceOptions::default())?;
     let (mut ops, mut cursors) = (0, 0);
     for topic_id in topics {
         for provisional in storage.provisional_topics()? {
@@ -145,6 +149,8 @@ pub(super) fn purge_topics(
             fanout.remove(cursor_key(topic_id))?;
             cursors += 1;
         }
+        // Without its cursor the topic applies again, and a mark would leave out the own events.
+        marks.remove(topic_id.as_bytes())?;
         ops += storage.purge_topic(topic_id, PURGE_STEP)?;
     }
     Ok((ops, cursors))

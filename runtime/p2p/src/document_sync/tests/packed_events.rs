@@ -250,7 +250,7 @@ async fn mixed_event_settles() {
         assert!(row_of(&storage, &minted(&good)).await.is_some());
         assert!(row_of(&storage, &logged(&update)).await.is_none());
         assert_eq!(refused(&storage).await, evidence);
-        assert!(!cursor_advanced(&service, &storage, topic_id).await);
+        assert!(!cursor_advanced(&service, topic_id).await);
     }
 
     append_pack(&service, topic_id, vec![payload(&logged(&late))]);
@@ -260,7 +260,7 @@ async fn mixed_event_settles() {
     }
     assert!(row_of(&storage, &logged(&late)).await.is_some());
     assert!(row_of(&storage, &logged(&update)).await.is_some());
-    assert!(cursor_advanced(&service, &storage, topic_id).await);
+    assert!(cursor_advanced(&service, topic_id).await);
     assert_eq!(refused(&storage).await, evidence);
     let pass = service.reconcile_document_topics([topic_id]).await;
     assert!(pass.expect("the pass runs").targets.is_empty());
@@ -296,7 +296,7 @@ async fn unreadable_event_refused() {
     pass.expect("the pass runs");
     assert_eq!(refused(&storage).await, appended);
     assert!(row_of(&storage, &logged(&good)).await.is_some());
-    assert!(cursor_advanced(&service, &storage, topic_id).await);
+    assert!(cursor_advanced(&service, topic_id).await);
     service.shutdown().await;
 }
 

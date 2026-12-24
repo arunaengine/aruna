@@ -4,15 +4,17 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::DocumentSyncService;
+use super::cursor::applied_cursor_clock;
 use crate::error::{NetError, Result};
 use ::irokle::{Storage as _, TopicPayload};
 use aruna_core::document::{DocumentBatch, DocumentEvent};
+use aruna_core::document_apply::cursor::OwnMark;
+use aruna_core::types::Value;
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
 
 /// Event keys (topic, then a hash of event id and target) to the op id they became and their
-/// position in it; a topic id alone keys the mark: the sequence and id of this node's last own op
-/// the keyspace covers.
+/// position in it; a topic id alone keys the [`OwnMark`] of the topic.
 pub(in crate::document_sync) const PUBLISHED_KEYSPACE: &str = "document-sync-published";
 /// Locks for the check and the append of a topic; a topic takes the one its first byte names.
 pub(in crate::document_sync) const PUBLISH_LOCKS: usize = 64;
@@ -49,18 +51,6 @@ pub(in crate::document_sync) fn note_row((op_id, position): (::irokle::OpId, u32
 fn read_note(value: &[u8]) -> Option<(::irokle::OpId, u32)> {
     let (op_id, position) = value.split_last_chunk::<4>()?;
     Some((stored_id(op_id)?, u32::from_be_bytes(*position)))
-}
-
-/// The mark of a topic whose last own op the keyspace covers is `op_id` at `seq`.
-pub(in crate::document_sync) fn mark_row((seq, op_id): (u64, ::irokle::OpId)) -> Vec<u8> {
-    let mut mark = seq.to_be_bytes().to_vec();
-    mark.extend_from_slice(op_id.as_bytes());
-    mark
-}
-
-fn read_mark(value: &[u8]) -> Option<(u64, ::irokle::OpId)> {
-    let (seq, op_id) = value.split_first_chunk::<8>()?;
-    Some((u64::from_be_bytes(*seq), stored_id(op_id)?))
 }
 
 impl DocumentSyncService {
@@ -127,19 +117,42 @@ impl DocumentSyncService {
         self.published.remove(key).map_err(failed)
     }
 
+    /// The mark of a topic; `None` without one and once the lineage lost its op.
+    pub(in crate::document_sync) fn own_mark(
+        &self,
+        topic_id: ::irokle::TopicId,
+    ) -> Result<Option<OwnMark>> {
+        let mark = self.published.get(topic_id.as_bytes()).map_err(failed)?;
+        let Some(mark) = mark.and_then(|value| OwnMark::read(&value)) else {
+            return Ok(None);
+        };
+        let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+        let held = (self.node.storage()).actor_index(&topic_id, &actor_id, mark.seq);
+        Ok((held.map_err(failed)? == Some(mark.op_id)).then_some(mark))
+    }
+
+    /// The clock up to which this node applied a topic: what its passes left in the cursor
+    /// `stored`, and the own events, which apply before they are published.
+    pub(in crate::document_sync) fn applied_clock(
+        &self,
+        (topic_id, genesis): (::irokle::TopicId, ::irokle::OpId),
+        stored: Option<Value>,
+    ) -> Result<::irokle::ActorClock> {
+        let mut clock = applied_cursor_clock(self.node.storage(), topic_id, genesis, stored)?;
+        if let Some(mark) = self.own_mark(topic_id)?.filter(|mark| mark.applied > 0) {
+            let own = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+            clock.observe(own, mark.applied);
+        }
+        Ok(clock)
+    }
+
     /// Records the own ops after the mark: control ops, and events that peers brought back to a
     /// node restored from a backup. A mark the lineage lost reads from this node's first op again.
     pub(in crate::document_sync) fn record_tail(&self, topic_id: ::irokle::TopicId) -> Result<()> {
         let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
         let storage = self.node.storage();
-        let mark = self.published.get(topic_id.as_bytes()).map_err(failed)?;
-        let mut after = 0;
-        if let Some((seq, op_id)) = mark.and_then(|value| read_mark(&value)) {
-            let held = storage.actor_index(&topic_id, &actor_id, seq);
-            if held.map_err(failed)? == Some(op_id) {
-                after = seq;
-            }
-        }
+        let mark = self.own_mark(topic_id)?;
+        let (mut after, applied) = mark.map_or((0, 0), |mark| (mark.seq, mark.applied));
         loop {
             let page = storage.actor_range(&topic_id, &actor_id, after, TAIL_PAGE);
             let page = page.map_err(failed)?;
@@ -160,9 +173,15 @@ impl DocumentSyncService {
                     }
                 }
             }
-            rows.insert(&self.published, topic_id.as_bytes(), mark_row(last));
+            let (seq, op_id) = last;
+            let mark = OwnMark {
+                seq,
+                op_id,
+                applied,
+            };
+            rows.insert(&self.published, topic_id.as_bytes(), mark.row());
             rows.commit().map_err(failed)?;
-            after = last.0;
+            after = seq;
             if page.len() < TAIL_PAGE {
                 return Ok(());
             }

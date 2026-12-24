@@ -13,10 +13,8 @@ use super::{
 use crate::error::{NetError, Result};
 use ::irokle::{PeerId, TopicControl, TopicPayload};
 use aruna_core::document::{DocumentBatch, DocumentEvent, DocumentNetEvent};
-use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::document_apply::topic_cursor_key;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
 use aruna_core::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
 use aruna_core::types::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -201,9 +199,7 @@ impl DocumentSyncService {
         stored_cursor: Option<Value>,
     ) -> DocumentNetEvent {
         let batch = match self.reconcile_batch(topic_id, stored_cursor) {
-            Ok(Some((genesis, batch))) => {
-                (self.without_published((topic_id, genesis), batch).await).map(Some)
-            }
+            Ok(Some(batch)) => self.without_published(topic_id, batch).map(Some),
             Ok(None) => Ok(None),
             Err(error) => Err(error),
         };
@@ -232,21 +228,18 @@ impl DocumentSyncService {
         }
     }
 
-    /// Leaves out own events that a publish appended since the caller read its cursor. They applied
-    /// before that, and the commit that appended them moved the stored cursor over them.
-    async fn without_published(
+    /// Leaves out own events that a publish appended since the batch started. They applied before
+    /// that, and the commit that appended them moved the mark of the topic over them.
+    fn without_published(
         &self,
-        (topic_id, genesis): (::irokle::TopicId, ::irokle::OpId),
+        topic_id: ::irokle::TopicId,
         mut batch: ReconcileBatch,
     ) -> Result<ReconcileBatch> {
         let own = ::irokle::actor_id_for(topic_id, self.node.peer_id());
         if batch.events.iter().all(|event| event.actor != own) {
             return Ok(batch);
         }
-        let key = topic_cursor_key(topic_id);
-        let stored = self.storage_read(APPLIED_OPS_KEYSPACE, key).await?;
-        let stored = AppliedCursor::decode(stored.as_deref(), genesis);
-        let applied = stored.map_or(0, |cursor| cursor.clock.get(&own));
+        let applied = self.own_mark(topic_id)?.map_or(0, |mark| mark.applied);
         (batch.events).retain(|event| event.actor != own || event.actor_seq > applied);
         Ok(batch)
     }
@@ -263,7 +256,7 @@ impl DocumentSyncService {
         &self,
         topic_id: ::irokle::TopicId,
         stored_cursor: Option<Value>,
-    ) -> Result<Option<(::irokle::OpId, ReconcileBatch)>> {
+    ) -> Result<Option<ReconcileBatch>> {
         let Some(topic) = self
             .node
             .storage()
@@ -277,7 +270,7 @@ impl DocumentSyncService {
         }
         let storage = self.node.storage();
         let genesis = topic.genesis;
-        let cursor = applied_cursor_clock(storage, topic_id, genesis, stored_cursor)?;
+        let cursor = self.applied_clock((topic_id, genesis), stored_cursor)?;
         let batch = self.document_event_batch(topic_id, &cursor, FRAME_LEN_LIMIT)?;
         if batch.cursor == cursor {
             return Ok(None);
@@ -305,7 +298,7 @@ impl DocumentSyncService {
             events,
             more: batch.more,
         };
-        Ok(Some((genesis, batch)))
+        Ok(Some(batch))
     }
 
     /// The events after the encoded position `start`, until the topic's applied cursor.
@@ -324,7 +317,7 @@ impl DocumentSyncService {
         };
         let genesis = topic.genesis;
         let clock = applied_cursor_clock(storage, topic_id, genesis, Some(start))?;
-        let main = applied_cursor_clock(storage, topic_id, genesis, applied)?;
+        let main = self.applied_clock((topic_id, genesis), applied)?;
         if clock.dominates(&main) {
             return Ok(OverflowPage::Finished);
         }

@@ -3,15 +3,18 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use crate::apply_queue::{ApplyQueue, NextPass, PassEnd};
 use crate::peer_frames::{PeerLimits, PeerRead, read_peer, write_peer};
 use aruna_blob::blob::inbound::{InboundError, refuse_stream};
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::alpn::Alpn;
 use aruna_core::document::{AppliedStep, DocumentEvictedDocument, DocumentTarget};
+use aruna_core::document_apply::ApplyError;
 use aruna_core::document_apply::reconcile::ReconcileTopicsOperation;
+use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
 use aruna_core::metadata::protocol::INBOUND_FRAME_BYTES;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
@@ -28,7 +31,6 @@ use aruna_ops_data::s3::summary_refresh::RefreshUsageOperation;
 use aruna_ops_identity::onboarding::retire_removed::RetireRemovedOperation;
 use aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome;
 use aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation;
-use aruna_ops_identity::queue_backoff::retry_delay_ms;
 use aruna_ops_identity::sync::evicted::ReemitEvictedOperation;
 use aruna_ops_work::node::applied_drain::SettleAppliedOperation;
 use aruna_ops_work::node::peer_metadata::{MetadataNode, metadata_needs};
@@ -42,7 +44,7 @@ use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_scheduler::shutdown::Shutdown;
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::sleep;
 use tracing::{Instrument, Span, debug, error, field, info, info_span, trace, warn};
 use ulid::Ulid;
@@ -370,26 +372,25 @@ impl InboundEventHandler for OperationsInboundHandler {
 }
 
 // Coalesces concurrent inbound reconcile triggers: one run in flight, all
-// further triggers fold their topic sets into a single queued re-run.
+// further triggers fold their topic sets into the queue it takes them from.
 #[derive(Debug, Default)]
 struct DocumentReconcileCoalescer {
-    state: Mutex<DocumentReconcileQueue>,
+    queue: Mutex<ApplyQueue>,
+    /// Wakes the loop while it only waits for a failed topic.
+    triggered: Notify,
     shutdown: Shutdown,
-}
-
-#[derive(Debug, Default)]
-struct DocumentReconcileQueue {
-    running: bool,
-    queued: BTreeSet<irokle::TopicId>,
-    queued_since: Option<Instant>,
 }
 
 impl DocumentReconcileCoalescer {
     fn new(shutdown: Shutdown) -> Self {
         Self {
-            state: Mutex::default(),
             shutdown,
+            ..Self::default()
         }
+    }
+
+    fn queue(&self) -> MutexGuard<'_, ApplyQueue> {
+        self.queue.lock().unwrap_or_else(|lock| lock.into_inner())
     }
 
     fn trigger(self: &Arc<Self>, context: Arc<DriverContext>, topics: Vec<irokle::TopicId>) {
@@ -398,54 +399,27 @@ impl DocumentReconcileCoalescer {
         if self.shutdown.is_triggered() {
             return;
         }
-        {
-            let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-            state.queued.extend(topics);
-            if !state.queued.is_empty() && state.queued_since.is_none() {
-                state.queued_since = Some(Instant::now());
-            }
-            if state.running || state.queued.is_empty() {
-                return;
-            }
-            state.running = true;
+        if !self.queue().add(topics, Instant::now()) {
+            self.triggered.notify_one();
+            return;
         }
         let coalescer = self.clone();
         self.shutdown.spawn(async move {
-            let mut failures = 0u32;
-            // Topics the last pass left go first, or a busy node would never reach some of them.
-            let mut left = Vec::new();
             loop {
-                let batch: Vec<irokle::TopicId> = {
-                    let mut state = coalescer
-                        .state
-                        .lock()
-                        .unwrap_or_else(|lock| lock.into_inner());
-                    if coalescer.shutdown.is_triggered() {
-                        left.clear();
+                if coalescer.shutdown.is_triggered() {
+                    coalescer.queue().clear();
+                }
+                let next = coalescer.queue().next(Instant::now());
+                match next {
+                    NextPass::Run(topics) => {
+                        let end = reconcile_inbound_topics(&context, topics.clone()).await;
+                        coalescer.queue().finished(topics, end, Instant::now());
                     }
-                    if state.queued.is_empty() && left.is_empty() {
-                        state.running = false;
-                        state.queued_since = None;
-                        return;
-                    }
-                    state.queued_since = None;
-                    let mut queued = std::mem::take(&mut state.queued);
-                    left.iter().for_each(|topic_id| {
-                        queued.remove(topic_id);
-                    });
-                    std::mem::take(&mut left)
-                        .into_iter()
-                        .chain(queued)
-                        .collect()
-                };
-                if let Some(rest) = reconcile_inbound_topics(&context, batch.clone()).await {
-                    failures = 0;
-                    left = rest;
-                } else {
-                    coalescer.trigger(context.clone(), batch);
-                    let retry_after = Duration::from_millis(retry_delay_ms(failures));
-                    failures = failures.saturating_add(1);
-                    sleep(retry_after).await;
+                    NextPass::Wait(pause) => tokio::select! {
+                        _ = sleep(pause) => {}
+                        _ = coalescer.triggered.notified() => {}
+                    },
+                    NextPass::Idle => return,
                 }
             }
         });
@@ -465,12 +439,8 @@ impl DocumentReconcileCoalescer {
     }
 
     fn lag_snapshot(&self) -> (usize, bool, u64) {
-        let state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        let oldest_age_ms = state
-            .queued_since
-            .map(|since| duration_ms(since.elapsed()))
-            .unwrap_or(0);
-        (state.queued.len(), state.running, oldest_age_ms)
+        let (depth, running, age) = self.queue().lag(Instant::now());
+        (depth, running, duration_ms(age))
     }
 }
 
@@ -539,15 +509,18 @@ fn spawn_queue_gauge(coalescer: Weak<DocumentReconcileCoalescer>, shutdown: &Shu
     });
 }
 
-/// Runs one bounded pass and answers the topics it left for the next one; `None` when the pass
-/// has to run again.
+/// Runs one bounded pass and tells what it left and what failed.
 async fn reconcile_inbound_topics(
     context: &Arc<DriverContext>,
     topics: Vec<irokle::TopicId>,
-) -> Option<Vec<irokle::TopicId>> {
+) -> PassEnd {
     let Some(net_handle) = context.net_handle.clone() else {
-        return Some(Vec::new());
+        return PassEnd::Applied {
+            left: Vec::new(),
+            failed: BTreeSet::new(),
+        };
     };
+    let first = topics.first().copied();
     let run_started = Instant::now();
     let topic_count = topics.len();
     // Each apply stores its metadata follow-up in its own transaction, so a cleanup refused
@@ -560,7 +533,11 @@ async fn reconcile_inbound_topics(
         Ok(targets) => targets,
         Err(err) => {
             error!(error = ?err, "Failed to reconcile inbound document sync topics");
-            return None;
+            return match err {
+                ApplyError::Storage(StorageError::TransactionConflict) => PassEnd::Conflict,
+                ApplyError::Storage(_) => PassEnd::Broken,
+                _ => PassEnd::Lost,
+            };
         }
     };
     let reconcile_elapsed = run_started.elapsed();
@@ -570,10 +547,18 @@ async fn reconcile_inbound_topics(
     if let Some(error) = &targets.failed {
         error!(%error, "An inbound document sync topic failed");
     }
-    let complete = targets.failed.is_none();
+    let end = |settled: bool| {
+        let mut failed = targets.failed_topics.clone();
+        // Another pass arms the timer that did not take the follow-ups.
+        failed.extend(first.filter(|_| !settled));
+        PassEnd::Applied {
+            left: targets.left.clone(),
+            failed,
+        }
+    };
     if applied == 0 {
         // A pass that applied nothing still hands on work an earlier pass could not.
-        return (settle_followups(context).await && complete).then_some(targets.left);
+        return end(settle_followups(context).await);
     }
     let dashboard_changed = targets
         .targets
@@ -630,7 +615,7 @@ async fn reconcile_inbound_topics(
     if dashboard_changed {
         context.notify_dashboard_change();
     }
-    (settled && complete).then_some(targets.left)
+    end(settled)
 }
 
 /// The bao plane input: admits the peer, registers the stream, reads its first frame within

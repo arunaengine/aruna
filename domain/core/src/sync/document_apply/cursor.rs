@@ -87,6 +87,40 @@ impl AppliedCursor {
     }
 }
 
+/// What a topic holds of this node: the last own op whose documents have notes, and the sequence up
+/// to which own events applied before they were published. Only publishes write it, so they never
+/// meet a pass at the cursor of the topic.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OwnMark {
+    pub seq: u64,
+    pub op_id: OpId,
+    pub applied: u64,
+}
+
+impl OwnMark {
+    pub fn row(&self) -> Vec<u8> {
+        let mut mark = self.seq.to_be_bytes().to_vec();
+        mark.extend_from_slice(self.op_id.as_bytes());
+        mark.extend_from_slice(&self.applied.to_be_bytes());
+        mark
+    }
+
+    /// A mark without the applied sequence, as earlier versions wrote it, leaves it to the cursor.
+    pub fn read(value: &[u8]) -> Option<Self> {
+        let (seq, rest) = value.split_first_chunk::<8>()?;
+        let (op_id, applied) = rest.split_first_chunk::<32>()?;
+        let applied = match applied.is_empty() {
+            true => 0,
+            false => u64::from_be_bytes(applied.try_into().ok()?),
+        };
+        Some(Self {
+            seq: u64::from_be_bytes(*seq),
+            op_id: OpId::from_bytes(*op_id),
+            applied,
+        })
+    }
+}
+
 /// The write of a pass that moves a cursor, joined with the row stored now.
 pub(super) fn moved_cursor(rows: &mut PlanRows, (space, key, value): &Row) -> Step<Row> {
     let stored = rows.read(space, key.clone())?;

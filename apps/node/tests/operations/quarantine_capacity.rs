@@ -32,9 +32,14 @@ use aruna_test_harness::documents::reconcile_topics;
 use byteview::ByteView;
 use ulid::Ulid;
 
-/// Mirrors the applied-ops cursor key of the sync path: publishing marks its
-/// own ops applied, so a fresh peer's delivery has to be simulated.
-async fn reset_cursor(storage: &StorageHandle, topic: &[u8]) {
+/// Mirrors the keys of the sync path: publishing marks its own ops applied, so a fresh peer's
+/// delivery has to be simulated.
+async fn reset_cursor(net: &NetHandle, storage: &StorageHandle, topic: &[u8]) {
+    let database = net.document_sync_database();
+    let marks = "sync/document-sync-published";
+    let marks = database.keyspace(marks, commonstorage::KeyspaceOptions::default());
+    let marks = marks.expect("the marks open");
+    marks.remove(topic).expect("the mark is removed");
     let mut key = b"topic-cursor/".to_vec();
     key.extend_from_slice(topic);
     write_entries(
@@ -209,7 +214,7 @@ async fn capacity_blocks_releases() {
         topic: Some(topic_id.as_bytes().to_vec()),
         limit: Some(4),
     };
-    reset_cursor(&storage, topic_id.as_bytes()).await;
+    reset_cursor(&net, &storage, topic_id.as_bytes()).await;
     reconcile_topics(&ctx, vec![topic_id])
         .await
         .expect("reconcile runs");

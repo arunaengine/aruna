@@ -81,7 +81,7 @@ async fn quarantine_keeps_placement() {
             .placement(),
         placement
     );
-    assert!(cursor_advanced(&service, &storage, topic_id).await);
+    assert!(cursor_advanced(&service, topic_id).await);
 
     service.shutdown().await;
 }
@@ -283,8 +283,8 @@ async fn quarantine_retains_families() {
         .as_ref(),
         node_info_bytes(local_node, 6).as_slice()
     );
-    assert!(cursor_advanced(&service, &storage, watch_topic).await);
-    assert!(cursor_advanced(&service, &storage, info_topic).await);
+    assert!(cursor_advanced(&service, watch_topic).await);
+    assert!(cursor_advanced(&service, info_topic).await);
 
     let usage = quarantine_usage(&storage).await;
     assert_eq!(usage.records, 3);
@@ -498,8 +498,8 @@ async fn quarantine_rejects_placement() {
         "replicated metadata create has a mismatched placement configuration"
     );
     // The create-batch reject rides that function's own transaction.
-    assert!(cursor_advanced(&service, &storage, bad_topic).await);
-    assert!(cursor_advanced(&service, &storage, good_topic).await);
+    assert!(cursor_advanced(&service, bad_topic).await);
+    assert!(cursor_advanced(&service, good_topic).await);
     assert_eq!(quarantine_usage(&storage).await.records, 2);
 
     service.shutdown().await;

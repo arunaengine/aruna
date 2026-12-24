@@ -35,7 +35,7 @@ use super::*;
 use crate::document_sync::cursor::applied_cursor_value;
 use crate::error::{NetError, Result};
 use ::irokle::oplog::Oplog;
-use ::irokle::{Event as _, EventEnvelope};
+use ::irokle::{ActorClock, Event as _, EventEnvelope};
 use aruna_core::document::DocumentBatch;
 use aruna_core::document::DocumentEvent;
 use aruna_core::effects::StorageEffect;
@@ -496,6 +496,16 @@ impl DocumentSyncService {
         Ok((batch.events.into_iter())
             .map(|(event, identity)| (event, identity.actor, identity.actor_seq))
             .collect())
+    }
+
+    /// The clock up to which this node applied the topic, by its passes and by its publishes.
+    pub(crate) async fn applied_test_clock(&self, topic_id: ::irokle::TopicId) -> ActorClock {
+        let genesis = self.topic_genesis(topic_id).expect("the topic reads");
+        let genesis = genesis.expect("the topic exists");
+        let stored = self.storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id));
+        let stored = stored.await.expect("the cursor reads");
+        self.applied_clock((topic_id, genesis), stored)
+            .expect("the clock reads")
     }
 
     /// One reconcile pass, holding the reconcile lock as the runner does.

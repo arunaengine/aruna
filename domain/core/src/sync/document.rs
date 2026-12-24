@@ -724,6 +724,9 @@ pub struct DocumentReconcileResult {
     /// next pass. A stored follow-up never carries it.
     #[serde(skip)]
     pub failed: Option<ApplyError>,
+    /// The topics that failed, which only a later try can apply.
+    #[serde(skip)]
+    pub failed_topics: BTreeSet<irokle::TopicId>,
     /// Topics with more events than the pass took, for the caller's next pass. A topic that waits
     /// for something else is not among them.
     #[serde(skip)]
@@ -733,6 +736,18 @@ pub struct DocumentReconcileResult {
 impl DocumentReconcileResult {
     pub fn applied(&self) -> usize {
         self.targets.len()
+    }
+
+    /// Adds what a `later` pass did. What that one left is what is left now.
+    pub fn append(&mut self, later: Self) {
+        self.targets.extend(later.targets);
+        self.metadata_create_events
+            .extend(later.metadata_create_events);
+        self.metadata_graph_tombstones
+            .extend(later.metadata_graph_tombstones);
+        self.failed = self.failed.take().or(later.failed);
+        self.failed_topics.extend(later.failed_topics);
+        self.left = later.left;
     }
 
     /// The result of a pass without a failed event, for a caller that runs no follow-ups.

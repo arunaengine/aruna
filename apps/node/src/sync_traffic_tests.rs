@@ -9,6 +9,7 @@ use aruna_core::document::{
     DocumentChange, DocumentChangeKind, DocumentEffect, DocumentNetEvent, DocumentSyncPublish,
     DocumentSyncRevision,
 };
+use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::document_apply::topic_cursor_key;
 use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::events::{Event, NetEvent, StorageEvent};
@@ -27,7 +28,9 @@ use aruna_core::structs::storage::replication::ReplicationItemKind;
 use aruna_core::user::id::UserId;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_storage::storage::worker::FjallStorage;
+use byteview::ByteView;
 use commonstorage::KeyspaceOptions;
+use irokle::Storage as _;
 use std::collections::HashMap;
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
@@ -365,9 +368,18 @@ async fn backlog_applies_fully() {
         .keyspace(APPLIED_OPS_KEYSPACE, KeyspaceOptions::default())
         .unwrap();
     let key = topic_cursor_key(topic);
-    // The own events count as applied; without the cursor they stand as if a peer had sent them.
-    let end = cursors.get(&key).unwrap().expect("the publish moved it");
-    cursors.remove(key.to_vec()).unwrap();
+    // The own events count as applied; without the mark they stand as if a peer had sent them.
+    let marks = "sync/document-sync-published";
+    let marks = database.keyspace(marks, KeyspaceOptions::default());
+    marks.unwrap().remove(topic.as_bytes()).unwrap();
+    let storage = net.document_sync_node().storage().clone();
+    let genesis = storage.topic_state(&topic).unwrap().unwrap().genesis;
+    let end = AppliedCursor::marked(
+        genesis,
+        storage.actor_clock(&topic).unwrap(),
+        |actor, seq| storage.actor_index(&topic, actor, seq),
+    );
+    let end = ByteView::from(postcard::to_allocvec(&end.unwrap()).unwrap());
 
     let fixture = initialize_incoming_fixture(context.clone()).expect("net handle installs");
     let handler = fixture.handler.upgrade().expect("handler stays");

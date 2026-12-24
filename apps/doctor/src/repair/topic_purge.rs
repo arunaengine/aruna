@@ -225,6 +225,10 @@ mod tests {
             fanout,
             vec![(cursor.as_slice(), b"cursor".to_vec())],
         );
+        let marks = "sync/document-sync-published";
+        let (gone, stay) = (store.purged.as_bytes(), store.kept.as_bytes());
+        let mark = || b"mark".to_vec();
+        write(&store.path, marks, vec![(gone, mark()), (stay, mark())]);
 
         let output = run(&store, &store.purged.to_string(), true).unwrap();
 
@@ -236,6 +240,8 @@ mod tests {
         let left = SyncQuarantineUsage::from_bytes(usage_row).unwrap();
         assert_eq!((left.records, left.bytes), (1, 6));
         assert!(read(&store.path, fanout).is_empty());
+        let left = read(&store.path, marks).into_keys().collect::<Vec<_>>();
+        assert_eq!(left, vec![store.kept.as_bytes().to_vec()]);
         assert_eq!(output.ops_deleted, 1);
         assert!(!topic_exists(&store, &store.purged));
         assert!(topic_exists(&store, &store.kept));

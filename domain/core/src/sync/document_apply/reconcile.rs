@@ -378,6 +378,7 @@ impl ReconcileTopicsOperation {
         }
         warn!(%topic_id, %error, "A sync topic failed; it waits for the next pass");
         self.result.failed.get_or_insert(error);
+        self.result.failed_topics.insert(topic_id);
         self.next_topic()
     }
 
@@ -456,6 +457,7 @@ impl ReconcileTopicsOperation {
             warn!(%error, "A replicated event failed; its topic waits for the next pass");
             self.result.failed.get_or_insert(error);
         }
+        self.result.failed_topics.extend(outcome.failed_topics);
         for note in outcome.notes {
             warn!(topic_id = %note.topic, document_id = %note.document_id, "{}", note.message);
         }

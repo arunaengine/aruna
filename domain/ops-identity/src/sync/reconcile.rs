@@ -14,7 +14,8 @@ use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::realm::RealmId;
 
-/// Pulls `topics` from `peers` through net, then runs one reconcile pass over them.
+/// Pulls `topics` from `peers` through net, then runs reconcile passes over them until none of
+/// them has events left that a pass can apply.
 #[derive(Debug, PartialEq)]
 pub struct SyncTopicsOperation {
     realm_id: RealmId,
@@ -23,7 +24,8 @@ pub struct SyncTopicsOperation {
     /// The node whose drain runs the follow-ups of what is applied, and its first follow-up.
     followups: Option<(NodeId, AppliedStep)>,
     delivers: bool,
-    reconciling: bool,
+    /// What the passes so far applied, once one runs.
+    reconciled: Option<DocumentReconcileResult>,
 }
 
 impl SyncTopicsOperation {
@@ -52,7 +54,7 @@ impl SyncTopicsOperation {
             fetched: Some(fetched),
             followups: Some((node_id, AppliedStep::Usage)),
             delivers: false,
-            reconciling: false,
+            reconciled: None,
         }
     }
 
@@ -71,8 +73,16 @@ impl SyncTopicsOperation {
             fetched: None,
             followups: None,
             delivers,
-            reconciling: false,
+            reconciled: None,
         }
+    }
+
+    fn pass(&self, topics: Vec<irokle::TopicId>) -> Next<DocumentReconcileResult> {
+        let mut pass = ReconcileTopicsOperation::new(self.realm_id, topics);
+        if let Some((node_id, from)) = self.followups {
+            pass = pass.queuing_followups(node_id, from);
+        }
+        Next::Call(IoCall::child(pass))
     }
 
     fn reconcile(
@@ -84,12 +94,8 @@ impl SyncTopicsOperation {
                 Ok(Next::Done(DocumentReconcileResult::default()))
             }
             DocumentNetEvent::DocumentsSynced { topics } => {
-                self.reconciling = true;
-                let mut reconcile = ReconcileTopicsOperation::new(self.realm_id, topics);
-                if let Some((node_id, from)) = self.followups {
-                    reconcile = reconcile.queuing_followups(node_id, from);
-                }
-                Ok(Next::Call(IoCall::child(reconcile)))
+                self.reconciled = Some(DocumentReconcileResult::default());
+                Ok(self.pass(topics))
             }
             DocumentNetEvent::Error { error, .. } => Err(ApplyError::Failed(error)),
             _ => Err(IoError::Unexpected {
@@ -115,9 +121,22 @@ impl Operation for SyncTopicsOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<DocumentReconcileResult>, ApplyError> {
-        if self.reconciling {
-            let reconciled = result.child::<DocumentReconcileResult, ApplyError>()??;
-            return Ok(Next::Done(reconciled));
+        if let Some(mut reconciled) = self.reconciled.take() {
+            match result.child::<DocumentReconcileResult, ApplyError>()? {
+                Ok(pass) => reconciled.append(pass),
+                // What earlier passes applied is followed up, whatever ended this one.
+                Err(error) if reconciled.applied() > 0 => {
+                    reconciled.left.clear();
+                    reconciled.failed.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+            let left = std::mem::take(&mut reconciled.left);
+            if left.is_empty() {
+                return Ok(Next::Done(reconciled));
+            }
+            self.reconciled = Some(reconciled);
+            return Ok(self.pass(left));
         }
         match result.event()? {
             Event::Net(NetEvent::DocumentSync(fetched)) => self.reconcile(fetched),
@@ -135,6 +154,7 @@ impl Operation for SyncTopicsOperation {
 mod tests {
     use super::*;
     use aruna_core::calls::ChildOutcome;
+    use aruna_core::document::DocumentTarget;
 
     fn realm() -> RealmId {
         RealmId::from_bytes([1; 32])
@@ -173,6 +193,41 @@ mod tests {
         let done = DocumentReconcileResult::default();
         let answer = IoResult::Child(ChildOutcome::new(Ok::<_, ApplyError>(done.clone())));
         assert_eq!(operation.next(answer), Ok(Next::Done(done)));
+    }
+
+    fn passed(result: Result<DocumentReconcileResult, ApplyError>) -> IoResult {
+        IoResult::Child(ChildOutcome::new(result))
+    }
+
+    // A pass that leaves events of a topic is followed by the next one at once, and the caller
+    // hears of all that was applied, also when the last pass fails.
+    #[test]
+    fn left_topics_continue() {
+        let target = DocumentTarget::RealmConfig { realm_id: realm() };
+        let result = |left: Vec<irokle::TopicId>| DocumentReconcileResult {
+            targets: vec![target.clone()],
+            left,
+            ..DocumentReconcileResult::default()
+        };
+        for lost in [false, true] {
+            let fetched = DocumentNetEvent::DocumentsSynced {
+                topics: vec![topic()],
+            };
+            let mut operation = SyncTopicsOperation::after_fetch(realm(), fetched, node());
+            let pass = operation.first();
+            let next = operation.next(passed(Ok(result(vec![topic()]))));
+            assert_eq!(next, pass, "the rest waits");
+            let error = ApplyError::Failed("a lost row".to_string());
+            let last = match lost {
+                true => Err(error.clone()),
+                false => Ok(result(Vec::new())),
+            };
+            let Ok(Next::Done(done)) = operation.next(passed(last)) else {
+                panic!("nothing is left");
+            };
+            assert_eq!(done.applied(), if lost { 1 } else { 2 });
+            assert_eq!(done.failed, lost.then_some(error));
+        }
     }
 
     // A delivery pulls nothing, so a pass follows only where an own event still waits for one.
