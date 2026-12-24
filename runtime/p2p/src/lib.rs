@@ -285,6 +285,11 @@ impl NetHandle {
         self.inner.document_sync.hold_reconcile().await
     }
 
+    /// Lets the next pass read the topics again in which an event waits.
+    pub fn restart_scans(&self) {
+        self.inner.document_sync.restart_scans();
+    }
+
     pub async fn sync_topic_peers(
         &self,
         topic_id: ::irokle::TopicId,

@@ -77,9 +77,8 @@ pub struct DocumentSyncService {
     /// The oplog op each local publish became, so a repeated publish appends nothing.
     published: Keyspace,
     publish_locks: Arc<Vec<Mutex<()>>>,
-    /// For each topic with more than one page left, the cursor its last page began at and how far
-    /// it was read since. A cursor that stays belongs to a page with an event that waits.
-    read_ahead: Arc<Mutex<BTreeMap<::irokle::TopicId, (Value, ::irokle::ActorClock)>>>,
+    /// The topics with more than one page left. A cursor stays while an event of its page waits.
+    read_ahead: Arc<Mutex<BTreeMap<::irokle::TopicId, ReadAhead>>>,
     delivery: Arc<undelivered::DeliveryWatch>,
     persist_policy: FjallPersistPolicy,
     pub(crate) storage: Arc<dyn StoragePort>,
@@ -247,6 +246,9 @@ impl std::fmt::Debug for DocumentSyncService {
             .finish_non_exhaustive()
     }
 }
+
+/// The cursor the last page of a topic began at, how far it was read since and whether to its end.
+type ReadAhead = (Value, ::irokle::ActorClock, bool);
 
 /// The protocols a document sync service accepts, its network runtime and how it persists writes.
 #[derive(Debug)]

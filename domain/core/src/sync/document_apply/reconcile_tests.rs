@@ -437,13 +437,25 @@ fn releases_satisfied_topics() {
 
 #[test]
 fn defers_crossing_topic() {
-    let mut pass = applying();
+    let mut pass = loading(&[config_topic()]);
+    let unread = ReconcileBatch {
+        more: true,
+        ..batch()
+    };
+    pass.next(batch_answer(Some(unread))).unwrap();
     let outcome = BatchOutcome {
         cross_topic: BTreeSet::from([dependency()]),
         ..BatchOutcome::default()
     };
     let deferred = DeferredTopics::from([(dependency(), BTreeSet::from([config_topic()]))]);
     assert_eq!(pass.next(child(outcome)), deferred_write(&deferred));
+    assert_eq!(
+        pass.next(IoResult::Done),
+        creates_plan(Vec::new(), Vec::new())
+    );
+    // The page behind the event that waits does not wait for another topic.
+    let left = topics_left(&mut pass, CreateBatchOutcome::default());
+    assert_eq!(left, vec![config_topic()]);
 }
 
 #[test]

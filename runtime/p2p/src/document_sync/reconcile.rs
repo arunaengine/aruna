@@ -242,25 +242,37 @@ impl DocumentSyncService {
     /// Each time the next page behind it comes along, and the cursor still ends the first one.
     fn add_ahead(
         &self,
-        topic_id: ::irokle::TopicId,
-        start: &Value,
+        (topic_id, genesis): (::irokle::TopicId, ::irokle::OpId),
+        cursor: &::irokle::ActorClock,
         page: &mut DocumentEventBatch,
     ) -> Result<()> {
+        // Own events are applied, so a publish between two passes must not end the scan.
+        let mut others = cursor.clone();
+        others.set(::irokle::actor_id_for(topic_id, self.node.peer_id()), 0);
+        let start = applied_cursor_value(self.node.storage(), topic_id, genesis, &others)?;
         let mut topics = self.read_ahead.lock();
-        let read = topics.remove(&topic_id).filter(|(from, _)| from == start);
-        let mut end = page.cursor.clone();
-        if let Some((_, ahead)) = read {
+        let read = topics.remove(&topic_id).filter(|(from, ..)| *from == start);
+        let (mut end, mut ended) = (page.cursor.clone(), false);
+        if let Some((_, mut ahead, before)) = read {
+            ahead.merge(cursor);
             let next = self.document_event_batch(topic_id, &ahead, FRAME_LEN_LIMIT)?;
             // The page was applied before, so what still waits in it comes after what it waits for.
             page.events.splice(0..0, next.events);
             page.rejections.extend(next.rejections);
-            page.more = next.more;
-            end = next.cursor;
+            // One more pass moves a cursor that this page let go, or reads nothing new and ends.
+            page.more = next.cursor != ahead;
+            (end, ended) = (next.cursor, before || !next.more);
         } else if !page.more {
             return Ok(());
         }
-        topics.insert(topic_id, (start.clone(), end));
+        topics.insert(topic_id, (start, end, ended));
         Ok(())
+    }
+
+    /// Lets each topic that was read to its end behind a waiting page be read again. An event of a
+    /// later page may wait too, and what it waits for came after it was read.
+    pub fn restart_scans(&self) {
+        (self.read_ahead.lock()).retain(|_, (_, _, ended)| !*ended);
     }
 
     /// Counts one durably stored Git record for the readers of its document.
@@ -296,7 +308,7 @@ impl DocumentSyncService {
         }
         let start_value = applied_cursor_value(storage, topic_id, genesis, &cursor)?;
         let cursor_value = applied_cursor_value(storage, topic_id, genesis, &batch.cursor)?;
-        self.add_ahead(topic_id, &start_value, &mut batch)?;
+        self.add_ahead((topic_id, genesis), &cursor, &mut batch)?;
         let policies = self.shard_publishers.read();
         let policy = policies.get(&topic_id);
         let events = (batch.events.into_iter())

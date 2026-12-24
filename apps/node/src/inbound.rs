@@ -754,6 +754,9 @@ fn schedule_sync_maintenance(
             let Some(coalescer) = coalescer.upgrade() else {
                 return;
             };
+            if let Some(net_handle) = &context.net_handle {
+                net_handle.restart_scans();
+            }
             coalescer.trigger_all(context.clone());
             cycle = cycle.saturating_add(1);
             run_maintenance(&context, "periodic", cycle).await;
