@@ -201,7 +201,7 @@ pub(super) async fn create(
         let message = format!("{namespace}.{table} exists");
         return Err(IcebergError::conflict("AlreadyExistsException", message));
     }
-    let (pointer, json) = create_at(&warehouse, &token, (namespace, table), &request).await?;
+    let ((_, pointer), json) = create_at(&warehouse, &token, (namespace, table), &request).await?;
     loaded(&pointer.metadata_location, &json)
 }
 
@@ -212,7 +212,7 @@ pub(super) async fn create_at(
     token: &TokenGrant,
     (namespace, table): (&str, &str),
     request: &Value,
-) -> Answer<(TablePointer, String)> {
+) -> Answer<((Ulid, TablePointer), String)> {
     let table_uuid = uuid::Uuid::new_v4().to_string();
     let root = table_root(namespace, table, &table_uuid);
     let task = QueryTask::CreateTable {
@@ -238,10 +238,9 @@ pub(super) async fn create_at(
     let put = warehouse.prepare(&key, bytes).await?;
     let create = CreateTableOperation::new((&warehouse.bucket, namespace, table), put);
     let stored = drive(create, warehouse.state.get_ctx().as_ref()).await;
-    warehouse
-        .finish(&key, &stored.map_err(catalog_error)?)
-        .await;
-    Ok((pointer, json))
+    let stored = stored.map_err(catalog_error)?;
+    warehouse.finish(&key, &stored).await;
+    Ok(((stored.version_id, pointer), json))
 }
 
 pub(super) async fn load(

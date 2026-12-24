@@ -10,7 +10,7 @@ use aruna_core::query::{
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::backend_import::TokenGrant;
 use aruna_core::structs::storage::table_bucket::{
-    TABLES_PREFIX, TablePointer, namespace_key, table_root, valid_name,
+    TABLES_PREFIX, namespace_key, table_root, valid_name,
 };
 use aruna_ops_data::s3::bucket::catalog::CatalogError;
 use aruna_ops_data::s3::bucket::commit::CommitTableError;
@@ -152,18 +152,19 @@ pub(crate) async fn import(
         return Err(IcebergError::bad(message).into());
     }
     let created_namespace = !has_namespace && namespace_made(&warehouse, namespace).await?;
-    let (table_pointer, created_table) = match current {
-        Some((_, pointer)) => (pointer, false),
+    let (table_pointer, created) = match current {
+        Some((_, pointer)) => (pointer, None),
         None => {
             let schema: Value = serde_json::from_str(&schema_json).map_err(internal)?;
             let request = json!({ "name": table, "schema": schema });
-            let (created, _) = create_at(&warehouse, token, (namespace, table), &request).await?;
-            (created, true)
+            let ((head, created), _) =
+                create_at(&warehouse, token, (namespace, table), &request).await?;
+            (created, Some(head))
         }
     };
     let mut imported = Imported {
         created_namespace,
-        created_table,
+        created_table: created.is_some(),
         snapshot_id: None,
         row_count,
         bytes: 0,
@@ -190,8 +191,10 @@ pub(crate) async fn import(
     let (snapshot_id, location) = match appended.await {
         Ok(appended) => appended,
         Err(error) => {
-            if created_table {
-                undo_create(&warehouse, (namespace, table), &table_pointer).await;
+            // Dropped again, so the same import works later. A pointer that moved names rows, of
+            // this import or another writer, and stays; the import answers why it failed.
+            if let Some(head) = created {
+                let _ = drop_at(&warehouse, (namespace, table), (head, &table_pointer)).await;
             }
             return Err(error.into());
         }
@@ -332,22 +335,6 @@ async fn append(
         "CommitFailedException",
         "the table kept changing during the import; retry",
     ))
-}
-
-/// Drops the table `created` by an import that could not append, so the same import works again.
-/// A pointer that moved names rows, of this import or another writer, and stays.
-async fn undo_create(
-    warehouse: &Warehouse<'_>,
-    (namespace, table): (&str, &str),
-    created: &TablePointer,
-) {
-    let current = pointer(warehouse, namespace, table).await;
-    if let Ok(Some((head, current))) = current
-        && current == *created
-    {
-        // The import answers why it failed, also when its empty table cannot be dropped.
-        let _ = drop_at(warehouse, (namespace, table), (head, &current)).await;
-    }
 }
 
 #[cfg(test)]
