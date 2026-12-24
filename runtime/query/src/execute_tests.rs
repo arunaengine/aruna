@@ -614,6 +614,34 @@ async fn counts_multiline_records() {
 }
 
 #[tokio::test]
+async fn reads_cut_cells() {
+    // Unpacked text arrives in pieces of 4096 bytes, and the first one ends inside the cell.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let text = format!("id,note\n1,\"{}\nsecond\"\n", "a".repeat(4084));
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(text.as_bytes()).unwrap();
+    let store = worker.store("data").unwrap();
+    let files = [
+        ("cut/1.csv.gz", gzip.finish().unwrap()),
+        ("cut/empty.csv.gz", Vec::new()),
+    ];
+    let mut table = text_table(&worker, "cut", FileFormat::Csv, &[]).await;
+    for (key, file) in files {
+        store.put(&Path::from(key), file.into()).await.unwrap();
+        table
+            .files
+            .push(input(key, FileFormat::Csv, FileCompression::Gzip));
+    }
+
+    let text = "SELECT id, length(note) AS size FROM cut";
+    let (_, rows) = json_rows(&worker, text, vec![table]).await;
+
+    assert_eq!(rows, serde_json::json!([{"id": 1, "size": 4091}]));
+}
+
+#[tokio::test]
 async fn refuses_other_headers() {
     // CSV is read by position, so a file with its columns in another order would swap values.
     let spill = tempfile::tempdir().unwrap();

@@ -12,12 +12,14 @@ use aruna_core::query::{
     ColumnStats, FileCompression, FileFormat, FileReport, InputFile, InputTable, QueryError,
     QueryOutput, QueryTask, ResultTarget, RowGroupInfo,
 };
+use datafusion::arrow::csv::reader::Format;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::ipc::convert::fb_to_schema;
 use datafusion::arrow::ipc::reader::{StreamReader, read_footer_length};
 use datafusion::arrow::ipc::root_as_footer;
 use datafusion::common::DataFusionError;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -36,6 +38,7 @@ use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::io::AsyncWriteExt;
+use tokio_util::io::{StreamReader as ByteReader, SyncIoBridge};
 
 use crate::encode::{StreamEncoder, columns, failed, inline, json_lines};
 use crate::frames::{WorkerLimits, WorkerReply, WorkerRequest};
@@ -385,7 +388,9 @@ pub(crate) async fn read_files(
                 .file_extension("");
             let options = options.file_compression_type(compression);
             check_headers(context, &urls, &options).await?;
-            context.read_csv(urls, options).await
+            let first = urls.first().ok_or_else(|| refused("no file"))?;
+            let schema = csv_schema(context, first, &options).await?;
+            context.read_csv(urls, options.schema(&schema)).await
         }
         FileFormat::JsonLines => {
             let options = JsonReadOptions::default().file_extension("");
@@ -421,8 +426,8 @@ async fn check_headers(
     }
     let headers = futures::stream::iter(urls).map(|url| async move {
         let options = options.clone().schema_infer_max_records(0);
-        let file = context.read_csv(url, options).await.map_err(failed)?;
-        let fields = file.schema().fields().iter();
+        let file = csv_schema(context, url, &options).await?;
+        let fields = file.fields().iter();
         let names: Vec<_> = fields.map(|field| field.name().clone()).collect();
         Ok::<_, QueryError>((url, names))
     });
@@ -439,6 +444,31 @@ async fn check_headers(
         }
     }
     Ok(())
+}
+
+/// The schema of the CSV file at `url`, found by one reader: DataFusion would cut the file into
+/// pieces for this, also at line ends inside a cell.
+async fn csv_schema(
+    context: &SessionContext,
+    url: &str,
+    options: &CsvReadOptions<'_>,
+) -> Result<Schema, QueryError> {
+    let url = ListingTableUrl::parse(url).map_err(failed)?;
+    let store = context.runtime_env().object_store(&url).map_err(failed)?;
+    let read = store.get(url.prefix()).await.map_err(failed)?;
+    if read.meta.size == 0 {
+        return Ok(Schema::empty());
+    }
+    let bytes = (read.into_stream()).map(|part| part.map_err(DataFusionError::from));
+    let bytes = (options.file_compression_type).convert_stream(bytes.boxed());
+    let reader = SyncIoBridge::new(ByteReader::new(bytes.map_err(failed)?));
+    let format = Format::default().with_delimiter(options.delimiter);
+    let format = format.with_header(options.has_header);
+    let records = Some(options.schema_infer_max_records);
+    let found = tokio::task::spawn_blocking(move || format.infer_schema(reader, records));
+    let found = found.await.map_err(failed)?;
+    let unreadable = |error| QueryError::Failed(format!("`{}`: {error}", url.prefix()));
+    found.map(|(schema, _)| schema).map_err(unreadable)
 }
 
 /// The schema of the Arrow IPC file or stream at `url`: DataFusion assumes eight bytes after
