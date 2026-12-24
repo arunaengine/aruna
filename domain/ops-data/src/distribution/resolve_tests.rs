@@ -122,6 +122,40 @@ async fn content_page_bounded() {
     assert_eq!(other, (Vec::new(), false));
 }
 
+// A lookup near a version asks no member once this node's index names that version.
+#[test]
+fn near_version_stops() {
+    use super::{ContentPage, ContentStep, ResolveError, resolve_content};
+    use crate::distribution::test_record::record;
+    use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+    use aruna_core::operation::Operation;
+    use aruna_core::structs::identity::realm::RealmId;
+    use ulid::Ulid;
+    // Member 1 holds the lower shard only, so the other one is asked for the rest.
+    let (mut set, _) = record(true);
+    for member in &mut set.config.members {
+        member.state = MemberState::Ready;
+    }
+    let version = Ulid::from_bytes([5; 16]);
+    let ids = Some((secret(1).public(), RealmId::from_bytes([1; 32])));
+    let indexed = |near| {
+        let within = std::time::Duration::from_secs(5);
+        let mut lookup = resolve_content(ids, [7; 32], within).near(near);
+        lookup.first().unwrap();
+        lookup.step = ContentStep::Index;
+        lookup.current = Some(set.clone());
+        let page: Result<ContentPage, ResolveError> = Ok((vec![(version, "a".into())], false));
+        lookup.next(IoResult::Child(ChildOutcome::new(page)))
+    };
+    let Ok(Next::Done(found)) = indexed(Some(version)) else {
+        panic!("the version is found");
+    };
+    assert_eq!(found.versions[0].version_id, version);
+    for near in [None, Some(Ulid::from_bytes([6; 16]))] {
+        assert!(matches!(indexed(near), Ok(Next::Call(IoCall::Child(_)))));
+    }
+}
+
 #[test]
 fn spent_deadline_stops() {
     // Members are asked only while the runner clock is before the deadline.

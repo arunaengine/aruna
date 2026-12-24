@@ -47,6 +47,12 @@ pub enum ShareTarget {
     /// A metadata dataset and the files it names on this node.
     Dataset {
         document_id: Ulid,
+        /// Where its parts lay in buckets of other groups when the link was made, as folders and
+        /// objects; the link opens nothing else there. `None` only until that is noted.
+        places: Option<Vec<ShareTarget>>,
+        /// The hashes that led to files there. Such content opens wherever a readable copy lies,
+        /// but the key where one was found opens for nothing else.
+        contents: Vec<[u8; 32]>,
     },
 }
 
@@ -226,6 +232,8 @@ pub struct TicketBody {
     pub bucket: String,
     pub key: String,
     pub version_id: Option<Ulid>,
+    /// The entity of a shared dataset it was asked for; `None` for every other link.
+    pub entity_id: Option<String>,
     pub expires_at: u64,
     pub nonce: [u8; 16],
 }

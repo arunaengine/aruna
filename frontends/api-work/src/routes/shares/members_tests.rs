@@ -993,3 +993,215 @@ async fn content_skips_unreadable() {
     assert_eq!(bytes.as_ref(), b"remote");
     server.abort();
 }
+
+/// A read link to the dataset `document_id` as the test's user, and an open visit of it.
+async fn dataset_visit(
+    test: &crate::tests::metadata_state::TestState,
+    document_id: Ulid,
+) -> HeaderMap {
+    let request = CreateShareRequest {
+        target: ShareTargetBody::Dataset {
+            dataset_id: document_id.to_string(),
+        },
+        mode: ShareModeBody::Read,
+        label: String::new(),
+        expires_at: None,
+        password: None,
+    };
+    let state = State(test.state.clone());
+    let auth = UnrestrictedAuth(test.auth.clone());
+    let (_, Json(link)) = create_share(state, auth, JsonBody(request)).await.unwrap();
+    let open = Some(Json(OpenShareRequest::default()));
+    let headers = share_headers(&link.token);
+    let opened = open_share(State(test.state.clone()), peer(), headers, open).await;
+    share_headers(&opened.unwrap().0.visit_token)
+}
+
+/// The entity ids the visit lists, sorted.
+async fn listed_parts(
+    test: &crate::tests::metadata_state::TestState,
+    visit: &HeaderMap,
+) -> Vec<String> {
+    let state = State(test.state.clone());
+    let Json(dataset) = super::dataset::read_dataset(state, visit.clone())
+        .await
+        .unwrap();
+    let ids = dataset.files.into_iter().map(|file| file.entity_id);
+    let mut ids: Vec<_> = ids.collect();
+    ids.sort();
+    ids
+}
+
+/// An ordinary bucket of a group `owner` alone belongs to.
+async fn group_bucket(
+    test: &crate::tests::metadata_state::TestState,
+    (group_id, owner): (Ulid, aruna_core::user::id::UserId),
+    bucket: &str,
+) {
+    use crate::tests::distributed::{bucket_info, write};
+    use aruna_core::structs::identity::auth::Actor;
+    let (context, realm) = (test.state.get_ctx(), test.auth.realm_id);
+    let actor = Actor {
+        node_id: test.state.get_node_id(),
+        user_id: owner,
+        realm_id: realm,
+    };
+    crate::tests::routes::seed_group_docs(&context, realm, &actor, group_id, bucket, owner).await;
+    let info = bucket_info(group_id, None).to_bytes().unwrap();
+    let space = aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
+    write(&test.state, space, bucket.as_bytes().to_vec(), info).await;
+}
+
+// Of identical files in ordinary buckets the first one the link's creator may read is served,
+// though an unreadable one sorts before it.
+#[tokio::test]
+async fn copies_skip_unreadable() {
+    use super::dataset::{DatasetTicketRequest, dataset_ticket};
+    use aruna_core::keyspaces::PATHS_INDEX_KEYSPACE;
+    use aruna_core::structs::storage::blob::HashIndex;
+    use aruna_core::structs::storage::data::identity::content_id;
+    let test = crate::tests::metadata_state::setup_state().await;
+    let (realm, node) = (test.auth.realm_id, test.state.get_node_id());
+    let stranger = aruna_core::user::id::UserId::local(Ulid::from_bytes([98; 16]), realm);
+    let hash = [9; 32];
+    for (seed, owner, bucket) in [(41, stranger, "closed"), (42, test.auth.user_id, "open")] {
+        let group = Ulid::from_bytes([seed; 16]);
+        group_bucket(&test, (group, owner), bucket).await;
+        let version = Ulid::from_bytes([7; 16]);
+        let copy = HashIndex::new(hash, version, realm, group, node, bucket, "a.txt");
+        let key = copy.to_bytes().unwrap();
+        crate::tests::distributed::write(&test.state, PATHS_INDEX_KEYSPACE, key, Vec::new()).await;
+    }
+    let content = content_id(hash);
+    let parts = [(content.as_str(), "File")];
+    let describe = crate::tests::datasets::describe_parts(&test, "/shared", false, &parts);
+    let visit = dataset_visit(&test, describe.await).await;
+    assert_eq!(
+        listed_parts(&test, &visit).await,
+        std::slice::from_ref(&content)
+    );
+    let request = JsonBody(DatasetTicketRequest {
+        entity_id: content,
+        name: None,
+    });
+    let ticket = dataset_ticket(State(test.state.clone()), visit, request).await;
+    assert!(ticket.is_ok(), "{ticket:?}");
+}
+
+// A part added after the link was made opens no other place in a bucket of another group, though
+// the link's creator may read it, nor the key where a file was found by its content or version.
+#[tokio::test]
+async fn later_parts_closed() {
+    use super::dataset::{DatasetTicketRequest, dataset_ticket};
+    use crate::routes::metadata::rocrate::add_data_entity;
+    use aruna_core::keyspaces::PATHS_INDEX_KEYSPACE;
+    use aruna_core::structs::storage::blob::HashIndex;
+    use aruna_core::structs::storage::data::identity::content_id;
+    use aruna_core::structs::storage::replication::VersionedObjectArn;
+    let test = crate::tests::metadata_state::setup_state().await;
+    let (creator, other) = (test.auth.user_id, Ulid::from_bytes([31; 16]));
+    group_bucket(&test, (other, creator), "partner").await;
+    group_bucket(&test, (other, creator), "private").await;
+    crate::tests::datasets::store_bucket(&test, "own").await;
+    let (realm, node) = (test.auth.realm_id, test.state.get_node_id());
+    let folder = format!("arn:aruna:{realm}:{node}:s3/partner/in/");
+    let (hash, first) = ([9; 32], Ulid::from_bytes([6; 16]));
+    let copy = HashIndex::new(hash, first, realm, other, node, "partner", "c.txt");
+    let key = copy.to_bytes().unwrap();
+    crate::tests::distributed::write(&test.state, PATHS_INDEX_KEYSPACE, key, Vec::new()).await;
+    let content = content_id(hash);
+    // The file was renamed since: its version is at a key now that the dataset does not name.
+    let old = VersionedObjectArn::new(realm, node, "partner", "old.txt", first).unwrap();
+    let parts = vec![
+        serde_json::json!({"@id": folder, "@type": "Dataset"}),
+        serde_json::json!({"@id": content, "@type": "File", "contentUrl": old.to_w3id()}),
+    ];
+    let owner = (&test.state, &test.auth, test.group_id);
+    let describe = crate::tests::datasets::describe_entities(owner, "/shared", false, parts);
+    let document_id = describe.await;
+    let visit = dataset_visit(&test, document_id).await;
+    let mut named = [folder.clone(), content.clone()];
+    named.sort();
+    assert_eq!(listed_parts(&test, &visit).await, named);
+    let version = Ulid::from_bytes([7; 16]);
+    let file = |bucket, key| {
+        VersionedObjectArn::new(realm, node, bucket, key, version)
+            .unwrap()
+            .to_w3id()
+    };
+    let own = file("own", "a.txt");
+    let inside = file("partner", "in/b.txt");
+    let beside = file("partner", "c.txt");
+    let private = file("private", "d.txt");
+    for id in [&own, &inside, &beside, &private] {
+        let entity = serde_json::json!({"@id": id, "@type": "File", "name": "later"});
+        let added = add_data_entity(
+            State(test.state.clone()),
+            crate::auth::RealmAuth(test.auth.clone()),
+            axum::Extension(None),
+            Path(document_id.to_string()),
+            JsonBody(entity),
+        );
+        let _ = added.await.unwrap();
+        crate::tests::metadata_fixtures::drain_metadata_background(&test.state).await;
+    }
+    let mut expected = [folder, content, own, inside];
+    expected.sort();
+    assert_eq!(listed_parts(&test, &visit).await, expected);
+    for id in [beside, private] {
+        let request = JsonBody(DatasetTicketRequest {
+            entity_id: id,
+            name: None,
+        });
+        let ticket = dataset_ticket(State(test.state.clone()), visit.clone(), request).await;
+        assert_eq!(code(ticket.unwrap_err()), "share_unavailable");
+    }
+}
+
+// Saving a dataset turns the path beside a content hash into the version that is there by then.
+// The file keeps the content its id names: that version only when it holds it.
+#[tokio::test]
+async fn named_hash_decides() {
+    use super::dataset::{DatasetTicketRequest, dataset_ticket};
+    use crate::tests::distributed::distribute;
+    use aruna_core::structs::storage::data::identity::content_id;
+    use aruna_core::structs::storage::global_id::GlobalId;
+    use aruna_core::structs::storage::share::TicketBody;
+    use base64::Engine;
+    let test = crate::tests::metadata_state::setup_network_state().await;
+    let set_id = distribute(&test.state, test.group_id, "spire")
+        .await
+        .set_id();
+    let (replaced, current) = ([9; 32], [8; 32]);
+    let first = index_content(&test.state, set_id, replaced).await;
+    let twin = index_content(&test.state, set_id, current).await;
+    let later = index_content(&test.state, set_id, current).await;
+    let global = GlobalId::Version {
+        realm_id: test.auth.realm_id,
+        version_id: later,
+    }
+    .to_url();
+    let file =
+        |hash| serde_json::json!({"@id": content_id(hash), "@type": "File", "contentUrl": global});
+    let owner = (&test.state, &test.auth, test.group_id);
+    let files = vec![file(replaced), file(current)];
+    let describe = crate::tests::datasets::describe_entities(owner, "/shared", false, files);
+    let visit = dataset_visit(&test, describe.await).await;
+    for (hash, version) in [(replaced, first), (current, later)] {
+        let request = JsonBody(DatasetTicketRequest {
+            entity_id: content_id(hash),
+            name: None,
+        });
+        let ticket = dataset_ticket(State(test.state.clone()), visit.clone(), request).await;
+        let path = ticket.unwrap().0.path;
+        let (body, _) = path
+            .split_once("ticket=")
+            .unwrap()
+            .1
+            .split_once('.')
+            .unwrap();
+        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body);
+        let body: TicketBody = postcard::from_bytes(&body.unwrap()).unwrap();
+        assert_eq!(body.version_id, Some(version), "{twin} holds the same");
+    }
+}
