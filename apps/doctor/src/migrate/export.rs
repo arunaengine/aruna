@@ -205,8 +205,9 @@ pub(super) fn read_checked<T: DeserializeOwned>(
     decode(value).map_err(|error| broken(&error.to_string()))
 }
 
-/// The saves of vaults that were replaced on this node, if it has and announces a valid later save or
-/// the deletion of the same vault. Otherwise the replaced save may be the last one that anybody has.
+/// The saves of vaults that were replaced on this node, if it announces a valid later save or the
+/// deletion of the same vault. Otherwise the replaced save may be the last one that anybody has.
+/// Refuses a node that lost a save which it announces, since nobody can tell what that one replaced.
 fn replaced_saves(node: &Database, realm_id: RealmId) -> Result<Vec<DocumentTarget>, BackupError> {
     let (read, mut latest) = (node.snapshot(), BTreeMap::new());
     let saves = node.existing_keyspace(VAULT_REVISION_KEYSPACE)?;
@@ -216,9 +217,17 @@ fn replaced_saves(node: &Database, realm_id: RealmId) -> Result<Vec<DocumentTarg
         let record: DocumentOutboxRecord = decode(&value).map_err(unreadable)?;
         if let DocumentOutboxEvent::Upsert { bytes, change } = &record.event
             && let Ok(Some(save)) = check_vault_record(&record.target, bytes, change, realm_id)
-            && let Some(saves) = &saves
-            && read.get(saves, record.target.storage_key())?.as_deref() == Some(&bytes[..])
         {
+            let stored = saves
+                .as_ref()
+                .map(|saves| read.get(saves, record.target.storage_key()));
+            if stored.transpose()?.flatten().as_deref() != Some(&bytes[..]) {
+                return Err(refused(format!(
+                    "the folder of this node is damaged: it announces the save {} of the vault of \
+                     user {}, but does not hold that save as announced",
+                    save.revision_id, save.user_id
+                )));
+            }
             let last = latest.entry(save.user_id).or_insert(save.revision_id);
             *last = save.revision_id.max(*last);
         }
