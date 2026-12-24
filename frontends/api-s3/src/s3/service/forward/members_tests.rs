@@ -1758,6 +1758,15 @@ async fn copies_answer_stale() {
         let answer = node.service.head_object(head).await.unwrap();
         assert_eq!(answer.output.content_length, Some(3));
         assert_eq!(answer.headers.get(STALE_HEADER).unwrap(), stale.as_str());
+        let input = s3s::dto::GetObjectTaggingInput {
+            bucket: BUCKET.to_string(),
+            key: "k/1".to_string(),
+            ..Default::default()
+        };
+        let tags = request(input, Method::GET, members.user_on(on), node.bucket().await);
+        let answer = node.service.get_object_tagging(at(tags, "k/1", "tagging"));
+        let mark = answer.await.unwrap().headers.remove(STALE_HEADER);
+        assert_eq!(mark.expect("the tags are marked"), stale.as_str());
 
         let error = get_error(&members, on, "k/none").await;
         assert_eq!(*error.code(), s3s::S3ErrorCode::NoSuchKey);

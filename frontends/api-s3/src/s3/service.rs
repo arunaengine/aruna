@@ -483,8 +483,8 @@ impl S3 for ArunaS3Service {
             version_id: input.version_id,
             ..Default::default()
         });
-        let head = reads::head_object(self, head).await?.output;
-        Ok(S3Response::new(GetObjectTaggingOutput {
+        let head = reads::head_object(self, head).await?;
+        Ok(head.map_output(|head| GetObjectTaggingOutput {
             tag_set: Vec::new(),
             version_id: head.version_id,
         }))
