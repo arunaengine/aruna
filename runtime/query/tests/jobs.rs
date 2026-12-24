@@ -342,14 +342,15 @@ async fn ingest_without_sort() {
 #[tokio::test]
 async fn ingest_keeps_text() {
     // Digits ingested into a text column keep their zeros; a number column still gets numbers.
+    // The first column has no name, for which an upload would say `col_1`.
     let inputs = Arc::new(InMemory::new());
     inputs
-        .put(&Path::from("query/f0"), "barcode,id\n00123,07\n".into())
+        .put(&Path::from("query/f0"), ",col_1,id\n0,00123,07\n".into())
         .await
         .unwrap();
     let schema = serde_json::json!({ "type": "struct", "schema-id": 0, "fields": [
         { "id": 1, "name": "id", "required": false, "type": "long" },
-        { "id": 2, "name": "barcode", "required": false, "type": "string" }
+        { "id": 2, "name": "col_1", "required": false, "type": "string" }
     ]});
     let spec = JobSpec {
         protocol: JOB_PROTOCOL,
@@ -376,7 +377,7 @@ async fn ingest_keeps_text() {
     let bytes = output.get(&Path::from(path)).await.unwrap().bytes().await;
     let reader = ParquetRecordBatchReaderBuilder::try_new(bytes.unwrap()).unwrap();
     let batch = reader.build().unwrap().next().unwrap().unwrap();
-    let barcode = batch.column_by_name("barcode").unwrap();
+    let barcode = batch.column_by_name("col_1").unwrap();
     let barcode = barcode.as_any().downcast_ref::<StringArray>().unwrap();
     assert_eq!(barcode.value(0), "00123");
 }

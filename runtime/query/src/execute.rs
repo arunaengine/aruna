@@ -405,14 +405,15 @@ pub(crate) async fn read_files(
     frame.map_err(failed)
 }
 
-/// `found` with the `text` columns, named as an import names them, as text, and also every one
-/// without a value in the sample: the null type reads each row as empty, whatever it holds.
+/// `found` with the `text` columns, named as in the file or as an import names them, as text, and
+/// also every one without a value in the sample: the null type reads each row as empty.
 fn text_schema(found: &Schema, text: &[String]) -> Schema {
     let names = found.fields().iter().map(|field| field.name().clone());
     let names = crate::xlsx::unique_names(names.collect());
     let fields = found.fields().iter().zip(names).map(|(field, name)| {
         let field = field.as_ref().clone();
-        match field.data_type().is_null() || text.contains(&name) {
+        let named = text.contains(&name) || text.contains(field.name());
+        match named || field.data_type().is_null() {
             true => field.with_data_type(DataType::Utf8),
             false => field,
         }

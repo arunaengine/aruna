@@ -9,12 +9,12 @@ use std::sync::Arc;
 use aruna_core::query::{
     ColumnOverride, FileCompression, FileFormat, InferredColumn, QueryError, QueryOutput, QueryTask,
 };
-use datafusion::arrow::array::{ArrayRef, RecordBatch, new_null_array};
+use datafusion::arrow::array::{ArrayRef, AsArray, RecordBatch, new_null_array};
 use datafusion::arrow::compute::{
     CastOptions, SortColumn, SortOptions, cast_with_options, concat_batches, lexsort_to_indices,
     take_record_batch,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::prelude::{DataFrame, SessionContext};
@@ -403,16 +403,20 @@ fn fit(rows: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, QueryError
                 )));
             }
         };
-        // The cast cuts fractions off without an error, so the integers must give the floats back.
+        // The cast cuts fractions off without an error, and a float rounds integers from 2^53 on.
         if let Some(read) = rows.column_by_name(name)
             && read.data_type().is_floating()
             && column.data_type().is_integer()
-            && &cast_with_options(&column, read.data_type(), &options).map_err(failed)? != read
         {
-            return Err(refused(format!(
-                "column {name} holds fractions and cannot be read as {}",
-                field.data_type()
-            )));
+            let read = cast_with_options(read, &DataType::Float64, &options).map_err(failed)?;
+            let mut values = read.as_primitive::<Float64Type>().iter().flatten();
+            if !values.all(|value| value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0) {
+                return Err(refused(format!(
+                    "column {name} holds fractions, or decimals beside very large numbers, and \
+                     cannot be read as {}",
+                    field.data_type()
+                )));
+            }
         }
         columns.push(column);
     }
@@ -643,12 +647,18 @@ mod tests {
         let target = serde_json::json!({ "type": "struct", "schema-id": 0, "fields": [
             { "id": 1, "name": "id", "required": false, "type": "long" }
         ]});
-        for (late, fits) in [("2.0", true), ("1.5", false)] {
-            let data = format!("id\n{}{late}\n", "7\n".repeat(1200));
+        // A float cannot tell 9007199254740993 from its neighbour, so it is refused as well.
+        for (first, late, fits) in [
+            ("7", "2.0", true),
+            ("7", "-0.0", true),
+            ("7", "1.5", false),
+            ("9007199254740993", "2.0", false),
+        ] {
+            let data = format!("id\n{}{late}\n", format!("{first}\n").repeat(1200));
             let target = Some(target.to_string());
             let task = convert_task(data.as_bytes(), FileFormat::Csv, target);
             let output = run(&SessionContext::new(), &task).await;
-            assert_eq!(output.is_ok(), fits, "{late}");
+            assert_eq!(output.is_ok(), fits, "{first} {late}");
         }
     }
 
