@@ -27,6 +27,7 @@ pub mod revocation;
 mod rights;
 mod snapshot;
 pub mod targets;
+mod whole;
 
 use paths::{GROUP_DELETED_PATH, USER_NAME_PATH, event_observes_dot};
 

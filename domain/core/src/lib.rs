@@ -55,7 +55,7 @@ pub mod workflow;
 
 pub use access::{
     admin_checks, admin_documents, audit, auth, config_authority, join_request, permission_path,
-    request_policy,
+    request_policy, state_event,
 };
 pub use catalog::{
     archive_path, crate_merge, entity_patch, git, git_state, profile_shapes, repo_layout,

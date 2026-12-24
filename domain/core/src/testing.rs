@@ -15,6 +15,7 @@ use crate::metadata::{MetadataBatch, MetadataBatchSource, MetadataEventPayload};
 use crate::reducer::{AdminConflict, AdminConflictValue};
 use crate::structs::execution::job::identity::JobId;
 use crate::structs::execution::job::input::{ImportReportDetail, ImportReportRow, ReasonCode};
+use crate::structs::identity::auth::NodeCapabilities;
 use crate::structs::identity::realm::{OidcProviderConfig, RealmId};
 use crate::structs::placement::record::{FIRST_GRANTABLE_HANDLE, PlacementRef};
 use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -76,6 +77,14 @@ pub fn batch_payload(authored: MetadataBatchSource) -> MetadataEventPayload {
         },
         authored,
     }
+}
+
+/// The realm whose key comes from `seed`, and what a management node of it signs with.
+pub fn realm_signer(seed: u8) -> (RealmId, NodeCapabilities) {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+    let realm_id = RealmId::from_bytes(key.verifying_key().to_bytes());
+    let capabilities = NodeCapabilities::management_node(key);
+    (realm_id, capabilities.expect("the realm key encodes"))
 }
 
 /// An admin document dot of the node with key seed `seed`.

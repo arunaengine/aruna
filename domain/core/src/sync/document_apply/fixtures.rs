@@ -4,7 +4,7 @@
 
 use std::any::Any;
 use std::fmt::Debug;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use ulid::Ulid;
 
@@ -16,13 +16,21 @@ use crate::admin_documents::{
 use crate::calls::{ChildOutcome, IoResult};
 use crate::config_authority::AdminEventValidation;
 use crate::document::{BatchEvent, DocumentEvent, DocumentTarget};
-use crate::structs::identity::auth::Actor;
+use crate::structs::identity::auth::{Actor, NodeCapabilities};
 use crate::structs::identity::realm::RealmId;
 use crate::structs::placement::record::PlacementRef;
+use crate::testing::realm_signer;
 use crate::user::id::UserId;
 
+/// The realm of [`signer`].
 pub(super) fn realm() -> RealmId {
-    RealmId::from_bytes([1; 32])
+    static REALM: LazyLock<RealmId> = LazyLock::new(|| realm_signer(1).0);
+    *REALM
+}
+
+/// What a management node of the realm signs with.
+pub(super) fn signer() -> NodeCapabilities {
+    realm_signer(1).1
 }
 
 pub(super) fn node() -> crate::id::NodeId {
