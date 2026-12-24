@@ -1419,7 +1419,10 @@ async fn unverified_link_named() {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let route = axum::routing::get(|| async { "linked" });
-        let app = axum::Router::new().route("/file.txt", route);
+        let changed = axum::routing::get(|| async { ([("etag", "\"new\"")], "linked") });
+        let app = axum::Router::new()
+            .route("/file.txt", route)
+            .route("/changed.txt", changed);
         axum::serve(listener, app).await.unwrap();
     });
     let files = tempfile::tempdir().unwrap();
@@ -1430,7 +1433,7 @@ async fn unverified_link_named() {
     write_bucket(&storage, "bucket").await;
     write_auth_docs(&storage, group_id).await;
     write_group(&storage, group_id).await;
-    let source = VersionSourceBinding {
+    let mut source = VersionSourceBinding {
         strategy: StagingStrategy::Reference,
         descriptor: PortableSourceDescriptor {
             kind: SourceConnectorKind::Http,
@@ -1445,7 +1448,7 @@ async fn unverified_link_named() {
         connector_id: Some(Ulid::from_parts(3, 3)),
         mirrors: Vec::new(),
     };
-    let recorded = SourceMetadata {
+    let mut recorded = SourceMetadata {
         content_length: 6,
         content_type: None,
         etag: None,
@@ -1454,7 +1457,7 @@ async fn unverified_link_named() {
         digests: Default::default(),
     };
     let epoch = SystemTime::UNIX_EPOCH;
-    let version = BlobVersion::reference(source, recorded, epoch, user(), epoch);
+    let version = BlobVersion::reference(source.clone(), recorded.clone(), epoch, user(), epoch);
     let key = VersionKey::new("bucket", "key", Ulid::from_parts(5, 5));
     let row = (key.to_bytes().unwrap(), version.to_bytes().unwrap());
     write_queue_record(&storage, BLOB_VERSIONS_KEYSPACE, row.0, row.1).await;
@@ -1469,8 +1472,7 @@ async fn unverified_link_named() {
 
     let result = process_blob_batch(&context).await.expect("the run ends");
 
-    server.abort();
-    let stored = read_relationships(&storage, "bucket").await.unwrap();
+    let mut stored = read_relationships(&storage, "bucket").await.unwrap();
     let error = stored[0].status.last_error.as_deref();
     assert_eq!((result.succeeded, result.failed), (1, 0), "{error:?}");
     assert!(read_jobs(&storage).await.is_empty());
@@ -1479,6 +1481,35 @@ async fn unverified_link_named() {
         error.is_some_and(|error| error.contains("left out")),
         "{error:?}"
     );
+
+    // The next linked file changed at its source, so its own job copies nothing: the note stays,
+    // while the error of a failed attempt goes.
+    source.descriptor.source_path = "changed.txt".to_string();
+    recorded.etag = Some("old".to_string());
+    let version = BlobVersion::reference(source, recorded, epoch, user(), epoch);
+    let key = VersionKey::new("bucket", "changed", Ulid::from_parts(6, 6));
+    let row = (key.to_bytes().unwrap(), version.to_bytes().unwrap());
+    write_queue_record(&storage, BLOB_VERSIONS_KEYSPACE, row.0, row.1).await;
+    let mut relationship = stored.remove(0);
+    let note = relationship.status.last_error.clone();
+    for (failures, kept) in [(0, note), (1, None)] {
+        relationship.status.counters.consecutive_failures = failures;
+        write_relationship(&storage, &relationship).await;
+        let input = ReplicateScopeInput {
+            target: ReplicateScopeTarget::Version {
+                key: "changed".to_string(),
+                version_id: key.version_id,
+            },
+            ..on_demand_input()
+        };
+        let queue = QueueBlobOperation::new_relationship(input, None, relationship.id);
+        drive(queue, &context).await.expect("queue succeeds");
+        let result = process_blob_batch(&context).await.expect("the job ends");
+        assert_eq!((result.succeeded, result.failed), (1, 0));
+        let stored = read_relationships(&storage, "bucket").await.unwrap();
+        assert_eq!(stored[0].status.last_error, kept, "{failures} failures");
+    }
+    server.abort();
 }
 
 #[tokio::test]

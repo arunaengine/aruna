@@ -1435,11 +1435,18 @@ impl ProcessJobOperation {
         if result.failed == 0 {
             let outcome = AfterStore::Finish(Ok(BlobJobOutcome::Completed));
             if let Some(relationship) = self.relationship.as_mut() {
+                // Without a failure the text is the note on left out files, which only a run or
+                // a copy replaces.
+                let idle = matches!(self.job.input.target, ReplicateScopeTarget::Version { .. })
+                    && result.replicated == 0
+                    && relationship.status.counters.consecutive_failures == 0;
+                let note = relationship.status.last_error.take().filter(|_| idle);
                 mark_success(
                     relationship,
                     (result.replicated, result.replicated_bytes),
                     self.now_ms,
                 );
+                relationship.status.last_error = note;
                 if result.unverified > 0 {
                     relationship.status.last_error = Some(format!(
                         "linked files left out, their source gives nothing to verify them with: {}",
