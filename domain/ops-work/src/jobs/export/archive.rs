@@ -31,6 +31,8 @@ use crate::jobs::rocrate_jsonld::{
 };
 use aruna_core::jobs::JobRunOutcome;
 
+const REPORT_NAME: &str = "Aruna RO-Crate export completeness report";
+
 pub(super) fn plan_export(
     spec: &ExportRoCrateSpec,
     checkpoint: &mut ExportCheckpoint,
@@ -557,6 +559,10 @@ fn build_report(checkpoint: &ExportCheckpoint) -> Result<JsonValue, ExportFailur
 
 pub(super) fn add_report(document: &mut JsonValue) -> Result<(), ExportFailure> {
     let keywords = JsonLdKeywords::new(document);
+    // An imported Aruna export still holds its report entity; the new one takes its place.
+    if let Some(graph) = keywords.graph_mut(document) {
+        graph.retain(|entity| !own_report(entity, &keywords));
+    }
     let graph = keywords
         .graph(document)
         .ok_or_else(|| ExportFailure::Permanent("RO-Crate @graph is missing".to_string()))?;
@@ -598,14 +604,17 @@ pub(super) fn add_report(document: &mut JsonValue) -> Result<(), ExportFailure> 
         "subjectOf",
         SUBJECT_HTTPS_IRI,
     );
+    let link = json!({"@id": "#aruna-export-report"});
     match root.get_mut(&subject_key) {
-        Some(JsonValue::Array(values)) => values.push(json!({"@id": "#aruna-export-report"})),
+        Some(value) if *value == link => {}
+        Some(JsonValue::Array(values)) if values.contains(&link) => {}
+        Some(JsonValue::Array(values)) => values.push(link),
         Some(value) => {
             let previous = std::mem::take(value);
-            *value = json!([previous, {"@id": "#aruna-export-report"}]);
+            *value = json!([previous, link]);
         }
         None => {
-            root.insert(subject_key, json!({"@id": "#aruna-export-report"}));
+            root.insert(subject_key, link);
         }
     }
     let part_key = property_key(
@@ -664,10 +673,20 @@ pub(super) fn add_report(document: &mut JsonValue) -> Result<(), ExportFailure> 
     graph.push(JsonValue::Object(serde_json::Map::from_iter([
         ("@id".to_string(), json!("#aruna-export-report")),
         ("@type".to_string(), json!("http://schema.org/CreativeWork")),
-        (name_key, json!("Aruna RO-Crate export completeness report")),
+        (name_key, json!(REPORT_NAME)),
         (about_key, json!({"@id": root_id})),
     ])));
     Ok(())
+}
+
+/// Whether an entity describes the report of an earlier export, as an import keeps it.
+fn own_report(entity: &JsonValue, keywords: &JsonLdKeywords) -> bool {
+    let name = ["name", "schema:name", SCHEMA_NAME_IRI, NAME_HTTPS_IRI];
+    entity.as_object().is_some_and(|entity| {
+        (keywords.object_id(entity)).is_some_and(|(_, id)| id == "#aruna-export-report")
+            && (entity.iter())
+                .any(|(key, value)| keywords.expands_to(key, &name) && *value == REPORT_NAME)
+    })
 }
 
 fn report_root_id(graph: &[JsonValue], keywords: &JsonLdKeywords) -> Option<String> {
