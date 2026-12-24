@@ -18,6 +18,7 @@ use aruna_core::state_event::sync_target;
 use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::types::RoleId;
+use aruna_core::user::id::UserId;
 use commonstorage::backup::BackupError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
@@ -41,17 +42,30 @@ impl Differences {
         lists.iter().all(|list| list.is_empty())
     }
 
-    /// Compares one joined document with what each node holds of it.
+    /// Compares one joined document with what each node holds of it. The `result` also knows the
+    /// definitions of its roles, so it tells who is assigned in the end.
     pub(super) fn compare(
         &mut self,
         joined: &AdminDocumentState,
+        result: &AdminDocumentState,
         nodes: &[NodeStates],
         config: &RealmConfigDocument,
     ) -> Result<(), BackupError> {
         let target = sync_target(&joined.target);
         let document = document_name(joined);
         let key = reducer_state_key(&joined.target);
-        let values = joined.live_values();
+        // A last administrator stays assigned, although the values contradict each other.
+        let mut assigned = result.materialized_group_assignments();
+        assigned.extend(result.materialized_realm_assignments());
+        let is_assigned = |(role_id, user_id): (RoleId, UserId)| {
+            (assigned.get(&role_id)).is_some_and(|users| users.contains(&user_id))
+        };
+        let mut values = joined.live_values();
+        for (path, value) in &mut values {
+            if let Some(found) = assignment(path).filter(|found| is_assigned(*found)) {
+                *value = Some(found.1.to_string());
+            }
+        }
         let empty = AdminDocumentState::new(joined.target.clone());
         let mut refused: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
         let mut changed: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
@@ -68,7 +82,10 @@ impl Differences {
             });
             let events = events.map(|change| change.event_id).collect();
             let mut refusals = joined.refused_paths(held.unwrap_or(&empty), &events);
-            refusals.retain(|path| gives_right(path));
+            refusals.retain(|path| match assignment(path) {
+                Some(found) => is_assigned(found),
+                None => gives_right(path),
+            });
             for path in &refusals {
                 refused.entry(path.clone()).or_default().push(node.node_id);
             }
@@ -119,14 +136,14 @@ impl Differences {
         }
         self.others.extend(revoked);
         for (path, nodes) in refused {
-            let right = value_name(joined, &path);
+            let right = value_name(result, &path);
             let nodes = listed(&nodes);
             self.refused.push(format!(
                 "{document}: {right}. {nodes} had refused this until now"
             ));
         }
         for (path, nodes) in changed {
-            let name = value_name(joined, &path);
+            let name = value_name(result, &path);
             let stays = match values.get(&path).is_some_and(Option::is_some) {
                 true => "counts for all",
                 false => "goes for all",
@@ -232,12 +249,15 @@ fn target_name(target: &AdminDocumentTarget) -> String {
     }
 }
 
+fn assignment(path: &str) -> Option<(RoleId, UserId)> {
+    parse_group_assignment(path).or_else(|| parse_realm_assignment(path))
+}
+
 /// Whether the value under `path` decides over what somebody may do.
 fn gives_right(path: &str) -> bool {
     let role = |path| parse_group_role(path).or_else(|| parse_realm_role(path));
-    let user = |path| parse_group_assignment(path).or_else(|| parse_realm_assignment(path));
     role(path).is_some()
-        || user(path).is_some()
+        || assignment(path).is_some()
         || path == GROUP_OWNER_PATH
         || parse_config_node(path).is_some()
 }
@@ -261,10 +281,14 @@ fn value_name(state: &AdminDocumentState, path: &str) -> String {
             false => format!("the role {role_id}{name}"),
         }
     };
-    if let Some((role_id, user_id)) =
-        parse_group_assignment(path).or_else(|| parse_realm_assignment(path))
-    {
+    if let Some((role_id, user_id)) = assignment(path) {
         return format!("user {user_id} in {}", role(role_id));
+    }
+    if let Some(owner) = state
+        .materialized_group_owner()
+        .filter(|_| path == GROUP_OWNER_PATH)
+    {
+        return format!("user {owner} as its owner");
     }
     if let Some(role_id) = parse_group_role(path).or_else(|| parse_realm_role(path)) {
         return role(role_id);

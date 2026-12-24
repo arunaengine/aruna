@@ -22,6 +22,7 @@ use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, Role};
 use aruna_core::structs::identity::features::{Feature, FeatureMode};
 use aruna_core::structs::identity::node_state::PersistedNodeIdentity;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::structs::identity::user::User;
 use aruna_core::types::Key;
 use aruna_core::user::id::UserId;
 use commonstorage::backup::BackupError;
@@ -185,6 +186,13 @@ impl Decision {
                     "{document}: two changes gave `{path}` side by side, and the later one counts"
                 ));
             }
+            // The old release let such an account stay active, on every node alike.
+            if state.contradicted_status().is_some() {
+                let document = document_name(state);
+                differences.added.push(format!(
+                    "{document}: changes of its status contradict each other, so it is switched off"
+                ));
+            }
         }
         let config = states.iter().find_map(whole_config);
         let config =
@@ -196,10 +204,17 @@ impl Decision {
                 "the joined settings of the realm hold an unfinished change of the placement";
             return Err(refused(reason.to_string()));
         }
+        let off = states.iter().filter_map(|state| match state.target {
+            AdminDocumentTarget::User { user_id } => Some(state.whole_user(user_id)),
+            _ => None,
+        });
+        let off = off.filter(User::is_deactivated).map(|user| user.user_id);
+        let off: BTreeSet<UserId> = off.collect();
         for state in &mut states {
-            differences.compare(state, nodes, &config)?;
+            let joined = state.clone();
             complete(state, nodes, decider, &mut differences.added)?;
-            check_administrators(state, nodes)?;
+            differences.compare(&joined, state, nodes, &config)?;
+            check_administrators(state, nodes, &off)?;
         }
         differences.find_lost(&states, nodes);
         Ok(Self {
@@ -306,16 +321,18 @@ fn new_event() -> NewEvent {
     }
 }
 
-/// Refuses a document that nobody could administer any more. Each node kept an administrator, but
-/// the old release did not note whom a removal took, so none of them can stay by the joining.
+/// Refuses a document that nobody could administer any more, where accounts that are `off` do not
+/// count. Each node kept an administrator, but the old release did not note whom a removal took, so
+/// none of them can stay by the joining.
 fn check_administrators(
     joined: &AdminDocumentState,
     nodes: &[NodeStates],
+    off: &BTreeSet<UserId>,
 ) -> Result<(), BackupError> {
     let administered = |state: &AdminDocumentState| {
         let mut assigned = state.materialized_group_assignments();
         assigned.extend(state.materialized_realm_assignments());
-        let mut roles = assigned.iter().filter(|(_, users)| !users.is_empty());
+        let mut roles = assigned.iter().filter(|(_, users)| !users.is_subset(off));
         roles.any(|(role_id, _)| joined.administrator_role(*role_id, None))
     };
     let mut held = nodes.iter().flat_map(|node| &node.states);
@@ -324,7 +341,8 @@ fn check_administrators(
         && held.any(|state| state.target == joined.target && administered(state));
     match lost {
         true => Err(refused(format!(
-            "{} would have no administrator any more, since the nodes removed different ones",
+            "{} would have no administrator with an active account any more, since the nodes \
+             removed or switched off different ones",
             document_name(joined)
         ))),
         false => Ok(()),

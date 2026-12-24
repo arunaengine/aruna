@@ -11,12 +11,13 @@ use aruna_core::state_event::verify_state;
 use aruna_core::structs::identity::features::resolve;
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::{
-    MetadataReplicationConfig, RealmDiscoveryConfig, RealmNodeKind,
+    MetadataReplicationConfig, RealmAuthorizationDocument, RealmDiscoveryConfig, RealmNodeKind,
 };
 use aruna_core::structs::placement::record::{
     AffinityEffect, AffinityRule, LabelMatch, PlacementStrategy,
 };
 use aruna_core::structs::placement::transition::{BucketPlan, TransitionLimits, TransitionPlan};
+use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
 
 /// The nodes of a packed realm after their export; the first one decides.
 fn packed_realm(numbers: [u8; 3]) -> ([(OldFolder, PathBuf); 3], DecideRequest) {
@@ -359,6 +360,139 @@ fn keeps_an_administrator() {
     assert!(error.contains("would have no administrator"), "{error}");
     let nodes = [removing(1, 1), removing(2, 1)];
     Decision::new(&nodes, node(1)).unwrap();
+
+    // One of them gets the role again beside the removal by the other node. The user stays the last
+    // administrator, and the list says so.
+    let mut again = removing(1, 2);
+    let user_id = user(1);
+    let add = AdminDocumentOperation::GroupAssignmentAdded { role_id, user_id };
+    change(&mut again.states[1], 1, add);
+    let kept = |path: &String, _: &mut _| !path.starts_with("replaced/");
+    again.states[1].user_subject_ids.retain(kept);
+    let decision = Decision::new(&[again, removing(2, 1)], node(1)).unwrap();
+    let mut groups = decision.states.iter();
+    let (_, roles) = groups
+        .find_map(|state| state.whole_group(group()).ok())
+        .unwrap();
+    assert!(roles.roles[&role_id].assigned_users.contains(&user_id));
+    let list = decision.differences.to_string();
+    let stays = format!("user {user_id} in the administrator role {role_id} (\"admin\") counts");
+    assert!(list.contains(&stays), "{list}");
+}
+
+// A refused member of the first list really gets the role. Here two changes contradict each other,
+// and another administrator is left, so nobody gets it.
+#[test]
+fn tells_counting_refusals() {
+    let (mut before, role) = members();
+    let role_id = role.role_id;
+    let add = |user_id| AdminDocumentOperation::GroupAssignmentAdded { role_id, user_id };
+    change(&mut before, 1, add(user(1)));
+    let (mut granted, mut removed) = (before.clone(), before.clone());
+    let user_id = user(7);
+    change(&mut granted, 1, add(user_id));
+    let remove = AdminDocumentOperation::GroupAssignmentRemoved { role_id, user_id };
+    change(&mut removed, 2, remove);
+    removed.clock.merge(&granted.clock);
+    let nodes = [
+        holding(1, vec![settings(), granted]),
+        holding(2, vec![settings(), removed]),
+    ];
+    let decision = Decision::new(&nodes, node(1)).unwrap();
+    assert!(
+        decision.differences.refused.is_empty(),
+        "{}",
+        decision.differences
+    );
+}
+
+fn switched(user_id: UserId, seed: u8, value: Option<&str>) -> AdminDocumentState {
+    let mut state = AdminDocumentState::new(AdminDocumentTarget::User { user_id });
+    let key = DEACTIVATED_ATTRIBUTE.to_string();
+    let op = match value.map(str::to_string) {
+        Some(value) => AdminDocumentOperation::UserAttributeSet { key, value },
+        None => AdminDocumentOperation::UserAttributeRemoved { key },
+    };
+    change(&mut state, seed, op);
+    state
+}
+
+// The old release showed such an account as active on every node, so nothing differs between them.
+#[test]
+fn lists_disabled_account() {
+    let user_id = user(7);
+    let states = [
+        switched(user_id, 1, Some("true")),
+        switched(user_id, 2, None),
+    ];
+    let old = AdminDocumentState::joined(&states).unwrap();
+    let nodes = [1, 2].map(|seed| holding(seed, vec![settings(), old.clone()]));
+    let decision = Decision::new(&nodes, node(1)).unwrap();
+    let list = decision.differences.to_string();
+    assert!(
+        list.contains(&format!("user {user_id}: changes of its status")),
+        "{list}"
+    );
+}
+
+// One node hands the realm over to an account that another node switches off meanwhile.
+#[test]
+fn keeps_active_administrator() {
+    let roles = RealmAuthorizationDocument::default_realm_doc(REALM).roles;
+    let role = roles.into_values().next().unwrap();
+    let role_id = role.role_id;
+    let target = AdminDocumentTarget::Realm { realm_id: REALM };
+    let mut before = AdminDocumentState::new(target);
+    let role = AdminRoleDefinition::from(&role);
+    change(
+        &mut before,
+        1,
+        AdminDocumentOperation::RealmRoleCreated { role },
+    );
+    let add = |user_id| AdminDocumentOperation::RealmAssignmentAdded { role_id, user_id };
+    change(&mut before, 1, add(user(1)));
+    let mut given = before.clone();
+    change(&mut given, 1, add(user(2)));
+    let user_id = user(1);
+    let remove = AdminDocumentOperation::RealmAssignmentRemoved { role_id, user_id };
+    change(&mut given, 1, remove);
+    let off = switched(user(2), 2, Some("true"));
+    let nodes = |before: &AdminDocumentState| {
+        let other = vec![settings(), before.clone(), off.clone()];
+        [
+            holding(1, vec![settings(), given.clone()]),
+            holding(2, other),
+        ]
+    };
+    let error = Decision::new(&nodes(&before), node(1))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("no administrator with an active account"),
+        "{error}"
+    );
+    // Where all nodes agree on such an administrator, the decision changes nothing.
+    Decision::new(&nodes(&given), node(1)).unwrap();
+}
+
+// Two nodes gave a group different owners. The list names the one that counts.
+#[test]
+fn names_new_owner() {
+    let nodes = [1, 2].map(|seed| {
+        let mut state = AdminDocumentState::new(AdminDocumentTarget::Group { group_id: group() });
+        let created = AdminDocumentOperation::GroupCreated {
+            realm_id: REALM,
+            display_name: "readers".to_string(),
+            owner: user(seed),
+        };
+        change(&mut state, seed, created);
+        holding(seed, vec![settings(), state])
+    });
+    let decision = Decision::new(&nodes, node(1)).unwrap();
+    let list = decision.differences.to_string();
+    let named = format!("user {} as its owner counts for all", user(2));
+    assert!(list.contains(&named), "{list}");
 }
 
 // The list names a role without its permissions, so the code also covers the files.
