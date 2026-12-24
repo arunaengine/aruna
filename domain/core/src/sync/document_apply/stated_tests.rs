@@ -269,6 +269,13 @@ fn decision_marks_buckets() {
             > 0
     };
     assert!(!marks(&rows, &states), "all documents are new here");
+    // A group that comes back alone later may have lost readers in between.
+    let returned = run(plan(states[0].clone()), &rows).writes;
+    assert!(
+        returned
+            .iter()
+            .any(|(space, _, _)| *space == ABE_DUE_KEYSPACE)
+    );
     for state in &states {
         for (space, key, value) in run(plan(state.clone()), &Stored::new()).writes {
             rows.insert((space, key), value);

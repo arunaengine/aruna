@@ -16,9 +16,9 @@ use crate::document::DocumentTarget;
 use crate::errors::ConversionError;
 use crate::federation::Signed;
 use crate::keyspaces::{
-    AUTH_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_STATE_KEYSPACE, FEDERATION_KEYSPACE,
-    GROUP_KEYSPACE, OWNER_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE,
-    SUBJECT_INDEX_KEYSPACE, USER_KEYSPACE,
+    ABE_DUE_KEYSPACE, AUTH_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
+    FEDERATION_KEYSPACE, GROUP_KEYSPACE, OWNER_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE, USER_KEYSPACE,
 };
 use crate::link::alias_claims_key;
 use crate::reducer::revocation::revoked_token_entry;
@@ -87,6 +87,8 @@ impl RowPlan for StatePlan {
                 writes.push(row(&target, encode(postcard::to_allocvec(&group))?));
                 writes.push((OWNER_INDEX_KEYSPACE, owner, ByteView::from(Vec::new())));
                 writes.push(row(&self.target, encode(postcard::to_allocvec(&roles))?));
+                // A group that comes back may have lost readers while this node did not hold it.
+                writes.extend(due_buckets(rows, Some(group.group_id))?);
             }
             StatedDocument::DeletedGroup(record) => {
                 (deletes, writes) = group_deletion_entries(&record, &state).map_err(invalid)?;
@@ -171,7 +173,11 @@ impl RowPlan for DecidedPlan {
                 signed: signed.clone(),
                 realm_id: self.realm_id,
             };
-            let planned = plan.plan(rows)?;
+            let mut planned = plan.plan(rows)?;
+            // The old documents tell below which buckets are due.
+            planned
+                .writes
+                .retain(|(space, _, _)| *space != ABE_DUE_KEYSPACE);
             match planned.output {
                 Ok(true) => rows.stage(planned.deletes, planned.writes),
                 Ok(false) => {
