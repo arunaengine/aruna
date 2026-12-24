@@ -6,9 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::distribution::validate_distribution_authority;
-use super::reads::{
-    group_authorization, realm_authorization, realm_config, reducer_state, shared_config,
-};
+use super::reads::{group_authorization, realm_authorization, reducer_state, shared_config};
 use super::{ApplyError, Step, invalid};
 use crate::admin_checks::{
     AdminOperationFamily, family_matches_targets, foreign_actor_allowed, has_write_permission,
@@ -21,6 +19,7 @@ use crate::admin_documents::{
 use crate::config_authority::{AdminEventValidation, known_node_kind, validate_config_authority};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::DocumentTarget;
+use crate::id::NodeId;
 use crate::keyspaces::{ADMIN_WAITING_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE};
 use crate::operation::TransactionMode;
 use crate::reducer::AdminDocumentState;
@@ -31,7 +30,7 @@ use crate::structs::identity::group::Group;
 use crate::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use crate::structs::identity::user::User;
 use crate::structs::placement::record::PlacementRef;
-use crate::types::{Key, RoleId};
+use crate::types::{GroupId, Key, RoleId};
 use crate::user::validation::{MERGED_INTO_ATTRIBUTE, MERGED_PREFIX};
 
 /// The realm config, its reducer state and that of the realm roles, read once for a batch of admin
@@ -224,10 +223,13 @@ fn realm_author_allowed(
     handed || has_write_permission(author, &path, roles.iter())
 }
 
+/// Decides a change of a user by what its author had seen of the realm, and of the group that owns
+/// a service account.
 pub fn validate_user_authority(
     rows: &mut PlanRows,
     event: &AdminDocumentEvent,
     previous_state: Option<&AdminDocumentState>,
+    realm: &ConfigSnapshot,
 ) -> Step<AdminEventValidation> {
     let AdminDocumentTarget::User { user_id } = event.target else {
         return Ok(AdminEventValidation::Rejected(
@@ -235,42 +237,14 @@ pub fn validate_user_authority(
         ));
     };
     let realm_id = user_id.realm_id;
-    let Some(config) = realm_config(rows, realm_id)? else {
-        return Ok(AdminEventValidation::Deferred {
-            dependency: Some(DocumentSyncDependency::RealmConfig(realm_id)),
-            reason: "current realm config is unavailable".to_string(),
-        });
-    };
-    if config.realm_id != realm_id {
+    let known = event.known_clocks.clone().unwrap_or_default();
+    let kind = realm.origin_kind(event, &known);
+    let Some(origin_kind) = kind.filter(RealmNodeKind::is_sync_eligible) else {
         return Ok(AdminEventValidation::Rejected(
-            "stored realm config has the wrong realm".to_string(),
-        ));
-    }
-    let Some(origin_kind) = config
-        .node_kind(&event.origin_node_id)
-        .filter(|kind| kind.is_sync_eligible())
-    else {
-        return Ok(AdminEventValidation::Rejected(
-            "user admin event origin is not a publisher-capable realm node".to_string(),
+            "user admin event origin was no publisher-capable realm node".to_string(),
         ));
     };
-
-    let current_user = rows
-        .read(
-            DocumentTarget::User { user_id }.storage_keyspace(),
-            DocumentTarget::User { user_id }.storage_key(),
-        )?
-        .map(|bytes| User::from_bytes(&bytes))
-        .transpose()
-        .map_err(invalid)?;
-    if current_user
-        .as_ref()
-        .is_some_and(|user| user.user_id != user_id)
-    {
-        return Ok(AdminEventValidation::Rejected(
-            "stored user identity does not match the event".to_string(),
-        ));
-    }
+    let management = origin_kind == RealmNodeKind::Management;
 
     // Merge pointers move logins between accounts, so only a management node's merge sets them,
     // never a self-service or other attribute change.
@@ -281,76 +255,76 @@ pub fn validate_user_authority(
         }
         _ => false,
     };
-    if merge_key && !matches!(origin_kind, RealmNodeKind::Management) {
+    if merge_key && !management {
         return Ok(AdminEventValidation::Rejected(
             "merge attributes come only from a management node's merge".to_string(),
         ));
     }
-    let self_service = event.actor.user_id == user_id;
+    if event.actor.user_id == user_id {
+        return Ok(AdminEventValidation::Accepted);
+    }
     // Only the account owner links a login; the owner or a realm administrator unlinks it.
     let alias = matches!(
         event.op,
         AdminDocumentOperation::UserAliasAdded { .. }
             | AdminDocumentOperation::UserAliasRemoved { .. }
     );
-    let management_bootstrap = !alias
+    let alone = |origin: &NodeId| *origin == event.origin_node_id;
+    let bootstrap = !alias
         && event.actor.user_id.is_nil_in(realm_id)
-        && matches!(origin_kind, RealmNodeKind::Management)
+        && management
         && event.origin_seq <= 2
-        && previous_state.is_none_or(|state| {
-            state
-                .clock
-                .origins
-                .keys()
-                .all(|origin| *origin == event.origin_node_id)
-        });
-    let realm_admin = if self_service
-        || management_bootstrap
-        || matches!(event.op, AdminDocumentOperation::UserAliasAdded { .. })
-    {
-        false
-    } else {
-        let Some(auth) = realm_authorization(rows, realm_id)? else {
-            return Ok(AdminEventValidation::Deferred {
-                dependency: Some(DocumentSyncDependency::RealmAuthorization(realm_id)),
-                reason: "realm authorization state is unavailable".to_string(),
-            });
-        };
-        if auth.realm_id != realm_id {
-            return Ok(AdminEventValidation::Rejected(
-                "stored realm authorization has the wrong realm".to_string(),
-            ));
-        }
-        has_write_permission(
-            event.actor.user_id,
-            &format!("/{realm_id}/admin/u/{user_id}"),
-            auth.roles.values(),
-        )
-    };
-    let group_admin = if self_service || management_bootstrap || realm_admin || alias {
-        false
-    } else if let Some(group_id) = service_owner(event, previous_state, current_user.as_ref()) {
-        let Some(auth) = group_authorization(rows, group_id)? else {
-            return Ok(AdminEventValidation::Deferred {
-                dependency: Some(DocumentSyncDependency::GroupAuthorization(group_id)),
-                reason: "group authorization state is unavailable".to_string(),
-            });
-        };
-        has_write_permission(
-            event.actor.user_id,
-            &format!("/{realm_id}/g/{group_id}/admin"),
-            auth.roles.values(),
-        )
-    } else {
-        false
-    };
-    if !self_service && !management_bootstrap && !realm_admin && !group_admin {
-        return Ok(AdminEventValidation::Rejected(
-            "actor lacks current user write authority".to_string(),
-        ));
+        && event.observed.origins.keys().all(alone);
+    if bootstrap {
+        return Ok(AdminEventValidation::Accepted);
     }
+    if !matches!(event.op, AdminDocumentOperation::UserAliasAdded { .. }) {
+        let path = format!("/{realm_id}/admin/u/{user_id}");
+        let roles = realm.author_roles(event, &known);
+        if has_write_permission(event.actor.user_id, &path, roles.iter()) {
+            return Ok(AdminEventValidation::Accepted);
+        }
+    }
+    if !alias {
+        let target = DocumentTarget::User { user_id };
+        let current_user = rows
+            .read(target.storage_keyspace(), target.storage_key())?
+            .map(|bytes| User::from_bytes(&bytes))
+            .transpose()
+            .map_err(invalid)?;
+        if let Some(group_id) = service_owner(event, previous_state, current_user.as_ref()) {
+            return group_manager_allowed(rows, event, (realm_id, group_id), &known);
+        }
+    }
+    Ok(AdminEventValidation::Rejected(
+        "actor lacked user write authority".to_string(),
+    ))
+}
 
-    Ok(AdminEventValidation::Accepted)
+/// Whether the author administered the group of a service account in what they had seen of it. Only
+/// this verdict needs the group, so only here an event waits for it.
+fn group_manager_allowed(
+    rows: &mut PlanRows,
+    event: &AdminDocumentEvent,
+    (realm_id, group_id): (RealmId, GroupId),
+    known: &KnownClocks,
+) -> Step<AdminEventValidation> {
+    let named = known.group.as_ref().filter(|(named, _)| *named == group_id);
+    let clock = named.map(|(_, clock)| clock.clone()).unwrap_or_default();
+    let target = AdminDocumentTarget::Group { group_id };
+    let state = reducer_state(rows, &target)?;
+    if !covered(state.as_ref(), &clock) {
+        return Ok(AdminEventValidation::Waiting);
+    }
+    let stored = group_authorization(rows, group_id)?.map(|auth| auth.roles);
+    let state = state.unwrap_or_else(|| AdminDocumentState::new(target));
+    let author = event.actor.user_id;
+    let roles = state.roles_known(author, &stored.unwrap_or_default(), &clock);
+    let path = format!("/{realm_id}/g/{group_id}/admin");
+    Ok(match has_write_permission(author, &path, roles.iter()) {
+        true => AdminEventValidation::Accepted,
+        false => AdminEventValidation::Rejected("actor lacked user write authority".to_string()),
+    })
 }
 
 /// Decides a change of a group by what its author had seen of the group and of the realm.
@@ -654,7 +628,7 @@ pub fn validate_admin_event(
                     AdminOperationFamily::Group => {
                         validate_group_authority(rows, event, state, &realm)?
                     }
-                    _ => validate_user_authority(rows, event, state)?,
+                    _ => validate_user_authority(rows, event, state, &realm)?,
                 }
             };
             if !matches!(authorized, AdminEventValidation::Accepted) {

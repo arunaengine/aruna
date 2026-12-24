@@ -272,7 +272,7 @@ impl RowPlan for CheckPlan {
         let state = state.as_ref();
         let validation = match self {
             Self::Group(..) => validate_group_authority(rows, event, state, &realm)?,
-            Self::User(..) => validate_user_authority(rows, event, state)?,
+            Self::User(..) => validate_user_authority(rows, event, state, &realm)?,
         };
         Ok(Planned::output(validation))
     }

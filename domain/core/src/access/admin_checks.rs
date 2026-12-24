@@ -551,19 +551,22 @@ pub fn origin_may_publish(config: &RealmConfigDocument, origin_node_id: &NodeId)
 }
 
 /// The group whose administrators may apply this event to a service account: the owner named by
-/// the event creating a new account, else the stored owner for name and status changes.
+/// the event creating a new account, else the owner its author had seen for name and status changes.
 pub fn service_owner(
     event: &AdminDocumentEvent,
     previous_state: Option<&AdminDocumentState>,
     current_user: Option<&User>,
 ) -> Option<GroupId> {
     let attributes = previous_state.map(AdminDocumentState::materialized_user_attributes);
-    let stored = current_user.and_then(User::service_group).or_else(|| {
-        attributes
-            .as_ref()
-            .and_then(|attributes| attributes.get(SERVICE_GROUP_ATTRIBUTE))
-            .and_then(|group| group.parse().ok())
-    });
+    let recorded = previous_state.map(|state| &state.user_attributes);
+    let stored = match recorded.and_then(|recorded| recorded.get(SERVICE_GROUP_ATTRIBUTE)) {
+        // The owner never changes, so an author who had seen it had seen the present one.
+        Some(owner) if event.observed.observes(&owner.dot) => {
+            owner.value.as_ref().and_then(|group| group.parse().ok())
+        }
+        Some(_) => None,
+        None => current_user.and_then(User::service_group),
+    };
     match &event.op {
         AdminDocumentOperation::UserAttributeSet { key, value }
             if key == SERVICE_GROUP_ATTRIBUTE =>
