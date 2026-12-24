@@ -105,7 +105,8 @@ fn rechecks_on_request() {
     }
 }
 
-// Entries that are not due do not end the walk: the next page is still read.
+// Entries that are not due do not end the walk: the next page is still read. They keep the drain
+// awake, since nothing else wakes it when their time comes.
 #[test]
 fn pages_past_future() {
     let mut drain = drain();
@@ -115,7 +116,7 @@ fn pages_past_future() {
     assert_eq!(drain.next, None);
     assert_eq!(
         drain.next(page(&[], None)),
-        Ok(Next::Done(DrainOutcome::Idle))
+        Ok(Next::Done(DrainOutcome::Deferred))
     );
 }
 

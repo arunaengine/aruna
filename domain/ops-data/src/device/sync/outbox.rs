@@ -707,9 +707,9 @@ mod tests {
     use ulid::Ulid;
 
     use super::{
-        EntryState, ForwardOutcome, ForwardUploadOperation, Operation, SettleUploadOperation,
-        StoreUploadOperation, SyncPullAck, SyncUpload, SyncedBytes, UploadState, base_entry,
-        drain_sync_outbox, folder_scope,
+        DrainOperation, EntryState, ForwardOutcome, ForwardUploadOperation, Operation,
+        SettleUploadOperation, StoreUploadOperation, SyncPullAck, SyncUpload, SyncedBytes,
+        UploadQueue, UploadState, base_entry, drain_sync_outbox, folder_scope,
     };
     use crate::device::publish_queue::DrainOutcome;
     use crate::device::sync::repository::requeued;
@@ -935,6 +935,35 @@ mod tests {
             );
             let attempts = stored(&context, entry).await.attempts();
             assert_eq!(attempts, entry.attempts() + 1);
+        }
+    }
+
+    // An upload that waits for its retry keeps the drain awake. One of a paused folder does so only
+    // until its time comes, so the drain rests while the pause lasts.
+    #[tokio::test]
+    async fn waits_for_retry() {
+        let (_tempdir, context) = context().await;
+        let paused = SyncedFolder {
+            state: FolderState::Paused,
+            ..folder(Ulid::generate())
+        };
+        store_folder(&context, &paused).await.unwrap();
+        let entry = SyncUpload {
+            state: UploadState::Pending {
+                due_at_ms: 50,
+                attempts: 1,
+                last_error: None,
+            },
+            ..upload(paused.folder_id)
+        };
+        assert!(write_rows(&context, vec![upload_entry(&entry).unwrap()], None).await);
+        for (now_ms, outcome) in [(10, DrainOutcome::Deferred), (50, DrainOutcome::Idle)] {
+            let queue = UploadQueue {
+                realm_id: RealmId::from_bytes([1u8; 32]),
+                node_id: node_id(),
+            };
+            let drain = DrainOperation::new(queue, now_ms, 1);
+            assert_eq!(drive(drain, &context).await, Ok(outcome));
         }
     }
 

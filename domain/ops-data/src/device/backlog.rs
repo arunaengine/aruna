@@ -68,6 +68,8 @@ pub struct DrainOperation<Q> {
     cursor: Option<Key>,
     next: Option<Key>,
     recheck: bool,
+    /// Whether an entry waits for its time, which nothing but this drain wakes.
+    waits: bool,
     forwarding: bool,
 }
 
@@ -82,6 +84,7 @@ impl<Q: DrainQueue> DrainOperation<Q> {
             cursor: None,
             next: None,
             recheck: false,
+            waits: false,
             forwarding: false,
         }
     }
@@ -104,9 +107,10 @@ impl<Q: DrainQueue> DrainOperation<Q> {
                 self.cursor = Some(next);
                 self.read_page()
             }
-            None => Ok(Next::Done(match self.recheck {
-                true => DrainOutcome::Recheck,
-                false => DrainOutcome::Idle,
+            None => Ok(Next::Done(match (self.recheck, self.waits) {
+                (true, _) => DrainOutcome::Recheck,
+                (false, true) => DrainOutcome::Deferred,
+                (false, false) => DrainOutcome::Idle,
             })),
         }
     }
@@ -120,11 +124,12 @@ impl<Q: DrainQueue> DrainOperation<Q> {
             }
         };
         self.next = next;
-        let members: Vec<Effect> = (rows.iter())
+        let (due, later): (Vec<_>, Vec<_>) = (rows.iter())
             .filter_map(|(_, value)| self.queue.entry(value))
-            .filter(|entry| entry.is_due(self.now_ms))
-            .map(|entry| self.queue.forward(entry))
-            .collect();
+            .partition(|entry| entry.is_due(self.now_ms));
+        self.waits |= later.iter().any(|entry| entry.due_at_ms().is_some());
+        let forward = |entry| self.queue.forward(entry);
+        let members: Vec<Effect> = due.into_iter().map(forward).collect();
         if members.is_empty() {
             return self.page_done();
         }
