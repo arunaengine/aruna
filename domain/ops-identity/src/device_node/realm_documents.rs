@@ -368,7 +368,7 @@ impl FetchDocumentsOperation {
     /// Installs the best copy found, or counts an attempt that found only older ones.
     fn asked_all(&mut self) -> Fetching {
         let selection = std::mem::take(&mut self.selection);
-        let plan = self.plan()?.clone();
+        let mut plan = self.plan()?.clone();
         let refused = !plan.peers.is_empty() && selection.membership_refusals == plan.peers.len();
         self.selection.membership_refusals = usize::from(refused);
         let accepted = match (selection.current, selection.behind) {
@@ -392,6 +392,9 @@ impl FetchDocumentsOperation {
             }
             (None, None) => return self.finish(false, refused),
         };
+        // The documents are those of the owner the fetched configuration names.
+        let kind = node_kind(&accepted.config, plan.node_id);
+        plan.owner = kind.and_then(|kind| kind.owner()).unwrap_or(plan.owner);
         self.step = FetchStep::Install;
         let install = InstallDocumentsOperation::new(plan, accepted, 0);
         Ok(Next::Call(IoCall::child(install)))

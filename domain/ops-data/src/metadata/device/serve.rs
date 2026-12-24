@@ -319,9 +319,17 @@ impl ReadDocumentsOperation {
         if !is_sync_eligible(&config, node_ids(self.ids)?.0) {
             return Err(SyncRefusal::Unavailable);
         }
+        // The copy a device asks with may still name the owner before an account merge, and this
+        // answer is how it learns the new one; it gets nothing but its present owner's documents.
+        let owner = (config.node_kind(&self.peer)).and_then(RealmNodeKind::owner);
+        let token = match (self.auth_token.take(), owner) {
+            (Some(AuthToken::Internal(auth)), Some(user_id)) => {
+                AuthToken::internal(AuthContext { user_id, ..auth })
+            }
+            (token, _) => token.ok_or(SyncRefusal::Unauthorized)?,
+        };
         self.config = Some(config);
         self.step = DocumentsStep::Peer;
-        let token = self.auth_token.take().ok_or(SyncRefusal::Unauthorized)?;
         Ok(Next::Call(IoCall::child(WritePeerOperation::new(
             self.peer, token,
         ))))
