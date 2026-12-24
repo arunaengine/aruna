@@ -654,7 +654,7 @@ impl<O: Operation> Operation for Interrupted<O> {
 }
 
 /// Stores a crate with this name as the graph of `record`.
-fn named_crate(record: &MetadataRegistryRecord, name: &str) -> MetadataEffect {
+pub(super) fn named_crate(record: &MetadataRegistryRecord, name: &str) -> MetadataEffect {
     let graph_iri = &record.graph_iri;
     let jsonld = format!(
         r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [

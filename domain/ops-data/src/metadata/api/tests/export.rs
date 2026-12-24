@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::list::summary_request;
+use super::query::named_crate;
 use super::*;
 use crate::metadata::api::export::ExportOperation;
 use crate::metadata::api::read_types::metadata_read_request;
 use crate::metadata::forward::routed::export::ExportWithinOperation;
 use crate::metadata::profile::validation::RevalidateOperation;
+use crate::metadata::raw_revision::{PrepareMergedOperation, PrepareRawOperation, RawStateCache};
 use crate::metadata::registry_cache::RegistryReadOperation;
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataBatchSource,
@@ -224,6 +226,67 @@ async fn judges_named_revision() {
     write_entry(&test, logged.expect("event entry encodes")).await;
     let later = drive(RevalidateOperation::new(None, record), &test.context).await;
     assert!(later.is_err(), "judged a later revision: {later:?}");
+}
+
+// A change that breaks its Profile leaves the last valid text beside it. Whoever that change let in
+// reads this text only if it was for everybody already.
+#[tokio::test]
+async fn kept_text_hidden() {
+    for open_before in [false, true] {
+        let test = metadata_test();
+        let mut row = public_record(Ulid::generate(), Ulid::generate());
+        row.public = open_before;
+        let written = |row: &MetadataRegistryRecord, name: &str| match named_crate(row, name) {
+            MetadataEffect::ApplyRoCrate { request } => request,
+            other => panic!("expected a crate, got {other:?}"),
+        };
+        let event = |row: &MetadataRegistryRecord, payload| MetadataEventRecord {
+            event_id: row.last_event_id,
+            record: row.clone(),
+            user_id: UserId::local(Ulid::generate(), TEST_REALM_ID),
+            node_id: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
+            payload,
+            occurred_at_ms: 1,
+        };
+        let payload = MetadataEventPayload::RoCrate {
+            jsonld: written(&row, "Before").jsonld,
+        };
+        seed_raw_document(&test, &row, payload.clone()).await;
+        let cache = RawStateCache::default();
+        let valid = PrepareRawOperation::new(event(&row, payload), cache.clone());
+        let valid = drive(valid, &test.context).await.expect("a raw state");
+        write_entry(&test, valid.state_write).await;
+
+        row.last_event_id = row.last_event_id.increment().expect("a later event");
+        row.updated_at_ms += 1;
+        row.public = true;
+        let request = written(&row, "After");
+        let payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+            jsonld: request.jsonld.clone(),
+        });
+        seed_raw_document(&test, &row, payload.clone()).await;
+        let opening = event(&row, payload);
+        let broken = (request.jsonld.clone(), 1);
+        let broken = PrepareMergedOperation::new(opening.clone(), broken, cache);
+        let broken = drive(broken, &test.context).await.expect("a raw state");
+        write_entry(&test, broken.state_write).await;
+        let graph = test.context.graph_handle.as_ref().expect("graph store");
+        graph.run(MetadataEffect::ApplyRoCrate { request }).await;
+        let mut status = MaterializationStatusRecord::pending(&opening, 1);
+        status.state = MaterializationState::Materialized;
+        let status = materialization_status_entry(&status).expect("status encodes");
+        write_entry(&test, status).await;
+
+        let shown = export_view(&test, row.document_id, RoCrateExportView::Raw).await;
+        let Ok(ExportMetadataResult::Raw { raw, .. }) = shown else {
+            panic!("expected the raw view, got {shown:?}");
+        };
+        let shows = |name| raw.revision.jsonld.contains(name);
+        assert_eq!(
+            (shows("Before"), shows("After")),
+            (open_before, !open_before)
+        );
+    }
 }
 
 #[tokio::test]

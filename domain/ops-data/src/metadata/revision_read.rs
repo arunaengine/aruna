@@ -6,8 +6,8 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{
-    DOCUMENT_LIFECYCLE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    RAW_REVISION_KEYSPACE,
+    DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::api::MetadataRawView;
 use aruna_core::metadata::{
@@ -16,7 +16,8 @@ use aruna_core::metadata::{
 };
 use aruna_core::operation::Operation;
 use aruna_core::storage_entries::{
-    document_lifecycle_key, graph_lifecycle_key, materialization_status_key, raw_revision_key,
+    document_lifecycle_key, event_log_key, graph_lifecycle_key, materialization_status_key,
+    raw_revision_key,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::{Key, TxnId, Value};
@@ -58,6 +59,8 @@ enum ViewStep {
     Document,
     Graph,
     Raw,
+    /// Reading the event of a valid text that was kept beside a later, invalid one.
+    Kept(MetadataRawRevision),
     Events,
 }
 
@@ -72,6 +75,8 @@ pub struct RawViewOperation {
     events: Option<RawEventsOperation>,
     /// The newest event the view shows.
     until: Option<Ulid>,
+    /// Whether the reader may only have come with the newest change.
+    open: bool,
     step: ViewStep,
     log_empty: bool,
 }
@@ -87,6 +92,7 @@ impl RawViewOperation {
             status: None,
             events: None,
             until: None,
+            open: false,
             step: ViewStep::Document,
             log_empty: false,
         }
@@ -150,7 +156,13 @@ impl RawViewOperation {
         if let Some(state) = decode::<RawRevisionState>(value)?
             && state.merged
         {
-            return self.done(state.revision);
+            return match state.revision {
+                Some(kept) if self.open && kept.merged.is_some() => {
+                    let key = event_log_key(self.document_id, kept.winning_event_id);
+                    self.read(ViewStep::Kept(kept), EVENT_LOG_KEYSPACE, key)
+                }
+                revision => self.done(revision),
+            };
         }
         let budget = RawLoadBudget::default();
         let mut events =
@@ -170,13 +182,7 @@ impl RawViewOperation {
             Next::Done(events) | Next::Then { output: events, .. } => {
                 self.events = None;
                 self.log_empty = events.is_empty();
-                // A row can come before its event, and an earlier text may be for fewer readers.
-                if let (Some(until), Some(last)) = (self.until, events.last())
-                    && last.event_id != until
-                {
-                    let message = "the newest change of the document is not here yet";
-                    return Err(MetadataError::LocalUnavailable(message.to_string()).into());
-                }
+                named_last(&events, self.until)?;
                 let revision = resolve_raw_revision(&events)?;
                 self.done(revision)
             }
@@ -205,7 +211,15 @@ impl Operation for RawViewOperation {
             return self.events_turn(turn);
         }
         let value = result.value()?;
-        match self.step {
+        match std::mem::replace(&mut self.step, ViewStep::Raw) {
+            ViewStep::Kept(kept) => {
+                let event = decode::<MetadataEventRecord>(value)?;
+                self.done(
+                    event
+                        .is_some_and(|event| event.record.public)
+                        .then_some(kept),
+                )
+            }
             ViewStep::Status => {
                 self.status = decode(value)?;
                 self.read_document()
@@ -214,6 +228,18 @@ impl Operation for RawViewOperation {
             ViewStep::Graph => self.graph_read(value),
             _ => self.raw_read(value),
         }
+    }
+}
+
+/// Fails while the event `until` names is not logged here. A row can come before its event, and an
+/// earlier text may be for fewer readers.
+fn named_last(events: &[MetadataEventRecord], until: Option<Ulid>) -> Result<(), MetadataError> {
+    match (until, events.last()) {
+        (Some(until), Some(last)) if last.event_id != until => {
+            let message = "the newest change of the document is not here yet";
+            Err(MetadataError::LocalUnavailable(message.to_string()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -236,6 +262,7 @@ impl RawDisplayOperation {
     pub fn of_record(record: &MetadataRegistryRecord) -> Self {
         let mut display = Self::new(record.document_id);
         display.view.until = Some(record.last_event_id);
+        display.view.open = record.public;
         display
     }
 
