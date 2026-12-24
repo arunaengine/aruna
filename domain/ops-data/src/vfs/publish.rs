@@ -842,6 +842,8 @@ pub struct VfsCloseOperation {
     keep_delete: bool,
     /// The open never wrote, so a refusal of its rights says nothing about the staged bytes.
     reader: bool,
+    /// This close has sealed all its edits, so newer ones belong to a writer that came later.
+    sealed: bool,
     /// The definitive final delete refusal the close reports after clearing the disposition.
     failure: Option<VfsError>,
     /// The disposition owner's live mount binding, checked before its host.
@@ -939,6 +941,7 @@ impl VfsCloseOperation {
             keep_dirty: false,
             keep_delete: false,
             reader: false,
+            sealed: false,
             failure: None,
             owner_binding: None,
             checkpoint: None,
@@ -1355,7 +1358,12 @@ impl VfsCloseOperation {
         };
         let kept = rows.next().flatten();
         let reason = self.reason.unwrap_or(DetachReason::LostLife);
-        if let Some(stage) = record_of::<NfsStageRecord>(live.as_ref())? {
+        let live = record_of::<NfsStageRecord>(live.as_ref())?;
+        if self.sealed {
+            self.input.stage = live.or(self.input.stage.take());
+            return self.check_seal();
+        }
+        if let Some(stage) = live {
             self.input.stage = Some(stage);
             self.failure = None;
             return self.retain(reason);
@@ -1431,15 +1439,17 @@ impl VfsCloseOperation {
                 | VfsError::Quarantined
                 | VfsError::ReadOnly
                 | VfsError::VaultLocked,
-            ) => {
-                let summary = self.summary.as_ref().ok_or(VfsError::Conflict)?;
-                let (scope, instance_id) = (self.input.scope.clone(), summary.instance_id);
-                let lookup = VfsEffect::LookupById { scope, instance_id };
-                self.call(CloseStep::CheckSeal, vfs_call(lookup))
-            }
+            ) => self.check_seal(),
             // A transient failure keeps the operation and the last stable bytes.
             Err(error) => Err(error),
         }
+    }
+
+    fn check_seal(&mut self) -> CloseTurn {
+        let summary = self.summary.as_ref().ok_or(VfsError::Conflict)?;
+        let (scope, instance_id) = (self.input.scope.clone(), summary.instance_id);
+        let lookup = VfsEffect::LookupById { scope, instance_id };
+        self.call(CloseStep::CheckSeal, vfs_call(lookup))
     }
 
     /// Recovery keeps only the checkpoint, so edits made after it are sealed into it first.
@@ -1453,9 +1463,9 @@ impl VfsCloseOperation {
         if matches!(seal_state(&found, &stage), Seal::Current(_)) {
             return self.retain(DetachReason::LostLife);
         }
-        // A writer that joined meanwhile settles the file with its own close.
-        if found.writer_count > 0 {
-            return Err(VfsError::Conflict);
+        // The live row holds all edits of this close; the later writer's close settles the file.
+        if std::mem::replace(&mut self.sealed, true) {
+            return Ok(Next::Done(CloseOutcome::Retained(stage.stage_id)));
         }
         let commit = VfsCommitOperation::new(CommitInput {
             context: self.input.context.clone(),

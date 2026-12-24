@@ -361,8 +361,7 @@ fn refused_reader_keeps() {
 
 #[test]
 fn stale_checkpoint_seals() {
-    // A lasting refusal keeps a checkpoint with every edit as it is, seals later edits first and
-    // leaves a file that another writer joined to the close of that writer.
+    // A lasting refusal keeps a checkpoint with every edit as it is and seals later edits first.
     let current = InstanceSummary {
         stage_id: Some(id(12)),
         generation: 2,
@@ -385,33 +384,82 @@ fn stale_checkpoint_seals() {
         ..edited.clone()
     };
     let cases = [
-        (current, Some(CloseStep::Stage)),
-        (edited, Some(CloseStep::Seal)),
-        (ahead, Some(CloseStep::Seal)),
-        (joined, None),
+        (current, CloseStep::Stage),
+        (edited, CloseStep::Seal),
+        (ahead, CloseStep::Seal),
+        (joined, CloseStep::Seal),
     ];
     for (found, step) in cases {
-        let input = CloseInput {
-            context: context(),
-            scope: scope(),
-            open_id: id(22),
-            publish: Some((publish_input(), prepared("p/a"))),
-            stage: Some(stage()),
+        let (operation, turn) = refused_close(found);
+        assert_eq!((turn.is_ok(), operation.step), (true, step));
+    }
+}
+
+/// Runs the last close of a writer whose publication was refused with a conflict, up to the
+/// answer to its look at the instance, which is `found`.
+fn refused_close(found: InstanceSummary) -> (VfsCloseOperation, CloseTurn) {
+    let input = CloseInput {
+        context: context(),
+        scope: scope(),
+        open_id: id(22),
+        publish: Some((publish_input(), prepared("p/a"))),
+        stage: Some(stage()),
+    };
+    let mut operation = VfsCloseOperation::new(input);
+    operation.first().unwrap();
+    let last = CloseSummary {
+        remaining_opens: 0,
+        ..summary(0)
+    };
+    operation.next(vfs(VfsEvent::Closed(last))).unwrap();
+    let refused = Err::<Published, _>(VfsError::Conflict);
+    let refused = IoResult::Child(ChildOutcome::new(refused));
+    operation.next(refused).unwrap();
+    let turn = operation.next(vfs(VfsEvent::Instance(Some(found))));
+    (operation, turn)
+}
+
+#[test]
+fn later_writer_settles() {
+    // A close that sealed its edits looks at the file once more: a writer that came during the
+    // seal keeps the file with all it wrote, and only a file nobody changed since is retained.
+    let edited = InstanceSummary {
+        stage_id: Some(id(12)),
+        generation: 2,
+        edit_generation: 4,
+        sealed_edit: Some(3),
+        writer_count: 0,
+        ..instance()
+    };
+    let sealed = InstanceSummary {
+        generation: 3,
+        sealed_edit: Some(4),
+        ..edited.clone()
+    };
+    let joined = InstanceSummary {
+        writer_count: 1,
+        ..sealed.clone()
+    };
+    let written = InstanceSummary {
+        edit_generation: 5,
+        ..sealed.clone()
+    };
+    for (found, retains) in [(sealed, true), (joined, false), (written, false)] {
+        let (mut operation, turn) = refused_close(edited.clone());
+        assert!(turn.is_ok());
+        let turn = operation.next(child([0_u8; 8]));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
+        let newer = NfsStageRecord {
+            generation: 3,
+            ..stage()
         };
-        let mut operation = VfsCloseOperation::new(input);
-        operation.first().unwrap();
-        let last = CloseSummary {
-            remaining_opens: 0,
-            ..summary(0)
-        };
-        operation.next(vfs(VfsEvent::Closed(last))).unwrap();
-        let refused = Err::<Published, _>(VfsError::Conflict);
-        let refused = IoResult::Child(ChildOutcome::new(refused));
-        operation.next(refused).unwrap();
+        let row = Value::from(newer.to_bytes().unwrap());
+        let turn = operation.next(IoResult::Values(vec![Some(row), None]));
+        assert!(matches!(asked(&turn), VfsEffect::LookupById { .. }));
         let turn = operation.next(vfs(VfsEvent::Instance(Some(found))));
-        match step {
-            Some(step) => assert_eq!((turn.is_ok(), operation.step), (true, step)),
-            None => assert_eq!(turn, Err(VfsError::Conflict)),
+        match retains {
+            true => assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_))))),
+            false => assert_eq!(turn, Ok(Next::Done(CloseOutcome::Retained(id(12))))),
         }
     }
 }
