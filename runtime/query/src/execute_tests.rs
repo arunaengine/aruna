@@ -508,3 +508,308 @@ async fn partial_reads_fail() {
         "{answer:?}"
     );
 }
+
+/// Splits files of any size into parts, as the engine splits those from 10 MiB on.
+fn split_files(worker: &Worker<'_>) {
+    let state = worker.context.state_ref();
+    let mut state = state.write();
+    let options = state.config_mut().options_mut();
+    options.execution.target_partitions = 4;
+    options.optimizer.repartition_file_min_size = 0;
+}
+
+/// Stores `files` as they are named and binds them to `alias` as one table of `format`.
+async fn text_table(
+    worker: &Worker<'_>,
+    alias: &str,
+    format: FileFormat,
+    files: &[(&str, &str)],
+) -> InputTable {
+    let store = worker.store("data").unwrap();
+    for (key, text) in files {
+        let path = Path::parse(key).unwrap();
+        store.put(&path, text.to_string().into()).await.unwrap();
+    }
+    InputTable {
+        alias: alias.to_string(),
+        files: (files.iter())
+            .map(|(key, _)| input(key, format, FileCompression::None))
+            .collect(),
+        iceberg: None,
+    }
+}
+
+/// The JSON rows of `text` as the node reads them, after the names of the columns.
+async fn json_rows(
+    worker: &Worker<'_>,
+    text: &str,
+    tables: Vec<InputTable>,
+) -> (Vec<String>, serde_json::Value) {
+    let answer = run(worker, &sql(text, tables, 1 << 20, None)).await;
+    let Ok(QueryOutput::Rows { columns, data, .. }) = answer else {
+        panic!("expected rows, got {answer:?}")
+    };
+    let names = columns.into_iter().map(|column| column.name).collect();
+    (names, serde_json::from_slice(&data).unwrap())
+}
+
+const SPECIAL_KEY: &str = "runs/Übersicht [50%~#1].parquet";
+
+#[tokio::test]
+async fn reads_special_keys() {
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let rows = [batch(vec![1, 2])];
+    let file = encode_all(&rows[0].schema(), &rows, ResultFormat::Parquet).unwrap();
+    let store = worker.store("data").unwrap();
+    let path = Path::parse(SPECIAL_KEY).unwrap();
+    store.put(&path, file.into()).await.unwrap();
+    let task = QueryTask::Inspect {
+        file: input(SPECIAL_KEY, FileFormat::Parquet, FileCompression::None),
+        offset: 1,
+        rows: 1,
+    };
+
+    let answer = run(&worker, &task).await;
+
+    let Ok(QueryOutput::Inspected(report)) = answer else {
+        panic!("expected a report, got {answer:?}")
+    };
+    assert_eq!(report.row_count, Some(2));
+    assert_eq!(report.rows, [serde_json::json!({"id": 2, "name": "row 2"})]);
+}
+
+#[tokio::test]
+async fn stores_special_keys() {
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let target = ResultTarget {
+        bucket: "data".to_string(),
+        key: SPECIAL_KEY.to_string(),
+        format: ResultFormat::Parquet,
+    };
+    let task = sql("SELECT * FROM ids", vec![ids_table()], 10, Some(target));
+
+    let answer = run(&worker, &task).await;
+
+    assert!(
+        matches!(answer, Ok(QueryOutput::Stored { .. })),
+        "{answer:?}"
+    );
+    let store = worker.store("data").unwrap();
+    let stored = store.head(&Path::parse(SPECIAL_KEY).unwrap()).await;
+    assert!(stored.is_ok(), "{stored:?}");
+}
+
+#[tokio::test]
+async fn inspects_in_order() {
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    split_files(&worker);
+    let lines: String = (0..100_000)
+        .map(|id| format!("{{\"id\":{id}}}\n"))
+        .collect();
+    let files = [("runs/long.jsonl", lines.as_str())];
+    let table = text_table(&worker, "long", FileFormat::JsonLines, &files).await;
+    let task = QueryTask::Inspect {
+        file: table.files[0].clone(),
+        offset: 90_000,
+        rows: 3,
+    };
+
+    let answer = run(&worker, &task).await;
+
+    let Ok(QueryOutput::Inspected(report)) = answer else {
+        panic!("expected a report, got {answer:?}")
+    };
+    let expected = [90_000, 90_001, 90_002].map(|id| serde_json::json!({ "id": id }));
+    assert_eq!(report.rows, expected);
+}
+
+#[tokio::test]
+async fn counts_multiline_records() {
+    // A line end inside a quoted cell ends no record, so the file is never cut there.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    split_files(&worker);
+    let records = (0..2000).map(|id| format!("{id},\"first\nsecond, {id}\nthird\"\n"));
+    let text = format!("id,note\n{}", records.collect::<String>());
+    let files = [("runs/notes.csv", text.as_str())];
+    let table = text_table(&worker, "notes", FileFormat::Csv, &files).await;
+
+    let text = "SELECT count(*) AS n, max(id) AS last FROM notes";
+    let (_, rows) = json_rows(&worker, text, vec![table]).await;
+
+    assert_eq!(rows, serde_json::json!([{"n": 2000, "last": 1999}]));
+}
+
+#[tokio::test]
+async fn reads_cut_cells() {
+    // Unpacked text arrives in pieces of 4096 bytes, and the first one ends inside the cell.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let text = format!("id,note\n1,\"{}\nsecond\"\n", "a".repeat(4084));
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(text.as_bytes()).unwrap();
+    let store = worker.store("data").unwrap();
+    let files = [
+        ("cut/1.csv.gz", gzip.finish().unwrap()),
+        ("cut/empty.csv.gz", Vec::new()),
+    ];
+    let mut table = text_table(&worker, "cut", FileFormat::Csv, &[]).await;
+    for (key, file) in files {
+        store.put(&Path::from(key), file.into()).await.unwrap();
+        table
+            .files
+            .push(input(key, FileFormat::Csv, FileCompression::Gzip));
+    }
+
+    let text = "SELECT id, length(note) AS size FROM cut";
+    let (_, rows) = json_rows(&worker, text, vec![table]).await;
+
+    assert_eq!(rows, serde_json::json!([{"id": 1, "size": 4091}]));
+}
+
+#[tokio::test]
+async fn skips_empty_files() {
+    // The columns come from the first file that has rows.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let files = [
+        ("part/1.csv", ""),
+        ("part/2.csv", "a,b\n"),
+        ("part/3.csv", "a,b\n1,2\n"),
+    ];
+    let table = text_table(&worker, "part", FileFormat::Csv, &files).await;
+
+    let (_, rows) = json_rows(&worker, "SELECT a, b FROM part", vec![table]).await;
+
+    assert_eq!(rows, serde_json::json!([{"a": 1, "b": 2}]));
+}
+
+#[tokio::test]
+async fn keeps_late_values() {
+    // The types come from the first 1000 rows, where the second column has no value yet.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let text = format!("id,note\n{}2,late\n", "1,\n".repeat(1000));
+    let table = text_table(&worker, "rare", FileFormat::Csv, &[("rare/1.csv", &text)]).await;
+
+    let text = "SELECT note FROM rare WHERE id = 2";
+    let (_, rows) = json_rows(&worker, text, vec![table]).await;
+
+    assert_eq!(rows, serde_json::json!([{"note": "late"}]));
+}
+
+#[tokio::test]
+async fn counts_empty_columns() {
+    // A column that is empty in the whole table takes part in a calculation.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let row = [("sale/1.csv", "price,discount\n10,\n")];
+    let headers = [
+        ("none/1.csv", "price,discount\n"),
+        ("none/2.csv", "price,discount\n"),
+    ];
+    let tables = vec![
+        text_table(&worker, "sale", FileFormat::Csv, &row).await,
+        text_table(&worker, "none", FileFormat::Csv, &headers).await,
+    ];
+
+    let text = "SELECT COALESCE(price - discount, price) AS net FROM sale \
+        UNION ALL SELECT price - discount FROM none";
+    let (_, rows) = json_rows(&worker, text, tables).await;
+
+    assert_eq!(rows, serde_json::json!([{"net": 10}]));
+}
+
+#[tokio::test]
+async fn refuses_other_headers() {
+    // CSV is read by position, so a file with its columns in another order would swap values.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let same = [
+        ("same/1.csv", "a,b\n1,2\n"),
+        ("same/2.csv", ""),
+        ("same/3.csv", "a,b\n3,4\n"),
+    ];
+    let table = text_table(&worker, "same", FileFormat::Csv, &same).await;
+    let (_, rows) = json_rows(&worker, "SELECT a, b FROM same ORDER BY a", vec![table]).await;
+    assert_eq!(
+        rows,
+        serde_json::json!([{"a": 1, "b": 2}, {"a": 3, "b": 4}])
+    );
+    let other = [("other/1.csv", "a,b\n1,2\n"), ("other/2.csv", "b,a\n2,1\n")];
+    let table = text_table(&worker, "other", FileFormat::Csv, &other).await;
+
+    let answer = run(
+        &worker,
+        &sql("SELECT a FROM other", vec![table], 1 << 20, None),
+    )
+    .await;
+
+    assert!(
+        matches!(&answer, Err(QueryError::Refused(reason)) if reason.contains("other/2.csv")),
+        "{answer:?}"
+    );
+}
+
+#[tokio::test]
+async fn keeps_decimal_digits() {
+    // The node reads the rows into general JSON values, whose fractions are 64-bit floats.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let text = "SELECT CAST('-12345678901234567890.12' AS DECIMAL(38,2)) AS large, \
+                CAST('12.50' AS DECIMAL(38,18)) AS small, \
+                make_array(CAST('0.1234567890123456' AS DECIMAL(38,20))) AS nested, \
+                CAST('1000000000000010.00' AS DECIMAL(18,2)) AS round, \
+                CAST('0.0000000000000000000000007' AS DECIMAL(38,25)) AS tiny, \
+                CAST('120.00' AS DECIMAL(18,2)) AS whole, \
+                CAST(NULL AS DECIMAL(38,2)) AS missing";
+
+    let (_, rows) = json_rows(&worker, text, Vec::new()).await;
+
+    let expected = serde_json::json!([{
+        "large": "-12345678901234567890.12",
+        "small": 12.5,
+        "nested": ["0.12345678901234560000"],
+        "round": "1000000000000010.00",
+        "tiny": "0.0000000000000000000000007",
+        "whole": 120
+    }]);
+    assert_eq!(rows, expected);
+}
+
+#[tokio::test]
+async fn keeps_repeated_columns() {
+    // A JSON object holds one value per name, so a second `id` needs a name of its own.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let text = "SELECT x.id, y.id FROM ids x JOIN ids y ON x.id + 1 = y.id ORDER BY x.id LIMIT 1";
+
+    let (names, rows) = json_rows(&worker, text, vec![ids_table()]).await;
+
+    assert_eq!(names, ["id", "id_2"]);
+    assert_eq!(rows, serde_json::json!([{"id": 1, "id_2": 2}]));
+
+    // A name that a column has already goes to no other column.
+    let text = "SELECT x.id, y.id, 99 AS id_2, 7 AS \" n\" FROM ids x JOIN ids y \
+                ON x.id + 1 = y.id ORDER BY x.id LIMIT 1";
+    let (names, rows) = json_rows(&worker, text, Vec::new()).await;
+    assert_eq!(names, ["id", "id_3", "id_2", " n"]);
+    assert_eq!(
+        rows,
+        serde_json::json!([{"id": 1, "id_3": 2, "id_2": 99, " n": 7}])
+    );
+}

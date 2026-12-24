@@ -181,6 +181,7 @@ async fn load(
     put.await.map_err(failed)?;
     let host = url::Url::parse(UPLOAD_HOST).map_err(failed)?;
     context.register_object_store(&host, Arc::new(store));
+    crate::execute::keep_order(context);
     let url = format!("{UPLOAD_HOST}/{UPLOAD_KEY}");
     let format = (upload.format, upload.compression, upload.has_header);
     let unreadable = |error: QueryError| match error {
@@ -209,7 +210,7 @@ async fn load(
     })
 }
 
-fn renamed(schema: &Schema, names: Vec<String>) -> SchemaRef {
+pub(crate) fn renamed(schema: &Schema, names: Vec<String>) -> SchemaRef {
     let fields = (schema.fields().iter().zip(names))
         .map(|(field, name)| field.as_ref().clone().with_name(name));
     Arc::new(Schema::new(fields.collect::<Vec<_>>()))
@@ -451,6 +452,7 @@ mod tests {
     use datafusion::arrow::array::{AsArray, Int32Array, StringArray};
     use datafusion::arrow::datatypes::Int64Type;
     use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use datafusion::prelude::SessionConfig;
 
     use super::*;
 
@@ -831,5 +833,32 @@ mod tests {
         assert_eq!(fields, [("sample_id", true), ("depth", false)]);
         let depth = schema.field_by_name("depth").unwrap();
         assert_eq!(depth.field_type.to_string(), "long");
+    }
+
+    #[tokio::test]
+    async fn keeps_file_order() {
+        // The engine splits files from 10 MiB on; here it may split one of any size.
+        let config = SessionConfig::new()
+            .with_target_partitions(4)
+            .with_repartition_file_min_size(0);
+        let context = SessionContext::new_with_config(config);
+        let lines: String = (0..100_000)
+            .map(|id| format!("{{\"id\":{id}}}\n"))
+            .collect();
+        let mut task = convert_task(lines.as_bytes(), FileFormat::JsonLines, None);
+        if let QueryTask::ConvertTabular { sort_by, .. } = &mut task {
+            sort_by.clear();
+        }
+        let (_, batches, rows) = converted(run(&context, &task).await.unwrap());
+        assert_eq!(rows, 100_000);
+        let ids = (batches.iter()).flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .to_vec()
+        });
+        let moved = ids.enumerate().find(|(row, id)| *row as i64 != *id);
+        assert_eq!(moved, None, "the row and the id it holds");
     }
 }

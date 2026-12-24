@@ -278,6 +278,9 @@ impl RouteUpdateOperation {
             MetadataTransportMessage::ForwardedProfileValidation { findings } => Err(invalid(
                 UpdateDocumentError::MetadataError(MetadataError::ProfileValidation(findings)),
             )),
+            MetadataTransportMessage::ForwardedValidation { violations } => Err(invalid(
+                UpdateDocumentError::MetadataError(MetadataError::Validation(violations)),
+            )),
             MetadataTransportMessage::ForwardedRevisionConflict { expected, current } => {
                 Err(invalid(UpdateDocumentError::RevisionConflict {
                     expected,

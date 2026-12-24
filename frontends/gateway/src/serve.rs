@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::net::IpAddr;
+
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
@@ -17,6 +19,7 @@ use crate::Gateway;
 use crate::pages::{not_found, page, redirect, unavailable};
 use crate::policy;
 use crate::preview::{SOURCE_MAP, inject};
+use crate::runtime::client_ip;
 use crate::session::{Site, TOP, set_cookie};
 use crate::upstream::{Access, Serving, Upstream};
 use crate::visit::Visit;
@@ -74,12 +77,13 @@ pub async fn file(gateway: &Gateway, visit: &Visit, request: Request) -> Respons
             frame,
         );
     };
-    let mut fetched = fetch(gateway, visit, &route, &path).await;
+    let client = client_ip(gateway, &request);
+    let mut fetched = fetch(gateway, visit, client, (&route, &path)).await;
     // Client-side routes have no file of their own; the app's index page renders them.
     let last = path.rsplit('/').next().unwrap_or_default();
     let fallback = navigation(headers) && !last.contains('.');
     if fallback && matches!(&fetched, Ok(r) if r.status() == StatusCode::NOT_FOUND) {
-        fetched = fetch(gateway, visit, &route, "/").await;
+        fetched = fetch(gateway, visit, client, (&route, "/")).await;
     }
     let upstream = match fetched {
         Ok(upstream) => upstream,
@@ -113,8 +117,8 @@ pub async fn file(gateway: &Gateway, visit: &Visit, request: Request) -> Respons
 async fn fetch(
     gateway: &Gateway,
     visit: &Visit,
-    route: &str,
-    path: &str,
+    client: Option<IpAddr>,
+    (route, path): (&str, &str),
 ) -> Result<reqwest::Response, reqwest::Error> {
     let file = Upstream::with_query(&format!("{route}/file"), &[("path", path)]);
     let mut sent = gateway
@@ -122,6 +126,9 @@ async fn fetch(
         .request(visit.answer.node, Method::GET, &file);
     if let Some(token) = visit.token() {
         sent = sent.header("x-aruna-visitor", token);
+    }
+    if let Some(client) = client {
+        sent = sent.header("x-forwarded-for", client.to_string());
     }
     sent.send().await
 }

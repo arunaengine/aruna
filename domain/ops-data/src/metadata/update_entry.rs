@@ -5,10 +5,11 @@
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::{Effect, StorageEffect};
+use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE,
+    DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE,
     MATERIALIZATION_STATUS_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::{
@@ -288,6 +289,10 @@ enum BaseStage {
     Marker(Ulid, Vec<Key>, Option<Key>),
     /// Asking the graph whether one marker's event is applied.
     Dot(Ulid, Vec<Key>, Option<Key>),
+    /// Looking for a job that is set aside until its next try, from where it goes to the queue.
+    Parked,
+    /// Reading whether the document is closed, for the event of a job that is set aside.
+    Entry(Ulid),
     /// Looking for a queued materialization job.
     Jobs,
 }
@@ -318,6 +323,25 @@ impl Operation for ReadyBaseOperation {
                 self.marker_read(result, event_id, (keys, next))
             }
             BaseStage::Dot(event_id, keys, next) => self.dot_read(result, event_id, (keys, next)),
+            BaseStage::Parked => {
+                let (parked, _) = result.page()?;
+                let Some((key, _)) = parked.first() else {
+                    return self.jobs(BaseStage::Jobs, DOCUMENT_JOB_KEYSPACE);
+                };
+                self.stage = BaseStage::Entry(named_event(key));
+                let row = metadata_document_key(self.document_id);
+                Ok(Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, row)))
+            }
+            // An open document goes on without the change that is set aside.
+            BaseStage::Entry(parked) => {
+                let row = (result.value()?).map(|row| postcard::from_bytes(&row));
+                let row: Option<MetadataRegistryRecord> =
+                    row.transpose().map_err(ConversionError::from)?;
+                match row {
+                    Some(row) if !row.public => Err(self.pending(parked)),
+                    _ => self.jobs(BaseStage::Jobs, DOCUMENT_JOB_KEYSPACE),
+                }
+            }
             BaseStage::Jobs => {
                 let (queued, _) = result.page()?;
                 match queued.first() {
@@ -403,7 +427,7 @@ impl ReadyBaseOperation {
         if keys.is_empty() {
             return match next {
                 Some(after) => self.markers(Some(after)),
-                None => self.jobs(),
+                None => self.jobs(BaseStage::Parked, DEAD_LETTER_KEYSPACE),
             };
         }
         let key = keys.remove(0);
@@ -456,10 +480,10 @@ impl ReadyBaseOperation {
         }
     }
 
-    fn jobs(&mut self) -> BaseTurn {
-        self.stage = BaseStage::Jobs;
+    fn jobs(&mut self, stage: BaseStage, space: &'static str) -> BaseTurn {
+        self.stage = stage;
         Ok(Next::Call(IoCall::Page {
-            space: DOCUMENT_JOB_KEYSPACE,
+            space,
             prefix: document_job_prefix(self.document_id),
             after: None,
             limit: 1,
@@ -587,23 +611,56 @@ mod tests {
         );
     }
 
+    /// Steps on through empty pages to the page of queued jobs.
+    fn ready_at_jobs() -> ReadyBaseOperation {
+        let mut ready = ready_at_markers();
+        for looked in [DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE] {
+            assert_eq!(ready.next(page(Vec::new())), job_page(looked));
+        }
+        ready
+    }
+
+    fn job_page(space: &'static str) -> BaseTurn {
+        Ok(Next::Call(IoCall::Page {
+            space,
+            prefix: document_job_prefix(document()),
+            after: None,
+            limit: 1,
+        }))
+    }
+
     #[test]
     fn applied_base_ready() {
-        let mut ready = ready_at_markers();
-        let Ok(Next::Call(IoCall::Page { space, limit, .. })) = ready.next(page(Vec::new())) else {
-            panic!("expected the job page");
-        };
-        assert_eq!((space, limit), (DOCUMENT_JOB_KEYSPACE, 1));
+        let mut ready = ready_at_jobs();
         assert_eq!(ready.next(page(Vec::new())), Ok(Next::Done(())));
 
-        let mut queued = ready_at_markers();
-        queued.next(page(Vec::new())).unwrap();
+        let mut queued = ready_at_jobs();
         assert_eq!(
             queued.next(page(vec![Key::from(vec![1])])),
             Err(UpdateDocumentError::GraphPending {
                 expected: expected()
             })
         );
+    }
+
+    // A change whose build is set aside is missing from the graph. A closed document waits for it,
+    // while an open one goes on without it.
+    #[test]
+    fn closed_base_pends() {
+        let aside = || page(vec![event_log_key(document(), Ulid::from_parts(2, 2))]);
+        let pending = Err(UpdateDocumentError::GraphPending {
+            expected: expected(),
+        });
+        for (public, answer) in [(false, pending), (true, job_page(DOCUMENT_JOB_KEYSPACE))] {
+            let mut ready = ready_at_markers();
+            ready.next(page(Vec::new())).unwrap();
+            let entry = metadata_document_key(document());
+            let read = Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, entry));
+            assert_eq!(ready.next(aside()), Ok(read));
+            let row = MetadataRegistryRecord { public, ..record() };
+            let row = postcard::to_allocvec(&row).unwrap().into();
+            assert_eq!(ready.next(IoResult::Values(vec![Some(row)])), answer);
+        }
     }
 
     #[test]
@@ -631,7 +688,8 @@ mod tests {
             ready.first(),
             ReadyBaseOperation::known(document()).markers(None)
         );
-        assert_eq!(ready.next(page(Vec::new())), ready_at_markers().jobs());
+        assert_eq!(ready.next(page(Vec::new())), job_page(DEAD_LETTER_KEYSPACE));
+        ready.next(page(Vec::new())).unwrap();
         let waiting = Ulid::from_parts(6, 6);
         assert_eq!(
             ready.next(page(vec![event_log_key(document(), waiting)])),

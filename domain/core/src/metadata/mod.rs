@@ -1774,6 +1774,9 @@ pub enum MetadataError {
     TaskJoin(String),
     #[error("invalid metadata input: {0}")]
     InvalidInput(String),
+    /// A query ran out of time here; another node or a later try may still answer it.
+    #[error("{0}")]
+    TimedOut(String),
     #[error("metadata validation failed: {0:?}")]
     Validation(Vec<MetadataValidationViolation>),
     #[error("metadata profile validation failed: {0:?}")]

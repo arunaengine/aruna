@@ -94,7 +94,7 @@ impl GraphHandle {
         let started = std::time::Instant::now();
         let deadline = tokio::time::Instant::now() + timeout;
         let timed_out = || {
-            MetadataError::InvalidInput(format!(
+            MetadataError::TimedOut(format!(
                 "metadata query timed out after {} seconds",
                 timeout.as_secs()
             ))
@@ -383,13 +383,14 @@ fn evaluate_query(
     Ok(results)
 }
 
-// Limits, cancellation and rejected queries are the caller's input, not a backend fault.
+// Limits and rejected queries are the caller's input, not a backend fault. Only a query out of
+// time is cancelled.
 fn query_error(error: CraqleError) -> MetadataError {
     match error.kind() {
         CraqleErrorKind::InvalidInput
         | CraqleErrorKind::Unsupported
-        | CraqleErrorKind::QueryLimit
-        | CraqleErrorKind::Cancelled => MetadataError::InvalidInput(error.to_string()),
+        | CraqleErrorKind::QueryLimit => MetadataError::InvalidInput(error.to_string()),
+        CraqleErrorKind::Cancelled => MetadataError::TimedOut(error.to_string()),
         _ => MetadataError::Backend(error.to_string()),
     }
 }
