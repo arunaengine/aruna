@@ -1096,14 +1096,19 @@ async fn unused_files_omitted() {
         }],
         ..tool.record.clone()
     };
-    let tools = [version("0.7"), version("0.8"), version("0.9")];
+    // The newest one has no files and may be broken, so uwe can fall back to the one before.
+    let newest = ToolRecord {
+        files: Vec::new(),
+        ..version("1.0")
+    };
+    let tools = [version("0.7"), version("0.8"), version("0.9"), newest];
     for (text, expected) in [
         ("tool: reverse", &["0.9"][..]),
         ("tool: reverse\n    version: \"0.7\"", &["0.7", "0.9"]),
         ("tool: shout", &[]),
     ] {
         let (definitions, sent) = catalog_tools(&tools, text).unwrap();
-        assert_eq!(definitions.len(), 3);
+        assert_eq!(definitions.len(), 4);
         let sent: Vec<_> = sent.files.iter().map(|file| file.path.as_str()).collect();
         let expected = expected
             .iter()

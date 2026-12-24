@@ -314,7 +314,7 @@ pub fn catalog_tools(
         // The files of all tools of a group may not fit into one request. A step without a version
         // takes the last one, as uwe does.
         let mut later = tools[index + 1..].iter();
-        let last = later.all(|other| other.tool_id != tool.tool_id);
+        let last = later.all(|other| other.files.is_empty() || other.tool_id != tool.tool_id);
         if text.contains(&tool.tool_id) && (last || text.contains(&tool.version)) {
             files.extend(tool.files.iter().map(StoredFile::contract));
         }
