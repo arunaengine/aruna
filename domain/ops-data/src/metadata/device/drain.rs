@@ -388,6 +388,16 @@ impl ForwardEntryOperation {
         publishing_retry(self.now_ms, self.document_id, self.attempts, reason)
     }
 
+    /// Waits for another try. Without an answer of the realm the entry is not at fault: it then
+    /// waits longer each time, but is never parked.
+    fn failed(&mut self, error: MetadataWriteError) -> ForwardTurn {
+        let unreachable = matches!(error, MetadataWriteError::Unreachable(_));
+        let limit = MAX_PUBLISH_ATTEMPTS - u32::from(unreachable);
+        self.attempts = self.attempts.min(limit);
+        let state = self.retry(error.to_string());
+        self.store(state)
+    }
+
     /// Stores the state this forward ended in.
     fn store(&mut self, state: PublishState) -> ForwardTurn {
         let draft_id = self.entry.draft_id;
@@ -492,10 +502,7 @@ impl ForwardEntryOperation {
                 self.step = ForwardStep::Reject;
                 Ok(Next::Call(IoCall::child(reject)))
             }
-            Err(error) => {
-                let state = self.retry(error.to_string());
-                self.store(state)
-            }
+            Err(error) => self.failed(error),
         }
     }
 
@@ -523,10 +530,7 @@ impl ForwardEntryOperation {
                 document_id: None,
             }),
             // An unknown outcome keeps the minted id, so the retry is the same create.
-            Err(error) => {
-                let state = self.retry(error.to_string());
-                self.store(state)
-            }
+            Err(error) => self.failed(error),
         }
     }
 

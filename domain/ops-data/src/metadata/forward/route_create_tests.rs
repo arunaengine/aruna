@@ -144,7 +144,7 @@ fn unsent_tries_next() {
             "reset".into(),
         ))),
     );
-    let Err(MetadataWriteError::Undeliverable(detail)) = route.next(failed) else {
+    let Err(MetadataWriteError::Unreachable(detail)) = route.next(failed) else {
         panic!("expected the terminal refusal");
     };
     assert!(detail.contains("refusing to replay"));
