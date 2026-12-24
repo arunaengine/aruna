@@ -10,6 +10,7 @@ use crate::shard_manifest::lineage_root;
 use ::irokle::oplog::Oplog;
 use ::irokle::{
     Event as _, EventEnvelope, PeerId, ReplicationPolicy, Storage as _, TopicControl, TopicGenesis,
+    TopicPayload,
 };
 use aruna_core::admin_documents::AdminDocumentEvent;
 use aruna_core::document::{DocumentEvent, DocumentNetEvent, DocumentSyncPublish, HeldDomains};
@@ -363,6 +364,12 @@ impl DocumentSyncService {
                     }
                 }
             };
+            let author = match &event {
+                DocumentEvent::AdminOperation { event, .. } => event.origin_node_id,
+                DocumentEvent::Upsert { change, .. } | DocumentEvent::Delete { change, .. } => {
+                    change.current.actor
+                }
+            };
             let target = event.target().clone();
             let topic_id = target.sync_topic_id(self.realm_id, &event.placement());
             // Shard topics are join-only: only rank-0 creates the genesis, so a
@@ -410,7 +417,9 @@ impl DocumentSyncService {
             outcome.lineages.insert(index, lineage);
             outcome.published_indices.push(index);
             let published = outcome.published.entry(topic_id).or_default();
-            published.observe(&op, lineage);
+            if node_to_peer(&author) == self.node.peer_id() {
+                published.observe(&op, lineage);
+            }
         }
         // Member fan-out for admin publishes without explicit peers: the drain
         // sync stage pushes only to record peers, so publishing fans out itself.
@@ -553,9 +562,9 @@ impl DocumentSyncService {
         Err(NetError::LineageMoved(topic_id.to_string()))
     }
 
-    /// Marks locally published ops, which always applied before their publish, as applied in the
-    /// topic cursors, so the origin's own reconcile does not emit them again. A publish never
-    /// waits for a running reconcile; the next one advances first.
+    /// Marks ops with events of this node, which always applied before their publish, as applied in
+    /// the topic cursors, so its own reconcile does not emit them again. A publish never waits for
+    /// a running reconcile; the next one advances first.
     pub(in crate::document_sync) async fn advance_topic_cursors(
         &self,
         published: BTreeMap<::irokle::TopicId, PublishedOps>,
@@ -573,7 +582,9 @@ impl DocumentSyncService {
     fn leave_ops(&self, published: BTreeMap<::irokle::TopicId, PublishedOps>) {
         let mut waiting = self.waiting_ops.lock();
         for (topic_id, ops) in published {
-            waiting.entry(topic_id).or_default().join(ops);
+            if !ops.tips.is_empty() {
+                waiting.entry(topic_id).or_default().join(ops);
+            }
         }
     }
 
@@ -641,8 +652,21 @@ impl DocumentSyncService {
                 Some(cursor) if cursor.stands(held)? => cursor.clock,
                 _ => ::irokle::ActorClock::default(),
             };
-            for (actor_id, (actor_seq, _)) in &ops.tips {
-                clock.observe(*actor_id, *actor_seq);
+            // An event that no publish applied, such as a relayed one, keeps the cursor before it.
+            let waits = |actor_id: &::irokle::ActorId, seq: u64| -> ::irokle::Result<bool> {
+                if ops.applied.contains(&(*actor_id, seq)) {
+                    return Ok(false);
+                }
+                let op = held(actor_id, seq)?.map(|op_id| snapshot.get_op(&op_id));
+                let op = op.transpose()?.flatten();
+                Ok(op.is_none_or(|op| matches!(op.signed.body.payload, TopicPayload::Event(_))))
+            };
+            for (actor_id, (tip, _)) in &ops.tips {
+                let mut next = clock.get(actor_id).saturating_add(1);
+                while next <= *tip && !waits(actor_id, next)? {
+                    clock.observe(*actor_id, next);
+                    next += 1;
+                }
             }
             AppliedCursor::marked(view.genesis, clock, held).map(Some)
         };
