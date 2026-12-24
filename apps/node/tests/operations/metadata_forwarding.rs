@@ -70,8 +70,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use ulid::Ulid;
 
 use crate::convergence::wait_for_convergence;
-use crate::topology::mesh;
-use crate::topology::{TestNode, spawn_replica, write};
+use crate::topology::{TestNode, settle_replicas, spawn_replicas, write};
 use aruna_ops_identity::forward::token::ForwardRevokeOperation;
 
 // Every wait below polls to a condition; the ceiling only bounds a genuine hang.
@@ -1166,18 +1165,12 @@ async fn build_realm(
     servers: usize,
     users: usize,
 ) -> Result<(Vec<TestNode>, RealmConfigDocument), Box<dyn std::error::Error>> {
-    let mut nodes = Vec::with_capacity(servers + users);
-    for index in 0..(servers + users) {
-        let mut node = spawn_replica(realm.realm_id, true, true).await?;
-        if index >= servers {
-            node.kind = RealmNodeKind::User {
-                owner: realm.user_id,
-            };
-        }
-        nodes.push(node);
+    let mut nodes = spawn_replicas(realm.realm_id, servers + users, true, true).await?;
+    for node in &mut nodes[servers..] {
+        node.kind = RealmNodeKind::User {
+            owner: realm.user_id,
+        };
     }
-
-    mesh(nodes.iter().map(|node| &node.net)).await;
 
     let config = install_realm_config(realm, &nodes).await?;
     Ok((nodes, config))
@@ -1233,27 +1226,7 @@ async fn install_realm_config(
         node.net.refresh_document_peers(&config).await?;
     }
 
-    for _ in 0..5 {
-        for node in nodes {
-            aruna_runner::driver::drive(
-                aruna_ops_identity::shard::restore::RestoreTopicsOperation::new(
-                    node.net.node_id(),
-                    realm_id,
-                ),
-                &node.context,
-            )
-            .await
-            .expect("shard topics restore");
-        }
-        let mut retry = false;
-        for node in nodes {
-            retry |= aruna_runner::driver::drive(aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation::new(realm_id, node.net.node_id(), true), &node.context).await.unwrap_or_else(|_| aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome::storage_failure())
-            .retry_scheduled;
-        }
-        if !retry {
-            break;
-        }
-    }
+    settle_replicas(nodes, realm_id).await;
 
     Ok(config)
 }

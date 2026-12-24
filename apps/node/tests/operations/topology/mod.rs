@@ -87,7 +87,7 @@ use commonstorage::DatabaseKind;
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
-use futures_util::future::join_all;
+use futures_util::future::{join_all, try_join_all};
 use irokle::net::IrohRuntimeConfig;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use tempfile::TempDir;
@@ -191,18 +191,18 @@ impl Topology {
         );
         let user_id = UserId::local(Ulid::generate(), realm_id);
 
-        let mut nodes = Vec::with_capacity(management + users);
-        for index in 0..(management + users) {
-            let kind = if index < management {
-                RealmNodeKind::Management
-            } else {
-                RealmNodeKind::User { owner: user_id }
+        // The nodes do not depend on each other until they are meshed.
+        let nodes = try_join_all((0..management + users).map(|index| {
+            let kind = match index < management {
+                true => RealmNodeKind::Management,
+                false => RealmNodeKind::User { owner: user_id },
             };
-            nodes.push(spawn_sync_node(realm_id, kind, sync).await?);
-        }
+            spawn_sync_node(realm_id, kind, sync)
+        }))
+        .await?;
         mesh(nodes.iter().map(|node| &node.net)).await;
 
-        for node in &nodes {
+        try_join_all(nodes.iter().map(|node| {
             hang_cap(
                 "announce realm presence",
                 drive(
@@ -214,8 +214,8 @@ impl Topology {
                     node.context.as_ref(),
                 ),
             )
-            .await?;
-        }
+        }))
+        .await?;
         let config =
             install_realm_config(&nodes, realm_id, user_id, replication_factor, shard_count)
                 .await?;
@@ -1684,10 +1684,8 @@ pub async fn build_realm_nodes(
     realm_id: &RealmId,
     count: usize,
 ) -> Result<Vec<TestNode>, BoxError> {
-    let mut nodes = Vec::with_capacity(count);
-    for _ in 0..count {
-        nodes.push(spawn_load_node(*realm_id, false).await?);
-    }
+    let spawned = (0..count).map(|_| spawn_load_node(*realm_id, false));
+    let nodes = try_join_all(spawned).await?;
     mesh(nodes.iter().map(|node| &node.net)).await;
     announce_nodes(&nodes, realm_id).await?;
     install_default_config(&nodes, realm_id).await?;
@@ -1855,29 +1853,30 @@ pub async fn install_replica_config(
         store_realm_config(&node.net, &node.context, *realm_id, &config).await?;
     }
 
+    settle_replicas(nodes, *realm_id).await;
+
+    Ok(config)
+}
+
+/// Repeats the restore and placement passes of a realm-config apply until no node asks for one
+/// more. All nodes run each pass at the same time, as the nodes of a realm do.
+pub async fn settle_replicas(nodes: &[TestNode], realm_id: RealmId) {
     for _ in 0..5 {
-        for node in nodes {
-            aruna_runner::driver::drive(
-                aruna_ops_identity::shard::restore::RestoreTopicsOperation::new(
-                    node.net.node_id(),
-                    *realm_id,
-                ),
-                &node.context,
-            )
-            .await
-            .expect("shard topics restore");
+        let restored = join_all(nodes.iter().map(|node| {
+            let restore = aruna_ops_identity::shard::restore::RestoreTopicsOperation::new(
+                node.net.node_id(),
+                realm_id,
+            );
+            drive(restore, node.context.as_ref())
+        }));
+        for restored in restored.await {
+            restored.expect("shard topics restore");
         }
-        let mut retry = false;
-        for node in nodes {
-            retry |= aruna_runner::driver::drive(aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation::new(*realm_id, node.net.node_id(), true), &node.context).await.unwrap_or_else(|_| aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome::storage_failure())
-            .retry_scheduled;
-        }
-        if !retry {
+        let passes = reconcile_nodes(nodes, realm_id).await;
+        if !passes.iter().any(|pass| pass.retry_scheduled) {
             break;
         }
     }
-
-    Ok(config)
 }
 
 /// Installs the default realm config with every node as a management node in its own job
@@ -2224,10 +2223,8 @@ pub async fn spawn_replicas(
     metadata: bool,
     holder: bool,
 ) -> TestResult<Vec<TestNode>> {
-    let mut nodes = Vec::with_capacity(count);
-    for _ in 0..count {
-        nodes.push(spawn_replica(realm_id, metadata, holder).await?);
-    }
+    let spawned = (0..count).map(|_| spawn_replica(realm_id, metadata, holder));
+    let nodes = try_join_all(spawned).await?;
     mesh(nodes.iter().map(|node| &node.net)).await;
     Ok(nodes)
 }

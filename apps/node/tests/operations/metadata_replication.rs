@@ -67,7 +67,9 @@ use ulid::Ulid;
 use crate::convergence;
 use crate::topology::mesh;
 use crate::topology::store_realm_config;
-use crate::topology::{TestNode, spawn_replica, spawn_replica_with};
+use crate::topology::{
+    TestNode, settle_replicas, spawn_replica, spawn_replica_with, spawn_replicas,
+};
 use convergence::wait_for_convergence;
 
 /// How long a write that loses commit races to background work is tried again: a hang cap.
@@ -1225,10 +1227,7 @@ async fn build_realm_nodes(
     realm_id: &RealmId,
     count: usize,
 ) -> Result<(Vec<TestNode>, RealmConfigDocument), Box<dyn std::error::Error>> {
-    let mut nodes = Vec::with_capacity(count);
-    for _ in 0..count {
-        nodes.push(spawn_replica(*realm_id, true, true).await?);
-    }
+    let nodes = spawn_replicas(*realm_id, count, true, true).await?;
     let config = finish_realm_setup(&nodes, realm_id, &[]).await?;
     Ok((nodes, config))
 }
@@ -1335,27 +1334,7 @@ async fn install_realm_config(
         store_realm_config(&node.net, &node.context, *realm_id, &config).await?;
     }
     // Run startup reconciliation until no missing genesis schedules another pass.
-    for _ in 0..3 {
-        for node in nodes {
-            aruna_runner::driver::drive(
-                aruna_ops_identity::shard::restore::RestoreTopicsOperation::new(
-                    node.net.node_id(),
-                    *realm_id,
-                ),
-                &node.context,
-            )
-            .await
-            .expect("shard topics restore");
-        }
-        let mut retry = false;
-        for node in nodes {
-            retry |= aruna_runner::driver::drive(aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation::new(*realm_id, node.net.node_id(), true), &node.context).await.unwrap_or_else(|_| aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome::storage_failure())
-            .retry_scheduled;
-        }
-        if !retry {
-            break;
-        }
-    }
+    settle_replicas(nodes, *realm_id).await;
 
     Ok(config)
 }
