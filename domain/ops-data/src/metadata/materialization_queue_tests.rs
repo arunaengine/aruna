@@ -2534,7 +2534,8 @@ async fn only_built_counts() {
     assert!(holds_creates(&graph).await);
     // The next one in time ends it.
     let (job, mut event) = case(6);
-    event.occurred_at_ms = unix_timestamp_millis();
+    // The year 2100, so the speed of this machine does not matter.
+    event.occurred_at_ms = 4_102_444_800_000;
     drain(job, Some(&event)).await;
     assert!(!holds_creates(&graph).await);
 }

@@ -18,6 +18,7 @@ use aruna_core::types::GroupId;
 
 use crate::metadata::create_document::{
     CreateDocumentError, CreateDocumentOperation, CreateDocumentResult, mint_document_for,
+    unexpected,
 };
 use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::profile::rules::not_profiled_status;
@@ -238,8 +239,9 @@ impl Operation for CreateEntryOperation {
             EntryStage::Mint => return self.minted(result),
             EntryStage::Wait => {
                 return match result.event()? {
+                    Event::Metadata(MetadataEvent::CreateNoted) => self.validate(),
                     Event::Metadata(MetadataEvent::Error { error, .. }) => Err(error.into()),
-                    _ => self.validate(),
+                    other => Err(unexpected("the end of the wait", &other)),
                 };
             }
             EntryStage::Validate => self.validated(result),
@@ -375,6 +377,18 @@ mod tests {
             entry.next(IoResult::Event(Box::new(Event::Metadata(busy)))),
             Err(MetadataError::NodeBusy.into())
         );
+    }
+
+    #[test]
+    fn other_event_refused() {
+        let template = CreateDocumentOperation::new(config(Ulid::from_parts(9, 9), scaffold()));
+        let mut entry = CreateEntryOperation::new(template, None);
+        entry.first().unwrap();
+        let other = Event::Metadata(MetadataEvent::IndexesReady);
+        assert!(matches!(
+            entry.next(IoResult::Event(Box::new(other))),
+            Err(CreateDocumentError::Io(IoError::Unexpected { .. }))
+        ));
     }
 
     #[test]
