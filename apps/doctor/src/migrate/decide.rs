@@ -177,14 +177,29 @@ impl Decision {
         let joined = (documents.into_values()).filter_map(|held| AdminDocumentState::joined(&held));
         // Of some documents only the clock of refused changes is left.
         let mut states: Vec<_> = joined.filter(|state| !state.unwritten()).collect();
+        let mut differences = Differences::default();
+        for state in &mut states {
+            while let Some(path) = state.settle(decider, new_event()) {
+                let document = document_name(state);
+                differences.added.push(format!(
+                    "{document}: two changes gave `{path}` side by side, and the later one counts"
+                ));
+            }
+        }
         let config = states.iter().find_map(whole_config);
         let config =
             config.ok_or_else(|| refused("the realm has no readable settings".to_string()))?;
         check_nodes(&config, nodes)?;
-        let mut differences = Differences::default();
+        let mut changes = config.placement_transitions.iter();
+        if changes.any(|change| !change.is_terminal()) {
+            let reason =
+                "the joined settings of the realm hold an unfinished change of the placement";
+            return Err(refused(reason.to_string()));
+        }
         for state in &mut states {
             differences.compare(state, nodes, &config)?;
             complete(state, nodes, decider, &mut differences.added)?;
+            check_administrators(state, nodes)?;
         }
         differences.find_lost(&states, nodes);
         Ok(Self {
@@ -235,10 +250,6 @@ fn complete(
     decider: NodeId,
     added: &mut Vec<String>,
 ) -> Result<(), BackupError> {
-    let new_event = || NewEvent {
-        id: Ulid::generate(),
-        series: 0,
-    };
     let roles = nodes.iter().flat_map(|node| &node.roles);
     let roles = roles.filter(|(target, _)| *target == joined.target);
     let roles: Vec<&Role> = roles.flat_map(|(_, roles)| roles).collect();
@@ -258,12 +269,6 @@ fn complete(
                 role.role_id
             ));
         }
-    }
-    while let Some(path) = joined.settle(decider, new_event()) {
-        let document = document_name(joined);
-        added.push(format!(
-            "{document}: two changes gave `{path}` side by side, and the later one counts"
-        ));
     }
     let Some(config) = whole_config(joined) else {
         return Ok(());
@@ -292,6 +297,38 @@ fn complete(
         );
     }
     Ok(())
+}
+
+fn new_event() -> NewEvent {
+    NewEvent {
+        id: Ulid::generate(),
+        series: 0,
+    }
+}
+
+/// Refuses a document that nobody could administer any more. Each node kept an administrator, but
+/// the old release did not note whom a removal took, so none of them can stay by the joining.
+fn check_administrators(
+    joined: &AdminDocumentState,
+    nodes: &[NodeStates],
+) -> Result<(), BackupError> {
+    let administered = |state: &AdminDocumentState| {
+        let mut assigned = state.materialized_group_assignments();
+        assigned.extend(state.materialized_realm_assignments());
+        let mut roles = assigned.iter().filter(|(_, users)| !users.is_empty());
+        roles.any(|(role_id, _)| joined.administrator_role(*role_id, None))
+    };
+    let mut held = nodes.iter().flat_map(|node| &node.states);
+    let lost = joined.group_deletion().is_none()
+        && !administered(joined)
+        && held.any(|state| state.target == joined.target && administered(state));
+    match lost {
+        true => Err(refused(format!(
+            "{} would have no administrator any more, since the nodes removed different ones",
+            document_name(joined)
+        ))),
+        false => Ok(()),
+    }
 }
 
 /// The settings of the realm, if `state` is their document.

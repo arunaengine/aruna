@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ulid::Ulid;
+
 use super::paths::{
     USER_ALIAS_PREFIX, USER_NAME_PATH, group_role_path, realm_role_path, role_definition_value,
     user_attribute_path, user_subject_path,
@@ -71,10 +73,12 @@ impl AdminDocumentState {
         paths.map(value).collect()
     }
 
-    /// The paths of values here that rest on an event which `other` took in without applying it.
-    pub fn refused_paths(&self, other: &Self) -> BTreeSet<String> {
+    /// The paths of values here that rest on an event which `other` took in without applying it, or
+    /// on one of `refused`, since a refusal by the old release left no trace in the clock.
+    pub fn refused_paths(&self, other: &Self, refused: &BTreeSet<Ulid>) -> BTreeSet<String> {
         let refused = |dot: &AdminDocumentDot| {
-            other.clock.observes(dot) && !other.applied_event_ids.contains(&dot.event_id)
+            let known = other.clock.observes(dot) || refused.contains(&dot.event_id);
+            known && !other.applied_event_ids.contains(&dot.event_id)
         };
         let paths = self
             .held_paths()

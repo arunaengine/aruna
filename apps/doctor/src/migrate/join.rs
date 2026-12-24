@@ -52,24 +52,34 @@ impl Differences {
         let document = document_name(joined);
         let key = reducer_state_key(&joined.target);
         let values = joined.live_values();
+        let empty = AdminDocumentState::new(joined.target.clone());
         let mut refused: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
         let mut changed: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
         let (mut missing, mut revoked) = (Vec::new(), Vec::new());
+        let (mut keepers, mut leaving) = (Vec::new(), Vec::new());
         for node in nodes {
+            let keeps = holds(config, &target, node.node_id)?;
+            if keeps {
+                keepers.push(node.node_id);
+            }
             let held = (node.states.iter()).find(|state| reducer_state_key(&state.target) == key);
+            let events = node.open_changes.iter().filter(|change| {
+                matches!(change.cause, OpenCause::Refused { .. }) && change.target == joined.target
+            });
+            let events = events.map(|change| change.event_id).collect();
+            let mut refusals = joined.refused_paths(held.unwrap_or(&empty), &events);
+            refusals.retain(|path| gives_right(path));
+            for path in &refusals {
+                refused.entry(path.clone()).or_default().push(node.node_id);
+            }
             let Some(held) = held.filter(|held| !held.unwritten()) else {
-                if holds(config, &target, node.node_id)? {
+                if keeps {
                     missing.push(node.node_id);
                 }
                 continue;
             };
-            let refusals = joined.refused_paths(held);
-            let refusals: Vec<_> = refusals
-                .into_iter()
-                .filter(|path| gives_right(path))
-                .collect();
-            for path in &refusals {
-                refused.entry(path.clone()).or_default().push(node.node_id);
+            if !keeps {
+                leaving.push(node.node_id);
             }
             let own = held.live_values();
             let paths: BTreeSet<&String> = values.keys().chain(own.keys()).collect();
@@ -77,7 +87,7 @@ impl Differences {
                 let value = |values: &BTreeMap<String, Option<String>>| {
                     values.get(*path).cloned().flatten()
                 };
-                value(&values) != value(&own) && !refusals.contains(path)
+                value(&values) != value(&own) && !refusals.contains(*path)
             };
             let (tokens, paths): (Vec<_>, Vec<_>) = (paths.into_iter().filter(differs))
                 .partition(|path| revoked_token_entry(path).is_some());
@@ -96,6 +106,16 @@ impl Differences {
             let nodes = listed(&missing);
             self.others
                 .push(format!("{document} is not on {nodes}, which gets it"));
+        }
+        if keepers.is_empty() {
+            let reason = "is on no node afterwards, since its shard has no holder in this realm";
+            return Err(crate::merge::refused(format!("{document} {reason}")));
+        }
+        if !leaving.is_empty() {
+            let (nodes, keepers) = (listed(&leaving), listed(&keepers));
+            self.others.push(format!(
+                "{document} leaves {nodes}, since its shard is on {keepers}"
+            ));
         }
         self.others.extend(revoked);
         for (path, nodes) in refused {
