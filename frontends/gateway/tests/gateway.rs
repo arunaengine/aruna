@@ -55,14 +55,19 @@ async fn file(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let client = headers
+        .get("x-forwarded-for")
+        .and_then(|ip| ip.to_str().ok());
     let (kind, body) = match query.get("path").map(String::as_str) {
         Some("/" | "/index.html") => ("text/html; charset=utf-8", PAGE),
         Some("/assets/app-B2x9cQ4f.js") => ("text/javascript", "console.log(1)"),
         Some("/sample plot.png") => ("image/png", "png-bytes"),
         Some("/a+b.png") => ("image/png", "plus-bytes"),
         Some("/aruna-source-map.json") => ("application/json", "{\"secret\":true}"),
+        Some("/client.txt") => ("text/plain", client.unwrap_or("unknown")),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
+    let body = body.to_owned();
     ([("content-type", kind), ("etag", "\"abc\"")], body).into_response()
 }
 
@@ -186,6 +191,10 @@ async fn public_files_served() {
     let plus = visit(&base, "pub.apps.test", "/a+b.png", &[]).await;
     assert_eq!(plus.status(), StatusCode::OK);
     assert_eq!(plus.text().await.expect("body"), "plus-bytes");
+    // The node counts a visitor's downloads by the address the gateway saw, not a claimed one.
+    let claimed = [("x-forwarded-for", "203.0.113.9")];
+    let seen = visit(&base, "pub.apps.test", "/client.txt", &claimed).await;
+    assert_eq!(seen.text().await.expect("body"), "127.0.0.1");
     let bad_escape = visit(&base, "pub.apps.test", "/bad%ZZ.png", &[]).await;
     assert_eq!(bad_escape.status(), StatusCode::NOT_FOUND);
     let sw_header = visit(

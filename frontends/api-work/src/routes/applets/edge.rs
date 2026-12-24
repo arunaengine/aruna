@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use aruna_core::applet::hosts::{HostKind, normalize_host};
@@ -336,6 +337,12 @@ pub async fn version_file(
     serve_pinned(&state, (&applet, &headers), &pinned, typed).await
 }
 
+/// The visitor's address as the edge names it; the edge key vouches for the header.
+fn visitor_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    let named = headers.get("x-forwarded-for")?.to_str().ok()?;
+    named.split(',').next()?.trim().parse().ok()
+}
+
 /// Whether the edge already holds the object tagged `blake3`, per its `If-None-Match`.
 fn held_by_edge(headers: &HeaderMap, blake3: &str) -> bool {
     let tag = format!("\"{blake3}\"");
@@ -369,7 +376,8 @@ pub(super) async fn serve_pinned(
         pinned.version_id.as_str(),
     );
     let read = read_pinned(state, applet, object).await?;
-    let permit = crate::download::admit(state, LocalKey::User(applet.created_by))
+    let visitor = visitor_ip(request).map_or(LocalKey::User(applet.created_by), LocalKey::Ip);
+    let permit = crate::download::admit(state, visitor)
         .map_err(|_| ServerError::ServiceUnavailableReason("too many downloads".to_string()))?;
     let mut response = Response::new(crate::download::body(read.blob, permit));
     let headers = response.headers_mut();
@@ -385,8 +393,14 @@ pub(super) async fn serve_pinned(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::EDGE_SECRET_SHA256;
     use super::*;
-    use aruna_core::applet::record::{Embedding, Grants, Lifecycle};
+    use crate::routes::storage::writes::{WriteObjectInput, store_text};
+    use crate::tests::distributed::{BUCKET, node_state, write};
+    use aruna_core::applet::manifest::ManifestFile;
+    use aruna_core::applet::record::{Embedding, Grants, Lifecycle, VersionRef, applet_key};
+    use aruna_core::applet::settings::AppletSettings;
+    use aruna_core::keyspaces::APPLETS_KEYSPACE;
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::user::id::UserId;
 
@@ -475,5 +489,95 @@ mod tests {
             frame_ancestors(&embedded, &both, live, true),
             vec!["https://lab.example.org"]
         );
+    }
+
+    // A page loads while the applet's creator has no download slot left; one visitor address
+    // still gets only its own slots.
+    #[tokio::test]
+    async fn visitor_slots_counted() {
+        let node = node_state().await;
+        let mut hosting = settings(None, false);
+        hosting.edge_key_sha256 = EDGE_SECRET_SHA256;
+        let state = Arc::new((*node.state).clone().with_applets(AppletSettings {
+            hosting: Some(hosting),
+            building: None,
+        }));
+        let info = crate::lookup::bucket_info(&state, BUCKET).await.unwrap();
+        let store = |key: &str, text: String| {
+            let input = WriteObjectInput {
+                node_id: None,
+                bucket: BUCKET.into(),
+                key: key.into(),
+                text,
+                content_type: None,
+            };
+            let (state, owner, info) = (&state, &node.owner, &info);
+            async move {
+                let stored = store_text(state, owner, info, input, Default::default());
+                stored.await.unwrap()
+            }
+        };
+        let script = store("app.js", "run()".into()).await;
+        let mut applet = sample(Access::Public);
+        applet.created_by = node.owner.user_id;
+        let manifest = VersionManifest {
+            applet_id: applet.applet_id,
+            version: 1,
+            commit: None,
+            lockfile_blake3: None,
+            packages: Vec::new(),
+            files: vec![ManifestFile {
+                path: "app.js".into(),
+                node: applet.host_node,
+                bucket: script.bucket,
+                key: script.key,
+                version_id: script.version_id,
+                blake3: "00".into(),
+                content_type: "text/javascript".into(),
+                size_bytes: script.size,
+            }],
+            source_map: None,
+        };
+        let manifest = store("manifest.json", serde_json::to_string(&manifest).unwrap()).await;
+        applet.versions.push(VersionRef {
+            version: 1,
+            commit: None,
+            manifest: PinnedObject {
+                node: applet.host_node,
+                bucket: manifest.bucket,
+                key: manifest.key,
+                version_id: manifest.version_id,
+                blake3: "00".into(),
+            },
+            state: VersionState::Approved,
+            created_by: applet.created_by,
+            created_at_ms: 0,
+            approved_by: Some(applet.created_by),
+        });
+        let (key, row) = (applet_key(applet.applet_id), applet.to_bytes().unwrap());
+        write(&state, APPLETS_KEYSPACE, key.to_vec(), row).await;
+
+        let hold = |key| {
+            let limits = state.rate_limits();
+            std::iter::from_fn(move || limits.try_acquire_local(key)).collect::<Vec<_>>()
+        };
+        let read = |visitor: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-aruna-edge-key", "edge-secret".parse().unwrap());
+            headers.insert("x-forwarded-for", visitor.parse().unwrap());
+            let path = Path((applet.applet_id.to_string(), 1));
+            let query = Query(FileQuery {
+                path: "/app.js".into(),
+            });
+            version_file(State(state.clone()), headers, path, query)
+        };
+        let creator = hold(LocalKey::User(applet.created_by));
+        let busy = hold(LocalKey::Ip("203.0.113.8".parse().unwrap()));
+        assert_eq!((creator.len(), busy.len()), (16, 16));
+        let served = read("203.0.113.9").await.map(|response| response.status());
+        assert!(matches!(served, Ok(StatusCode::OK)), "{served:?}");
+        let refused = read("203.0.113.8").await.map(|response| response.status());
+        let full = matches!(refused, Err(ServerError::ServiceUnavailableReason(_)));
+        assert!(full, "{refused:?}");
     }
 }

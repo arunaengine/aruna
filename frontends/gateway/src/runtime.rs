@@ -177,7 +177,7 @@ fn same_origin(headers: &HeaderMap, host: &str) -> bool {
 }
 
 /// The client: the socket peer, or the last hop the trusted proxy added.
-fn client_ip(gateway: &Gateway, request: &Request) -> Option<IpAddr> {
+pub(crate) fn client_ip(gateway: &Gateway, request: &Request) -> Option<IpAddr> {
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()?
