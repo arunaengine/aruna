@@ -483,7 +483,8 @@ async fn reconcile(
     };
     let mut overlay = Files::new();
     for (path, entry) in files {
-        let isa = workbook(path) || path == "LICENSE";
+        let linked = plain && pointers.contains(path);
+        let isa = !linked && (workbook(path) || path == "LICENSE");
         let derived = pointers.contains(path)
             || matches!(
                 path.as_str(),
@@ -496,15 +497,23 @@ async fn reconcile(
             .await
             .ok();
         // A plain RO-Crate keeps its client files at the paths its entities name.
-        if plain
-            && pointers.contains(path)
+        if linked
             && let Some(held) = existing.as_deref().map(content)
             && (written.get(path) != Some(&held) || held == content(&entry.1))
         {
             continue;
         }
         if existing.as_deref() != Some(entry.1.as_slice()) {
-            overlay.insert(path.clone(), entry.clone());
+            let mut entry = entry.clone();
+            // A client may have made the replaced file executable.
+            if linked
+                && command(directory, &["ls-tree", main, "--", path])
+                    .await?
+                    .starts_with(b"100755")
+            {
+                entry.0 = "100755".into();
+            }
+            overlay.insert(path.clone(), entry);
         }
     }
     if let Some((mode, generated)) = files.get(".gitattributes") {

@@ -357,6 +357,40 @@ async fn follows_replaced_files() {
     assert_eq!(held(&refs).await, pointer(&"d".repeat(64)).trim_end());
 }
 
+// A linked LICENSE is a file like any other here, and a file a client made executable stays so.
+#[tokio::test]
+async fn replaces_linked_license() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path();
+    git(path, &["init", "-q", "--initial-branch=main"]).await;
+    let (mut live, mut linked) = stored();
+    linked.path = Some("LICENSE".into());
+    let mut refs = Refs::new();
+    for oid in ["a", "b"] {
+        linked.object.sha256 = oid.repeat(64);
+        live["@graph"][2]["name"] = json!(oid);
+        let mut source = snapshot(live.to_string());
+        source.objects = vec![linked.clone()];
+        let snapshot = crate::arc::generate(path, source, &refs).await;
+        let (aruna, main) = snapshot.expect("generate runs").expect("plain snapshot");
+        git(
+            path,
+            &["reset", "-q", "--hard", &main.expect("main follows")],
+        )
+        .await;
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(path.join("LICENSE"), mode).expect("mode is set");
+        let notes = commit(path, &[("notes.txt", oid)], &[]).await;
+        refs.insert("refs/heads/aruna".into(), aruna);
+        refs.insert("refs/heads/main".into(), notes);
+        let parent = git(path, &["ls-tree", "HEAD^", "LICENSE"]).await;
+        assert_eq!(parent.starts_with("100755"), oid == "b", "{parent}");
+    }
+    let held = git(path, &["show", "HEAD:LICENSE"]).await;
+    assert_eq!(held, pointer(&"b".repeat(64)).trim_end());
+}
+
 /// A snapshot source with `count` linked files.
 fn many(count: usize) -> GitSnapshot {
     let (live, linked) = stored();
