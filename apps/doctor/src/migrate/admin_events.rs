@@ -103,6 +103,10 @@ impl OldAdminEvent {
 
 /// A row of the old document outbox, as the first step of the migration leaves it.
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a row is read whole, so that nothing follows it")
+)]
 pub(super) struct OldOutboxRecord {
     pub(super) outbox_id: Ulid,
     pub(super) node_id: NodeId,
@@ -117,6 +121,10 @@ pub(super) struct OldOutboxRecord {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a row is read whole, so that nothing follows it")
+)]
 pub(super) enum OldOutboxEvent {
     Upsert {
         bytes: Vec<u8>,
@@ -124,7 +132,7 @@ pub(super) enum OldOutboxEvent {
     },
     AdminOperation {
         event: Box<OldAdminEvent>,
-        origin_signature: Option<iroh::Signature>,
+        _origin_signature: Option<iroh::Signature>,
     },
     Delete {
         change: DocumentChange,
