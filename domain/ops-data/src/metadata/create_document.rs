@@ -164,6 +164,9 @@ impl Operation for CreateDocumentOperation {
         }
         if let CreateDocumentPayload::RoCrate { jsonld } = &self.config.payload {
             profile_path_rule(&self.config.document_path, || crate_is_profile(jsonld))?;
+            if self.route_profile_status.is_none() && !submission_profile_tag(jsonld) {
+                self.route_profile_status = Some(not_profiled_status(self.config.document_id));
+            }
         }
         let validation = self.graph_validation_effect();
         Ok(Next::Call(IoCall::Effect(Box::new(validation))))
@@ -189,9 +192,7 @@ impl CreateDocumentOperation {
     pub fn new(config: CreateDocumentConfig) -> Self {
         let route_profile_status = match &config.payload {
             CreateDocumentPayload::Scaffold { .. } => Some(not_profiled_status(config.document_id)),
-            CreateDocumentPayload::RoCrate { jsonld } if !submission_profile_tag(jsonld) => {
-                Some(not_profiled_status(config.document_id))
-            }
+            // Parsing the crate costs too much here, as the create may still be refused.
             CreateDocumentPayload::RoCrate { .. } => None,
         };
         Self {
@@ -819,7 +820,7 @@ pub fn mint_document_for(
     mint_document_id(handle, &placement, ids, now_ms)
 }
 
-fn unexpected(expected: &'static str, event: &Event) -> CreateDocumentError {
+pub(super) fn unexpected(expected: &'static str, event: &Event) -> CreateDocumentError {
     CreateDocumentError::Io(IoError::Unexpected {
         expected,
         got: event.label(),

@@ -159,7 +159,9 @@ fn create_rows(
     actor: &Actor,
     realm_config: &RealmConfigDocument,
 ) -> (CreateCommitOperation, Rows) {
-    let mut commit = CreateDocumentOperation::new_generated_id(config).commit_operation();
+    let mut create = CreateDocumentOperation::new_generated_id(config);
+    create.first().expect("the content is valid");
+    let mut commit = create.commit_operation();
     match commit_turn(&mut commit, actor, realm_config) {
         Ok(Next::Call(IoCall::Write(rows))) => (commit, rows),
         other => panic!("expected the create writes, got {other:?}"),
@@ -761,6 +763,31 @@ async fn retry_exhausts_conflict() {
     drop(context);
     let starts = actor_thread.join().unwrap();
     assert_eq!(starts, 4, "four attempts each open one txn");
+}
+
+#[test]
+fn content_read_late() {
+    // A create that is refused while it waits never pays for reading its content.
+    let (_, _, mut config) = held_create(51, "datasets/fast-create");
+    config.payload = CreateDocumentPayload::RoCrate {
+        jsonld: serde_json::json!({
+            "@context": "https://w3id.org/ro/crate/1.2/context",
+            "@graph": [
+                {
+                    "@id": "ro-crate-metadata.json",
+                    "@type": "CreativeWork",
+                    "about": {"@id": "./"}
+                },
+                {"@id": "./", "@type": "Dataset"}
+            ]
+        })
+        .to_string(),
+    };
+    let mut operation = CreateDocumentOperation::new(config.clone());
+    assert_eq!(operation.route_profile_status, None);
+    operation.first().unwrap();
+    let unprofiled = Some(not_profiled_status(config.document_id));
+    assert_eq!(operation.route_profile_status, unprofiled);
 }
 
 // The clock is paused only while creates wait, as none of them reaches the storage thread then.
