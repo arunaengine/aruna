@@ -862,8 +862,10 @@ pub fn placement_node_path(node_id: &NodeId) -> String {
     format!("realm_config.placement.nodes.{node_id}")
 }
 
+pub(super) const PLACEMENT_STRATEGY_PREFIX: &str = "realm_config.placement.strategies.";
+
 pub fn placement_strategy_path(strategy_id: &Ulid) -> String {
-    format!("realm_config.placement.strategies.{strategy_id}")
+    format!("{PLACEMENT_STRATEGY_PREFIX}{strategy_id}")
 }
 
 pub fn strategy_binding_path(scope: &BindingScope) -> String {
@@ -983,7 +985,7 @@ pub fn parse_placement_node(path: &str) -> Option<NodeId> {
 }
 
 pub fn parse_placement_strategy(path: &str) -> Option<Ulid> {
-    let strategy_id = path.strip_prefix("realm_config.placement.strategies.")?;
+    let strategy_id = path.strip_prefix(PLACEMENT_STRATEGY_PREFIX)?;
     Ulid::from_string(strategy_id).ok()
 }
 
@@ -1062,7 +1064,7 @@ fn decode_placement_entry(value: &str) -> Option<NodePlacementEntry> {
     serde_json::from_str(value).ok()
 }
 
-fn decode_placement_strategy(value: &str) -> Option<PlacementStrategy> {
+pub(super) fn decode_placement_strategy(value: &str) -> Option<PlacementStrategy> {
     serde_json::from_str(value).ok()
 }
 
