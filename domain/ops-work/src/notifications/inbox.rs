@@ -82,12 +82,14 @@ enum UpsertState {
     WriteTimes,
     DeleteRows,
     ReadExisting,
-    /// Counts the stored transient notices of `counts[at]`.
+    /// Collects the stored transient notices of `counts[at]`, the newest first.
     Count {
         at: usize,
-        seen: usize,
+        stored: Vec<NotificationRecord>,
         scan: InboxScan,
     },
+    /// Deletes the notices that make room for the new ones.
+    MakeRoom,
     #[default]
     WriteRows,
 }
@@ -128,9 +130,10 @@ impl Operation for UpsertInboxOperation {
             (UpsertState::WriteTimes, IoResult::Done) => self.delete_rows(),
             (UpsertState::DeleteRows, IoResult::Done) => self.read_existing(),
             (UpsertState::ReadExisting, IoResult::Values(values)) => self.plan_writes(values),
-            (UpsertState::Count { at, seen, scan }, IoResult::Page { rows, next }) => {
-                self.count_page(at, seen, scan, rows, next)
+            (UpsertState::Count { at, stored, scan }, IoResult::Page { rows, next }) => {
+                self.count_page(at, stored, scan, rows, next)
             }
+            (UpsertState::MakeRoom, IoResult::Done) => self.write_rows(),
             (UpsertState::WriteRows, IoResult::Done) => {
                 Ok(Next::Done(std::mem::take(&mut self.outcome)))
             }
@@ -349,14 +352,15 @@ impl UpsertInboxOperation {
             next: None,
         };
         let turn = self.scan(&scan, TRANSIENT_USER_CAP.saturating_add(1));
-        self.state = UpsertState::Count { at, seen: 0, scan };
+        let stored = Vec::new();
+        self.state = UpsertState::Count { at, stored, scan };
         turn
     }
 
     fn count_page(
         &mut self,
         at: usize,
-        mut seen: usize,
+        mut stored: Vec<NotificationRecord>,
         scan: InboxScan,
         values: Vec<(Key, Value)>,
         next: Option<Key>,
@@ -365,10 +369,7 @@ impl UpsertInboxOperation {
             let record = NotificationRecord::from_bytes(&value)
                 .map_err(|error| InboxError::Decode(error.to_string()))?;
             if record.class == NotificationClass::Transient {
-                seen = seen.saturating_add(1);
-                if seen >= TRANSIENT_USER_CAP {
-                    return self.check_count(at, seen);
-                }
+                stored.push(record);
             }
         }
         match next {
@@ -378,22 +379,30 @@ impl UpsertInboxOperation {
                     next: Some(next),
                 };
                 let turn = self.scan(&scan, TRANSIENT_USER_CAP.saturating_add(1));
-                self.state = UpsertState::Count { at, seen, scan };
+                self.state = UpsertState::Count { at, stored, scan };
                 turn
             }
-            None => self.check_count(at, seen),
+            None => self.make_room(at, stored),
         }
     }
 
-    fn check_count(&mut self, at: usize, seen: usize) -> Turn {
-        let (recipient, added) = self.counts[at];
-        if seen.saturating_add(added) > TRANSIENT_USER_CAP {
-            return Err(InboxError::TransientCap(recipient));
-        }
+    /// Drops what the new notices push over the cap: the oldest read ones, then the oldest unread.
+    fn make_room(&mut self, at: usize, stored: Vec<NotificationRecord>) -> Turn {
+        let (_, added) = self.counts[at];
+        let excess = (stored.len() + added).saturating_sub(TRANSIENT_USER_CAP);
+        let (read, unread): (Vec<_>, Vec<_>) =
+            (stored.iter().rev()).partition(|record| record.read_at_ms.is_some());
+        let oldest = read.into_iter().chain(unread).take(excess);
+        self.deletes.extend(oldest.flat_map(inbox_delete_entries));
         self.next_count(at + 1)
     }
 
     fn write_rows(&mut self) -> Turn {
+        let deletes = std::mem::take(&mut self.deletes);
+        if !deletes.is_empty() {
+            self.state = UpsertState::MakeRoom;
+            return Ok(Next::Call(IoCall::Delete(deletes)));
+        }
         let writes = std::mem::take(&mut self.writes);
         if writes.is_empty() {
             return Ok(Next::Done(std::mem::take(&mut self.outcome)));

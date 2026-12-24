@@ -3,13 +3,14 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::tests::notifications::{context, record, temp_storage, user};
+use crate::notifications::holder::{HolderAnswer, HolderRead, HolderReadOperation};
+use crate::tests::notifications::{context, record, seed, temp_storage, user};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{NOTIFICATION_INBOX_KEYSPACE, PRUNE_INDEX_KEYSPACE};
 use aruna_core::storage_entries::inbox_update_entry;
 use aruna_core::structs::execution::notification::NotificationClass;
-use aruna_runner::driver::drive;
+use aruna_runner::driver::{drive, drive_retry};
 use aruna_storage::storage::handle::StorageHandle;
 
 async fn upsert_with_report(
@@ -308,45 +309,87 @@ async fn transient_cap_exact() {
     );
 }
 
+/// New notices take the place of the oldest read watch notice, then of the oldest unread one. A
+/// direct notice stays although it is the oldest of all.
 #[tokio::test]
-async fn transient_cap_rejects() {
+async fn read_notices_first() {
     let (_dir, storage) = temp_storage();
-    let records: Vec<_> = (0..TRANSIENT_USER_CAP)
-        .map(|_| transient_record())
-        .collect();
-    upsert_inbox_records(&storage, &records)
-        .await
-        .expect("cap-sized transient batch succeeds");
+    let recipient = user(1, 2);
+    let mut old = full_inbox(recipient);
+    old[1].read_at_ms = Some(9_000);
+    old[2].read_at_ms = Some(9_000);
+    seed(&storage, &old).await;
+    let direct = record(recipient, NotificationClass::Direct, 1);
+    seed(&storage, std::slice::from_ref(&direct)).await;
 
-    let error = upsert_inbox_records(&storage, &[transient_record()])
-        .await
-        .expect_err("transient cap must reject extra records");
-    assert!(matches!(error, InboxError::TransientCap(_)));
+    for gone in [&old[1], &old[2], &old[0]] {
+        let new = record(recipient, NotificationClass::Transient, 5_000);
+        assert_eq!(
+            upsert_inbox_records(&storage, std::slice::from_ref(&new)).await,
+            Ok(1)
+        );
+        assert!(read_primary(&storage, &new).await.is_some());
+        assert_eq!(read_primary(&storage, gone).await, None);
+        for space in [NOTIFICATION_INBOX_KEYSPACE, PRUNE_INDEX_KEYSPACE] {
+            assert_eq!(
+                count_keyspace(&storage, space).await,
+                TRANSIENT_USER_CAP + 1
+            );
+        }
+    }
+    assert!(read_primary(&storage, &direct).await.is_some());
+}
+
+/// The two unread notices of a full inbox still count beside the new one.
+#[tokio::test]
+async fn unread_count_kept() {
+    let (_dir, storage) = temp_storage();
+    let recipient = user(1, 2);
+    let mut old = full_inbox(recipient);
+    for notice in &mut old[1..TRANSIENT_USER_CAP - 1] {
+        notice.read_at_ms = Some(9_000);
+    }
+    seed(&storage, &old).await;
+    let new = record(recipient, NotificationClass::Transient, 5_000);
+    assert_eq!(upsert_inbox_records(&storage, &[new]).await, Ok(1));
+
+    let unread = HolderReadOperation::new(recipient, HolderRead::Unread);
+    let count = HolderAnswer::Unread {
+        count: 3,
+        capped: false,
+    };
+    assert_eq!(drive(unread, &context(&storage)).await, Ok(count));
+}
+
+/// Two deliveries to one full inbox at the same moment both arrive.
+#[tokio::test]
+async fn concurrent_cap_holds() {
+    let (_dir, storage) = temp_storage();
+    let recipient = user(1, 2);
+    seed(&storage, &full_inbox(recipient)).await;
+
+    let new = [5_000, 5_001].map(|at| record(recipient, NotificationClass::Transient, at));
+    let context = context(&storage);
+    let deliver = |record: &NotificationRecord| {
+        let records = vec![record.clone()];
+        let build = move || UpsertInboxOperation::new(records.clone());
+        drive_retry(build, &context, b"notification-inbox")
+    };
+    let (first, second) = tokio::join!(deliver(&new[0]), deliver(&new[1]));
+    assert_eq!(first.map(|outcome| outcome.written), Ok(1));
+    assert_eq!(second.map(|outcome| outcome.written), Ok(1));
+    for record in &new {
+        assert!(read_primary(&storage, record).await.is_some());
+    }
     assert_eq!(
         count_keyspace(&storage, NOTIFICATION_INBOX_KEYSPACE).await,
         TRANSIENT_USER_CAP
     );
 }
 
-#[tokio::test]
-async fn concurrent_cap_holds() {
-    let (_dir, storage) = temp_storage();
-    let records: Vec<_> = (0..TRANSIENT_USER_CAP - 1)
-        .map(|_| transient_record())
-        .collect();
-    upsert_inbox_records(&storage, &records)
-        .await
-        .expect("initial transient records succeed");
-
-    let left = [transient_record()];
-    let right = [transient_record()];
-    let (first, second) = tokio::join!(
-        upsert_inbox_records(&storage, &left),
-        upsert_inbox_records(&storage, &right),
-    );
-    assert!(first.is_ok() ^ second.is_ok());
-    assert_eq!(
-        count_keyspace(&storage, NOTIFICATION_INBOX_KEYSPACE).await,
-        TRANSIENT_USER_CAP
-    );
+/// As many unread watch notices as an inbox keeps, the oldest first.
+fn full_inbox(recipient: UserId) -> Vec<NotificationRecord> {
+    (0..TRANSIENT_USER_CAP as u64)
+        .map(|at| record(recipient, NotificationClass::Transient, 1_000 + at))
+        .collect()
 }
