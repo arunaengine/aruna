@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::export::{NodeStates, read_checked, write_checked};
-use super::join::{Differences, document_name, holds};
+use super::join::{Differences, Values, assignment, document_name, holds, new_values, old_values};
 use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
 use crate::merge::refused;
@@ -352,18 +352,19 @@ fn check_administrators<'a>(
     off: &BTreeSet<UserId>,
     mut nodes: impl Iterator<Item = (&'a NodeStates, &'a BTreeSet<UserId>)>,
 ) -> Result<(), BackupError> {
-    let administered = |state: &AdminDocumentState, off: &BTreeSet<UserId>| {
-        let mut assigned = state.materialized_group_assignments();
-        assigned.extend(state.materialized_realm_assignments());
-        let mut roles = assigned.iter().filter(|(_, users)| !users.is_subset(off));
-        roles.any(|(role_id, _)| joined.administrator_role(*role_id, None))
+    let administered = |values: Values, off: &BTreeSet<UserId>| {
+        let live = values.iter().filter(|(_, value)| value.is_some());
+        let mut assigned = live.filter_map(|(path, _)| assignment(path));
+        assigned.any(|(role_id, user_id)| {
+            joined.administrator_role(role_id, None) && !off.contains(&user_id)
+        })
     };
     let mut had_one = nodes.any(|(node, before)| {
         let mut held = node.states.iter();
-        held.any(|state| state.target == joined.target && administered(state, before))
+        held.any(|state| state.target == joined.target && administered(old_values(state), before))
     });
     had_one &= joined.group_deletion().is_none();
-    let lost = had_one && !administered(joined, off);
+    let lost = had_one && !administered(new_values(joined, joined), off);
     match lost {
         true => Err(refused(format!(
             "{} would have no administrator with an active account any more, since the nodes \

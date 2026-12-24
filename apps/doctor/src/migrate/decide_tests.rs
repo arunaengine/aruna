@@ -407,6 +407,16 @@ fn keeps_an_administrator() {
     let list = decision.differences.to_string();
     let stays = format!("user {user_id} in the administrator role {role_id} (\"admin\") counts");
     assert!(list.contains(&stays), "{list}");
+
+    // Where both nodes held that contradiction, nobody administered the group before. That one of
+    // them switches the user off takes nothing away.
+    let mut states = decision.states.iter();
+    let old = states.find(|state| !state.conflicts.is_empty()).unwrap();
+    let nodes = [1, 2].map(|seed| {
+        let account = switched(user_id, seed, (seed == 2).then_some("true"));
+        holding(seed, vec![settings(), old.clone(), account])
+    });
+    Decision::new(&nodes, node(1)).unwrap();
 }
 
 // A refused member of the first list really gets the role. Here two changes contradict each other,
@@ -463,6 +473,18 @@ fn lists_disabled_account() {
         holding(1, vec![settings(), old.clone()]),
         holding(2, vec![settings(), settled]),
     ];
+    // A node that lacks the account took it for an active one.
+    let off = switched(user_id, 1, Some("true"));
+    let lacks = [
+        holding(1, vec![settings(), off]),
+        holding(2, vec![settings()]),
+    ];
+    let list = Decision::new(&lacks, node(1))
+        .unwrap()
+        .differences
+        .to_string();
+    let told = format!("gets switched off on node {}", node(2));
+    assert!(list.contains(&told), "{list}");
     // Another node has settled it already.
     let list = Decision::new(&nodes, node(1))
         .unwrap()

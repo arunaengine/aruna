@@ -119,6 +119,11 @@ impl Differences {
             let nodes = listed(&missing);
             self.others
                 .push(format!("{document} is not on {nodes}, which gets it"));
+            if counts(&user_attribute_path(DEACTIVATED_ATTRIBUTE)) {
+                self.others.push(format!(
+                    "{document} gets switched off on {nodes}, where the missing account was active"
+                ));
+            }
         }
         if keepers.is_empty() {
             let reason = "is on no node afterwards, since its shard has no holder in this realm";
@@ -251,11 +256,11 @@ fn target_name(target: &AdminDocumentTarget) -> String {
     }
 }
 
-type Values = BTreeMap<String, Option<String>>;
+pub(super) type Values = BTreeMap<String, Option<String>>;
 
 /// What counts for all after the decision. The `result` also knows the definitions of its roles, so
 /// it tells which last administrator stays.
-fn new_values(joined: &AdminDocumentState, result: &AdminDocumentState) -> Values {
+pub(super) fn new_values(joined: &AdminDocumentState, result: &AdminDocumentState) -> Values {
     let mut assigned = result.materialized_group_assignments();
     assigned.extend(result.materialized_realm_assignments());
     let mut values = shown_values(joined);
@@ -271,7 +276,7 @@ fn new_values(joined: &AdminDocumentState, result: &AdminDocumentState) -> Value
 
 /// What the old release made of a state. Contradicting changes left an account active there, and it
 /// knew no last administrator.
-fn old_values(held: &AdminDocumentState) -> Values {
+pub(super) fn old_values(held: &AdminDocumentState) -> Values {
     let mut values = shown_values(held);
     if held.contradicted_status().is_some() {
         values.insert(user_attribute_path(DEACTIVATED_ATTRIBUTE), None);
@@ -309,7 +314,7 @@ fn roles_of(values: &Values) -> BTreeSet<RoleId> {
         .collect()
 }
 
-fn assignment(path: &str) -> Option<(RoleId, UserId)> {
+pub(super) fn assignment(path: &str) -> Option<(RoleId, UserId)> {
     parse_group_assignment(path).or_else(|| parse_realm_assignment(path))
 }
 
