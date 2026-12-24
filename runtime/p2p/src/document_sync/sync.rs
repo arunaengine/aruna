@@ -24,6 +24,10 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+/// Stands for the genesis of a topic that this node does not have yet, so its retries turn the peers
+/// as well. A turn with the genesis replaces the round kept under it.
+const UNKNOWN_LINEAGE: ::irokle::OpId = ::irokle::OpId::from_bytes([0; 32]);
+
 impl DocumentSyncService {
     /// Takes the receiver of the topics that syncs of this node fetched events for. Later calls
     /// return `None`.
@@ -174,9 +178,7 @@ impl DocumentSyncService {
     }
 
     fn next_sync_round(&self, topic_id: ::irokle::TopicId) -> Result<u64> {
-        let Some(genesis) = self.topic_genesis(topic_id)? else {
-            return Ok(0);
-        };
+        let genesis = self.topic_genesis(topic_id)?.unwrap_or(UNKNOWN_LINEAGE);
         current_cursor(&self.fanout_cursors, topic_id, genesis)
     }
 
@@ -190,9 +192,7 @@ impl DocumentSyncService {
         let Some(round) = turn else {
             return Ok(());
         };
-        let Some(genesis) = self.topic_genesis(topic_id)? else {
-            return Ok(());
-        };
+        let genesis = self.topic_genesis(topic_id)?.unwrap_or(UNKNOWN_LINEAGE);
         advance_cursor(&self.fanout_cursors, topic_id, genesis, round)
     }
 
