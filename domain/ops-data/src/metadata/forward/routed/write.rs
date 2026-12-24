@@ -233,10 +233,7 @@ impl ApplyBatchOperation {
     fn ask(&mut self) -> Result<Next<MetadataRegistryRecord>, MetadataWriteError> {
         let Some(holder) = self.holders.pop_front() else {
             let detail = std::mem::take(&mut self.detail);
-            return Err(match self.refused || self.asked.is_none() {
-                true => MetadataWriteError::Undeliverable(detail),
-                false => MetadataWriteError::Unreachable(detail),
-            });
+            return Err(self.undelivered(detail));
         };
         self.asked = Some(holder);
         Ok(Next::Call(peer_call(
@@ -274,10 +271,18 @@ impl ApplyBatchOperation {
             }
             Err(error) => {
                 warn!(holder = %holder, error = ?error, "Failed to forward a device edit to holder");
-                Err(MetadataWriteError::Unreachable(format!(
+                Err(self.undelivered(format!(
                     "forward to holder `{holder}` may have applied the device edit before failing; refusing to replay it: {error:?}"
                 )))
             }
+        }
+    }
+
+    /// The edit reached nobody only if no holder refused it.
+    fn undelivered(&self, detail: String) -> MetadataWriteError {
+        match self.refused || self.asked.is_none() {
+            true => MetadataWriteError::Undeliverable(detail),
+            false => MetadataWriteError::Unreachable(detail),
         }
     }
 }
