@@ -552,6 +552,41 @@ fn spec_uses_identity() {
 }
 
 #[test]
+fn rejects_bind_separators() {
+    // Apptainer splits `--bind` at commas and colons, so bound paths with either are refused.
+    let context = identity_context();
+    for path in ["/in/a,b.txt", "/in/run:1/data.txt"] {
+        let mut spec = identity_spec(&context);
+        spec.security.run_as = process_identity();
+        spec.inputs.push(TaskInput::from_bytes(path, b"data".to_vec()));
+        assert!(
+            matches!(
+                validate_spec(&context, &spec),
+                Err(BackendError::InvalidSpec(reason)) if reason.contains("must not contain")
+            ),
+            "accepted ambiguous input path {path}"
+        );
+    }
+
+    let mut output = identity_spec(&context);
+    output.security.run_as = process_identity();
+    output.output_paths.push("/out/run:1/result.txt".to_string());
+    assert!(matches!(
+        validate_spec(&context, &output),
+        Err(BackendError::InvalidSpec(reason)) if reason.contains("must not contain")
+    ));
+
+    // A comma in an output filename is not part of the bound parent directory `/out`.
+    let mut allowed = identity_spec(&context);
+    allowed.security.run_as = process_identity();
+    allowed.output_paths.push("/out/a,b.txt".to_string());
+    assert_eq!(
+        validate_spec(&context, &allowed).is_ok(),
+        !is_root(allowed.security.run_as)
+    );
+}
+
+#[test]
 fn classifies_registry_failure() {
     assert!(image_missing("MANIFEST_UNKNOWN: manifest unknown"));
     assert!(!image_missing("dial tcp: connection timed out"));

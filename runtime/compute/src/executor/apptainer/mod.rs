@@ -54,6 +54,7 @@ pub struct ApptainerBackend {
 
 impl ApptainerBackend {
     pub fn with_config(config: ApptainerConfig) -> Result<Self, BackendError> {
+        check_bind_path(&config.state_root)?;
         let state = StateRoot::open(&config.state_root)?;
         std::fs::create_dir_all(&config.sif_cache).map_err(io_error)?;
         Ok(Self { config, state })
@@ -747,7 +748,8 @@ fn validate_spec(context: &FenceContext, spec: &TaskSpec) -> Result<(), BackendE
             "task image must be digest-pinned".to_string(),
         ));
     }
-    StageLayout::from_spec(spec)?;
+    let layout = StageLayout::from_spec(spec)?;
+    check_binds(&layout, spec)?;
     check_identity(spec.security.run_as, process_identity())?;
     match (spec.staging_mode, spec.security.network) {
         (StagingMode::Files, NetworkAccess::Isolated | NetworkAccess::Open)
@@ -776,6 +778,32 @@ fn validate_spec(context: &FenceContext, spec: &TaskSpec) -> Result<(), BackendE
     if let Some(extension) = spec.resources.backend_extensions.keys().next() {
         return Err(BackendError::InvalidSpec(format!(
             "backend extension `{extension}` is not supported by Apptainer"
+        )));
+    }
+    Ok(())
+}
+
+/// Apptainer splits `--bind` at commas and colons, so bound paths must avoid both.
+fn check_binds(layout: &StageLayout, spec: &TaskSpec) -> Result<(), BackendError> {
+    let session_dir = spec.workdir.as_deref().filter(|_| spec.session).map(Path::new);
+    let paths = layout
+        .files
+        .iter()
+        .map(|file| file.path.as_path())
+        .chain(layout.output_parents.iter().map(PathBuf::as_path))
+        .chain(session_dir);
+    for path in paths {
+        check_bind_path(path)?;
+    }
+    Ok(())
+}
+
+fn check_bind_path(path: &Path) -> Result<(), BackendError> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.contains(&b',') || bytes.contains(&b':') {
+        return Err(BackendError::InvalidSpec(format!(
+            "Apptainer bind path `{}` must not contain `,` or `:`",
+            path.display()
         )));
     }
     Ok(())
