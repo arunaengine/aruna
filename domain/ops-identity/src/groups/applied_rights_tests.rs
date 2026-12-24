@@ -306,3 +306,464 @@ async fn repeats_refuse_nothing() {
         assert_eq!(left, [first.user_id, third].into());
     }
 }
+
+/// The realm of [`two_nodes`] with the users of both nodes as its administrators.
+async fn two_administrators() -> (Arc<DriverContext>, Actor, Actor, GroupId, Ulid) {
+    let (base, first, second, group_id, role_id) = two_nodes().await;
+    let actor = first.clone();
+    let claim = ClaimInitialOperation::new(ClaimInitialInput { actor });
+    drive(claim, &base).await.unwrap();
+    let add = set_admin(&first, second.user_id, true);
+    drive(add, &base).await.unwrap();
+    (base, first, second, group_id, role_id)
+}
+
+/// Takes the node of `actor` out of the realm config, as an applied config event does.
+async fn drop_node(context: &DriverContext, actor: &Actor) {
+    let config = drive(GetConfigOperation::new(actor.realm_id), context).await;
+    let mut config: RealmConfigDocument = config.unwrap();
+    let node_id = actor.node_id.to_string();
+    config.nodes.retain(|node| node.node_id != node_id);
+    let bytes = config.to_bytes(actor).unwrap();
+    let key = actor.realm_id.as_bytes().to_vec();
+    write_value(&context.storage_handle, REALM_CONFIG_KEYSPACE, key, bytes).await;
+}
+
+async fn state_of(context: &DriverContext, target: &AdminDocumentTarget) -> AdminDocumentState {
+    let key = reducer_state_key(target).to_vec();
+    let stored = read_value(&context.storage_handle, DOCUMENT_STATE_KEYSPACE, key).await;
+    decode_reducer_state(&stored.unwrap()).unwrap()
+}
+
+/// Whether the changes of `records` count on this node.
+async fn counted(context: &DriverContext, records: &[DocumentOutboxRecord]) -> bool {
+    let mut counted = true;
+    for record in records {
+        let DocumentOutboxEvent::AdminOperation { event, .. } = &record.event else {
+            panic!("a change of rights is an admin operation");
+        };
+        let state = state_of(context, &event.target).await;
+        counted &= state.applied_event_ids.contains(&event.event_id);
+    }
+    counted
+}
+
+/// Config changes of the node of `actor`: two that apply as a run, or one on its own.
+async fn config_changes(
+    base: &DriverContext,
+    actor: &Actor,
+    run: bool,
+) -> Vec<DocumentOutboxRecord> {
+    let realm_id = actor.realm_id;
+    let target = AdminDocumentTarget::RealmConfig { realm_id };
+    let mut state = state_of(base, &target).await;
+    let ops = match run {
+        true => [1, 2]
+            .map(|part| AdminDocumentOperation::ConfigTransitionAborted {
+                transition_id: Ulid::from_parts(part, 1),
+            })
+            .to_vec(),
+        false => vec![AdminDocumentOperation::ConfigDescriptionSet {
+            description: "changed".to_string(),
+        }],
+    };
+    let record = |op| {
+        let event = state.apply_operation(actor, op, Ulid::generate()).unwrap();
+        new_identified_record(
+            event.event_id,
+            actor.node_id,
+            DocumentTarget::RealmConfig { realm_id },
+            Vec::new(),
+            DocumentOutboxEvent::admin(event),
+            PlacementRef::NIL,
+            false,
+        )
+    };
+    ops.into_iter().map(record).collect()
+}
+
+/// A change of the realm administrators, a config change and a run of them, made on the second node.
+async fn node_changes(
+    base: &DriverContext,
+    second: &Actor,
+) -> Vec<(&'static str, Vec<DocumentOutboxRecord>)> {
+    let remote = copy_of(base).await;
+    let third = UserId::local(Ulid::generate(), second.realm_id);
+    let grant = set_admin(second, third, true);
+    drive(grant, &remote).await.unwrap();
+    vec![
+        ("administrators", sent(base, &remote)),
+        ("config", config_changes(base, second, false).await),
+        ("config run", config_changes(base, second, true).await),
+    ]
+}
+
+// The node that made a change leaves the realm while another one applies the change. It counts only
+// when it was installed before; the check that came first is not enough.
+#[tokio::test]
+async fn dropped_node_refused() {
+    let (base, first, second, ..) = two_administrators().await;
+    for (name, records) in node_changes(&base, &second).await {
+        for at in 0.. {
+            let context = copy_of(&base).await;
+            let mut before = false;
+            let leave = async {
+                before = counted(&context, &records).await;
+                drop_node(&context, &second).await;
+            };
+            let apply = drive(batch(first.realm_id, &records, 2), &context);
+            let ran = run_between(&context.storage_handle, at, apply, leave).await;
+            let Some(applied) = ran else {
+                assert!(at > 2, "the batch checks and installs");
+                break;
+            };
+            let refused = applied.unwrap().rejections.len();
+            let after = counted(&context, &records).await;
+            assert_eq!(after, before, "{name} dropped at call {at}");
+            assert_eq!(refused, if before { 0 } else { records.len() });
+        }
+    }
+}
+
+// A pass that lost its last commit reads its events again after their node left the realm. What
+// counts already is not refused then.
+#[tokio::test]
+async fn installed_change_stays() {
+    let (base, first, second, ..) = two_administrators().await;
+    for (name, records) in node_changes(&base, &second).await {
+        let context = copy_of(&base).await;
+        for pass in 1..=2 {
+            let applied = receive(&context, batch(first.realm_id, &records, 2)).await;
+            let refused: Vec<_> = applied.rejections.iter().map(|one| &one.reason).collect();
+            assert!(refused.is_empty(), "{name}, pass {pass}: {refused:?}");
+            assert!(counted(&context, &records).await);
+            drop_node(&context, &second).await;
+        }
+    }
+}
+
+type Running<'a> = Pin<Box<dyn Future<Output = bool> + 'a>>;
+type LocalChange = (
+    &'static str,
+    for<'a> fn(&'a DriverContext, &'a Case) -> Running<'a>,
+);
+
+/// Who changes what in [`LOCAL_CHANGES`].
+struct Case {
+    actor: Actor,
+    group_id: GroupId,
+    /// The administrator role of the group.
+    admin: Ulid,
+    /// The administrator role of the realm.
+    realm_admin: Ulid,
+    /// A role of the group and a request to join it.
+    role_id: Ulid,
+    request_id: Ulid,
+    member: UserId,
+}
+
+impl Case {
+    fn join(&self, actor: &Actor, action: JoinAction) -> GroupJoinOperation {
+        GroupJoinOperation::new(GroupJoinInput {
+            actor: actor.clone(),
+            auth: AuthContext::from(actor),
+            group_id: self.group_id,
+            action,
+            now_ms: 1,
+        })
+    }
+
+    fn role(&self, path: String) -> Role {
+        Role {
+            role_id: Ulid::generate(),
+            name: "readers".to_string(),
+            permissions: HashMap::from([(path, Permission::READ)]),
+            assigned_users: HashSet::new(),
+        }
+    }
+}
+
+const GROUP_CHANGES: [LocalChange; 7] = [
+    ("grant", |context, case| {
+        let add = AddUserOperation::new(AddUserInput {
+            actor: case.actor.clone(),
+            group_id: case.group_id,
+            user_id: case.member,
+            role_ids: [case.admin].into(),
+        });
+        Box::pin(async { drive(add, context).await.is_ok() })
+    }),
+    ("approval", |context, case| {
+        let action = JoinAction::Decide {
+            request_id: case.request_id,
+            approve: true,
+            role_ids: [case.admin].into(),
+            reason: None,
+        };
+        let decide = case.join(&case.actor, action);
+        Box::pin(async { drive(decide, context).await.is_ok() })
+    }),
+    ("removal", |context, case| {
+        let remove = RemoveFromOperation::new(RemoveFromInput {
+            actor: case.actor.clone(),
+            group_id: case.group_id,
+            user_id: case.member,
+            role_ids: Some([case.role_id].into()),
+        });
+        Box::pin(async { drive(remove, context).await.is_ok() })
+    }),
+    ("new role", |context, case| {
+        let (realm_id, group_id) = (case.actor.realm_id, case.group_id);
+        let add = AddRoleOperation::new(AddRoleConfig {
+            auth_context: AuthContext::from(&case.actor),
+            actor: case.actor.clone(),
+            realm_id,
+            group_id,
+            role: case.role(format!("/{realm_id}/g/{group_id}/data/**")),
+        });
+        Box::pin(async { drive(add, context).await.is_ok() })
+    }),
+    ("role removal", |context, case| {
+        let remove = RemoveGroupOperation::new(RemoveGroupConfig {
+            auth_context: AuthContext::from(&case.actor),
+            actor: case.actor.clone(),
+            realm_id: case.actor.realm_id,
+            group_id: case.group_id,
+            role_id: case.role_id,
+        });
+        Box::pin(async { drive(remove, context).await.is_ok() })
+    }),
+    ("policies", |context, case| {
+        let set = SetGroupOperation::new(SetGroupConfig {
+            actor: case.actor.clone(),
+            auth_context: AuthContext::from(&case.actor),
+            group_id: case.group_id,
+            policies: Vec::new(),
+            expected_hash: None,
+        });
+        Box::pin(async { drive(set, context).await.is_ok() })
+    }),
+    ("name", |context, case| {
+        let update = UpdateGroupOperation::new(UpdateGroupConfig {
+            actor: case.actor.clone(),
+            auth_context: AuthContext::from(&case.actor),
+            group_id: case.group_id,
+            change: GroupChange::Name("another".to_string()),
+        });
+        Box::pin(async { drive(update, context).await.is_ok() })
+    }),
+];
+
+const REALM_CHANGES: [LocalChange; 3] = [
+    ("realm administrator", |context, case| {
+        let grant = set_admin(&case.actor, case.member, true);
+        Box::pin(async { drive(grant, context).await.is_ok() })
+    }),
+    ("realm assignment", |context, case| {
+        let assign = AssignRolesOperation::new(AssignRolesInput {
+            actor: case.actor.clone(),
+            realm_id: case.actor.realm_id,
+            user_id: case.member,
+            role_ids: [case.realm_admin].into(),
+        });
+        Box::pin(async { drive(assign, context).await.is_ok() })
+    }),
+    ("realm role", |context, case| {
+        let realm_id = case.actor.realm_id;
+        let add = RealmRoleOperation::new(RealmRoleConfig {
+            actor: case.actor.clone(),
+            realm_id,
+            role: case.role(format!("/{realm_id}/g/**")),
+        });
+        Box::pin(async { drive(add, context).await.is_ok() })
+    }),
+];
+
+/// Two administrators of a realm and its group, a member of the group and their open request.
+async fn local_case() -> (Arc<DriverContext>, Actor, Case) {
+    let (base, first, second, group_id, admin) = two_administrators().await;
+    let realm_id = first.realm_id;
+    let document = RealmAuthorizationDocument::default_realm_doc(realm_id);
+    let realm_admin = document.roles.into_keys().next().unwrap();
+    let member = UserId::local(Ulid::generate(), realm_id);
+    let asking = Actor {
+        user_id: member,
+        ..first.clone()
+    };
+    let mut case = Case {
+        actor: second.clone(),
+        group_id,
+        admin,
+        realm_admin,
+        role_id: Ulid::nil(),
+        request_id: Ulid::nil(),
+        member,
+    };
+    let ask = case.join(&asking, JoinAction::Request { message: None });
+    case.request_id = drive(ask, &base).await.unwrap().request.request_id;
+    let role = case.role(format!("/{realm_id}/g/{group_id}/meta/**"));
+    case.role_id = role.role_id;
+    let role = Role {
+        assigned_users: [member].into(),
+        ..role
+    };
+    let add = AddRoleOperation::new(AddRoleConfig {
+        auth_context: AuthContext::from(&first),
+        actor: first.clone(),
+        realm_id,
+        group_id,
+        role,
+    });
+    drive(add, &base).await.unwrap();
+    let add = AddUserInput {
+        actor: first.clone(),
+        group_id,
+        user_id: second.user_id,
+        role_ids: [admin].into(),
+    };
+    drive(AddUserOperation::new(add), &base).await.unwrap();
+    (base, first, case)
+}
+
+/// The rights rows of a node: both documents and their reducer states.
+fn rights(context: &DriverContext, group_id: GroupId, realm_id: RealmId) -> Vec<Option<Vec<u8>>> {
+    let rows = MemoryStorage::rows(&context.storage_handle);
+    let documents = [
+        DocumentTarget::GroupAuthorization { group_id },
+        DocumentTarget::RealmAuthorization { realm_id },
+    ];
+    let states = [
+        AdminDocumentTarget::Group { group_id },
+        AdminDocumentTarget::Realm { realm_id },
+    ];
+    let documents = documents.map(|target| (target.storage_keyspace(), target.storage_key()));
+    let states = states.map(|target| (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)));
+    (documents.iter().chain(&states))
+        .map(|row| rows.get(row).map(|value| value.to_vec()))
+        .collect()
+}
+
+// The author of a local change loses the right to it between two storage calls of the change. The
+// change ends before the loss or not at all: another node counts everything this one did.
+#[tokio::test]
+async fn local_change_checked() {
+    let (base, first, case) = local_case().await;
+    let (group_id, realm_id) = (case.group_id, first.realm_id);
+    let elsewhere = Actor {
+        node_id: case.actor.node_id,
+        ..first.clone()
+    };
+    let remote = copy_of(&base).await;
+    let removal = remove(&elsewhere, group_id, case.actor.user_id);
+    drive(removal, &remote).await.unwrap();
+    let from_group = sent(&base, &remote);
+    let before = copy_of(&remote).await;
+    let removal = set_admin(&elsewhere, case.actor.user_id, false);
+    drive(removal, &remote).await.unwrap();
+    let from_realm = sent(&before, &remote);
+    // The change is made on the node of the first administrator, so its events have one origin.
+    let case = Case {
+        actor: Actor {
+            node_id: first.node_id,
+            ..case.actor
+        },
+        ..case
+    };
+    for ((name, change), realm) in (GROUP_CHANGES.iter().map(|change| (change, false)))
+        .chain(REALM_CHANGES.iter().map(|change| (change, true)))
+    {
+        let loss = if realm { &from_realm } else { &from_group };
+        let mut refused = false;
+        for at in 0.. {
+            let context = copy_of(&base).await;
+            let lose = async {
+                receive(&context, batch(realm_id, loss, 2)).await;
+            };
+            let running = change(&context, &case);
+            let ran = run_between(&context.storage_handle, at, running, lose).await;
+            let Some(changed) = ran else {
+                assert!(refused, "{name} never lost its right");
+                break;
+            };
+            refused |= !changed;
+            let other = copy_of(&base).await;
+            receive(&other, batch(realm_id, loss, 2)).await;
+            let records = sent(&base, &context);
+            if !records.is_empty() {
+                let applied = receive(&other, batch(realm_id, &records, 1)).await;
+                let reasons: Vec<_> = applied.rejections.iter().map(|one| &one.reason).collect();
+                assert!(reasons.is_empty(), "{name} at call {at}: {reasons:?}");
+            }
+            let (here, there) = (&context, &other);
+            assert_eq!(
+                rights(here, group_id, realm_id),
+                rights(there, group_id, realm_id),
+                "{name} at call {at}"
+            );
+        }
+    }
+}
+
+// The administrator who stayed as the last one gives the role to somebody else. The removal then
+// takes effect, on the node of the change as on the others.
+#[tokio::test]
+async fn last_administrator_leaves() {
+    let (base, first, case) = local_case().await;
+    let (group_id, realm_id) = (case.group_id, first.realm_id);
+    let second = &case.actor;
+    let (one, two) = (copy_of(&base).await, copy_of(&base).await);
+    drive(remove(&first, group_id, second.user_id), &one)
+        .await
+        .unwrap();
+    drive(remove(second, group_id, first.user_id), &two)
+        .await
+        .unwrap();
+    let removals = (sent(&base, &one), sent(&base, &two));
+    receive(&one, batch(realm_id, &removals.1, 2)).await;
+    receive(&two, batch(realm_id, &removals.0, 1)).await;
+    let before = (copy_of(&one).await, copy_of(&two).await);
+    drive(set_admin(&first, second.user_id, false), &one)
+        .await
+        .unwrap();
+    drive(set_admin(second, first.user_id, false), &two)
+        .await
+        .unwrap();
+    let removals = (sent(&before.0, &one), sent(&before.1, &two));
+    receive(&one, batch(realm_id, &removals.1, 2)).await;
+    receive(&two, batch(realm_id, &removals.0, 1)).await;
+
+    let kept = |admins: BTreeSet<UserId>| Actor {
+        user_id: admins.into_iter().next().unwrap(),
+        ..first.clone()
+    };
+    let group_admin = kept(group_admins(&one, group_id).await);
+    let realm_admin = kept(realm_admins(&one, realm_id).await);
+    let last = remove(&group_admin, group_id, group_admin.user_id);
+    assert!(drive(last, &one).await.is_err(), "the last one stays");
+    let last = set_admin(&realm_admin, realm_admin.user_id, false);
+    assert!(drive(last, &one).await.is_err(), "the last one stays");
+
+    let grants = (GROUP_CHANGES[..2].iter().map(|change| (change, false)))
+        .chain(REALM_CHANGES[..2].iter().map(|change| (change, true)));
+    for ((name, grant), realm) in grants {
+        let actor = if realm { &realm_admin } else { &group_admin };
+        let case = Case {
+            actor: actor.clone(),
+            ..case
+        };
+        let (here, there) = (copy_of(&one).await, copy_of(&two).await);
+        assert!(grant(&here, &case).await, "{name}");
+        let applied = receive(&there, batch(realm_id, &sent(&one, &here), 1)).await;
+        assert!(applied.rejections.is_empty(), "{name}");
+        let left = match realm {
+            true => realm_admins(&here, realm_id).await,
+            false => group_admins(&here, group_id).await,
+        };
+        assert_eq!(left, [case.member].into(), "{name}");
+        assert_eq!(
+            rights(&here, group_id, realm_id),
+            rights(&there, group_id, realm_id),
+            "{name}"
+        );
+    }
+}
