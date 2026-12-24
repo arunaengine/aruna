@@ -42,18 +42,13 @@ use aruna_core::metadata::protocol::{
 
 /// Records one drain pass delivers before it re-arms.
 pub const OUTBOX_DRAIN_BATCH: usize = 32;
-/// Wall-clock budget of one small record publish.
+/// Wall-clock budget of one record publish.
 const PUBLISH_DEADLINE: Duration = Duration::from_secs(10);
 /// Spacing between drain passes while entries remain undeliverable.
 pub const OUTBOX_RETRY_AFTER: Duration = Duration::from_secs(5);
 /// Definitive refusals one record is offered through before it is dropped.
 /// Unreachable holders never count: only a holder's own refusal does.
 const MAX_PUBLISH_REJECTIONS: u32 = 16;
-
-/// The budget of one publish of `bytes`: a long list of results needs its time on a slow line.
-fn publish_deadline(bytes: usize) -> Duration {
-    PUBLISH_DEADLINE + Duration::from_secs((bytes >> 17) as u64)
-}
 
 /// Kicks the outbox drain without persisting a timer of its own.
 pub fn schedule_outbox_drain(after: Duration) -> Effect {
@@ -308,14 +303,13 @@ impl PublishRecordOperation {
                 return self.store();
             }
         };
-        let deadline = publish_deadline(frame.len());
         let members = pending
             .iter()
             .map(|holder| {
                 Effect::Net(NetEffect::MetadataRequest(Box::new(metadata_request(
                     *holder,
                     frame.clone(),
-                    deadline,
+                    PUBLISH_DEADLINE,
                 ))))
             })
             .collect();
@@ -324,7 +318,7 @@ impl PublishRecordOperation {
             limit: self.asked.len(),
             members,
             form: GroupForm::All {
-                deadline: Some(deadline),
+                deadline: Some(PUBLISH_DEADLINE),
             },
         })))
     }
@@ -599,12 +593,6 @@ mod tests {
                 result: Ok(encode_message(reply).expect("reply encodes")),
             },
         )))))
-    }
-
-    #[test]
-    fn large_record_waits() {
-        assert_eq!(publish_deadline(4096), PUBLISH_DEADLINE);
-        assert_eq!(publish_deadline(4 << 20), Duration::from_secs(42));
     }
 
     #[test]
