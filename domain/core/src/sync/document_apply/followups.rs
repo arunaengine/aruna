@@ -16,11 +16,12 @@ use crate::document::{
     order_counter_key, order_entry_key,
 };
 use crate::id::NodeId;
-use crate::keyspaces::APPLIED_ORDER_KEYSPACE;
+use crate::keyspaces::{APPLIED_ORDER_KEYSPACE, NODE_STATS_KEYSPACE};
 use crate::operation::TransactionMode;
 use crate::row_plan::{PlanRows, Planned, RowPlan};
 use crate::structs::execution::notification_watch::dirty_marker_write;
 use crate::structs::identity::realm::RealmId;
+use crate::structs::storage::usage::{DIRTY_GLOBAL_KEY, dirty_group_key};
 use crate::structs::sync_quarantine::SyncQuarantineIdentity;
 
 /// An apply plan that also writes its follow-up row for `node` when it changed rows, keyed by
@@ -45,6 +46,25 @@ impl<P> QueuedApply<P> {
             .writes
             .push(followup_row(&self.node, &[self.identity], result)?);
         Ok(planned)
+    }
+
+    /// The marker that makes this node build and announce `target` again, if it is its own.
+    fn dirty_marker(&self, target: &DocumentTarget) -> Option<Row> {
+        let own = |node_id: &NodeId| *node_id == self.node.node_id;
+        let generation = || followup_id(&[self.identity]);
+        match target {
+            DocumentTarget::WatchInterest { realm_id, node_id } if own(node_id) => {
+                Some(dirty_marker_write(*realm_id, generation()))
+            }
+            DocumentTarget::NodeUsage {
+                node_id, group_id, ..
+            } if own(node_id) => {
+                let key = group_id.map_or(DIRTY_GLOBAL_KEY.to_vec(), dirty_group_key);
+                let generation = generation().to_bytes().to_vec();
+                Some((NODE_STATS_KEYSPACE, key.into(), generation.into()))
+            }
+            _ => None,
+        }
     }
 
     /// An admin change counts as applied once it changed rows; a duplicate changes none.
@@ -79,7 +99,7 @@ impl RowPlan for QueuedApply<ApplyEventPlan> {
     type Error = ApplyError;
 
     fn plan(&self, rows: &mut PlanRows) -> Step<Planned<ApplyOutcome>> {
-        let planned = self.plan.plan(rows)?;
+        let mut planned = self.plan.plan(rows)?;
         let ApplyOutcome::Applied {
             target, tombstone, ..
         } = &planned.output
@@ -91,6 +111,13 @@ impl RowPlan for QueuedApply<ApplyEventPlan> {
             metadata_graph_tombstones: tombstone.iter().map(|record| (**record).clone()).collect(),
             ..DocumentReconcileResult::default()
         };
+        // An own event from before a restore may replace newer content, which the marker brings back.
+        if let Some(marker) = self.dirty_marker(target) {
+            let stored = rows.read(target.storage_keyspace(), target.storage_key())?;
+            if (planned.writes.iter()).all(|(.., value)| Some(value) != stored.as_ref()) {
+                planned.writes.push(marker);
+            }
+        }
         self.queue(planned, result)
     }
 

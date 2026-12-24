@@ -4,9 +4,11 @@
 
 use super::*;
 use crate::notifications::watch::listing::{ListWatchesOperation, WatchScope};
+use aruna_core::document::{DocumentChange, DocumentOutboxEvent, DocumentOutboxRecord};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
-use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE};
+use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
+use aruna_core::row_plan::PlanOperation;
 use aruna_core::structs::execution::notification_watch::{
     INTEREST_ENTRY_CAP, dirty_marker_write, interest_dirty_key,
 };
@@ -16,10 +18,12 @@ use aruna_core::structs::execution::notification_watch::{
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId, RealmNodeKind};
+use aruna_core::testing::snapshot_apply;
 use aruna_core::user::id::UserId;
 use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::{scan_prefix, write_entries};
 use aruna_storage::storage::memory::MemoryStorage;
 use tempfile::{TempDir, tempdir};
 use ulid::Ulid;
@@ -768,6 +772,85 @@ async fn regrant_restores_digest() {
         .expect("restored digest");
     assert_eq!(digest.entries.len(), 1);
     assert_eq!(digest.entries[0].path_prefix, prefix);
+}
+
+/// Applies a digest of `node_id` from its `series` on the node of `ctx`, as a pass there does.
+async fn apply_digest(
+    ctx: &DriverContext,
+    (local, node_id): (NodeId, NodeId),
+    event: (Vec<u8>, DocumentChange),
+    series: u32,
+) {
+    let realm_id = RealmId([7u8; 32]);
+    let target = DocumentTarget::WatchInterest { realm_id, node_id };
+    let apply = snapshot_apply((local, node_id), (realm_id, target), event, series);
+    drive(PlanOperation::new(apply), ctx).await.unwrap();
+}
+
+/// The digest announced last, as the outbox holds it.
+async fn announced_digest(ctx: &DriverContext) -> (Vec<u8>, DocumentChange) {
+    let rows = scan_prefix(&ctx.storage_handle, SYNC_OUTBOX_KEYSPACE, b"").await;
+    let announced = rows.iter().map(|(_, value)| {
+        let record: DocumentOutboxRecord = postcard::from_bytes(value).unwrap();
+        match record.event {
+            DocumentOutboxEvent::Upsert { bytes, change } => (bytes, change),
+            event => panic!("not a digest: {event:?}"),
+        }
+    });
+    let newest = announced.max_by_key(|(_, change)| change.current.generation);
+    newest.expect("an announced digest")
+}
+
+// A restored node gets back a digest from before its restore. The higher number replaces the newer
+// one, until the recovery builds the digest from the watches again, which the peers then take.
+#[tokio::test]
+async fn returned_digest_recovers() {
+    let (realm_id, node_id, remote) = (RealmId([7u8; 32]), node(14), node(15));
+    let restored = DriverContext::storage_and_tasks(MemoryStorage::open());
+    let peer = DriverContext::storage_and_tasks(MemoryStorage::open());
+    let mut config = install_realm_config(&restored, realm_id, &[node_id, remote]).await;
+    config.seed_default_placement();
+    let owner = user_for_holder(realm_id, &config, node_id);
+    let actor = Actor {
+        node_id,
+        user_id: owner,
+        realm_id,
+    };
+    let key = realm_id.as_bytes().to_vec().into();
+    let row = config.to_bytes(&actor).unwrap().into();
+    let rows = vec![(aruna_core::keyspaces::REALM_CONFIG_KEYSPACE, key, row)];
+    write_entries(&restored.storage_handle, rows).await;
+    let group_id = Ulid::from_parts(7, 7);
+    install_authorization(&restored, realm_id, node_id, group_id, owner, &[]).await;
+    let prefix = metadata_prefix(group_id, "a");
+    let watch = create_local_watch(&restored.storage_handle, owner, prefix, mask(), 1);
+    watch.await.expect("the watch is stored");
+    assert!(publish_watch_interest(&restored, node_id).await.unwrap());
+    let wanted = read_digest(&restored, realm_id, node_id).await.unwrap();
+    assert_eq!(wanted.entries.len(), 1);
+
+    let (_, mut change) = announced_digest(&restored).await;
+    change.current.generation += 1_000;
+    let empty = WatchInterestDigest::from_subscriptions(node_id, []);
+    let before = (empty.to_bytes().unwrap(), change);
+    apply_digest(&peer, (remote, node_id), before.clone(), 0).await;
+    apply_digest(&restored, (node_id, node_id), before, 0).await;
+    let replaced = read_digest(&restored, realm_id, node_id).await;
+    assert_eq!(replaced, Some(empty));
+
+    let due = drive(InterestOperation::restore(), &restored)
+        .await
+        .unwrap();
+    assert!(due, "nothing builds the digest again");
+    assert!(publish_watch_interest(&restored, node_id).await.unwrap());
+    let announced = announced_digest(&restored).await;
+    apply_digest(&peer, (remote, node_id), announced.clone(), 7).await;
+    apply_digest(&restored, (node_id, node_id), announced, 7).await;
+    for ctx in [&peer, &restored] {
+        let digest = read_digest(ctx, realm_id, node_id).await;
+        assert_eq!(digest.as_ref(), Some(&wanted));
+        assert_eq!(dirty_count(ctx).await, 0, "the recovery ends");
+    }
 }
 
 #[tokio::test]
