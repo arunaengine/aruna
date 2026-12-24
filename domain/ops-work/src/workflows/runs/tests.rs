@@ -1691,7 +1691,7 @@ pub(super) fn ingress() -> IngressNode {
 fn builds_child_spec() {
     let run = sample_run();
     let mut request = start_task();
-    request.expected_outputs = ["in.txt", "out/"]
+    request.expected_outputs = ["in.txt", "out/", ".", "./a//*.bam"]
         .map(|pattern| ExpectedOutput {
             pattern: pattern.into(),
         })
@@ -1725,7 +1725,7 @@ fn builds_child_spec() {
     assert_eq!(spec.file_outputs.len(), 2);
     assert_eq!(
         spec.tags[WORKFLOW_OUTPUTS_TAG],
-        r#"["/uwe/work/in.txt","/uwe/work/out"]"#
+        r#"["/uwe/work/in.txt","/uwe/work/out","/uwe/work","/uwe/work/a/*.bam"]"#
     );
     assert_eq!(spec.resources.cpu_cores, Some(2));
     assert_eq!(

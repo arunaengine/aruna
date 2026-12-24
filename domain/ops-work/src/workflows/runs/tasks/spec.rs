@@ -21,6 +21,7 @@ use aruna_core::structs::storage::node_info::{LOCATION_LABEL_KEY, NODE_LABEL_KEY
 use aruna_workflow_contract::host::StartTask;
 use aruna_workflow_contract::{ArunaStepSettings, ContractError};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use ulid::Ulid;
 
 /// The key of uwe's canonical task specification: another key means another task.
@@ -177,8 +178,10 @@ pub fn task_spec(
         (WORKFLOW_RUN_TAG.to_owned(), record.run_id.to_string()),
         (WORKFLOW_TASK_TAG.to_owned(), task_key.to_owned()),
     ]);
-    let named: Vec<_> = (request.expected_outputs.iter())
-        .map(|output| container_path(&folders.work, output.pattern.trim_end_matches('/')))
+    let named: Vec<PathBuf> = (request.expected_outputs.iter())
+        .map(|output| container_path(&folders.work, &output.pattern))
+        // The parts leave out `.` and empty ones, like in `./x/`, as the paths of inputs have none.
+        .map(|pattern| Path::new(&pattern).components().collect())
         .collect();
     let named = serde_json::json!(named).to_string();
     tags.insert(WORKFLOW_OUTPUTS_TAG.to_owned(), named);
