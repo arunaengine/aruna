@@ -1,5 +1,5 @@
 //! Gives the changes of four admin documents to every node in random orders and compares the nodes
-//! with a plain reading of the rules.
+//! with a plain reading of the rules. One node is dishonest and names old, future or no events.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -12,7 +12,7 @@ use super::event_rules::{
     Change, NODES, Rules, SUBJECTS, Sent, Subject, document, group, node_change, operation, public,
     role_id, secret, target, user,
 };
-use super::fixtures::realm;
+use super::fixtures::{realm, signer};
 use super::passes::PassNode;
 use super::plan_tests::Stored;
 use super::waiting::WaitingEvent;
@@ -26,6 +26,7 @@ use crate::keyspaces::{
     DOCUMENT_STATE_KEYSPACE,
 };
 use crate::reducer::{AdminDocumentState, decode_reducer_state};
+use crate::state_event::StateEvent;
 use crate::storage_entries::reducer_state_key;
 use crate::structs::identity::auth::Actor;
 use crate::structs::identity::group::GroupAuthorizationDocument;
@@ -37,16 +38,38 @@ use crate::structs::identity::user::User;
 use crate::user::id::UserId;
 use crate::user::validation::SERVICE_GROUP_ATTRIBUTE;
 
-/// The last node belongs to the realm, but makes nothing.
+/// The first nodes are honest, the last one is not.
 const HONEST: usize = NODES - 1;
+const DISHONEST: usize = HONEST;
 /// The first user owns the group and administers the realm for good.
 const USERS: u8 = 4;
+/// A number no origin reaches.
+const NEVER: u64 = 1_000;
+
+/// What the dishonest node does to the clocks of a change it could make.
+#[derive(Clone, Copy, Debug)]
+struct Lie {
+    /// The honest node whose view it starts from.
+    view: usize,
+    /// Takes this much off the number of one origin in one of the clocks.
+    less: Option<(usize, usize, u64)>,
+    /// Names an event of an honest node that comes later or never.
+    ahead: Option<(usize, usize, bool)>,
+    /// Gives the number a second time, to an event that names one that never comes.
+    twice: bool,
+}
+
 #[derive(Clone, Debug)]
 enum Turn {
     Make {
         node: usize,
         author: u8,
         change: Change,
+    },
+    Lie {
+        author: u8,
+        change: Change,
+        lie: Lie,
     },
     /// Some of the events a node lacks arrive, whatever they name; a lost pass moves no cursor.
     Give {
@@ -68,11 +91,25 @@ fn change() -> impl Strategy<Value = Change> {
     ]
 }
 
+fn lie() -> impl Strategy<Value = Lie> {
+    let clock = || (0..SUBJECTS.len(), 0..NODES);
+    let less = prop::option::weighted(0.6, (clock(), 1..6u64));
+    let ahead = prop::option::weighted(0.3, (clock(), any::<bool>()));
+    (0..HONEST, less, ahead, prop::bool::weighted(0.3)).prop_map(|(view, less, ahead, twice)| Lie {
+        view,
+        less: less.map(|((clock, origin), by)| (clock, origin, by)),
+        ahead: ahead.map(|((clock, origin), never)| (clock, origin, never)),
+        twice,
+    })
+}
+
 fn turns() -> impl Strategy<Value = Vec<Turn>> {
     let picks = prop::collection::vec(any::<usize>(), 1..6);
     let turn = prop_oneof![
         4 => (0..HONEST, 0..USERS, change())
             .prop_map(|(node, author, change)| Turn::Make { node, author, change }),
+        2 => (0..USERS, change(), lie())
+            .prop_map(|(author, change, lie)| Turn::Lie { author, change, lie }),
         5 => (0..HONEST, picks, prop::bool::weighted(0.2))
             .prop_map(|(node, picks, lost)| Turn::Give { node, picks, lost }),
     ];
@@ -272,6 +309,75 @@ impl World {
         }
     }
 
+    /// The dishonest node makes what it wants and names what it wants.
+    fn lie(&mut self, author: u8, change: Change, lie: Lie) {
+        let subject = change.subject();
+        let (mut own, mut known) = self.clocks(lie.view, subject);
+        let made = |sent: &&Sent| {
+            sent.subject == subject && sent.event.origin_node_id == public(DISHONEST)
+        };
+        let last = self.rules.sent.iter().filter(made);
+        let last = last.map(|sent| sent.event.origin_seq).max().unwrap_or(0);
+        let founded: u64 = 5;
+        let mut alter = |clock: usize, origin: usize, to: &dyn Fn(u64) -> u64| {
+            let clock = match (clock, known.as_mut()) {
+                (0, _) | (_, None) => &mut own,
+                (1, Some(known)) => &mut known.nodes,
+                (2, Some(known)) => &mut known.rights,
+                (_, Some(known)) => match known.group.as_mut() {
+                    Some((_, clock)) => clock,
+                    None => &mut known.nodes,
+                },
+            };
+            let number = to(clock.sequence_for(&public(origin)));
+            clock.origins.insert(public(origin), number);
+        };
+        if let Some((clock, origin, by)) = lie.less {
+            // What the realm began with stays named, so the oracle needs no rule for less.
+            let least = if origin == 0 { founded } else { 0 };
+            alter(clock, origin, &|number| {
+                number.saturating_sub(by).max(least.min(number))
+            });
+        }
+        if let Some((clock, origin, never)) = lie.ahead {
+            alter(clock, origin, &|number| match never {
+                true => number + NEVER,
+                false => number + 1,
+            });
+        }
+        for origin in 0..NODES {
+            for clock in std::iter::once(&mut own).chain(known.iter_mut().flat_map(clocks_of)) {
+                if clock.sequence_for(&public(origin)) == 0 {
+                    clock.origins.remove(&public(origin));
+                }
+            }
+        }
+        own.origins.remove(&public(DISHONEST));
+        if last > 0 {
+            own.origins.insert(public(DISHONEST), last);
+        }
+        // Who founds a realm is first come, first served: a node without a config believes anyone.
+        let founds = own.sequence_for(&public(0)) == 0;
+        if founds && change == Change::Node(DISHONEST, Some(true)) {
+            return;
+        }
+        let op = operation(change);
+        let event = self.event(
+            DISHONEST,
+            author,
+            subject,
+            op.clone(),
+            own.clone(),
+            known.clone(),
+        );
+        self.send(event, subject, author, Some(change));
+        if lie.twice {
+            own.origins.insert(public(0), NEVER);
+            let event = self.event(DISHONEST, author, subject, op, own, known);
+            self.send(event, subject, author, Some(change));
+        }
+    }
+
     /// An event as it comes in its topic.
     fn arrival(&self, index: usize) -> (irokle::TopicId, BatchEvent) {
         let sent = &self.rules.sent[index];
@@ -361,6 +467,11 @@ impl World {
                     author,
                     change,
                 } => self.make(node, author, change),
+                Turn::Lie {
+                    author,
+                    change,
+                    lie,
+                } => self.lie(author, change, lie),
                 Turn::Give { node, picks, lost } => {
                     let mut chosen = Vec::new();
                     for pick in picks {
@@ -374,6 +485,7 @@ impl World {
                 }
             }
         }
+        self.join();
         // At the end every node gets the rest, each in another order.
         for node in 0..self.nodes.len() {
             let missing =
@@ -387,11 +499,70 @@ impl World {
             self.give(node, &missing, false);
         }
         for sent in &self.rules.sent {
-            assert_eq!(sent.verdict, Some(true), "an honest change counts");
+            let honest = sent.event.origin_node_id != public(DISHONEST);
+            assert!(
+                !honest || sent.verdict == Some(true),
+                "an honest change counts"
+            );
         }
         for node in 1..self.nodes.len() {
             assert_eq!(self.agreed(node), self.agreed(0), "node {node} agrees");
         }
+    }
+
+    /// A new node gets the documents as node 0 has them now, signed with the realm key, but not the
+    /// events that led to them. What node 0 did not take in yet comes before and after.
+    fn join(&mut self) {
+        // Of two names given side by side the state says none, so node 0 decides before it signs.
+        if self.state(0, Subject::Group).undecided().is_some() {
+            self.make(0, 0, Change::Name(Subject::Group, 0));
+        }
+        let (first, arrived) = &self.nodes[0];
+        let (_, waiting) = self.rules.expected(arrived);
+        let taken: BTreeSet<usize> = arrived.difference(&waiting).copied().collect();
+        let mut joining = PassNode::default();
+        let states = SUBJECTS.iter().rev().map(|subject| {
+            let (target, placement) = document(*subject);
+            let state = StateEvent {
+                event_id: Ulid::from_parts(9, *subject as u128),
+                realm_id: realm(),
+                cut: 1,
+                state: self.state(0, *subject),
+            };
+            let state = Box::new(state.sign(&signer()).unwrap());
+            let topic = target.sync_topic_id(realm(), &placement);
+            let event = BatchEvent {
+                event: DocumentEvent::AdminState {
+                    target,
+                    state,
+                    placement,
+                },
+                actor: irokle::ActorId::from_bytes([3; 32]),
+                actor_seq: 1,
+                position: 0,
+                publisher_allowed: false,
+            };
+            (topic, event)
+        });
+        let states: Vec<_> = states.collect();
+        assert!(!first.rows.is_empty());
+        self.nodes.push((PassNode::default(), taken.clone()));
+        let node = self.nodes.len() - 1;
+        let early =
+            (0..self.rules.sent.len()).filter(|index| !taken.contains(index) && index % 2 == 0);
+        for index in early.collect::<Vec<_>>() {
+            let event = self.arrival(index);
+            joining.topics.entry(event.0).or_default().push(event.1);
+            self.nodes[node].1.insert(index);
+        }
+        let result = joining.pass();
+        assert!(result.targets.is_empty(), "without a state nothing counts");
+        for (topic, event) in states {
+            joining.topics.entry(topic).or_default().push(event);
+            joining.pass();
+        }
+        self.nodes[node].0 = joining;
+        self.check(node);
     }
 
     /// All that the four documents say on a node.
@@ -431,6 +602,13 @@ struct Documents {
     account: User,
 }
 
+fn clocks_of(known: &mut KnownClocks) -> impl Iterator<Item = &mut AdminDocumentClock> {
+    let group = known.group.iter_mut().map(|(_, clock)| clock);
+    [&mut known.nodes, &mut known.rights]
+        .into_iter()
+        .chain(group)
+}
+
 // A change counts by the right its author held, also where that right is gone by now.
 #[test]
 fn earlier_right_counts() {
@@ -444,6 +622,20 @@ fn earlier_right_counts() {
     world.give(0, &[renamed], false);
     let name = world.state(0, Subject::Group).materialized_group_name();
     assert_eq!(name.as_deref(), Some("group 7"));
+}
+
+// The owner of a group is nobody for who had not heard of its creation.
+#[test]
+fn unseen_group_refused() {
+    let mut world = World::new();
+    let (_, known) = world.clocks(0, Subject::Group);
+    let change = Change::Name(Subject::Group, 7);
+    let none = AdminDocumentClock::default();
+    let event = world.event(DISHONEST, 0, Subject::Group, operation(change), none, known);
+    world.send(event, Subject::Group, 0, Some(change));
+    let renamed = world.rules.sent.len() - 1;
+    world.give(0, &[renamed], false);
+    assert_eq!(world.rules.sent[renamed].verdict, Some(false));
 }
 
 proptest! {

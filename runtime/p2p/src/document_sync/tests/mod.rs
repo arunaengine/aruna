@@ -98,6 +98,7 @@ mod fanout;
 mod federated;
 mod git;
 mod group_targets;
+mod joining;
 mod lifecycle;
 mod links;
 mod packed_events;

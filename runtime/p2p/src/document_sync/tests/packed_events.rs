@@ -315,7 +315,7 @@ fn held_events(service: &DocumentSyncService, topic_id: ::irokle::TopicId) -> Ve
 
 /// Brings `to` what it lacks of `topics` from `from`, in one stream. `lose` names the ops that a
 /// broken connection took.
-fn exchange(
+pub(super) fn exchange(
     from: &DocumentSyncService,
     to: &DocumentSyncService,
     topics: &[::irokle::TopicId],
