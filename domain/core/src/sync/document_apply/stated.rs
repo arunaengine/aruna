@@ -150,15 +150,6 @@ impl RowPlan for DecidedPlan {
             old.extend(stored.into_iter().map(|(key, _)| (space, key)));
         }
         rows.stage(old, self.writes.clone());
-        // Who owns a login can depend on other accounts, so all of them are there first.
-        for signed in &self.events {
-            let target = signed.payload.sync_target();
-            if let Ok(StatedDocument::User(user)) = signed.payload.document(rows.now_ms()) {
-                let user = postcard::to_allocvec(&user).map_err(invalid)?;
-                let row = (target.storage_keyspace(), target.storage_key(), user.into());
-                rows.stage(Vec::new(), vec![row]);
-            }
-        }
         for signed in &self.events {
             let plan = StatePlan {
                 target: signed.payload.sync_target(),

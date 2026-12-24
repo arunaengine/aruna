@@ -23,10 +23,9 @@ use crate::structs::identity::auth::Role;
 type Live = BTreeMap<AdminDocumentDot, Option<String>>;
 
 impl AdminDocumentState {
-    /// What `states` of one document say together, in whatever order they come; `None` without a
-    /// state and for states of different documents. A value goes where a state applied its event and
-    /// replaced it since. A state that never applied the event, also by refusing it, says nothing
-    /// about it.
+    /// What `states` of one document say together, in any order; `None` for different documents. A
+    /// value goes where a state applied its event and replaced it since. A state that never applied
+    /// it, also by refusing it, says nothing about it.
     pub fn joined(states: &[Self]) -> Option<Self> {
         let target = &states.first()?.target;
         if states.iter().any(|state| state.target != *target) {
