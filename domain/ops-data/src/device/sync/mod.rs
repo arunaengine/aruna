@@ -211,7 +211,7 @@ impl Operation for FolderPassOperation {
                 Err(error) => self.fail(error.into()),
             },
             PassStep::Download => {
-                result.child::<usize, IoError>()?.ok();
+                self.plan.uploads += result.child::<usize, IoError>()?.unwrap_or_default();
                 self.store()
             }
             PassStep::Store => {

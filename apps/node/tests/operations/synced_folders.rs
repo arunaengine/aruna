@@ -662,6 +662,16 @@ async fn keeps_colleague_version() -> TestResult<()> {
         put_object(&realm, &server.context, group_id, key, b"from a colleague").await?;
     }
     await_uploads(&realm).await?;
+
+    // While the copy of the colleague's version cannot be written, the local edit waits too.
+    let spool = root.path().join(".aruna/tmp");
+    std::fs::create_dir_all(root.path().join(".aruna"))?;
+    std::fs::write(&spool, b"no directory")?;
+    reconcile_folder(&device, &folder).await?;
+    await_uploads(&realm).await?;
+    let saved = read_object(&realm, &server.context, group_id, "note.txt").await?;
+    assert_eq!(saved, b"from a colleague", "covered without a copy");
+    std::fs::remove_file(&spool)?;
     reconcile_folder(&device, &folder).await?;
 
     let mut copies = 0;

@@ -45,6 +45,9 @@ pub struct Download {
     /// The synced bytes the entry already had, carried so a refused write
     /// cannot lose them.
     pub synced: Option<SyncedBytes>,
+    /// The outbox row of the local version. Its upload covers the remote one, so the row is
+    /// written only with the conflicted copy.
+    pub upload: Option<(&'static str, Key, Value)>,
 }
 
 /// What one reconciled page decided.
@@ -393,8 +396,11 @@ impl ReconcileFolderOperation {
                     local,
                     remote,
                 )?;
-                if upload && self.push_upload(index, relative, false, local, base.as_ref())? {
-                    self.plan.uploads += 1;
+                if upload
+                    && self.push_upload(index, relative, false, local, base.as_ref())?
+                    && let Some(download) = self.plan.downloads.last_mut()
+                {
+                    download.upload = self.writes.pop();
                 }
             }
             SyncAction::Report(entry) => {
@@ -458,6 +464,7 @@ impl ReconcileFolderOperation {
             conflicted: planned.conflicted,
             local: local.map(EntrySide::from_local),
             synced: base.synced.clone(),
+            upload: None,
         });
         self.push_base(
             relative,
@@ -1022,8 +1029,8 @@ pub(super) mod pure_tests {
 
     #[test]
     fn plans_conflict_copy() {
-        // Both sides changed: the local bytes are published and the remote
-        // version is only ever added beside them.
+        // Both sides changed: the remote version is only ever added beside the local bytes,
+        // which are published with that copy and never without it.
         let version = Ulid::from_bytes([3u8; 16]);
         let (operation, base) = operation(
             Some(observed("5-2-2-2")),
@@ -1031,10 +1038,16 @@ pub(super) mod pure_tests {
             Some(head(version, false)),
         );
         let plan = run(operation, base);
-        assert_eq!(plan.uploads, 1);
+        assert_eq!(plan.uploads, 0);
         assert_eq!(plan.downloads.len(), 1);
         assert!(plan.downloads[0].conflicted);
         assert_eq!(plan.downloads[0].guard, WriteGuard::MustNotExist);
+        let (_, _, row) = plan.downloads[0]
+            .upload
+            .as_ref()
+            .expect("the copy queues it");
+        let row = SyncUpload::from_bytes(row).expect("row decodes");
+        assert_eq!(row.remote_version, Some(version));
     }
 
     #[test]
