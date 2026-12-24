@@ -5,8 +5,11 @@
 use super::super::announce::tests::nodes::{
     admit, hand_over, meet, stored_config, wait_until, write_rows,
 };
-use super::super::decide::tests::decided;
+use super::super::decide::realm_key;
+use super::super::decide::tests::{decided, decided_by};
+use super::super::export::tests::states_of;
 use super::super::rows::decode;
+use super::super::tests::OldFolder;
 use super::*;
 use crate::copy::tests::{NodeRows, node_rows};
 use crate::merge::peer_tests::Peer;
@@ -15,18 +18,22 @@ use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::document::DocumentTarget;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, DISTRIBUTION_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
-    FEDERATION_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEY, NODE_STATS_KEYSPACE, OWNER_INDEX_KEYSPACE,
-    REALM_CONFIG_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
-    USER_KEYSPACE,
+    FEDERATION_KEYSPACE, GROUP_DELETE_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEY,
+    NODE_STATS_KEYSPACE, OWNER_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE,
+    SUBJECT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::placement::target_placement_ref;
 use aruna_core::storage_entries::reducer_state_key;
+use aruna_core::structs::identity::auth::NodeCapabilities;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
+use aruna_core::structs::identity::group_delete::{GroupDeletePhase, GroupDeleteRecord};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId, RealmNodeKind,
 };
 use aruna_core::structs::identity::user::User;
+use aruna_ops_identity::groups::deletion::coordinator::InstallOnboardingOperation;
+use aruna_ops_identity::onboarding::issue_ticket::{IssueSyncInput, IssueSyncOperation};
 use serde::de::DeserializeOwned;
 use std::collections::BTreeSet;
 use tokio::runtime::Runtime;
@@ -184,16 +191,24 @@ fn shared(rows: &NodeRows) -> NodeRows {
 }
 
 // Three nodes start with what their realm decided on. A fourth one joins, knows only the settings
-// and gets the rights, groups and users from the signed states of the others.
+// and gets the rights, groups, users and a deleted group from the signed states of the others.
 #[test]
 fn joined_node_learns() {
-    let (folders, cut) = decided([1, 2, 3]);
+    let group_id = Ulid::from_parts(4, 4);
+    let (folders, cut) = decided_by([1, 2, 3].map(|number| {
+        let folder = OldFolder::new(named_kind(), number);
+        assert_eq!(folder.add_deleted(), group_id);
+        assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
+        states_of(folder)
+    }));
     let (kind, runtime) = (named_kind(), Runtime::new().unwrap());
     let (mut nodes, mut realm) = (Vec::new(), None);
     let mut roots: Vec<PathBuf> = folders
         .iter()
         .map(|(folder, _)| folder.to.clone())
         .collect();
+    let read_only = OpenOptions::new().read_only(true);
+    let (signer, _) = realm_key(&open_stopped(&roots[0], read_only).unwrap()).unwrap();
     for root in &roots {
         let request = TakeRequest {
             database_path: root.clone(),
@@ -234,9 +249,31 @@ fn joined_node_learns() {
     rows.retain(|(space, key), _| {
         space == REALM_CONFIG_KEYSPACE || space == DOCUMENT_STATE_KEYSPACE && *key == settings[..]
     });
+    // Its ticket leaves out the group that was deleted before the realm left its history behind.
+    let NodeCapabilities::Management {
+        realm_signing_key, ..
+    } = signer
+    else {
+        panic!("the first node manages the realm");
+    };
+    let ticket = IssueSyncOperation::new(IssueSyncInput {
+        realm_signing_key,
+        realm_id: realm,
+        node_id: secret.public(),
+        issuer_node_id: management.net.node_id(),
+        now: 100,
+        ttl_secs: 300,
+    });
+    let ticket = (management.runtime).block_on(drive(ticket, management.context.as_ref()));
+    let install = InstallOnboardingOperation::new(&ticket.unwrap(), realm, secret.public(), 100);
     roots.push(roots[0].with_file_name("joined"));
     write_rows(&roots[3], kind, &rows);
-    nodes.push(Peer::open(&roots[3], kind, secret, realm));
+    let joined = Peer::open(&roots[3], kind, secret, realm);
+    (joined
+        .runtime
+        .block_on(drive(install, joined.context.as_ref())))
+    .unwrap();
+    nodes.push(joined);
     meet(&nodes, realm);
     hand_over(&nodes, realm, change);
     // The settings go on changing while the shards move.
@@ -252,6 +289,12 @@ fn joined_node_learns() {
         let open: BTreeSet<_> = open.map(|(space, _)| space).collect();
         (!open.is_empty()).then(|| format!("{open:?} differ"))
     });
+    let deleted = (
+        GROUP_DELETE_KEYSPACE.to_string(),
+        group_id.to_bytes().to_vec(),
+    );
+    let deleted = GroupDeleteRecord::from_bytes(&nodes[3].rows()[&deleted]).unwrap();
+    assert_eq!(deleted.phase, GroupDeletePhase::Deleted);
     for (node, root) in nodes.into_iter().zip(&roots) {
         node.stop(root, kind);
     }

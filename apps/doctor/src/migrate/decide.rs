@@ -127,7 +127,7 @@ fn decide(request: &DecideRequest) -> Result<usize, BackupError> {
 }
 
 /// The key of the realm and the id of the node that holds it.
-fn realm_key(node: &Database) -> Result<(NodeCapabilities, NodeId), BackupError> {
+pub(super) fn realm_key(node: &Database) -> Result<(NodeCapabilities, NodeId), BackupError> {
     let state = node_state(node)?.ok_or_else(|| refused("the node has no realm".to_string()))?;
     let PersistedNodeIdentity::Management { realm_private_pem } = &state.identity else {
         return Err(refused(

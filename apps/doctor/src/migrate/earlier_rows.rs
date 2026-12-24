@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::admin_events::OldAdminEvent;
 use super::rows::{Fate, RowError, Run, decode};
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::auth::LASTING_GRANT_SECS;
@@ -14,6 +15,7 @@ use aruna_core::structs::execution::job::rows::job_schedule_key;
 use aruna_core::structs::execution::notification::{
     NotificationClass, NotificationKind, NotificationOutboxRecord, NotificationRecord,
 };
+use aruna_core::structs::identity::group_delete::GroupDeleteRecord;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, TokenRevocation};
 use aruna_core::structs::storage::distribution::source_root::SourceRoot;
 use aruna_core::structs::storage::group_backend::{BUCKET_TEMPLATE, GroupStorage};
@@ -36,6 +38,24 @@ enum Renewed {
     Same,
     Value(Vec<u8>),
     Gone,
+}
+
+/// The record of a deleted group loses its event, which has another form now and belongs to the
+/// history that stays behind. The rows with longer keys tell of attempts and stay.
+pub(super) fn renew_deletions(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
+    renew(run, name, |key, value| {
+        if key.len() != size_of::<Ulid>() {
+            return Ok(Renewed::Same);
+        }
+        let (plan, phase, deleted_by, _event): (_, _, _, Option<OldAdminEvent>) = decode(value)?;
+        let record = GroupDeleteRecord {
+            plan,
+            phase,
+            deleted_by,
+            event: None,
+        };
+        Ok(Renewed::Value(record.to_bytes()?))
+    })
 }
 
 /// Notices and their outbox gain the watch they were sent for, which older ones do not name.
@@ -273,10 +293,10 @@ mod tests {
     use aruna_core::auth::{MAX_TOKEN_LIFETIME, user_cutoff_hash};
     use aruna_core::calls::{IoResult, Next};
     use aruna_core::keyspaces::{
-        ABE_REKEY_KEYSPACE, DOCUMENT_STATE_KEYSPACE, NOTIFICATION_INBOX_KEYSPACE,
-        NOTIFICATION_OUTBOX_KEYSPACE, OBJECT_METADATA_KEYSPACE, REALM_CONFIG_KEYSPACE,
-        SCHEDULE_INDEX_KEYSPACE, SOURCE_ROOT_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
-        USER_ACCESS_KEYSPACE, USER_KEYSPACE,
+        ABE_REKEY_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_DELETE_KEYSPACE,
+        NOTIFICATION_INBOX_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE, OBJECT_METADATA_KEYSPACE,
+        REALM_CONFIG_KEYSPACE, SCHEDULE_INDEX_KEYSPACE, SOURCE_ROOT_KEYSPACE,
+        STORAGE_BACKEND_KEYSPACE, USER_ACCESS_KEYSPACE, USER_KEYSPACE,
     };
     use aruna_core::operation::Operation;
     use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
@@ -284,6 +304,7 @@ mod tests {
     use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobState};
     use aruna_core::structs::execution::job::local::{due_index_key, external_due_key};
     use aruna_core::structs::execution::source_connector::SourceConnectorKind;
+    use aruna_core::structs::identity::group_delete::GroupDeletePhase;
     use aruna_core::structs::identity::user::User;
     use aruna_core::structs::storage::backend_import::TokenGrant;
     use aruna_core::structs::storage::blob::UserAccess;
@@ -334,6 +355,24 @@ mod tests {
                 assert_eq!(new.rows, kept, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn deletions_lose_events() {
+        let old = OldFolder::new(named_kind(), 1);
+        let group_id = old.add_deleted();
+        let mut before = node_rows(&old.from);
+        before.retain(|(space, _), _| space == GROUP_DELETE_KEYSPACE);
+        let mut new = old.step(GROUP_DELETE_KEYSPACE);
+        assert_eq!(new.unreadable, Vec::<String>::new());
+        let key = &group_id.to_bytes()[..];
+        let row = (GROUP_DELETE_KEYSPACE.to_string(), key.to_vec());
+        let record = GroupDeleteRecord::from_bytes(&new.rows.remove(&row).unwrap()).unwrap();
+        assert_eq!(record.phase, GroupDeletePhase::Deleted);
+        assert_eq!((record.plan.group_id, record.event), (group_id, None));
+        // The mark of an attempt that was cancelled stays as it was.
+        before.remove(&row);
+        assert_eq!((new.rows, before.len()), (before.clone(), 1));
     }
 
     #[test]

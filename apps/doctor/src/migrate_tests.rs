@@ -12,13 +12,27 @@ use crate::copy::tests::{NodeRows, database_rows, node_rows};
 use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
 use crate::tests::fixtures::{built_kinds, named_kind, open_database, write_realm_node};
+use aruna_core::admin_documents::{
+    AdminDocumentClock, AdminDocumentDot, AdminDocumentOperation, AdminDocumentTarget,
+};
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, JOB_KEYSPACE, NODE_STATE_KEYSPACE, RECENT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    AUTH_KEYSPACE, GROUP_DELETE_KEYSPACE, JOB_KEYSPACE, NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    RECENT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+};
+use aruna_core::reducer::paths::GROUP_DELETED_PATH;
+use aruna_core::reducer::{AdminAttributeVersion, AdminDocumentState};
+use aruna_core::storage_entries::reducer_state_entry;
+use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::group_delete::{
+    GroupDeleteCertificate, GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
 };
 use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, MIGRATION_ROW, encode_layout};
+use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::user::id::UserId;
 use commonstorage::backup::BackupError;
 use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
 use std::path::{Path, PathBuf};
+use ulid::Ulid;
 
 type CheckHook = Box<dyn Fn(&Path)>;
 
@@ -57,6 +71,68 @@ impl OldFolder {
             dry_run,
         };
         migrate(&request, |_| Ok(u64::MAX))
+    }
+
+    /// Adds a group that was deleted long ago, with its event in the form of the old release.
+    pub(super) fn add_deleted(&self) -> Ulid {
+        let rows = node_rows(&self.from);
+        let mut keys = rows
+            .keys()
+            .filter(|(space, _)| space == REALM_CONFIG_KEYSPACE);
+        let (_, realm) = keys.next().unwrap();
+        let realm_id = RealmId(realm.as_slice().try_into().unwrap());
+        let (group_id, event_id) = (Ulid::from_parts(4, 4), Ulid::from_parts(7, 7));
+        let node_id = iroh::SecretKey::from_bytes(&[8; 32]).public();
+        let owner = UserId::local(Ulid::from_parts(5, 5), realm_id);
+        let plan = GroupDeletePlan {
+            request_id: Ulid::from_parts(6, 6),
+            group_id,
+            realm_id,
+            owner,
+            requested_by: owner,
+            coordinator: node_id,
+            nodes: [node_id].into(),
+        };
+        let record = GroupDeleteRecord {
+            plan: plan.clone(),
+            phase: GroupDeletePhase::Deleted,
+            deleted_by: Some(owner),
+            event: None,
+        };
+        let target = AdminDocumentTarget::Group { group_id };
+        let mut state = AdminDocumentState::new(target.clone());
+        let version = AdminAttributeVersion {
+            value: Some(serde_json::to_string(&record).unwrap()),
+            dot: AdminDocumentDot {
+                event_id,
+                origin_node_id: node_id,
+                origin_seq: 1,
+            },
+        };
+        let path = GROUP_DELETED_PATH.to_string();
+        state.user_subject_ids.insert(path, version);
+        state.applied_event_ids.insert(event_id);
+        state.clock.advance(node_id, 1);
+        let actor = Actor {
+            node_id,
+            user_id: owner,
+            realm_id,
+        };
+        let proofs = Vec::new();
+        let certificate = Box::new(GroupDeleteCertificate { plan, proofs });
+        let op = AdminDocumentOperation::GroupDeleted { certificate };
+        let seen = AdminDocumentClock::default();
+        let event = (event_id, target, node_id, 1u64, seen, actor, op);
+        let old = (&record.plan, &record.phase, record.deleted_by, Some(event));
+        let old = postcard::to_allocvec(&old).unwrap();
+        assert!(GroupDeleteRecord::from_bytes(&old).is_err());
+        let main = open_database(&self.from);
+        insert(&main, GROUP_DELETE_KEYSPACE, &group_id.to_bytes(), &old);
+        let cancelled = record.plan.cancelled_key();
+        insert(&main, GROUP_DELETE_KEYSPACE, &cancelled, &[1]);
+        let (space, key, value) = reducer_state_entry(&state).unwrap();
+        insert(&main, space, &key, &value);
+        group_id
     }
 
     pub(super) fn open(&self) -> OldNode {

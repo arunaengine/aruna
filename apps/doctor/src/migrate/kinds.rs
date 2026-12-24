@@ -52,7 +52,6 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         | names::GROUP_KEYSPACE
         | names::USER_KEYSPACE
         | names::DOCUMENT_CONFLICT_KEYSPACE
-        | names::GROUP_DELETE_KEYSPACE
         | names::OWNER_INDEX_KEYSPACE
         | names::SUBJECT_INDEX_KEYSPACE
         | names::SUBJECT_CLAIMS_KEYSPACE
@@ -67,6 +66,7 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         names::DOCUMENT_LIFECYCLE_KEYSPACE => Kind::Step(documents::keep_deletes),
         names::SYNC_REVISION_KEYSPACE => Kind::Step(documents::keep_revisions),
         names::DOCUMENT_IRI_KEYSPACE => Kind::Step(postings::list_postings),
+        names::GROUP_DELETE_KEYSPACE => Kind::Step(earlier_rows::renew_deletions),
         names::NOTIFICATION_INBOX_KEYSPACE => Kind::Step(earlier_rows::renew_notices),
         names::NOTIFICATION_OUTBOX_KEYSPACE => Kind::Step(earlier_rows::renew_outbox),
         names::OBJECT_METADATA_KEYSPACE => Kind::Step(earlier_rows::renew_summaries),

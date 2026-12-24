@@ -10,7 +10,7 @@ use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::{GROUP_DELETE_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE};
 use aruna_core::structs::identity::group_delete::{
-    GroupDeletePhase, GroupDeletionError, GroupWriteError, MembershipFence,
+    GroupDeletePhase, GroupDeleteRecord, GroupDeletionError, GroupWriteError, MembershipFence,
 };
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::placement::record::{
@@ -234,4 +234,32 @@ async fn ticket_installs_tombstone() {
         .await,
         Err(GroupDeletionError::Invalid(_))
     ));
+}
+
+// A deletion from before the history of the realm has no event, and a new node would refuse it. It
+// gets that one with the signed state of the group.
+#[tokio::test]
+async fn old_deletion_stays() {
+    let fixture = enroll_fixture().await;
+    let proof = prepare(&fixture, 1).await.unwrap();
+    commit(&fixture, vec![proof]).await.unwrap();
+    let key = fixture.plan.group_id.to_bytes().to_vec();
+    let row = read(&fixture.context, GROUP_DELETE_KEYSPACE, key.clone()).await;
+    let mut record = GroupDeleteRecord::from_bytes(&row.unwrap()).unwrap();
+    record.event = None;
+    let row = record.to_bytes().unwrap();
+    write(&fixture.context, GROUP_DELETE_KEYSPACE, key, row).await;
+    let input = IssueSyncInput {
+        realm_signing_key: SigningKey::from_bytes(&[9; 32]),
+        realm_id: fixture.plan.realm_id,
+        node_id: node(2),
+        issuer_node_id: fixture.actor.node_id,
+        now: 100,
+        ttl_secs: 300,
+    };
+    let ticket = drive(IssueSyncOperation::new(input), &fixture.context);
+    let ticket = ticket.await.unwrap();
+    let dir = tempdir().unwrap();
+    let install = InstallOnboardingOperation::new(&ticket, fixture.plan.realm_id, node(2), 100);
+    drive(install, &context(dir.path())).await.unwrap();
 }
