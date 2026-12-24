@@ -255,11 +255,9 @@ impl VisibilityCache {
         let Some(entry) = registry.as_mut() else {
             return;
         };
-        let position =
-            |record: &MetadataRegistryRecord| (record.updated_at_ms, record.last_event_id);
         let counts = |update: &&MetadataRegistryRecord| {
             let cached = entry.records.get(&update.document_id);
-            !late || cached.is_some_and(|cached| position(cached) < position(update))
+            !late || cached.is_some_and(|cached| cached.freshness() < update.freshness())
         };
         let updates: Vec<_> = updates.iter().filter(counts).collect();
         let new_records = (updates.iter())

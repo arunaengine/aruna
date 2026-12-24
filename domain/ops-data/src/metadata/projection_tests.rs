@@ -7,12 +7,15 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTa
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::handle::Handle;
-use aruna_core::metadata::{MetadataEventPayload, MetadataLifecycleRecord};
+use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload, MetadataLifecycleRecord};
 use aruna_core::placement::registry_placement;
-use aruna_core::storage_entries::{create_event_entry, pending_projection_key};
+use aruna_core::storage_entries::{
+    create_event_entry, pending_projection_key, registry_write_entries,
+};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{PlacementRef, PlacementStrategy};
 use aruna_core::task::TaskKey;
+use aruna_core::testing::batch_payload;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::{read_value, test_context, write_entries};
@@ -195,6 +198,25 @@ async fn outbox_rows(storage: &StorageHandle) -> Vec<DocumentOutboxRecord> {
     }
 }
 
+/// A later change of the document `created` made, which closes it to the public.
+fn private_change(created: &MetadataEventRecord) -> MetadataEventRecord {
+    let event_id = Ulid::from_parts(created.event_id.timestamp_ms() + 1, 7);
+    MetadataEventRecord {
+        event_id,
+        record: MetadataRegistryRecord {
+            public: false,
+            updated_at_ms: 2_000,
+            last_event_id: event_id,
+            ..created.record.clone()
+        },
+        payload: batch_payload(MetadataBatchSource::UpsertDataEntity {
+            jsonld: "{}".to_string(),
+        }),
+        occurred_at_ms: 2_000,
+        ..created.clone()
+    }
+}
+
 /// Projects `one` and, right before its call `at`, all of `two`; answers whether `two` ran.
 #[derive(Debug, PartialEq)]
 struct BetweenOperation {
@@ -249,11 +271,7 @@ impl BetweenOperation {
 #[tokio::test]
 async fn newer_event_stays() {
     let created = create_event();
-    let mut updated = created.clone();
-    updated.event_id = Ulid::from_parts(created.event_id.timestamp_ms() + 1, 7);
-    updated.record.last_event_id = updated.event_id;
-    updated.record.updated_at_ms = 2_000;
-    updated.record.public = false;
+    let updated = private_change(&created);
     let document_id = created.record.document_id;
     for at in 0.. {
         let storage = MemoryStorage::open();
@@ -277,6 +295,39 @@ async fn newer_event_stays() {
         let status = read_value(&storage, MATERIALIZATION_STATUS_KEYSPACE, key).await;
         let status: MaterializationStatusRecord = decode(&status.expect("a status")).unwrap();
         assert_eq!(status.event_id, updated.event_id, "at call {at}");
+    }
+}
+
+// The entry travels on its own topic, so a newer one can be there before any event of its
+// document. An older event leaves it as it is, and one with other holders changes only these.
+#[tokio::test]
+async fn newer_entry_stays() {
+    let created = create_event();
+    let newer = private_change(&created).record;
+    let storage = MemoryStorage::open();
+    write_entries(&storage, registry_write_entries(&newer).unwrap()).await;
+    let context = test_context(storage.clone());
+    let stored = async || {
+        let key = metadata_document_key(newer.document_id).to_vec();
+        let stored = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+        decode::<MetadataRegistryRecord>(&stored.expect("the record")).unwrap()
+    };
+    project_create_event(&context, created.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(stored().await, newer);
+
+    let mut moved = created;
+    moved.record.holder_node_ids = vec![node(4)];
+    let expected = MetadataRegistryRecord {
+        holder_node_ids: vec![node(4)],
+        ..newer.clone()
+    };
+    for projected in [1, 0] {
+        let events = vec![moved.clone()];
+        let count = project_create_events(&context, events, None).await;
+        assert_eq!(count, Ok(projected));
+        assert_eq!(stored().await, expected);
     }
 }
 

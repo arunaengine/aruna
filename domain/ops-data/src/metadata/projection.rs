@@ -872,11 +872,19 @@ impl ProjectEventsOperation {
             })
             .flatten();
         let audit = audit_record(&event, message.as_deref());
+        // A newer entry can arrive before its event; it keeps all but the holders.
+        let record = match &current.registry {
+            Some(newer) if newer.freshness() > event.record.freshness() => MetadataRegistryRecord {
+                holder_node_ids: event.record.holder_node_ids.clone(),
+                ..newer.clone()
+            },
+            _ => event.record.clone(),
+        };
         if current.needs_materialization {
             let status = MaterializationStatusRecord::pending(&event, self.now_ms);
             let job = MetadataMaterializationRecord::new(&event, self.now_ms);
             self.writes.extend(create_materialization_entries(
-                &event.record,
+                &record,
                 &audit,
                 event.event_id,
                 outbox.as_ref(),
@@ -887,7 +895,7 @@ impl ProjectEventsOperation {
             self.status_cache.insert(document_id, Some(status));
         } else {
             self.writes.extend(create_outbox_entries(
-                &event.record,
+                &record,
                 &audit,
                 event.event_id,
                 outbox.as_ref(),
@@ -909,8 +917,8 @@ impl ProjectEventsOperation {
             )?);
         }
         self.registry_cache
-            .insert(document_id, Some(event.record.clone()));
-        self.projected_records.push(event.record);
+            .insert(document_id, Some(record.clone()));
+        self.projected_records.push(record);
         self.projected = self.projected.saturating_add(1);
         Ok(Flow::EventDone)
     }
