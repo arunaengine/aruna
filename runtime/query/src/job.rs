@@ -150,7 +150,7 @@ pub async fn run_job(
     match &spec.task {
         JobTask::Sql { sql, tables } => {
             for table in tables {
-                staged.register(table).await?;
+                staged.register(table, &[]).await?;
             }
             let options = SQLOptions::new()
                 .with_allow_ddl(false)
@@ -169,7 +169,9 @@ pub async fn run_job(
             target_bytes,
             schema,
         } => {
-            staged.register(source).await?;
+            let text = schema.as_deref().map(crate::import::text_columns);
+            let text = text.transpose()?.unwrap_or_default();
+            staged.register(source, &text).await?;
             let frame = context.table(source.alias.as_str()).await.map_err(failed)?;
             let mut seen = std::collections::HashSet::new();
             let sort_by: Vec<_> = sort_by
@@ -270,7 +272,8 @@ impl Staged<'_> {
         Ok(crate::xlsx::read(&bytes, None, true)?.batch)
     }
 
-    async fn register(&self, table: &JobTable) -> Result<(), QueryError> {
+    /// Registers `table`, the `text` columns of its CSV or TSV files read as text.
+    async fn register(&self, table: &JobTable, text: &[String]) -> Result<(), QueryError> {
         let provider: Arc<dyn TableProvider> = match &table.source {
             JobSource::Files {
                 indexes,
@@ -294,8 +297,8 @@ impl Staged<'_> {
                     FileFormat::Xlsx => crate::import::sheets_frame(self.context, sheets)?,
                     format => {
                         let read = (*format, *compression, true);
-                        let sample = DEFAULT_SCHEMA_INFER_MAX_RECORD;
-                        crate::execute::read_files(self.context, urls, read, sample).await?
+                        let columns = (DEFAULT_SCHEMA_INFER_MAX_RECORD, text);
+                        crate::execute::read_files(self.context, urls, read, columns).await?
                     }
                 };
                 frame.into_view()

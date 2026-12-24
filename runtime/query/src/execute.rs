@@ -212,7 +212,13 @@ impl<'a> Worker<'a> {
             return crate::import::sheets_frame(&self.context, sheets);
         }
         let format = (first.format, first.compression, true);
-        read_files(&self.context, urls, format, DEFAULT_SCHEMA_INFER_MAX_RECORD).await
+        read_files(
+            &self.context,
+            urls,
+            format,
+            (DEFAULT_SCHEMA_INFER_MAX_RECORD, &[]),
+        )
+        .await
     }
 
     async fn register(&self, table: &InputTable) -> Result<(), QueryError> {
@@ -342,12 +348,12 @@ impl<'a> Worker<'a> {
 }
 
 /// The rows of the files at `urls`, all of one format but XLSX. The first `sample` records of
-/// the first file give a text format its types.
+/// the first file give a text format its types; CSV and TSV columns in `text` stay text.
 pub(crate) async fn read_files(
     context: &SessionContext,
     urls: Vec<String>,
     (format, compression, has_header): (FileFormat, FileCompression, bool),
-    sample: usize,
+    (sample, text): (usize, &[String]),
 ) -> Result<DataFrame, QueryError> {
     let compression = match compression {
         FileCompression::None => FileCompressionType::UNCOMPRESSED,
@@ -372,7 +378,7 @@ pub(crate) async fn read_files(
                 .file_extension("");
             let options = options.file_compression_type(compression);
             let found = context.read_csv(urls.clone(), options.clone()).await;
-            let schema = text_schema(found.map_err(failed)?.schema().as_arrow());
+            let schema = text_schema(found.map_err(failed)?.schema().as_arrow(), text);
             context.read_csv(urls, options.schema(&schema)).await
         }
         FileFormat::JsonLines => {
@@ -399,12 +405,14 @@ pub(crate) async fn read_files(
     frame.map_err(failed)
 }
 
-/// `found` with every column the sample holds no value of as text: a column of the null type is
-/// read as empty in every row, whatever a later row holds.
-fn text_schema(found: &Schema) -> Schema {
-    let fields = found.fields().iter().map(|field| {
+/// `found` with the `text` columns, named as an import names them, as text, and also every one
+/// without a value in the sample: the null type reads each row as empty, whatever it holds.
+fn text_schema(found: &Schema, text: &[String]) -> Schema {
+    let names = found.fields().iter().map(|field| field.name().clone());
+    let names = crate::xlsx::unique_names(names.collect());
+    let fields = found.fields().iter().zip(names).map(|(field, name)| {
         let field = field.as_ref().clone();
-        match field.data_type().is_null() {
+        match field.data_type().is_null() || text.contains(&name) {
             true => field.with_data_type(DataType::Utf8),
             false => field,
         }

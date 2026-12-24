@@ -18,7 +18,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::prelude::{DataFrame, SessionContext};
-use iceberg::spec::{NestedField, Type};
+use iceberg::spec::{NestedField, PrimitiveType, Type};
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -93,8 +93,15 @@ pub(crate) async fn run(context: &SessionContext, task: &QueryTask) -> WorkerRep
                 sheet: sheet.as_deref(),
                 has_header: *has_header,
             };
-            let loaded = load(context, upload).await?;
             let target = target_schema_json.as_deref();
+            let text = match target {
+                Some(json) => text_columns(json)?,
+                None => (column_overrides.iter())
+                    .filter(|choice| choice.iceberg_type.as_deref() == Some("string"))
+                    .map(|choice| choice.name.clone())
+                    .collect(),
+            };
+            let loaded = load(context, upload, &text).await?;
             convert(loaded, (target, column_overrides), (sort_by, lookup))
         }
         _ => Err(refused("the task is no tabular import")),
@@ -103,7 +110,7 @@ pub(crate) async fn run(context: &SessionContext, task: &QueryTask) -> WorkerRep
 
 async fn preview(context: &SessionContext, upload: Upload<'_>, sample: u64) -> WorkerReply {
     let (format, compression) = (upload.format, upload.compression);
-    let loaded = load(context, upload).await?;
+    let loaded = load(context, upload, &[]).await?;
     let mut rows = Vec::new();
     let mut wanted = sample.min(MAX_SAMPLE) as usize;
     for batch in &loaded.batches {
@@ -139,8 +146,23 @@ fn inferred(field: &Field, iceberg_type: Option<String>) -> InferredColumn {
     }
 }
 
-/// Reads the upload in its format; an empty or unreadable file is refused.
-async fn load(context: &SessionContext, upload: Upload<'_>) -> Result<Loaded, QueryError> {
+/// The text columns of an Iceberg schema: a file is read with them as text, as digits read as
+/// a number first would lose their leading zeros.
+pub(crate) fn text_columns(schema: &str) -> Result<Vec<String>, QueryError> {
+    let schema: iceberg::spec::Schema = serde_json::from_str(schema)
+        .map_err(|error| QueryError::Failed(format!("the table schema: {error}")))?;
+    let fields = schema.as_struct().fields().iter();
+    let text = fields.filter(|field| *field.field_type == Type::Primitive(PrimitiveType::String));
+    Ok(text.map(|field| field.name.clone()).collect())
+}
+
+/// Reads the upload in its format, the `text` columns of CSV and TSV as text; an empty or
+/// unreadable file is refused.
+async fn load(
+    context: &SessionContext,
+    upload: Upload<'_>,
+    text: &[String],
+) -> Result<Loaded, QueryError> {
     if upload.data.is_empty() {
         return Err(refused("the file is empty"));
     }
@@ -166,7 +188,8 @@ async fn load(context: &SessionContext, upload: Upload<'_>) -> Result<Loaded, Qu
         error => error,
     };
     // The upload is small and in memory, so its types come from every record of it.
-    let frame = crate::execute::read_files(context, vec![url], format, usize::MAX).await;
+    let columns = (usize::MAX, text);
+    let frame = crate::execute::read_files(context, vec![url], format, columns).await;
     let frame = frame.map_err(unreadable)?;
     // A file with a header and no rows yields no batch; its columns stay in the frame's schema.
     let header = frame.schema().inner().clone();
@@ -626,6 +649,43 @@ mod tests {
             let task = convert_task(data.as_bytes(), FileFormat::Csv, target);
             let output = run(&SessionContext::new(), &task).await;
             assert_eq!(output.is_ok(), fits, "{late}");
+        }
+    }
+
+    #[tokio::test]
+    async fn text_keeps_digits() {
+        // A column that becomes text holds what the file says, not a number printed again.
+        let data = b"barcode,,id\n00123,1.10,1\n00456,2.00,2\n";
+        let mut chosen = convert_task(data, FileFormat::Csv, None);
+        if let QueryTask::ConvertTabular {
+            column_overrides, ..
+        } = &mut chosen
+        {
+            *column_overrides = ["barcode", "col_2"]
+                .map(|name| ColumnOverride {
+                    name: name.into(),
+                    iceberg_type: Some("string".into()),
+                    nullable: None,
+                })
+                .to_vec();
+        }
+        let target = serde_json::json!({ "type": "struct", "schema-id": 0, "fields": [
+            { "id": 1, "name": "barcode", "required": false, "type": "string" },
+            { "id": 2, "name": "col_2", "required": false, "type": "string" },
+            { "id": 3, "name": "id", "required": false, "type": "long" }
+        ]});
+        let appended = convert_task(data, FileFormat::Csv, Some(target.to_string()));
+        for task in [chosen, appended] {
+            let output = run(&SessionContext::new(), &task).await.unwrap();
+            let (_, batches, _) = converted(output);
+            let text = |index: usize| -> Vec<String> {
+                let column = batches[0].column(index).as_string::<i32>();
+                column.iter().flatten().map(str::to_string).collect()
+            };
+            assert_eq!(text(0), ["00123", "00456"]);
+            assert_eq!(text(1), ["1.10", "2.00"]);
+            let ids = batches[0].column(2).as_primitive::<Int64Type>();
+            assert_eq!(ids.values(), &[1, 2]);
         }
     }
 
