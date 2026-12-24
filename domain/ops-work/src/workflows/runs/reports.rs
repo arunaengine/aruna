@@ -9,7 +9,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::WORKFLOW_TASK_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow_run::{
-    WorkflowRunRecord, WorkflowTaskRecord, task_key,
+    RunState, WorkflowRunRecord, WorkflowTaskRecord, task_key,
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::BucketInfo;
@@ -586,10 +586,8 @@ impl Operation for RunTimeOperation {
             },
             TimeStep::Tasks(record, report) => {
                 let tasks = tasks_answer(result)?;
-                let started = record.started_at_ms.unwrap_or(record.created_at_ms);
-                let ended = record.finished_at_ms.unwrap_or(self.now_ms).max(started);
                 Ok(Next::Done(match report {
-                    Some(report) => recorded_times(report, (started, ended), &tasks),
+                    Some(report) => recorded_times(report, run_span(&record, self.now_ms), &tasks),
                     None => time_json(&record, &tasks, self.now_ms),
                 }))
             }
@@ -604,8 +602,7 @@ impl Operation for RunTimeOperation {
 /// The time facet from the run's records, in the fields of uwe's time report; waits and the
 /// critical path are unknown without the run log.
 pub fn time_json(record: &WorkflowRunRecord, tasks: &[WorkflowTaskRecord], now_ms: u64) -> Value {
-    let started = record.created_at_ms;
-    let ended = record.finished_at_ms.unwrap_or(now_ms).max(started);
+    let (started, ended) = run_span(record, now_ms);
     let length = |task: &WorkflowTaskRecord| match (task.started_at_ms, task.finished_at_ms) {
         (Some(start), Some(end)) if !task.cached => end.saturating_sub(start),
         _ => 0,
@@ -642,6 +639,13 @@ pub fn time_json(record: &WorkflowRunRecord, tasks: &[WorkflowTaskRecord], now_m
     })
 }
 
+/// When a run began to run, or was made, and when it ended, or now.
+fn run_span(record: &WorkflowRunRecord, now_ms: u64) -> (u64, u64) {
+    let started = record.started_at_ms.unwrap_or(record.created_at_ms);
+    let ended = record.finished_at_ms.unwrap_or(now_ms).max(started);
+    (started, ended)
+}
+
 /// uwe's time report with the times this node recorded. The run log holds no time of its own, so
 /// uwe dates the start, the end and every request of the run at the moment it reads the log.
 fn recorded_times(
@@ -657,10 +661,12 @@ fn recorded_times(
             continue;
         };
         let ran = step["ran"].as_u64().unwrap_or_default();
-        // A task that goes on lasts until now, one that waits has not begun.
-        let (start, end) = match task.finished_at_ms {
-            Some(end) => (end.saturating_sub(ran), end),
-            None => (task.started_at_ms.unwrap_or(ended).min(ended), ended),
+        // A task that goes on lasts until now, one that waits has not begun; both may still hold
+        // the times of an earlier attempt.
+        let (start, end) = match (task.state, task.finished_at_ms) {
+            (RunState::Running, _) => (task.started_at_ms.unwrap_or(ended).min(ended), ended),
+            (RunState::Queued, _) | (_, None) => (ended, ended),
+            (_, Some(end)) => (end.saturating_sub(ran), end),
         };
         step["ran"] = json!(end - start);
         // What a task waited cannot be told from what came before its request.

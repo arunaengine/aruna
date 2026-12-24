@@ -290,16 +290,16 @@ async fn reports_time_changes() {
         finished_at_ms: Some(plain.created_at_ms + 9),
         ..plain.clone()
     };
-    let mut time = RunTimeOperation::new(&alice, plain.run_id);
-    let report = json!({"critical_path": []});
-    time.step = TimeStep::Tasks(Box::new(queued), Some(report));
-    let tasks = Ok::<_, CatalogError>(Vec::<WorkflowTaskRecord>::new());
-    let answered = time.next(IoResult::Child(ChildOutcome::new(tasks)));
-    let Ok(Next::Done(time)) = answered else {
-        panic!("the tasks end the report");
-    };
-    assert_eq!(time["started"], plain.created_at_ms + 5);
-    assert_eq!(time["before"], 4);
+    for report in [Some(json!({"critical_path": []})), None] {
+        let mut time = RunTimeOperation::new(&alice, plain.run_id);
+        time.step = TimeStep::Tasks(Box::new(queued.clone()), report);
+        let tasks = Ok::<_, CatalogError>(Vec::<WorkflowTaskRecord>::new());
+        let answered = time.next(IoResult::Child(ChildOutcome::new(tasks)));
+        let Ok(Next::Done(time)) = answered else {
+            panic!("the tasks end the report");
+        };
+        assert_eq!(time["started"], plain.created_at_ms + 5);
+    }
 
     let run = ended(&runs, json!({"message": "Hola"}), true).await;
     let spent = json!({"run": run.run_id.to_string(), "started": 1, "ended": 5, "tasks": 1,
@@ -370,16 +370,19 @@ fn report_keeps_times() {
     ];
     assert_eq!(parts, [&json!(300), &json!(0), &json!(432), &json!(1000)]);
 
-    // While the second task goes on, its part lasts until now and nothing comes after it.
-    let going = WorkflowTaskRecord {
-        started_at_ms: Some(3000),
-        finished_at_ms: None,
-        ..ended(2, 0)
-    };
-    let time = recorded_times(report, (1000, 5000), &[ended(1, 2500), going]);
-    let last = &time["critical_path"][1];
-    let parts = [&last["gap"], &last["ran"], &time["after"]];
-    assert_eq!(parts, [&json!(500), &json!(2000), &json!(0)]);
+    // While the second task goes on or waits again, its part lasts until now and nothing comes
+    // after it, whatever its earlier attempt left behind.
+    for (state, gap, ran) in [(RunState::Running, 500, 2000), (RunState::Queued, 2500, 0)] {
+        let going = WorkflowTaskRecord {
+            state,
+            started_at_ms: Some(3000),
+            ..ended(2, 2900)
+        };
+        let time = recorded_times(report.clone(), (1000, 5000), &[ended(1, 2500), going]);
+        let last = &time["critical_path"][1];
+        let parts = [&last["gap"], &last["ran"], &time["after"]];
+        assert_eq!(parts, [&json!(gap), &json!(ran), &json!(0)]);
+    }
 }
 
 fn by_id<'a>(document: &'a Value, id: &str) -> &'a Value {
