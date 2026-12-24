@@ -6,7 +6,7 @@
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use aruna_clock::SystemEnvironment;
-use aruna_core::id_mint::run_entropy;
+use aruna_core::id_mint::{run_entropy, with_series};
 use aruna_core::structured_id::clock_health::{IdEnvironment, MAX_ID_SKEW};
 use tracing::error;
 
@@ -24,9 +24,11 @@ pub fn next_entropy() -> u128 {
     RUN_CLOCK.entropy()
 }
 
-/// The start time and entropy of a new run from one lock acquisition.
-pub fn start_stamp() -> (u64, u128) {
-    RUN_CLOCK.start()
+/// The start time and entropy of a new run from one lock acquisition, on a node that numbers its
+/// events in `series`.
+pub fn start_stamp(series: u32) -> (u64, u128) {
+    let (now, entropy) = RUN_CLOCK.start();
+    (now, with_series(entropy, series))
 }
 
 /// A checked clock and run sequence over an environment that tests pin.

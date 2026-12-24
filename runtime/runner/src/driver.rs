@@ -127,7 +127,8 @@ async fn run_machine<P: Operation>(
         },
         None => take_hold(context, scope).await,
     };
-    let mut run = ParentRun(&mut operation, None);
+    let series = context.storage_handle.author_series();
+    let mut run = ParentRun(&mut operation, None, series);
     let label = deadline.map(|_| operation_name);
     // Heap the effect loop: an adapter may drive another operation inline, and
     // nested effect-loop futures otherwise stack up in one caller's future.
@@ -665,12 +666,13 @@ fn delivery(record: Option<u64>, event: &Event) -> u64 {
 }
 
 /// Parent adapter: the operation borrows, while typed finalization stays in the
-/// parent entry points. The second field is the run's record number when recording is on.
-struct ParentRun<'a, P: Operation>(&'a mut CallRun<P>, Option<u64>);
+/// parent entry points. The second field is the run's record number when recording is on, the
+/// third the series in which this node numbers its events.
+struct ParentRun<'a, P: Operation>(&'a mut CallRun<P>, Option<u64>, u32);
 
 impl<P: Operation> Drive for ParentRun<'_, P> {
     fn start(&mut self) -> Effects {
-        let (now, entropy) = clock::start_stamp();
+        let (now, entropy) = clock::start_stamp(self.2);
         self.1 = recorder::begin(type_name::<CallRun<P>>(), now, &*self.0, entropy);
         self.0.stamp(now);
         self.0.seed(entropy);
@@ -693,12 +695,12 @@ impl<P: Operation> Drive for ParentRun<'_, P> {
 }
 
 /// Suboperation adapter: a boxed child yields an event from `finalize` instead
-/// of a typed result. The second field is the run's record number when recording is on.
-struct SubRun<'a>(&'a mut dyn SubOperation, Option<u64>);
+/// of a typed result. The other fields are those of [`ParentRun`].
+struct SubRun<'a>(&'a mut dyn SubOperation, Option<u64>, u32);
 
 impl Drive for SubRun<'_> {
     fn start(&mut self) -> Effects {
-        let (now, entropy) = clock::start_stamp();
+        let (now, entropy) = clock::start_stamp(self.2);
         let name = type_name_of_val(&*self.0);
         self.1 = recorder::begin(name, now, &*self.0, entropy);
         self.0.stamp(now);
@@ -983,7 +985,8 @@ pub(crate) fn drive_suboperation<'a>(
                 let _ = operation.abort();
                 return operation.finalize();
             };
-            let mut run = SubRun(operation.as_mut(), None);
+            let series = context.storage_handle.author_series();
+            let mut run = SubRun(operation.as_mut(), None, series);
             let effects = drive_effects(&mut run, context, depth, deadline, None);
             let mut state = holding(scope, effects).await;
 
