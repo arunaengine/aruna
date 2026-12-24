@@ -59,8 +59,6 @@ pub struct ApplyActionInput {
 pub enum ActionError {
     #[error("no such entry in this folder")]
     NotFound,
-    #[error("the entry names no remote version to replace it with")]
-    NoRemoteVersion,
     #[error("replacing an entry needs the hashes the owner was shown")]
     ExpectedMissing,
     #[error("the remote version could not be read")]
@@ -410,14 +408,10 @@ impl EntryActionOperation {
     fn replace(&mut self, base: SyncBase) -> EntryTurn {
         let expected = (self.input.expected.as_ref()).ok_or(ActionError::ExpectedMissing)?;
         let named = (expected.remote_version).or_else(|| pending_version(&base.entry));
-        let synced = base.synced.as_ref();
-        // A pass settled the conflict the owner saw: their bytes are the realm version by now.
-        if named.is_none() && synced.is_some_and(|synced| synced.blake3 == expected.blake3) {
+        // The conflict is settled, or the owner kept their bytes, which may not be published yet.
+        let Some(version) = named else {
             return self.refuse();
-        }
-        let version = named
-            .or_else(|| synced.map(|synced| synced.remote_version_id))
-            .ok_or(ActionError::NoRemoteVersion)?;
+        };
         let realm_id = self.realm_id.ok_or(ActionError::RemoteUnavailable)?;
         let fetch = FetchRemoteOperation::new(realm_id, &self.folder, &self.relative, version);
         self.base = Some(base);

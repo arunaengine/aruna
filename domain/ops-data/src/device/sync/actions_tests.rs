@@ -127,23 +127,29 @@ fn settled_conflict_stale() {
         expected: Some(shown.clone()),
         ..input(ActionKind::Replace)
     };
-    let mut replace = entry(Some(RealmId::from_bytes([7; 32])), given);
-    replace.first().unwrap();
-    let published = SyncBase {
-        synced: Some(SyncedBytes {
-            fingerprint: shown.fingerprint,
-            blake3: shown.blake3,
-            size: 4,
-            remote_version_id: Ulid::from_bytes([4; 16]),
-        }),
-        ..base(EntryState::InSync)
-    };
-    replace.next(row(&published)).unwrap();
-    assert_eq!(replace.step, EntryStep::Settled);
-    let Ok(Next::Done(record)) = replace.next(IoResult::Done) else {
-        panic!("the action ends with its audit row");
-    };
-    assert_eq!(record.outcome, ActionOutcome::Stale);
+    // The owner's bytes are published, or kept and still to be published over an older version.
+    for (blake3, state) in [
+        (shown.blake3, EntryState::InSync),
+        ([9; 32], EntryState::LocalChanged),
+    ] {
+        let mut replace = entry(Some(RealmId::from_bytes([7; 32])), given.clone());
+        replace.first().unwrap();
+        let settled = SyncBase {
+            synced: Some(SyncedBytes {
+                fingerprint: shown.fingerprint.clone(),
+                blake3,
+                size: 4,
+                remote_version_id: Ulid::from_bytes([4; 16]),
+            }),
+            ..base(state)
+        };
+        replace.next(row(&settled)).unwrap();
+        assert_eq!(replace.step, EntryStep::Settled);
+        let Ok(Next::Done(record)) = replace.next(IoResult::Done) else {
+            panic!("the action ends with its audit row");
+        };
+        assert_eq!(record.outcome, ActionOutcome::Stale);
+    }
 }
 
 // A refused guarded write keeps the file and is audited as stale.
