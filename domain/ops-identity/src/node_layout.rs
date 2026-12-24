@@ -36,6 +36,9 @@ pub enum LayoutError {
     /// Rows of an earlier build with the same number, in a keyspace no code reads any more.
     #[error("the database holds documents in an older form, with rows in {keyspace}")]
     OldForm { keyspace: &'static str },
+    /// A node that the doctor migrated while a step of the whole realm is still open.
+    #[error("the database was migrated, but the rights of its realm are not decided yet")]
+    OpenMigration,
     /// Rows without a node identity or a number: no node database, so no new node starts there.
     #[error("the database holds rows but neither a node identity nor a layout number")]
     NoIdentity,
@@ -103,6 +106,7 @@ impl Operation for CheckLayoutOperation {
             LayoutError::NeedsMigrate { .. }
                 | LayoutError::NeedsNewer { .. }
                 | LayoutError::OldForm { .. }
+                | LayoutError::OpenMigration
                 | LayoutError::NoIdentity
         )
     }

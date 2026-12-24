@@ -10,7 +10,7 @@ use aruna_core::keyspaces::{
     METADATA_INDEX_KEYSPACE, NODE_STATE_KEYSPACE, RECENT_INDEX_KEYSPACE, RETIRED_KEYSPACES,
 };
 use aruna_core::structs::identity::node_layout::{
-    LAYOUT_NUMBER, MERGE_ROWS, REFUSED_EXIT_CODE, StoreMerge,
+    LAYOUT_NUMBER, MERGE_ROWS, MIGRATION_ROW, REFUSED_EXIT_CODE, StoreMerge,
 };
 use aruna_ops_identity::node_layout::{CheckLayoutOperation, LayoutError, LayoutStart};
 use aruna_runner::driver::{DriverContext, drive};
@@ -19,9 +19,10 @@ use commonstorage::{DatabaseKind, KeyspaceOptions, Readable};
 use std::path::{Path, PathBuf};
 use tracing::{error, info};
 
-/// What a refusal of older data names, as no step brings it to this build's layout.
-const NO_UPGRADE: &str = "This build has no upgrade path before the beta: start the release that \
-     wrote the data, or start a new node on an empty folder.";
+/// What a refusal of older data names, as only one release can be brought to this build's layout.
+const NO_UPGRADE: &str = "Only data of release 3.0.0-alpha.159 can be brought here, with \
+     `aruna-doctor migrate`. For any other, start the release that wrote the data, or start a new \
+     node on an empty folder.";
 
 /// Refuses a node whose folder holds another database than `ARUNA_DATABASE` names. It opens and
 /// creates nothing, so a refused start leaves every folder as it was.
@@ -100,8 +101,10 @@ pub(crate) async fn check_layout(
     database_path: &str,
 ) -> Result<(), LayoutRefused> {
     let context = DriverContext::storage_only(storage.clone());
-    let checked = match (holds_rows(storage), retired_rows(storage)) {
-        (Ok(rows), Ok(retired)) => {
+    let read = holds_rows(storage).and_then(|rows| Ok((rows, open_migration(storage)?)));
+    let checked = match (read, retired_rows(storage)) {
+        (Ok((_, true)), _) => Err(LayoutError::OpenMigration),
+        (Ok((rows, false)), Ok(retired)) => {
             let check = CheckLayoutOperation::new(LAYOUT_NUMBER).with_rows(rows);
             drive(check.with_retired(retired), &context).await
         }
@@ -174,7 +177,8 @@ impl LayoutRefused {
         match self.error {
             LayoutError::NeedsMigrate { .. }
             | LayoutError::NeedsNewer { .. }
-            | LayoutError::OldForm { .. } => REFUSED_EXIT_CODE,
+            | LayoutError::OldForm { .. }
+            | LayoutError::OpenMigration => REFUSED_EXIT_CODE,
             LayoutError::NoIdentity | LayoutError::Unreadable(_) | LayoutError::Io(_) => 1,
         }
     }
@@ -214,6 +218,12 @@ impl std::fmt::Display for LayoutRefused {
                  build wrote the rows in `{keyspace}`, and this build would miss documents. \
                  {NO_UPGRADE}"
             ),
+            LayoutError::OpenMigration => write!(
+                f,
+                "The database at {path} was migrated, but its realm has not decided over its \
+                 rights, users and settings yet. Finish the migration with `aruna-doctor`, and \
+                 start no node of the realm before."
+            ),
             LayoutError::NoIdentity => write!(
                 f,
                 "The database at {path} holds rows but neither a node identity nor a storage \
@@ -245,7 +255,7 @@ fn stored_number(error: &LayoutError) -> Option<u32> {
     match error {
         LayoutError::NeedsMigrate { stored, .. } => *stored,
         LayoutError::NeedsNewer { stored, .. } => Some(*stored),
-        LayoutError::OldForm { .. } => Some(LAYOUT_NUMBER),
+        LayoutError::OldForm { .. } | LayoutError::OpenMigration => Some(LAYOUT_NUMBER),
         LayoutError::NoIdentity | LayoutError::Unreadable(_) | LayoutError::Io(_) => None,
     }
 }
@@ -267,6 +277,22 @@ fn holds_rows(storage: &StorageHandle) -> Result<bool, IoError> {
         }
     }
     Ok(false)
+}
+
+/// Whether the doctor migrated this node and a step of the whole realm is still open.
+fn open_migration(storage: &StorageHandle) -> Result<bool, IoError> {
+    let Some(database) = storage.database() else {
+        return Ok(false);
+    };
+    let failed =
+        |error: commonstorage::Error| IoError::Storage(StorageError::ReadError(error.to_string()));
+    match database
+        .existing_keyspace(NODE_STATE_KEYSPACE)
+        .map_err(failed)?
+    {
+        Some(rows) => Ok(rows.get(MIGRATION_ROW).map_err(failed)?.is_some()),
+        None => Ok(false),
+    }
 }
 
 /// The first keyspace with rows of documents that only an earlier build can have written.
@@ -449,6 +475,22 @@ mod tests {
                 let whole = check_layout(&storage, "/data").await.is_ok();
                 assert_eq!(whole, *name == METADATA_INDEX_KEYSPACE, "{name}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_open_migration() {
+        for kind in DatabaseKind::DURABLE {
+            let temp = tempdir().expect("temp dir");
+            let number = encode_layout(LAYOUT_NUMBER).to_vec();
+            let open = (MIGRATION_ROW, b"rights".to_vec());
+            let rows = [(LAYOUT_ROW, number), open];
+            let storage = store_on(*kind, &temp, &rows).await;
+
+            let refused = check_layout(&storage, "/data").await.expect_err("refused");
+
+            assert!(matches!(refused.error, LayoutError::OpenMigration));
+            assert_eq!(refused.exit_code(), REFUSED_EXIT_CODE);
         }
     }
 
