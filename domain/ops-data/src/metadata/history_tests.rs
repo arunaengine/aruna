@@ -554,8 +554,7 @@ impl Holder {
                 }
                 shown.insert(key.to_vec());
             }
-            // A change that finishes after a newer one leaves its postings to the next change.
-            assert!(postings == shown || history.later.len() > 1);
+            assert_eq!(postings, shown, "{document_id}");
         }
         let index = self.rows(IRI_INDEX_KEYSPACE, &[]).await.into_iter();
         let index: BTreeSet<Vec<u8>> = index.map(|(key, _)| key).collect();

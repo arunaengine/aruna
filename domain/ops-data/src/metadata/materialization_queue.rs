@@ -786,11 +786,12 @@ fn plan_rows(
                         plan.writes.extend(job.raw_state_write);
                     } else if job.merge
                         && current.is_some_and(|current| current.event_id > status.event_id)
-                        && let Some(raw_state_write) = job.raw_state_write
                     {
                         // A late merge keeps the newer status but stores the graph it published.
-                        ready = Some(status.document_id);
-                        plan.writes.push(raw_state_write);
+                        ready = (job.raw_state_write.is_some()).then_some(status.document_id);
+                        plan.writes.extend(job.iri_index_writes);
+                        plan.deletes.extend(job.link_deletes);
+                        plan.writes.extend(job.raw_state_write);
                     }
                 }
                 plan.deletes
