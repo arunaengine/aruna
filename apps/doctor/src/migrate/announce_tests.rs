@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::admin_events::OpenChange;
+use super::super::compare::Comparison;
 use super::super::kinds::{Kind, kind_of};
 use super::super::rows::{NewRows, RowCount, Run};
 use super::super::tests::OldFolder;
@@ -34,6 +35,7 @@ use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::{scan_prefix, test_context, write_entries};
 use aruna_storage::storage::memory::MemoryStorage;
 use commonstorage::{Database, KeyspaceOptions};
+use nodes::check_folder;
 use std::collections::BTreeSet;
 
 #[path = "node_tests.rs"]
@@ -377,6 +379,28 @@ fn open_shards_repeat() {
     };
     let expected: Vec<_> = all[0].records.iter().filter(expected).collect();
     assert_eq!(one.records.iter().collect::<Vec<_>>(), expected);
+}
+
+// By the settings of the third node only the second one is still a holder, which the others do not
+// know. The first node can no longer deliver what it wrote, so the second one announces all of it.
+#[test]
+fn disputed_holders_announce() {
+    let folders = old_nodes();
+    let holder = folders[1].open().node;
+    let rows = node_rows(&folders[2].from);
+    let (key, value) = rows_of(&rows, REALM_CONFIG_KEYSPACE).next().unwrap();
+    let mut config: RealmConfigDocument = decode(value).unwrap();
+    for map in &mut config.candidate_maps {
+        map.nodes.retain(|node| node.node_id == holder);
+    }
+    let value = postcard::to_allocvec(&config).unwrap();
+    let database = open_database(&folders[2].from);
+    insert(&database, REALM_CONFIG_KEYSPACE, key, &value);
+    drop(database);
+    let files = folders.each_ref().map(|folder| check_folder(&folder.from));
+    let open = Comparison::read(&files).unwrap().open_shards().unwrap();
+    let told = |open| Announced::of(&folders[1], open).told();
+    assert_eq!(told(Some(open.shards)), told(None));
 }
 
 // A node that has everything already takes nothing: no row, no projection and no other follow-up.
