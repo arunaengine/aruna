@@ -272,15 +272,12 @@ impl Operation for CheckDueOperation {
     fn next(&mut self, result: IoResult) -> Turn<Option<u64>> {
         match self.step {
             // A pull job that ended without recording its outcome, for example cancelled while
-            // queued.
+            // queued or out of attempts.
             DueStep::Job(job_id) => {
                 let record = result
                     .child::<Option<JobRecord>, aruna_core::calls::IoError>()?
                     .map_err(|error| LinkError::Unexpected(error.to_string()))?;
-                if record
-                    .as_ref()
-                    .is_some_and(|record| !record.state.is_terminal())
-                {
+                if record.as_ref().is_some_and(|record| !record.is_settled()) {
                     return self.retry();
                 }
                 let change = LinkChange::Finish {
@@ -589,7 +586,7 @@ impl SettleImportOperation {
 /// How a pull job that ended without recording its outcome counts on the link.
 fn stale_outcome(record: Option<JobRecord>) -> PushOutcome {
     match record {
-        Some(record) if record.state == JobState::Failed => {
+        Some(record) if record.state == JobState::Failed || record.locally_exhausted => {
             let message = record
                 .last_error
                 .map_or("pull job failed".to_string(), |error| error.message);

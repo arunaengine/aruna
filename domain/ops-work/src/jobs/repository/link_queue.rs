@@ -860,10 +860,7 @@ impl Operation for CheckLinkOperation {
                 let record = result
                     .child::<Option<JobRecord>, aruna_core::calls::IoError>()?
                     .map_err(|error| LinkError::Unexpected(error.to_string()))?;
-                if record
-                    .as_ref()
-                    .is_some_and(|record| !record.state.is_terminal())
-                {
+                if record.as_ref().is_some_and(|record| !record.is_settled()) {
                     return self.retry_after(ACTIVE_RETRY_MS);
                 }
                 let stale = SettleStaleOperation::new(
@@ -1044,7 +1041,8 @@ impl EnsureHolderOperation {
     }
 }
 
-/// A push job ended without recording its outcome, for example cancelled while queued.
+/// A push job ended without recording its outcome, for example cancelled while queued or out
+/// of attempts.
 #[derive(Debug, PartialEq)]
 struct SettleStaleOperation {
     scope: NodeScope,
@@ -1138,7 +1136,9 @@ impl SettleStaleOperation {
             .and_then(|checkpoint| checkpoint.pushed_outcome());
         Ok(match (pushed, &self.record) {
             (Some(pushed), _) => pushed,
-            (None, Some(record)) if record.state == JobState::Failed => {
+            (None, Some(record))
+                if record.state == JobState::Failed || record.locally_exhausted =>
+            {
                 let message = record
                     .last_error
                     .as_ref()
