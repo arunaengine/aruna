@@ -67,8 +67,8 @@ impl PrefixTracker {
     }
 }
 
-/// Returns the entries after the first one whose id equals `marker`; an absent
-/// marker keeps the list and a marker absent from it yields none.
+/// Returns the entries after the one whose id equals `marker`; no marker keeps the list. A
+/// marker deleted since leaves the lower ids, as ids almost always follow the commit order.
 pub fn split_after_marker<T>(
     mut entries: Vec<T>,
     marker: Option<Ulid>,
@@ -79,6 +79,9 @@ pub fn split_after_marker<T>(
     };
     match entries.iter().position(|entry| id_of(entry) == marker) {
         Some(index) => entries.split_off(index + 1),
-        None => Vec::new(),
+        None => {
+            entries.retain(|entry| id_of(entry) < marker);
+            entries
+        }
     }
 }

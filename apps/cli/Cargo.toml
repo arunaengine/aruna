@@ -50,6 +50,9 @@ unicode-normalization = { workspace = true }
 url = { workspace = true }
 zip = { workspace = true, features = ["deflate-flate2"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { workspace = true }
 

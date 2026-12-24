@@ -425,6 +425,109 @@ fn keeps_foreign_partials() {
     assert_eq!(std::fs::read(&foreign).unwrap(), b"not ours");
 }
 
+/// Downloads a small object to `dest` and returns the rights of the file.
+#[cfg(unix)]
+async fn fetched_rights(dest: &Path) -> u32 {
+    let (endpoint, _) = serve(|_| (200, "data".into())).await;
+    let later = (chrono::Utc::now() + chrono::TimeDelta::hours(1)).to_rfc3339();
+    let token = session_token("key", later, "node");
+    let client = s3_client(&S3Session { token, endpoint });
+    download(&client, "bucket", "key", dest, None, None)
+        .await
+        .unwrap();
+    file_rights(dest)
+}
+
+#[cfg(unix)]
+fn file_rights(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn download_follows_umask() {
+    // A download is as readable for others as any other new file of the user.
+    let folder = tempfile::tempdir().unwrap();
+    let made = folder.path().join("made");
+    std::fs::File::create(&made).unwrap();
+    // A link is replaced itself, so the rights of the file it names do not count.
+    let (hidden, link) = (folder.path().join("hidden"), folder.path().join("link"));
+    std::fs::File::create(&hidden).unwrap();
+    let open = std::os::unix::fs::PermissionsExt::from_mode(0o606);
+    std::fs::set_permissions(&hidden, open).unwrap();
+    std::os::unix::fs::symlink(&hidden, &link).unwrap();
+    let expected = file_rights(&made);
+    for dest in [folder.path().join("fetched"), link] {
+        let fetched = fetched_rights(&dest).await;
+        assert_eq!(fetched, expected, "{fetched:o} instead of {expected:o}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn replacement_keeps_rights() {
+    // A shared file stays shared and a private one private when a download replaces it.
+    use std::os::unix::fs::PermissionsExt;
+    let folder = tempfile::tempdir().unwrap();
+    let dest = folder.path().join("data");
+    std::fs::File::create(&dest).unwrap();
+    for rights in [0o600, 0o640, 0o664] {
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(rights)).unwrap();
+        let fetched = fetched_rights(&dest).await;
+        assert_eq!(fetched, rights, "{fetched:o} instead of {rights:o}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn access_list_narrows() {
+    // Only one named person may read this file: its group bits limit the list, and the group
+    // itself has no rights. The list is not carried over, so nobody else may read the new file.
+    use rustix::fs::{XattrFlags, setxattr};
+    use std::os::unix::fs::MetadataExt;
+    let folder = tempfile::tempdir().unwrap();
+    let dest = folder.path().join("data");
+    let named = std::fs::File::create(&dest)
+        .unwrap()
+        .metadata()
+        .unwrap()
+        .uid();
+    let mut list = 2u32.to_le_bytes().to_vec();
+    for (tag, rights, id) in [
+        (0x01u16, 6u16, u32::MAX),
+        (0x02, 4, named),
+        (0x04, 0, u32::MAX),
+        (0x10, 4, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        list.extend([tag.to_le_bytes(), rights.to_le_bytes()].concat());
+        list.extend(id.to_le_bytes());
+    }
+    setxattr(&dest, "system.posix_acl_access", &list, XattrFlags::empty()).unwrap();
+    assert_eq!(file_rights(&dest), 0o640);
+    let fetched = fetched_rights(&dest).await;
+    assert_eq!(fetched, 0o600, "{fetched:o}");
+}
+
+#[cfg(unix)]
+#[test]
+fn new_group_narrows() {
+    // Members of the old group count as others now, and those of the new group did before.
+    for (old, kept) in [
+        (0o100604, 0o600),
+        (0o100640, 0o600),
+        (0o100644, 0o644),
+        (0o100664, 0o644),
+        (0o100775, 0o755),
+        (0o100646, 0o644),
+    ] {
+        let rights = kept_rights(old, false);
+        assert_eq!(rights, kept, "{old:o} gives {rights:o}");
+        assert_eq!(kept_rights(old, true), old & 0o777);
+    }
+}
+
 #[test]
 fn splits_exact_sizes() {
     // No parts for an empty file, no zero-length last part, and a zero part size means one byte.

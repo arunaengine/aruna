@@ -34,6 +34,7 @@ use aruna_ops_data::s3::object::head::{HeadObjectError, HeadObjectInput, HeadObj
 use aruna_ops_data::s3::object::pages::ListRequest;
 use aruna_ops_data::staging::offered_directory::OfferedDirectoryError;
 use aruna_ops_data::transfer::read::GetRoutedOperation;
+use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_runner::driver::drive;
 use futures_util::StreamExt;
 use rmcp::Json;
@@ -804,6 +805,11 @@ impl McpServer {
                     .await?,
             ));
         }
+        let extras = tool_extras("inspect_file", &input)?;
+        let info = self.bucket_info(&input.bucket).await?;
+        let place = (&info, input.bucket.as_str(), input.key.as_str());
+        self.object_allowed(&auth, place, (Permission::READ, "read"), extras)
+            .await?;
         let params = InspectParams {
             key: input.key,
             offset: input.offset.unwrap_or_default(),
@@ -836,6 +842,30 @@ impl McpServer {
                 self.forward(&parts, node_id, "query_sql", &input).await?,
             ));
         }
+        let extras = tool_extras("query_sql", &input)?;
+        if let Some(output) = &input.output {
+            let target = (output.bucket.as_str(), output.key.as_deref());
+            self.place_allowed(&auth, target, Permission::WRITE, extras.clone())
+                .await?;
+        }
+        let mut places: Vec<_> = (input.tables.values())
+            .map(|source| match source {
+                TableSource::Key { key, .. } => Some(key.as_str()),
+                // An empty prefix is the whole bucket.
+                TableSource::Prefix { prefix, .. } => {
+                    Some(prefix.as_str()).filter(|prefix| !prefix.is_empty())
+                }
+                TableSource::Table { .. } => None,
+            })
+            .collect();
+        if places.is_empty() {
+            places.push(None);
+        }
+        for place in places {
+            let source = (input.bucket.as_str(), place);
+            self.place_allowed(&auth, source, Permission::READ, extras.clone())
+                .await?;
+        }
         let request = SqlRequest {
             sql: input.sql,
             tables: input.tables,
@@ -862,6 +892,26 @@ impl McpServer {
             }
         };
         Ok(Json(output))
+    }
+
+    /// Enforces the policies on a tool whose handler checks the caller's right to each object;
+    /// without a key they judge the bucket.
+    async fn place_allowed(
+        &self,
+        auth: &AuthContext,
+        (bucket, key): (&str, Option<&str>),
+        permission: Permission,
+        extras: aruna_core::request_policy::PolicyRequestExtras,
+    ) -> Result<(), CallToolResult> {
+        let group_id = self.bucket_info(bucket).await?.group_id;
+        let (realm_id, node_id) = (self.state.get_realm_id(), self.state.get_node_id());
+        let path = match key {
+            Some(key) => object_permission_path(realm_id, group_id, node_id, bucket, key),
+            None => bucket_permission_path(realm_id, group_id, node_id, bucket),
+        };
+        let check = AuthorizeOperation::unless_denied(realm_id, auth, &path, &permission, extras);
+        (drive(check, &self.state.get_ctx()).await)
+            .map_err(|error| server_error(ServerError::from(error)))
     }
 
     pub(super) async fn bucket_info(&self, bucket: &str) -> Result<BucketInfo, CallToolResult> {
