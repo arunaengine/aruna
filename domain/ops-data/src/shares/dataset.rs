@@ -6,7 +6,7 @@
 use aruna_core::id::NodeId;
 use aruna_core::repo_layout::root_id;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::storage::data::identity::{DataIdentity, text_values};
+use aruna_core::structs::storage::data::identity::{DataIdentity, ObjectLocation, text_values};
 use aruna_core::structs::storage::data::link::DataLink;
 use aruna_core::structs::storage::global_id::GlobalId;
 use serde_json::Value as JsonValue;
@@ -23,8 +23,9 @@ pub enum FilePlace {
         key: String,
         version_id: Option<Ulid>,
     },
-    /// Only a content hash; the local hash index or a member set's content index names it.
-    Hash([u8; 32]),
+    /// A content hash, and the path the entity names beside it. Other bytes at that path are
+    /// not the file; the local hash index or a member set's content index finds it then.
+    Hash([u8; 32], Option<ObjectLocation>),
     /// A folder or a whole bucket of this node; every key below `prefix` belongs to it.
     Prefix { bucket: String, prefix: String },
     /// A distributed bucket's version by its global id; its set must be one in `sets`.
@@ -201,13 +202,13 @@ pub fn dataset_files(
                     key: exact.key.clone(),
                     version_id: Some(exact.version),
                 })?,
-                (None, Some(location), ..) => FilePlace::Object {
+                (None, _, Some(version), _) => FilePlace::Version(version),
+                (None, path, None, Some(hash)) => FilePlace::Hash(hash, path.clone()),
+                (None, Some(location), None, None) => FilePlace::Object {
                     bucket: location.bucket.clone(),
                     key: location.key.clone(),
                     version_id: None,
                 },
-                (None, None, Some(version), _) => FilePlace::Version(version),
-                (None, None, None, Some(hash)) => FilePlace::Hash(hash),
                 (None, None, None, None) => return None,
             };
             Some(DatasetFile {
@@ -368,6 +369,26 @@ mod tests {
                 .iter()
                 .all(|file| matches!(file.place, FilePlace::Version(_)))
         );
+    }
+
+    // A global version names one version; the path beside it would follow later writes.
+    #[test]
+    fn version_outranks_path() {
+        let realm = RealmId::from_bytes([1; 32]);
+        let here = iroh::SecretKey::from_bytes(&[2; 32]).public();
+        let version_id = Ulid::from_bytes([4; 16]);
+        let global = GlobalId::Version {
+            realm_id: realm,
+            version_id,
+        }
+        .to_url();
+        let crate_json = json!({"@graph": [
+            {"@id": "./", "@type": "Dataset", "hasPart": [{"@id": global}]},
+            {"@id": global, "@type": "File", "contentUrl": "s3://data/a.txt"},
+        ]});
+        let files = dataset_files(&crate_json, "https://w3id.org/aruna/x", (realm, here), &[]);
+        let places: Vec<_> = files.into_iter().map(|file| file.place).collect();
+        assert_eq!(places, [FilePlace::Version(version_id)]);
     }
 
     #[test]

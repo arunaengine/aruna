@@ -226,6 +226,8 @@ pub struct TicketBody {
     pub bucket: String,
     pub key: String,
     pub version_id: Option<Ulid>,
+    /// The entity of a shared dataset it was asked for; `None` for every other link.
+    pub entity_id: Option<String>,
     pub expires_at: u64,
     pub nonce: [u8; 16],
 }

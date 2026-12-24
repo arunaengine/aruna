@@ -85,6 +85,7 @@ fn ticket_signed_once() {
         bucket: "data".into(),
         key: "shared/a.txt".into(),
         version_id: None,
+        entity_id: None,
         expires_at: 530,
         nonce: [9; 16],
     };
