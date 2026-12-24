@@ -534,6 +534,9 @@ impl Operation for CopyBytesOperation {
             }
             BytesStep::Source => {
                 let source = result.child::<GetObjectResult, GetObjectError>()??;
+                if source.holder_encrypted && !self.dest_encrypted && !self.allow_downgrade {
+                    return Err(CopyObjectError::EncryptionDowngrade);
+                }
                 let etag = source_etag(source.location.as_ref(), source.source_metadata.as_ref())
                     .or_else(|| source.info.etag.clone());
                 let modified = source_modified(
@@ -918,6 +921,9 @@ impl KeepReferenceOperation {
         };
         self.metadata = Some(metadata.clone());
         self.admitting = false;
+        let mut user_metadata = input.metadata.unwrap_or(head.metadata);
+        // A copy is never a release, even of a release crate.
+        strip_release_keys(&mut user_metadata);
         let write = ReferenceWrite {
             preassigned_version_id: self.stamp.version,
             group_id: input.group_id,
@@ -940,7 +946,8 @@ impl KeepReferenceOperation {
         };
         let now = UNIX_EPOCH + Duration::from_millis(self.stamp.now_ms);
         let write = WriteReferenceOperation::new(write, now, self.stamp.fresh)
-            .with_condition(self.condition.clone());
+            .with_condition(self.condition.clone())
+            .with_metadata(user_metadata);
         Ok(Next::Call(IoCall::child(write)))
     }
 }

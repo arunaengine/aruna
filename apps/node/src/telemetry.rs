@@ -6,6 +6,7 @@ use std::io::IsTerminal;
 use std::panic::PanicHookInfo;
 use std::sync::OnceLock;
 
+use aruna_config::settings::{ProcessEnv, SettingsEnv};
 use opentelemetry::KeyValue;
 use opentelemetry::global;
 use opentelemetry::trace::TracerProvider;
@@ -51,8 +52,7 @@ fn parse_log_format(value: Option<&str>) -> LogFormat {
 pub fn init_tracing() {
     global::set_text_map_propagator(TraceContextPropagator::new());
 
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
+    let filter = log_filter(&ProcessEnv);
     let fmt_layer = match parse_log_format(std::env::var("LOG_FORMAT").ok().as_deref()) {
         LogFormat::Json => tracing_subscriber::fmt::layer()
             .json()
@@ -80,6 +80,12 @@ pub fn init_tracing() {
         .with(fmt_layer)
         .with(tracing_opentelemetry::layer().with_tracer(tracer))
         .try_init();
+}
+
+fn log_filter(env: &dyn SettingsEnv) -> EnvFilter {
+    set_value(env, EnvFilter::DEFAULT_ENV)
+        .and_then(|value| EnvFilter::try_new(value).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER))
 }
 
 pub fn shutdown_tracing() {
@@ -111,12 +117,6 @@ fn report_panic(panic: &PanicHookInfo<'_>) {
 }
 
 fn build_tracer_provider() -> SdkTracerProvider {
-    let otlp_configured = [
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-    ]
-    .into_iter()
-    .any(|key| std::env::var_os(key).is_some());
     let builder = SdkTracerProvider::builder().with_resource(
         Resource::builder_empty()
             .with_service_name("aruna")
@@ -124,7 +124,7 @@ fn build_tracer_provider() -> SdkTracerProvider {
             .build(),
     );
 
-    if otlp_configured {
+    if exports_traces(&ProcessEnv) {
         return match opentelemetry_otlp::SpanExporter::builder()
             .with_tonic()
             .build()
@@ -140,15 +140,30 @@ fn build_tracer_provider() -> SdkTracerProvider {
     builder.build()
 }
 
+fn exports_traces(env: &dyn SettingsEnv) -> bool {
+    [
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    ]
+    .into_iter()
+    .any(|key| set_value(env, key).is_some())
+}
+
+/// The settings template lists variables without a value, which count as not set.
+fn set_value(env: &dyn SettingsEnv, key: &str) -> Option<String> {
+    env.var(key).filter(|value| !value.trim().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use tracing_subscriber::layer::SubscriberExt;
 
-    use super::{LogFormat, log_panics, parse_log_format};
+    use super::{LogFormat, exports_traces, log_filter, log_panics, parse_log_format};
 
     #[derive(Clone, Default)]
     struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -209,5 +224,36 @@ mod tests {
     fn log_parses_json() {
         assert_eq!(parse_log_format(Some("json")), LogFormat::Json);
         assert_eq!(parse_log_format(Some("  JSON  ")), LogFormat::Json);
+    }
+
+    fn setting(key: &str, value: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([(key.to_string(), value.to_string())])
+    }
+
+    #[test]
+    fn empty_filter_unset() {
+        // The settings template leaves RUST_LOG empty, which must not silence the node.
+        let unset = log_filter(&BTreeMap::<String, String>::new()).to_string();
+        for blank in ["", "  "] {
+            assert_eq!(
+                log_filter(&setting("RUST_LOG", blank)).to_string(),
+                unset,
+                "{blank:?}"
+            );
+        }
+        let chosen = log_filter(&setting("RUST_LOG", "warn"));
+        assert_eq!(chosen.to_string(), "warn");
+    }
+
+    #[test]
+    fn empty_endpoint_unset() {
+        // The settings template leaves the endpoint empty, which must not start an export.
+        for key in [
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        ] {
+            assert!(!exports_traces(&setting(key, "")), "{key}");
+            assert!(exports_traces(&setting(key, "http://collector:4317")));
+        }
     }
 }

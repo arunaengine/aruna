@@ -26,6 +26,7 @@ fn call(method: MemberMethod, route: &'static str, targets: &[&str]) -> Manageme
         headers: vec![("authorization".to_string(), b"Bearer token".to_vec())],
         body: Bytes::from_static(b"sent"),
         targets: targets.iter().map(|target| target.to_string()).collect(),
+        named: targets.len(),
     })
 }
 
@@ -218,6 +219,17 @@ fn session_asks_all() {
     sent(relay.next(reply_of(404)));
     let outcome = done(relay.next(answered(MemberAnswer::Silent)));
     assert_eq!(outcome.end, RelayEnd::NoNode);
+
+    // Nor can they while the realm names a node without an address. Other routes answer.
+    let device = "/access/users/me/devices/{id}";
+    for (route, unsure) in [(ended, true), (device, false)] {
+        let mut relay = call(MemberMethod::Delete, route, &targets[..1]);
+        relay.call.named = 2;
+        sent(relay.first());
+        let answer = relay.next(reply_of(404));
+        let silent = matches!(&answer, Ok(Next::Done(outcome)) if outcome.end == RelayEnd::NoNode);
+        assert_eq!((silent, is_read(answer)), (unsure, !unsure), "{route}");
+    }
 }
 
 #[test]

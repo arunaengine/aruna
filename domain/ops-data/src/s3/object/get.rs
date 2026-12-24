@@ -112,6 +112,8 @@ pub struct GetObjectResult {
     /// True when the served bytes are bound by materialized storage, enforced digests, or an
     /// upstream `If-Match`-enforcing source validator.
     pub reference_bound: bool,
+    /// The bytes came from another member, whose bucket is encrypted.
+    pub holder_encrypted: bool,
 }
 
 impl GetObjectResult {
@@ -290,7 +292,13 @@ pub enum GetObjectError {
     PendingContent(ArchiveKey),
     /// The version is a link: the caller reads its target under its own rights there.
     #[error("The version links to another object.")]
-    Link(Box<(VersionSourceBinding, SourceMetadata)>),
+    Link(
+        Box<(
+            VersionSourceBinding,
+            SourceMetadata,
+            HashMap<String, String>,
+        )>,
+    ),
     /// The read forbade encrypted buckets or sealed copies (unprotected workflow runs).
     #[error("Encrypted inputs require a protected workflow run.")]
     EncryptedDisallowed,
@@ -698,7 +706,7 @@ impl GetObjectOperation {
                 ..
             } => {
                 if source.descriptor.kind == SourceConnectorKind::ArunaLink {
-                    let linked = Box::new((source, cached_metadata));
+                    let linked = Box::new((source, cached_metadata, version.metadata));
                     return Err(GetObjectError::Link(linked));
                 }
                 // Access-driven successor-on-drift (#256); verified cache,
@@ -1651,6 +1659,7 @@ impl GetObjectOperation {
             source_policies: self.source_policies.clone(),
             served_source: None,
             reference_bound: true,
+            holder_encrypted: false,
         }))
     }
 
@@ -1837,6 +1846,7 @@ impl GetObjectOperation {
             served_source: (self.source_binding.as_ref())
                 .and_then(|binding| binding.source_at(self.source_slot)),
             reference_bound: self.reference_bound,
+            holder_encrypted: false,
         }))
     }
 }

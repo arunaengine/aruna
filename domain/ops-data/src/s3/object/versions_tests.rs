@@ -396,6 +396,50 @@ async fn markers_resume() {
     );
 }
 
+// A client that empties a bucket deletes a page, its marker included, before it asks for the
+// next one: the older versions still follow, and a kept newer one is not listed again.
+#[tokio::test]
+async fn deleted_marker_resumes() {
+    let storage_handle = storage::memory::MemoryStorage::open();
+    let driver_ctx = test_context(storage_handle.clone());
+    let versions = ordered_ulids(4);
+    for (index, version_id) in versions.iter().enumerate() {
+        seed_materialized(&storage_handle, "a", *version_id, [index as u8 + 30; 32]).await;
+    }
+    seed_head(&storage_handle, "a", versions[3]).await;
+    let page = drive(ListVersionsOperation::new(input(2)), &driver_ctx)
+        .await
+        .unwrap();
+    assert_eq!(page.next_version_marker, Some(versions[2]));
+
+    for (deleted, head) in [(versions[2], versions[3]), (versions[3], versions[1])] {
+        let row = VersionKey::new("bucket", "a", deleted).to_bytes().unwrap();
+        let _ = storage_handle
+            .send_storage_effect(StorageEffect::Delete {
+                key_space: BLOB_VERSIONS_KEYSPACE,
+                key: row.into(),
+                txn_id: None,
+            })
+            .await;
+        seed_head(&storage_handle, "a", head).await;
+        let next = ListVersionsInput {
+            key_marker: page.next_key_marker.clone(),
+            version_id_marker: page.next_version_marker,
+            ..input(2)
+        };
+        let rest = drive(ListVersionsOperation::new(next), &driver_ctx)
+            .await
+            .unwrap();
+        let listed: Vec<Ulid> = (rest.items.iter())
+            .filter_map(|item| match item {
+                ListVersionsItem::Version { version_id, .. } => Some(*version_id),
+                ListVersionsItem::DeleteMarker { .. } => None,
+            })
+            .collect();
+        assert_eq!(listed, [versions[1], versions[0]]);
+    }
+}
+
 #[tokio::test]
 async fn delimiter_groups() {
     let storage_handle = storage::memory::MemoryStorage::open();

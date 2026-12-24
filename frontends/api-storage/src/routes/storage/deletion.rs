@@ -11,7 +11,9 @@ use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{
     BucketInfo, bucket_permission_path, object_permission_path,
 };
+use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::structs::storage::listing::ListVersionsItem;
+use aruna_core::structs::storage::read_grant::HEAD_OPERATION;
 use aruna_core::structs::storage::storage_purge::{StoragePurgeScope, StoragePurgeSpec};
 use aruna_ops_data::blob::migration::misplaced::AccessRule;
 use aruna_ops_data::blob::purge::ScopeTotalsOperation;
@@ -19,6 +21,7 @@ use aruna_ops_data::metadata::api::links::set_preview_distributed;
 use aruna_ops_data::replication::sync_relationship::SyncRelationshipDirection;
 use aruna_ops_data::replication::sync_relationship::list::ListRelationshipsOperation;
 use aruna_ops_data::s3::multipart::uploads::{ListUploadsInput, ListUploadsOperation};
+use aruna_ops_data::s3::object::link::{AuthorizeTargetOperation, LinkError};
 use aruna_ops_data::s3::object::versions::{
     ListVersionsError, ListVersionsInput, ListVersionsOperation,
 };
@@ -220,8 +223,9 @@ separately whether the same caller may run the purge.
 - Nothing is deleted or reserved here.
 - The inventory is one bounded page of this node's own rows: `counts.complete` false means the
   numbers count that page rather than the scope, and `truncation` carries the resume markers.
-- Keys the caller may not read are neither counted nor named by a marker. A key marker that stands
-  among them is sealed and comes without an id marker: pass both back as they came.
+- Keys the caller may not read, and links whose target the caller may not read, are neither counted
+  nor named by a marker. A key marker that stands among them is sealed and comes without an id
+  marker: pass both back as they came.
 - Sync relationships a bucket delete would act on are listed, together with the ones that block it.
 - `reference_coverage` never implies that the scope is unreferenced: it reports how much of the
   backlink question this node could answer at all.
@@ -361,21 +365,19 @@ pub async fn deletion_preflight(
     .await
     .map_err(|error| ServerError::InternalError(error.into()))?;
 
-    let (items, versions_truncated, next_version_key, next_version_marker) = readable_page(
-        &access,
-        limit,
-        scoped_version_page(&scope, versions),
-        |item| match item {
+    let versions = scoped_version_page(&scope, versions);
+    let hidden = hidden_links(&state, &auth, &versions.0).await?;
+    let (items, versions_truncated, next_version_key, next_version_marker) =
+        readable_page((&access, &hidden), limit, versions, |item| match item {
             ListVersionsItem::Version {
                 key, version_id, ..
             }
             | ListVersionsItem::DeleteMarker {
                 key, version_id, ..
             } => (key, *version_id),
-        },
-    )?;
+        })?;
     let (uploads, uploads_truncated, next_multipart_key, next_multipart_marker) = readable_page(
-        &access,
+        (&access, &hidden),
         limit,
         scoped_multipart_page(&scope, uploads),
         |upload| (&upload.key, upload.upload_id),
@@ -711,7 +713,8 @@ pub struct DeleteImpact {
 - Pages follow key and version order; `next` resumes after the last version passed over and
   names only keys the caller may read. `filter` lists only keys that contain its text; the
   totals stay for the whole scope.
-- Keys the caller may not read are neither counted nor listed.
+- Keys the caller may not read are neither counted nor listed. A link whose target the caller may
+  not read is counted, but not listed.
 
 **Limits**
 - 1 to 1000 entries per page. Totals pass over at most 5,000 versions, hidden ones
@@ -816,6 +819,7 @@ pub async fn delete_preview(
         };
         let (page, truncated, next_key, next_version) = scoped_version_page(&scope, page);
         passed += page.len();
+        let hidden = hidden_links(&state, &auth, &page).await?;
         let mut last_seen = None;
         for item in page {
             let (ListVersionsItem::Version {
@@ -824,7 +828,7 @@ pub async fn delete_preview(
             | ListVersionsItem::DeleteMarker {
                 key, version_id, ..
             }) = &item;
-            if readable(key) {
+            if readable(key) && !hidden.contains(version_id) {
                 last_seen = Some((key.clone(), *version_id));
                 if request
                     .filter
@@ -1207,23 +1211,53 @@ fn open_marker(
 /// The entries of a page, whether more follow, and the key and id marker that resume it.
 type MarkedPage<T> = (Vec<T>, bool, Option<String>, Option<Ulid>);
 
+/// The versions among `items` that link to a target the caller may not read.
+async fn hidden_links(
+    state: &ServerState,
+    auth: &AuthContext,
+    items: &[ListVersionsItem],
+) -> ServerResult<BTreeSet<Ulid>> {
+    let mut hidden = BTreeSet::new();
+    for item in items {
+        if let ListVersionsItem::Version {
+            version_id,
+            link: Some(link),
+            ..
+        } = item
+            && let Some(target) = LinkTarget::of(link, auth.realm_id)
+        {
+            let check = AuthorizeTargetOperation::new(auth, &target, HEAD_OPERATION);
+            if let Err(error) = drive(check, &state.get_ctx()).await {
+                if error != LinkError::Denied {
+                    return Err(ServerError::InternalError(error.into()));
+                }
+                hidden.insert(*version_id);
+            }
+        }
+    }
+    Ok(hidden)
+}
+
 /// The first `limit` entries of a page the caller may read. The marker names the last one, or is
-/// sealed where the page ends at a key the caller may not read.
+/// sealed where the page ends at an entry the caller may not read.
 fn readable_page<T>(
-    access: &BucketAccess,
+    (access, hidden): (&BucketAccess, &BTreeSet<Ulid>),
     limit: usize,
     (mut items, truncated, key, id): MarkedPage<T>,
     position: impl Fn(&T) -> (&String, Ulid),
 ) -> ServerResult<MarkedPage<T>> {
-    let readable = |key: &String| access.allows(Some(key), &Permission::READ);
-    items.retain(|item| readable(position(item).0));
+    let readable = |(key, id): (&String, Ulid)| {
+        access.allows(Some(key), &Permission::READ) && !hidden.contains(&id)
+    };
+    items.retain(|item| readable(position(item)));
     if items.len() > limit {
         items.truncate(limit);
         let last = items.last().map(position);
         let (key, id) = last.map(|(key, id)| (key.clone(), id)).unzip();
         return Ok((items, true, key, id));
     }
-    if key.as_ref().is_none_or(readable) {
+    let last = key.as_ref().map(|key| (key, id.unwrap_or_default()));
+    if last.is_none_or(readable) {
         return Ok((items, truncated, key, id));
     }
     let sealed = seal_cursor(&(key, id))

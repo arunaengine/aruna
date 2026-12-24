@@ -1178,6 +1178,7 @@ dependencies = [
  "md5",
  "percent-encoding",
  "reqwest 0.13.5",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

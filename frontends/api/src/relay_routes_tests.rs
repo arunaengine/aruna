@@ -425,11 +425,11 @@ async fn device_ends_session() {
         cutoff: None,
     };
     let mut created = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..3 {
         let create = CreateSessionOperation::new(config.clone());
         created.push(drive(create, &issuer.get_ctx()).await.unwrap());
     }
-    let (ended, kept) = (&created[0], &created[1]);
+    let (ended, later, kept) = (&created[0], &created[1], &created[2]);
     let end = async |sid: &str, token: &str| {
         let request = Request::builder()
             .method("DELETE")
@@ -452,6 +452,29 @@ async fn device_ends_session() {
     let unknown = Ulid::from_bytes([1u8; 16]).to_string();
     let status = end(&unknown, kept.token.expose()).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Nor is it reported as gone while the realm names a management node without an address.
+    let mut answers = Vec::new();
+    for managers in [&[10u8, 11][..], &[10, 11, 12]] {
+        let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+        for seed in managers {
+            let node_id = iroh::SecretKey::from_bytes(&[*seed; 32]).public();
+            config.ensure_node(node_id, RealmNodeKind::Management);
+        }
+        let actor = Actor {
+            node_id: fixture.state.get_node_id(),
+            user_id: UserId::nil(realm_id),
+            realm_id,
+        };
+        let (key, config) = (realm_id.as_bytes().to_vec(), config.to_bytes(&actor));
+        write_row(&fixture.state, REALM_CONFIG_KEYSPACE, key, config.unwrap()).await;
+        *fixture.state.management_url_cache().write().await = Default::default();
+        answers.push(end(&unknown, kept.token.expose()).await);
+    }
+    let unsure = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(answers, [StatusCode::NOT_FOUND, unsure]);
+    let status = end(&later.session.sid, later.token.expose()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     issuer_task.abort();
     other_task.abort();
 }

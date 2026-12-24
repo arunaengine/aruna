@@ -287,7 +287,7 @@ pub async fn list_sessions(
         (status = 403, description = "Token is path-restricted, or belongs to another realm", body = ErrorResponse),
         (status = 404, description = "No node that was asked holds the session, or it belongs to another user", body = ErrorResponse),
         (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = ErrorResponse),
-        (status = 503, description = "No management node was reachable to serve the relayed call; code `no_management_node`", body = ErrorResponse)
+        (status = 503, description = "No node that was asked holds the session, and a management node could not be asked; code `no_management_node`", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
