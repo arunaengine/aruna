@@ -262,17 +262,22 @@ impl Automation {
         self.lifecycle != Lifecycle::Removed && self.approved_by.is_some()
     }
 
+    /// Whether the account and role stay as they are until a resume or an approval: runs that have
+    /// started keep their rights, and what an administrator took away does not come back.
+    pub fn holds_identity(&self) -> bool {
+        self.wants_account() && self.lifecycle != Lifecycle::Active
+    }
+
     /// Whether the service account or role needs synchronization with the current revision.
     pub fn needs_identity_sync(&self) -> bool {
         let has_role = self.account.is_some() && self.role_id.is_some();
-        if !self.wants_account() {
-            return has_role;
+        if self.holds_identity() {
+            return false;
         }
-        // One that was paused without a role gets it back when it is resumed.
-        match has_role {
-            true => self.identity_synced_revision < self.revision,
-            false => self.lifecycle == Lifecycle::Active,
+        if self.wants_account() != has_role {
+            return true;
         }
+        self.wants_account() && self.identity_synced_revision < self.revision
     }
 
     /// The human admin whose authority manages the service account and role.

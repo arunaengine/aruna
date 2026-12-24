@@ -1377,8 +1377,16 @@ async fn pause_restores_nothing() {
     let refused = Err(CatalogError::Forbidden);
     assert_eq!(deliver_result(&env, &run).await, refused);
 
+    let edit = || AutomationChange::Update {
+        name: None,
+        description: Some("edited".into()),
+        spec: None,
+        workflow_id: None,
+    };
     change_auto(&env, id, AutomationChange::Pause(PauseReason::Owner)).await;
+    change_auto(&env, id, edit()).await;
     change_auto(&env, id, AutomationChange::RequestApproval).await;
+    change_auto(&env, id, edit()).await;
     let upkeep = AutoUpkeepOperation::new((env.node, env.realm), 100);
     assert_eq!(drive(upkeep, &env.ctx).await.unwrap().repaired, 0);
     assert_eq!(deliver_result(&env, &run).await, refused);
