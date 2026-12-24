@@ -181,7 +181,7 @@ impl PromoteNodeOperation {
         warn!(
             node = %self.config.node_id,
             user = %self.config.actor.user_id,
-            "The user lost the right to promote this node after it got the realm key; not recorded"
+            "The right to promote was withdrawn after the node got the realm key; this request records nothing"
         );
         Err(PromoteNodeError::NotRecorded)
     }

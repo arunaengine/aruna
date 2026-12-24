@@ -711,8 +711,8 @@ impl From<PromoteNodeError> for ServerError {
             PromoteNodeError::NotRecorded => ServerError::Refused(
                 StatusCode::FORBIDDEN,
                 "promotion_not_recorded",
-                "the permission was withdrawn during the promotion: the node may hold the realm key, \
-                 but it is not recorded as a management node"
+                "the permission was withdrawn during the promotion: the node may hold the realm key. \
+                 This request did not record the promotion."
                     .to_string(),
             ),
             PromoteNodeError::NotServer => {
