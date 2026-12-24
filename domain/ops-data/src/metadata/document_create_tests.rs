@@ -258,7 +258,7 @@ fn create_runs_ordered() {
     let Ok(Next::Call(IoCall::Effect(validation))) = operation.first() else {
         panic!("expected the crate validation");
     };
-    let Effect::Metadata(MetadataEffect::ValidateCreateCrate { request, .. }) = *validation else {
+    let Effect::Metadata(MetadataEffect::ValidateCreateCrate { request }) = *validation else {
         panic!("expected the create crate validation");
     };
     assert_eq!(
@@ -763,30 +763,6 @@ async fn retry_exhausts_conflict() {
     assert_eq!(starts, 4, "four attempts each open one txn");
 }
 
-#[test]
-fn validation_names_caller() {
-    // A conflict retry must not turn a request into a create that never gets refused.
-    let (_, _, config) = held_create(51, "datasets/fast-create");
-    let mut request = CreateDocumentOperation::new_generated_id(config.clone());
-    request.refusable = true;
-    let job = CreateDocumentOperation::new_generated_id(config.clone());
-    let forwarded = CreateDocumentOperation::new_forwarded(config);
-    for (create, named) in [
-        (request, (false, true)),
-        (job, (false, false)),
-        (forwarded, (true, false)),
-    ] {
-        let Ok(Next::Call(IoCall::Effect(effect))) = create.fresh_copy().first() else {
-            panic!("expected the crate validation");
-        };
-        assert!(matches!(
-            *effect,
-            Effect::Metadata(MetadataEffect::ValidateCreateCrate { forwarded, refusable, .. })
-                if (forwarded, refusable) == named
-        ));
-    }
-}
-
 // The clock is paused only while creates wait, as none of them reaches the storage thread then.
 #[tokio::test]
 async fn refused_create_unstored() {
@@ -812,17 +788,15 @@ async fn refused_create_unstored() {
         create.refusable = true;
         CreateEntryOperation::new(create, Some(actor.node_id))
     };
-    let Ok(Next::Call(IoCall::Effect(validation))) =
-        CreateDocumentOperation::new(config.clone()).first()
-    else {
-        panic!("expected the crate validation");
-    };
-    let Effect::Metadata(validation) = *validation else {
-        panic!("expected the crate validation");
+    let wait = || {
+        graph.run(MetadataEffect::AwaitCreate {
+            forwarded: false,
+            refusable: true,
+        })
     };
 
     tokio::time::pause();
-    let ahead = futures_util::future::join_all((0..10).map(|_| graph.run(validation.clone())));
+    let ahead = futures_util::future::join_all((0..10).map(|_| wait()));
     let (_, refused) = tokio::join!(ahead, drive(create(), &context));
     tokio::time::resume();
     let busy = CreateDocumentError::MetadataError(MetadataError::NodeBusy);

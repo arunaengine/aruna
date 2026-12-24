@@ -490,9 +490,13 @@ impl crate::GraphHandle {
                 let accepted = queries.insert(key, entry, (stamp, generation()), Instant::now());
                 MetadataEvent::QueryCacheStored { accepted }
             }
+            MetadataEffect::CreateFailed => {
+                self.inner.creates.failed();
+                MetadataEvent::CreateNoted
+            }
             MetadataEffect::CreatesBuilt { count, lag_ms } => {
                 self.inner.creates.built(count, lag_ms);
-                MetadataEvent::BuiltNoted
+                MetadataEvent::CreateNoted
             }
             MetadataEffect::QueryCacheStamp => MetadataEvent::QueryCacheEntry {
                 stamp: queries.stamp(generation()),

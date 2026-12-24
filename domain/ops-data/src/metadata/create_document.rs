@@ -296,8 +296,6 @@ impl CreateDocumentOperation {
                     durability: MetadataRequestDurability::WalAlreadyDurable,
                     deterministic_actor: None,
                 }),
-                forwarded: self.forwarded,
-                refusable: self.refusable,
             }),
             CreateDocumentPayload::RoCrate { jsonld } => {
                 Effect::Metadata(MetadataEffect::ValidateRoCrate {
@@ -308,8 +306,6 @@ impl CreateDocumentOperation {
                         durability: MetadataRequestDurability::WalAlreadyDurable,
                         deterministic_actor: None,
                     },
-                    forwarded: self.forwarded,
-                    refusable: self.refusable,
                 })
             }
         }

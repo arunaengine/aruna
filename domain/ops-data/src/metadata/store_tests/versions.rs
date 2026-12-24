@@ -34,8 +34,6 @@ async fn versions_roundtrip() {
         assert!(matches!(
             send_metadata_effect(&handle, MetadataEffect::ValidateRoCrate {
                     request: request.clone(),
-                    forwarded: false,
-                    refusable: false,
                 })
                 .await,
             Event::Metadata(MetadataEvent::ValidationResult { graph_iri: validated })

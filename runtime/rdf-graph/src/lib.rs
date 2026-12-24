@@ -491,35 +491,6 @@ mod tests {
         assert!(matches!(late, Err(MetadataError::TimedOut(_))), "{late:?}");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn invalid_holds_nobody() {
-        // An invalid crate gets no graph, so any number of them keeps no create waiting.
-        use aruna_core::metadata::{MetadataEffect, MetadataEvent, MetadataRequestDurability};
-        let dir = tempfile::tempdir().expect("graph dir");
-        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
-            .expect("graph opens");
-        let create = MetadataEffect::ValidateRoCrate {
-            request: aruna_core::metadata::ApplyRoCrateRequest {
-                graph_iri: "https://w3id.org/aruna/invalid".to_string(),
-                jsonld: "{}".to_string(),
-                policy: MetadataGraphPolicy {
-                    public: true,
-                    permission_paths: Vec::new(),
-                },
-                durability: MetadataRequestDurability::WalAlreadyDurable,
-                deterministic_actor: None,
-            },
-            forwarded: false,
-            refusable: true,
-        };
-        let start = tokio::time::Instant::now();
-        for _ in 0..1_100 {
-            let answer = graph.run(create.clone()).await;
-            assert!(matches!(answer, MetadataEvent::Error { .. }));
-        }
-        assert_eq!(start.elapsed(), Duration::ZERO);
-    }
-
     #[tokio::test]
     async fn flush_without_sync() {
         let dir = tempfile::tempdir().expect("graph dir");

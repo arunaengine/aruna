@@ -84,8 +84,8 @@ impl CreateGate {
         state.release((2 * count * early).div_ceil(SLOW_MS));
     }
 
-    /// Notes that a create that went on was no valid one, so no graph will follow.
-    pub(crate) fn invalid(&self) {
+    /// Notes that a create that went on stored no document, so no graph will follow.
+    pub(crate) fn failed(&self) {
         let mut state = self.state();
         state.unbuilt = state.unbuilt.saturating_sub(1);
     }
@@ -221,10 +221,10 @@ mod tests {
         assert_eq!(line.passed(), [0, 1]);
         gate.built(1, 0);
         assert_eq!(line.passed(), [2]);
-        // Invalid documents never get a graph, so any number of them holds nobody back.
+        // Failed creates never get a graph, so any number of them holds nobody back.
         for _ in 0..UNBUILT_CREATES * 2 {
             assert_eq!(gate.enter(false, true).now_or_never(), Some(Ok(())));
-            gate.invalid();
+            gate.failed();
         }
     }
 

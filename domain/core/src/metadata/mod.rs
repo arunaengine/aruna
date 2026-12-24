@@ -1266,20 +1266,11 @@ pub enum MergeError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetadataEffect {
-    /// The first step of a create. It waits up to 5 seconds while this node builds graphs slower
-    /// than new documents arrive.
     ValidateCreateCrate {
         request: Box<MetadataCrateRequest>,
-        /// Whether another node forwarded the create.
-        forwarded: bool,
-        /// Whether a busy node refuses the create; any other one goes on after the wait.
-        refusable: bool,
     },
-    /// Like `ValidateCreateCrate`, for a create that brings its own crate.
     ValidateRoCrate {
         request: ApplyRoCrateRequest,
-        forwarded: bool,
-        refusable: bool,
     },
     CreateCrate {
         request: Box<MetadataCrateRequest>,
@@ -1457,8 +1448,17 @@ pub enum MetadataEffect {
     },
     /// The query cache's current stamp, taken before a read whose result it may keep.
     QueryCacheStamp,
+    /// Waits up to 5 seconds while this node builds graphs slower than new documents arrive, then
+    /// answers `CreateNoted`, or [`MetadataError::NodeBusy`] if the create is `refusable`.
+    AwaitCreate {
+        /// Whether another node forwarded the create.
+        forwarded: bool,
+        refusable: bool,
+    },
+    /// A create ended after its wait without a stored document; answers `CreateNoted`.
+    CreateFailed,
     /// A batch built the graphs of `count` creates this node stored, each at its first try. The
-    /// newest of them had waited `lag_ms`; answers `BuiltNoted`.
+    /// newest of them had waited `lag_ms`; answers `CreateNoted`.
     CreatesBuilt {
         count: u64,
         lag_ms: u64,
@@ -1545,6 +1545,8 @@ impl MetadataEffect {
             MetadataEffect::StoreRegistry { .. } => "store_registry",
             MetadataEffect::RefreshLifecycle { .. } => "refresh_lifecycle",
             MetadataEffect::QueryCacheStamp => "query_cache_stamp",
+            MetadataEffect::AwaitCreate { .. } => "await_create",
+            MetadataEffect::CreateFailed => "create_failed",
             MetadataEffect::CreatesBuilt { .. } => "creates_built",
             MetadataEffect::DeletionMark { .. } => "deletion_mark",
             MetadataEffect::MarkDeletion { .. } => "mark_deletion",
@@ -1560,8 +1562,8 @@ impl MetadataEffect {
     /// The graph this effect acts on; the first requested graph of a search or query.
     pub fn graph_iri(&self) -> Option<String> {
         match self {
-            MetadataEffect::ValidateCreateCrate { request, .. } => Some(request.graph_iri.clone()),
-            MetadataEffect::ValidateRoCrate { request, .. } => Some(request.graph_iri.clone()),
+            MetadataEffect::ValidateCreateCrate { request } => Some(request.graph_iri.clone()),
+            MetadataEffect::ValidateRoCrate { request } => Some(request.graph_iri.clone()),
             MetadataEffect::CreateCrate { request } => Some(request.graph_iri.clone()),
             MetadataEffect::ApplyRoCrate { request } => Some(request.graph_iri.clone()),
             MetadataEffect::SetGraphPolicy { graph_iri, .. }
@@ -1603,6 +1605,8 @@ impl MetadataEffect {
             | MetadataEffect::StoreRegistry { .. }
             | MetadataEffect::RefreshLifecycle { .. }
             | MetadataEffect::QueryCacheStamp
+            | MetadataEffect::AwaitCreate { .. }
+            | MetadataEffect::CreateFailed
             | MetadataEffect::CreatesBuilt { .. }
             | MetadataEffect::DeletionMark { .. }
             | MetadataEffect::MarkDeletion { .. }
@@ -1753,7 +1757,7 @@ pub enum MetadataEvent {
     QueryCacheStored {
         accepted: bool,
     },
-    BuiltNoted,
+    CreateNoted,
     RegistryStored {
         accepted: bool,
     },

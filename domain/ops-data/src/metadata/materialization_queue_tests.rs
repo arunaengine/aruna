@@ -2461,17 +2461,7 @@ fn waiting_reaches_cap() {
 
 /// Whether a second create, right after a first one, has to wait at this node.
 async fn holds_creates(graph: &aruna_rdf_graph::GraphHandle) -> bool {
-    let create = MetadataEffect::ValidateRoCrate {
-        request: aruna_core::metadata::ApplyRoCrateRequest {
-            graph_iri: "https://w3id.org/aruna/paced".to_string(),
-            jsonld: "{}".to_string(),
-            policy: MetadataGraphPolicy {
-                public: true,
-                permission_paths: Vec::new(),
-            },
-            durability: MetadataRequestDurability::WalAlreadyDurable,
-            deterministic_actor: None,
-        },
+    let create = MetadataEffect::AwaitCreate {
         forwarded: false,
         refusable: false,
     };

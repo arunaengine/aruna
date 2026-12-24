@@ -1296,7 +1296,7 @@ impl MetadataEvent {
                 RegistrySnapshot,
                 RegistryStored,
                 QueryCacheStored,
-                BuiltNoted,
+                CreateNoted,
                 DeletionMark,
                 DeletionMarked,
                 Error,
