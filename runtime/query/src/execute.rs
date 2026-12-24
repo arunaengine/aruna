@@ -13,7 +13,7 @@ use aruna_core::query::{
     QueryOutput, QueryTask, ResultTarget, RowGroupInfo,
 };
 use datafusion::arrow::csv::reader::Format;
-use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
 use datafusion::arrow::ipc::convert::fb_to_schema;
 use datafusion::arrow::ipc::reader::{StreamReader, read_footer_length};
 use datafusion::arrow::ipc::root_as_footer;
@@ -390,8 +390,11 @@ pub(crate) async fn read_files(
             check_headers(context, &urls, &options).await?;
             let mut schema = Schema::empty();
             for url in &urls {
-                schema = csv_schema(context, url, &options).await?;
-                if !schema.fields().is_empty() {
+                let (found, rows) = csv_schema(context, url, &options).await?;
+                if rows > 0 || schema.fields().is_empty() {
+                    schema = found;
+                }
+                if rows > 0 {
                     break;
                 }
             }
@@ -431,7 +434,7 @@ async fn check_headers(
     }
     let headers = futures::stream::iter(urls).map(|url| async move {
         let options = options.clone().schema_infer_max_records(0);
-        let file = csv_schema(context, url, &options).await?;
+        let (file, _) = csv_schema(context, url, &options).await?;
         let fields = file.fields().iter();
         let names: Vec<_> = fields.map(|field| field.name().clone()).collect();
         Ok::<_, QueryError>((url, names))
@@ -451,18 +454,18 @@ async fn check_headers(
     Ok(())
 }
 
-/// The schema of the CSV file at `url`, found by one reader: DataFusion would cut the file into
-/// pieces for this, also at line ends inside a cell.
+/// The schema of the CSV file at `url` and the rows read for it, by one reader: DataFusion would
+/// cut the file into pieces for this, also at line ends inside a cell.
 async fn csv_schema(
     context: &SessionContext,
     url: &str,
     options: &CsvReadOptions<'_>,
-) -> Result<Schema, QueryError> {
+) -> Result<(Schema, usize), QueryError> {
     let url = ListingTableUrl::parse(url).map_err(failed)?;
     let store = context.runtime_env().object_store(&url).map_err(failed)?;
     let read = store.get(url.prefix()).await.map_err(failed)?;
     if read.meta.size == 0 {
-        return Ok(Schema::empty());
+        return Ok((Schema::empty(), 0));
     }
     let bytes = (read.into_stream()).map(|part| part.map_err(DataFusionError::from));
     let bytes = (options.file_compression_type).convert_stream(bytes.boxed());
@@ -473,7 +476,13 @@ async fn csv_schema(
     let found = tokio::task::spawn_blocking(move || format.infer_schema(reader, records));
     let found = found.await.map_err(failed)?;
     let unreadable = |error| QueryError::Failed(format!("`{}`: {error}", url.prefix()));
-    found.map(|(schema, _)| schema).map_err(unreadable)
+    let (schema, rows) = found.map_err(unreadable)?;
+    // A column without a value so far is text: as a null column it would lose the later ones.
+    let fields = schema.fields().iter().map(|field| match field.data_type() {
+        DataType::Null => Field::new(field.name(), DataType::Utf8, true).into(),
+        _ => field.clone(),
+    });
+    Ok((Schema::new(fields.collect::<Fields>()), rows))
 }
 
 /// The schema of the Arrow IPC file or stream at `url`: DataFusion assumes eight bytes after

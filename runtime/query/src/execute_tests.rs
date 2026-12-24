@@ -643,16 +643,35 @@ async fn reads_cut_cells() {
 
 #[tokio::test]
 async fn skips_empty_files() {
-    // The columns come from the first file that has some.
+    // The columns come from the first file that has rows.
     let spill = tempfile::tempdir().unwrap();
     let request = request(&spill);
     let worker = worker(&request).await;
-    let files = [("part/1.csv", ""), ("part/2.csv", "a,b\n1,2\n")];
+    let files = [
+        ("part/1.csv", ""),
+        ("part/2.csv", "a,b\n"),
+        ("part/3.csv", "a,b\n1,2\n"),
+    ];
     let table = text_table(&worker, "part", FileFormat::Csv, &files).await;
 
     let (_, rows) = json_rows(&worker, "SELECT a, b FROM part", vec![table]).await;
 
     assert_eq!(rows, serde_json::json!([{"a": 1, "b": 2}]));
+}
+
+#[tokio::test]
+async fn keeps_late_values() {
+    // The types come from the first 1000 rows, where the second column has no value yet.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let text = format!("id,note\n{}2,late\n", "1,\n".repeat(1000));
+    let table = text_table(&worker, "rare", FileFormat::Csv, &[("rare/1.csv", &text)]).await;
+
+    let text = "SELECT note FROM rare WHERE id = 2";
+    let (_, rows) = json_rows(&worker, text, vec![table]).await;
+
+    assert_eq!(rows, serde_json::json!([{"note": "late"}]));
 }
 
 #[tokio::test]
