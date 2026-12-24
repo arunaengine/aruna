@@ -813,3 +813,45 @@ async fn keeps_repeated_columns() {
         serde_json::json!([{"id": 1, "id_3": 2, "id_2": 99, " n": 7}])
     );
 }
+
+#[tokio::test]
+async fn stores_empty_text() {
+    // A stored text result without rows still names its columns.
+    for (format, header) in [
+        (ResultFormat::Csv, "id,name\n"),
+        (ResultFormat::Tsv, "id\tname\n"),
+    ] {
+        let spill = tempfile::tempdir().unwrap();
+        let request = request(&spill);
+        let worker = worker(&request).await;
+        let key = "_query_results/empty";
+        let target = ResultTarget {
+            bucket: "data".to_string(),
+            key: key.to_string(),
+            format,
+        };
+        let task = sql(
+            "SELECT id, name FROM ids WHERE false",
+            vec![ids_table()],
+            10,
+            Some(target),
+        );
+        let answer = run(&worker, &task).await;
+        let Ok(QueryOutput::Stored {
+            row_count, bytes, ..
+        }) = answer
+        else {
+            panic!("expected a stored result, got {answer:?}");
+        };
+        assert_eq!((row_count, bytes), (0, header.len() as u64));
+        let store = worker.store("data").unwrap();
+        let stored = store
+            .get(&Path::from(key))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(stored.as_ref(), header.as_bytes());
+    }
+}
