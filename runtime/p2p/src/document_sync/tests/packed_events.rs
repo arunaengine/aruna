@@ -798,7 +798,8 @@ async fn retries_middle_page() {
                 service.restart_scans();
             }
             left = service.reconcile_document_topics(left).await.unwrap().left;
-            let own = created(SHARDS[0], 10 + pass + 5 * u64::from(restarted));
+            let mut own = created(SHARDS[0], 10 + pass + 5 * u64::from(restarted));
+            own.node_id = service.local_node_id().unwrap();
             let own = vec![publishable(lifecycle_event(&own))];
             let event = service.publish_documents(own, Vec::new()).await;
             assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
