@@ -550,6 +550,7 @@ fn extract_secrets(
 }
 
 /// Puts a copy in the place of each output that is a link to a file, as a node takes no links.
+/// Of an output outside the work folder the wrapper took a copy already.
 /// The task fails when that is not possible, else its result would lack the file unseen.
 const FOLLOW: &str = r#"follow() {
     if [ -d "$1" ] && [ ! -L "$1" ]; then
@@ -567,7 +568,7 @@ const FOLLOW: &str = r#"follow() {
 }
 lost=
 while IFS= read -r line; do
-    follow "${line#* }"
+    case ${line#* } in /*) ;; *) follow "${line#* }" ;; esac
 done < "$control/manifest" 2>> "$control/stderr" || lost=1
 [ -z "$lost" ] || echo 1 > "$control/exit" || exit 1
 "#;
@@ -916,6 +917,16 @@ mod tests {
     const LINKING: &str = "ln -s inputs/x.bam 'a b.bam' && ln -s inputs/x.bam kept.bam && \
                            ln -s inputs/x.bam ./-d.bam && printf mine > 'a b.bam.uwe' && \
                            mkdir -p out/deep && ln -s ../../inputs/x.bam out/deep/.y.bam";
+
+    // The wrapper took a copy of an output outside the work folder, where nobody may write.
+    #[test]
+    fn leaves_absolute_links() {
+        let root = run_script("echo made > z.txt", &["/proc/self/exe", "z.txt"]);
+        let control = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
+        assert_eq!(control("stderr").expect("a text"), "");
+        assert_eq!(control("exit").expect("a code"), "0\n");
+        assert!(root.path().join("control/root/proc/self/exe").is_file());
+    }
 
     // The node skips a link, so a copy that fails, as on a full disk, must fail the task. No user
     // can read this target, also not root.
