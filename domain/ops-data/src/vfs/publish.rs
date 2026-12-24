@@ -361,6 +361,21 @@ impl VfsPublishOperation {
         if edited || written {
             return Err(VfsError::Conflict);
         }
+        // A save whose caller went away may have published these same edits while this one waited.
+        if self.input.expected_edit.is_some()
+            && !summary.dirty
+            && let Some(version_id) = summary.base_version
+            && let HandleIdentity::File(FileIdentity::Committed { life_id }) = summary.identity
+        {
+            let life_id = Some(life_id);
+            return Ok(Next::Then {
+                output: Published {
+                    version_id,
+                    life_id,
+                },
+                calls: self.held.release(),
+            });
+        }
         self.read_rows()
     }
 

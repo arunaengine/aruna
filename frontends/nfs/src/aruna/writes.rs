@@ -25,7 +25,7 @@ use aruna_ops_data::vfs::{
     VfsLockOperation, VfsMkdirOperation, VfsOpenOperation, VfsReadOperation, VfsRemoveOperation,
     VfsRenameOperation, VfsWriteOperation, stage_scope,
 };
-use aruna_runner::driver::drive;
+use aruna_runner::driver::{drive, drive_owned};
 use bytes::Bytes;
 use tracing::debug;
 use ulid::Ulid;
@@ -205,7 +205,7 @@ impl ArunaNfsBackend {
             return Ok(());
         }
         let (close, detached) = self.close_input(binding, object, &slot).await?;
-        let status = match drive(close, &self.context).await {
+        let status = match drive_owned(close, &self.context).await {
             Ok(outcome) => close_status(outcome, detached),
             // An earlier attempt ended the open, but its outcome never reached the client.
             Err(VfsError::Vfs(VfsFailure::NotFound)) => Err(NfsStat4::Io),
@@ -270,7 +270,7 @@ impl ArunaNfsBackend {
         slot: OpenSlot,
     ) -> Result<(), NfsStat4> {
         let (close, detached) = self.close_input(binding, object, &slot).await?;
-        let closed = drive(close, &self.context).await;
+        let closed = drive_owned(close, &self.context).await;
         close_status(closed.map_err(status_of)?, detached)
     }
 

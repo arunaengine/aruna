@@ -446,6 +446,31 @@ fn stale_edit_refused() {
 }
 
 #[test]
+fn saved_edits_return() {
+    // Another publication saved the same edits while this one waited: its version is the answer.
+    let input = PublishInput {
+        expected_edit: Some(3),
+        ..publish_input()
+    };
+    let saved = InstanceSummary {
+        dirty: false,
+        base_version: Some(id(2)),
+        ..instance()
+    };
+    let Ok(Next::Then { output, calls }) = checked(input, saved) else {
+        panic!("nothing is left to publish");
+    };
+    let published = Published {
+        version_id: id(2),
+        life_id: Some(id(4)),
+    };
+    assert_eq!(output, published);
+    let guard = VfsEffect::ReleaseGuard { guard_id: id(10) };
+    let permit = VfsEffect::ReleasePermit { permit_id: id(9) };
+    assert_eq!(calls, vec![vfs_call(guard), vfs_call(permit)]);
+}
+
+#[test]
 fn returned_writer_refused() {
     // A writerless retry refuses once a writer returned or the stage generation moved on.
     let input = PublishInput {
