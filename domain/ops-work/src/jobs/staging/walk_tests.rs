@@ -206,13 +206,19 @@ fn segment_of_ordinary() {
     assert_eq!(segment.stop.as_deref(), Some("src/m"));
 }
 
-// A queued folder with its own start page is skipped. The walk's start folder is asked again,
-// so a maintenance page there never ends the job as done.
+// A queued folder with its own start page is skipped. The start folder and a folder listed in
+// part are asked again, so a maintenance page there never ends the job as done.
 #[test]
 fn missing_index_skipped() {
-    for (queue_row, skipped) in [(Some(3), true), (None, false)] {
+    let listed = || Some(ListCursor::Walk("src/m".to_string()));
+    for (queue_row, cursor, skipped) in [
+        (Some(3), None, true),
+        (Some(3), listed(), false),
+        (None, None, false),
+    ] {
         let folder = StagingWalk {
             queue_row,
+            cursor,
             ..walk()
         };
         let mut list = ListPageOperation::new(test_run(), folder, false, None);
