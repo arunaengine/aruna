@@ -182,10 +182,11 @@ async fn walks_in_order() {
     }
 }
 
-// A change of a record leaves no second place in an index, even if its old rows are still there.
+// A change of a record leaves no second place in an index, even if its old rows are still there,
+// and an old row between two records does not end the walk.
 #[tokio::test]
 async fn moved_record_once() {
-    let old = record(group(1), 1, 10);
+    let old = record(group(1), 1, 60);
     let new = MetadataRegistryRecord {
         updated_at_ms: 90,
         document_path: "datasets/renamed".to_string(),
