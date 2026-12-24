@@ -26,12 +26,12 @@ use aruna_core::storage_entries::{
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::GroupId;
 use craqle::ShaclValidationResult;
-use oxrdf::{Dataset, NamedNode, NamedOrBlankNode, Term};
+use oxrdf::{Dataset, NamedNode, Term};
 use ulid::Ulid;
 
 use super::rules::{
-    DCTERMS_CONFORMS_TO, DX_PROFILE, EVALUATOR_NAME, data_graph, has_type, not_profiled_status,
-    objects, profile_tags, stale_status, submission_profile_tag, unprofiled_create,
+    CrateRoot, DCTERMS_CONFORMS_TO, DX_PROFILE, EVALUATOR_NAME, data_graph, has_type,
+    not_profiled_status, objects, stale_status, submission_profile_tag, unprofiled_create,
 };
 use crate::metadata::api::find_record::FindRecordOperation;
 use crate::metadata::builtin::{BUILTIN_REVISION, builtin_shapes};
@@ -158,6 +158,8 @@ pub struct ProfileAssessOperation {
     document_id: Ulid,
     scope: ProfileScope,
     jsonld: String,
+    /// The root of the crate, if the caller read it already.
+    root: Option<CrateRoot>,
     /// The Profile the crate is checked against even when it names none.
     forced: Option<String>,
     /// Whether an untagged crate gets the bare structural pass a write enforces.
@@ -208,8 +210,11 @@ impl Operation for ProfileAssessOperation {
         if let Some(iri) = self.forced.clone() {
             return self.resolve(iri);
         }
-        let (data, root) = data_graph(&self.jsonld)?;
-        if let Some(requested_iri) = single_profile_tag(&data, &root)? {
+        let root = match self.root.take() {
+            Some(root) => root,
+            None => CrateRoot::read(&self.jsonld)?,
+        };
+        if let Some(requested_iri) = single_profile_tag(root.tags)? {
             return self.resolve(requested_iri);
         }
         if !self.structural {
@@ -257,6 +262,7 @@ impl ProfileAssessOperation {
             document_id,
             scope,
             jsonld,
+            root: None,
             forced: None,
             structural,
             stage: AssessStage::Evaluate,
@@ -281,6 +287,12 @@ impl ProfileAssessOperation {
             jsonld,
             true,
         )
+    }
+
+    /// Spares the parse of the crate when its `root` is known.
+    pub fn with_root(mut self, root: Option<CrateRoot>) -> Self {
+        self.root = root;
+        self
     }
 
     /// The verdict a write would enforce for an unsaved draft. Without a group only public
@@ -957,11 +969,7 @@ struct ProfileAssessment {
     structural: Vec<MetadataValidationViolation>,
 }
 
-fn single_profile_tag(
-    data: &Dataset,
-    root: &NamedOrBlankNode,
-) -> Result<Option<String>, MetadataError> {
-    let mut tags = profile_tags(data, root);
+fn single_profile_tag(mut tags: Vec<String>) -> Result<Option<String>, MetadataError> {
     match tags.len() {
         0 => Ok(None),
         1 => Ok(tags.pop()),

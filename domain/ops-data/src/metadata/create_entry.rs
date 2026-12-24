@@ -164,7 +164,8 @@ impl CreateEntryOperation {
                     template.config.document_id,
                     template.config.group_id,
                     jsonld.clone(),
-                );
+                )
+                .with_root(template.root().cloned());
                 self.stage = EntryStage::Validate;
                 Ok(Next::Call(IoCall::child(assess)))
             }
@@ -249,6 +250,7 @@ mod tests {
     use ulid::Ulid;
 
     use crate::metadata::create_document::CreateDocumentConfig;
+    use crate::metadata::profile::rules::CrateRoot;
 
     fn actor() -> Actor {
         let realm_id = RealmId::from_bytes([3; 32]);
@@ -371,6 +373,30 @@ mod tests {
                 MetadataError::ProfileValidation(_)
             ))
         ));
+    }
+
+    // The Profile check gets the root as the create read it, so no tag is lost between them.
+    #[test]
+    fn check_knows_root() {
+        let jsonld = r#"{
+            "@context": "https://w3id.org/ro/crate/1.2/context",
+            "@graph": [
+                {"@id": "ro-crate-metadata.json", "about": {"@id": "./"}},
+                {"@id": "./", "conformsTo": [{"@id": "https://example.test/one"}, {"@id": "https://example.test/two"}]}
+            ]
+        }"#;
+        let root = CrateRoot::read(jsonld).unwrap();
+        assert_eq!(root.tags.len(), 2);
+        let payload = CreateDocumentPayload::RoCrate {
+            jsonld: jsonld.to_string(),
+        };
+        let template = CreateDocumentOperation::new(config(Ulid::from_parts(9, 9), payload));
+        assert_eq!(template.route_profile_status, None);
+        assert_eq!(template.fresh_copy().root(), Some(&root));
+        let Ok(Next::Call(check)) = CreateEntryOperation::new(template, None).first() else {
+            panic!("expected the Profile check");
+        };
+        assert!(format!("{check:?}").contains(&format!("{:?}", Some(root))));
     }
 
     #[test]

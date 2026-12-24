@@ -47,9 +47,26 @@ pub(super) const DX_PROFILE: &str = "http://www.w3.org/ns/dx/prof/Profile";
 pub(super) const EVALUATOR_NAME: &str = "craqle-shacl-core/0.3";
 
 pub fn submission_profile_tag(jsonld: &str) -> bool {
-    data_graph(jsonld)
-        .map(|(data, root)| !profile_tags(&data, &root).is_empty())
-        .unwrap_or(true)
+    CrateRoot::read(jsonld).map_or(true, |root| !root.tags.is_empty())
+}
+
+/// What a write asks about the root of its crate, so that the crate is parsed for it once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrateRoot {
+    /// The Profiles the root names.
+    pub tags: Vec<String>,
+    /// Whether the root is a Profile itself.
+    pub is_profile: bool,
+}
+
+impl CrateRoot {
+    pub fn read(jsonld: &str) -> Result<Self, MetadataError> {
+        let (data, root) = data_graph(jsonld)?;
+        Ok(Self {
+            tags: profile_tags(&data, &root),
+            is_profile: has_type(&data, &root, DX_PROFILE),
+        })
+    }
 }
 
 /// Refuses a Profile root outside `profiles/`, the only path clients list as Profiles.
@@ -65,10 +82,6 @@ pub fn profile_path_rule(
         "Profiles must be stored under profiles/; use a document path that starts with profiles/"
             .to_string(),
     ))
-}
-
-pub fn crate_is_profile(jsonld: &str) -> bool {
-    data_graph(jsonld).is_ok_and(|(data, root)| has_type(&data, &root, DX_PROFILE))
 }
 
 pub fn batch_adds_profile(batch: &MetadataBatch) -> bool {
