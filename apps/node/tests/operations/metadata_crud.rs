@@ -554,7 +554,12 @@ async fn opening_checks_window() -> Result<(), Box<dyn std::error::Error>> {
     let shown = open_names(&test).await?;
     let opened = format!("\"{}\"", text("b", 12));
     assert!(shown == [opened], "{} names", shown.len());
-    replace_crate(&test, &record, (false, &text("c", 15))).await?;
+    // The checkpoint counts from the next change on, so the one after that finds room again.
+    for letter in ["c", "d"] {
+        replace_crate(&test, &record, (false, &text(letter, 9))).await?;
+        process_materialization_batch(context).await?;
+        process_materialization_batch(context).await?;
+    }
     Ok(())
 }
 

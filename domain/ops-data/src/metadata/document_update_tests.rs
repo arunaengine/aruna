@@ -8,15 +8,19 @@ use aruna_core::document::{
     DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget,
 };
 use aruna_core::events::StorageEvent;
+use aruna_core::id::NodeId;
 use aruna_core::id_mint::run_entropy;
 use aruna_core::keyspaces::{
     COMMIT_MESSAGE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
     DOCUMENT_LIFECYCLE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
     METADATA_AUDIT_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
+use aruna_core::metadata::EventSize;
 use aruna_core::storage_entries::sync_revision_key;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::RealmId;
+
+use crate::metadata::checkpoint_window::{CheckpointWindowOperation, due};
 
 type Rows = Vec<(&'static str, Key, Value)>;
 
@@ -1034,6 +1038,68 @@ fn checkpoint_opens_window() {
     let budget: RawOriginBudget =
         postcard::from_bytes(values_in(&rows, RAW_BUDGET_KEYSPACE)[0]).unwrap();
     assert_eq!(budget.events, 2, "the checkpoint and this update count");
+}
+
+// The largest checkpoint asks for no other one. Behind it each origin keeps room until the next one
+// is due: its writer half a share, the others a fifth.
+#[test]
+fn checkpoint_leaves_room() {
+    let largest = RAW_BYTES_LIMIT as usize / 4;
+    let snapshot = craqle::GraphReplicaSnapshot {
+        graph: craqle::GraphId::new(&"g".repeat(largest - 6)),
+        clock: craqle::VectorClock::default(),
+        quads: Vec::new(),
+    };
+    let encoded_size = postcard::experimental::serialized_size(&snapshot);
+    assert_eq!(encoded_size, Ok(largest));
+    for holders in [1u8, 2, 3, 10] {
+        let mut record = record(&actor());
+        let origins = 1..=holders;
+        record.holder_node_ids = origins
+            .map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public())
+            .collect();
+        // The longest path that a key can hold.
+        (record.document_path, record.permission_path) = ("p".repeat(1024), "p".repeat(1024));
+        let checkpoint = MetadataEventRecord {
+            node_id: record.holder_node_ids[0],
+            payload: MetadataEventPayload::Checkpoint {
+                snapshot: Some(Box::new(snapshot.clone())),
+            },
+            ..create_event(&record)
+        };
+        let bytes = postcard::experimental::serialized_size(&checkpoint).unwrap() as u64;
+        let (origins, writer) = (&record.holder_node_ids, checkpoint.node_id);
+        let quotas = raw_quotas(record.document_id, origins, writer, bytes).unwrap();
+        let count = u64::from(holders);
+        let share = (u64::from(EVENT_LIMIT - 1) / count, RAW_BYTES_LIMIT / count);
+        let is_due = |changes: &[(NodeId, u64)]| {
+            let sizes = [(writer, bytes)].into_iter().chain(changes.iter().copied());
+            let sizes = sizes.map(|(node_id, bytes)| EventSize { node_id, bytes });
+            let rows = sizes.map(|size| (Key::from(Vec::new()), encoded(&size).unwrap()));
+            let mut window = CheckpointWindowOperation::new(record.document_id);
+            window.first().unwrap();
+            window
+                .next(page(vec![(Vec::new().into(), Vec::new().into())], None))
+                .unwrap();
+            let Ok(Next::Done(used)) = window.next(page(rows.collect(), None)) else {
+                panic!("expected the use of the window");
+            };
+            due(used, share, true)
+        };
+        assert!(!is_due(&[]), "{holders} holders, the checkpoint alone");
+        for quota in quotas {
+            let kept = share.1 / if quota.node_id == writer { 2 } else { 5 };
+            for part in 0..64 {
+                let change = share.1 / 64 * part;
+                let left = quota.byte_limit.checked_sub(quota.encoded_bytes + change);
+                let roomy = left.is_some_and(|left| left >= kept);
+                assert!(
+                    roomy || is_due(&[(quota.node_id, change)]),
+                    "{holders} holders, {part} parts used, {left:?} left"
+                );
+            }
+        }
+    }
 }
 
 #[test]

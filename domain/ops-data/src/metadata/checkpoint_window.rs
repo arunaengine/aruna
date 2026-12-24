@@ -25,12 +25,14 @@ pub fn due(used: (u64, u64), share: (u64, u64), first: bool) -> bool {
 }
 
 /// The most events and bytes any one node wrote since the document's last checkpoint: reads
-/// the last checkpoint key, then the event sizes after it. Both reads go out as effects,
+/// the last checkpoint key, then the event sizes from it on. Both reads go out as effects,
 /// since a page call can neither read the last row nor start at a key.
 #[derive(Debug, PartialEq)]
 pub struct CheckpointWindowOperation {
     document_id: Ulid,
     sizes: bool,
+    /// Whether the window starts at a checkpoint.
+    opened: bool,
 }
 
 impl CheckpointWindowOperation {
@@ -38,6 +40,7 @@ impl CheckpointWindowOperation {
         Self {
             document_id,
             sizes: false,
+            opened: false,
         }
     }
 
@@ -77,14 +80,17 @@ impl Operation for CheckpointWindowOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<(u64, u64)>, IoError> {
         let (values, _) = result.page()?;
         if self.sizes {
-            return Ok(Next::Done(busiest_origin(&values)?));
+            // A checkpoint alone asks for no other one, however large it is.
+            let alone = self.opened && values.len() == 1;
+            let used = busiest_origin(&values)?;
+            return Ok(Next::Done(if alone { (0, 0) } else { used }));
         }
         self.sizes = true;
+        self.opened = !values.is_empty();
         Self::storage(StorageEffect::Iter {
             key_space: EVENT_SIZE_KEYSPACE,
             prefix: Some(event_log_prefix(self.document_id)),
-            // The checkpoint itself counts for nobody, or a large one would ask for the next.
-            start: (values.first()).map(|(key, _)| IterStart::After(key.clone())),
+            start: values.first().map(|(key, _)| IterStart::At(key.clone())),
             limit: EVENT_LIMIT as usize,
             txn_id: None,
         })
@@ -96,7 +102,6 @@ mod call_tests {
     use super::*;
     use aruna_core::errors::StorageError;
     use aruna_core::events::{Event, StorageEvent};
-    use aruna_core::metadata::{RAW_BYTES_LIMIT, raw_quotas};
 
     fn document() -> Ulid {
         Ulid::from_parts(7, 7)
@@ -147,44 +152,27 @@ mod call_tests {
         assert!(!due((0, 2000), share, false));
     }
 
-    // After a checkpoint of the largest snapshot each origin still has room up to its trigger, so
-    // no history fills up before the next checkpoint is due.
-    #[test]
-    fn checkpoint_leaves_room() {
-        for holders in [1, 2, 3, 10] {
-            let origins: Vec<_> = (1..=holders).map(node).collect();
-            let snapshot = RAW_BYTES_LIMIT / 4;
-            let quotas = raw_quotas(document(), &origins, node(1), snapshot).unwrap();
-            let count = u64::from(holders);
-            let share = (u64::from(EVENT_LIMIT - 1) / count, RAW_BYTES_LIMIT / count);
-            for quota in quotas {
-                let events = u64::from(quota.event_limit - quota.events);
-                let bytes = quota.byte_limit - quota.encoded_bytes;
-                for first in [true, false] {
-                    assert!(due((events, 0), share, first), "{holders} holders, events");
-                    assert!(due((0, bytes), share, first), "{holders} holders, bytes");
-                }
-            }
-        }
-    }
-
     #[test]
     fn window_after_checkpoint() {
-        // The size scan starts after the last checkpoint and the busiest node wins per measure.
-        let checkpoint: Key = vec![1, 2, 3].into();
-        let mut operation = CheckpointWindowOperation::new(document());
-        assert_eq!(operation.first(), last_call());
-        let last = iter_result(vec![(checkpoint.clone(), Vec::<u8>::new().into())]);
-        assert_eq!(
-            operation.next(last),
-            sizes_call(Some(IterStart::After(checkpoint)))
-        );
-        let sizes = vec![
-            size_row(node(1), 10),
-            size_row(node(1), 10),
-            size_row(node(2), 50),
-        ];
-        assert_eq!(operation.next(iter_result(sizes)), Ok(Next::Done((2, 50))));
+        // The size scan starts at the last checkpoint and the busiest node wins per measure. A
+        // checkpoint alone counts for nobody.
+        for (later, used) in [(0, (0, 0)), (1, (2, 90)), (2, (2, 100))] {
+            let checkpoint: Key = vec![1, 2, 3].into();
+            let mut operation = CheckpointWindowOperation::new(document());
+            assert_eq!(operation.first(), last_call());
+            let last = iter_result(vec![(checkpoint.clone(), Vec::<u8>::new().into())]);
+            assert_eq!(
+                operation.next(last),
+                sizes_call(Some(IterStart::At(checkpoint)))
+            );
+            let mut sizes = vec![size_row(node(1), 80)];
+            sizes.extend(
+                [size_row(node(1), 10), size_row(node(2), 100)]
+                    .into_iter()
+                    .take(later),
+            );
+            assert_eq!(operation.next(iter_result(sizes)), Ok(Next::Done(used)));
+        }
     }
 
     #[test]
