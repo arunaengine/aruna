@@ -885,7 +885,7 @@ async fn shared_save_steps(mounts: &Mounts, refused: bool) -> TestResult<()> {
 #[tokio::test]
 async fn lost_edit_reported() -> TestResult<()> {
     let mounts = Mounts::start(false, None).await?;
-    let result = lost_edit_steps(&mounts, false).await;
+    let result = lost_edit_steps(&mounts, false, false).await;
     mounts.shutdown().await;
     result
 }
@@ -893,15 +893,23 @@ async fn lost_edit_reported() -> TestResult<()> {
 #[tokio::test]
 async fn last_edit_reported() -> TestResult<()> {
     let mounts = Mounts::start(false, None).await?;
-    let result = lost_edit_steps(&mounts, true).await;
+    let result = lost_edit_steps(&mounts, true, false).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn kept_edit_reported() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = lost_edit_steps(&mounts, false, true).await;
     mounts.shutdown().await;
     result
 }
 
 /// Two NFS mounts share an access key that is revoked while an SMB user edits their file. The
 /// first close then takes the file off its name, so the user learns that the edit is not saved,
-/// also as the `last` writer.
-async fn lost_edit_steps(mounts: &Mounts, last: bool) -> TestResult<()> {
+/// also as the `last` writer, or when a COMMIT has `kept` the edit for recovery.
+async fn lost_edit_steps(mounts: &Mounts, last: bool, kept: bool) -> TestResult<()> {
     mounts.put("shared.txt", b"first version").await?;
     let context = mounts.seed.context.clone();
     let mut writers = Vec::new();
@@ -911,6 +919,11 @@ async fn lost_edit_steps(mounts: &Mounts, last: bool) -> TestResult<()> {
     }
     let (smb, scope, _) = other_user(mounts, context).await?;
     let handle = smb_edit(&smb, &scope, "shared.txt", (6, b"EDIT")).await?;
+    if kept {
+        let (nfs, caller, object, _) = &writers[0];
+        let committed = nfs.commit(caller, *object, 0, 0).await;
+        committed.map_err(|status| format!("the NFS call failed: {status:?}"))?;
+    }
     mounts.revoke_key().await?;
     for (nfs, caller, object, owner) in writers.iter().take(if last { 2 } else { 1 }) {
         // The answer to a writer without rights does not matter here.

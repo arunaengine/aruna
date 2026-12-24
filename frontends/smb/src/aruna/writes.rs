@@ -413,13 +413,10 @@ impl ArunaSmbBackend {
         }
         for _ in 0..FLUSH_TRIES {
             let summary = self.summary(open).await?.ok_or(BackendError::NotFound)?;
-            // A detached instance has no name left to publish to, so an edit that the checkpoint
-            // kept for recovery lacks is lost.
-            let sealed = summary.sealed_edit == Some(summary.edit_generation);
+            // A detached instance has no name left to publish to; after an outside change its
+            // edits are at best kept for recovery, so they do not count as saved.
             match summary.detached {
-                Some(DetachReason::LostLife) if summary.dirty && !sealed => {
-                    return Err(BackendError::Denied);
-                }
+                Some(DetachReason::LostLife) if summary.dirty => return Err(BackendError::Denied),
                 None if summary.dirty => {}
                 _ => return Ok(()),
             }
