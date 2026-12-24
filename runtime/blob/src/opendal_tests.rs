@@ -896,8 +896,13 @@ impl ListingServer {
     }
 
     fn operator(&self) -> Operator {
+        self.rooted_operator("/")
+    }
+
+    fn rooted_operator(&self, root: &str) -> Operator {
         build_service::<services::S3>(
             s3_operator_config(HashMap::from([
+                ("root".to_string(), root.to_string()),
                 ("bucket".to_string(), "bucket".to_string()),
                 ("endpoint".to_string(), self.endpoint.clone()),
                 ("region".to_string(), "us-east-1".to_string()),
@@ -979,6 +984,10 @@ async fn all_pages(operator: &Operator, path: &str, mut request: ListRequest) ->
     loop {
         let (entries, cursor) = list_operator(operator, path, &request).await.unwrap();
         pages.push(entries.into_iter().map(|entry| entry.path).collect());
+        assert!(
+            cursor.is_none() || cursor != request.cursor,
+            "the listing made no progress at {cursor:?}"
+        );
         match cursor {
             Some(cursor) => request.cursor = Some(cursor),
             None => return pages,
@@ -1132,6 +1141,47 @@ async fn list_keeps_bounds() {
         refused,
         Err(StagingSourceError::InvalidListing(_))
     ));
+}
+
+const ROOTED_KEYS: &[&str] = &["data/", "data/.a/1", "data/.b/1", "data/.h", "data/a/1"];
+
+// OpenDAL lists the marker object of the root as `/`, which names with a leading dot sort before.
+#[tokio::test]
+async fn root_marker_pages() {
+    let server = ListingServer::bind(ROOTED_KEYS).await;
+
+    let request = list_request(3, true, true);
+    let pages = all_pages(&server.rooted_operator("data"), "", request).await;
+
+    assert_eq!(pages, [vec![".a/1", ".b/1", ".h"], vec!["a/1"]]);
+}
+
+#[tokio::test]
+async fn root_marker_bounds() {
+    let server = ListingServer::bind(ROOTED_KEYS).await;
+    let operator = server.rooted_operator("data");
+    let below = ListRequest {
+        stop: Some(".b".to_string()),
+        ..list_request(10, true, true)
+    };
+
+    assert_eq!(all_pages(&operator, "", below).await, [vec![".a/1"]]);
+    // An import looks for its split points with pages of one key.
+    let (entries, _) = list_operator(&operator, "", &list_request(1, true, true))
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, ".a/1");
+}
+
+#[tokio::test]
+async fn root_marker_browse() {
+    let server = ListingServer::bind(ROOTED_KEYS).await;
+
+    let request = list_request(10, false, false);
+    let pages = all_pages(&server.rooted_operator("data"), "", request).await;
+
+    assert_eq!(pages, [vec![".a", ".b", ".h", "a"]]);
 }
 
 #[test]

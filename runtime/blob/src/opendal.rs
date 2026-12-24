@@ -464,6 +464,10 @@ async fn list_operator(
             let Some(entry) = lister.try_next().await.map_err(list_error)? else {
                 return Ok((entries, None));
             };
+            // The root's own marker object comes as `/`, which is no key and out of key order.
+            if entry.path() == "/" {
+                continue;
+            }
             consumed += 1;
             let entry_path = entry.path();
             if request
