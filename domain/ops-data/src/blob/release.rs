@@ -976,8 +976,8 @@ impl PinnedOperation {
     }
 }
 
-/// Drops the row of a deleted file. A purged one keeps it unless the provider shows its path
-/// empty: an import would take another backend version left there for a new file.
+/// Drops the row of a deleted file. A purged one keeps it while the provider shows another file
+/// at its path, such as an older backend version: an import would take that for a new file.
 #[derive(Debug, PartialEq)]
 struct SettleRowOperation {
     stat: Option<BlobEffect>,
@@ -991,7 +991,7 @@ impl Operation for SettleRowOperation {
     fn first(&mut self) -> Turn<bool> {
         match self.stat.take() {
             Some(stat) => Ok(Next::Call(Effect::blob(stat).into())),
-            None => self.drop_row(),
+            None => self.drop_row(None),
         }
     }
 
@@ -1000,7 +1000,9 @@ impl Operation for SettleRowOperation {
             return Ok(Next::Done(result.child::<bool, MigrationError>()??));
         }
         match result.event()?.into_blob() {
-            Ok(BlobEvent::ExternalStat { location: None, .. }) => self.drop_row(),
+            Ok(BlobEvent::ExternalStat { location, .. }) => {
+                self.drop_row(location.map(|left| left.blob_size))
+            }
             _ => Ok(Next::Done(true)),
         }
     }
@@ -1020,22 +1022,26 @@ impl SettleRowOperation {
         }
     }
 
-    fn drop_row(&mut self) -> Turn<bool> {
+    fn drop_row(&mut self, left: Option<u64>) -> Turn<bool> {
         let drop = self.drop.take();
-        let drop = drop.ok_or_else(|| MigrationError::Failed("no row to drop".to_string()))?;
+        let mut drop = drop.ok_or_else(|| MigrationError::Failed("no row to drop".to_string()))?;
+        drop.left = left;
         Ok(Next::Call(IoCall::child(drop)))
     }
 }
 
 /// Deletes the row only if it is still the one read before the file went; an import may have
-/// committed a replacement meanwhile. A counted file leaves the count in the same transaction.
+/// committed a replacement meanwhile. With a file left at the path the row stays with the size
+/// of that one. The count of the provider bucket follows in the same transaction.
 #[derive(Debug, PartialEq)]
 struct DropRowOperation {
     import_id: Ulid,
     key: Key,
     observed: Vec<u8>,
     counted: bool,
-    deleting: bool,
+    /// The size of the file left at the path.
+    left: Option<u64>,
+    changing: bool,
 }
 
 impl Operation for DropRowOperation {
@@ -1054,25 +1060,30 @@ impl Operation for DropRowOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Turn<bool> {
-        if self.deleting {
+        if self.changing {
             result.done()?;
             if !std::mem::take(&mut self.counted) {
                 return Ok(Next::Done(true));
             }
             let row = ImportedObject::from_bytes(&self.observed)?;
-            let removed = LinkDelta {
+            let changed = LinkDelta {
                 import_id: self.import_id,
-                objects: -1,
-                bytes: -i128::from(row.size),
+                objects: -i128::from(self.left.is_none()),
+                bytes: i128::from(self.left.unwrap_or_default()) - i128::from(row.size),
             };
-            return Ok(Next::Call(removed.call()));
+            return Ok(Next::Call(changed.call()));
         }
         if result.value()?.as_deref() != Some(self.observed.as_slice()) {
             return Ok(Next::Done(true));
         }
-        self.deleting = true;
-        let row = (IMPORTED_OBJECT_KEYSPACE, self.key.clone());
-        Ok(Next::Call(IoCall::Delete(vec![row])))
+        self.changing = true;
+        let (space, key) = (IMPORTED_OBJECT_KEYSPACE, self.key.clone());
+        let Some(size) = self.left else {
+            return Ok(Next::Call(IoCall::Delete(vec![(space, key)])));
+        };
+        let row = ImportedObject::from_bytes(&self.observed)?;
+        let row = ImportedObject { size, ..row }.to_bytes()?;
+        Ok(Next::Call(IoCall::Write(vec![(space, key, row.into())])))
     }
 }
 
@@ -1083,7 +1094,8 @@ impl DropRowOperation {
             key: file.row_key(),
             observed,
             counted,
-            deleting: false,
+            left: None,
+            changing: false,
         }
     }
 }

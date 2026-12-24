@@ -155,9 +155,8 @@ fn changed_row_kept() {
 }
 
 #[test]
-fn purged_row_kept() {
-    // An import would take another backend version left at the path of a purged file for a new
-    // file, so the row goes only once the provider shows the path empty.
+fn purged_row_waits() {
+    // The row of a purged file waits for what the provider shows at its path.
     let purged = ReleaseFile {
         purged: true,
         ..file()
@@ -168,8 +167,8 @@ fn purged_row_kept() {
         location,
     };
     let failed = BlobEvent::Error(BlobError::ReadError("timed out".to_string()));
-    for (event, dropped) in [
-        (stat(Some(old())), false),
+    for (event, answered) in [
+        (stat(Some(old())), true),
         (failed, false),
         (stat(None), true),
     ] {
@@ -181,7 +180,7 @@ fn purged_row_kept() {
         });
         assert_eq!(settle.first(), Ok(Next::Call(look.into())));
         let turn = settle.next(IoResult::Event(Box::new(Event::blob(event))));
-        match dropped {
+        match answered {
             true => assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_))))),
             false => assert_eq!(turn, Ok(Next::Done(true))),
         }
@@ -567,6 +566,26 @@ async fn drops_unchanged_row() {
     // A second drop finds no row and takes nothing more.
     assert!(drop_row(&context, observed, true).await);
     assert_eq!(counted(&context).await, Some((3, 7)));
+}
+
+#[tokio::test]
+async fn left_file_recorded() {
+    // Another file at the path keeps the row, which an import would else register as new, and
+    // the count takes its size. Once that file is gone too, the row and its count go.
+    let (_dir, context) = setup();
+    renamed_row(&context, IMPORT).await;
+    counts_files(&context, 4, 10).await;
+    for (left, after) in [(Some(5), (4, 12)), (None, (3, 7))] {
+        let observed = row(&context, IMPORT).await.unwrap();
+        let mut drop = DropRowOperation::new(&file(), observed, true);
+        drop.left = left;
+        assert!(drive(drop, &context).await.unwrap());
+        let row = row(&context, IMPORT).await;
+        let row = row.map(|row| ImportedObject::from_bytes(&row).unwrap());
+        let found = row.map(|row| (row.version_id, row.size));
+        assert_eq!(found, left.map(|size| (VERSION, size)));
+        assert_eq!(counted(&context).await, Some(after));
+    }
 }
 
 #[tokio::test]
