@@ -464,6 +464,12 @@ async fn examples_stay_editable() {
         let mut example: SetPoliciesRequest =
             serde_json::from_value(body["example"].clone()).unwrap();
         example.expected_hash = None;
+        // A file whose name ends like the path of the settings gets no way around the example.
+        let policies: ServerResult<Vec<_>> =
+            example.policies.iter().map(to_request_policy).collect();
+        let file = format!("/realm/g/{group_id}/data/node/bucket/admin/config");
+        let denied = refuse_lockout(&policies.unwrap(), &fx.admin, &file);
+        assert!(denied.is_err(), "{path} lets a file through");
         store(&fx, scope, example).await.unwrap();
         let empty = SetPoliciesRequest {
             policies: Vec::new(),

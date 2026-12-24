@@ -229,7 +229,7 @@ pub enum PolicyResultDoc {
                         "name": "no-admin-writes",
                         "kind": "deny",
                         "when": null,
-                        "expression": "permission == 'write' && path.contains('/admin/') && !path.endsWith('/admin/config')",
+                        "expression": "permission == 'write' && path.contains('/admin/') && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                         "enabled": true
                     }
                 ],
@@ -282,7 +282,7 @@ node serves it, and every other node relays the call to one.
                     "name": "no-admin-writes",
                     "kind": "deny",
                     "when": "operation == 'rest'",
-                    "expression": "permission == 'write' && path.contains('/admin/') && !path.endsWith('/admin/config')",
+                    "expression": "permission == 'write' && path.contains('/admin/') && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                     "enabled": true
                 }
             ],
@@ -301,7 +301,7 @@ node serves it, and every other node relays the call to one.
                         "name": "no-admin-writes",
                         "kind": "deny",
                         "when": "operation == 'rest'",
-                        "expression": "permission == 'write' && path.contains('/admin/') && !path.endsWith('/admin/config')",
+                        "expression": "permission == 'write' && path.contains('/admin/') && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                         "enabled": true
                     }
                 ],
@@ -397,7 +397,7 @@ which the group's built-in `user` and `admin` roles both grant.
                         "name": "read-only-group",
                         "kind": "deny",
                         "when": null,
-                        "expression": "permission == 'write' && !path.endsWith('/admin/config')",
+                        "expression": "permission == 'write' && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                         "enabled": true
                     }
                 ],
@@ -452,7 +452,7 @@ pub async fn get_group_policies(
                 {
                     "name": "read-only-group",
                     "kind": "deny",
-                    "expression": "permission == 'write' && !path.endsWith('/admin/config')",
+                    "expression": "permission == 'write' && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                     "enabled": true
                 }
             ],
@@ -471,7 +471,7 @@ pub async fn get_group_policies(
                         "name": "read-only-group",
                         "kind": "deny",
                         "when": null,
-                        "expression": "permission == 'write' && !path.endsWith('/admin/config')",
+                        "expression": "permission == 'write' && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                         "enabled": true
                     }
                 ],
@@ -568,7 +568,7 @@ additionally requires READ on that group's configuration path.
                         "name": "no-admin-writes",
                         "kind": "deny",
                         "when": null,
-                        "expression": "permission == 'write' && path.contains('/admin/') && !path.endsWith('/admin/config')",
+                        "expression": "permission == 'write' && path.contains('/admin/') && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                         "enabled": true
                     },
                     {
@@ -577,7 +577,7 @@ additionally requires READ on that group's configuration path.
                         "name": "read-only-group",
                         "kind": "deny",
                         "when": null,
-                        "expression": "permission == 'write' && !path.endsWith('/admin/config')",
+                        "expression": "permission == 'write' && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')",
                         "enabled": true
                     }
                 ]
@@ -638,7 +638,7 @@ compiling caller-supplied expressions to policy authors.
         example = json!({
             "kind": "deny",
             "when": "operation == 'rest'",
-            "expression": "permission == 'write' && path.contains('/admin/') && !path.endsWith('/admin/config')"
+            "expression": "permission == 'write' && path.contains('/admin/') && !path.matches('^/[^/]+(/g/[^/]+)?/admin/config$')"
         })
     ),
     responses(
