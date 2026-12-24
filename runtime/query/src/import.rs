@@ -186,7 +186,7 @@ async fn load(context: &SessionContext, upload: Upload<'_>) -> Result<Loaded, Qu
     })
 }
 
-fn renamed(schema: &Schema, names: Vec<String>) -> SchemaRef {
+pub(crate) fn renamed(schema: &Schema, names: Vec<String>) -> SchemaRef {
     let fields = (schema.fields().iter().zip(names))
         .map(|(field, name)| field.as_ref().clone().with_name(name));
     Arc::new(Schema::new(fields.collect::<Vec<_>>()))

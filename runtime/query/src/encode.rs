@@ -3,13 +3,14 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use aruna_core::query::{ColumnInfo, QueryError, QueryOutput, ResultFormat};
 use datafusion::arrow::array::{Array, RecordBatch};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::json::writer::{LineDelimited, NullableEncoder};
 use datafusion::arrow::json::{Encoder, EncoderFactory, EncoderOptions, WriterBuilder};
@@ -18,7 +19,7 @@ use datafusion::prelude::DataFrame;
 use futures::StreamExt;
 
 use crate::frames::WorkerReply;
-use crate::xlsx::{MAX_ROWS, SheetWriter};
+use crate::xlsx::{MAX_ROWS, SheetWriter, unique_names};
 
 /// Arrow bytes a whole-file inline format holds per byte of its cap before it stops reading.
 const HELD_FACTOR: u64 = 4;
@@ -108,11 +109,17 @@ pub(crate) fn columns(schema: &Schema) -> Vec<ColumnInfo> {
 
 /// One JSON object per row of `batch`.
 pub(crate) fn json_lines(batch: &RecordBatch) -> Result<Vec<Vec<u8>>, QueryError> {
+    let named = distinct_names(&batch.schema())
+        .map(|schema| RecordBatch::try_new(schema, batch.columns().to_vec()))
+        .transpose()
+        .map_err(failed)?;
     let mut buffer = Vec::new();
     let mut writer = WriterBuilder::new()
         .with_encoder_factory(Arc::new(DecimalEncoders))
         .build::<_, LineDelimited>(&mut buffer);
-    writer.write(batch).map_err(failed)?;
+    writer
+        .write(named.as_ref().unwrap_or(batch))
+        .map_err(failed)?;
     writer.finish().map_err(failed)?;
     drop(writer);
     Ok((buffer.split(|byte| *byte == b'\n'))
@@ -140,7 +147,8 @@ pub(crate) fn encode_all(
 /// that would not, so the node knows the whole answer before it sends a header.
 pub(crate) async fn inline(frame: DataFrame, format: ResultFormat, cap: u64) -> WorkerReply {
     let schema = Arc::new(frame.schema().as_arrow().clone());
-    let columns = columns(&schema);
+    let named = (format == ResultFormat::Json).then(|| distinct_names(&schema));
+    let columns = columns(named.flatten().as_ref().unwrap_or(&schema));
     let mut fit = InlineFit::new(format, &schema, cap)?;
     let mut stream = frame.execute_stream().await.map_err(failed)?;
     while let Some(batch) = stream.next().await {
@@ -157,6 +165,15 @@ pub(crate) async fn inline(frame: DataFrame, format: ResultFormat, cap: u64) -> 
         row_count,
         truncated,
     })
+}
+
+/// `schema` with a suffix on repeated names, when there are any: a JSON object keeps only one
+/// value per name.
+fn distinct_names(schema: &Schema) -> Option<SchemaRef> {
+    let names = schema.fields().iter().map(|field| field.name().clone());
+    let names: Vec<_> = names.collect();
+    let repeated = names.iter().collect::<HashSet<_>>().len() < names.len();
+    repeated.then(|| crate::import::renamed(schema, unique_names(names)))
 }
 
 /// Has decimals written by `DecimalEncoder`, also those inside lists and structs.

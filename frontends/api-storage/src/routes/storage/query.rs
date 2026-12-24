@@ -398,7 +398,8 @@ pub struct SqlRequest {
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema, rmcp::schemars::JsonSchema)]
 pub struct SqlRows {
     pub columns: Vec<QueryColumn>,
-    /// The rows as JSON objects; a decimal of more than 15 digits is text.
+    /// The rows as JSON objects; a decimal of more than 15 digits is text. A repeated column
+    /// name has a suffix, such as `id_2`, here and in `columns`.
     #[schema(value_type = Vec<Object>)]
     #[schemars(with = "Vec<serde_json::Map<String, serde_json::Value>>")]
     pub rows: serde_json::Value,

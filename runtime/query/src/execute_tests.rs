@@ -665,3 +665,17 @@ async fn keeps_decimal_digits() {
     }]);
     assert_eq!(rows, expected);
 }
+
+#[tokio::test]
+async fn keeps_repeated_columns() {
+    // A JSON object holds one value per name, so a second `id` needs a name of its own.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let text = "SELECT x.id, y.id FROM ids x JOIN ids y ON x.id + 1 = y.id ORDER BY x.id LIMIT 1";
+
+    let (names, rows) = json_rows(&worker, text, vec![ids_table()]).await;
+
+    assert_eq!(names, ["id", "id_2"]);
+    assert_eq!(rows, serde_json::json!([{"id": 1, "id_2": 2}]));
+}
