@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::checked_write::CheckedWrite;
 use crate::auth::epoch_due::DueMarks;
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
@@ -22,6 +23,7 @@ use aruna_core::notification_routing::{RoutingContext, route_resource_event};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::fence::WriteFence;
 use aruna_core::placement::target_placement_ref;
+use aruna_core::reducer::overlay::settle_administrators;
 use aruna_core::reducer::{AdminDocumentError, decode_reducer_state};
 use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, reducer_state_key, stale_conflict_deletes,
@@ -123,22 +125,16 @@ impl Operation for GroupJoinOperation {
             return Ok(self.change());
         }
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: self.input.auth.clone(),
-                path: format!(
-                    "/{}/g/{}/admin/users/**",
-                    self.input.actor.realm_id, self.input.group_id
-                ),
-                required_permission: Permission::WRITE,
-            },
+            self.check(),
         ))))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<JoinRequestState>, GroupJoinError> {
         if self.authorized {
             return result
-                .child::<JoinRequestState, GroupJoinError>()?
-                .map(Next::Done);
+                .child::<Option<JoinRequestState>, GroupJoinError>()??
+                .map(Next::Done)
+                .ok_or(GroupJoinError::Unauthorized);
         }
         if !result.child::<bool, AuthorizationError>()?? {
             return Err(GroupJoinError::Unauthorized);
@@ -159,8 +155,21 @@ impl GroupJoinOperation {
         self.authorized = true;
         let input = self.input.clone();
         let seed = self.input.actor.user_id.to_bytes();
-        let build = move || JoinWrite::new(input.clone());
+        let decides = matches!(self.input.action, JoinAction::Decide { .. });
+        let check = decides.then(|| self.check());
+        let build = move || CheckedWrite::new(check.clone(), JoinWrite::new(input.clone()));
         Next::Call(IoCall::retry_with(build, &seed))
+    }
+
+    fn check(&self) -> CheckPermissionsConfig {
+        CheckPermissionsConfig {
+            auth_context: self.input.auth.clone(),
+            path: format!(
+                "/{}/g/{}/admin/users/**",
+                self.input.actor.realm_id, self.input.group_id
+            ),
+            required_permission: Permission::WRITE,
+        }
     }
 }
 
@@ -453,6 +462,7 @@ impl JoinWrite {
         };
         let event =
             state.apply_operation(&self.input.actor, op, self.ids.mint(self.input.now_ms))?;
+        settle_administrators(&mut auth.roles, &state);
         let config =
             RealmConfigDocument::from_bytes(config.as_deref().ok_or(GroupJoinError::NotFound)?)?;
         if config.realm_id != group.realm_id {
