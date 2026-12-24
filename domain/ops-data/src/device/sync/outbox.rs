@@ -14,7 +14,7 @@ use aruna_core::keyspaces::{
     SYNC_BASE_KEYSPACE, SYNC_ORIGIN_KEYSPACE, SYNC_UPLOAD_KEYSPACE, SYNCED_FOLDER_KEYSPACE,
 };
 use aruna_core::metadata::AuthToken;
-use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::execution::offered_directory::modified_ms;
 use aruna_core::structs::identity::auth::AuthContext;
@@ -37,6 +37,7 @@ use aruna_core::structs::identity::realm::NodeRealm;
 use aruna_ops_identity::device_node::scan_rows::{ScanRowsError, ScanRowsOperation};
 use aruna_ops_identity::document_repository::{config_of, realm_config};
 
+use super::folder_scope;
 use super::folders::FolderError;
 use super::pull::{PullStep, PullWalk};
 use super::repository::{
@@ -455,6 +456,11 @@ impl Operation for SettleUploadOperation {
         TransactionMode::Write
     }
 
+    /// The folder's pass scope: a pass or an action writes back the base it read before.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(folder_scope(self.upload.folder_id))
+    }
+
     fn first(&mut self) -> Result<Next<()>, IoError> {
         Ok(Next::Call(IoCall::Read(vec![
             (SYNC_BASE_KEYSPACE, self.base_key()),
@@ -701,8 +707,9 @@ mod tests {
     use ulid::Ulid;
 
     use super::{
-        ForwardOutcome, ForwardUploadOperation, SettleUploadOperation, StoreUploadOperation,
-        SyncPullAck, SyncUpload, UploadState, drain_sync_outbox,
+        EntryState, ForwardOutcome, ForwardUploadOperation, Operation, SettleUploadOperation,
+        StoreUploadOperation, SyncPullAck, SyncUpload, SyncedBytes, UploadState, base_entry,
+        drain_sync_outbox, folder_scope,
     };
     use crate::device::publish_queue::DrainOutcome;
     use crate::device::sync::repository::requeued;
@@ -710,7 +717,9 @@ mod tests {
     use crate::tests::device::{context, read_value, store_folder, write_rows};
     use aruna_core::keyspaces::{SYNC_BASE_KEYSPACE, SYNC_UPLOAD_KEYSPACE};
     use aruna_core::structs::identity::realm::RealmId;
-    use aruna_core::structs::synced_folder::{FolderState, SyncBase, SyncedFolder};
+    use aruna_core::structs::synced_folder::{
+        FolderState, Observed, RemoteHead, SyncAction, SyncBase, SyncedFolder, decide,
+    };
     use aruna_runner::driver::{DriverContext, drive};
 
     fn node_id() -> aruna_core::id::NodeId {
@@ -1000,6 +1009,63 @@ mod tests {
         };
         settle_upload(&context, &older, &ack).await;
         assert_eq!(stored(&context, &newer).await, newer);
+    }
+
+    // An action and a pass write back the base they read, so an answer is settled before or after
+    // them. After the action, the owner's choice is a change of the version just published.
+    #[tokio::test]
+    async fn choice_survives_ack() {
+        let (_tempdir, context) = context().await;
+        let edit = upload(Ulid::generate());
+        let ack = SyncPullAck {
+            version_id: Ulid::from_bytes([4; 16]),
+            already_applied: true,
+        };
+        let settle = SettleUploadOperation::new(edit.clone(), ack.clone());
+        assert_eq!(settle.hold_scope(), Some(folder_scope(edit.folder_id)));
+
+        let chosen = SyncedBytes {
+            fingerprint: "2-2-2-2".to_string(),
+            blake3: [6; 32],
+            size: 1,
+            remote_version_id: Ulid::from_bytes([3; 16]),
+        };
+        let base = SyncBase {
+            synced: Some(chosen.clone()),
+            local_version_id: None,
+            synced_at_ms: 1,
+            entry: EntryState::InSync,
+            pending_at: None,
+            local: None,
+            remote: None,
+        };
+        let base = base_entry(edit.folder_id, &edit.relative, &base).unwrap();
+        assert!(write_rows(&context, vec![base, upload_entry(&edit).unwrap()], None).await);
+        drive(settle, &context).await.expect("the answer settles");
+        let key = base_key(edit.folder_id, &edit.relative);
+        let row = read_value(&context, SYNC_BASE_KEYSPACE, key, None).await;
+        let base = SyncBase::from_bytes(&row.expect("the base row is stored")).unwrap();
+        let local = Observed {
+            fingerprint: chosen.fingerprint,
+            size: 1,
+            blake3: Some(chosen.blake3),
+            modified_at_ms: None,
+            version_id: None,
+            stat: None,
+        };
+        let head = RemoteHead {
+            relative: edit.relative,
+            version_id: ack.version_id,
+            size: 1,
+            blake3: edit.blake3,
+            modified_at_ms: None,
+            deleted: false,
+        };
+        let policy = folder(edit.folder_id).policy();
+        assert_eq!(
+            decide(policy, Some(&local), Some(&base), Some(&head)),
+            SyncAction::Upload { deleted: false }
+        );
     }
 
     #[tokio::test]
