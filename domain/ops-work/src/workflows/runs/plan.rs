@@ -20,9 +20,7 @@ use aruna_core::structs::execution::workflow_run::{
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission, SessionRef};
 use aruna_core::workflow::WorkflowError;
-use aruna_workflow_contract::preflight::{
-    Diagnostic, Severity, SourceFile, WorkflowLanguage, WorkflowSource,
-};
+use aruna_workflow_contract::preflight::{Diagnostic, Severity, WorkflowLanguage, WorkflowSource};
 use aruna_workflow_contract::settings::ArunaStepSettings;
 use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde_json::{Map, Value, json};
@@ -36,12 +34,12 @@ use super::tasks::{site_tags, task_key_of};
 use crate::jobs::lifecycle::preview::{PreviewError, PreviewPlanOperation};
 use crate::jobs::lifecycle::submit_external::IngressNode;
 use crate::jobs::workflow::prepare::NETWORK_TAG_KEY;
-use crate::workflows::import::{COMPOSED_ENTRY, WIR_ENTRY, catalog_tools};
+use crate::workflows::import::{COMPOSED_ENTRY, WIR_ENTRY, catalog_tools, lowered_source};
 use crate::workflows::inspect::values_report;
 use crate::workflows::versions::{GetVersionOperation, VersionView};
 use crate::workflows::{
     CatalogError, GroupAccessOperation, ScanOperation, access_answer, preflight_answer,
-    preflight_call, refused, scan_answer, to_text,
+    preflight_call, refused, scan_answer,
 };
 
 /// The task placed where it reads all its inputs.
@@ -102,7 +100,7 @@ enum PlanStep {
     Group,
     Version,
     Tools(Box<VersionView>),
-    Lower,
+    Lower(WorkflowSource),
     Inputs,
     Validate,
     Simulate,
@@ -126,7 +124,7 @@ impl Operation for PlanRunOperation {
     }
 
     fn next(&mut self, result: IoResult) -> PlanNext {
-        match std::mem::replace(&mut self.step, PlanStep::Lower) {
+        match std::mem::replace(&mut self.step, PlanStep::Simulate) {
             PlanStep::Group => {
                 let access = access_answer(result)?;
                 let group = self.request.group_id;
@@ -162,14 +160,14 @@ impl Operation for PlanRunOperation {
                 let uwe_yaml = text.ok_or_else(|| {
                     CatalogError::Invalid("the composed workflow has no .uwe.yaml text".into())
                 })?;
-                self.step = PlanStep::Lower;
+                self.step = PlanStep::Lower(tool_files.clone());
                 Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
                     uwe_yaml,
                     catalog_tools,
                     tool_files,
                 })?))
             }
-            PlanStep::Lower => {
+            PlanStep::Lower(tool_files) => {
                 let lowering = match preflight_answer(result)?.map_err(refused)? {
                     PreflightResult::LowerComposed(lowering) => lowering,
                     _ => {
@@ -178,17 +176,11 @@ impl Operation for PlanRunOperation {
                         ));
                     }
                 };
-                let Some(wir) = lowering.wir_json else {
+                let Some(source) = lowered_source(&lowering, tool_files)? else {
                     self.plan.diagnostics =
                         lowering.diagnostics.iter().map(diagnostic_json).collect();
                     return Ok(Next::Done(std::mem::take(&mut self.plan)));
                 };
-                let file = SourceFile {
-                    path: WIR_ENTRY.into(),
-                    content: to_text(&wir)?.into_bytes(),
-                    executable: false,
-                };
-                let source = WorkflowSource { files: vec![file] };
                 self.source = Some((source, WIR_ENTRY.into(), Some(WorkflowLanguage::Wir)));
                 self.settings = lowering.step_settings;
                 self.next_input()

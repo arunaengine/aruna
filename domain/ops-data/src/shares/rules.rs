@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::compute::runtimes::SCRIPTS_FOLDER;
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::auth::{
     AuthContext, PathRestriction, Permission, SessionKind, SessionRef,
@@ -154,6 +155,12 @@ pub fn upload_key(target: &ShareTarget, name: &str) -> Result<String, ShareRuleE
     relative_path(name)?;
     let prefix = target.prefix().ok_or(ShareRuleError::UploadTarget)?;
     Ok(format!("{prefix}{name}"))
+}
+
+/// Whether a link to a whole bucket keeps `key` from its visitors, as the scripts of runs are. A
+/// link that names a folder or file there itself shows it.
+pub fn hidden_key(target: &ShareTarget, key: &str) -> bool {
+    matches!(target, ShareTarget::Bucket { .. }) && key.starts_with(SCRIPTS_FOLDER)
 }
 
 /// The `n`th alternative to a taken key: `a/report (2).pdf` for `a/report.pdf`.

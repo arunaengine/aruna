@@ -63,7 +63,8 @@ use super::{ChangeRunOperation, RunChange};
 use crate::jobs::lifecycle::admit::here::AcceptedSubmission;
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
 use crate::jobs::lifecycle::submit_external::IngressNode;
-use crate::workflows::tests::{Fixture, answer, fixture, new_workflow, upload, write};
+use crate::workflows::import::SourceInput;
+use crate::workflows::tests::{COMPOSED, Fixture, answer, fixture, new_workflow, upload, write};
 use crate::workflows::{CatalogError, unexpected};
 
 const CWL: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n";
@@ -342,6 +343,29 @@ pub(super) fn log_calls() -> Vec<CoordinatorToHost> {
             },
         ),
     ]
+}
+
+// A composed run starts from its lowered wir and the source files of the tools its steps use,
+// which the wir names by their relative paths; other tools of the group stay out.
+#[tokio::test]
+async fn composed_ships_tools() {
+    let mut runs = runs().await;
+    let fixture = &runs.fixture;
+    let (alice, group) = (&fixture.alice, fixture.group_a);
+    fixture.tool(alice, group).await.unwrap();
+    let text = SourceInput::UweYaml(COMPOSED.into());
+    let workflow = new_workflow(group, "composed", text);
+    runs.workflow_id = fixture.create(alice, workflow).await.unwrap().workflow_id;
+    let record = runs.started().await;
+    assert!(matches!(runs.prepare(&record).await, Prepared::Ready(_)));
+    let sent = runs.host.sent();
+    let start = sent.iter().find_map(|message| match message {
+        HostToCoordinator::RunStart(start) => Some(start),
+        _ => None,
+    });
+    let files = start.unwrap().source.files.iter();
+    let paths: Vec<_> = files.map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, ["reverse/1/tools/reverse.yaml", "workflow.wir.json"]);
 }
 
 // An output bucket of another group answers exactly as a missing one, before its write is

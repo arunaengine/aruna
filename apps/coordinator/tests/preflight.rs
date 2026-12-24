@@ -255,6 +255,119 @@ async fn extracts_tool_cards() {
     host.shutdown().await.expect("a clean end");
 }
 
+/// A tool that uwe runs from its file, since the card cannot express its input stream.
+const SHOUT_CWL: &str = r#"cwlVersion: v1.2
+class: CommandLineTool
+baseCommand: [tr, a-z, A-Z]
+hints:
+  DockerRequirement:
+    dockerPull: debian:stable-slim
+inputs:
+  text: File
+stdin: $(inputs.text.path)
+outputs:
+  shouted:
+    type: stdout
+stdout: shouted.txt
+"#;
+
+const SHOUT_NF: &str = r#"process SHOUT {
+    container 'debian:stable-slim'
+
+    input:
+    path text
+
+    output:
+    path 'shouted.txt', emit: shouted
+
+    script:
+    """
+    tr a-z A-Z < $text > shouted.txt
+    """
+}
+
+workflow {
+    SHOUT(channel.fromPath(params.text))
+}
+"#;
+
+const SHOUT_RULE: &str = r#"rule shout:
+    input:
+        text="text.txt"
+    output:
+        shouted="shouted.txt"
+    container:
+        "docker://debian:stable-slim"
+    shell:
+        "tr a-z A-Z < {input.text} > {output.shouted}"
+"#;
+
+/// Lowers a workflow with two steps of the tool in `file` and plays it with the wir and `beside`.
+async fn plays_beside(host: &mut FakeHost, file: (&str, &str), beside: &[(&str, &str)]) -> bool {
+    let catalog_tools = tool_cards(host, &[file], file.0).await;
+    let (id, version) = (&catalog_tools[0]["id"], &catalog_tools[0]["version"]);
+    let uwe_yaml = format!(
+        "uwe_version: \"1\"\nname: loud\ninputs:\n  text:\n    type: file\nsteps:\n  first:\n    \
+         tool: {id}\n    version: {version}\n    in:\n      text: text\n  second:\n    \
+         tool: {id}\n    version: {version}\n    in:\n      text: text\n"
+    );
+    let result = host
+        .preflight(PreflightKind::LowerComposed {
+            uwe_yaml,
+            catalog_tools,
+            tool_files: source(&[file]),
+        })
+        .await;
+    let Ok(PreflightResult::LowerComposed(lowering)) = result else {
+        panic!("{result:?}");
+    };
+    let wir = lowering.wir_json.expect("a wir document").to_string();
+    let mut files = vec![("workflow.wir.json", wir.as_str())];
+    files.extend(beside);
+    let mut source = source(&files);
+    source.files.extend(lowering.files);
+    let result = host
+        .preflight(PreflightKind::DryRun {
+            source,
+            language: Some(WorkflowLanguage::Wir),
+            entrypoint: "workflow.wir.json".into(),
+            inputs: json!({"text": "aruna://object/text"}),
+            params: Default::default(),
+        })
+        .await;
+    let Ok(PreflightResult::DryRun { diagnostics, .. }) = result else {
+        return false;
+    };
+    !(diagnostics.iter()).any(|diagnostic| diagnostic.severity == Severity::Error)
+}
+
+// The wir of a composed workflow names the file of a tool by its relative path, so the node sends
+// that file with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lowered_reads_tools() {
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Preflight, "pre-files").await;
+    let file = ("shout/1/shout.cwl", SHOUT_CWL);
+    assert!(!plays_beside(&mut host, file, &[]).await);
+    assert!(plays_beside(&mut host, file, &[file]).await);
+    host.shutdown().await.expect("a clean end");
+}
+
+// Argo, Nextflow and Snakemake tools run from a script that lowering made, which comes back with
+// the wir and names the tool from its own folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lowered_brings_wrappers() {
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Preflight, "pre-wrap").await;
+    let tools = [
+        ("reverse/1/reverse.yaml", REVERSE_TOOL),
+        ("shout/1/main.nf", SHOUT_NF),
+        ("shout/2/Snakefile", SHOUT_RULE),
+    ];
+    for file in tools {
+        assert!(plays_beside(&mut host, file, &[file]).await, "{}", file.0);
+    }
+    host.shutdown().await.expect("a clean end");
+}
+
 const TOOL_FILES: [(&str, &str); 2] = [
     ("tools/reverse.yaml", REVERSE_TOOL),
     ("tools/shout.yaml", SHOUT_TOOL),

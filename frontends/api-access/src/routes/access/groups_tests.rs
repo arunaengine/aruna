@@ -875,6 +875,60 @@ async fn realm_admin_statistics() {
     assert!(matches!(usage, Err(ServerError::Forbidden)));
 }
 
+// An approved automation or applet runs as a service account with a role of its own, here one
+// that may write everywhere: neither the members nor the admins of the statistics count it.
+#[tokio::test]
+async fn statistics_count_people() {
+    use crate::routes::access::group_stats::get_group_statistics;
+    use aruna_core::user::validation::SERVICE_GROUP_ATTRIBUTE;
+
+    let (state, _tempdir) = setup_state().await;
+    let realm_id = state.get_realm_id();
+    let owner = UserId::local(Ulid::generate(), realm_id);
+    let account = UserId::local(Ulid::generate(), realm_id);
+    let group_id = seed_group(&state, owner).await;
+    let actor = Actor {
+        node_id: state.get_node_id(),
+        user_id: owner,
+        realm_id,
+    };
+    let mut auth_doc = GroupAuthorizationDocument::default_group_doc(owner, realm_id, group_id);
+    let role = Role {
+        role_id: account.user_ulid,
+        name: "automation counts".to_string(),
+        permissions: HashMap::from([(format!("/{realm_id}/g/{group_id}/**"), Permission::WRITE)]),
+        assigned_users: HashSet::from([account]),
+    };
+    auth_doc.roles.insert(role.role_id, role);
+    assert!(auth_doc.is_admin(realm_id, account));
+    let key = group_id.to_bytes().to_vec();
+    store_bytes(
+        &state,
+        AUTH_KEYSPACE,
+        key,
+        auth_doc.to_bytes(&actor).unwrap(),
+    )
+    .await;
+    let service = User {
+        user_id: account,
+        name: "automation counts".to_string(),
+        subject_ids: Vec::new(),
+        alias_user_ids: Default::default(),
+        attributes: HashMap::from([(SERVICE_GROUP_ATTRIBUTE.to_string(), group_id.to_string())]),
+    };
+    let service = service.to_bytes(&actor).unwrap();
+    store_bytes(&state, USER_KEYSPACE, account.to_bytes(), service).await;
+
+    let (_, Json(stats)) = get_group_statistics(
+        State(state.clone()),
+        UnrestrictedAuth(member_auth(owner)),
+        Path(group_id.to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!((stats.members, stats.admins), (1, 1));
+}
+
 #[tokio::test]
 async fn statistics_charge_replicas() {
     use crate::routes::access::group_stats::get_group_statistics;
