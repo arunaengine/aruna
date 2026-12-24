@@ -283,6 +283,7 @@ use aruna_core::structs::storage::replication_queue::{
 use aruna_core::structs::storage::replication_queue::{
     ReferenceAdvance, ReplicationMode, SyncOrigin,
 };
+use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::sync_relationship::{
     ReferenceHandling, SyncStatusSnapshot, sync_relationship_key,
 };
@@ -1346,6 +1347,63 @@ async fn stopped_status_recovers() {
     assert_eq!((result.succeeded, result.failed), (1, 0));
     assert!(read_jobs(&storage).await.is_empty());
     assert_eq!(journaled(&context).await.len(), 1);
+}
+
+/// Runs one call as the runner does.
+#[derive(Debug, PartialEq)]
+struct OneCall(Option<IoCall>);
+
+impl Operation for OneCall {
+    type Output = IoResult;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<IoResult>, IoError> {
+        self.0.take().map(Next::Call).ok_or(IoError::Unfinished)
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<IoResult>, IoError> {
+        Ok(Next::Done(result))
+    }
+}
+
+#[tokio::test]
+async fn pause_stops_batch() {
+    // A sync paused while the batch works for another one copies nothing from that batch.
+    let storage = MemoryStorage::open();
+    let context = plain_context(&storage);
+    write_bucket(&storage, "bucket").await;
+    for id in [85, 86] {
+        let relationship = relationship(id, 2, None, true);
+        write_relationship(&storage, &relationship).await;
+        let queue = QueueBlobOperation::new_relationship(on_demand_input(), None, relationship.id);
+        drive(queue, &context).await.expect("queue succeeds");
+    }
+    let mut batch = ProcessBatchOperation::new(MetadataPages, NodeRouting::default(), None);
+    batch.stamp(unix_timestamp_millis());
+    let mut paused = None;
+    let mut turn = batch.first();
+    let result = loop {
+        let call = match turn.expect("the batch goes on") {
+            Next::Call(call) => call,
+            Next::Done(result) => break result,
+            other => panic!("unexpected turn: {other:?}"),
+        };
+        let answer = drive(OneCall(Some(call)), &context).await.unwrap();
+        let stored = read_relationships(&storage, "bucket").await.unwrap();
+        let ran = (stored.iter()).any(|link| link.state != SyncState::Enabled);
+        if ran && paused.is_none() {
+            let other = (stored.into_iter()).find(|link| link.state == SyncState::Enabled);
+            let mut other = other.expect("the second job has not started");
+            other.state = SyncState::Paused;
+            write_relationship(&storage, &other).await;
+            paused = Some(other);
+        }
+        turn = batch.next(answer);
+    };
+    // The caller of the first job is denied; the job of the paused sync only retires.
+    assert_eq!((result.succeeded, result.failed), (1, 1));
+    let stored = read_relationships(&storage, "bucket").await.unwrap();
+    assert!(stored.contains(&paused.expect("one sync was paused")));
 }
 
 #[tokio::test]

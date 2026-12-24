@@ -31,8 +31,8 @@ enum Phase {
 }
 
 /// Writes the status of an existing relationship and stages its reconcile record in one
-/// transaction. Reports false and writes nothing for a missing or detached relationship, or
-/// while a delete is staged. A change to failed also journals one plugin event.
+/// transaction. Reports false and writes nothing for a missing, paused or detached
+/// relationship, or while a delete is staged. A change to failed also journals one plugin event.
 #[derive(Debug, PartialEq)]
 pub struct StoreStatusOperation {
     relationship: SyncRelationship,
@@ -56,8 +56,9 @@ impl StoreStatusOperation {
             return Ok(Next::Done(false));
         };
         let existing = SyncRelationship::from_bytes(&value)?;
-        if existing.state == SyncState::Detached {
-            // A detached serving stub cannot be overwritten or restage its deleted mirror.
+        if matches!(existing.state, SyncState::Detached | SyncState::Paused) {
+            // A detached serving stub cannot be overwritten or restage its deleted mirror, and
+            // the older state of a copy that still ran must not undo a pause.
             return Ok(Next::Done(false));
         }
         if !same_relationship(&existing, &self.relationship) {
@@ -283,6 +284,15 @@ mod tests {
             deleting.next(values(Some(staged.to_bytes().unwrap()))),
             Ok(Next::Done(false))
         );
+    }
+
+    // The copy worker writes the state it read when it started; a pause since then stays.
+    #[test]
+    fn status_keeps_pause() {
+        let mut paused = relationship();
+        paused.state = SyncState::Paused;
+        let next = reading(relationship()).next(values(Some(paused.to_bytes().unwrap())));
+        assert_eq!(next, Ok(Next::Done(false)));
     }
 
     #[test]
