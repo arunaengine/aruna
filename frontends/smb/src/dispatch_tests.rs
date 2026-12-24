@@ -1159,6 +1159,32 @@ async fn disconnect_keeps_places() {
     open(&mut client, "kept", FILE_WRITE_DATA).await;
 }
 
+// A storage error in the live admission refuses that one request. The session and its opens stay,
+// also when the error meets the check after missed revocations.
+#[tokio::test]
+async fn admission_error_passes() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("a.txt", ObjectKind::File, b"");
+    let file = open(&mut client, "a.txt", FILE_WRITE_DATA).await;
+    backend.state.lock().fail_admit = true;
+    let refused = write(&mut client, file, 0, b"one").await;
+    assert_eq!(refused.status(), status::INTERNAL_ERROR);
+    backend.state.lock().fail_admit = false;
+    let answer = write(&mut client, file, 0, b"one").await;
+    assert_eq!(answer.status(), status::SUCCESS, "the open still writes");
+    backend.state.lock().fail_admit = true;
+    // One more than the queue holds, so the connection misses the first.
+    for _ in 0..=16 {
+        backend.revoke("AKIA-other");
+    }
+    let echo = client.call(Command::Echo, &messages::empty_body()).await;
+    assert_eq!(echo.status(), status::SUCCESS);
+    backend.state.lock().fail_admit = false;
+    let answer = write(&mut client, file, 3, b"two").await;
+    assert_eq!(answer.status(), status::SUCCESS, "the open outlives a lag");
+    assert_eq!(backend.data("a.txt"), Some(b"onetwo".to_vec()));
+}
+
 // A session holds TREE_LIMIT trees: one more is refused before the backend sees the share, and
 // a disconnect makes room again.
 #[tokio::test]

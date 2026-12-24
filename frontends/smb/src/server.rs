@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
-use crate::backend::{Revocation, SmbBackend};
+use crate::backend::{BackendError, Revocation, SmbBackend};
 use crate::crypto::{self, unseal};
 use crate::dispatch::{Context, Element, Reply};
 use crate::metrics::{RequestTimer, record_session};
@@ -481,7 +481,8 @@ impl<B: SmbBackend> Connection<B> {
                         .collect()
                 };
                 for (session_id, credential) in sessions {
-                    if self.backend.admit(&credential).await.is_err() {
+                    // Another error ends nothing: the next request is admitted again.
+                    if self.backend.admit(&credential).await == Err(BackendError::Revoked) {
                         let opens = self.state.lock().expire_session(session_id);
                         self.close_all(opens).await;
                     }

@@ -87,6 +87,8 @@ pub(crate) struct MockState {
     pub cancelled: Vec<u64>,
     pub page_size: usize,
     pub fail_close: bool,
+    /// Every admission fails as after a storage error.
+    pub fail_admit: bool,
     /// A list cursor whose page fails with a temporary backend error.
     pub failing_page: Option<String>,
     pub adopted: Vec<u64>,
@@ -136,6 +138,7 @@ impl MockBackend {
                 cancelled: Vec::new(),
                 page_size: 100,
                 fail_close: false,
+                fail_admit: false,
                 failing_page: None,
                 adopted: Vec::new(),
                 gated: None,
@@ -227,7 +230,11 @@ impl SmbBackend for MockBackend {
     }
 
     async fn admit(&self, credential: &Credential) -> Result<(), BackendError> {
-        if self.state.lock().revoked.contains(&credential.access_key) {
+        let state = self.state.lock();
+        if state.fail_admit {
+            return Err(BackendError::Internal("simulated storage error".into()));
+        }
+        if state.revoked.contains(&credential.access_key) {
             return Err(BackendError::Revoked);
         }
         Ok(())

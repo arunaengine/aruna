@@ -10,8 +10,8 @@ use bytes::Bytes;
 
 use crate::access::{self, INFO_FILE, INFO_FILESYSTEM, INFO_SECURITY, Rights};
 use crate::backend::{
-    BasicChange, Credential, Disposition, FileInfo, InfoChange, LockRange, ObjectKind, OpenRequest,
-    Scope, ShareTarget, SmbBackend, TreeGrant, WriteRequest,
+    BackendError, BasicChange, Credential, Disposition, FileInfo, InfoChange, LockRange,
+    ObjectKind, OpenRequest, Scope, ShareTarget, SmbBackend, TreeGrant, WriteRequest,
 };
 use crate::info::{self, VolumeFacts, class};
 use crate::messages::{
@@ -194,7 +194,7 @@ impl<B: SmbBackend> Connection<B> {
     }
 
     /// Resolves the session credential, takes a per-principal work permit and runs live
-    /// admission; a failed admission expires the session.
+    /// admission. A lost right expires the session; any other error refuses this request only.
     async fn authorize(self: &Arc<Self>, session_id: u64) -> Result<(Credential, Authorized), u32> {
         let credential = self.state.lock().credential(session_id)?;
         let permit = self
@@ -204,9 +204,11 @@ impl<B: SmbBackend> Connection<B> {
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
         if let Err(error) = self.backend.admit(&credential).await {
             tracing::debug!(%error, "SMB session admission failed");
-            let closing = self.state.lock().expire_session(session_id);
-            self.close_all(closing).await;
-            return Err(status::NETWORK_SESSION_EXPIRED);
+            if error == BackendError::Revoked {
+                let closing = self.state.lock().expire_session(session_id);
+                self.close_all(closing).await;
+            }
+            return Err(error.status());
         }
         Ok((credential, Authorized { _permit: permit }))
     }
