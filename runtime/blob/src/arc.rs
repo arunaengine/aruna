@@ -7,6 +7,7 @@ use aruna_core::git::{GitSnapshot, LfsObject, LinkedObject, MAX_GIT_BYTES, Merge
 use aruna_core::repo_layout::{
     ARUNA_FILE, CRATE_FILE, INVESTIGATION, Layout, metadata_layout, metadata_text,
 };
+use aruna_core::structs::checksum::{HASH_SHA256, Hasher};
 use aruna_core::structs::storage::dataset_location::DatasetLocation;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -127,7 +128,9 @@ pub(crate) async fn snapshot_commit(
     let main = match main.as_deref() {
         None => Some(commit.clone()),
         Some(main) if previous.as_deref() == Some(main) => Some(commit.clone()),
-        Some(main) => match reconcile(directory, main, &files, &pointers).await? {
+        Some(main) => match reconcile(directory, main, previous.as_deref(), &files, &pointers)
+            .await?
+        {
             Some(tree) => {
                 let message = format!("Merge Aruna metadata into main{trailer}");
                 let parents = [main, commit.as_str()];
@@ -157,7 +160,7 @@ pub async fn edit(
         Err(error) => return Ok(Err(error)),
     };
     Ok(Ok(
-        match reconcile(directory, head, &files, &pointers).await? {
+        match reconcile(directory, head, None, &files, &pointers).await? {
             Some(tree) => {
                 commit_tree(directory, &tree, &[head], message, source.occurred_at_ms).await?
             }
@@ -320,7 +323,7 @@ pub async fn merge(
             Ok(converted) => converted,
             Err(error) => return Ok(MergeOutcome::Failed(error)),
         };
-        if let Some(resolved) = reconcile(directory, &tree, &files, &pointers).await? {
+        if let Some(resolved) = reconcile(directory, &tree, None, &files, &pointers).await? {
             tree = resolved;
         }
     }
@@ -424,6 +427,16 @@ fn workbook(path: &str) -> bool {
     name.starts_with("isa.") && name.ends_with(".xlsx")
 }
 
+/// The object an LFS pointer names, or the bytes a client committed without Git LFS.
+fn content(file: &[u8]) -> LfsObject {
+    LfsObject::from_pointer(file).unwrap_or_else(|| LfsObject {
+        oid: (Hasher::new_with_bytes(file).to_map().get(HASH_SHA256))
+            .map(hex::encode)
+            .unwrap_or_default(),
+        size: file.len() as u64,
+    })
+}
+
 fn entities(value: &Value) -> Vec<String> {
     let mut graph: Vec<_> = value["@graph"]
         .as_array()
@@ -437,9 +450,11 @@ fn entities(value: &Value) -> Vec<String> {
 
 /// Brings graph changes onto a client-edited main without replacing equivalent client files.
 /// Workbooks change only when their ISA meaning differs from the graph's generated ARC.
+/// A file main still holds as the `previous` snapshot wrote it is no client file.
 async fn reconcile(
     directory: &Path,
     main: &str,
+    previous: Option<&str>,
     files: &Files,
     pointers: &std::collections::BTreeSet<String>,
 ) -> std::io::Result<Option<String>> {
@@ -459,6 +474,10 @@ async fn reconcile(
             .as_ref()
             .and_then(|value| value.get("rocrate"))
             .is_some_and(|value| entities(value) == entities(&derived));
+    let written = match previous {
+        Some(previous) if plain => crate::rocrate::pointer_files(directory, previous).await?,
+        _ => BTreeMap::new(),
+    };
     let mut overlay = Files::new();
     for (path, entry) in files {
         let isa = workbook(path) || path == "LICENSE";
@@ -474,7 +493,11 @@ async fn reconcile(
             .await
             .ok();
         // A plain RO-Crate keeps its client files at the paths its entities name.
-        if plain && pointers.contains(path) && existing.is_some() {
+        if plain
+            && pointers.contains(path)
+            && let Some(held) = existing.as_deref().map(content)
+            && (written.get(path) != Some(&held) || held == content(&entry.1))
+        {
             continue;
         }
         if existing.as_deref() != Some(entry.1.as_slice()) {

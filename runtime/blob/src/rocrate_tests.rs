@@ -294,6 +294,69 @@ async fn snapshots_stored_files() {
     assert_eq!(graph[2]["localPath"], "data/c.csv");
 }
 
+/// An LFS pointer file to twelve bytes of content.
+fn pointer(oid: &str) -> String {
+    format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 12\n")
+}
+
+// Content Aruna replaced follows on a main a client edited; content the client replaced stays.
+#[tokio::test]
+async fn follows_replaced_files() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path();
+    git(path, &["init", "-q", "--initial-branch=main"]).await;
+    let (mut live, linked) = stored();
+    let mut refs = Refs::new();
+    let advance = async |live: &Value, linked: &LinkedObject, refs: &mut Refs| {
+        let mut source = snapshot(live.to_string());
+        source.objects = vec![linked.clone()];
+        let (aruna, main) = crate::arc::generate(path, source, refs)
+            .await
+            .expect("generate runs")
+            .expect("plain snapshot");
+        let main = main.expect("main follows");
+        git(path, &["reset", "-q", "--hard", &main]).await;
+        refs.insert("refs/heads/aruna".into(), aruna);
+        refs.insert("refs/heads/main".into(), main);
+    };
+    let held = async |refs: &Refs| {
+        let file = format!("{}:data/c.csv", refs["refs/heads/main"]);
+        git(path, &["show", &file]).await
+    };
+    advance(&live, &linked, &mut refs).await;
+    let pushed = commit(path, &[("notes.txt", "kept\n")], &[]).await;
+    refs.insert("refs/heads/main".into(), pushed);
+    let mut replaced = linked.clone();
+    replaced.object.sha256 = "b".repeat(64);
+    live["@graph"][2]["name"] = json!("second.csv");
+    advance(&live, &replaced, &mut refs).await;
+    assert_eq!(held(&refs).await, pointer(&"b".repeat(64)).trim_end());
+    let listing = tree(path, &refs["refs/heads/main"]).await;
+    assert!(listing.contains(&"notes.txt".to_string()));
+
+    let client = pointer(&"c".repeat(64));
+    let pushed = commit(path, &[("data/c.csv", client.as_str())], &[]).await;
+    refs.insert("refs/heads/main".into(), pushed);
+    live["@graph"][2]["name"] = json!("third.csv");
+    advance(&live, &replaced, &mut refs).await;
+    assert_eq!(held(&refs).await, client.trim_end());
+
+    // A client without Git LFS pushes the bytes themselves, which count as the same content.
+    let pushed = commit(path, &[("data/c.csv", "hello world\n")], &[]).await;
+    refs.insert("refs/heads/main".into(), pushed);
+    replaced.object.sha256 =
+        "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447".into();
+    live["@graph"][2]["name"] = json!("fourth.csv");
+    advance(&live, &replaced, &mut refs).await;
+    live["@graph"][2]["name"] = json!("fifth.csv");
+    advance(&live, &replaced, &mut refs).await;
+    assert_eq!(held(&refs).await, "hello world");
+    replaced.object.sha256 = "d".repeat(64);
+    live["@graph"][2]["name"] = json!("sixth.csv");
+    advance(&live, &replaced, &mut refs).await;
+    assert_eq!(held(&refs).await, pointer(&"d".repeat(64)).trim_end());
+}
+
 #[tokio::test]
 async fn switches_arc_main() {
     let (directory, first) = repository().await;
