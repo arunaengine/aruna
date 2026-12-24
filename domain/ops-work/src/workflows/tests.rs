@@ -29,10 +29,9 @@ use aruna_workflow_contract::{ContractError, PreflightKind, PreflightResult};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use super::CatalogError;
 use super::import::{
-    AddVersionOperation, CreateWorkflowOperation, GitInput, NewWorkflow, ObjectsInput, SourceInput,
-    catalog_tools,
+    AddVersionOperation, COMPOSED_ENTRY, CreateWorkflowOperation, GitInput, NewWorkflow,
+    ObjectsInput, SourceInput, catalog_tools, step_places,
 };
 use super::inspect::{
     Draft, Facet, FacetValue, InspectOperation, ValidateDraftOperation, ValidateValuesOperation,
@@ -46,6 +45,7 @@ use super::tools::{
     GetToolOperation, ListToolsOperation, PortQuery, SuggestToolsOperation, ToolFilter,
 };
 use super::versions::{GetVersionOperation, ListVersionsOperation};
+use super::{CatalogError, GraphView};
 
 const CWL: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n";
 pub(super) const COMPOSED: &str = "uwe_version: \"1\"\nsteps:\n  first:\n    tool: reverse\n";
@@ -82,7 +82,9 @@ pub(super) fn answer(kind: PreflightKind) -> Result<PreflightResult, WorkflowErr
     };
     Ok(match kind {
         PreflightKind::Check {
-            source, language, ..
+            source,
+            language,
+            entrypoint,
         } => {
             if broken(&source) {
                 return Err(WorkflowError::Refused(ContractError::workflow(
@@ -99,7 +101,8 @@ pub(super) fn answer(kind: PreflightKind) -> Result<PreflightResult, WorkflowErr
             PreflightResult::Check {
                 runnable: true,
                 report_json: json!({"language": language, "parts": [
-                    {"name": "echo", "support": "compiled", "images": ["debian:stable-slim"]}
+                    {"name": "echo", "support": "compiled", "images": ["debian:stable-slim"],
+                        "location": format!("{entrypoint}:3:1")}
                 ], "notes": ["remote files were not read"]}),
                 images: vec!["debian:stable-slim".into()],
             }
@@ -113,6 +116,8 @@ pub(super) fn answer(kind: PreflightKind) -> Result<PreflightResult, WorkflowErr
                     kind: NodeKind::Step,
                     tool: None,
                     version: None,
+                    file: None,
+                    line: None,
                 }],
                 edges: Vec::new(),
             },
@@ -145,6 +150,8 @@ pub(super) fn answer(kind: PreflightKind) -> Result<PreflightResult, WorkflowErr
                         kind: NodeKind::Step,
                         tool: Some("reverse".into()),
                         version: Some("1".into()),
+                        file: None,
+                        line: None,
                     }],
                     edges: vec![GraphEdge {
                         from: "input:text".into(),
@@ -401,6 +408,26 @@ impl Fixture {
     }
 }
 
+// uwe names the file of a step from the folder of the entry file, for some languages with its line
+// and column; a place that is no file of the workflow is left out.
+#[test]
+fn step_places_known() {
+    let report = json!({"parts": [
+        {"name": "align", "location": "align.nf"},
+        {"name": "hello", "location": "main.yaml:12:5"},
+        {"name": "remote", "location": "https://example.org/x.cwl"},
+        {"name": "inline"}
+    ]});
+    let files = ["flows/align.nf", "flows/main.yaml"];
+    let places = step_places(&report, &files, "flows/main.yaml");
+    let expected = [
+        ("align", "flows/align.nf", None),
+        ("hello", "flows/main.yaml", Some(12)),
+    ];
+    let expected = expected.map(|(step, file, line)| (step.to_owned(), (file.to_owned(), line)));
+    assert_eq!(places, expected.into());
+}
+
 #[tokio::test]
 async fn imports_uploads() {
     let fixture = fixture().await;
@@ -431,6 +458,13 @@ async fn imports_uploads() {
     assert_eq!(version.version.files, ["hello.cwl"]);
     assert!(version.version.inspection.check.is_some());
     assert!(version.version.inspection.schema.is_some());
+    let graph = version.version.inspection.graph.as_deref().unwrap();
+    let graph: GraphView = super::from_text(graph).unwrap();
+    let step = &graph.graph.nodes[0];
+    assert_eq!(
+        (step.file.as_deref(), step.line),
+        (Some("hello.cwl"), Some(3))
+    );
     // The node has no backend, so the image stays unpinned and the check says so.
     assert!(version.version.images.is_empty());
     let check = drive(
@@ -749,7 +783,12 @@ async fn lowers_composed_workflows() {
         panic!("{graph:?}")
     };
     assert!(graph.complete);
-    assert_eq!(graph.graph.nodes[0].tool.as_deref(), Some("reverse"));
+    let step = &graph.graph.nodes[0];
+    assert_eq!(step.tool.as_deref(), Some("reverse"));
+    assert_eq!(
+        (step.file.as_deref(), step.line),
+        (Some(COMPOSED_ENTRY), None)
+    );
     let upload = AddVersionOperation::new(
         (&fixture.alice, fixture.node),
         composed.workflow_id,

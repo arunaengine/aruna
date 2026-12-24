@@ -78,6 +78,8 @@ fn lowered_keeps_tools() {
         kind: NodeKind::Step,
         tool: Some("say".into()),
         version: Some("2".into()),
+        file: None,
+        line: None,
     };
     let lowering = ComposedLowering {
         graph: WorkflowGraph {
