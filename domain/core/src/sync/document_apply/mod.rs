@@ -14,6 +14,8 @@ pub mod followups;
 pub mod links;
 pub mod overflow;
 #[cfg(test)]
+mod passes;
+#[cfg(test)]
 mod plan_tests;
 pub mod quarantine;
 pub mod reads;
