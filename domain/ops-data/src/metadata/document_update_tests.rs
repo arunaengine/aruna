@@ -1009,23 +1009,83 @@ fn holders_keep_changes() {
     (record.establishing_event_id, record.last_event_id) = (newest, newest);
     record.holder_node_ids.extend(holders);
     sort_node_ids(&mut record.holder_node_ids);
-    let [one, other] = [(1, holders[0]), (2, holders[1])].map(|(process, node_id)| {
-        let writer = Actor { node_id, ..actor() };
-        let mut operation = UpdateDocumentOperation::new(config(writer, &record, upsert()));
-        operation.stamp(fixed_ms());
-        operation.seed(run_entropy(process, 1));
-        operation.first().unwrap();
-        operation
-            .next(IoResult::Values(vec![encoded(&record)]))
-            .unwrap();
-        operation.next(IoResult::Values(vec![None, None])).unwrap();
-        operation.planned_batch = Some(batch(&record));
-        let mut commit = operation.commit_operation().unwrap();
-        let rows = written(commit_rows(&mut commit, &record, None));
-        update_event(&rows, is_data_upsert).event_id
-    });
+    let [one, other] = [7, 8].map(|seed| holder_change(&record, seed, [0, 0]).event_id);
     assert!(one > newest && other > newest);
     assert_ne!(one, other, "the logs keep one of the changes");
+}
+
+/// The event of a change of `record` that the holder of `seed` starts and stores at these times.
+fn holder_change(
+    record: &MetadataRegistryRecord,
+    seed: u8,
+    [started_ms, stored_ms]: [u64; 2],
+) -> MetadataEventRecord {
+    let node_id = iroh::SecretKey::from_bytes(&[seed; 32]).public();
+    let writer = Actor { node_id, ..actor() };
+    let mut operation = UpdateDocumentOperation::new(config(writer, record, upsert()));
+    operation.stamp(fixed_ms() + started_ms);
+    operation.seed(run_entropy(seed.into(), 1));
+    operation.first().unwrap();
+    operation
+        .next(IoResult::Values(vec![encoded(record)]))
+        .unwrap();
+    operation.next(IoResult::Values(vec![None, None])).unwrap();
+    operation.planned_batch = Some(MetadataBatch {
+        actor: [seed; 32],
+        ..batch(record)
+    });
+    let mut commit = operation.commit_operation().unwrap();
+    commit.stamp(fixed_ms() + stored_ms);
+    let rows = written(commit_rows(&mut commit, record, None));
+    update_event(&rows, is_data_upsert)
+}
+
+// Two holders open a closed document at once, and the change that started first is stored last.
+// Once both are built everybody may read it, and its entry and its status name the same change.
+#[tokio::test]
+async fn both_openings_finish() {
+    use aruna_core::metadata::{MaterializationState, MaterializationStatusRecord};
+    use aruna_core::storage_entries as entries;
+    use aruna_rdf_graph::{GraphHandle, GraphOptions};
+    use aruna_runner::testing::{read_value, test_context, write_entries};
+    use aruna_storage::storage::memory::MemoryStorage;
+    use aruna_test_harness::metadata::{materialization_jobs_exist, process_materialization_batch};
+    use aruna_test_harness::projection::project_create_events;
+
+    let mut closed = record(&actor());
+    let holders = [7u8, 8].map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public());
+    closed.holder_node_ids.extend(holders);
+    sort_node_ids(&mut closed.holder_node_ids);
+    let first = holder_change(&closed, 7, [1, 4]);
+    let second = holder_change(&closed, 8, [2, 3]);
+    for arriving in [[&first, &second], [&second, &first]] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = MemoryStorage::open();
+        storage.install_metadata_indexes(directory.path());
+        let options = GraphOptions::default();
+        let graph = GraphHandle::open(directory.path(), actor().node_id, None, None, options);
+        let mut context = test_context(storage.clone());
+        context.graph_handle = Some(graph.unwrap());
+        for event in [&create_event(&closed), arriving[0], arriving[1]] {
+            write_entries(&storage, entries::logged_event_entries(event).unwrap()).await;
+            let projected = project_create_events(&context, vec![event.clone()], None).await;
+            projected.unwrap();
+        }
+        for _ in 0..3 {
+            process_materialization_batch(&context).await.unwrap();
+        }
+        assert!(!materialization_jobs_exist(&context).await.unwrap());
+
+        let key = entries::metadata_document_key(closed.document_id).to_vec();
+        let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+        let row: MetadataRegistryRecord = postcard::from_bytes(&row.unwrap()).unwrap();
+        let key = entries::materialization_status_key(closed.document_id).to_vec();
+        let status = read_value(&storage, MATERIALIZATION_STATUS_KEYSPACE, key).await;
+        let status: MaterializationStatusRecord = postcard::from_bytes(&status.unwrap()).unwrap();
+        assert_eq!(status.state, MaterializationState::Materialized);
+        assert_eq!(row.last_event_id, status.event_id);
+        assert!(row.public, "the document stays closed");
+    }
 }
 
 // An id cannot follow the last millisecond that ids can name.
