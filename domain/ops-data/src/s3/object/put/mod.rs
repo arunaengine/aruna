@@ -1046,10 +1046,12 @@ impl PutObjectOperation {
         result: Option<IoResult>,
         (now_ms, ids): (u64, &mut IdMint),
     ) -> Result<Option<IoCall>, PutObjectError> {
+        if result.is_none() && !self.unwritten() {
+            return Ok(None);
+        }
         (self.now_ms, self.ids, self.ahead) = (now_ms, *ids, true);
         let turn = match result {
             Some(result) => self.next(result),
-            None if !self.unwritten() => return Ok(None),
             None => self.first(),
         };
         *ids = self.ids;

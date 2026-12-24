@@ -404,6 +404,26 @@ async fn dropped_steps(mounts: &Mounts) -> TestResult<()> {
 }
 
 #[tokio::test]
+async fn empty_file_saved() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = empty_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// A file cut to zero bytes is saved like any other.
+async fn empty_steps(mounts: &Mounts) -> TestResult<()> {
+    let slow = SlowCopy::new(mounts).await?;
+    let (smb, scope) = &slow.other;
+    mounts.put("shared.txt", b"first version").await?;
+    let cut = slow.smb_open("shared.txt", Disposition::Overwrite).await?;
+    smb.flush(scope, cut).await?;
+    assert_eq!(mounts.get("shared.txt").await?, b"");
+    assert!(slow.settled().await, "the save leaves nothing behind");
+    Ok(())
+}
+
+#[tokio::test]
 async fn save_frees_bucket() -> TestResult<()> {
     let mounts = Mounts::start(false, None).await?;
     let result = save_steps(&mounts).await;
