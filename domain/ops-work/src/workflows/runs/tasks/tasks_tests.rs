@@ -477,6 +477,22 @@ async fn unread_control_fails() {
     }
 }
 
+// The list of a thousand files with long names is longer than the kept end of a log.
+#[tokio::test]
+async fn reads_long_manifest() {
+    let runs = runs().await;
+    let dir = tempfile::tempdir().expect("a folder");
+    let context = aruna_runner::testing::with_blob(&runs.fixture.context, dir.path()).await;
+    let run = runs.started().await;
+    let manifest: String = (0..1000).map(|n| format!("file {n:0>90}.txt\n")).collect();
+    store_control(&context, &run, ("manifest", manifest.as_str())).await;
+    let (bucket, folder) = attempt_folder(&run, "run-7-1").expect("an output bucket");
+    let read = ControlFilesOperation::new(&run, bucket, format!("{folder}control/"));
+    let files = aruna_runner::driver::drive(read, &context).await;
+    let read = files.expect("the control files").remove("manifest");
+    assert_eq!(read.map(|bytes| bytes.len()), Some(manifest.len()));
+}
+
 // A task with secrets gives back its usage file, and nothing fails where the wrapper wrote none:
 // only a pattern may match no file. The output streams stay out.
 #[test]

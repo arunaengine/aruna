@@ -17,6 +17,7 @@ use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_ops_data::s3::object::get::{
     GetObjectError, GetObjectInput, GetObjectOperation, GetObjectResult,
 };
+use aruna_workflow_contract::MAX_FRAME_BYTES;
 use std::collections::BTreeMap;
 use tracing::warn;
 use ulid::Ulid;
@@ -125,10 +126,12 @@ impl Operation for ControlFilesOperation {
             ControlStep::Get(name) => match result.child::<GetObjectResult, GetObjectError>()? {
                 Ok(mut object) => {
                     let stream = std::mem::replace(&mut object.blob, BackendStream::empty());
-                    let collect = JobEffect::CollectUpTo {
-                        stream,
-                        limit: TAIL_BYTES,
+                    let limit = match name {
+                        "stdout" | "stderr" => TAIL_BYTES,
+                        // A list of outputs above it fits in no answer to the coordinator.
+                        _ => MAX_FRAME_BYTES as u64,
                     };
+                    let collect = JobEffect::CollectUpTo { stream, limit };
                     self.step = ControlStep::Collect(name, Box::new(object));
                     Ok(Next::Call(IoCall::Effect(Box::new(Effect::Job(collect)))))
                 }
