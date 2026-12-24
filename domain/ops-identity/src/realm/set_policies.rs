@@ -24,6 +24,7 @@ use super::COMMIT_ATTEMPTS;
 use crate::auth::check_permissions::{
     CheckPermissionsConfig, CheckPermissionsOperation, check_verdict,
 };
+use crate::auth::checked_write::CheckedWrite;
 use crate::auth::epoch_due::DueMarks;
 use crate::realm::mutate_placement::is_management;
 use crate::sync::outbox::record::{
@@ -106,19 +107,16 @@ impl Operation for SetPoliciesOperation {
             return Err(SetPoliciesError::Unauthorized);
         }
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: self.config.auth_context.clone(),
-                path: policy_admin_path(self.config.actor.realm_id),
-                required_permission: Permission::WRITE,
-            },
+            self.check(),
         ))))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<RealmConfigDocument>, SetPoliciesError> {
         if self.authorized {
             return result
-                .child::<RealmConfigDocument, SetPoliciesError>()?
-                .map(Next::Done);
+                .child::<Option<RealmConfigDocument>, SetPoliciesError>()??
+                .map(Next::Done)
+                .ok_or(SetPoliciesError::Unauthorized);
         }
         let verdict = result.child::<bool, AuthorizationError>()?;
         if !check_verdict(verdict, "Realm policy")? {
@@ -137,10 +135,19 @@ impl SetPoliciesOperation {
         }
     }
 
+    fn check(&self) -> CheckPermissionsConfig {
+        CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: policy_admin_path(self.config.actor.realm_id),
+            required_permission: Permission::WRITE,
+        }
+    }
+
     fn change(&self) -> IoCall {
         let config = self.config.clone();
         let seed = self.config.actor.user_id.to_bytes();
-        let build = move || PoliciesWrite::new(config.clone());
+        let check = Some(self.check());
+        let build = move || CheckedWrite::new(check.clone(), PoliciesWrite::new(config.clone()));
         IoCall::retry_with(build, &seed)
     }
 }
