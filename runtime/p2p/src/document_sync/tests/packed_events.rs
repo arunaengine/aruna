@@ -8,12 +8,14 @@ use ::irokle::PeerId;
 use ::irokle::sync::SyncMessage;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
+use aruna_core::handle::StoragePort;
 use aruna_core::metadata::MetadataBatchSource;
 use aruna_core::storage_entries::logged_event_key;
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::testing::batch_payload;
 use aruna_core::types::Value;
 use bytes::Bytes;
+use commonstorage::KeyspaceOptions;
 
 const STRATEGY: Ulid = Ulid::from_parts(2_151, 1);
 const SHARDS: [u32; 3] = [4, 5, 6];
@@ -188,7 +190,14 @@ async fn store_strategy(service: &DocumentSyncService, storage: &StorageHandle) 
 
 /// A node of the test realm that knows `peers`, on a database in memory.
 async fn packed_node(seed: u8, peers: &[NodeId]) -> (DocumentSyncService, StorageHandle) {
-    let (_dir, storage) = test_storage();
+    packed_on(test_storage().1, seed, peers).await
+}
+
+async fn packed_on(
+    storage: StorageHandle,
+    seed: u8,
+    peers: &[NodeId],
+) -> (DocumentSyncService, StorageHandle) {
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(seed).await,
         storage.clone(),
@@ -726,4 +735,68 @@ async fn revision_survives_batching() {
     first.shutdown().await;
     second.shutdown().await;
     assert_eq!(revisions[0], revisions[1]);
+}
+
+// A node restored from a backup goes on in a new series. Its peer applies the new event, gives back
+// the one that the backup lacks, and both nodes end with both.
+#[tokio::test]
+async fn restored_writer_converges() {
+    let topic = packed_topic(SHARDS[0]);
+    let nodes = [91, 92].map(node);
+    let (peer, peer_rows) = packed_node(92, &nodes[..1]).await;
+    peer.ensure_sync_topics(&[topic], Vec::new()).unwrap();
+    let (writer, _) = packed_node(91, &nodes[1..]).await;
+    let (restored, rows) = {
+        let (_, storage) = test_storage();
+        // As the doctor writes it, since a store in memory keeps other rows beside its database.
+        let (key_space, key) = aruna_core::node::state::author_series_row();
+        let database = StoragePort::database(&storage).unwrap();
+        let states = database.keyspace(key_space, KeyspaceOptions::default());
+        states.unwrap().insert(&*key, 7_u32.to_be_bytes()).unwrap();
+        packed_on(storage, 91, &nodes[1..]).await
+    };
+    // The backup holds the topic without the event that the writer publishes after it.
+    for service in [&writer, &restored] {
+        exchange(&peer, service, &[topic], || false);
+    }
+    let (before, after) = (created(SHARDS[0], 1), created(SHARDS[0], 2));
+    let publish = async |service: &DocumentSyncService, create: &MetadataEventRecord| {
+        let documents = vec![publishable(lifecycle_event(create))];
+        let event = service.publish_documents(documents, Vec::new()).await;
+        assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+    };
+    publish(&writer, &before).await;
+    exchange(&writer, &peer, &[topic], || false);
+    peer.reconcile_document_topics([topic]).await.unwrap();
+    writer.shutdown().await;
+
+    publish(&restored, &after).await;
+    // The peer accepts no publisher any more that it does not know.
+    let known = BTreeSet::from([topic]);
+    peer.reconcile_shard_membership(
+        &[topic],
+        nodes.to_vec(),
+        nodes.to_vec(),
+        &BTreeSet::new(),
+        &known,
+    )
+    .await
+    .unwrap();
+    exchange(&restored, &peer, &[topic], || false);
+    exchange(&peer, &restored, &[topic], || false);
+    for service in [&peer, &restored] {
+        service.reconcile_document_topics([topic]).await.unwrap();
+        let clock = peer.node().storage().actor_clock(&topic).unwrap();
+        assert!(service.applied_covers(topic, &[clock]).await.unwrap());
+        let mut held = held_events(service, topic);
+        held.sort_unstable();
+        assert_eq!(held, [before.event_id, after.event_id]);
+    }
+    assert!(row_of(&peer_rows, &logged(&after)).await.is_some());
+    assert!(row_of(&rows, &logged(&before)).await.is_some());
+    assert_eq!(refused(&peer_rows).await, []);
+    assert_eq!(refused(&rows).await, []);
+    for service in [peer, restored] {
+        service.shutdown().await;
+    }
 }

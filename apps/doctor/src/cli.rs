@@ -127,6 +127,12 @@ pub enum Commands {
     /// Build a new storage directory from a backup or bundle file. A bundle's blobs land in its
     /// `blobstore` and its configuration in its `config` folder. Start the node on that
     /// directory; it then checks every bucket and lists versions whose blob is missing.
+    #[command(
+        after_help = "The restored node numbers its changes in a new random series, so its peers \
+                      take them and return the changes that the backup lacks. A storage folder \
+                      copied back by hand has no new series, so its peers ignore some of its \
+                      changes. Never run two copies of one node at the same time."
+    )]
     Restore {
         backup_path: String,
         target_path: String,

@@ -495,7 +495,7 @@ pub fn published_by(
     actor_id: irokle::ActorId,
     node_id: &NodeId,
 ) -> bool {
-    actor_id == irokle::actor_id_for(topic_id, irokle::PeerId::from_bytes(*node_id.as_bytes()))
+    actor_id.belongs_to(topic_id, irokle::PeerId::from_bytes(*node_id.as_bytes()))
 }
 
 /// What a reconcile does with one event of a topic batch before its family applies it.

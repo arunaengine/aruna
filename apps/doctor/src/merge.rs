@@ -18,6 +18,7 @@ use aruna_core::keyspaces::{
     PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_SPACE_PREFIX,
 };
 use aruna_core::metadata::{MaterializationState, MaterializationStatusRecord, MetadataActor};
+use aruna_core::node::state::{author_series_row, decode_series};
 use aruna_core::structs::identity::node_layout::{StoreMerge, merge_row};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use blake3::Hasher;
@@ -419,6 +420,10 @@ fn check_state(main: &Database) -> Result<MergeChecks, BackupError> {
     )
     .map_err(std::io::Error::other)?;
     let own = PeerId::from_bytes(node_id(main)?);
+    let (space, key) = author_series_row();
+    let states = main.existing_keyspace(space)?;
+    let series = states.map(|states| states.get(&key)).transpose()?.flatten();
+    let series = decode_series(series.as_deref()).map_err(std::io::Error::other)?;
     let marks = main.existing_keyspace(&format!("{SYNC_SPACE_PREFIX}{PUBLISHED_KEYSPACE}"))?;
     each_row(main, APPLIED_OPS_KEYSPACE, |key, value| {
         let topic = key.strip_prefix(CURSOR_PREFIX);
@@ -430,7 +435,8 @@ fn check_state(main: &Database) -> Result<MergeChecks, BackupError> {
         let topic = TopicId::from_bytes(topic);
         // The mark of a topic, not its cursor, holds the own events that applied.
         if let Some(mark) = mark.flatten().and_then(|row| OwnMark::read(&row)) {
-            cursor.clock.observe(actor_id_for(topic, own), mark.applied);
+            let own = actor_id_for(topic, own).in_series(series);
+            cursor.clock.observe(own, mark.applied);
         }
         let view = sync.topic_view(&topic, None);
         checks.cursors += 1;

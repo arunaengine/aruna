@@ -13,6 +13,7 @@ use aruna_core::document::{DocumentEvent, DocumentEvictedDocument};
 use aruna_core::handle::StoragePort;
 use aruna_core::id::{DhtKeyId, NodeId};
 use aruna_core::keyspaces::SYNC_SPACE_PREFIX;
+use aruna_core::node::state::{author_series_row, decode_series};
 use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -161,6 +162,7 @@ impl DocumentSyncService {
         .map_err(|error| NetError::Bootstrap(error.to_string()))?;
         let node = ::irokle::Irokle::builder()
             .with_iroh_secret_key(endpoint.secret_key())
+            .with_author_series(author_series(&db)?)
             .with_peer_whitelist(default_peers.clone())
             .with_storage(events)
             .build()
@@ -274,6 +276,17 @@ pub struct ShardGenesisProbe {
     pub unreachable: Vec<NodeId>,
 }
 
+/// The series in which this node numbers its events, which a restore from a backup changes.
+fn author_series(db: &Database) -> Result<u32> {
+    let failed = |error: String| NetError::Bootstrap(error);
+    let (space, key) = author_series_row();
+    let rows = db.existing_keyspace(space);
+    let rows = rows.map_err(|error| failed(error.to_string()))?;
+    let row = rows.map(|rows| rows.get(&key)).transpose();
+    let row = row.map_err(|error| failed(error.to_string()))?.flatten();
+    decode_series(row.as_deref()).map_err(|error| failed(error.to_string()))
+}
+
 pub(crate) fn node_to_peer(node_id: &NodeId) -> PeerId {
     PeerId::from_bytes(*node_id.as_bytes())
 }
@@ -325,19 +338,20 @@ impl PeerSelection {
 
 #[derive(Clone, Debug)]
 struct ShardPublisherPolicy {
-    current: BTreeSet<::irokle::ActorId>,
+    current: BTreeSet<PeerId>,
     // Existing history remains applicable across holder replacement. Once a
     // topic is local, only former-holder ops above this cutover clock are stale.
     history_cutoff: Option<::irokle::ActorClock>,
 }
 
 impl ShardPublisherPolicy {
-    fn allows(&self, actor_id: &::irokle::ActorId, actor_seq: u64) -> bool {
-        self.current.contains(actor_id)
+    fn allows(&self, event: &SyncQuarantineIdentity) -> bool {
+        let mut current = self.current.iter();
+        current.any(|peer| event.actor.belongs_to(event.topic, *peer))
             || self
                 .history_cutoff
                 .as_ref()
-                .is_none_or(|cutoff| actor_seq <= cutoff.get(actor_id))
+                .is_none_or(|cutoff| event.actor_seq <= cutoff.get(&event.actor))
     }
 }
 

@@ -670,7 +670,7 @@ impl DocumentSyncService {
         for pack in &run.packs {
             events.push(BoundEvent {
                 topic_id: pack.topic_id,
-                actor_id: ::irokle::actor_id_for(pack.topic_id, self.node.peer_id()),
+                actor_id: self.node.own_actor(pack.topic_id),
                 event: DocumentBatch::envelope(pack.payloads.clone())
                     .map_err(|error| NetError::Bootstrap(error.to_string()))?,
                 genesis: pack.genesis,
@@ -854,7 +854,7 @@ impl DocumentSyncService {
                     .filter(|peer| !state.members.contains(peer))
                     .collect::<Vec<_>>();
                 if !missing_peers.is_empty() {
-                    let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+                    let actor_id = self.node.own_actor(topic_id);
                     let oplog = self.node.oplog();
                     for peer in missing_peers {
                         oplog
@@ -877,7 +877,7 @@ impl DocumentSyncService {
                 return Err(NetError::TopicNotReady(topic_id.to_string()));
             }
 
-            let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+            let actor_id = self.node.own_actor(topic_id);
             let genesis = TopicGenesis {
                 event_type_id: DocumentBatch::TYPE_ID.to_string(),
                 initial_peers: self.eligible_peers(peers.iter().copied(), Some(topic_id)),
