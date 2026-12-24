@@ -7,6 +7,7 @@ use super::publish_runs::{create_shards, numbers, shard_topic, upsert};
 use super::*;
 use crate::document_sync::PEER_SYNC_TIMEOUT;
 use crate::document_sync::undelivered::{DeliveryLag, DeliveryWatch};
+use aruna_clock::testing::poll_until;
 use aruna_core::document::BATCH_TOPIC_LIMIT;
 use iroh::address_lookup::memory::MemoryLookup;
 
@@ -58,28 +59,21 @@ async fn open_service(
 /// An event written later is then not already queued with it.
 async fn settled(service: &DocumentSyncService, shard: u32, peer: NodeId) {
     let peer = node_to_peer(&peer);
-    let ends = async {
-        loop {
-            let statuses = service.node().sync_status(shard_topic(shard));
-            let mut statuses = statuses.expect("the status reads").into_iter();
-            if statuses.any(|status| status.peer_id == peer && status.successful_attempts > 0) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    let ended = tokio::time::timeout(Duration::from_secs(60), ends).await;
+    let ended = poll_until(Duration::from_secs(60), async || {
+        let statuses = service.node().sync_status(shard_topic(shard));
+        let mut statuses = statuses.expect("the status reads").into_iter();
+        statuses.find(|status| status.peer_id == peer && status.successful_attempts > 0)
+    });
+    let ended = ended.await;
     ended.expect("the resync loop brings the new topic");
 }
 
 /// Waits until the topic of `shard` holds `number` at `peer`, which nobody writes again.
 async fn brought(peer: &DocumentSyncService, shard: u32, number: u64) {
-    let arrives = async {
-        while !numbers(peer, shard).contains(&number) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    let arrived = tokio::time::timeout(Duration::from_secs(60), arrives).await;
+    let arrived = poll_until(Duration::from_secs(60), async || {
+        numbers(peer, shard).contains(&number).then_some(())
+    });
+    let arrived = arrived.await;
     arrived.expect("the peer gets the event without another write");
 }
 
