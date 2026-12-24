@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::id_mint::NewEvent;
 
 #[test]
 fn realm_config_deterministically() {
@@ -1286,6 +1287,36 @@ fn refusal_keeps_founding() {
     let event = realm_config_event(1, node(1), 1, AdminDocumentClock::default(), op);
     let verdict = validate_config_authority(None, &event, Some(&state));
     assert_eq!(verdict, AdminEventValidation::Accepted);
+}
+
+// A restored node takes another one out without knowing that this one came back since. Its number
+// is higher only because the series is another one, so it closes no stretch it had not seen.
+#[test]
+fn restored_removal_closes() {
+    let join = [
+        (1, 1, Some(RealmNodeKind::Management)),
+        (1, 5, Some(RealmNodeKind::Server)),
+    ];
+    let (mut backup, _) = node_changes(&join);
+    let back = [(1, 5, None), (1, 5, Some(RealmNodeKind::Server))];
+    let (mut state, _) = node_changes(&[&join[..], &back].concat());
+    let removal = AdminDocumentOperation::ConfigNodeRemoved {
+        node_id: node(5),
+        cutoffs: Vec::new(),
+    };
+    let minted = NewEvent {
+        id: Ulid::generate(),
+        series: 7,
+    };
+    let removal = backup.apply_operation(&actor(node(1)), removal, minted);
+    state.apply(&removal.unwrap()).unwrap();
+    let intervals = state.node_intervals().into_iter();
+    let mut removals: Vec<(u64, usize)> = intervals
+        .filter(|interval| interval.node_id == node(5))
+        .map(|interval| (interval.added.origin_seq, interval.removed.len()))
+        .collect();
+    removals.sort();
+    assert_eq!(removals, [(2, 2), (4, 0)]);
 }
 
 // The clock of the node changes names replaced ones too. Without them the first kind of node 5

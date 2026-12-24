@@ -399,32 +399,116 @@ impl AdminDocumentOperation {
     }
 }
 
+/// The bits of an origin sequence that hold the number; the series lies above them.
+const SERIES_SHIFT: u32 = 32;
+
+/// Who counts events: a node in one of its series. In series 0 it is the node id itself, and any
+/// other series changes the last four bytes, so it is no key that somebody could sign with.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EventOrigin([u8; 32]);
+
+impl EventOrigin {
+    /// The origin of an event that `node_id` gave the number `origin_seq`.
+    pub fn new(node_id: &NodeId, origin_seq: u64) -> Self {
+        let mut bytes = *node_id.as_bytes();
+        let series = ((origin_seq >> SERIES_SHIFT) as u32).to_be_bytes();
+        for (byte, part) in bytes[28..].iter_mut().zip(series) {
+            *byte ^= part;
+        }
+        Self(bytes)
+    }
+
+    /// Whether this is `node_id` in any of its series.
+    pub fn belongs_to(&self, node_id: &NodeId) -> bool {
+        self.0[..28] == node_id.as_bytes()[..28]
+    }
+}
+
+impl From<&NodeId> for EventOrigin {
+    fn from(node_id: &NodeId) -> Self {
+        Self::new(node_id, 0)
+    }
+}
+
+impl From<NodeId> for EventOrigin {
+    fn from(node_id: NodeId) -> Self {
+        Self::from(&node_id)
+    }
+}
+
+impl std::fmt::Debug for EventOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "EventOrigin({})", hex::encode(self.0))
+    }
+}
+
+/// The form of a node id: hex for people, else the plain bytes.
+impl Serialize for EventOrigin {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match serializer.is_human_readable() {
+            true => serializer.serialize_str(&hex::encode(self.0)),
+            false => self.0.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EventOrigin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !deserializer.is_human_readable() {
+            return <[u8; 32]>::deserialize(deserializer).map(Self);
+        }
+        let mut bytes = [0; 32];
+        let text = String::deserialize(deserializer)?;
+        hex::decode_to_slice(text, &mut bytes).map_err(serde::de::Error::custom)?;
+        Ok(Self(bytes))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminDocumentClock {
-    pub origins: BTreeMap<NodeId, u64>,
+    pub origins: BTreeMap<EventOrigin, u64>,
 }
 
 impl AdminDocumentClock {
-    pub fn sequence_for(&self, origin_node_id: &NodeId) -> u64 {
+    /// The last number of `origin`; a node alone stands for its series 0.
+    pub fn sequence_for(&self, origin: impl Into<EventOrigin>) -> u64 {
         self.origins
-            .get(origin_node_id)
+            .get(&origin.into())
             .copied()
             .unwrap_or_default()
     }
 
+    /// The number that follows in the `series` of `node_id`, `None` once the series is full: the
+    /// number never runs into the bits of the series.
+    pub fn next_number(&self, node_id: &NodeId, series: u32) -> Option<u64> {
+        let before = u64::from(series) << SERIES_SHIFT;
+        let last = self.sequence_for(EventOrigin::new(node_id, before));
+        let next = last.max(before).checked_add(1)?;
+        (next >> SERIES_SHIFT == u64::from(series)).then_some(next)
+    }
+
     pub fn observes(&self, dot: &AdminDocumentDot) -> bool {
-        self.sequence_for(&dot.origin_node_id) >= dot.origin_seq
+        self.sequence_for(dot.origin()) >= dot.origin_seq
     }
 
     /// Whether this clock covers every component of `other`, a missing component counting as 0.
     /// Of two concurrent clocks neither covers the other.
     pub fn covers(&self, other: &AdminDocumentClock) -> bool {
-        (other.origins.iter()).all(|(origin, seq)| self.sequence_for(origin) >= *seq)
+        (other.origins.iter()).all(|(origin, seq)| self.sequence_for(*origin) >= *seq)
     }
 
     pub fn advance(&mut self, origin_node_id: NodeId, origin_seq: u64) {
-        let current = self.origins.entry(origin_node_id).or_default();
+        let origin = EventOrigin::new(&origin_node_id, origin_seq);
+        let current = self.origins.entry(origin).or_default();
         *current = (*current).max(origin_seq);
+    }
+
+    /// Takes in everything `other` covers.
+    pub fn merge(&mut self, other: &AdminDocumentClock) {
+        for (origin, seq) in &other.origins {
+            let current = self.origins.entry(*origin).or_default();
+            *current = (*current).max(*seq);
+        }
     }
 
     pub fn with_observed(mut self, origin_node_id: NodeId, origin_seq: u64) -> Self {
@@ -449,7 +533,14 @@ pub struct KnownClocks {
 pub struct AdminDocumentDot {
     pub event_id: Ulid,
     pub origin_node_id: NodeId,
+    /// See [`AdminDocumentEvent::origin_seq`].
     pub origin_seq: u64,
+}
+
+impl AdminDocumentDot {
+    pub fn origin(&self) -> EventOrigin {
+        EventOrigin::new(&self.origin_node_id, self.origin_seq)
+    }
 }
 
 /// One stretch of a node's infrastructure membership: its add event and every removal event that
@@ -552,6 +643,9 @@ pub struct AdminDocumentEvent {
     pub event_id: Ulid,
     pub target: AdminDocumentTarget,
     pub origin_node_id: NodeId,
+    /// The number among the events of this node for this document, in the lower half. The upper
+    /// half names its series: a node restored from a backup goes on in a new one, so it never gives
+    /// a number twice.
     pub origin_seq: u64,
     pub observed: AdminDocumentClock,
     /// `None` for the realm config and distribution sets: their own clock says all.
@@ -567,6 +661,20 @@ impl AdminDocumentEvent {
             origin_node_id: self.origin_node_id,
             origin_seq: self.origin_seq,
         }
+    }
+
+    pub fn origin(&self) -> EventOrigin {
+        self.dot().origin()
+    }
+
+    /// The series of the number, 0 on a node that was never restored.
+    pub fn series(&self) -> u32 {
+        (self.origin_seq >> SERIES_SHIFT) as u32
+    }
+
+    /// The number within its series.
+    pub fn number(&self) -> u32 {
+        self.origin_seq as u32
     }
 
     /// Deterministic bytes the origin signs. Binds the whole envelope plus the

@@ -51,8 +51,8 @@ impl RowPlan for StatePlan {
         };
         let mut state = event.state.clone();
         // Events this node refused before stay taken in.
-        for (origin, number) in stored.iter().flat_map(|stored| &stored.clock.origins) {
-            state.clock.advance(*origin, *number);
+        if let Some(stored) = &stored {
+            state.clock.merge(&stored.clock);
         }
         let row = |target: &DocumentTarget, bytes: Vec<u8>| -> Row {
             let value = ByteView::from(bytes);

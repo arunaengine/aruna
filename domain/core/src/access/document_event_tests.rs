@@ -442,3 +442,36 @@ fn realm_description_roundtrips() {
 
     assert_eq!(postcard_roundtrip(operation.clone()), operation);
 }
+
+// In series 0 a clock names the plain node id, with the bytes and the text of one. Another series of
+// the node counts apart, also when it is a lower one, and still belongs to that node.
+#[test]
+fn series_count_apart() {
+    use crate::admin_documents::{AdminDocumentClock, EventOrigin};
+    let [node, other] = [1, 2].map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public());
+    let plain = EventOrigin::from(node);
+    let encoded = postcard::to_allocvec(&plain).unwrap();
+    assert_eq!(encoded, postcard::to_allocvec(&node).unwrap());
+    assert_eq!(postcard::from_bytes::<EventOrigin>(&encoded), Ok(plain));
+    let text = serde_json::to_string(&plain).unwrap();
+    assert_eq!(text, serde_json::to_string(&node).unwrap());
+    assert_eq!(serde_json::from_str::<EventOrigin>(&text).unwrap(), plain);
+
+    let mut clock = AdminDocumentClock::default().with_observed(node, 3);
+    assert_eq!(clock.next_number(&node, 0), Some(4));
+    for series in [u32::MAX, 5] {
+        let first = clock.next_number(&node, series).unwrap();
+        assert_eq!(first, (u64::from(series) << 32) | 1);
+        clock.advance(node, first);
+        assert_eq!(clock.next_number(&node, series), Some(first + 1));
+        assert_eq!(clock.sequence_for(node), 3);
+        let origin = EventOrigin::new(&node, first);
+        assert!(origin != plain && origin.belongs_to(&node) && !origin.belongs_to(&other));
+    }
+
+    // A full series ends; the number does not run into the next one.
+    clock.advance(node, (5 << 32) | u64::from(u32::MAX));
+    assert_eq!(clock.next_number(&node, 5), None);
+    clock.advance(node, u64::MAX);
+    assert_eq!(clock.next_number(&node, u32::MAX), None);
+}

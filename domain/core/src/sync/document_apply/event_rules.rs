@@ -126,7 +126,7 @@ impl Rules {
                 taken.iter().any(|index| {
                     let sent = &self.sent[*index];
                     sent.subject == subject
-                        && sent.event.origin_node_id == *origin
+                        && sent.event.origin() == *origin
                         && sent.event.origin_seq >= *number
                 })
             })

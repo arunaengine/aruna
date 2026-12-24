@@ -77,6 +77,10 @@ enum Turn {
         picks: Vec<usize>,
         lost: bool,
     },
+    /// A backup of an honest node.
+    Save(usize),
+    /// The node goes on from its last backup, in a new series of numbers.
+    Restore(usize),
 }
 
 fn change() -> impl Strategy<Value = Change> {
@@ -112,6 +116,8 @@ fn turns() -> impl Strategy<Value = Vec<Turn>> {
             .prop_map(|(author, change, lie)| Turn::Lie { author, change, lie }),
         5 => (0..HONEST, picks, prop::bool::weighted(0.2))
             .prop_map(|(node, picks, lost)| Turn::Give { node, picks, lost }),
+        1 => (0..HONEST).prop_map(Turn::Save),
+        1 => (0..HONEST).prop_map(Turn::Restore),
     ];
     prop::collection::vec(turn, 10..45)
 }
@@ -119,6 +125,9 @@ fn turns() -> impl Strategy<Value = Vec<Turn>> {
 struct World {
     rules: Rules,
     nodes: Vec<(PassNode, BTreeSet<usize>)>,
+    saved: Vec<(PassNode, BTreeSet<usize>)>,
+    /// The series of each node; a later one may be lower than one before.
+    series: [u32; NODES],
 }
 
 impl World {
@@ -127,6 +136,8 @@ impl World {
         let mut world = Self {
             rules: Rules::default(),
             nodes: vec![(PassNode::default(), BTreeSet::new()); HONEST],
+            saved: Vec::new(),
+            series: [0; NODES],
         };
         use AdminDocumentOperation as Op;
         let settings = Op::ConfigSettingsSet {
@@ -212,6 +223,7 @@ impl World {
             assert_eq!(world.rules.sent[index].verdict, Some(true));
             world.give(0, &[index], false);
         }
+        world.saved = world.nodes.clone();
         world
     }
 
@@ -257,7 +269,7 @@ impl World {
             ),
             target: target(subject),
             origin_node_id: node_id,
-            origin_seq: observed.sequence_for(&node_id) + 1,
+            origin_seq: (observed.next_number(&node_id, self.series[node])).unwrap(),
             observed,
             known_clocks,
             actor: Actor {
@@ -330,7 +342,7 @@ impl World {
                 },
             };
             let number = to(clock.sequence_for(&public(origin)));
-            clock.origins.insert(public(origin), number);
+            clock.origins.insert(public(origin).into(), number);
         };
         if let Some((clock, origin, by)) = lie.less {
             // What the realm began with stays named, so the oracle needs no rule for less.
@@ -348,13 +360,13 @@ impl World {
         for origin in 0..NODES {
             for clock in std::iter::once(&mut own).chain(known.iter_mut().flat_map(clocks_of)) {
                 if clock.sequence_for(&public(origin)) == 0 {
-                    clock.origins.remove(&public(origin));
+                    clock.origins.remove(&public(origin).into());
                 }
             }
         }
-        own.origins.remove(&public(DISHONEST));
+        own.origins.remove(&public(DISHONEST).into());
         if last > 0 {
-            own.origins.insert(public(DISHONEST), last);
+            own.origins.insert(public(DISHONEST).into(), last);
         }
         // Who founds a realm is first come, first served: a node without a config believes anyone.
         let founds = own.sequence_for(&public(0)) == 0;
@@ -372,7 +384,7 @@ impl World {
         );
         self.send(event, subject, author, Some(change));
         if lie.twice {
-            own.origins.insert(public(0), NEVER);
+            own.origins.insert(public(0).into(), NEVER);
             let event = self.event(DISHONEST, author, subject, op, own, known);
             self.send(event, subject, author, Some(change));
         }
@@ -472,6 +484,11 @@ impl World {
                     change,
                     lie,
                 } => self.lie(author, change, lie),
+                Turn::Save(node) => self.saved[node] = self.nodes[node].clone(),
+                Turn::Restore(node) => {
+                    self.nodes[node] = self.saved[node].clone();
+                    self.series[node] = self.series[node].wrapping_sub(1);
+                }
                 Turn::Give { node, picks, lost } => {
                     let mut chosen = Vec::new();
                     for pick in picks {
