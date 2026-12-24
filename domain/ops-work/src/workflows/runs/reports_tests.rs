@@ -3,9 +3,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::calls::{ChildOutcome, IoResult, Next};
 use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
+use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow_run::{
-    RunFile, RunOutput, RunState, WorkflowRunRecord, run_key,
+    RunFile, RunOutput, RunState, WorkflowRunRecord, WorkflowTaskRecord, run_key,
 };
 use aruna_core::structs::storage::data::identity::content_id;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
@@ -28,7 +30,7 @@ use super::super::tests::{Runs, encrypt, runs, task};
 use super::super::{ChangeRunOperation, RunChange, RunTasksOperation};
 use super::{
     CompareRunsOperation, RunChangesOperation, RunReportOperation, RunTimeOperation,
-    TaskWhyOperation, recorded_times,
+    TaskWhyOperation, TimeStep, recorded_times,
 };
 use crate::workflows::CatalogError;
 use crate::workflows::tests::write;
@@ -281,6 +283,23 @@ async fn reports_time_changes() {
         .unwrap();
     assert!(html.contains("<html") && html.contains(&plain.run_id.to_string()));
 
+    // A run that waited in the queue starts when it begins to run.
+    let queued = WorkflowRunRecord {
+        started_at_ms: Some(plain.created_at_ms + 5),
+        finished_at_ms: Some(plain.created_at_ms + 9),
+        ..plain.clone()
+    };
+    let mut time = RunTimeOperation::new(&alice, plain.run_id);
+    let report = json!({"critical_path": []});
+    time.step = TimeStep::Tasks(Box::new(queued), Some(report));
+    let tasks = Ok::<_, CatalogError>(Vec::<WorkflowTaskRecord>::new());
+    let answered = time.next(IoResult::Child(ChildOutcome::new(tasks)));
+    let Ok(Next::Done(time)) = answered else {
+        panic!("the tasks end the report");
+    };
+    assert_eq!(time["started"], plain.created_at_ms + 5);
+    assert_eq!(time["before"], 4);
+
     let run = ended(&runs, json!({"message": "Hola"}), true).await;
     let spent = json!({"run": run.run_id.to_string(), "started": 1, "ended": 5, "tasks": 1,
         "reused": 0, "ran": 3, "waited": 0, "busy": 3, "before": 1, "after": 0,
@@ -335,9 +354,8 @@ fn report_keeps_times() {
         |task: u64, ran: u64| json!({"task": task, "gap": 9_000_000, "waited": 0, "ran": ran});
     let report = json!({"started": 9_000_000, "ended": 9_000_006, "before": 1, "after": 8_990_000,
         "ran": 2268, "critical_path": [step(1, 1200), step(2, 1068)]});
-    let recorded = json!({"started": 1000, "ended": 5000});
     let tasks = [ended(1, 2500), ended(2, 4000)];
-    let time = recorded_times(report, &recorded, &tasks);
+    let time = recorded_times(report.clone(), (1000, 5000), &tasks);
     assert_eq!(
         (&time["started"], &time["ended"]),
         (&json!(1000), &json!(5000))
@@ -350,6 +368,17 @@ fn report_keeps_times() {
         &time["after"],
     ];
     assert_eq!(parts, [&json!(300), &json!(0), &json!(432), &json!(1000)]);
+
+    // While the second task goes on, its part lasts until now and nothing comes after it.
+    let going = WorkflowTaskRecord {
+        started_at_ms: Some(3000),
+        finished_at_ms: None,
+        ..ended(2, 0)
+    };
+    let time = recorded_times(report, (1000, 5000), &[ended(1, 2500), going]);
+    let last = &time["critical_path"][1];
+    let parts = [&last["gap"], &last["ran"], &time["after"]];
+    assert_eq!(parts, [&json!(500), &json!(2000), &json!(0)]);
 }
 
 fn by_id<'a>(document: &'a Value, id: &str) -> &'a Value {

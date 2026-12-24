@@ -586,10 +586,11 @@ impl Operation for RunTimeOperation {
             },
             TimeStep::Tasks(record, report) => {
                 let tasks = tasks_answer(result)?;
-                let recorded = time_json(&record, &tasks, self.now_ms);
+                let started = record.started_at_ms.unwrap_or(record.created_at_ms);
+                let ended = record.finished_at_ms.unwrap_or(self.now_ms).max(started);
                 Ok(Next::Done(match report {
-                    Some(report) => recorded_times(report, &recorded, &tasks),
-                    None => recorded,
+                    Some(report) => recorded_times(report, (started, ended), &tasks),
+                    None => time_json(&record, &tasks, self.now_ms),
                 }))
             }
         }
@@ -643,29 +644,37 @@ pub fn time_json(record: &WorkflowRunRecord, tasks: &[WorkflowTaskRecord], now_m
 
 /// uwe's time report with the times this node recorded. The run log holds no time of its own, so
 /// uwe dates the start, the end and every request of the run at the moment it reads the log.
-fn recorded_times(mut report: Value, recorded: &Value, tasks: &[WorkflowTaskRecord]) -> Value {
-    let (started, ended) = (&recorded["started"], &recorded["ended"]);
-    let mut reached = started.as_u64().unwrap_or_default();
+fn recorded_times(
+    mut report: Value,
+    (started, ended): (u64, u64),
+    tasks: &[WorkflowTaskRecord],
+) -> Value {
+    let mut reached = started;
     let mut before = None;
     let path = report["critical_path"].as_array_mut();
     for step in path.into_iter().flatten() {
-        let task = tasks.iter().find(|task| step["task"] == task.task_id);
-        let Some(end) = task.and_then(|task| task.finished_at_ms) else {
+        let Some(task) = tasks.iter().find(|task| step["task"] == task.task_id) else {
             continue;
         };
-        let start = end.saturating_sub(step["ran"].as_u64().unwrap_or_default());
+        let ran = step["ran"].as_u64().unwrap_or_default();
+        // A task that goes on lasts until now, one that waits has not begun.
+        let (start, end) = match task.finished_at_ms {
+            Some(end) => (end.saturating_sub(ran), end),
+            None => (task.started_at_ms.unwrap_or(ended).min(ended), ended),
+        };
+        step["ran"] = json!(end - start);
         // What a task waited cannot be told from what came before its request.
         let gap = start.saturating_sub(reached);
         step["gap"] = json!(before.map_or(0, |_| gap));
         before.get_or_insert(gap);
         reached = reached.max(end);
     }
-    let rest = (ended.as_u64().unwrap_or_default()).saturating_sub(reached);
+    let rest = ended.saturating_sub(reached);
     let (before, after) = before.map_or((rest, 0), |before| (before, rest));
     report["before"] = json!(before);
     report["after"] = json!(after);
-    report["started"] = started.clone();
-    report["ended"] = ended.clone();
+    report["started"] = json!(started);
+    report["ended"] = json!(ended);
     report
 }
 
