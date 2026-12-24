@@ -52,6 +52,10 @@ other node relays the call to one.
   node. Restart the node only once `ready` is true: a node restarted earlier stays a server node.
 - `ready` false means the change has not reached the node yet. Repeat the call later; it reports
   `ready` true once the node can be restarted.
+- The caller's grant is checked again right before the key is sent and when the node is listed. If
+  it was withdrawn before the key was sent, nothing is sent. If it was withdrawn after that, this
+  call does not record the promotion and fails with `promotion_not_recorded`; an earlier call may
+  have recorded it.
 - A node that is offline or refuses the key leaves the realm unchanged, and the call can be repeated.
   Calling it again for an already promoted node is accepted.
 - If the node's answer is lost, the call fails with `realm_key_uncertain`: the node may already hold
@@ -64,7 +68,7 @@ other node relays the call to one.
     responses(
         (status = 200, description = "The node holds the realm key and its own realm configuration lists it as a management node; restart it now", body = PromoteNodeResponse, example = json!({"ready": true})),
         (status = 202, description = "The realm configuration lists the node as a management node, but the change has not reached the node yet; repeat the call before restarting it", body = PromoteNodeResponse, example = json!({"ready": false})),
-        (status = 403, description = "The caller lacks WRITE on the realm's onboarding administration path", body = crate::error::ErrorResponse),
+        (status = 403, description = "The caller lacks WRITE on the realm's onboarding administration path. Or the caller lost it while the key was being handed over: the node may hold the realm key, and this call did not record the promotion (code `promotion_not_recorded`)", body = crate::error::ErrorResponse),
         (status = 404, description = "No realm node carries this node id", body = crate::error::ErrorResponse),
         (status = 409, description = "The node is a device or the serving node itself, its id is lower than that of the management node keeping the database requests, a group deletion is pending, or another update of the realm configuration won the race; retry", body = crate::error::ErrorResponse),
         (status = 502, description = "The node's answer to the key hand-off was lost, so it may already hold the realm key while the realm configuration is unchanged; repeat the call (code `realm_key_uncertain`). Or a relayed call failed after the management node may already have applied it (code `relay_failed`)", body = crate::error::ErrorResponse),
@@ -91,6 +95,7 @@ pub async fn promote_server_node(
             user_id: auth.user_id,
             realm_id: auth.realm_id,
         },
+        auth_context: auth,
         node_id,
         realm_signing_key: realm_signing_key.clone(),
     };
@@ -118,5 +123,16 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert_eq!(code, "realm_key_uncertain");
         assert!(message.contains("may already hold the realm key"));
+    }
+
+    #[test]
+    fn lost_right_reported() {
+        let error = ServerError::from(PromoteNodeError::NotRecorded);
+        let ServerError::Refused(status, code, message) = error else {
+            panic!("a right lost during the promotion has an answer of its own");
+        };
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(code, "promotion_not_recorded");
+        assert!(message.contains("may hold the realm key"));
     }
 }

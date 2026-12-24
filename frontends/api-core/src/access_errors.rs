@@ -705,6 +705,14 @@ impl From<PromoteNodeError> for ServerError {
                 ServerError::NotFound
             }
             PromoteNodeError::NotManagementNode => ServerError::Forbidden,
+            PromoteNodeError::Authorize(error) => error.into(),
+            PromoteNodeError::NotRecorded => ServerError::Refused(
+                StatusCode::FORBIDDEN,
+                "promotion_not_recorded",
+                "the permission was withdrawn during the promotion: the node may hold the realm key. \
+                 This request did not record the promotion."
+                    .to_string(),
+            ),
             PromoteNodeError::NotServer => {
                 ServerError::Conflict("only another server node can be promoted".to_string())
             }
