@@ -162,6 +162,28 @@ async fn runs_to_exit() {
 }
 
 #[tokio::test]
+async fn missing_output_permanent() {
+    // The ended job never wrote its output, and a second read finds the same workspace.
+    let fixture = Fixture::new();
+    let context = context();
+    let backend = &fixture.backend;
+    let cancel = CancellationToken::new();
+    (backend.submit(&context, &spec(&context), &cancel).await).unwrap();
+    fixture.set_job(
+        "100",
+        "COMPLETED|0:0|2026-11-03T10:00:00|2026-11-03T10:01:00",
+    );
+
+    let fetched = backend.fetch_output(&context, "/out/result.txt").await;
+
+    let error = fetched.unwrap_err();
+    assert!(
+        matches!(&error, BackendError::InvalidSpec(reason) if reason.contains("/out/result.txt")),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn interrupted_submit_adopts() {
     // A controller lost after `sbatch` finds the job by name and never submits twice.
     let fixture = Fixture::new();

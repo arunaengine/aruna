@@ -4,12 +4,14 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use aruna_core::applet::record::{
     Access, Applet, Serving, SubmissionFile, guest_pseudonym, pseudonym,
 };
 use aruna_core::applet::usage::caps;
 use aruna_core::git::StoredObject;
+use aruna_core::stream::{BackendStream, ByteStream};
 use aruna_ops_work::applets::backends::{SandboxOperation, public_ready};
 use aruna_ops_work::applets::intake::{IntakeOperation, Visit, applet_auth};
 use aruna_ops_work::applets::reads::LoadAppletOperation;
@@ -20,8 +22,9 @@ use aruna_ops_work::applets::runs::{
 use aruna_ops_work::applets::{AppletAccessOperation, Need};
 use aruna_runner::driver::drive;
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
@@ -34,7 +37,11 @@ use super::{applet_error, applet_id};
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::jobs::rfc3339;
 use crate::routes::git::git_node;
+use crate::routes::rocrate_import::upload_body_stream;
 use crate::server::state::ServerState;
+
+/// The longest one upload may take; a stalled body ends sooner, at the stream's idle timeout.
+const UPLOAD_TIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
@@ -251,9 +258,12 @@ pub async fn session(
     request_body(content = Vec<u8>, content_type = "application/octet-stream"),
     responses(
         (status = 201, description = "The stored file", body = HandInBody),
+        (status = 400, description = "No file name, or no Content-Length", body = ErrorResponse),
         (status = 401, description = "No valid edge key, or neither visitor nor allowed guest", body = ErrorResponse),
         (status = 403, description = "No submission folder, no approved account, or no access", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
+        (status = 409, description = "The group's storage is full, or a placement rule refuses it", body = ErrorResponse),
+        (status = 413, description = "The file is larger than the session's `upload_bytes`", body = ErrorResponse),
         (status = 503, description = "The applet is paused", body = ErrorResponse)
     )
 )]
@@ -262,14 +272,18 @@ pub async fn upload(
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<UploadQuery>,
-    body: Bytes,
+    body: Body,
 ) -> ServerResult<(StatusCode, Json<HandInBody>)> {
     let caller = caller(&state, &headers, &id).await?;
     let name = query.name.rsplit('/').next().unwrap_or_default().trim();
     if name.is_empty() || name == "." || name == ".." {
         return Err(ServerError::BadRequestReason("name a file".to_string()));
     }
-    hand_in(&state, caller, (name, body), None).await
+    let size = (headers.get(header::CONTENT_LENGTH))
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .ok_or_else(|| ServerError::BadRequestReason("send a Content-Length".to_string()))?;
+    let body = upload_body_stream(body, tokio::time::Instant::now() + UPLOAD_TIME);
+    hand_in(&state, caller, (name, size, body), None).await
 }
 
 #[utoipa::path(
@@ -293,6 +307,8 @@ pub async fn upload(
         (status = 401, description = "No valid edge key, or neither visitor nor allowed guest", body = ErrorResponse),
         (status = 403, description = "No submission folder, no approved account, or no access", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
+        (status = 409, description = "The group's storage is full, or a placement rule refuses it", body = ErrorResponse),
+        (status = 413, description = "The form is larger than the session's `upload_bytes`", body = ErrorResponse),
         (status = 503, description = "The applet is paused", body = ErrorResponse)
     )
 )]
@@ -306,13 +322,9 @@ pub async fn submit(
     let files = submission_files(&caller.applet, &form)?;
     let bytes =
         serde_json::to_vec(&form).map_err(|error| ServerError::InternalError(error.into()))?;
-    hand_in(
-        &state,
-        caller,
-        ("submission.json", Bytes::from(bytes)),
-        Some(files),
-    )
-    .await
+    let (size, body) = (bytes.len() as u64, BackendStream::once(Bytes::from(bytes)));
+    let form = ("submission.json", size, body);
+    hand_in(&state, caller, form, Some(files)).await
 }
 
 #[utoipa::path(
@@ -589,11 +601,11 @@ async fn run_allowed(state: &ServerState, applet: &Applet, guest: bool) -> Serve
 async fn hand_in(
     state: &ServerState,
     caller: Caller,
-    (name, bytes): (&str, Bytes),
+    file: (&str, u64, ByteStream),
     submission: Option<Vec<SubmissionFile>>,
 ) -> ServerResult<(StatusCode, Json<HandInBody>)> {
     let node = git_node(state);
-    let mut intake = IntakeOperation::new(&node, &caller.applet, caller.visit, (name, bytes))
+    let mut intake = IntakeOperation::new(&node, &caller.applet, caller.visit, file)
         .with_disabled_features(state.disabled_features());
     if let Some(files) = submission {
         intake = intake.with_submission(files);
@@ -685,19 +697,27 @@ async fn visitor_record(
 
 #[cfg(test)]
 mod tests {
+    use aruna_api::server::{Server, ServerConfig};
     use aruna_compute::registry::ExecutorRegistry;
-    use aruna_core::applet::record::{Embedding, Grants, Lifecycle};
+    use aruna_core::applet::record::{
+        Embedding, Folder, Grants, GuestPolicy, Lifecycle, applet_key,
+    };
+    use aruna_core::applet::settings::{AppletSettings, HostingSettings};
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::{Event, StorageEvent};
-    use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+    use aruna_core::keyspaces::{APPLETS_KEYSPACE, REALM_CONFIG_KEYSPACE};
+    use aruna_core::listener::MAX_BODY_SIZE;
+    use aruna_core::structs::checksum::Hasher;
     use aruna_core::structs::identity::auth::{Actor, NodeCapabilities};
     use aruna_core::structs::identity::features::{Feature, FeatureMode};
     use aruna_core::user::id::UserId;
     use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowHost};
     use aruna_ops_work::applets::AppletError;
+    use tower::ServiceExt;
 
     use super::*;
     use crate::routes::applets::realm_config;
+    use crate::tests::distributed::{BUCKET, node_state, write};
     use crate::tests::realms::admin_state;
     use crate::tests::routes::test_state;
 
@@ -793,6 +813,106 @@ mod tests {
                 assert!(refused, "{answer:?}");
             }
         }
+    }
+
+    /// What the REST server answers a guest who uploads `size` bytes to a public applet that
+    /// takes files of at most 3 MiB, in a group with `quota` bytes.
+    async fn guest_upload(size: usize, quota: Option<u64>) -> (StatusCode, serde_json::Value) {
+        let node = node_state().await;
+        let (realm_id, node_id) = (node.owner.realm_id, node.state.get_node_id());
+        let user_node = NodeCapabilities::user_node(realm_id).unwrap();
+        let edge_key = Hasher::new_with_bytes(b"edge-secret").to_map();
+        let hosting = HostingSettings {
+            applet_domain: "apps.example.net".into(),
+            edge_key_sha256: edge_key["sha256"].as_slice().try_into().unwrap(),
+            custom_domains: false,
+            guests: true,
+            embedding: false,
+            max_origins: 1,
+            portal_origin: None,
+            protected_hosts: Vec::new(),
+        };
+        let state = test_state(node.state.get_ctx(), realm_id, node_id, user_node)
+            .await
+            .with_applets(AppletSettings {
+                hosting: Some(hosting),
+                building: None,
+            });
+        let mut config = realm_config(&state).await.unwrap();
+        let on = FeatureMode::Scoped {
+            default: true,
+            groups: Default::default(),
+        };
+        config.features.insert(Feature::Applets, on);
+        config.quota.default_quota_bytes = quota;
+        let actor = Actor {
+            node_id,
+            user_id: node.owner.user_id,
+            realm_id,
+        };
+        let key = realm_id.as_bytes().to_vec();
+        let value = config.to_bytes(&actor).unwrap();
+        write(&state, REALM_CONFIG_KEYSPACE, key, value).await;
+        let mut applet = sample_applet(&state, node.owner.user_id, Access::Public);
+        applet.group_id = node.group_id;
+        applet.account = Some(node.owner.user_id);
+        applet.role_id = Some(Ulid::from_bytes([1; 16]));
+        applet.grants.submissions = Some(Folder {
+            bucket: BUCKET.into(),
+            prefix: "in".into(),
+        });
+        applet.guests = Some(GuestPolicy {
+            enabled_by: node.owner.user_id,
+            in_frames: false,
+            cpu_cores: 1,
+            ram_bytes: 1,
+            walltime_ms: 1,
+            file_bytes: 3 << 20,
+            hourly: 5,
+            daily: 5,
+            expiry_days: 1,
+        });
+        let key = applet_key(applet.applet_id).to_vec();
+        write(&state, APPLETS_KEYSPACE, key, applet.to_bytes().unwrap()).await;
+        let config = ServerConfig {
+            http_addr: "127.0.0.1:0".parse().unwrap(),
+            max_body_size: MAX_BODY_SIZE,
+            cors: Default::default(),
+        };
+        let applet_id = applet.applet_id;
+        let uri = format!("/api/v1/edge/v1/applets/{applet_id}/uploads?name=reads.fasta");
+        let request = axum::http::Request::post(uri)
+            .header("x-aruna-edge-key", "edge-secret")
+            .header("x-aruna-guest", "guest")
+            .header(axum::http::header::CONTENT_LENGTH, size)
+            .body(axum::body::Body::from(vec![7; size]))
+            .unwrap();
+        let router = Server::new(Arc::new(state), config).build_router();
+        let response = router.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let text = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        let body = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+        (status, body)
+    }
+
+    // The applet's own file size decides, never the general body limit of the REST server.
+    #[tokio::test]
+    async fn large_upload_stored() {
+        let (status, body) = guest_upload(2 << 20, None).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["size"], 2 << 20);
+        let (status, body) = guest_upload(4 << 20, None).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        assert_eq!(body["code"], "Payload too large");
+    }
+
+    // A full group is told as such, as for an upload through a share link.
+    #[tokio::test]
+    async fn full_group_named() {
+        let (status, body) = guest_upload(10, Some(1)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("quota"), "{body}");
     }
 
     #[test]
