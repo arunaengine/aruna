@@ -43,6 +43,7 @@ use crate::groups::update_group::{GroupChange, UpdateGroupConfig, UpdateGroupOpe
 use crate::realm::add_role::{RealmRoleConfig, RealmRoleOperation};
 use crate::realm::assign_role::{AssignRolesInput, AssignRolesOperation};
 use crate::realm::set_admin::{SetAdminConfig, SetAdminOperation};
+use crate::realm::set_policies::{SetPoliciesConfig, SetPoliciesOperation};
 use crate::sync::outbox::record::new_identified_record;
 
 /// Runs `operation` as if its first call, the check, had been answered before the right was lost.
@@ -401,6 +402,12 @@ async fn late_change_refused() {
         realm_id,
         role: role("**"),
     });
+    let realm_policies = SetPoliciesOperation::new(SetPoliciesConfig {
+        auth_context: AuthContext::from(&actor),
+        actor: actor.clone(),
+        policies: Vec::new(),
+        expected_hash: None,
+    });
     let late = [
         ("grant", late_change(&base, grant).await),
         ("removal", late_change(&base, removal).await),
@@ -412,6 +419,7 @@ async fn late_change_refused() {
         ("administrator", late_change(&base, administrator).await),
         ("assignment", late_change(&base, assignment).await),
         ("realm role", late_change(&base, realm_role).await),
+        ("realm policies", late_change(&base, realm_policies).await),
     ];
     let late = late.into_iter().filter(|(_, outcome)| outcome.is_some());
     assert_eq!(
