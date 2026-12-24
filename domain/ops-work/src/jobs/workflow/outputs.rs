@@ -243,8 +243,13 @@ impl CaptureOutputsOperation {
     fn open_control(&mut self, output: OutputSelection, name: &'static str) -> CaptureNext {
         let scope = self.scope.clone();
         let control = scope.spec.tags.get(WORKFLOW_CONTROL_TAG);
+        let path = format!("{}/{name}", control.ok_or(IoError::Unfinished)?);
+        // Some backends answer a missing file like an outage, so the listing before decides.
+        if !(self.selections.iter()).any(|listed| listed.container_path == path) {
+            return self.list(output);
+        }
         let request = ComputeRequest::FetchOutput {
-            path: format!("{}/{name}", control.ok_or(IoError::Unfinished)?),
+            path,
             until_stop: scope.until_stop,
         };
         let call = attempt_call(&scope.backend, &scope.fence, request);

@@ -307,14 +307,22 @@ fn captures_large_folder() {
     assert!(excess.message.contains("1029 output files"), "{excess:?}");
 }
 
-/// The capture of a workflow step's work folder.
-fn step_capture() -> CaptureOutputsOperation {
-    let mut work = output("/uwe/work/**", node());
-    work.path_prefix = Some("/uwe/work".to_string());
-    let mut spec = spec_with(work);
-    let control = "/uwe/control".to_string();
-    spec.tags.insert(WORKFLOW_CONTROL_TAG.to_string(), control);
-    CaptureOutputsOperation::new(scope_of(spec, false))
+/// The capture of a step whose control folder holds the files `control`, and its turn after that
+/// folder was listed.
+fn step_capture(control: &[&str]) -> (CaptureOutputsOperation, CaptureNext) {
+    let folder = |name: &str| OutputSelection {
+        path_prefix: Some(format!("/uwe/{name}")),
+        ..output(&format!("/uwe/{name}/**"), node())
+    };
+    let mut spec = spec_with(folder("control"));
+    spec.file_outputs.push(folder("work"));
+    let tag = "/uwe/control".to_string();
+    spec.tags.insert(WORKFLOW_CONTROL_TAG.to_string(), tag);
+    let mut capture = CaptureOutputsOperation::new(scope_of(spec, false));
+    capture.first().unwrap();
+    let listed = control.iter().map(|name| format!("/uwe/control/{name}"));
+    let next = capture.next(compute(ComputeAnswer::Outputs(Ok(listed.collect()))));
+    (capture, next)
 }
 
 /// Answers the open and the read of the step's control file `name` with `text`.
@@ -338,7 +346,7 @@ fn control_call(name: &str) -> CaptureNext {
     Ok(Next::Call(attempt_call("docker", &fence(), request)))
 }
 
-/// The paths a step saves of its results and of 1,100 temporary files.
+/// The work files a step saves of its results and of 1,100 temporary files.
 fn step_saves(capture: &mut CaptureOutputsOperation) -> Vec<String> {
     let results = ["out.txt", "plots/deep/a.png", "sub/b.txt", "sub/b.txt.log"];
     let files = results.into_iter().map(str::to_string);
@@ -346,15 +354,19 @@ fn step_saves(capture: &mut CaptureOutputsOperation) -> Vec<String> {
     let listed = files.map(|name| format!("/uwe/work/{name}")).collect();
     let next = capture.next(compute(ComputeAnswer::Outputs(Ok(listed))));
     assert!(next.is_ok(), "{next:?}");
-    let saved = capture.selections.iter();
-    saved.map(|output| output.container_path.clone()).collect()
+    let saved = capture
+        .selections
+        .iter()
+        .map(|output| &output.container_path);
+    (saved.filter(|path| path.starts_with("/uwe/work/")).cloned()).collect()
 }
 
 // A step that succeeded saves the files and folders its manifest names, never its other files.
 #[test]
 fn step_saves_results() {
-    let mut capture = step_capture();
-    assert_eq!(capture.first(), control_call("exit"));
+    let control = ["exit", "manifest"];
+    let (mut capture, first) = step_capture(&control);
+    assert_eq!(first, control_call("exit"));
     assert_eq!(
         answer_control(&mut capture, "0\n"),
         control_call("manifest")
@@ -372,40 +384,35 @@ fn step_saves_results() {
     assert_eq!(capture.captured.excess, None);
 
     // A manifest that names the work folder itself names every file.
-    let mut whole = step_capture();
-    whole.first().unwrap();
+    let (mut whole, _) = step_capture(&control);
     answer_control(&mut whole, "0\n").unwrap();
     answer_control(&mut whole, "directory .\n").unwrap();
-    assert_eq!(step_saves(&mut whole).len(), MAX_EXECUTION_OUTPUTS);
+    assert_eq!(step_saves(&mut whole).len(), MAX_EXECUTION_OUTPUTS - 2);
     // One without a result saves nothing.
-    let mut none = step_capture();
-    none.first().unwrap();
+    let (mut none, _) = step_capture(&control);
     answer_control(&mut none, "0\n").unwrap();
     answer_control(&mut none, "").unwrap();
     assert!(step_saves(&mut none).is_empty());
 }
 
-// A step that failed, or left no exit code, keeps the first files of its whole work folder.
+// A step that failed keeps the first files of its whole work folder. So does one without an exit
+// file, which is never fetched, as some backends answer a missing file like an outage.
 #[test]
 fn failed_step_kept() {
-    let missing = || BackendError::InvalidSpec("no such file".to_string());
-    for exit in [Some("3\n"), None] {
-        let mut capture = step_capture();
-        capture.first().unwrap();
-        match exit {
-            Some(code) => answer_control(&mut capture, code),
-            None => capture.next(compute(ComputeAnswer::Output(Err(missing())))),
+    for control in [["exit", "manifest"], ["stderr", "stdout"]] {
+        let (mut capture, first) = step_capture(&control);
+        match control.contains(&"exit") {
+            true => drop(answer_control(&mut capture, "3\n").unwrap()),
+            false => assert_ne!(first, control_call("exit")),
         }
-        .unwrap();
         let saved = step_saves(&mut capture);
-        assert_eq!(saved.len(), MAX_EXECUTION_OUTPUTS);
+        assert_eq!(saved.len(), MAX_EXECUTION_OUTPUTS - 2);
         assert_eq!(saved[4], "/uwe/work/tmp/0000");
         let excess = capture.captured.excess.expect("some files are missing");
-        assert!(excess.message.contains("1104 output files"), "{excess:?}");
+        assert!(excess.message.contains("1106 output files"), "{excess:?}");
     }
     let lost = BackendError::Unavailable("lost".to_string());
-    let mut capture = step_capture();
-    capture.first().unwrap();
+    let (mut capture, _) = step_capture(&["exit"]);
     let answer = compute(ComputeAnswer::Output(Err(lost.clone())));
     assert_eq!(capture.next(answer), Err(output_read_error(&lost)));
 }
