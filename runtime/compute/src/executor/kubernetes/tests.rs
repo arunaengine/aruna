@@ -1791,6 +1791,123 @@ async fn skips_unstarted_logs() {
     assert_eq!(tails.stdout_total, 0);
 }
 
+/// A backend whose API server lists `pods` and serves what `log` gives for a pod name, cut at
+/// `limitBytes` as a kubelet cuts it.
+fn log_backend(pods: Vec<Value>, log: fn(&str) -> Vec<u8>) -> (KubernetesBackend, Requests) {
+    let seen = Requests::default();
+    let recorder = seen.clone();
+    let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+        let (pods, recorder) = (pods.clone(), recorder.clone());
+        async move {
+            let (parts, body) = request.into_parts();
+            let bytes = body.collect_bytes().await.expect("read fake request");
+            let (method, path) = (parts.method.to_string(), parts.uri.path().to_string());
+            let limit = (parts.uri.query().unwrap_or_default().split('&'))
+                .find_map(|pair| pair.strip_prefix("limitBytes=")?.parse().ok());
+            let pod = (path.strip_prefix("/api/v1/namespaces/compute/pods/"))
+                .and_then(|rest| rest.strip_suffix("/log"));
+            let (status, body) = match (method.as_str(), pod) {
+                ("GET", Some(pod)) => {
+                    let mut text = log(pod);
+                    text.truncate(limit.unwrap_or(usize::MAX));
+                    (200, text)
+                }
+                ("GET", None) if path.ends_with("/pods") => {
+                    let list = json!({"kind": "PodList", "metadata": {}, "items": pods});
+                    (200, list.to_string().into_bytes())
+                }
+                ("POST", None) => (201, bytes.to_vec()),
+                _ => (404, status_json(404).to_string().into_bytes()),
+            };
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            (recorder.lock().expect("record request")).push((method, path, text));
+            Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .status(status)
+                    .body(kube::client::Body::from(body))
+                    .expect("build fake response"),
+            )
+        }
+    });
+    (fake_backend(Client::new(service, "compute")), seen)
+}
+
+fn saved_logs(seen: &Requests) -> Value {
+    let seen = seen.lock().expect("read requests");
+    let saved = seen.iter().rfind(|(method, ..)| method == "POST");
+    let record: Value = serde_json::from_str(&saved.expect("a logs record").2).expect("JSON");
+    record["data"].clone()
+}
+
+fn small_limits() -> LogLimits {
+    LogLimits {
+        max_stream_bytes: 8192,
+        ..LogLimits::default()
+    }
+}
+
+#[tokio::test]
+async fn fetches_log_end() {
+    // A failed task names its reason last, so a long log loses its start and says so.
+    let log = |_: &str| [vec![b'x'; 100 * 1024], b"last line".to_vec()].concat();
+    let (backend, _) = log_backend(vec![ended_pod(1, "Error", json!({}))], log);
+
+    let tails = backend.fetch_logs(&context(), &small_limits()).await;
+
+    let tails = tails.unwrap();
+    assert!(tails.stdout.ends_with(b"last line"), "the end is missing");
+    assert_eq!(tails.stdout.len(), 8192);
+    assert_eq!(tails.stdout_total, 100 * 1024 + 9);
+    assert!(tails.stdout_truncated);
+}
+
+#[tokio::test]
+async fn saves_log_end() {
+    // The record outlives the pods, so it keeps the end of a long log as well.
+    let log = |_: &str| [vec![b'x'; 600 * 1024], b"last line".to_vec()].concat();
+    let (backend, seen) = log_backend(vec![ended_pod(0, "Completed", json!({}))], log);
+
+    backend.save_logs(&context()).await.unwrap();
+
+    let saved = saved_logs(&seen);
+    let text = saved["stdout"].as_str().expect("saved text");
+    assert!(text.ends_with("last line"), "the end is missing");
+    assert_eq!(text.len(), 512 * 1024);
+}
+
+#[tokio::test]
+async fn reads_binary_logs() {
+    // Output that is no UTF-8 is still read, and its replaced bytes keep the record in bounds.
+    let log = |_: &str| [vec![0xff; 600 * 1024], b"last line".to_vec()].concat();
+    let (backend, seen) = log_backend(vec![ended_pod(1, "Error", json!({}))], log);
+
+    backend.save_logs(&context()).await.unwrap();
+    let tails = backend.fetch_logs(&context(), &small_limits()).await;
+
+    let saved = saved_logs(&seen);
+    let text = saved["stdout"].as_str().unwrap_or_else(|| {
+        panic!("the log was not saved: {saved}");
+    });
+    assert!(text.ends_with("last line") && text.len() <= 512 * 1024);
+    assert!(tails.unwrap().stdout.ends_with(b"last line"));
+}
+
+#[tokio::test]
+async fn reads_newest_logs() {
+    // The exit code comes from the Pod the Job created last, and so does the log.
+    let older = dated_pod(ended_pod(143, "Error", json!({})), "task-a", POD_START);
+    let newer = dated_pod(ended_pod(1, "Error", json!({})), "task-b", POD_END);
+    for pods in both_orders(&older, &newer) {
+        let (backend, seen) = log_backend(pods, |pod| pod.as_bytes().to_vec());
+
+        let tails = backend.fetch_logs(&context(), &small_limits()).await;
+        backend.save_logs(&context()).await.unwrap();
+
+        assert_eq!(tails.unwrap().stdout, b"task-b");
+        assert_eq!(saved_logs(&seen), json!({"stdout": "task-b"}));
+    }
+}
+
 /// A completed Job that declares one literal output and one output pattern.
 fn completed_job() -> Value {
     let mut job = job_json("running");

@@ -13,14 +13,14 @@ use async_trait::async_trait;
 use k8s_openapi::api::core::v1::{Namespace, ServiceAccount};
 use k8s_openapi::api::storage::v1::{CSIDriver, StorageClass};
 use kube::ResourceExt;
-use kube::api::{Api, LogParams, Patch, PatchParams};
+use kube::api::{Api, Patch, PatchParams};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::manifest::{
     self, StageMarker, csi, marker_name, mount_buckets, needs_workspace, session_mount,
 };
-use super::status::{job_status, task_started};
+use super::status::{job_status, newest_pod, task_started};
 use super::{
     KubernetesBackend, UNREAD_KEY, cas_patch, delete_named, job_epoch, job_generation, job_state,
     job_uid, job_workspace, kube_error, logs_name, session, validate_epoch, validate_job,
@@ -334,11 +334,13 @@ impl ExecutorBackend for KubernetesBackend {
             let message = format!("task logs were not saved: {reason}");
             return Err(BackendError::Unavailable(message));
         }
-        let bytes = if let Some(stored) = stored.remove("stdout") {
-            stored.into_bytes()
+        let tail = if let Some(stored) = stored.remove("stdout") {
+            let mut tail = BoundedTail::new(limits.max_stream_bytes);
+            tail.push(stored.as_bytes());
+            tail
         } else {
             let pods = self.task_pods(context).await?;
-            let Some(pod) = pods.first() else {
+            let Some(pod) = newest_pod(&pods) else {
                 return Ok(LogTails::default());
             };
             // A container that never started rejects log reads, which must not
@@ -346,21 +348,8 @@ impl ExecutorBackend for KubernetesBackend {
             if !task_started(pod) {
                 return Ok(LogTails::default());
             }
-            self.pods()
-                .logs(
-                    &pod.name_any(),
-                    &LogParams {
-                        container: Some("task".to_string()),
-                        limit_bytes: i64::try_from(limits.max_stream_bytes).ok(),
-                        ..LogParams::default()
-                    },
-                )
-                .await
-                .map_err(kube_error)?
-                .into_bytes()
+            self.log_tail(pod, limits.max_stream_bytes).await?
         };
-        let mut tail = BoundedTail::new(limits.max_stream_bytes);
-        tail.push(&bytes);
         Ok(LogTails {
             stdout_total: tail.total(),
             stdout_truncated: tail.truncated(),
