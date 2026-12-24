@@ -31,10 +31,11 @@ pub(crate) mod fixtures {
     use aruna_storage::snapshot::{MAIN_PREFIX, METADATA_PREFIX, SYNC_PREFIX};
     use aruna_storage::storage::handle::StorageHandle;
     use aruna_storage::storage::worker::FjallStorage;
-    use commonstorage::backup::{BackupReader, BackupRecord};
+    use commonstorage::backup::{BackupReader, BackupRecord, RowWriter};
     use commonstorage::{
         Database, DatabaseKind, Durability, ErrorKind, KeyspaceOptions, OpenOptions,
     };
+    use std::io::{BufReader, Read};
     use std::path::Path;
     use std::sync::{Arc, OnceLock};
     use std::time::SystemTime;
@@ -50,6 +51,10 @@ pub(crate) mod fixtures {
     /// A stopped node that the last release with three databases wrote with Craqle 1654f49, whose
     /// rows are of format 1.0. One graph has a replaced topic, another one only a policy.
     pub(crate) const OLD_GRAPHS: &[u8] = include_bytes!("../tests/fixtures/old_graphs.backup");
+
+    /// Three nodes of a realm that release 3.0.0-alpha.159 wrote until each was stopped by a kill,
+    /// after `aruna-doctor migrate` of a7e94a903a. A throwaway realm: its keys open nothing else.
+    const OLD_REALM: &[u8] = include_bytes!("../tests/fixtures/old_realm.backup.zst");
 
     pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -89,6 +94,23 @@ pub(crate) mod fixtures {
 
     /// Writes the node of [`OLD_GRAPHS`] below `root` as it was, with three databases of `kind`.
     pub(crate) fn write_old_node(root: &Path, kind: DatabaseKind) {
+        write_stores(root, kind, OLD_GRAPHS, "");
+    }
+
+    /// Writes node `number` (1 to 3) of [`OLD_REALM`] below `root` as it was, with three databases
+    /// of `kind`.
+    pub(crate) fn write_realm_node(root: &Path, kind: DatabaseKind, number: u8) {
+        let backup = zstd::Decoder::new(OLD_REALM).unwrap();
+        write_stores(
+            root,
+            kind,
+            BufReader::new(backup),
+            &format!("node-{number}/"),
+        );
+    }
+
+    /// Writes the keyspaces of `backup` whose names begin with `node` into the three databases.
+    fn write_stores(root: &Path, kind: DatabaseKind, backup: impl Read, node: &str) {
         let parts = [
             (MAIN_PREFIX, ""),
             (SYNC_PREFIX, "document-sync"),
@@ -102,19 +124,27 @@ pub(crate) mod fixtures {
                 Database::open(kind, folder, OpenOptions::new()).unwrap(),
             )
         });
-        let (mut reader, mut rows) = (BackupReader::new(OLD_GRAPHS).unwrap(), None);
+        let (mut reader, mut rows) = (BackupReader::new(backup).unwrap(), None);
         while let Some(record) = reader.next_record().unwrap() {
             match record {
                 BackupRecord::Keyspace(name) => {
+                    let name = name.strip_prefix(node);
                     rows = stores.iter().find_map(|(prefix, database)| {
-                        let name = name.strip_prefix(prefix)?;
-                        Some(database.keyspace(name, KeyspaceOptions::default()).unwrap())
+                        let name = name?.strip_prefix(prefix)?;
+                        let keyspace = database.keyspace(name, KeyspaceOptions::default());
+                        Some(RowWriter::new(database, keyspace.unwrap()))
                     });
                 }
                 BackupRecord::Entry { key, value } => {
-                    rows.as_ref().unwrap().insert(key, value).unwrap();
+                    if let Some(rows) = &mut rows {
+                        rows.insert(key, value).unwrap();
+                    }
                 }
-                BackupRecord::EndKeyspace => {}
+                BackupRecord::EndKeyspace => {
+                    if let Some(rows) = rows.take() {
+                        rows.finish().unwrap();
+                    }
+                }
             }
         }
     }
@@ -389,5 +419,35 @@ pub(crate) mod fixtures {
             access_key: credentials.0,
             secret: credentials.1.expose().to_string(),
         }
+    }
+}
+
+/// The nodes were killed at different moments, so they hold different numbers of rows.
+#[test]
+fn reads_old_realm() {
+    use crate::repair::node_layout::read_layout;
+    use aruna_core::keyspaces::{EVENT_LOG_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
+    use commonstorage::KeyspaceOptions;
+
+    for (number, expected) in [
+        (1, [76, 90, 17183]),
+        (2, [76, 82, 17151]),
+        (3, [79, 95, 17108]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fixtures::write_realm_node(root.path(), fixtures::named_kind(), number);
+        let count = |folder: &str, keyspace: &str| {
+            let database = fixtures::open_database(root.path().join(folder));
+            let rows = database.keyspace(keyspace, KeyspaceOptions::default());
+            rows.unwrap().iter().count()
+        };
+        let counts = [
+            count("", EVENT_LOG_KEYSPACE),
+            count("", SYNC_OUTBOX_KEYSPACE),
+            count("document-sync", "records"),
+        ];
+        assert_eq!(counts, expected, "node {number}");
+        assert_ne!(count("craqle/store", "graphs"), 0);
+        assert_eq!(read_layout(root.path().to_str().unwrap()).unwrap(), Some(3));
     }
 }
