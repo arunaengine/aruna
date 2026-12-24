@@ -237,7 +237,8 @@ fn collect_dc_elements(
         for element in DC_ELEMENT_ORDER {
             if let Some(value) = entity.get(format!("{DC_ELEMENTS}{element}")) {
                 for extracted in extract_values(value) {
-                    push_element(collected, element, extracted);
+                    let name = linked_name(entities, element, &extracted);
+                    push_element(collected, element, name.unwrap_or(extracted));
                 }
             }
         }
@@ -262,9 +263,13 @@ fn collect_dc_elements(
 /// The name of a person, publisher or license that `id` links to. A license keeps its web
 /// address, which catalogues recognize.
 fn linked_name(entities: &HashMap<&str, &Value>, element: &str, id: &str) -> Option<String> {
-    let named =
-        matches!(element, "creator" | "publisher") || (element == "rights" && !id.contains("://"));
-    let entity = entities.get(id).filter(|_| named)?;
+    let named = matches!(element, "creator" | "publisher")
+        || (element == "rights" && url::Url::parse(id).is_err());
+    // An export writes the id of a file of the crate with a leading `./`.
+    let entity = (entities
+        .get(id)
+        .or_else(|| entities.get(format!("./{id}").as_str())))
+    .filter(|_| named)?;
     let names = extract_values(schema_property(entity, "name")?);
     names.into_iter().find(|name| !name.trim().is_empty())
 }
@@ -478,7 +483,12 @@ mod pure_tests {
                     "author": [{ "@id": "#alice" }, { "@id": "https://orcid.org/0000-0002-1825-0097" }],
                     "creator": { "@id": "#unnamed" },
                     "publisher": { "@id": "https://ror.org/033eqas34" },
-                    "license": [{ "@id": "#terms" }, { "@id": "https://spdx.org/licenses/CC0-1.0" }],
+                    "license": [
+                        { "@id": "#terms" },
+                        { "@id": "https://spdx.org/licenses/CC0-1.0" },
+                        { "@id": "urn:license:own" },
+                        { "@id": "LICENSE" }
+                    ],
                     "identifier": { "@id": "https://doi.org/10.1234/five" }
                 },
                 { "@id": "#alice", "@type": "Person", "name": "Alice" },
@@ -487,6 +497,8 @@ mod pure_tests {
                 { "@id": "https://ror.org/033eqas34", "name": "University" },
                 { "@id": "#terms", "name": "Data use terms" },
                 { "@id": "https://spdx.org/licenses/CC0-1.0", "name": "CC0 1.0" },
+                { "@id": "urn:license:own", "name": "Own license" },
+                { "@id": "./LICENSE", "name": "License file" },
                 { "@id": "https://doi.org/10.1234/five", "name": "DOI" }
             ]
         })
@@ -502,9 +514,27 @@ mod pure_tests {
         // Web addresses of licenses and identifiers stay, they say more than a name.
         assert_eq!(
             of("rights"),
-            ["Data use terms", "https://spdx.org/licenses/CC0-1.0"]
+            [
+                "Data use terms",
+                "https://spdx.org/licenses/CC0-1.0",
+                "urn:license:own",
+                "License file"
+            ]
         );
         assert_eq!(of("identifier"), ["https://doi.org/10.1234/five"]);
+
+        // The same holds for a crate that names Dublin Core elements itself.
+        let creator = format!("{DC_ELEMENTS}creator");
+        let jsonld = serde_json::json!({
+            "@graph": [
+                { "@id": "./", creator: [{ "@id": "#alice" }, "Carol"] },
+                { "@id": "#alice", "name": "Alice" }
+            ]
+        });
+        let pairs = jsonld_to_dc(&jsonld.to_string(), "urn:fallback");
+        let creators = pairs.iter().filter(|(element, _)| element == "creator");
+        let creators: Vec<&str> = creators.map(|(_, value)| value.as_str()).collect();
+        assert_eq!(creators, ["Alice", "Carol"]);
     }
 
     // malformed JSON-LD still yields a title
