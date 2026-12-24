@@ -553,6 +553,46 @@ async fn fired_wake_owns() {
     }
 }
 
+// Only a change with a durable row waits for the lock of its key, so the wakes at the end of each
+// create never stand in one line. The paused clock moves once everything waits, in no real time.
+#[tokio::test(start_paused = true)]
+async fn rowless_changes_pass() {
+    let (storage, task_handle) = (MemoryStorage::open(), TaskHandle::new());
+    let (drain, stored) = (TaskKey::DrainProjectionQueue, TaskKey::PublishRegistration);
+    let after = Duration::from_secs(60);
+    let reset = |key: &TaskKey| TaskEffect::ResetTimer {
+        key: key.clone(),
+        after,
+    };
+    let shorten = TaskEffect::ShortenTimer {
+        key: drain.clone(),
+        after: after / 2,
+    };
+    let cancel = TaskEffect::CancelTimer { key: drain.clone() };
+    for (key, effect, waits) in [
+        (&drain, reset(&drain), false),
+        (&drain, shorten, false),
+        (&drain, cancel, true),
+        (&stored, reset(&stored), true),
+    ] {
+        let held = hold_timer(key).await;
+        let change = change_timer(&storage, Some(&task_handle), effect.clone(), false);
+        tokio::pin!(change);
+        let early = tokio::time::timeout(Duration::from_secs(1), &mut change).await;
+        assert_eq!(early.is_err(), waits, "{effect:?}");
+        drop(held);
+        let event = match early {
+            Ok(event) => event,
+            Err(_) => change.await,
+        };
+        let failed = matches!(event, Event::Task(TaskEvent::Error { .. }));
+        assert!(!failed, "{event:?}");
+    }
+    let row = async |key| read_timer(&storage, key).await.expect("reads");
+    assert_eq!(row(&drain).await, None);
+    assert!(row(&stored).await.is_some());
+}
+
 // A caller that goes away after its row write committed still leaves one live wake, owned by
 // the row's admission.
 #[tokio::test]
