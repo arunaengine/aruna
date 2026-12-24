@@ -7,6 +7,8 @@ pub mod batch;
 pub mod create;
 pub mod cursor;
 pub mod distribution;
+#[cfg(test)]
+mod event_rules;
 pub mod events;
 #[cfg(test)]
 mod fixtures;
