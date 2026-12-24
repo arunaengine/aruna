@@ -25,8 +25,29 @@ use ulid::Ulid;
 /// The facts that tell who can announce an entry.
 pub(super) const NEWEST: &str = "newest event";
 pub(super) const AUTHOR: &str = "author";
+/// The states that stand for edits from before release 3.0.0-alpha.134, which no old node has.
+pub(super) const GRAPH_STATES: &str = "graph states";
 /// The kinds that the realm settles as a whole, so that no holder announces them.
 const SETTLED: [&str; 2] = ["group", "user"];
+/// All kinds that the realm decides over.
+const DECIDED: [&str; 6] = [
+    "distributed bucket",
+    "group",
+    "realm rights",
+    "realm settings",
+    "revoked token",
+    "user",
+];
+
+/// What a YES does not promise.
+const ONLY_COUNTED: &str = "Only counted, so that a change of their content stays unseen: \
+                            announcements and other rows of the document sync, the states and \
+                            conflicts behind rights, users and settings, notifications, summaries \
+                            of objects of several parts, unfinished key renewals, storages of \
+                            groups, source folders, the queue of waiting jobs, links, sizes, \
+                            checkpoint marks and text jobs of documents, and terms and logs of \
+                            graphs. Files of stored copies count by their size alone, unless \
+                            `check` ran with --hash-files";
 
 /// What the operator has to do before the migration if the nodes still move shards.
 pub(super) const SETTLE_PLACEMENT: &str = "Keep all nodes of the old release running until GET \
@@ -209,19 +230,32 @@ impl Comparison {
             if present.len() > 1 {
                 self.compare_holders(name, entries, &present);
             }
+            differed |= form == Form::Old && self.differences.len() > known;
+        }
+        for new in self.of_form(Form::New) {
+            if let Some(old) = self.before(new) {
+                self.compare_times(name, entries, (old, new), differed);
+            }
         }
     }
 
-    /// Compares an entry of one node before and after its migration.
+    /// Compares an entry of one node before and after its migration. `differed` tells whether the
+    /// nodes held it differently before.
     fn compare_times(
         &mut self,
         name: &EntryName,
         entries: &[Option<Entry>],
-        old: usize,
-        new: usize,
+        (old, new): (usize, usize),
+        differed: bool,
     ) {
         let node = self.nodes[new].name.clone();
-        let found = (&entries[old], &entries[new]);
+        // No old node has the states that stand for old edits.
+        let after = entries[new].clone().map(|mut entry| {
+            entry.facts.remove(GRAPH_STATES);
+            entry.own.remove(GRAPH_STATES);
+            entry
+        });
+        let found = (&entries[old], &after);
         if name.kind == CHANGED_KEYSPACE {
             let rows = |entry: &Option<Entry>| {
                 let rows = entry.as_ref().and_then(|entry| entry.own.get("rows"));
@@ -237,33 +271,37 @@ impl Comparison {
             }
             return;
         }
+        let has_decided = !self.nodes[new].line.waits && DECIDED.contains(&name.kind.as_str());
+        // The realm decides over what its nodes held differently, and `decide` names it.
+        let is_decided = has_decided && differed;
+        let others = self.of_form(Form::Old);
+        let mut others = others.into_iter().map(|other| &entries[other]);
         // A node that lacked something gets it from another one.
-        let is_known = entries[new].as_ref().is_some_and(|new| {
-            let mut others = self.of_form(Form::Old).into_iter();
-            others.any(|other| {
-                (entries[other].as_ref()).is_some_and(|other| other.facts == new.facts)
-            }) && !new.facts.is_empty()
+        let is_known = after.as_ref().is_some_and(|new| {
+            let mut others = others.clone().flatten();
+            others.any(|other| other.facts == new.facts) && !new.facts.is_empty()
         });
         match found {
+            (Some(_), None) if is_decided && others.any(Option::is_none) => {
+                let text = format!("{name}: gone on {node}, and another node lacked it before");
+                self.expected.push(text);
+            }
             (Some(_), None) => self.differ(name, format!("is gone on {node}")),
-            (None, Some(_)) if is_known => {
-                let text =
-                    format!("{name}: new on {node}, which lacked it, and as on another node");
+            (None, Some(_)) if is_known || is_decided => {
+                let text = format!("{name}: new on {node}, which lacked what another node had");
                 self.expected.push(text);
             }
             (None, Some(_)) => self.differ(name, format!("is new on {node} and in no old file")),
             (Some(old), Some(new)) => {
-                let has_own = old.own == new.own;
-                if old.facts != new.facts && is_known {
-                    let text = format!("{name}: changed on {node}, and now as on another node");
-                    self.expected.push(text);
-                }
                 let names = ["before".to_string(), "after".to_string()];
-                let mut changes = Vec::new();
-                if old.facts != new.facts && !is_known {
-                    changes = tell_facts(&names, &[&old.facts, &new.facts]);
+                let mut changes = tell_facts(&names, &[&old.facts, &new.facts]);
+                if is_decided && !changes.is_empty() {
+                    let text = format!("{name}: changed on {node} by the decision of the realm");
+                    self.expected.push(text);
+                    changes.clear();
                 }
-                if !has_own {
+                // The decision moves the floor of the revocations.
+                if !has_decided {
                     changes.extend(tell_facts(&names, &[&old.own, &new.own]));
                 }
                 if !changes.is_empty() {
@@ -505,6 +543,7 @@ impl Display for Comparison {
         if self.is_moving {
             writeln!(f, "\nTo do before the migration:\n- {SETTLE_PLACEMENT}")?;
         }
+        writeln!(f, "\n{ONLY_COUNTED}.")?;
         let kinds = self.kinds.iter();
         let kinds: Vec<_> = kinds
             .map(|(kind, number)| format!("{kind} {number}"))
@@ -912,6 +951,7 @@ mod tests {
             node: id.to_string(),
             form,
             untouched: false,
+            waits: false,
             realm_nodes: ["a", "b", "c"].map(String::from).to_vec(),
             holders: BTreeMap::from(holders),
         })
@@ -1237,33 +1277,65 @@ mod tests {
     #[test]
     fn expects_other_nodes() {
         let folder = Folder::new();
-        let group =
-            |id: &str, record: &str| entry("group", id, Place::Everywhere, &[("record", record)]);
-        let write = |name: &str, node: Line, groups: &[(&str, &str)]| {
-            let groups = groups.iter().map(|(id, record)| group(id, record));
-            let lines: Vec<_> = [node]
-                .into_iter()
-                .chain(groups)
-                .chain([Line::End])
-                .collect();
+        let write = |name: &str, node: Line, kind: &str, held: &[(&str, &str)]| {
+            let held = held.iter();
+            let held =
+                held.map(|(id, record)| entry(kind, id, Place::Everywhere, &[("record", record)]));
+            let lines: Vec<_> = [node].into_iter().chain(held).chain([Line::End]).collect();
             folder.write(name, &lines)
         };
         let all = [("1", "1 aa"), ("2", "1 bb")];
-        let old = [
-            write("one", node("a", Form::Old), &all),
-            write("two", node("b", Form::Old), &[("2", "1 cc")]),
+        let compared = |kind: &str, waits| {
+            // The second node lacks an entry, has two others in another form and one alone.
+            let held = [("2", "1 cc"), ("3", "1 dd"), ("4", "1 ee")];
+            let first = [&all[..], &[("4", "1 ff")]].concat();
+            let files = [
+                write("one", node("a", Form::Old), kind, &first),
+                write("two", node("b", Form::Old), kind, &held),
+                write("new", waiting("b", Form::New, waits), kind, &all),
+            ];
+            let found = Comparison::read(&files).unwrap();
+            let of_new = |texts: Vec<String>| {
+                let texts = texts.into_iter().filter(|text| text.contains(" on new"));
+                texts.collect::<Vec<_>>()
+            };
+            (of_new(found.expected), of_new(found.differences))
+        };
+        let new = "1: new on new, which lacked what another node had";
+        // Only the realm may replace what a node held, and only among its rights and settings.
+        for (kind, waits) in [("group", true), ("document", false)] {
+            let expected = [format!("{kind} {new}")];
+            let differences = [
+                "2: changed on new: another content of record (before against after)",
+                "3: is gone on new",
+                "4: is gone on new",
+            ];
+            let differences = differences.map(|text| format!("{kind} {text}"));
+            assert_eq!(
+                compared(kind, waits),
+                (expected.to_vec(), differences.to_vec())
+            );
+        }
+        let decided = [
+            new,
+            "2: changed on new by the decision of the realm",
+            "3: gone on new, and another node lacked it before",
         ];
-        // The second node lacked a group, and had an older record of the other one.
-        let new = write("new", node("b", Form::New), &all);
-        let found = Comparison::read(&[old[0].clone(), old[1].clone(), new.clone()]).unwrap();
-        assert_eq!(found.expected.len(), 2, "{found}");
+        let decided = decided.map(|text| format!("group {text}"));
+        // A group that every node had must not go.
+        let lost = vec!["group 4: is gone on new".to_string()];
+        assert_eq!(compared("group", false), (decided.to_vec(), lost));
+
         // Without the first node nobody can explain the change.
-        let found = Comparison::read(&[old[1].clone(), new]).unwrap();
+        let files = [
+            write("two", node("b", Form::Old), "group", &[("2", "1 cc")]),
+            write("new", node("b", Form::New), "group", &all),
+        ];
         let expected = [
             "group 1: is new on new and in no old file",
             "group 2: changed on new: another content of record (before against after)",
         ];
-        assert_eq!(found.differences, expected);
+        assert_eq!(Comparison::read(&files).unwrap().differences, expected);
     }
 
     #[test]
