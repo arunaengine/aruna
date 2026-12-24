@@ -12,7 +12,7 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::heartbeat::{HeldHeartbeat, NodeHeartbeat};
 use aruna_core::id::NodeId;
 use aruna_core::job_request::{SubmissionScope, submission_of};
-use aruna_core::keyspaces::NODE_INFO_KEYSPACE;
+use aruna_core::keyspaces::{NODE_INFO_KEYSPACE, NODE_SUBJECT_KEYSPACE, POLICY_CACHE_KEYSPACE};
 use aruna_core::node::vault::NodeVaultKey;
 use aruna_core::placement::resolve_shard_holders;
 use aruna_core::secrets::{
@@ -28,7 +28,15 @@ use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, WorkflowV
 use aruna_core::structs::execution::workflow_run::{
     RunOutput, RunState, WorkflowRunSpec, WorkflowSecretBinding, WorkflowSecretScope,
 };
-use aruna_core::structs::placement::policy::PlacementSubject;
+use aruna_core::structs::placement::node_subject::{
+    NODE_SUBJECT_KEY, NodeSubjectRecord, storage_subject,
+};
+use aruna_core::structs::placement::policy::document::{
+    PlacementPolicyDocument, PolicyPublicationClaim,
+};
+use aruna_core::structs::placement::policy::{
+    PlacementPolicy, PlacementPolicyRef, PlacementSelector, PlacementSubject, VerifiedPolicy,
+};
 use aruna_core::structs::storage::node_info::{
     AdvertisementEpoch, NodeInfoDocument, NodeUrls, NodeUtilization, node_info_key,
 };
@@ -37,7 +45,10 @@ use aruna_core::time::unix_timestamp_millis;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowError, WorkflowHost};
+use aruna_ops_data::s3::object::get::{GetObjectInput, GetObjectOperation};
 use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
+use aruna_ops_identity::placement::policy::cache::{PolicyCacheEntry, cache_key};
+use aruna_ops_identity::placement::policy::gate::GateOperation;
 use aruna_ops_identity::secrets::SecretChange;
 use aruna_ops_identity::secrets::node::{NodeChange, NodeSecretOperation};
 use aruna_ops_work::jobs::lifecycle::submit_external::{
@@ -50,6 +61,7 @@ use aruna_ops_work::workflows::CatalogError;
 use aruna_ops_work::workflows::import::{CreateWorkflowOperation, NewWorkflow, SourceInput};
 use aruna_ops_work::workflows::runs::admit::{PinnedInput, RunRequest, StartRunOperation};
 use aruna_ops_work::workflows::runs::control::{Follow, FollowRunOperation};
+use aruna_ops_work::workflows::runs::data::{Target, resolve};
 use aruna_ops_work::workflows::runs::log::{
     AppendLogOperation, LineageLogOperation, LoadLogOperation,
 };
@@ -68,7 +80,7 @@ use aruna_ops_work::workflows::runs::{ChangeRunOperation, RunChange};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::seed_bucket;
 use aruna_workflow_contract::host::{
-    DirectInput, HostRpcRequest, StagedFile, StartTask, TaskFolders, TaskResources,
+    DirectInput, HostRpcRequest, HostRpcResult, StagedFile, StartTask, TaskFolders, TaskResources,
 };
 use aruna_workflow_contract::message::HostToCoordinator;
 use aruna_workflow_contract::preflight::{RunLogEntry, SourceFile, WorkflowGraph};
@@ -162,7 +174,9 @@ async fn seed_blob(
     let body = BackendStream::new(tokio_util::io::ReaderStream::new(std::io::Cursor::new(
         vec![b'A'; size],
     ))) as BackendStream<Result<bytes::Bytes, StreamError>>;
-    let put = PutObjectOperation::new(PutObjectConfig {
+    let gate = GateOperation::new(realm.realm_id, unix_timestamp_millis());
+    let gate = drive(gate, node.context.as_ref()).await?;
+    let mut put = PutObjectOperation::new(PutObjectConfig {
         user_id: realm.user_id,
         group_id,
         realm_id: realm.realm_id,
@@ -181,7 +195,84 @@ async fn seed_blob(
         quota_ceiling: None,
         routing: RoutingSnapshot::single(group_id),
     });
+    if let Some(gate) = gate {
+        put = put.with_gate(gate);
+    }
     Ok(drive(put, node.context.as_ref()).await?.version_id)
+}
+
+/// Publishes a policy of the group that admits only `nodes`, and lets them know it.
+async fn seed_policy(
+    realm: &Topology,
+    group_id: GroupId,
+    nodes: &[&TestNode],
+) -> TestResult<PlacementPolicyRef> {
+    let selectors = nodes.iter().map(|node| PlacementSelector {
+        node_id: Some(node.node_id()),
+        location: None,
+        labels: Vec::new(),
+        executor_kind: None,
+    });
+    let policy = PlacementPolicy::new(Ulid::generate(), "residency".into(), selectors.collect())?;
+    let policy = VerifiedPolicy::verify(policy.owned_by(group_id)?)?;
+    let claim = PolicyPublicationClaim::new(
+        realm.realm_id,
+        &policy,
+        nodes[0].node_id(),
+        realm.user_id,
+        Ulid::generate(),
+        unix_timestamp_millis(),
+        [0; 32],
+    );
+    let net = nodes[0].context.net_handle.as_ref().ok_or("a net handle")?;
+    let claim = claim.signed_with(|message| net.sign(message));
+    let document = PlacementPolicyDocument::new(realm.realm_id, &policy, claim);
+    let known = PolicyCacheEntry::verified(&document, unix_timestamp_millis());
+    for node in nodes {
+        let placed = realm.config.placement_entry(node.node_id());
+        let subject = storage_subject(placed.ok_or("a placed node")?, 1);
+        let subject = NodeSubjectRecord::seed(subject)?;
+        for (key_space, key, value) in [
+            (
+                NODE_SUBJECT_KEYSPACE,
+                NODE_SUBJECT_KEY.to_vec().into(),
+                subject.to_bytes()?,
+            ),
+            (
+                POLICY_CACHE_KEYSPACE,
+                cache_key(&policy.policy_ref()),
+                known.to_bytes()?,
+            ),
+        ] {
+            let write = StorageEffect::Write {
+                key_space,
+                key,
+                value: value.into(),
+                txn_id: None,
+            };
+            let _ = node.context.storage_handle.send_storage_effect(write).await;
+        }
+    }
+    Ok(policy.policy_ref())
+}
+
+/// The placement policies of a stored file.
+async fn stored_policies(
+    realm: &Topology,
+    node: &TestNode,
+    (group_id, target): (GroupId, Target),
+) -> TestResult<Vec<PlacementPolicyRef>> {
+    let get = GetObjectOperation::new(GetObjectInput {
+        bucket: target.bucket,
+        key: target.key,
+        version_id: target.version,
+        range: None,
+        group_id,
+        user_identity: realm.user_id,
+        realm_id: realm.realm_id,
+        node_id: node.node_id(),
+    });
+    Ok(drive(get, node.context.as_ref()).await?.source_policies)
 }
 
 fn upload_workflow(group_id: GroupId) -> NewWorkflow {
@@ -521,7 +612,8 @@ fn align_task(task_id: u64) -> StartTask {
 }
 
 // A task gets a file that an earlier task of its run left in the run area of a node, this one or
-// another. The child job has no token of the caller to read there, so it must not need one.
+// another. The child job has no token of the caller to read there, so it must not need one. Each
+// copy keeps the placement policies of the file.
 #[tokio::test]
 async fn stages_earlier_outputs() -> TestResult<()> {
     let realm = Topology::spawn(3, 0, 2).await?;
@@ -562,10 +654,23 @@ async fn stages_earlier_outputs() -> TestResult<()> {
     let run = drive(StartRunOperation::new(&owner, serving, request), &ctx)
         .await?
         .record;
-    for (task_id, node) in [(1, home), (2, away)] {
+    let policy = seed_policy(&realm, group_id, &[home, away]).await?;
+    let call_node = || CallNode {
+        node_id: home.node_id(),
+        realm_id: realm.realm_id,
+        routing: NodeRouting::default(),
+        ingress: IngressNode {
+            local: home.node_id(),
+            realm_id: realm.realm_id,
+            now_ms: unix_timestamp_millis(),
+            fresh: BTreeMap::new(),
+        },
+        disabled: BTreeSet::new(),
+    };
+    for (task_id, node, policies) in [(1, home, Vec::new()), (2, away, vec![policy])] {
         let bucket = run_area_bucket(group_id, node.node_id());
         let context = node.context.as_ref();
-        seed_bucket(context, &bucket, group_id, realm.user_id, Vec::new()).await;
+        seed_bucket(context, &bucket, group_id, realm.user_id, policies).await;
         let key = format!("{}/tasks/sort-{task_id}-1/work/out.bam", run.run_id);
         let version = seed_blob(&realm, node, group_id, &bucket, &key, SMALL_BYTES).await?;
         let mut address = format!("aruna://{bucket}/{key}?version={version}");
@@ -582,20 +687,8 @@ async fn stages_earlier_outputs() -> TestResult<()> {
             }],
             ..align_task(task_id)
         };
-        let call_node = CallNode {
-            node_id: home.node_id(),
-            realm_id: realm.realm_id,
-            routing: NodeRouting::default(),
-            ingress: IngressNode {
-                local: home.node_id(),
-                realm_id: realm.realm_id,
-                now_ms: unix_timestamp_millis(),
-                fresh: BTreeMap::new(),
-            },
-            disabled: BTreeSet::new(),
-        };
         let start = HostRpcRequest::StartTask(Box::new(task));
-        let call = AnswerCallOperation::new(run.clone(), call_node, task_id, start);
+        let call = AnswerCallOperation::new(run.clone(), call_node(), task_id, start);
         let submitted = wait_until("the child job is stored", home.node_id(), || async {
             let read = GetTaskOperation::new(&owner, run.run_id, task_id);
             let task = drive(read, &ctx).await;
@@ -609,6 +702,20 @@ async fn stages_earlier_outputs() -> TestResult<()> {
             stored = submitted => stored?,
         }
     }
+    let staged = "aruna-staging://align-2/away-0".to_owned();
+    let copy = resolve(&run, &staged)?;
+    let copied = stored_policies(&realm, home, (group_id, copy)).await?;
+    let deliver = HostRpcRequest::DeliverOutput {
+        source_ref: staged,
+        target_path: "out.bam".into(),
+    };
+    let call = AnswerCallOperation::new(run.clone(), call_node(), 3, deliver);
+    let HostRpcResult::Delivered { location } = drive(call, &ctx).await? else {
+        return Err("the copy is not delivered".into());
+    };
+    let result = resolve(&run, &location)?;
+    let delivered = stored_policies(&realm, home, (group_id, result)).await?;
+    assert_eq!((copied, delivered), (vec![policy], vec![policy]));
     Ok(())
 }
 

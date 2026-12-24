@@ -134,6 +134,7 @@ pub(in super::super) async fn write_archive(
                     blake3: entry.expected_blake3,
                     etag: None,
                     hashes: HashMap::new(),
+                    policies: Vec::new(),
                 });
                 IoResult::Child(ChildOutcome::new(Ok::<_, ExportFailure>(opened)))
             }

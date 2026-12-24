@@ -225,6 +225,7 @@ impl OpenCandidateOperation {
                         blake3,
                         etag: None,
                         hashes,
+                        policies: Vec::new(),
                     }
                 })))
             }

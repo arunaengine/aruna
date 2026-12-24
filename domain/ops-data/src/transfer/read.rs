@@ -1517,6 +1517,7 @@ mod tests {
             blake3: [9u8; 32],
             etag: None,
             hashes: HashMap::new(),
+            policies: Vec::new(),
         }));
 
         assert!(matches!(
