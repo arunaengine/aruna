@@ -164,3 +164,119 @@ async fn exclusive_steps(mounts: &Mounts) -> TestResult<()> {
     handle.wait().await;
     result
 }
+
+// A folder uploaded over S3 has no marker, so its open handle rests on its first file. The
+// handle and those of the folders above it keep working after that file is removed or renamed.
+#[tokio::test]
+async fn nfs_empties_uploaded() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = emptied_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn emptied_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    for key in ["d/a", "d/b", "p/q/a", "p/q/b", "p/q/c"] {
+        mounts.put(key, b"uploaded").await?;
+    }
+    let mut client = nfs_client::plain(address).await?;
+    let root = client.export_root(&mount.mount_id).await?;
+    let folder = client.lookup(&root, "d").await?;
+    client.remove(&folder, "a").await?;
+    client.remove(&folder, "b").await?;
+    client.remove(&root, "d").await?;
+    let upper = client.lookup(&root, "p").await?;
+    let lower = client.lookup(&upper, "q").await?;
+    for name in ["a", "b", "c"] {
+        client.remove(&lower, name).await?;
+    }
+    client.remove(&upper, "q").await?;
+    client.remove(&root, "p").await?;
+    assert_eq!(client.listed(&root).await?, Vec::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn nfs_renames_uploaded() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = renamed_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn renamed_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    for key in ["d/a", "d/b", "p/q/a", "p/q/b", "p/q/c"] {
+        mounts.put(key, b"uploaded").await?;
+    }
+    let mut client = nfs_client::plain(address).await?;
+    let root = client.export_root(&mount.mount_id).await?;
+    // The move inside the folder leaves it its new name, the moves out of it a marker.
+    let folder = client.lookup(&root, "d").await?;
+    client.rename((&folder, "a"), (&folder, "z")).await?;
+    // A lookup finds another file first now, and after the upload once more another one.
+    client.lookup(&root, "d").await?;
+    mounts.put("d/0", b"uploaded").await?;
+    client.lookup(&root, "d").await?;
+    client.remove(&folder, "0").await?;
+    client.rename((&folder, "z"), (&root, "z")).await?;
+    client.rename((&folder, "b"), (&root, "b")).await?;
+    assert_eq!(client.listed(&folder).await?, Vec::new());
+    // A removal left a marker, and the file the handle rests on is still there. The marker is no
+    // entry of the folder, neither before nor after the next lookup.
+    mounts.put("m/b", b"uploaded").await?;
+    client.lookup(&root, "m").await?;
+    mounts.put("m/a", b"uploaded").await?;
+    let marked = client.lookup(&root, "m").await?;
+    client.remove(&marked, "b").await?;
+    client.modified(&marked).await?;
+    client.lookup(&root, "m").await?;
+    client.modified(&marked).await?;
+    // The marker a removal wrote is live when the file the handles rest on moves out.
+    let upper = client.lookup(&root, "p").await?;
+    let lower = client.lookup(&upper, "q").await?;
+    client.remove(&lower, "c").await?;
+    client.rename((&lower, "a"), (&upper, "a")).await?;
+    client.rename((&lower, "b"), (&upper, "b")).await?;
+    client.remove(&upper, "q").await?;
+    let names = client.listed(&upper).await?.into_iter();
+    assert_eq!(names.map(|(name, _)| name).collect::<Vec<_>>(), ["a", "b"]);
+    Ok(())
+}
+
+// An overwritten file shows the time of its current version, alone and in its folder.
+#[tokio::test]
+async fn nfs_overwrite_time() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = overwrite_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn overwrite_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let mut client = nfs_client::plain(address).await?;
+    let root = client.export_root(&mount.mount_id).await?;
+    mounts.put("x.txt", b"first").await?;
+    let file = client.lookup(&root, "x.txt").await?;
+    let created = client.modified(&file).await?;
+    let mut changed = created;
+    while changed <= created {
+        mounts.put("x.txt", b"other").await?;
+        changed = mounts.version_time("x.txt").await?;
+    }
+    assert_eq!(client.modified(&file).await?, changed);
+    let listed = client.listed(&root).await?;
+    assert_eq!(listed, [("x.txt".to_string(), changed)]);
+    // A write over NFS publishes a version of its own.
+    let (stateid, file) = client.open(&root, "x.txt", CREATOR).await?;
+    client.write(&file, &stateid, b"third", UNSTABLE).await?;
+    client.close(&file, &stateid).await?;
+    let published = mounts.version_time("x.txt").await?;
+    assert_eq!(client.modified(&file).await?, published);
+    Ok(())
+}

@@ -16,7 +16,7 @@ use super::super::{
 use super::plan::{GuardedWriteOperation, MovePlan};
 use super::{
     Scan, bucket_of, head_page, head_range, identity_present, marker_admitted, move_refusal,
-    page_scan, scope_of, share_checked, unlink_rows,
+    page_scan, parent_updates, scope_of, share_checked, unlink_rows,
 };
 use crate::s3::object::delete::{
     DeleteObjectError, DeleteObjectInput, DeleteObjectOperation, DeleteObjectResult,
@@ -33,7 +33,7 @@ use aruna_core::structs::storage::vfs::{
     VfsHandleRow, VfsKey, VfsReceipt,
 };
 use aruna_core::types::Key;
-use aruna_core::vfs_effects::{VfsEffect, VfsEvent};
+use aruna_core::vfs_effects::{VfsEffect, VfsEvent, WitnessUpdate};
 use ulid::Ulid;
 
 /// One unlink or empty-directory removal.
@@ -70,6 +70,8 @@ pub struct VfsRemoveOperation {
     /// The removal commits as the marker's put with the target's delete marker.
     pub(super) joint: bool,
     probe_after: Option<Key>,
+    /// What the directories that rested on the target rest on instead.
+    updates: Vec<WitnessUpdate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +198,7 @@ impl VfsRemoveOperation {
             refused: false,
             joint: false,
             probe_after: None,
+            updates: Vec::new(),
         }
     }
 
@@ -332,7 +335,8 @@ impl VfsRemoveOperation {
             self.input.identity,
             HandleIdentity::File(FileIdentity::Unpublished { .. })
         );
-        let parent_live = live_life(head_of(parent_row.as_ref())?.as_ref()).is_some();
+        let parent_life = live_life(head_of(parent_row.as_ref())?.as_ref());
+        let parent_live = parent_life.is_some();
         // The last route to an implicit parent never goes without its admitted marker.
         if committed && !parent_live && self.refused && parent_marker.is_some() {
             return Err(VfsError::Denied);
@@ -341,6 +345,12 @@ impl VfsRemoveOperation {
         // Without a prepared marker the caller retries with one; the parent never just goes.
         if committed && !parent_live && parent_marker.is_some() && marker.is_none() {
             return Err(VfsError::Conflict);
+        }
+        let marker_life = self.ids.mint(self.now_ms);
+        let kept = parent_life.or(marker.as_ref().map(|_| marker_life));
+        let gone = live_life(head_of(head.as_ref())?.as_ref());
+        if let (Some(gone), Some(kept)) = (gone, parent_marker.clone().zip(kept)) {
+            self.updates = parent_updates(&(target.clone(), gone), &[kept]);
         }
         if committed
             && parent_live
@@ -410,7 +420,7 @@ impl VfsRemoveOperation {
                     let put = PutObjectOperation::new(config)
                         .with_bucket_guard(grant.bucket.clone())
                         .with_preserve_envelope(true)
-                        .with_life(self.ids.mint(self.now_ms))
+                        .with_life(marker_life)
                         .with_expected_life(None)
                         .with_source_delete(source)
                         .with_row_fence(fence);
@@ -459,7 +469,7 @@ impl VfsRemoveOperation {
             scope: self.scope()?,
             attempt_id: self.input.attempt_id,
             instance_id: self.input.instance_id,
-            updates: Vec::new(),
+            updates: std::mem::take(&mut self.updates),
             logical_size: None,
             expected_edit: None,
         };

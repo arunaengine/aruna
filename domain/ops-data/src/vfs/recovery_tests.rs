@@ -4,18 +4,19 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::handles_tests::{asked, child, context, denied, granted, head, id, scope, user, vfs};
+use super::mutate::{GuardedWriteOperation, MovePlan};
 use super::recovery::*;
-use super::{TOMBSTONE_RETENTION_MS, VfsError, state_key};
+use super::{TOMBSTONE_RETENTION_MS, VfsError, state_key, state_row};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::operation::Operation;
 use aruna_core::structs::storage::vfs::{
-    CookiePosition, EnrolledHostRecord, FileIdentity, HandleIdentity, NfsMountBinding,
-    NfsMountTarget, NfsStageRecord, QuotaRetry, RECEIPT_TAG, ReceiptChange, RetireReason,
-    StageBase, StageDisposition, StageOwner, StageScope, VfsBootState, VfsHandleRow, VfsKey,
-    VfsReceipt, VfsRecord,
+    CookiePosition, DirectoryWitness, EnrolledHostRecord, FileIdentity, HandleIdentity, LiveHandle,
+    NfsMountBinding, NfsMountTarget, NfsStageRecord, QuotaRetry, RECEIPT_TAG, ReceiptChange,
+    RetireReason, StageBase, StageDisposition, StageOwner, StageScope, VfsBootState, VfsHandleRow,
+    VfsKey, VfsReceipt, VfsRecord, encode_handle_id,
 };
 use aruna_core::types::{Key, Value};
-use aruna_core::vfs_effects::{DiskStage, VfsEffect, VfsEvent};
+use aruna_core::vfs_effects::{DiskStage, VfsEffect, VfsEvent, WitnessUpdate};
 
 fn input() -> ReceiptInput {
     ReceiptInput {
@@ -122,6 +123,68 @@ fn smb_receipt_detaches() {
     assert_eq!(calls.first(), Some(&detach));
     let receipt_key = state_key(&VfsKey::Receipt(id(20))).unwrap();
     assert!(matches!(calls.last(), Some(IoCall::Delete(rows)) if rows[0].1 == receipt_key));
+}
+
+#[test]
+fn removal_receipt_advances() {
+    // A directory that rests on the removed file takes its new proof. One that rests on an
+    // earlier life of that file is not proven any more and stays as it is.
+    let removed = |life| DirectoryWitness::Descendant {
+        key: "p/q/a".to_string(),
+        life_id: id(life),
+    };
+    let marker = DirectoryWitness::Marker { life_id: id(9) };
+    let update = |key: &str| WitnessUpdate {
+        key: key.to_string(),
+        handle_id: None,
+        witness: marker.clone(),
+        replaced: Some(removed(4)),
+    };
+    let receipt = VfsReceipt {
+        attempt_id: id(20),
+        scope: scope(),
+        created_at_ms: 1,
+        change: ReceiptChange::Remove {
+            key: "p/q/a".to_string(),
+            marker_version: None,
+            handle_id: None,
+        },
+    };
+    let mut operation = VfsReceiptOperation::new(ReceiptInput {
+        updates: vec![update("p/q"), update("p")],
+        ..input()
+    });
+    operation.first().unwrap();
+    operation.next(IoResult::Done).unwrap();
+    operation
+        .next(IoResult::Values(vec![row(&receipt)]))
+        .unwrap();
+    operation.next(IoResult::Values(vec![None])).unwrap();
+    let name = |handle_id| Some(Value::from(encode_handle_id(handle_id).to_vec()));
+    operation
+        .next(IoResult::Values(vec![name(3), name(5)]))
+        .unwrap();
+    let directory = |key: &str, witness| {
+        VfsHandleRow::Live(LiveHandle {
+            key: key.to_string(),
+            identity: HandleIdentity::Directory(witness),
+            mode: 0o755,
+            attribute_change: 1,
+            cookie_id: 9,
+            detached: None,
+            exclusive_create: None,
+        })
+    };
+    let rested = row(&directory("p/q", removed(4)));
+    let rows = vec![rested.clone(), row(&directory("p", removed(6)))];
+    let turn = operation.next(IoResult::Values(rows));
+    let mut plan = MovePlan::default();
+    let handle = VfsKey::Handle(scope(), 3);
+    plan.guard(&handle, rested).unwrap();
+    plan.writes
+        .push(state_row(&handle, &directory("p/q", marker)).unwrap());
+    let write = IoCall::retry(GuardedWriteOperation::new(plan), &id(20).to_bytes());
+    assert_eq!(turn, Ok(Next::Call(write)));
 }
 
 #[test]

@@ -367,6 +367,46 @@ fn claim_retires_stale() {
     ));
 }
 
+#[test]
+fn claim_keeps_folder() {
+    // A lookup finds another file first; the handle stays while the file it rests on lives.
+    let rests = |key: &str, life: u8| {
+        HandleIdentity::Directory(DirectoryWitness::Descendant {
+            key: key.to_string(),
+            life_id: id(life),
+        })
+    };
+    for lives in [true, false] {
+        let folder = HandleClaim {
+            key: "d".to_string(),
+            identity: rests("d/a", 4),
+            ..claim()
+        };
+        let mut operation = ClaimHandleOperation::new(folder, 11, 50);
+        operation.first().unwrap();
+        let name = Value::from(encode_handle_id(5).to_vec());
+        let rows = vec![Some(name), None, Some(head(2, Some(4))), None];
+        operation.next(IoResult::Values(rows)).unwrap();
+        let row = VfsHandleRow::Live(live("d", rests("d/b", 8)));
+        let row = Value::from(row.to_bytes().unwrap());
+        let mut turn = operation.next(IoResult::Values(vec![Some(row)]));
+        if let Ok(Next::Call(IoCall::Read(_))) = &turn {
+            let proof = lives.then(|| head(1, Some(8)));
+            turn = operation.next(IoResult::Values(vec![proof, None]));
+        }
+        // From now on the handle rests on what the lookup found, as a marker that is there now.
+        if let Ok(Next::Call(IoCall::Write(rows))) = &turn
+            && let [(_, _, row)] = rows.as_slice()
+        {
+            let row = VfsHandleRow::from_bytes(row).unwrap();
+            assert_eq!(row, VfsHandleRow::Live(live("d", rests("d/a", 4))));
+            turn = operation.next(IoResult::Done);
+        }
+        let kept = matches!(&turn, Ok(Next::Done(found)) if found.handle_id == 5);
+        assert_eq!(kept, lives, "{turn:?}");
+    }
+}
+
 /// The exclusive create of the binding `id(13)` with the verifier `seed`.
 fn created_by(seed: u8) -> ExclusiveCreate {
     ExclusiveCreate {

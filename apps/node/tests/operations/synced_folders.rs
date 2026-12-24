@@ -369,6 +369,31 @@ async fn syncs_both_directions() -> TestResult<()> {
     Ok(())
 }
 
+/// A folder marker is no file: the files below it arrive, and the marker stays in the realm.
+#[tokio::test]
+async fn skips_folder_markers() -> TestResult<()> {
+    let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
+    let group_id = realm.seed_group().await?;
+    let device = realm.user_node();
+    let server = realm.node(0);
+    create_bucket(&server.context, group_id, realm.user_id).await?;
+    let marker = b"";
+    put_object(&realm, &server.context, group_id, "photos/", marker).await?;
+    let photo = b"a picture";
+    put_object(&realm, &server.context, group_id, "photos/a.jpg", photo).await?;
+
+    let root = tempfile::tempdir()?;
+    let folder = bind(&realm, root.path(), group_id).await?;
+    reconcile_folder(&device.context, &folder).await?;
+    let local = root.path().join("photos").join("a.jpg");
+    assert_eq!(std::fs::read(local)?, photo);
+    let plan = reconcile_folder(&device.context, &folder).await?;
+    assert_eq!(plan.uploads, 0, "the device changed nothing");
+    let kept = read_object(&realm, &server.context, group_id, "photos/").await?;
+    assert_eq!(kept, marker);
+    Ok(())
+}
+
 /// A pulled version and a pulled delete both wake continuous sync on the realm
 /// node, so neither waits for an unrelated write.
 #[tokio::test]

@@ -118,6 +118,7 @@ fn publish_input() -> PublishInput {
             key: "p".to_string(),
             handle_id: Some(8),
             witness: waiting(),
+            replaced: None,
         }],
         expected_edit: None,
         require_writerless: false,

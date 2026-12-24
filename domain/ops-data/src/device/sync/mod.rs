@@ -467,7 +467,10 @@ impl Operation for RemoteHeadsOperation {
         let (heads, next) = page.into_parts();
         for head in heads {
             self.view.boundary = Some(head.relative.clone());
-            self.view.heads.insert(head.relative.clone(), head);
+            // A folder marker is no file. The device makes the folder with the first file in it.
+            if !head.relative.is_empty() && !head.relative.ends_with('/') {
+                self.view.heads.insert(head.relative.clone(), head);
+            }
         }
         // A folder past the in-memory bound stops here and resumes next pass; the boundary
         // keeps this pass from judging the keys it never saw.
