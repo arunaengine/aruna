@@ -729,8 +729,11 @@ mod tests {
         });
         run.records = records.to_vec();
         run.after_missing().expect("the topics are looked up");
-        let peers = run.records.iter().map(|(_, record, _)| record.peers.len());
-        assert_eq!(peers.collect::<Vec<_>>(), [1, 4, 4, 1]);
+        let peers = run.records.iter();
+        let peers = peers.map(|(_, record, _)| record.peers.iter().copied().collect());
+        let peers: Vec<BTreeSet<NodeId>> = peers.collect();
+        let (moved, all) = ([node(3)].into(), [1, 2, 3, 4].map(node).into());
+        assert_eq!(peers, [&moved, &all, &all, &moved].map(BTreeSet::clone));
     }
 
     // A row waits for a former holder only within its grace. One that never reports drained would

@@ -23,6 +23,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 const POLICY: FjallPersistPolicy = FjallPersistPolicy::SyncAll;
 const STEP_ENV: &str = "ARUNA_NET_HARD_STOP_STEP";
@@ -399,7 +400,12 @@ async fn failed_part_stays() {
             let left = if failure == Unheard { 0 } else { broken.len() };
             assert_eq!(rows_left(&real, &broken).await, left, "{kind} {failure:?}");
 
-            armed.store(false, Ordering::SeqCst);
+            // What the failed part left is on the disk, and nothing of it only in memory.
+            proxy.leave_origin();
+            drop(proxy);
+            stop_node(service, real).await;
+            let real = storage_on(kind, POLICY, dir.path());
+            let service = runs_on(real.clone(), POLICY).await;
             let event = publish_rows(&service, &broken).await;
             let complete = matches!(event, DocumentNetEvent::DocumentsPublished { .. });
             assert!(complete, "{kind} {failure:?}: {event:?}");
@@ -408,14 +414,13 @@ async fn failed_part_stays() {
                 let all: Vec<u64> = (1..=PART_EVENTS).collect();
                 assert_eq!(numbers(&service, shard), all, "{kind} {failure:?}");
             }
-            proxy.leave_origin();
-            drop(proxy);
             assert_stored(service, real, PART_SHARDS, (kind, dir.path())).await;
         }
     }
 }
 
-// The parts of a publish change no common row, so none of their commits meets a conflict.
+// The parts of a publish commit side by side: each round, all four commits are asked for before one
+// of them runs. They change no common row, so none meets a conflict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parts_never_conflict() {
     const ROUNDS: u64 = 20;
@@ -425,11 +430,16 @@ async fn parts_never_conflict() {
         let real = storage_on(kind, POLICY, dir.path());
         let (commits, lost) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let seen = (commits.clone(), lost.clone());
+        let together = Arc::new(tokio::sync::Barrier::new(4));
         let proxy = proxied(&real, move |real, effect| {
             let commit = matches!(effect, StorageEffect::CommitTransaction { .. });
             commits.fetch_add(usize::from(commit), Ordering::SeqCst);
-            let lost = lost.clone();
+            let (lost, together) = (lost.clone(), together.clone());
             async move {
+                if commit {
+                    let met = tokio::time::timeout(Duration::from_secs(30), together.wait());
+                    met.await.expect("a commit waited for the other parts");
+                }
                 let event = real.send_storage_effect(effect).await;
                 let failed = matches!(event, Event::Storage(StorageEvent::Error { .. }));
                 lost.fetch_add(usize::from(failed), Ordering::SeqCst);
