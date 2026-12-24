@@ -1713,6 +1713,35 @@ async fn record_copies_here() {
     }
 }
 
+// A copy from bytes the member kept on an earlier read gets a file of its own: the kept one is
+// deleted when the member drops it.
+#[tokio::test]
+async fn copy_owns_bytes() {
+    use aruna_core::structs::storage::distribution::on_use::kept_copy;
+    use aruna_ops_data::s3::object::head::{HeadObjectInput, HeadObjectOperation};
+    let (members, version) = record_member(DataStrategy::CopyOnUse).await;
+    let node = &members.nodes[3];
+    let input = GetObjectInput {
+        version_id: Some(version.clone()),
+        ..get_input("q/src")
+    };
+    let get = request(input, Method::GET, members.user_on(3), node.bucket().await);
+    let output = node.service.get_object(get).await.unwrap().output;
+    assert!(output.e_tag.is_some());
+    assert_eq!(body_of(output.body).await, b"held");
+    copy_version(&members, &version, (None, None))
+        .await
+        .unwrap();
+    let head = HeadObjectOperation::new(HeadObjectInput {
+        bucket: BUCKET.to_string(),
+        key: "t/dst".to_string(),
+        version_id: None,
+    });
+    let head = aruna_runner::driver::drive(head, &node.context).await;
+    let location = head.unwrap().location.unwrap();
+    assert!(!kept_copy(&location), "{}", location.backend_path);
+}
+
 // A HEAD of a missing key the member keeps records of is a plain miss.
 #[tokio::test]
 async fn head_miss_local() {

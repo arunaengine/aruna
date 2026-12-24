@@ -38,6 +38,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::backend_import::WritePrecondition;
 use aruna_core::structs::storage::blob::{BackendLocation, BucketInfo};
 use aruna_core::structs::storage::bucket_metadata::strip_release_keys;
+use aruna_core::structs::storage::distribution::on_use::kept_copy;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::format::EncodingClass;
 use aruna_core::structs::storage::global_id::GlobalId;
@@ -610,12 +611,13 @@ impl CopyBytesOperation {
         // A copy is never a release, even of a release crate.
         strip_release_keys(&mut metadata);
         // Bytes the destination's backend already holds in the destination's encoding are
-        // adopted; another encoding gets its own copy. A key under a backend import folder
-        // streams, so its file appears at the folder's path.
+        // adopted, except a kept copy, which the member may delete. A key under a backend import
+        // folder streams, so its file appears at the folder's path.
         let (bucket, key) = (&input.dest_bucket, &input.dest_key);
         let plain = routing.plain_target(bucket, key, Ulid::nil()).is_some();
         let adopt = source.location.clone().filter(|location| {
             !plain
+                && !kept_copy(location)
                 && !self.dest_encrypted
                 && location.format.bucket_key().is_none()
                 && resolve_backend(&routing, bucket, key).is_ok_and(|resolved| {
