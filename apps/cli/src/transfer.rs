@@ -788,7 +788,6 @@ fn scratch_file(dest: &Path) -> std::io::Result<tempfile::NamedTempFile> {
         let scratch = builder.tempfile_in(folder)?;
         if let Some(old) = replaced {
             let same_group = scratch.as_file().metadata()?.gid() == old.gid();
-            #[cfg(target_os = "linux")]
             if has_list(dest) || has_list(scratch.path()) {
                 return Ok(scratch);
             }
@@ -820,6 +819,12 @@ fn has_list(path: &Path) -> bool {
     use rustix::io::Errno;
     let list = rustix::fs::lgetxattr_query(path, "system.posix_acl_access");
     !matches!(list, Err(Errno::NODATA | Errno::OPNOTSUPP))
+}
+
+/// Other systems keep such lists too, but nothing here reads them, so the file stays private.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn has_list(_: &Path) -> bool {
+    true
 }
 
 /// Whether a file name has the `.<name>.<random>.aruna-part` form of `scratch_file`.
