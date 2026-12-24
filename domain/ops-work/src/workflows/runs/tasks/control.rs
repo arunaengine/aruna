@@ -68,10 +68,13 @@ impl ControlFilesOperation {
         }
     }
 
-    /// Goes on without a file that was not read, except the one that tells an accepted code from 0.
+    /// Goes on without a file that was not read, except where it tells how the task ended or what
+    /// it made.
     fn skip(&mut self, name: &str) -> Result<Next<BTreeMap<String, Vec<u8>>>, CatalogError> {
         match name {
-            "usage" => Err(CatalogError::Storage("the usage file was not read".into())),
+            "exit" | "manifest" | "usage" => Err(CatalogError::Storage(format!(
+                "the {name} file was not read"
+            ))),
             _ => self.get_next(),
         }
     }

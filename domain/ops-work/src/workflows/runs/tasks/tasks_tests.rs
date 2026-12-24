@@ -454,25 +454,27 @@ async fn passes_accepted_code() {
     assert_eq!((finished.outputs.len(), finished.usage), (1, None));
 }
 
-// Only a usage file that is not there says that the task ended with 0: one that cannot be read
-// fails the read, so that no result is kept without its code.
+// A file that is not there says that the wrapper wrote none: one that cannot be read fails the
+// read where it tells how the task ended or what it made, so that no wrong result is kept.
 #[tokio::test]
-async fn unread_usage_fails() {
+async fn unread_control_fails() {
     use aruna_runner::driver::drive;
 
     let runs = runs().await;
-    let dir = tempfile::tempdir().expect("a folder");
-    let context = aruna_runner::testing::with_blob(&runs.fixture.context, dir.path()).await;
     let run = runs.started().await;
     let (bucket, folder) = attempt_folder(&run, "run-7-1").expect("an output bucket");
     let folder = format!("{folder}control/");
-    let read = || ControlFilesOperation::new(&run, bucket.clone(), folder.clone());
-    let absent = drive(read(), &context).await;
-    assert_eq!(absent, Ok(BTreeMap::new()));
-    store_control(&context, &run, ("usage", "exit_code 1\n")).await;
-    std::fs::remove_dir_all(dir.path()).expect("removes the stored bytes");
-    let unread = drive(read(), &context).await;
-    assert!(unread.is_err(), "{unread:?}");
+    for name in ["exit", "manifest", "usage"] {
+        let dir = tempfile::tempdir().expect("a folder");
+        let context = aruna_runner::testing::with_blob(&runs.fixture.context, dir.path()).await;
+        let read = || ControlFilesOperation::new(&run, bucket.clone(), folder.clone());
+        store_control(&context, &run, (name, "1\n")).await;
+        let there = drive(read(), &context).await.expect("the control files");
+        assert!(there.contains_key(name), "{name}");
+        std::fs::remove_dir_all(dir.path()).expect("removes the stored bytes");
+        let unread = drive(read(), &context).await;
+        assert!(unread.is_err(), "{name}: {unread:?}");
+    }
 }
 
 // A task with secrets gives back its usage file, and nothing fails where the wrapper wrote none:
