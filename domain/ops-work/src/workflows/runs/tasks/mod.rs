@@ -251,7 +251,7 @@ impl Operation for RunTaskOperation {
             TaskStep::Manifest(parts) => {
                 result.done()?;
                 let (task, finished) = *parts;
-                if finished.exit_code == Some(0) {
+                if finished.accepted_code.is_none() {
                     return self.keep(task, finished);
                 }
                 self.change(task, TaskStep::Finished(Box::new(finished)))
@@ -1099,6 +1099,10 @@ impl RunTaskOperation {
         let exit_code = text("exit")
             .and_then(|code| code.parse().ok())
             .or(summary.exit_code);
+        // The wrapper reports 0 for another code that the task accepts, and notes that one here.
+        let accepted_code = text("usage").and_then(|usage| {
+            (usage.lines()).find_map(|line| line.strip_prefix("exit_code ")?.parse().ok())
+        });
         let tail = |name: &str, fallback: Option<&String>| {
             files
                 .get(name)
@@ -1150,6 +1154,7 @@ impl RunTaskOperation {
         let has_secrets = !self.request.secret_placeholders.is_empty();
         let finished = TaskFinished {
             exit_code,
+            accepted_code,
             error: None,
             retryable: false,
             cancelled: false,
@@ -1183,7 +1188,7 @@ impl RunTaskOperation {
             return Ok(Next::Call(IoCall::Write(manifest_writes)));
         }
         // Only a result with exit code 0 is kept; another one is never reused.
-        if exit_code == Some(0) {
+        if exit_code == Some(0) && accepted_code.is_none() {
             return self.keep(task, finished);
         }
         self.change(task, TaskStep::Finished(Box::new(finished)))

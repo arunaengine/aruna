@@ -390,6 +390,110 @@ fn reports_failed_child() {
     );
 }
 
+// The code of an accepted end reaches the coordinator from the stored control files, without the
+// other numbers beside it, and the result is not kept, as a reuse would answer with 0.
+#[tokio::test]
+async fn passes_accepted_code() {
+    use aruna_runner::driver::drive;
+
+    let runs = runs().await;
+    let dir = tempfile::tempdir().expect("a folder");
+    let context = aruna_runner::testing::with_blob(&runs.fixture.context, dir.path()).await;
+    let run = runs.started().await;
+    let (bucket, folder) = attempt_folder(&run, "run-7-1").expect("an output bucket");
+    let folder = format!("{folder}control/");
+    let usage = "vmem 4096\nmemory_peak 2048\nexit_code 1\n";
+    for (name, text) in [
+        ("exit", "0\n"),
+        ("manifest", "file out.txt\n"),
+        ("usage", usage),
+    ] {
+        let target = Target {
+            bucket: bucket.clone(),
+            key: format!("{folder}{name}"),
+            version: None,
+            owned: true,
+            node: None,
+        };
+        let write = WriteObjectOperation::new(
+            (run.clone(), run.node_id),
+            NodeRouting::default(),
+            target,
+            WriteBody::Bytes(text.into()),
+        );
+        let answer = drive(write, &context).await.expect("an answer");
+        assert!(
+            matches!(answer, HostRpcResult::UploadAck { .. }),
+            "{answer:?}"
+        );
+    }
+    let read = ControlFilesOperation::new(&run, bucket, folder);
+    let files = drive(read, &context).await.expect("the control files");
+
+    let ran = projection(&Family::new([1; 32]), run.node_id, Vec::new());
+    let mut task = RunTaskOperation::new(run, ingress(), Box::new(start_task()));
+    let _ = task
+        .collected(ChildSummary::from_projection(&ran), files)
+        .expect("an answer");
+    let TaskStep::Finished(ref finished) = task.step else {
+        panic!("expected a result that is not kept, got {:?}", task.step);
+    };
+    assert_eq!(
+        (finished.exit_code, finished.accepted_code),
+        (Some(0), Some(1))
+    );
+    assert_eq!((finished.outputs.len(), finished.usage), (1, None));
+}
+
+// A task with secrets gives back its usage file, and nothing fails where the wrapper wrote none:
+// only a pattern may match no file. The output streams stay out.
+#[test]
+fn secrets_keep_usage() {
+    use aruna_core::compute::{OutputMatcher, has_wildcard};
+    use aruna_core::secrets::SecretName;
+    use aruna_core::structs::execution::workflow_run::{
+        WorkflowSecretBinding, WorkflowSecretScope,
+    };
+    use aruna_workflow_contract::host::SecretPlaceholder;
+
+    let mut run = sample_run();
+    let binding = WorkflowSecretBinding {
+        scope: WorkflowSecretScope::User,
+        name: SecretName::try_from("tok".to_owned()).expect("a name"),
+        field: None,
+    };
+    run.secrets.insert("TOKEN".into(), binding);
+    let mut request = start_task();
+    request.secret_placeholders.push(SecretPlaceholder {
+        name: "TOKEN".into(),
+        placeholder: "@@TOKEN@@".into(),
+        env_name: None,
+    });
+    let spec = task_spec(&run, &request, "key").expect("a child spec");
+    let taking = |name: &str| -> Vec<&str> {
+        (spec.file_outputs.iter())
+            .map(|output| output.container_path.as_str())
+            .filter(|path| {
+                let matcher = OutputMatcher::new([*path]).expect("a pattern");
+                matcher.is_match(&format!("/uwe/control/{name}"))
+            })
+            .collect()
+    };
+    let usage = taking("usage");
+    assert!(usage.len() == 1 && has_wildcard(usage[0]), "{usage:?}");
+    for name in ["stdout", "stderr"] {
+        assert!(taking(name).is_empty(), "{name}");
+    }
+    let (_, folder) = attempt_folder(&run, &request.name).expect("an output bucket");
+    let output = (spec.file_outputs.iter())
+        .find(|output| output.container_path == usage[0])
+        .expect("the usage output");
+    assert_eq!(output.path_prefix.as_deref(), Some("/uwe/control"));
+    let key = format!("{folder}control");
+    let stored = matches!(&output.destination, OutputDestination::S3 { key: to, .. } if *to == key);
+    assert!(stored, "{:?}", output.destination);
+}
+
 /// What a task does with a refused child submission.
 #[derive(Debug, PartialEq)]
 enum Outcome {

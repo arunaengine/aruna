@@ -25,7 +25,9 @@ use ulid::Ulid;
 pub const TAIL_BYTES: u64 = 64 * 1024;
 
 /// The control files the uwe wrapper writes, read back after an attempt.
-const CONTROL_FILES: [&str; 6] = ["exit", "start", "end", "manifest", "stdout", "stderr"];
+const CONTROL_FILES: [&str; 7] = [
+    "exit", "start", "end", "manifest", "usage", "stdout", "stderr",
+];
 
 #[derive(Debug, PartialEq)]
 enum ControlStep {

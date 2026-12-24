@@ -205,6 +205,45 @@ async fn applies_step_settings() {
     assert_eq!(staged, ["/tmp/in/text.txt"]);
 }
 
+// A tool that ends with another code its task accepts keeps that code, which its outputs may read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_accepted_code() {
+    let tool = r#"cwlVersion: v1.2
+class: CommandLineTool
+baseCommand: [grep, nothing, /dev/null]
+successCodes: [0, 1]
+hints:
+  DockerRequirement:
+    dockerPull: debian:stable-slim
+inputs: []
+outputs:
+  code:
+    type: int
+    outputBinding:
+      outputEval: $(runtime.exitCode)
+"#;
+    let mut start = snakemake_start();
+    start.source = source(&[("tool.cwl", tool)]);
+    start.entrypoint = "tool.cwl".into();
+    start.language = Some(WorkflowLanguage::Cwl);
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Run, "run-code").await;
+    let mut node = MockNode::new(TaskMode::Succeed);
+    node.accepted_code = Some(1);
+    host.send(&HostToCoordinator::RunStart(start)).await;
+    let finished = drive_run(&mut host, &mut node, None).await;
+    assert!(finished.success, "the run failed: {:?}", finished.error);
+    assert_eq!(finished.final_summary_json["outputs"]["code"], 1);
+    let codes = (node.events.iter()).filter_map(|event| match event {
+        LiveWorkflowEvent::TaskChanged(change) if change.state == TaskState::Finished => {
+            Some(change.exit_code)
+        }
+        _ => None,
+    });
+    assert_eq!(codes.collect::<Vec<_>>(), [Some(1)]);
+    assert!(host.receive().await.is_none());
+    host.finished().await.expect("a clean end");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refuses_ambiguous_settings() {
     let shared = COMPOSED

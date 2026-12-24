@@ -268,6 +268,10 @@ impl CoordinatorBackend {
         if let Some(code) = finished.exit_code {
             std::fs::write(control.join(wrapper::EXIT), format!("{code}\n"))?;
         }
+        // uwe reads the code of an accepted end from here, as the wrapper reports 0 for it.
+        if let Some(code) = finished.accepted_code {
+            std::fs::write(control.join(wrapper::USAGE), format!("exit_code {code}\n"))?;
+        }
         if let (Some(started), Some(ended)) = (finished.started, finished.ended) {
             std::fs::write(control.join(wrapper::START), format!("{started}\n"))?;
             std::fs::write(control.join(wrapper::END), format!("{ended}\n"))?;

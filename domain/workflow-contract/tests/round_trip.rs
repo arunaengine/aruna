@@ -368,6 +368,7 @@ fn rpc_results() -> Vec<HostRpcResult> {
         },
         HostRpcResult::TaskFinished(Box::new(TaskFinished {
             exit_code: Some(0),
+            accepted_code: Some(1),
             error: None,
             retryable: false,
             cancelled: false,

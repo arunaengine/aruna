@@ -162,6 +162,8 @@ pub enum TaskMode {
 /// The fake node: its storage, uploads, run log and tasks.
 pub struct MockNode {
     pub mode: TaskMode,
+    /// The code other than 0 that every tool ends with and its task accepts.
+    pub accepted_code: Option<i32>,
     pub files: HashMap<String, Vec<u8>>,
     uploads: HashMap<String, (String, Vec<u8>)>,
     pub log: Vec<RunLogEntry>,
@@ -183,6 +185,7 @@ impl MockNode {
     pub fn new(mode: TaskMode) -> MockNode {
         MockNode {
             mode,
+            accepted_code: None,
             files: HashMap::new(),
             uploads: HashMap::new(),
             log: Vec::new(),
@@ -428,6 +431,7 @@ impl MockNode {
         }
         TaskFinished {
             exit_code: Some(0),
+            accepted_code: self.accepted_code,
             outputs,
             stdout_tail: format!("ran {}\n", task.name).into_bytes(),
             started: Some(1_700_000_000.5),
