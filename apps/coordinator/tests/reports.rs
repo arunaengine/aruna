@@ -162,6 +162,54 @@ async fn reports_recorded_runs() {
     host.shutdown().await.expect("a clean end");
 }
 
+// A report dates a run by the times in its log, however much later it reads the log. For a log
+// from before it held times there is no time report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_keeps_times() {
+    let run = finished_run(
+        "run-timed",
+        snakemake_start(),
+        MockNode::new(TaskMode::Succeed),
+    )
+    .await;
+    let mut pages = log_pages(&run);
+    let (mut started, mut ended) = (0, 0);
+    for entry in pages.iter_mut().flat_map(|page| &mut page.entries) {
+        let record = match entry {
+            RunLogEntry::Begin { run_start_json } => run_start_json,
+            RunLogEntry::Change { change_json, .. } => change_json,
+        };
+        let time = record["time"].as_i64().expect("a time") - 3_600_000;
+        record["time"] = time.into();
+        match record["change"].as_str() {
+            None => started = time,
+            Some("ended") => ended = time,
+            Some(_) => {}
+        }
+    }
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Report, "run-timed").await;
+    let mut report = async |log_pages: &[RunLogPage]| {
+        let kind = PreflightKind::ComputeTime {
+            run_id: "run-timed".into(),
+            log_pages: log_pages.to_vec(),
+        };
+        match host.preflight(kind).await {
+            Ok(PreflightResult::ComputeTime { time_json }) => time_json,
+            other => panic!("{other:?}"),
+        }
+    };
+    let time = report(&pages).await.expect("a time report");
+    assert_eq!(
+        (&time["started"], &time["ended"]),
+        (&started.into(), &ended.into())
+    );
+    if let RunLogEntry::Begin { run_start_json } = &mut pages[0].entries[0] {
+        run_start_json["time"].take();
+    }
+    assert_eq!(report(&pages).await, None);
+    host.shutdown().await.expect("a clean end");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refuses_broken_logs() {
     let first = finished_run(

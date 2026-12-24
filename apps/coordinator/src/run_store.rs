@@ -12,11 +12,11 @@ use aruna_workflow_contract::{ContractError, HostRpcRequest, HostRpcResult};
 use run_database::{
     Attempt, Change, Comparison, DatabaseError, Delivered, EdgeRow, Event, FileRow, ImagePin, Log,
     MarkerRow, MemoryStore, Owner, RemoteFile, Reusable, Run, RunInputs, RunReader, RunStart,
-    RunStore, Source, TaskDetail, TaskRow, TimeSpent, Why,
+    RunStore, Source, TaskDetail, TaskRow, TimeSpent, Why, now,
 };
 use workflow_graph::ExecutionGraph;
 
-use crate::changes::{LoggedChange, LoggedStart, Relocation, replay_pages};
+use crate::changes::{LoggedChange, LoggedStart, Relocation, replay_pages, timed};
 use crate::protocol::RpcClient;
 
 /// Forwards each write to the host before it applies it to its own database, so that the
@@ -77,16 +77,18 @@ fn host_error(message: String) -> DatabaseError {
 impl RunStore for CoordinatorRunStore {
     fn begin(&self, run: &RunStart) -> Result<(), DatabaseError> {
         let mut sequence = self.sequence.lock().unwrap_or_else(PoisonError::into_inner);
-        let run_start_json = serde_json::to_value(LoggedStart::from(run))?;
+        let time = now();
+        let run_start_json = timed(serde_json::to_value(LoggedStart::from(run))?, time);
         self.forward(HostRpcRequest::RunLogBegin { run_start_json })?;
         *sequence = 0;
-        self.inner.begin(run)
+        self.inner.begin_at(run, time)
     }
 
     fn apply(&self, run: &str, change: Change<'_>) -> Result<(), DatabaseError> {
         let mut sequence = self.sequence.lock().unwrap_or_else(PoisonError::into_inner);
         let logged = LoggedChange::of(&change);
-        let change_json = serde_json::to_value(&logged)?;
+        let time = now();
+        let change_json = timed(serde_json::to_value(&logged)?, time);
         let seq = *sequence + 1;
         let is_event = change.event();
         self.forward(HostRpcRequest::RunLogAppend {
@@ -102,7 +104,7 @@ impl RunStore for CoordinatorRunStore {
                 reason,
             });
         }
-        self.inner.apply(run, change)
+        self.inner.apply_at(run, change, time)
     }
 
     fn reconcile(&self, owner: &Owner, reason: &str) -> Result<bool, DatabaseError> {
