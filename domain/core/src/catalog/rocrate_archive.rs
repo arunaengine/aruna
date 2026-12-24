@@ -99,7 +99,7 @@ pub fn inspect_layout(
         })
         .collect::<Vec<_>>();
     let (wrapper, metadata_index) = match (root_metadata.as_slice(), wrapper_metadata.as_slice()) {
-        ([metadata_index], []) if !eln => (None, *metadata_index),
+        ([metadata_index], _) if !eln => (None, *metadata_index),
         ([_], []) => {
             return Err("ELN archive requires a single wrapper directory".to_string());
         }
@@ -241,6 +241,19 @@ mod tests {
         .unwrap();
         assert_eq!(inspected.wrapper, None);
         assert_eq!(inspected.entries[1].path, "data/file.txt");
+    }
+
+    #[test]
+    fn layout_keeps_nested() {
+        // A crate in a first level folder is content of the crate at the root.
+        let nested = "run1/ro-crate-metadata.json";
+        let inspected =
+            inspect_layout(vec![entry(1, nested), entry(0, METADATA_PATH)], false).unwrap();
+        assert_eq!(
+            (inspected.wrapper.as_deref(), inspected.metadata_index),
+            (None, 0)
+        );
+        assert!(payload_entries(&inspected).contains_key(nested));
     }
 
     #[test]
