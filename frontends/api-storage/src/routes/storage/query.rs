@@ -126,7 +126,8 @@ pub struct InspectReport {
     /// Exact for Parquet; absent for formats that are not counted without a full read.
     pub row_count: Option<u64>,
     pub row_groups: Vec<RowGroupStats>,
-    /// Sample rows from `offset`, as JSON objects; a decimal of more than 15 digits is text.
+    /// Sample rows from `offset`, as JSON objects. A decimal is text when it has more than 15
+    /// digits, not counting zeros at the end of its fraction.
     #[schema(value_type = Vec<Object>)]
     pub rows: Vec<serde_json::Value>,
 }
@@ -398,8 +399,9 @@ pub struct SqlRequest {
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema, rmcp::schemars::JsonSchema)]
 pub struct SqlRows {
     pub columns: Vec<QueryColumn>,
-    /// The rows as JSON objects; a decimal of more than 15 digits is text. A repeated column
-    /// name has a suffix, such as `id_2`, here and in `columns`.
+    /// The rows as JSON objects. A decimal is text when it has more than 15 digits, not counting
+    /// zeros at the end of its fraction. A repeated column name has a suffix, such as `id_2`,
+    /// here and in `columns`.
     #[schema(value_type = Vec<Object>)]
     #[schemars(with = "Vec<serde_json::Map<String, serde_json::Value>>")]
     pub rows: serde_json::Value,
@@ -437,8 +439,8 @@ result key when the result is stored.
   exist.
 - Every object a table names is listed and authorized before the worker starts; the worker reads
   each again with the caller's authority. One denied or unreadable file fails the whole query.
-- The first file below a prefix names the table's columns. A CSV or TSV file whose header line
-  differs from it is refused with 400.
+- The first file below a prefix names the table's columns, for CSV and TSV the first one that is
+  not empty. A CSV or TSV file with other column names or another order is refused with 400.
 - Without `output` the answer is inline, at most `inline_max_bytes` encoded bytes (4 MiB by
   default). The node has the whole answer before it sends a header: a longer result is truncated
   (`truncated: true`, or the `x-aruna-truncated: true` header for the other formats), or refused
