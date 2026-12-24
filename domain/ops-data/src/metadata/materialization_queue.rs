@@ -15,7 +15,7 @@ use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
     DOCUMENT_IRI_KEYSPACE, DOCUMENT_JOB_KEYSPACE, DOCUMENT_LINK_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
     MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, REPOSITORY_LINK_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord,
@@ -240,6 +240,8 @@ pub struct MaterializationBatchOperation {
     /// Whether another scan may find documents.
     unread: bool,
     next_due_ms: Option<u64>,
+    /// Whether a set may have left changes for the link drain.
+    marked: bool,
     timings: MaterializationBatchTimings,
     first_error: Option<MetadataMaterializationError>,
     stage: BatchStage,
@@ -323,8 +325,7 @@ impl Operation for MaterializationBatchOperation {
                     Ok(_) => {}
                     Err(error) => warn!(%error, "Failed to arm the repository link queue"),
                 }
-                self.stage = BatchStage::Captures;
-                Ok(Next::Call(IoCall::from(schedule_capture_drain())))
+                self.arm_captures()
             }
             // The capture marks stay until the drain took the snapshots, so a missed arming
             // only waits for the next one or the restart.
@@ -369,6 +370,7 @@ impl MaterializationBatchOperation {
             scans: 0,
             unread: true,
             next_due_ms: None,
+            marked: false,
             timings: MaterializationBatchTimings::default(),
             first_error: None,
             stage: BatchStage::Scan,
@@ -455,6 +457,7 @@ impl MaterializationBatchOperation {
     }
 
     fn finished(&mut self, outcome: SetOutcome) {
+        self.marked |= outcome.marked;
         let timings = &mut self.timings;
         timings.processed = timings.processed.saturating_add(outcome.processed);
         timings.craqle_elapsed = timings
@@ -550,11 +553,19 @@ impl MaterializationBatchOperation {
     // Finished jobs may queue link pushes and Git snapshots, and both drains stop once their
     // rows are gone.
     fn timer(&mut self) -> MaterializationTurn<MetadataDrainResult> {
-        if self.timings.processed > 0 && self.link_timer {
-            self.stage = BatchStage::Timer;
-            return Ok(Next::Call(IoCall::from(schedule_drain(Duration::ZERO))));
+        if self.timings.processed == 0 || !self.link_timer {
+            return self.summary();
         }
-        self.summary()
+        if !self.marked {
+            return self.arm_captures();
+        }
+        self.stage = BatchStage::Timer;
+        Ok(Next::Call(IoCall::from(schedule_drain(Duration::ZERO))))
+    }
+
+    fn arm_captures(&mut self) -> MaterializationTurn<MetadataDrainResult> {
+        self.stage = BatchStage::Captures;
+        Ok(Next::Call(IoCall::from(schedule_capture_drain())))
     }
 
     fn summary(&mut self) -> MaterializationTurn<MetadataDrainResult> {
@@ -659,6 +670,14 @@ type Status = MaterializationStatusRecord;
 /// The registry rows a finish opened to more readers.
 type Opened = Vec<MetadataRegistryRecord>;
 
+/// What a finish commit leaves its caller to do.
+#[derive(Debug, Default, PartialEq)]
+struct CommitOutcome {
+    opened: Opened,
+    /// Whether it wrote changes that the link drain looks at.
+    marked: bool,
+}
+
 /// The outcome of one job attempt, resolved together in the per-batch finish
 /// transaction so a batch of failures costs one transaction, not one each.
 #[derive(Clone, Debug, PartialEq)]
@@ -718,7 +737,7 @@ fn elapsed(started_ms: u64, now_ms: u64) -> Duration {
 struct FinishPlan {
     writes: Vec<(&'static str, ByteView, ByteView)>,
     deletes: Vec<(&'static str, ByteView)>,
-    opened: Opened,
+    outcome: CommitOutcome,
 }
 
 /// The rows a finish chunk writes and deletes, judged against the statuses read before it,
@@ -765,7 +784,7 @@ fn plan_rows(
                                 ..record.clone()
                             };
                             plan.writes.extend(registry_write_entries(&record)?);
-                            plan.opened.push(record);
+                            plan.outcome.opened.push(record);
                         }
                         superseding.insert(status.document_id, status.event_id);
                         plan.writes.extend(job.iri_index_writes);
@@ -923,6 +942,8 @@ enum CommitStage {
     OldLinks(Box<StagedGraph>),
     OldReferences(Box<StagedGraph>),
     Read,
+    /// The first repository link of the node, for the documents whose status changed.
+    Links(Vec<Ulid>),
     Written,
     Deleted,
 }
@@ -951,7 +972,7 @@ struct CommitFinishOperation {
 }
 
 impl Operation for CommitFinishOperation {
-    type Output = Opened;
+    type Output = CommitOutcome;
     type Error = MetadataMaterializationError;
 
     fn transaction(&self) -> TransactionMode {
@@ -962,7 +983,7 @@ impl Operation for CommitFinishOperation {
         self.now_ms = now_ms;
     }
 
-    fn first(&mut self) -> MaterializationTurn<Opened> {
+    fn first(&mut self) -> MaterializationTurn<CommitOutcome> {
         if self.staged.is_empty() {
             return self.read();
         }
@@ -975,7 +996,7 @@ impl Operation for CommitFinishOperation {
         Ok(Next::Call(IoCall::from(Effect::Metadata(stage))))
     }
 
-    fn next(&mut self, result: IoResult) -> MaterializationTurn<Opened> {
+    fn next(&mut self, result: IoResult) -> MaterializationTurn<CommitOutcome> {
         match std::mem::replace(&mut self.stage, CommitStage::Read) {
             CommitStage::Staged => self.graphs_staged(result),
             CommitStage::Versions(mut graph) => {
@@ -1004,13 +1025,23 @@ impl Operation for CommitFinishOperation {
                 }
             }
             CommitStage::Read => self.plan(result.values()?),
+            CommitStage::Links(changed) => {
+                let (links, _) = result.page()?;
+                if !links.is_empty() {
+                    let changes = changed.into_iter();
+                    let changes = changes.map(|id| link_change_entry(id, self.now_ms));
+                    self.plan.writes.extend(changes);
+                    self.plan.outcome.marked = true;
+                }
+                self.write()
+            }
             CommitStage::Written => {
                 result.done()?;
                 self.delete()
             }
             CommitStage::Deleted => {
                 result.done()?;
-                Ok(Next::Done(std::mem::take(&mut self.plan.opened)))
+                self.done()
             }
         }
     }
@@ -1042,7 +1073,7 @@ impl CommitFinishOperation {
 
     /// Takes the answers to the graphs and to the questions for their references. A refused graph
     /// left nothing behind, so its job fails in this commit.
-    fn graphs_staged(&mut self, result: IoResult) -> MaterializationTurn<Opened> {
+    fn graphs_staged(&mut self, result: IoResult) -> MaterializationTurn<CommitOutcome> {
         let answers = match result.event()? {
             Event::Metadata(MetadataEvent::GraphsStaged { answers, .. }) => answers,
             Event::Metadata(MetadataEvent::Error { graph_iri, error }) => {
@@ -1073,7 +1104,7 @@ impl CommitFinishOperation {
     }
 
     /// Makes the rows of the staged graphs, one document after another.
-    fn link(&mut self) -> MaterializationTurn<Opened> {
+    fn link(&mut self) -> MaterializationTurn<CommitOutcome> {
         while let Some(mut graph) = self.graphs.pop_front() {
             if names_versions(&graph.links) {
                 let links = std::mem::take(&mut graph.links);
@@ -1095,7 +1126,7 @@ impl CommitFinishOperation {
         &mut self,
         graph: Box<StagedGraph>,
         after: Option<Key>,
-    ) -> MaterializationTurn<Opened> {
+    ) -> MaterializationTurn<CommitOutcome> {
         let space = (DOCUMENT_LINK_KEYSPACE, MATERIALIZATION_PAGE_SIZE);
         let page = posting_page(space, &graph, after);
         self.stage = CommitStage::OldLinks(graph);
@@ -1106,18 +1137,18 @@ impl CommitFinishOperation {
         &mut self,
         graph: Box<StagedGraph>,
         after: Option<Key>,
-    ) -> MaterializationTurn<Opened> {
+    ) -> MaterializationTurn<CommitOutcome> {
         let page = posting_page((DOCUMENT_IRI_KEYSPACE, LIST_PAGE), &graph, after);
         self.stage = CommitStage::OldReferences(graph);
         Ok(Next::Call(page))
     }
 
-    fn store_graph(&mut self, graph: StagedGraph) -> MaterializationTurn<Opened> {
+    fn store_graph(&mut self, graph: StagedGraph) -> MaterializationTurn<CommitOutcome> {
         self.finished.push(graph.stored(self.now_ms)?);
         self.link()
     }
 
-    fn read(&mut self) -> MaterializationTurn<Opened> {
+    fn read(&mut self) -> MaterializationTurn<CommitOutcome> {
         self.stage = CommitStage::Read;
         for finished in &self.finished {
             let document_id = finished_document_id(finished);
@@ -1156,7 +1187,7 @@ impl CommitFinishOperation {
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
-    fn plan(&mut self, values: Vec<Option<Value>>) -> MaterializationTurn<Opened> {
+    fn plan(&mut self, values: Vec<Option<Value>>) -> MaterializationTurn<CommitOutcome> {
         let mut values = values.into_iter();
         let mut deleted = Vec::new();
         for (document_id, value) in self.created.iter().zip(values.by_ref()) {
@@ -1192,15 +1223,23 @@ impl CommitFinishOperation {
         }
         let finished = std::mem::take(&mut self.finished);
         let counted = (self.now_ms, sequences);
-        let (mut plan, changed) = plan_rows(finished, &snapshot, &records, &parked, counted)?;
-        // Linked repositories learn of the change in the same commit as the new status.
-        let changes = changed.into_iter();
-        (plan.writes).extend(changes.map(|id| link_change_entry(id, self.now_ms)));
+        let (plan, changed) = plan_rows(finished, &snapshot, &records, &parked, counted)?;
         self.plan = plan;
-        self.write()
+        if changed.is_empty() {
+            return self.write();
+        }
+        // Linked repositories learn of the change in the same commit as the new status. The read is
+        // a part of it, so a first link stored meanwhile makes the commit run again.
+        self.stage = CommitStage::Links(changed);
+        Ok(Next::Call(IoCall::Page {
+            space: REPOSITORY_LINK_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after: None,
+            limit: 1,
+        }))
     }
 
-    fn write(&mut self) -> MaterializationTurn<Opened> {
+    fn write(&mut self) -> MaterializationTurn<CommitOutcome> {
         let writes = std::mem::take(&mut self.plan.writes);
         if writes.is_empty() {
             return self.delete();
@@ -1209,13 +1248,17 @@ impl CommitFinishOperation {
         Ok(Next::Call(IoCall::Write(writes)))
     }
 
-    fn delete(&mut self) -> MaterializationTurn<Opened> {
+    fn delete(&mut self) -> MaterializationTurn<CommitOutcome> {
         let deletes = std::mem::take(&mut self.plan.deletes);
         if deletes.is_empty() {
-            return Ok(Next::Done(std::mem::take(&mut self.plan.opened)));
+            return self.done();
         }
         self.stage = CommitStage::Deleted;
         Ok(Next::Call(IoCall::Delete(deletes)))
+    }
+
+    fn done(&mut self) -> MaterializationTurn<CommitOutcome> {
+        Ok(Next::Done(std::mem::take(&mut self.plan.outcome)))
     }
 }
 

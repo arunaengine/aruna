@@ -6,12 +6,14 @@ use super::*;
 use crate::metadata::revision_read::RawViewOperation;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    DOCUMENT_IRI_KEYSPACE, EVENT_LOG_KEYSPACE, IRI_INDEX_KEYSPACE,
+    DOCUMENT_IRI_KEYSPACE, EVENT_LOG_KEYSPACE, IRI_INDEX_KEYSPACE, LINK_CHANGE_KEYSPACE,
     MATERIALIZATION_CAPTURE_KEYSPACE, RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
     MetadataBatchSource, MetadataRequestDurability, deterministic_materialization_actor,
 };
+use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
+use aruna_core::repository::link::{link_change_document, link_key};
 use aruna_core::storage_entries::{
     create_event_entry, create_event_key, document_event_key, materialization_job_key,
     raw_revision_key,
@@ -23,6 +25,8 @@ use aruna_core::testing::batch_payload;
 use aruna_runner::driver::{DriverContext, drive, drive_retry};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
+use aruna_storage::storage::worker::FjallStorage;
+use craqle::commonstorage::DatabaseKind;
 use std::collections::BTreeSet;
 use std::thread;
 
@@ -1657,6 +1661,81 @@ async fn finish_keeps_newer() {
         vec![newer_event_id],
         "the newer job survives the older completion"
     );
+}
+
+/// A finished job of each document from 1 to `count`, which gives it a new status.
+fn stored_graphs(count: u64) -> Vec<FinishedMaterializationJob> {
+    let finished = (1..=count).map(|number| {
+        let (document_id, event_id) = (Ulid::from_parts(number, 1), Ulid::from_parts(1, 1));
+        let event = create_event(document_id, event_id, "linked");
+        let job = MetadataMaterializationRecord::new(&event, 1);
+        let job_key = materialization_job_key(&job).to_vec();
+        let sidecar = document_job_key(document_id, event_id).to_vec();
+        let mut done = CompletedMaterializationJob::without_rows(job_key, sidecar, None);
+        done.status = Some(materialization_success_status(&job, &event, None, 5));
+        FinishedMaterializationJob::Completed(done)
+    });
+    finished.collect()
+}
+
+/// A stored repository link of `document_id`; the finish only asks whether there is one.
+fn link_row(document_id: Ulid) -> (&'static str, ByteView, ByteView) {
+    let key = link_key(document_id, Ulid::from_parts(8, 8));
+    (
+        REPOSITORY_LINK_KEYSPACE,
+        key.into(),
+        b"link".to_vec().into(),
+    )
+}
+
+/// The documents with a change for the link drain.
+async fn marked_documents(storage: &StorageHandle) -> Vec<Ulid> {
+    let rows = scan_prefix(storage, LINK_CHANGE_KEYSPACE, b"").await;
+    let documents = rows.iter().filter_map(|(key, _)| link_change_document(key));
+    let documents: BTreeSet<Ulid> = documents.collect();
+    documents.into_iter().collect()
+}
+
+// The first link of a node, stored while a finish without marks is on its way, makes that finish
+// lose its commit. It runs again and leaves the mark, so no change is missed.
+#[tokio::test]
+async fn first_link_conflicts() {
+    for kind in DatabaseKind::DURABLE.iter().copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, policy) = (dir.path().to_str().unwrap(), FjallPersistPolicy::default());
+        let storage = FjallStorage::open_database(kind, path, policy, CACHE_BYTES, SLOW_CALL);
+        let storage = storage.unwrap();
+        let document_id = Ulid::from_parts(1, 1);
+        let racing = vec![link_row(document_id)];
+        let lost = finish_racing(&storage, stored_graphs(1), racing).await;
+        let conflict = lost.is_err_and(|error| CommitFinishOperation::is_conflict(&error));
+        assert!(conflict, "{kind}: a finish passed over a new link");
+        assert!(marked_documents(&storage).await.is_empty());
+
+        let context = aruna_runner::testing::test_context(storage.clone());
+        finish_chunk(&context, stored_graphs(1)).await.unwrap();
+        assert_eq!(marked_documents(&storage).await, [document_id], "{kind}");
+    }
+}
+
+// With any link on the node every document of a set gets its mark, also one without a link of its
+// own. Without a link none does.
+#[tokio::test]
+async fn links_mark_all() {
+    for linked in [false, true] {
+        let storage = MemoryStorage::open();
+        if linked {
+            write_entries(&storage, vec![link_row(Ulid::from_parts(77, 1))]).await;
+        }
+        let context = aruna_runner::testing::test_context(storage.clone());
+        finish_chunk(&context, stored_graphs(5)).await.unwrap();
+        let all: Vec<Ulid> = (1..=5).map(|number| Ulid::from_parts(number, 1)).collect();
+        let expected = if linked { all.clone() } else { Vec::new() };
+        assert_eq!(marked_documents(&storage).await, expected);
+        for document_id in all {
+            assert!(stored_status(&storage, document_id).await.is_some());
+        }
+    }
 }
 
 #[tokio::test]
