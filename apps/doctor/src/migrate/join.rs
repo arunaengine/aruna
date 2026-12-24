@@ -1,0 +1,273 @@
+//! Tells in plain words what the joined documents of a realm change for each of its nodes.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use super::admin_events::{OpenCause, OpenChange};
+use super::export::NodeStates;
+use aruna_core::admin_documents::{AdminDocumentTarget, AdminRoleDefinition};
+use aruna_core::document::DocumentTarget;
+use aruna_core::id::NodeId;
+use aruna_core::placement::{target_placement_ref, try_resolve_holders};
+use aruna_core::reducer::AdminDocumentState;
+use aruna_core::reducer::paths::{
+    DISPLAY_NAME_PATH, GROUP_OWNER_PATH, parse_config_node, parse_group_assignment,
+    parse_group_role, parse_realm_assignment, parse_realm_role,
+};
+use aruna_core::reducer::revocation::revoked_token_entry;
+use aruna_core::state_event::sync_target;
+use aruna_core::storage_entries::reducer_state_key;
+use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::types::RoleId;
+use commonstorage::backup::BackupError;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{Display, Formatter};
+use ulid::Ulid;
+
+/// What the realm has to agree to before its decision counts.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Differences {
+    /// Rights that will count everywhere, although a node had refused them.
+    pub(super) refused: Vec<String>,
+    pub(super) others: Vec<String>,
+    /// Changes that did not reach every node and that the result does not hold either.
+    pub(super) lost: Vec<String>,
+    /// What the decision adds, such as a missing definition of a role.
+    pub(super) added: Vec<String>,
+}
+
+impl Differences {
+    pub(super) fn is_empty(&self) -> bool {
+        let lists = [&self.refused, &self.others, &self.lost, &self.added];
+        lists.iter().all(|list| list.is_empty())
+    }
+
+    /// Compares one joined document with what each node holds of it.
+    pub(super) fn compare(
+        &mut self,
+        joined: &AdminDocumentState,
+        nodes: &[NodeStates],
+        config: &RealmConfigDocument,
+    ) -> Result<(), BackupError> {
+        let target = sync_target(&joined.target);
+        let document = document_name(joined);
+        let key = reducer_state_key(&joined.target);
+        let values = joined.live_values();
+        let mut refused: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
+        let mut changed: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
+        let (mut missing, mut revoked) = (Vec::new(), Vec::new());
+        for node in nodes {
+            let held = (node.states.iter()).find(|state| reducer_state_key(&state.target) == key);
+            let Some(held) = held.filter(|held| !held.unwritten()) else {
+                if holds(config, &target, node.node_id)? {
+                    missing.push(node.node_id);
+                }
+                continue;
+            };
+            let refusals = joined.refused_paths(held);
+            let refusals: Vec<_> = refusals
+                .into_iter()
+                .filter(|path| gives_right(path))
+                .collect();
+            for path in &refusals {
+                refused.entry(path.clone()).or_default().push(node.node_id);
+            }
+            let own = held.live_values();
+            let paths: BTreeSet<&String> = values.keys().chain(own.keys()).collect();
+            let differs = |path: &&String| {
+                let value = |values: &BTreeMap<String, Option<String>>| {
+                    values.get(*path).cloned().flatten()
+                };
+                value(&values) != value(&own) && !refusals.contains(path)
+            };
+            let (tokens, paths): (Vec<_>, Vec<_>) = (paths.into_iter().filter(differs))
+                .partition(|path| revoked_token_entry(path).is_some());
+            let tokens = tokens
+                .iter()
+                .filter(|path| values.contains_key(**path))
+                .count();
+            if tokens > 0 {
+                revoked.push(format!("{} gets {tokens} revoked tokens", node.node_id));
+            }
+            for path in paths {
+                changed.entry(path.clone()).or_default().push(node.node_id);
+            }
+        }
+        if !missing.is_empty() {
+            let nodes = listed(&missing);
+            self.others
+                .push(format!("{document} is not on {nodes}, which gets it"));
+        }
+        self.others.extend(revoked);
+        for (path, nodes) in refused {
+            let right = value_name(joined, &path);
+            let nodes = listed(&nodes);
+            self.refused.push(format!(
+                "{document}: {right}. {nodes} had refused this until now"
+            ));
+        }
+        for (path, nodes) in changed {
+            let name = value_name(joined, &path);
+            let stays = match values.get(&path).is_some_and(Option::is_some) {
+                true => "counts for all",
+                false => "goes for all",
+            };
+            let nodes = listed(&nodes);
+            self.others.push(format!(
+                "{document}: {name} {stays}. {nodes} had it otherwise"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Looks for each change that did not reach every node in the document it belongs to.
+    pub(super) fn find_lost(&mut self, joined: &[AdminDocumentState], nodes: &[NodeStates]) {
+        let mut open: BTreeMap<Ulid, (&OpenChange, BTreeSet<String>)> = BTreeMap::new();
+        for change in nodes.iter().flat_map(|node| &node.open_changes) {
+            let (_, causes) = (open.entry(change.event_id)).or_insert((change, BTreeSet::new()));
+            causes.insert(cause_name(&change.cause));
+        }
+        for (event_id, (change, causes)) in open {
+            let key = reducer_state_key(&change.target);
+            let mut held = (joined.iter()).filter(|state| reducer_state_key(&state.target) == key);
+            let state = held.next();
+            // A published bucket names no events; its publisher has the last revision itself.
+            let set = matches!(change.target, AdminDocumentTarget::Distribution { .. });
+            let applied = |state: &AdminDocumentState| state.applied_event_ids.contains(&event_id);
+            if state.is_some_and(|state| set || applied(state)) {
+                continue;
+            }
+            let passed = state
+                .is_some_and(|state| state.clock.sequence_for(change.node_id) >= change.sequence);
+            let doubt = match passed {
+                true => " It may have had no effect.",
+                false => "",
+            };
+            let document = state.map_or_else(|| target_name(&change.target), document_name);
+            let causes = Vec::from_iter(causes).join(" and ");
+            self.lost.push(format!(
+                "{document}: the change {} of user {} on {} is not in the result: {causes}.{doubt}",
+                change.kind, change.user_id, change.node_id
+            ));
+        }
+    }
+}
+
+impl Display for Differences {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let lists = [
+            (
+                "Rights that will count on all nodes, although a node had refused them:",
+                &self.refused,
+            ),
+            ("Other differences between the nodes:", &self.others),
+            ("Changes that get lost:", &self.lost),
+            ("What this decision adds:", &self.added),
+        ];
+        for (title, list) in lists {
+            if !list.is_empty() {
+                writeln!(f, "{title}")?;
+            }
+            for entry in list {
+                writeln!(f, "- {entry}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `node` keeps the document: those of the whole realm, and those of its own shards.
+pub(super) fn holds(
+    config: &RealmConfigDocument,
+    target: &DocumentTarget,
+    node: NodeId,
+) -> Result<bool, BackupError> {
+    if !target.uses_shard_topic() {
+        return Ok(true);
+    }
+    let placement = target_placement_ref(config, target, Default::default());
+    let holders = try_resolve_holders(config, &placement);
+    Ok((holders.map_err(std::io::Error::other)?).contains(&node))
+}
+
+/// The document as a person knows it.
+pub(super) fn document_name(state: &AdminDocumentState) -> String {
+    let name = match &state.target {
+        AdminDocumentTarget::Group { .. } => {
+            (state.live_values().remove(DISPLAY_NAME_PATH)).flatten()
+        }
+        AdminDocumentTarget::User { .. } => state.materialized_user_name(),
+        _ => None,
+    };
+    let target = target_name(&state.target);
+    name.map_or(target.clone(), |name| format!("{target} ({name:?})"))
+}
+
+fn target_name(target: &AdminDocumentTarget) -> String {
+    match target {
+        AdminDocumentTarget::Group { group_id } => format!("group {group_id}"),
+        AdminDocumentTarget::User { user_id } => format!("user {user_id}"),
+        AdminDocumentTarget::Realm { .. } => "the roles of the realm".to_string(),
+        AdminDocumentTarget::RealmConfig { .. } => "the settings of the realm".to_string(),
+        AdminDocumentTarget::Distribution { set_id, .. } => format!("published bucket {set_id}"),
+    }
+}
+
+/// Whether the value under `path` decides over what somebody may do.
+fn gives_right(path: &str) -> bool {
+    let role = |path| parse_group_role(path).or_else(|| parse_realm_role(path));
+    let user = |path| parse_group_assignment(path).or_else(|| parse_realm_assignment(path));
+    role(path).is_some()
+        || user(path).is_some()
+        || path == GROUP_OWNER_PATH
+        || parse_config_node(path).is_some()
+}
+
+/// What stands under `path`, without values that could be secret.
+fn value_name(state: &AdminDocumentState, path: &str) -> String {
+    let role = |role_id: RoleId| {
+        let of_group = matches!(state.target, AdminDocumentTarget::Group { .. });
+        let parse = if of_group {
+            parse_group_role
+        } else {
+            parse_realm_role
+        };
+        let mut values = state.live_values().into_iter();
+        let value = values.find_map(|(path, value)| (parse(&path)? == role_id).then_some(value?));
+        let definition =
+            value.and_then(|value| serde_json::from_str::<AdminRoleDefinition>(&value).ok());
+        let name = definition.map_or(String::new(), |role| format!(" ({:?})", role.name));
+        match state.administrator_role(role_id, None) {
+            true => format!("the administrator role {role_id}{name}"),
+            false => format!("the role {role_id}{name}"),
+        }
+    };
+    if let Some((role_id, user_id)) =
+        parse_group_assignment(path).or_else(|| parse_realm_assignment(path))
+    {
+        return format!("user {user_id} in {}", role(role_id));
+    }
+    if let Some(role_id) = parse_group_role(path).or_else(|| parse_realm_role(path)) {
+        return role(role_id);
+    }
+    match parse_config_node(path) {
+        Some(node_id) => format!("node {node_id} in the realm"),
+        None => format!("the value `{path}`"),
+    }
+}
+
+fn cause_name(cause: &OpenCause) -> String {
+    match cause {
+        OpenCause::Unsent => "no other node is known to have it".to_string(),
+        OpenCause::Unapplied => "a node got it and never applied it".to_string(),
+        OpenCause::Refused { reason, .. } => format!("a node refused it ({reason})"),
+        OpenCause::Waiting => "a node waits for the one that published it".to_string(),
+    }
+}
+
+fn listed(nodes: &[NodeId]) -> String {
+    let nodes: Vec<_> = nodes.iter().map(NodeId::to_string).collect();
+    match nodes.len() {
+        1 => format!("node {}", nodes[0]),
+        _ => format!("nodes {}", nodes.join(", ")),
+    }
+}

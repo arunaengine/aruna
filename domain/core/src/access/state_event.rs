@@ -77,19 +77,7 @@ impl StateEvent {
 
     /// The document whose topic carries the event; distribution sets use that of the config.
     pub fn sync_target(&self) -> DocumentTarget {
-        match self.state.target {
-            AdminDocumentTarget::Group { group_id } => {
-                DocumentTarget::GroupAuthorization { group_id }
-            }
-            AdminDocumentTarget::Realm { realm_id } => {
-                DocumentTarget::RealmAuthorization { realm_id }
-            }
-            AdminDocumentTarget::User { user_id } => DocumentTarget::User { user_id },
-            AdminDocumentTarget::RealmConfig { realm_id }
-            | AdminDocumentTarget::Distribution { realm_id, .. } => {
-                DocumentTarget::RealmConfig { realm_id }
-            }
-        }
+        sync_target(&self.state.target)
     }
 
     /// What the state says at `now_ms`, or why it is not a whole document of this realm.
@@ -131,6 +119,19 @@ impl StateEvent {
             _ => return Err(StateEventError::OtherRealm),
         };
         whole.map_err(StateEventError::Incomplete)
+    }
+}
+
+/// The document whose topic carries the changes of `target`.
+pub fn sync_target(target: &AdminDocumentTarget) -> DocumentTarget {
+    match *target {
+        AdminDocumentTarget::Group { group_id } => DocumentTarget::GroupAuthorization { group_id },
+        AdminDocumentTarget::Realm { realm_id } => DocumentTarget::RealmAuthorization { realm_id },
+        AdminDocumentTarget::User { user_id } => DocumentTarget::User { user_id },
+        AdminDocumentTarget::RealmConfig { realm_id }
+        | AdminDocumentTarget::Distribution { realm_id, .. } => {
+            DocumentTarget::RealmConfig { realm_id }
+        }
     }
 }
 

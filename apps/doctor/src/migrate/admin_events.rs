@@ -81,7 +81,7 @@ impl OldAdminEvent {
         }
         // A node takes in its own changes one after the other, also those without an effect. This
         // does not hold for changes of others, where the clock can hide a refused one.
-        Ok(state.clock.sequence_for(&self.origin_node_id) >= self.origin_seq)
+        Ok(state.clock.sequence_for(self.origin_node_id) >= self.origin_seq)
     }
 
     pub(super) fn open(&self, cause: OpenCause) -> OpenChange {

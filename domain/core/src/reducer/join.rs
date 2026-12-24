@@ -5,13 +5,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::paths::{USER_ALIAS_PREFIX, USER_NAME_PATH, user_attribute_path, user_subject_path};
+use super::paths::{
+    USER_ALIAS_PREFIX, USER_NAME_PATH, group_role_path, realm_role_path, role_definition_value,
+    user_attribute_path, user_subject_path,
+};
 use super::placement::is_report;
 use super::revocation::revoked_token_entry;
 use super::rights::REPLACED_PREFIX;
 use super::snapshot::VIEW_PATH;
 use super::{AdminAttributeVersion, AdminDocumentState};
-use crate::admin_documents::{AdminDocumentDot, AdminDocumentTarget};
+use crate::admin_documents::{AdminDocumentDot, AdminDocumentTarget, AdminRoleDefinition};
+use crate::id::NodeId;
+use crate::id_mint::NewEvent;
+use crate::structs::identity::auth::Role;
 
 /// The versions of one path that nothing replaced yet.
 type Live = BTreeMap<AdminDocumentDot, Option<String>>;
@@ -48,6 +54,74 @@ impl AdminDocumentState {
             index.compact(&mut joined);
         }
         Some(joined)
+    }
+
+    /// The live values, by their paths. A path without one was removed or is contradicted.
+    pub fn live_values(&self) -> BTreeMap<String, Option<String>> {
+        let paths = self
+            .held_paths()
+            .filter(|path| !path.starts_with(REPLACED_PREFIX));
+        let value = |path: String| {
+            let version = self.version_for_path(&path);
+            let value = version.and_then(|version| version.value.clone());
+            (path, value)
+        };
+        paths.map(value).collect()
+    }
+
+    /// The paths of values here that rest on an event which `other` took in without applying it.
+    pub fn refused_paths(&self, other: &Self) -> BTreeSet<String> {
+        let refused = |dot: &AdminDocumentDot| {
+            other.clock.observes(dot) && !other.applied_event_ids.contains(&dot.event_id)
+        };
+        let paths = self
+            .held_paths()
+            .filter(|path| !path.starts_with(REPLACED_PREFIX));
+        paths
+            .filter(|path| {
+                let live = self.live(path);
+                live.iter()
+                    .any(|(dot, value)| value.is_some() && refused(dot))
+            })
+            .collect()
+    }
+
+    /// Gives a role that this state knows only by its id the definition of `role`. Answers whether
+    /// it lacked one.
+    pub fn define_role(&mut self, role: &Role) -> bool {
+        let path = match self.target {
+            AdminDocumentTarget::Realm { .. } => realm_role_path(&role.role_id),
+            _ => group_role_path(&role.role_id),
+        };
+        let bare = role.role_id.to_string();
+        let version = self.user_subject_ids.get_mut(&path);
+        let Some(version) = version.filter(|version| version.value.as_ref() == Some(&bare)) else {
+            return false;
+        };
+        version.value = Some(role_definition_value(&AdminRoleDefinition::from(role)));
+        true
+    }
+
+    /// Ends the contradiction about one setting with the latest of its values, as a change of
+    /// `node_id` that saw them all. Answers the setting, or `None` when nothing contradicts.
+    pub fn settle(&mut self, node_id: NodeId, event: NewEvent) -> Option<&'static str> {
+        let path = self.undecided()?;
+        let origin_seq = self.clock.next_number(&node_id, event.series)?;
+        let values = self.conflicts.remove(path)?.values.into_iter();
+        let latest = values.max_by_key(|value| value.dot.event_id)?;
+        let dot = AdminDocumentDot {
+            event_id: event.id,
+            origin_node_id: node_id,
+            origin_seq,
+        };
+        self.clock.advance(node_id, origin_seq);
+        self.applied_event_ids.insert(event.id);
+        let version = AdminAttributeVersion {
+            value: latest.value,
+            dot,
+        };
+        self.set_version(path, version);
+        Some(path)
     }
 
     fn join_path(&mut self, path: &str, states: &[Self]) {
