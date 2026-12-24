@@ -475,7 +475,8 @@ async fn second_steps(mounts: &Mounts) -> TestResult<()> {
             saving.await
         };
         let (second_save, first_save) = tokio::join!(second_save, first_save);
-        (second_save?, first_save??);
+        second_save?;
+        first_save??;
         let listed = mounts.s3.list_object_versions().bucket(BUCKET);
         let listed = listed.prefix("shared.txt").send().await?;
         assert_eq!(listed.versions().len(), versions);
