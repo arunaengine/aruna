@@ -481,11 +481,12 @@ pub(super) async fn head_object(
         if let MemberRead::Remote { body, .. } = read.await? {
             return Ok(forward::reads::forwarded_head(&body));
         }
-        // A member that asks this copy goes on to the coordinator after a miss.
+        // A member that wants the coordinator's answer goes on to it after a miss here.
         let binding = bucket_info
             .as_ref()
             .and_then(|info| info.distribution.as_ref());
-        if req.extensions.get::<DelegatedRequest>().is_some()
+        let delegated = req.extensions.get::<DelegatedRequest>();
+        if delegated.is_some_and(|asked| !asked.copy_read)
             && let Some(binding) = binding
             && let Ok(Some(_)) = drive(read_coordinator(binding, &key), &adapter.state).await
         {

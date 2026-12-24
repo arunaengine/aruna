@@ -1817,16 +1817,21 @@ async fn record_answers_head() {
 #[tokio::test]
 async fn record_misses_delegated() {
     let (members, version) = record_member(DataStrategy::Stream).await;
-    let mut head = version_head(&members, 3, &version).await;
-    head.extensions.insert(DelegatedRequest {
-        issuer: members.nodes[0].node_id(),
-        nonce: [6; 16],
-        payload: Payload::Framed { checksum: None },
-        copy_read: false,
-        share: None,
-    });
-    let error = members.nodes[3].service.head_object(head).await;
-    assert_eq!(*error.unwrap_err().code(), s3s::S3ErrorCode::NoSuchVersion);
+    // The coordinator is asked first, so a read of just this copy gets what the record says.
+    for copy_read in [false, true] {
+        let mut head = version_head(&members, 3, &version).await;
+        head.extensions.insert(DelegatedRequest {
+            issuer: members.nodes[0].node_id(),
+            nonce: [6; 16],
+            payload: Payload::Framed { checksum: None },
+            copy_read,
+            share: None,
+        });
+        let answer = members.nodes[3].service.head_object(head).await;
+        let missed = answer.map_err(|error| error.code().clone()).err();
+        let expected = (!copy_read).then_some(s3s::S3ErrorCode::NoSuchVersion);
+        assert_eq!(missed, expected, "copy read {copy_read}");
+    }
 }
 
 /// Copies one version of `q/src` on node 3 to `key`.
