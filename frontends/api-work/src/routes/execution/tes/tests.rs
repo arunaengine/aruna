@@ -279,6 +279,7 @@ fn maps_submit_errors() {
             StatusCode::CONFLICT,
         ),
         (
+    use aruna_core::structs::identity::group_delete::GroupWriteError;
             SubmitJobError::QuotaDenied(QuotaDenied {
                 scope: QuotaScope::Group,
                 dimension: QuotaDimension::CpuCores,
@@ -329,10 +330,26 @@ fn maps_submit_errors() {
         "s3://data/a.txt: input object not found".to_string(),
     ));
     assert_eq!(invalid.message, "s3://data/a.txt: input object not found");
+        (
+            SubmitJobError::TableBucket("lake".to_string()),
+            StatusCode::CONFLICT,
+        ),
+        (SubmitJobError::RunsOff, StatusCode::FORBIDDEN),
+        (
+            SubmitJobError::GroupWrite(GroupWriteError::Frozen),
+            StatusCode::CONFLICT,
+        ),
+        (
+            SubmitJobError::GroupWrite(GroupWriteError::Deleted),
+            StatusCode::CONFLICT,
+        ),
 
     // The 503 body carries the fixed reason, never a holder identity.
     let unavailable = TesError::from_submit(SubmitJobError::PlacementUnavailable(
         "node 7 idle".to_string(),
+    let frozen = SubmitJobError::GroupWrite(GroupWriteError::Frozen);
+    let native = ServerError::from(crate::jobs::JobRequestError::from_submit(frozen));
+    assert_eq!(native.status_code(), StatusCode::CONFLICT);
     ));
     assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(unavailable.message, "job_placement_unavailable");

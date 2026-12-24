@@ -23,6 +23,7 @@ use aruna_core::structs::execution::job::key_wait::KeyWait;
 use aruna_core::structs::execution::job::local::{JobRecord, WorkspaceMode};
 use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities, Permission};
 use aruna_core::structs::identity::features::{Feature, Resolved};
+use aruna_core::structs::identity::group_delete::GroupWriteError;
 use aruna_core::structs::storage::blob::{
     bucket_permission_path, group_permission_path, object_permission_path,
 };
@@ -156,7 +157,10 @@ impl JobRequestError {
             | SubmitJobError::InputDenied(_)
             | SubmitJobError::OutputDenied(_) => Self::Forbidden,
             SubmitJobError::RunsOff => Self::Forbidden,
-            error @ SubmitJobError::TableBucket(_) => Self::Conflict(error.to_string()),
+            error @ (SubmitJobError::TableBucket(_)
+            | SubmitJobError::GroupWrite(
+                GroupWriteError::Frozen | GroupWriteError::Deleted,
+            )) => Self::Conflict(error.to_string()),
             other => Self::InternalError(other.to_string()),
         }
     }
