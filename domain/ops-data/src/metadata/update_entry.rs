@@ -1,5 +1,5 @@
-//! Runs a metadata document update under this node's per-document hold, after its revision
-//! and Profile checks, and keeps the registry cache in step.
+//! Runs a metadata document update under this node's per-document hold, once the graph here holds
+//! what the update changes, and keeps the registry cache in step.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -13,15 +13,16 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::{
     MaterializationState, MaterializationStatusRecord, MetadataEffect, MetadataError,
-    MetadataEvent, MetadataEventPayload, MetadataEventRecord,
+    MetadataEvent, MetadataEventPayload, MetadataEventRecord, deterministic_materialization_actor,
 };
 use aruna_core::operation::{HoldScope, Operation};
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
-    document_job_prefix, event_log_prefix, materialization_status_key,
+    document_job_prefix, event_log_prefix, materialization_status_key, pending_projection_target,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::Key;
+use std::time::Duration;
 use ulid::Ulid;
 
 use crate::metadata::deletion_guard::metadata_call;
@@ -34,16 +35,65 @@ use aruna_core::metadata::api::UpdateDocumentMutation;
 
 /// Pending projection markers read per page while looking for an unapplied event.
 const MARKER_PAGE: usize = 100;
+/// How often a change waits for the graph here, 2.5 s in all, before its caller has to retry.
+const GRAPH_WAITS: u32 = 8;
+const FIRST_WAIT: Duration = Duration::from_millis(10);
 
 type BaseTurn = Result<Next<()>, UpdateDocumentError>;
 
 type EntryTurn = Result<Next<MetadataRegistryRecord>, UpdateDocumentError>;
 
-/// A metadata document update from its entry. It holds this node's writes to the document, so
-/// its actor's dots stay in order, checks a revision-checked base and the Profile verdict, and
-/// caches the updated row unless the registry cache changed meanwhile.
+/// A metadata document update from its entry. A change is planned on the graph here, so it waits
+/// until that holds every revision this node knows: it could not take back what is missing there.
 #[derive(Debug, PartialEq)]
 pub struct UpdateEntryOperation {
+    operation: UpdateDocumentOperation,
+    local_node: Option<NodeId>,
+    waits: u32,
+}
+
+impl Operation for UpdateEntryOperation {
+    type Output = MetadataRegistryRecord;
+    type Error = UpdateDocumentError;
+
+    fn first(&mut self) -> EntryTurn {
+        // The wait is outside of the hold, which the work on the graph may need too.
+        let update = HeldUpdateOperation::new(self.operation.fresh_copy(), self.local_node);
+        Ok(Next::Call(IoCall::child(update)))
+    }
+
+    fn next(&mut self, result: IoResult) -> EntryTurn {
+        if let IoResult::Woke = result {
+            return self.first();
+        }
+        let updated = result.child::<MetadataRegistryRecord, UpdateDocumentError>()?;
+        // A caller that names its base retries on its own.
+        let waits = self.operation.config.expected_revision.is_none() && self.waits < GRAPH_WAITS;
+        if waits && matches!(updated, Err(UpdateDocumentError::GraphPending { .. })) {
+            let wait = FIRST_WAIT * 2u32.pow(self.waits);
+            self.waits += 1;
+            return Ok(Next::Call(IoCall::Delay(wait)));
+        }
+        updated.map(Next::Done)
+    }
+}
+
+impl UpdateEntryOperation {
+    /// `local_node` is this node on the network, which a Profile fetch needs.
+    pub fn new(operation: UpdateDocumentOperation, local_node: Option<NodeId>) -> Self {
+        Self {
+            operation,
+            local_node,
+            waits: 0,
+        }
+    }
+}
+
+/// One try of an update. It holds this node's writes to the document, so its actor's dots stay in
+/// order, checks its base and the Profile verdict, and caches the updated row unless the registry
+/// cache changed meanwhile.
+#[derive(Debug, PartialEq)]
+struct HeldUpdateOperation {
     operation: Option<UpdateDocumentOperation>,
     local_node: Option<NodeId>,
     stage: EntryStage,
@@ -60,7 +110,7 @@ enum EntryStage {
     Cache,
 }
 
-impl Operation for UpdateEntryOperation {
+impl Operation for HeldUpdateOperation {
     type Output = MetadataRegistryRecord;
     type Error = UpdateDocumentError;
 
@@ -70,14 +120,15 @@ impl Operation for UpdateEntryOperation {
     }
 
     fn first(&mut self) -> EntryTurn {
-        let operation = self.update()?;
-        let ready = (operation.config.expected_revision)
-            .filter(|_| plans_on_graph(&operation.config.mutation))
-            .map(|expected| ReadyBaseOperation::new(operation.config.document_id, expected));
-        match ready {
-            Some(ready) => Ok(Next::Call(IoCall::child(ready))),
-            None => self.validate(),
+        let config = &self.update()?.config;
+        if !plans_on_graph(&config.mutation) {
+            return self.validate();
         }
+        let ready = match config.expected_revision {
+            Some(expected) => ReadyBaseOperation::new(config.document_id, expected),
+            None => ReadyBaseOperation::known(config.document_id),
+        };
+        Ok(Next::Call(IoCall::child(ready)))
     }
 
     fn next(&mut self, result: IoResult) -> EntryTurn {
@@ -102,9 +153,8 @@ impl Operation for UpdateEntryOperation {
     }
 }
 
-impl UpdateEntryOperation {
-    /// `local_node` is this node on the network, which a Profile fetch needs.
-    pub fn new(operation: UpdateDocumentOperation, local_node: Option<NodeId>) -> Self {
+impl HeldUpdateOperation {
+    fn new(operation: UpdateDocumentOperation, local_node: Option<NodeId>) -> Self {
         Self {
             operation: Some(operation),
             local_node,
@@ -197,13 +247,14 @@ impl UpdateEntryOperation {
     }
 }
 
-/// Refuses a revision-checked change this holder cannot plan yet: a base other than its newest
-/// event conflicts; one its graph has not applied (status short of it, event not handed on, job
-/// queued) is retryable. The transactional revision check still runs later.
+/// Refuses a change this holder cannot plan yet: a named base other than its newest event
+/// conflicts; one its graph has not applied (status short of it, event not handed on, job queued)
+/// is retryable. The transactional revision check still runs later.
 #[derive(Debug, PartialEq)]
 pub struct ReadyBaseOperation {
     document_id: Ulid,
-    expected: Ulid,
+    /// The base the change names; without one every event this node knows is its base.
+    expected: Option<Ulid>,
     stage: BaseStage,
 }
 
@@ -215,10 +266,10 @@ enum BaseStage {
     Status,
     /// Paging the pending projection markers, after the given key.
     Markers,
-    /// Reading the logged event of one marker; the rest of the page waits.
-    Marker(Vec<Key>, Option<Key>),
-    /// Asking the graph whether one marker's batch is applied.
-    Dot(Vec<Key>, Option<Key>),
+    /// Reading the logged event of one marker, which it names; the rest of the page waits.
+    Marker(Ulid, Vec<Key>, Option<Key>),
+    /// Asking the graph whether one marker's event is applied.
+    Dot(Ulid, Vec<Key>, Option<Key>),
     /// Looking for a queued materialization job.
     Jobs,
 }
@@ -228,6 +279,9 @@ impl Operation for ReadyBaseOperation {
     type Error = UpdateDocumentError;
 
     fn first(&mut self) -> BaseTurn {
+        if self.expected.is_none() {
+            return self.markers(None);
+        }
         Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(
             StorageEffect::Last {
                 key_space: EVENT_LOG_KEYSPACE,
@@ -242,13 +296,15 @@ impl Operation for ReadyBaseOperation {
             BaseStage::Newest => self.newest_read(result),
             BaseStage::Status => self.status_read(result),
             BaseStage::Markers => self.markers_read(result),
-            BaseStage::Marker(keys, next) => self.marker_read(result, keys, next),
-            BaseStage::Dot(keys, next) => self.dot_read(result, keys, next),
+            BaseStage::Marker(event_id, keys, next) => {
+                self.marker_read(result, event_id, (keys, next))
+            }
+            BaseStage::Dot(event_id, keys, next) => self.dot_read(result, event_id, (keys, next)),
             BaseStage::Jobs => {
                 let (queued, _) = result.page()?;
-                match queued.is_empty() {
-                    true => Ok(Next::Done(())),
-                    false => Err(self.pending()),
+                match queued.first() {
+                    Some((key, _)) => Err(self.pending(named_event(key))),
+                    None => Ok(Next::Done(())),
                 }
             }
         }
@@ -259,14 +315,24 @@ impl ReadyBaseOperation {
     pub fn new(document_id: Ulid, expected: Ulid) -> Self {
         Self {
             document_id,
-            expected,
+            expected: Some(expected),
             stage: BaseStage::Newest,
         }
     }
 
-    fn pending(&self) -> UpdateDocumentError {
+    /// The check for a change that names no base.
+    fn known(document_id: Ulid) -> Self {
+        Self {
+            document_id,
+            expected: None,
+            stage: BaseStage::Markers,
+        }
+    }
+
+    /// The graph has not applied `event_id` of the base yet.
+    fn pending(&self, event_id: Ulid) -> UpdateDocumentError {
         UpdateDocumentError::GraphPending {
-            expected: self.expected,
+            expected: self.expected.unwrap_or(event_id),
         }
     }
 
@@ -275,11 +341,8 @@ impl ReadyBaseOperation {
         let current = (rows.first())
             .and_then(|(key, _)| <[u8; 16]>::try_from(key.get(16..32)?).ok())
             .map_or(Ulid::nil(), Ulid::from_bytes);
-        if current != self.expected {
-            return Err(UpdateDocumentError::RevisionConflict {
-                expected: self.expected,
-                current,
-            });
+        if let Some(expected) = self.expected.filter(|expected| *expected != current) {
+            return Err(UpdateDocumentError::RevisionConflict { expected, current });
         }
         self.stage = BaseStage::Status;
         let key = materialization_status_key(self.document_id);
@@ -290,11 +353,12 @@ impl ReadyBaseOperation {
         let status = result
             .value()?
             .and_then(|bytes| postcard::from_bytes::<MaterializationStatusRecord>(&bytes).ok());
+        let expected = self.expected.unwrap_or(Ulid::nil());
         let applied = status.is_some_and(|status| {
-            status.state == MaterializationState::Materialized && status.event_id >= self.expected
+            status.state == MaterializationState::Materialized && status.event_id >= expected
         });
         if !applied {
-            return Err(self.pending());
+            return Err(self.pending(expected));
         }
         self.markers(None)
     }
@@ -325,39 +389,43 @@ impl ReadyBaseOperation {
             };
         }
         let key = keys.remove(0);
-        self.stage = BaseStage::Marker(keys, next);
+        self.stage = BaseStage::Marker(named_event(&key), keys, next);
         Ok(Next::Call(read_row(EVENT_LOG_KEYSPACE, key)))
     }
 
-    /// A marker of an applied batch is only a deferred lifecycle mint; any other one is a
-    /// received change the graph has not applied.
-    fn marker_read(&mut self, result: IoResult, keys: Vec<Key>, next: Option<Key>) -> BaseTurn {
+    /// A marker of an applied event is only a deferred lifecycle mint; any other one is a change
+    /// the graph has not applied.
+    fn marker_read(&mut self, result: IoResult, event_id: Ulid, rest: MarkerRest) -> BaseTurn {
         let event = result
             .value()?
             .and_then(|bytes| postcard::from_bytes::<MetadataEventRecord>(&bytes).ok());
-        let Some(MetadataEventPayload::ApplyBatch { batch, .. }) = event.map(|event| event.payload)
-        else {
-            return Err(self.pending());
+        let Some(event) = event else {
+            return Err(self.pending(event_id));
         };
-        self.stage = BaseStage::Dot(keys, next);
+        let (actor, counter) = match &event.payload {
+            MetadataEventPayload::ApplyBatch { batch, .. } => (batch.actor, batch.counter),
+            _ if event.is_create() => (deterministic_materialization_actor(event_id), 1),
+            _ => return Err(self.pending(event_id)),
+        };
+        self.stage = BaseStage::Dot(event_id, rest.0, rest.1);
         let contains = MetadataEffect::ContainsDot {
-            graph_iri: batch.graph_iri.clone(),
-            actor: batch.actor,
-            counter: batch.counter,
+            graph_iri: event.record.graph_iri,
+            actor,
+            counter,
         };
         Ok(Next::Call(metadata_call(contains)))
     }
 
-    fn dot_read(&mut self, result: IoResult, keys: Vec<Key>, next: Option<Key>) -> BaseTurn {
+    fn dot_read(&mut self, result: IoResult, event_id: Ulid, rest: MarkerRest) -> BaseTurn {
         match result.event()? {
             Event::Metadata(MetadataEvent::ContainsDotResult { contains: true, .. })
             // A node without the graph store has nothing to wait for.
             | Event::Metadata(MetadataEvent::Error {
                 error: MetadataError::HandleMissing,
                 ..
-            }) => self.next_marker(keys, next),
+            }) => self.next_marker(rest.0, rest.1),
             Event::Metadata(MetadataEvent::ContainsDotResult { contains: false, .. }) => {
-                Err(self.pending())
+                Err(self.pending(event_id))
             }
             Event::Metadata(MetadataEvent::Error { error, .. }) => {
                 Err(MetadataError::Backend(error.to_string()).into())
@@ -381,8 +449,16 @@ impl ReadyBaseOperation {
     }
 }
 
-/// Whether a mutation is planned against this holder's graph, so its expected revision must be
-/// applied here first.
+/// The markers of a page behind the one in work, and where the next page starts.
+type MarkerRest = (Vec<Key>, Option<Key>);
+
+/// The event that the key of a marker or a job names behind its document.
+fn named_event(key: &Key) -> Ulid {
+    pending_projection_target(key).map_or(Ulid::nil(), |(_, event_id)| event_id)
+}
+
+/// Whether a mutation is planned against this holder's graph, so its base must be applied here
+/// first.
 fn plans_on_graph(mutation: &UpdateDocumentMutation) -> bool {
     matches!(
         mutation,
@@ -529,12 +605,59 @@ mod tests {
         );
     }
 
+    // A change without a named base needs no status, which a refused event leaves behind.
+    #[test]
+    fn known_base_checked() {
+        let mut ready = ReadyBaseOperation::known(document());
+        assert_eq!(
+            ready.first(),
+            ReadyBaseOperation::known(document()).markers(None)
+        );
+        assert_eq!(ready.next(page(Vec::new())), ready_at_markers().jobs());
+        let waiting = Ulid::from_parts(6, 6);
+        assert_eq!(
+            ready.next(page(vec![event_log_key(document(), waiting)])),
+            Err(UpdateDocumentError::GraphPending { expected: waiting })
+        );
+    }
+
+    #[test]
+    fn update_awaits_graph() {
+        let pending = || UpdateDocumentError::GraphPending {
+            expected: expected(),
+        };
+        let refused = || child(Err::<MetadataRegistryRecord, _>(pending()));
+        let removal = || UpdateDocumentMutation::RemoveDataEntity { id: "a".into() };
+        let (operation, node) = (planned(removal(), None), None);
+        let mut entry = UpdateEntryOperation::new(operation, node);
+        assert_eq!(entry.hold_scope(), None, "the queue may need the hold");
+        entry.first().unwrap();
+        for wait in 0..GRAPH_WAITS {
+            let wait = FIRST_WAIT * 2u32.pow(wait);
+            assert_eq!(entry.next(refused()), Ok(Next::Call(IoCall::Delay(wait))));
+            let again = entry.next(IoResult::Woke);
+            assert!(matches!(again, Ok(Next::Call(IoCall::Child(_)))));
+        }
+        assert_eq!(entry.next(refused()), Err(pending()));
+
+        let mut named = UpdateEntryOperation::new(planned(removal(), Some(expected())), node);
+        named.first().unwrap();
+        assert_eq!(named.next(refused()), Err(pending()));
+    }
+
     fn update(
         mutation: UpdateDocumentMutation,
         expected_revision: Option<Ulid>,
-    ) -> UpdateEntryOperation {
+    ) -> HeldUpdateOperation {
+        HeldUpdateOperation::new(planned(mutation, expected_revision), None)
+    }
+
+    fn planned(
+        mutation: UpdateDocumentMutation,
+        expected_revision: Option<Ulid>,
+    ) -> UpdateDocumentOperation {
         let realm_id = RealmId::from_bytes([1; 32]);
-        let operation = UpdateDocumentOperation::new(UpdateDocumentConfig {
+        UpdateDocumentOperation::new(UpdateDocumentConfig {
             actor: Actor {
                 node_id: iroh::SecretKey::from_bytes(&[2; 32]).public(),
                 user_id: aruna_core::user::id::UserId::local(Ulid::from_parts(1, 1), realm_id),
@@ -545,8 +668,7 @@ mod tests {
             public: false,
             mutation,
             expected_revision,
-        });
-        UpdateEntryOperation::new(operation, None)
+        })
     }
 
     fn child<T, E>(result: Result<T, E>) -> IoResult

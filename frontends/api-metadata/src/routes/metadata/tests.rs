@@ -703,6 +703,8 @@ async fn rocrate_routes_work() {
     )
     .await
     .unwrap();
+    // The next change waits for the graph of this one, which only this call builds here.
+    drain_metadata_background(test.state.as_ref()).await;
 
     let _ = add_data_entity(
         State(test.state.clone()),

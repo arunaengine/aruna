@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aruna::tasks::incoming::restore::start_task_queues;
+use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::document::DocumentTarget;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
@@ -16,8 +17,9 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MetadataEffect, MetadataEventPayload, MetadataEventRecord,
+    GraphLifecycleRecord, MetadataEffect, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
 };
+use aruna_core::operation::Operation;
 use aruna_core::placement::choose_origin_bucket;
 use aruna_core::placement::resolver::{
     PlacementResolutionContext, strategy_for_target, subject_bytes,
@@ -38,7 +40,10 @@ use aruna_ops_data::metadata::delete_document::DeleteDocumentOperation;
 use aruna_ops_data::metadata::get_document::{GetDocumentError, GetDocumentOperation};
 use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
 use aruna_ops_data::metadata::registry_cache::RegistryReadOperation;
-use aruna_ops_data::metadata::update_document::{UpdateDocumentConfig, UpdateDocumentOperation};
+use aruna_ops_data::metadata::update_document::{
+    UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,
+};
+use aruna_ops_data::metadata::update_entry::UpdateEntryOperation;
 use aruna_p2p::NetHandle;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_scheduler::TaskHandle;
@@ -303,6 +308,130 @@ async fn metadata_roundtrip_works() -> Result<(), Box<dyn std::error::Error>> {
         net_handle.shutdown().await;
     }
 
+    Ok(())
+}
+
+/// Runs an operation without its pauses.
+#[derive(Debug, PartialEq)]
+struct Unpaused<O>(O);
+
+impl<O: Operation> Operation for Unpaused<O> {
+    type Output = O::Output;
+    type Error = O::Error;
+
+    fn first(&mut self) -> Result<Next<O::Output>, O::Error> {
+        self.0.first()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<O::Output>, O::Error> {
+        match self.0.next(result)? {
+            Next::Call(IoCall::Delay(_)) => self.next(IoResult::Woke),
+            next => Ok(next),
+        }
+    }
+}
+
+/// Creates a private document and builds its graph.
+async fn built_document(
+    test: &TestContext,
+    path: &str,
+) -> Result<MetadataRegistryRecord, Box<dyn std::error::Error>> {
+    let group_id = Ulid::generate();
+    let (ids, now_ms) = (
+        &mut crate::fresh_ids(),
+        aruna_core::time::unix_timestamp_millis(),
+    );
+    let document_id =
+        mint_local_document(&test.config, &test.actor, group_id, path, ids, now_ms)?.as_ulid();
+    let create = CreateDocumentOperation::new(CreateDocumentConfig {
+        actor: test.actor.clone(),
+        group_id,
+        document_id,
+        document_path: path.to_string(),
+        public: false,
+        payload: CreateDocumentPayload::Scaffold {
+            name: "Crate 0".to_string(),
+            description: "Replaced by its tests".to_string(),
+            date_published: "2026-01-01".to_string(),
+            license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+        },
+    });
+    let created = drive(create, test.context.as_ref()).await?;
+    replay_event_log(test.context.as_ref()).await?;
+    process_materialization_batch(test.context.as_ref()).await?;
+    Ok(created.record)
+}
+
+/// Replaces the crate of `record` by one with this name.
+async fn replace_crate(
+    test: &TestContext,
+    record: &MetadataRegistryRecord,
+    (public, name): (bool, &str),
+) -> Result<MetadataRegistryRecord, UpdateDocumentError> {
+    let graph_iri = &record.graph_iri;
+    let jsonld = format!(
+        r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+            {{"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+              "conformsTo": {{"@id": "https://w3id.org/ro/crate/1.2"}},
+              "about": {{"@id": "{graph_iri}"}}}},
+            {{"@id": "{graph_iri}", "@type": "Dataset", "name": "{name}",
+              "description": "A revision", "datePublished": "2026-12-24",
+              "license": {{"@id": "https://creativecommons.org/licenses/by/4.0/"}}}}]}}"#
+    );
+    let update = UpdateDocumentOperation::new(UpdateDocumentConfig {
+        actor: test.actor.clone(),
+        group_id: record.group_id,
+        document_id: record.document_id,
+        public,
+        mutation: UpdateDocumentMutation::ReplaceRoCrate { jsonld },
+        expected_revision: None,
+    });
+    let entry = UpdateEntryOperation::new(update, Some(test.actor.node_id));
+    drive(Unpaused(entry), test.context.as_ref()).await
+}
+
+// A crate that replaces another takes back all of it, also when the graph of the other one was not
+// built yet. An export shows one name of several, so the graph itself is asked.
+#[tokio::test]
+async fn replaced_words_go() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/replaced").await?;
+    replace_crate(&test, &record, (false, "Crate 1")).await?;
+    if let Err(error) = replace_crate(&test, &record, (true, "Crate 2")).await {
+        assert!(matches!(error, UpdateDocumentError::GraphPending { .. }));
+        process_materialization_batch(context).await?;
+        replace_crate(&test, &record, (true, "Crate 2")).await?;
+    }
+    process_materialization_batch(context).await?;
+
+    let snapshot = MetadataEffect::GraphSnapshot {
+        graph_iri: record.graph_iri,
+    };
+    let snapshot = aruna_runner::testing::send_metadata_effect(context, snapshot).await;
+    let Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) = snapshot else {
+        panic!("the graph is there: {snapshot:?}");
+    };
+    let objects = snapshot.quads.iter().map(|quad| quad.object.0.as_str());
+    let names: Vec<&str> = objects.filter(|name| name.contains("Crate ")).collect();
+    assert_eq!(names, ["\"Crate 2\""]);
+    Ok(())
+}
+
+// The marker of a create stays while no holder can open its topic. Its graph is there, so it holds
+// back no change.
+#[tokio::test]
+async fn kept_marker_passes() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let record = built_document(&test, "datasets/kept-marker").await?;
+    let marker = StorageEffect::Write {
+        key_space: PENDING_PROJECTION_KEYSPACE,
+        key: pending_projection_key(record.document_id, record.last_event_id),
+        value: ByteView::from(Vec::new()),
+        txn_id: None,
+    };
+    test.context.storage_handle.send_storage_effect(marker).await;
+    replace_crate(&test, &record, (false, "Crate 1")).await?;
     Ok(())
 }
 
