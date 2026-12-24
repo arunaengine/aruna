@@ -27,6 +27,7 @@ use crate::structs::placement::compute_config::RealmComputeConfig;
 use crate::structs::storage::distribution::PublisherCutoff;
 use crate::types::RoleId;
 use crate::user::id::UserId;
+use crate::user::validation::DEACTIVATED_ATTRIBUTE;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
@@ -62,6 +63,14 @@ impl AdminDocumentState {
                 .user_subject_ids
                 .get(&path)
                 .is_some_and(|version| version.value.is_some())
+    }
+
+    /// The status of an account while changes of it contradict each other: the greatest value, so
+    /// "true" of an administrator before "plugin-install" before none.
+    pub fn contradicted_status(&self) -> Option<String> {
+        let path = user_attribute_path(DEACTIVATED_ATTRIBUTE);
+        let values = self.conflicts.get(&path)?.values.iter();
+        values.filter_map(|found| found.value.clone()).max()
     }
 
     pub fn materialized_user_attributes(&self) -> BTreeMap<String, String> {

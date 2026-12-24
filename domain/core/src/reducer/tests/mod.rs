@@ -9,6 +9,7 @@ use super::{
 use crate::admin_documents::{AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation};
 use crate::auth::REVOCATION_GRACE_SECS;
 use crate::id::NodeId;
+use crate::reducer::overlay::materialize_user_operation;
 use crate::reducer::paths::{
     CONFIG_DESCRIPTION_PATH, CONFIG_DISCOVERY_PATH, CONFIG_FEATURES_PATH, CONFIG_QUOTA_PATH,
     CONFIG_STRATEGY_PATH, DISPLAY_NAME_PATH, METADATA_REPLICATION_PATH, REALM_ID_PATH,
@@ -29,6 +30,7 @@ use crate::structs::identity::realm::{
     GroupQuotaOverride, MetadataReplicationConfig, QuotaConfig, RealmConfigDocument,
     RealmDiscoveryConfig, RealmNodeKind, UserCapOverride,
 };
+use crate::structs::identity::user::User;
 use crate::structs::placement::binding_directory::BindingError;
 use crate::structs::placement::record::{
     AffinityEffect, AffinityRule, BindingScope, DocumentClass, FIRST_GRANTABLE_HANDLE, HandleRange,
@@ -42,7 +44,7 @@ use crate::structs::placement::transition::{
 use crate::structs::storage::node_info::{CLASS_LABEL_PREFIX, KIND_LABEL_KEY};
 use crate::structured_id::PlacementHandle;
 use crate::user::id::UserId;
-use crate::user::validation::UserAttributeError;
+use crate::user::validation::{DEACTIVATED_ATTRIBUTE, STOPPED_BY_INSTALL, UserAttributeError};
 use std::collections::{BTreeMap, BTreeSet};
 use ulid::Ulid;
 
