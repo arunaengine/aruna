@@ -842,6 +842,7 @@ async fn user_operation_materializes() {
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor,
         op: AdminDocumentOperation::UserNameSet {
             name: "Alice Updated".to_string(),
@@ -898,6 +899,7 @@ async fn stale_user_recorded() {
         origin_node_id: actor.node_id,
         origin_seq: 2,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor: actor.clone(),
         op: AdminDocumentOperation::UserNameSet {
             name: "newer".to_string(),
@@ -909,6 +911,7 @@ async fn stale_user_recorded() {
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor,
         op: AdminDocumentOperation::UserNameSet {
             name: "older".to_string(),
@@ -956,6 +959,7 @@ async fn subject_add_indexes() {
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor,
         op: AdminDocumentOperation::SubjectIdAdded {
             subject_id: "subject-created".to_string(),
@@ -1034,6 +1038,7 @@ async fn subject_remove_cleans() {
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor,
         op: AdminDocumentOperation::SubjectIdRemoved {
             subject_id: "subject-removed".to_string(),
@@ -1225,6 +1230,7 @@ async fn hand_over_subject(
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor,
         op: AdminDocumentOperation::SubjectIdRemoved {
             subject_id: "subject-moved".to_string(),
@@ -1377,6 +1383,7 @@ async fn apply_with_claims(
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor,
         op,
     };

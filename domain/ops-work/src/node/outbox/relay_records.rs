@@ -326,6 +326,7 @@ mod tests {
             origin_node_id: node(),
             origin_seq: 1,
             observed: AdminDocumentClock::default(),
+            known_clocks: None,
             actor: Actor {
                 node_id: node(),
                 user_id,

@@ -364,6 +364,7 @@ impl PublishOperation {
             origin_node_id: self.config.node_id,
             origin_seq: 1,
             observed: AdminDocumentClock::default(),
+            known_clocks: None,
             actor: Actor {
                 node_id: self.config.node_id,
                 user_id,

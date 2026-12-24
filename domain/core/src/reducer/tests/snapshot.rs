@@ -74,6 +74,7 @@ fn published(
         origin_node_id: node(origin_seed),
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor: actor(node(origin_seed)),
         op: AdminDocumentOperation::DistributionPublished {
             snapshot: Box::new(signed),

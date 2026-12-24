@@ -288,6 +288,7 @@ impl World {
             origin_node_id: node_id,
             origin_seq: observed.sequence_for(&node_id) + 1,
             observed,
+            known_clocks: None,
             actor: Actor {
                 node_id,
                 user_id: match author {

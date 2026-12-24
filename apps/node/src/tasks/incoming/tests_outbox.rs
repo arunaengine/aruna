@@ -1150,6 +1150,7 @@ fn admin_outbox(
             origin_node_id: origin,
             origin_seq,
             observed: AdminDocumentClock::default(),
+            known_clocks: None,
             actor: aruna_core::structs::identity::auth::Actor {
                 node_id: node(1),
                 user_id,

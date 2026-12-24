@@ -1546,6 +1546,7 @@ fn accepts_historical_origin() {
         origin_node_id: origin.node_id,
         origin_seq: 2,
         observed: AdminDocumentClock::default().with_observed(origin.node_id, 1),
+        known_clocks: None,
         actor: origin,
         op: AdminDocumentOperation::ConfigTokenRevoked {
             token_hash: aruna_core::auth::bearer_token_hash("historical-token"),

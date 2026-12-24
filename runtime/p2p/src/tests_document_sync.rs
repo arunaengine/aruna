@@ -330,6 +330,7 @@ pub(crate) fn test_admin_event(
         origin_node_id: actor.node_id,
         origin_seq,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor: actor.clone(),
         op,
     }

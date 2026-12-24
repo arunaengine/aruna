@@ -76,6 +76,7 @@ fn user_admin_event(user_id: UserId, origin_seq: u64) -> DocumentOutboxEvent {
         origin_node_id: node(1),
         origin_seq,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor: Actor {
             node_id: node(1),
             user_id,
@@ -96,6 +97,7 @@ fn revocation_event(origin_seq: u64) -> DocumentOutboxEvent {
         origin_node_id: node(1),
         origin_seq,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor: Actor {
             node_id: node(1),
             user_id,

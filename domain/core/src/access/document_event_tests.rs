@@ -333,7 +333,7 @@ fn admin_targets_roundtrip() {
 fn signature_binds_envelope() {
     // The origin's signature covers the placement, actor and origin, so a
     // relay cannot move or rewrite the envelope it republishes.
-    use crate::admin_documents::{AdminDocumentClock, AdminDocumentEvent};
+    use crate::admin_documents::{AdminDocumentClock, AdminDocumentEvent, KnownClocks};
     use crate::structs::identity::auth::Actor;
     use crate::structs::placement::record::PlacementRef;
 
@@ -351,6 +351,7 @@ fn signature_binds_envelope() {
         origin_node_id: secret.public(),
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor: Actor {
             node_id: secret.public(),
             user_id: user_id(2),
@@ -374,6 +375,10 @@ fn signature_binds_envelope() {
     let mut tampered = event.clone();
     tampered.actor.user_id = user_id(3);
     assert!(!tampered.origin_signed(&placement, &signature));
+
+    let mut later = event.clone();
+    later.known_clocks = Some(KnownClocks::default());
+    assert!(!later.origin_signed(&placement, &signature));
 
     let mut foreign = event;
     foreign.origin_node_id = iroh::SecretKey::from_bytes(&[12; 32]).public();

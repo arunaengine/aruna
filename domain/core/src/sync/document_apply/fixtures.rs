@@ -56,6 +56,7 @@ fn admin_event(
         origin_node_id: node(),
         origin_seq: seq,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor: Actor {
             node_id: node(),
             user_id: UserId::nil(realm()),

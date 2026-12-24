@@ -1575,6 +1575,7 @@ fn distribution_rows() -> Vec<Sample> {
         observed: AdminDocumentClock {
             origins: BTreeMap::from([(node(), seq - 1)]),
         },
+        known_clocks: None,
         actor: actor(),
         op: AdminDocumentOperation::DistributionPublished {
             snapshot: Box::new(signed.clone()),

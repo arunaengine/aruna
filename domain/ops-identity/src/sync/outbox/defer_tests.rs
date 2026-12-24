@@ -39,6 +39,7 @@ fn admin_record(origin: NodeId, origin_seq: u64) -> DocumentOutboxRecord {
         origin_node_id: origin,
         origin_seq,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor: Actor {
             node_id: node(1),
             user_id,
