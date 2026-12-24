@@ -435,12 +435,8 @@ pub fn validate_group_authority(
                 "requester does not match actor or group".into(),
             ));
         }
-        if let Some(existing) = state
-            .join_requests()
-            .into_iter()
-            .find(|entry| entry.request.request_id == request.request_id)
-            && existing.request != *request
-        {
+        let existing = state.request_known(request.request_id, &event.observed);
+        if existing.is_some_and(|existing| existing != *request) {
             return Ok(AdminEventValidation::Rejected(
                 "membership request identity is immutable".into(),
             ));
@@ -462,6 +458,8 @@ pub fn validate_group_authority(
         let path = crate::join_request::decision_path(decision.request_id);
         let conflict = state.conflicts.get(&path).into_iter();
         let versions = conflict.flat_map(|conflict| conflict.values.iter().map(|value| value.dot));
+        let equal = state.equivalent_value_dots.get(&path).into_iter().flatten();
+        let versions = versions.chain(equal.copied());
         let mut versions = versions.chain(state.user_subject_ids.get(&path).map(|live| live.dot));
         if versions.any(|dot| event.observed.observes(&dot)) {
             return Ok(AdminEventValidation::Rejected(

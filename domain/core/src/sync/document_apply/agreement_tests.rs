@@ -21,6 +21,7 @@ use crate::admin_documents::{
     KnownClocks,
 };
 use crate::document::{BatchEvent, DocumentEvent};
+use crate::join_request::{JoinDecision, JoinDecisionKind, JoinRequest};
 use crate::keyspaces::{
     ADMIN_WAITING_KEYSPACE, APPLIED_OPS_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE,
     DOCUMENT_STATE_KEYSPACE,
@@ -752,6 +753,109 @@ fn twice_created_agrees() {
         world.give(node, &[last], false);
         assert_eq!(world.agreed(node), world.agreed(1), "node {node} agrees");
     }
+}
+
+/// Lets a node that names what it wants make `op`, which counts or not.
+fn claim(
+    world: &mut World,
+    (node, author): (usize, u8),
+    op: AdminDocumentOperation,
+    observed: AdminDocumentClock,
+    counts: bool,
+) -> usize {
+    let (_, known) = world.clocks(0, Subject::Group);
+    let event = world.event(node, author, Subject::Group, op, observed, known);
+    world.rules.sent.push(Sent {
+        event,
+        subject: Subject::Group,
+        author,
+        change: None,
+        verdict: Some(counts),
+    });
+    world.rules.sent.len() - 1
+}
+
+/// Gives each of two orders of the events to a node of its own, which have to agree.
+fn agree_ordered(mut world: World, orders: [Vec<usize>; 2]) {
+    let first: Vec<usize> = (0..orders[0].iter().copied().min().unwrap()).collect();
+    for (node, order) in [1, 2].into_iter().zip(orders) {
+        world.give(node, &first, false);
+        for index in order {
+            world.give(node, &[index], false);
+        }
+    }
+    assert_eq!(world.agreed(1), world.agreed(2));
+}
+
+/// The request `message` to join the group.
+fn requested(author: u8, message: &str) -> JoinRequest {
+    JoinRequest {
+        request_id: Ulid::from_parts(6, 6),
+        group_id: group(),
+        user_id: user(author),
+        message: Some(message.to_string()),
+        created_at: 1,
+    }
+}
+
+// Two nodes write the same decision about a request side by side. Who had seen one of them cannot
+// decide again, also on a node that keeps the other one as the first.
+#[test]
+fn equal_decision_stands() {
+    let mut world = World::new();
+    let start = world.state(0, Subject::Group).clock;
+    let request = AdminDocumentOperation::GroupJoinRequested {
+        request: requested(2, "please"),
+    };
+    let asked = claim(&mut world, (0, 2), request, start, true);
+    let seen = AdminDocumentClock::default()
+        .with_observed(public(0), world.rules.sent[asked].event.origin_seq);
+    let decide = |kind, role_ids| AdminDocumentOperation::GroupJoinDecided {
+        decision: JoinDecision {
+            request_id: Ulid::from_parts(6, 6),
+            user_id: user(2),
+            kind,
+            decided_by: user(0),
+            reason: None,
+            decided_at: 2,
+            role_ids,
+        },
+    };
+    // The state keeps the smaller dot of two equal values as the first one.
+    let mut nodes = [1, DISHONEST];
+    nodes.sort_by_key(|node| public(*node));
+    let [smaller, larger] = nodes;
+    let deny = || decide(JoinDecisionKind::Denied, BTreeSet::new());
+    let one = claim(&mut world, (smaller, 0), deny(), seen.clone(), true);
+    let other = claim(&mut world, (larger, 0), deny(), seen.clone(), true);
+    let approve = decide(JoinDecisionKind::Approved, [role_id(Subject::Group)].into());
+    let known = seen.with_observed(public(larger), 1);
+    let again = claim(&mut world, (larger, 0), approve, known, false);
+    let orders = [
+        vec![asked, one, other, again],
+        vec![asked, other, again, one],
+    ];
+    agree_ordered(world, orders);
+}
+
+// Two requests under one id that did not know of each other count everywhere and then stand against
+// each other, whichever came first.
+#[test]
+fn equal_request_stands() {
+    let mut world = World::new();
+    let start = world.state(0, Subject::Group).clock;
+    let ask = |author| AdminDocumentOperation::GroupJoinRequested {
+        request: requested(author, "please"),
+    };
+    let one = claim(&mut world, (1, 2), ask(2), start.clone(), true);
+    let other = claim(&mut world, (DISHONEST, 3), ask(3), start.clone(), true);
+    let known = start.with_observed(public(1), 1);
+    let changed = AdminDocumentOperation::GroupJoinRequested {
+        request: requested(2, "other"),
+    };
+    let changed = claim(&mut world, (1, 2), changed, known, false);
+    let orders = [vec![one, changed, other], vec![other, one, changed]];
+    agree_ordered(world, orders);
 }
 
 proptest! {
