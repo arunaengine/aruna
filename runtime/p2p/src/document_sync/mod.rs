@@ -17,6 +17,7 @@ use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
+use aruna_core::types::Value;
 use commonstorage::{Database, Durability, Keyspace, KeyspaceOptions};
 use parking_lot::{Mutex, RwLock};
 use tracing::warn;
@@ -76,6 +77,9 @@ pub struct DocumentSyncService {
     /// The oplog op each local publish became, so a repeated publish appends nothing.
     published: Keyspace,
     publish_locks: Arc<Vec<Mutex<()>>>,
+    /// For each topic with more than one page left, the cursor its last page began at and how far
+    /// it was read since. A cursor that stays belongs to a page with an event that waits.
+    read_ahead: Arc<Mutex<BTreeMap<::irokle::TopicId, (Value, ::irokle::ActorClock)>>>,
     delivery: Arc<undelivered::DeliveryWatch>,
     persist_policy: FjallPersistPolicy,
     pub(crate) storage: Arc<dyn StoragePort>,
@@ -196,6 +200,7 @@ impl DocumentSyncService {
             fanout_cursors,
             published,
             publish_locks: Arc::new((0..PUBLISH_LOCKS).map(|_| Mutex::new(())).collect()),
+            read_ahead: Arc::default(),
             delivery: Arc::default(),
             persist_policy,
             storage,
