@@ -12,7 +12,7 @@ use super::paths::{
     CONFIG_NODE_PREFIX, GROUP_OWNER_PATH, JOB_FAMILY_PATH, config_node_path, decode_node_kind,
     event_observes_dot, group_role_path, group_user_path, parse_group_assignment, parse_group_role,
     parse_realm_assignment, parse_realm_role, realm_role_path, realm_user_path,
-    role_definition_value,
+    role_definition_value, user_attribute_path,
 };
 use super::placement::PLACEMENT_STRATEGY_PREFIX;
 use super::{AdminAttributeVersion, AdminDocumentState};
@@ -105,6 +105,18 @@ impl AdminDocumentState {
     ) -> Option<JoinRequest> {
         let request = self.value_known(&request_path(request_id), Some(known))??;
         serde_json::from_str(&request).ok()
+    }
+
+    /// The values of the account attribute `key` that an author whose clock was `known` had seen side
+    /// by side, an absent one for its removal; `None` when this state never recorded it.
+    pub fn attribute_known(
+        &self,
+        key: &str,
+        known: &AdminDocumentClock,
+    ) -> Option<BTreeSet<Option<String>>> {
+        let versions = self.versions(&user_attribute_path(key));
+        let seen = (versions.iter()).filter(|version| version.counts(Some(known)));
+        (!versions.is_empty()).then(|| seen.map(|version| version.value.clone()).collect())
     }
 
     /// The value of `path` as the author of `event` had seen it, with their own events before.
@@ -357,7 +369,7 @@ impl AdminDocumentState {
             replaced_by: Vec::new(),
         };
         let mut versions = Vec::new();
-        if let Some(current) = self.user_subject_ids.get(path) {
+        if let Some(current) = self.version_for_path(path) {
             versions.push(live(&current.value, &current.dot));
             let equal = self.equivalent_value_dots.get(path).into_iter().flatten();
             versions.extend(equal.map(|dot| live(&current.value, dot)));

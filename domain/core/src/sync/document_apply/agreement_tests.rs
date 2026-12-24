@@ -21,6 +21,7 @@ use crate::admin_documents::{
     KnownClocks,
 };
 use crate::document::{BatchEvent, DocumentEvent};
+use crate::join_request::{JoinDecision, JoinDecisionKind, JoinRequest};
 use crate::keyspaces::{
     ADMIN_WAITING_KEYSPACE, APPLIED_OPS_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE,
     DOCUMENT_STATE_KEYSPACE,
@@ -36,7 +37,7 @@ use crate::structs::identity::realm::{
 };
 use crate::structs::identity::user::User;
 use crate::user::id::UserId;
-use crate::user::validation::SERVICE_GROUP_ATTRIBUTE;
+use crate::user::validation::{DEACTIVATED_ATTRIBUTE, INSTALL_ATTRIBUTE, SERVICE_GROUP_ATTRIBUTE};
 
 /// The first nodes are honest, the last one is not.
 const HONEST: usize = NODES - 1;
@@ -733,6 +734,172 @@ fn stopped_state_releases() {
     world.nodes.push((node, BTreeSet::new()));
     let state = world.state(world.nodes.len() - 1, Subject::Group);
     assert_eq!(state.materialized_group_name().as_deref(), Some("group 7"));
+}
+
+/// Gives node 1 everything but the account, and the first two users the group.
+fn without_account() -> World {
+    let mut world = World::new();
+    world.make(0, 0, Change::Role(Subject::Group, 1, true));
+    let known = (0..world.rules.sent.len())
+        .filter(|index| world.rules.sent[*index].subject != Subject::Account);
+    world.give(1, &known.collect::<Vec<_>>(), false);
+    world
+}
+
+/// Lets a user who administers only the group change its account on a node, which takes that in.
+fn manage(world: &mut World, node: usize, op: AdminDocumentOperation) -> usize {
+    let (own, known) = world.clocks(node, Subject::Account);
+    let event = world.event(node, 1, Subject::Account, op, own, known);
+    world.send(event, Subject::Account, 1, None);
+    let index = world.rules.sent.len() - 1;
+    world.give(node, &[index], false);
+    index
+}
+
+// Two nodes create one service account before they hear of each other. Both creations count
+// everywhere, and so does what each of them does with the account before and after.
+#[test]
+fn twice_created_agrees() {
+    let set = |key: &str, value: String| AdminDocumentOperation::UserAttributeSet {
+        key: key.to_string(),
+        value,
+    };
+    let off = |since: u64| set(DEACTIVATED_ATTRIBUTE, since.to_string());
+    let on = || AdminDocumentOperation::UserAttributeRemoved {
+        key: DEACTIVATED_ATTRIBUTE.to_string(),
+    };
+    let mut world = without_account();
+    let marker = || set(INSTALL_ATTRIBUTE, "install".to_string());
+    let create = set(SERVICE_GROUP_ATTRIBUTE, group().to_string());
+    let second = [create, marker(), off(5), on()];
+    let second = second.map(|op| manage(&mut world, 1, op));
+    let first = [marker(), off(7)].map(|op| manage(&mut world, 0, op));
+    world.give(0, &second, false);
+    let missing = |world: &World, node: usize| -> Vec<usize> {
+        let all = 0..world.rules.sent.len();
+        all.filter(|index| !world.nodes[node].1.contains(index))
+            .collect()
+    };
+    let rest = missing(&world, 1);
+    assert!(rest.ends_with(&first));
+    world.give(1, &rest, false);
+    // A third node hears of the second creation first.
+    let mut late = missing(&world, 2);
+    let account = |index: &usize| world.rules.sent[*index].subject == Subject::Account;
+    late.sort_by_key(|index| account(index) && !second.contains(index));
+    world.give(2, &late, false);
+    for node in [1, 2] {
+        assert_eq!(world.agreed(node), world.agreed(0), "node {node} agrees");
+    }
+    assert_eq!(world.agreed(0).account.service_group(), Some(group()));
+    let last = manage(&mut world, 1, on());
+    for node in [0, 2] {
+        world.give(node, &[last], false);
+        assert_eq!(world.agreed(node), world.agreed(1), "node {node} agrees");
+    }
+}
+
+/// Lets a node that names what it wants make `op`, which counts or not.
+fn claim(
+    world: &mut World,
+    (node, author): (usize, u8),
+    op: AdminDocumentOperation,
+    observed: AdminDocumentClock,
+    counts: bool,
+) -> usize {
+    let (_, known) = world.clocks(0, Subject::Group);
+    let event = world.event(node, author, Subject::Group, op, observed, known);
+    world.rules.sent.push(Sent {
+        event,
+        subject: Subject::Group,
+        author,
+        change: None,
+        verdict: Some(counts),
+    });
+    world.rules.sent.len() - 1
+}
+
+/// Gives each of two orders of the events to a node of its own, which have to agree.
+fn agree_ordered(mut world: World, orders: [Vec<usize>; 2]) {
+    let first: Vec<usize> = (0..orders[0].iter().copied().min().unwrap()).collect();
+    for (node, order) in [1, 2].into_iter().zip(orders) {
+        world.give(node, &first, false);
+        for index in order {
+            world.give(node, &[index], false);
+        }
+    }
+    assert_eq!(world.agreed(1), world.agreed(2));
+}
+
+/// The request `message` to join the group.
+fn requested(author: u8, message: &str) -> JoinRequest {
+    JoinRequest {
+        request_id: Ulid::from_parts(6, 6),
+        group_id: group(),
+        user_id: user(author),
+        message: Some(message.to_string()),
+        created_at: 1,
+    }
+}
+
+// Two nodes write the same decision about a request side by side. Who had seen one of them cannot
+// decide again, also on a node that keeps the other one as the first.
+#[test]
+fn equal_decision_stands() {
+    let mut world = World::new();
+    let start = world.state(0, Subject::Group).clock;
+    let request = AdminDocumentOperation::GroupJoinRequested {
+        request: requested(2, "please"),
+    };
+    let asked = claim(&mut world, (0, 2), request, start, true);
+    let seen = AdminDocumentClock::default()
+        .with_observed(public(0), world.rules.sent[asked].event.origin_seq);
+    let decide = |kind, role_ids| AdminDocumentOperation::GroupJoinDecided {
+        decision: JoinDecision {
+            request_id: Ulid::from_parts(6, 6),
+            user_id: user(2),
+            kind,
+            decided_by: user(0),
+            reason: None,
+            decided_at: 2,
+            role_ids,
+        },
+    };
+    // The state keeps the smaller dot of two equal values as the first one.
+    let mut nodes = [1, DISHONEST];
+    nodes.sort_by_key(|node| public(*node));
+    let [smaller, larger] = nodes;
+    let deny = || decide(JoinDecisionKind::Denied, BTreeSet::new());
+    let one = claim(&mut world, (smaller, 0), deny(), seen.clone(), true);
+    let other = claim(&mut world, (larger, 0), deny(), seen.clone(), true);
+    let approve = decide(JoinDecisionKind::Approved, [role_id(Subject::Group)].into());
+    let known = seen.with_observed(public(larger), 1);
+    let again = claim(&mut world, (larger, 0), approve, known, false);
+    let orders = [
+        vec![asked, one, other, again],
+        vec![asked, other, again, one],
+    ];
+    agree_ordered(world, orders);
+}
+
+// Two requests under one id that did not know of each other count everywhere and then stand against
+// each other, whichever came first.
+#[test]
+fn equal_request_stands() {
+    let mut world = World::new();
+    let start = world.state(0, Subject::Group).clock;
+    let ask = |author| AdminDocumentOperation::GroupJoinRequested {
+        request: requested(author, "please"),
+    };
+    let one = claim(&mut world, (1, 2), ask(2), start.clone(), true);
+    let other = claim(&mut world, (DISHONEST, 3), ask(3), start.clone(), true);
+    let known = start.with_observed(public(1), 1);
+    let changed = AdminDocumentOperation::GroupJoinRequested {
+        request: requested(2, "other"),
+    };
+    let changed = claim(&mut world, (1, 2), changed, known, false);
+    let orders = [vec![one, changed, other], vec![other, one, changed]];
+    agree_ordered(world, orders);
 }
 
 proptest! {
