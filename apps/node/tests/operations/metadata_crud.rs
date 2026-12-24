@@ -9,6 +9,8 @@ use std::time::Duration;
 use aruna::tasks::incoming::restore::start_task_queues;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::document::DocumentTarget;
+use aruna_core::document_apply::PlacementOutcome;
+use aruna_core::document_apply::registry::RegistryUpsertPlan;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
@@ -22,10 +24,11 @@ use aruna_core::metadata::{
     MetadataQueryResults,
 };
 use aruna_core::operation::Operation;
-use aruna_core::placement::choose_origin_bucket;
 use aruna_core::placement::resolver::{
     PlacementResolutionContext, strategy_for_target, subject_bytes,
 };
+use aruna_core::placement::{choose_origin_bucket, resolve_shard_holders};
+use aruna_core::row_plan::PlanOperation;
 use aruna_core::storage_entries::{
     create_event_entry, create_projection_entries, event_log_prefix, graph_lifecycle_entry,
     metadata_document_key, metadata_registry_key, pending_projection_key, registry_write_entries,
@@ -33,7 +36,7 @@ use aruna_core::storage_entries::{
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
-use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::structs::placement::record::{NodePlacementEntry, PlacementRef};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::StructuredId;
 use aruna_ops_data::metadata::create_document::{
@@ -44,6 +47,7 @@ use aruna_ops_data::metadata::get_document::{GetDocumentError, GetDocumentOperat
 use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
 use aruna_ops_data::metadata::local_query::LocalQueryOperation;
 use aruna_ops_data::metadata::registry_cache::RegistryReadOperation;
+use aruna_ops_data::metadata::text_search::LocalSearchOperation;
 use aruna_ops_data::metadata::update_document::{
     UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,
 };
@@ -516,6 +520,57 @@ async fn closed_crate_hidden() -> Result<(), Box<dyn std::error::Error>> {
         names.is_empty(),
         "read after the document closed: {names:?}"
     );
+    Ok(())
+}
+
+// A node that handed a document over gets its entry, but no longer its changes. Once somebody opens
+// the document, a query and a search there show the older text to nobody new.
+#[tokio::test]
+async fn handed_over_hidden() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/handed-over").await?;
+    seed_group(&test, record.group_id).await?;
+    let holder = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
+    let mut config = test.config.clone();
+    config.ensure_node(holder, RealmNodeKind::Server);
+    config.placement_map.push(NodePlacementEntry {
+        node_id: test.actor.node_id,
+        location: String::new(),
+        weight: 1,
+        full: true,
+        draining: false,
+        labels: BTreeMap::new(),
+    });
+    assert_eq!(resolve_shard_holders(&config, &record.placement), [holder]);
+    let row = (
+        REALM_CONFIG_KEYSPACE,
+        ByteView::from(*test.actor.realm_id.as_bytes()),
+        ByteView::from(config.to_bytes(&test.actor)?),
+    );
+    aruna_runner::testing::write_entries(&context.storage_handle, vec![row]).await;
+
+    let graph_iri = record.graph_iri.clone();
+    let opened = MetadataRegistryRecord {
+        public: true,
+        updated_at_ms: record.updated_at_ms + 1,
+        last_event_id: record.last_event_id.increment().expect("a later id"),
+        ..record
+    };
+    let received = RegistryUpsertPlan {
+        primary_bytes: postcard::to_allocvec(&opened)?,
+        record: opened,
+    };
+    let applied = drive(PlanOperation::new(received), context).await?;
+    assert_eq!(applied, PlacementOutcome::Accepted(()));
+
+    let graph = context.graph_handle.as_ref().ok_or("a graph store")?;
+    assert!(graph.contains_graph(graph_iri).await?);
+    let names = open_names(&test).await?;
+    let (stranger, asked) = ((test.actor.realm_id, None), ("Crate".to_string(), 5));
+    let search = LocalSearchOperation::new(stranger, (None, None), asked, None);
+    let hits = drive(search, context).await?;
+    assert_eq!((names.len(), hits.len()), (0, 0), "{names:?}, {hits:?}");
     Ok(())
 }
 
