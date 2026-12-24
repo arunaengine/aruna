@@ -294,7 +294,8 @@ struct PublishEventsOutcome {
     /// Positions whose outbox row went with the commit of the event.
     settled: Vec<usize>,
     retry_indices: Vec<usize>,
-    retry_error: Option<String>,
+    /// The first error with the position of its document.
+    retry_error: Option<(usize, String)>,
     /// The lineage root each published event was found or appended on, by document position.
     lineages: BTreeMap<usize, [u8; 32]>,
 }

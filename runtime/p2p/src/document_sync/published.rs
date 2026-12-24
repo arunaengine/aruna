@@ -60,11 +60,14 @@ impl DocumentSyncService {
         &self,
         topics: impl Iterator<Item = ::irokle::TopicId>,
     ) -> Vec<parking_lot::MutexGuard<'_, ()>> {
-        let places: BTreeSet<usize> = topics
-            .map(|topic_id| usize::from(topic_id.as_bytes()[0]) % self.publish_locks.len())
-            .collect();
+        let places: BTreeSet<usize> = topics.map(|topic_id| self.lock_place(topic_id)).collect();
         let locks = places.into_iter().map(|place| &self.publish_locks[place]);
         locks.map(Mutex::lock).collect()
+    }
+
+    /// Which publish lock a topic takes. Topics that share one never publish side by side.
+    pub(in crate::document_sync) fn lock_place(&self, topic_id: ::irokle::TopicId) -> usize {
+        usize::from(topic_id.as_bytes()[0]) % self.publish_locks.len()
     }
 
     /// The lineage root `op` is stored on, read with its actor index entry from one snapshot;
