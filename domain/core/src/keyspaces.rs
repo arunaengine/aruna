@@ -700,7 +700,11 @@ pub const APPLET_HOSTS_KEYSPACE: &str = "applet_hosts";
 
 /// Keyspaces that earlier builds of the current layout wrote with every metadata document and that
 /// no code reads any more. A store with rows there holds documents this build would not find.
-pub const RETIRED_KEYSPACES: &[&str] = &["metadata_create_acceptance", "metadata_raw_budgets"];
+pub const RETIRED_KEYSPACES: &[&str] = &[
+    "metadata_create_acceptance",
+    "metadata_raw_budgets",
+    "metadata_updated_index",
+];
 
 /// Every keyspace this crate defines, so tooling reports a missing one without
 /// maintaining its own copy of the list.
