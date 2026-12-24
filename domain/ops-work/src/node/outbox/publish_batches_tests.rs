@@ -190,6 +190,22 @@ fn settled_row_counted() {
     assert_eq!(done.outcome.deleted, 1);
 }
 
+// Nobody waits on the topic, but the page read its lineage. Should another history replace it before
+// the publish, an event that has to go out again there must not come after this one.
+#[test]
+fn page_binds_lineage() {
+    let mut run = PublishBatchesOperation::new(serving(), vec![batch(b"one")]);
+    let Ok(Next::Call(IoCall::Effect(effect))) = run.first() else {
+        panic!("the batch publishes");
+    };
+    let Effect::Net(NetEffect::DocumentSync(DocumentEffect::PublishDocuments { expected, .. })) =
+        *effect
+    else {
+        panic!("expected a publish");
+    };
+    assert_eq!(expected, vec![Some(lineage(b"one"))]);
+}
+
 // A record published onto a topic its publish created has no lineage before the publish; the
 // lineage the adapter appended it on becomes its evidence, without another query.
 #[test]

@@ -222,7 +222,7 @@ impl PublishBatchesOperation {
     }
 
     /// The lineage each entry's topic must still have when it appends: that of a wait on the
-    /// topic, so a successor never lands on a replaced history.
+    /// topic, or else the one the page read, so a successor never lands on a replaced history.
     fn expected(&self, batch: &DrainSubBatch) -> Vec<Option<[u8; 32]>> {
         let waits: Vec<&SyncWait> = (self.waits.iter())
             .chain(&self.out.outcome.sync_waits)
@@ -230,7 +230,7 @@ impl PublishBatchesOperation {
         let expected = |index: usize| {
             let topic = batch.topics.get(index)?;
             let wait = waits.iter().find(|(_, on, _)| on == topic);
-            wait.map(|(.., lineage)| *lineage)
+            wait.map_or(batch.stamp(index).lineage, |(.., lineage)| Some(*lineage))
         };
         (0..batch.record_keys.len()).map(expected).collect()
     }
