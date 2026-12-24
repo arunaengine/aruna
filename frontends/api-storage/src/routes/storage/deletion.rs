@@ -1204,14 +1204,17 @@ fn open_marker(
     }
 }
 
+/// The entries of a page, whether more follow, and the key and id marker that resume it.
+type MarkedPage<T> = (Vec<T>, bool, Option<String>, Option<Ulid>);
+
 /// The first `limit` entries of a page the caller may read. The marker names the last one, or is
 /// sealed where the page ends at a key the caller may not read.
 fn readable_page<T>(
     access: &BucketAccess,
     limit: usize,
-    (mut items, truncated, key, id): (Vec<T>, bool, Option<String>, Option<Ulid>),
+    (mut items, truncated, key, id): MarkedPage<T>,
     position: impl Fn(&T) -> (&String, Ulid),
-) -> ServerResult<(Vec<T>, bool, Option<String>, Option<Ulid>)> {
+) -> ServerResult<MarkedPage<T>> {
     let readable = |key: &String| access.allows(Some(key), &Permission::READ);
     items.retain(|item| readable(position(item).0));
     if items.len() > limit {
