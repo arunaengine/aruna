@@ -236,9 +236,8 @@ fn collect_dc_elements(
     if dcmi_present {
         for element in DC_ELEMENT_ORDER {
             if let Some(value) = entity.get(format!("{DC_ELEMENTS}{element}")) {
-                for extracted in extract_values(value) {
-                    let name = linked_name(entities, element, &extracted);
-                    push_element(collected, element, name.unwrap_or(extracted));
+                for named in named_values(entities, element, value) {
+                    push_element(collected, element, named);
                 }
             }
         }
@@ -247,9 +246,8 @@ fn collect_dc_elements(
 
     for (schema_local, element) in SCHEMA_CROSSWALK {
         if let Some(value) = schema_property(entity, schema_local) {
-            for extracted in extract_values(value) {
-                let name = linked_name(entities, element, &extracted);
-                push_element(collected, element, name.unwrap_or(extracted));
+            for named in named_values(entities, element, value) {
+                push_element(collected, element, named);
             }
         }
     }
@@ -257,6 +255,21 @@ fn collect_dc_elements(
         for extracted in extract_values(value) {
             push_element(collected, "type", extracted);
         }
+    }
+}
+
+/// The values of `element`, where a reference gives the name of its entity and a text stays.
+fn named_values(entities: &HashMap<&str, &Value>, element: &str, value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => (items.iter())
+            .flat_map(|item| named_values(entities, element, item))
+            .collect(),
+        Value::Object(object) if !object.contains_key("name") && !object.contains_key("@value") => {
+            let id = object.get("@id").and_then(Value::as_str);
+            let name = id.and_then(|id| linked_name(entities, element, id));
+            name.map_or_else(|| extract_values(value), |name| vec![name])
+        }
+        _ => extract_values(value),
     }
 }
 
@@ -528,7 +541,8 @@ mod pure_tests {
         let jsonld = serde_json::json!({
             "@graph": [
                 { "@id": "./", creator: [{ "@id": "#alice" }, "Carol"] },
-                { "@id": "#alice", "name": "Alice" }
+                { "@id": "#alice", "name": "Alice" },
+                { "@id": "./Carol", "@type": "File", "name": "Interview transcript" }
             ]
         });
         let pairs = jsonld_to_dc(&jsonld.to_string(), "urn:fallback");
