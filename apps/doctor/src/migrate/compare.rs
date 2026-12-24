@@ -30,6 +30,8 @@ pub(super) const AUTHOR: &str = "author";
 pub(super) const GRAPH_STATE: &str = "graph state of ";
 /// The policy that `decide` adds where the compute page is hidden.
 pub(super) const RUNS: &str = "runs that stay on";
+/// Begins the name of the mark that a replaced save of a vault leaves, before the name of the save.
+pub(super) const REPLACED: &str = "replaced ";
 /// The time up to which a node has cleared revocations away.
 pub(super) const FLOOR: &str = "revocation floor";
 /// The kinds that the realm settles as a whole, so that no holder announces them.
@@ -51,10 +53,10 @@ const ONLY_COUNTED: &str = "Only counted, so that a change of their content stay
                             conflicts behind rights, users and settings, notifications, summaries \
                             of objects of several parts, unfinished key renewals, storages of \
                             groups, source folders, the queue of waiting jobs, links, sizes, \
-                            checkpoint marks and text jobs of documents, terms and logs of graphs, \
-                            and after the decision the marks of replaced saves of vaults. Files of \
-                            stored copies count by their size alone, unless `check` ran with \
-                            --hash-files";
+                            checkpoint marks and text jobs of documents, and terms and logs of \
+                            graphs. After the decision not even the number of marks of replaced \
+                            saves of vaults is compared. Files of stored copies count by their \
+                            size alone, unless `check` ran with --hash-files";
 
 /// What the operator has to do before the migration if the nodes still move shards.
 pub(super) const SETTLE_PLACEMENT: &str = "Keep all nodes of the old release running until GET \
@@ -263,9 +265,9 @@ impl Comparison {
             return;
         }
         let has_decided = !self.nodes[new].line.waits && DECIDED.contains(&name.kind.as_str());
-        // The realm decides over what its nodes held differently. `decide` names all of it but the
-        // replaced saves of vaults.
-        let is_decided = has_decided && differed;
+        // The realm decides over what its nodes held differently, and `decide` names it. Of a vault
+        // only replaced saves go, and each of them leaves its mark.
+        let is_decided = has_decided && differed && name.kind != "vault";
         let others = self.of_form(Form::Old);
         let mut others = others.into_iter().map(|other| &entries[other]);
         // Facts that the migration or the decision adds, unless an old node had them already.
@@ -287,12 +289,14 @@ impl Comparison {
         // The decided placement may leave an entry to other nodes, which have it.
         let present = self.of_form(Form::New);
         let holds = |node, shard| self.is_holder(node, &present, shard);
-        let has_left = present.iter().any(|holder| {
-            match entries[*holder].as_ref().map(|entry| &entry.place) {
-                Some(Place::Shard(shard)) => holds(*holder, shard) && !holds(new, shard),
-                _ => false,
-            }
-        });
+        let is_settled = SETTLED.contains(&name.kind.as_str());
+        let has_left = is_settled
+            && present.iter().any(|holder| {
+                match entries[*holder].as_ref().map(|entry| &entry.place) {
+                    Some(Place::Shard(shard)) => holds(*holder, shard) && !holds(new, shard),
+                    _ => false,
+                }
+            });
         match (&entries[old], &after) {
             (Some(_), None)
                 if has_decided && has_left || is_decided && others.any(Option::is_none) =>
@@ -308,10 +312,15 @@ impl Comparison {
             (None, Some(_)) => self.differ(name, format!("is new on {node} and in no old file")),
             (Some(old), Some(new)) => {
                 let names = ["before".to_string(), "after".to_string()];
-                let mut changes = tell_facts(&names, &[&old.facts, &new.facts]);
-                if is_decided && !changes.is_empty() {
+                let mut facts = old.facts.clone();
+                let is_marked = |fact: &str| new.own.contains_key(&format!("{REPLACED}{fact}"));
+                facts.retain(|fact, _| !has_decided || !is_marked(fact));
+                let mut changes = tell_facts(&names, &[&facts, &new.facts]);
+                if is_decided && !changes.is_empty() || facts.len() < old.facts.len() {
                     let text = format!("{name}: changed on {node} by the decision of the realm");
                     self.expected.push(text);
+                }
+                if is_decided {
                     changes.clear();
                 }
                 // The decision marks replaced saves and moves the floor, but never back.
@@ -1350,7 +1359,7 @@ mod tests {
         };
         let new = "1: new on new, which lacked what another node had";
         // Only the realm may replace what a node held, and only among its rights and settings.
-        for (kind, waits) in [("group", true), ("document", false)] {
+        for (kind, waits) in [("group", true), ("document", false), ("vault", false)] {
             let expected = [format!("{kind} {new}")];
             let differences = [
                 "2: changed on new: another content of record (before against after)",

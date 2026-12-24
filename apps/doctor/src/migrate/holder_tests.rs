@@ -9,6 +9,7 @@ use super::compare::Comparison;
 use super::decide::tests::decided_by;
 use super::export::tests::states_of;
 use super::rows::decode;
+use super::take::tests::replace_saves;
 use super::take::{TakeRequest, take_decision};
 use super::tests::OldFolder;
 use super::{MigrateRequest, migrate};
@@ -22,7 +23,7 @@ use aruna_core::admin_documents::{
 use aruna_core::document::{DocumentTarget, ShardManifestEntry};
 use aruna_core::keyspaces::{
     DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEY, NODE_STATE_KEYSPACE,
-    REALM_CONFIG_KEYSPACE, SHARD_MANIFEST_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, SHARD_MANIFEST_KEYSPACE, USER_KEY_KEYSPACE, VAULT_RETIRED_KEYSPACE,
 };
 use aruna_core::placement::transition::{TransitionRequest, plan_transition};
 use aruna_core::placement::{resolve_shard_holders, target_placement_ref};
@@ -35,6 +36,7 @@ use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::placement::transition::{ProofClaim, TransitionLimits};
 use aruna_core::user::id::UserId;
+use commonstorage::KeyspaceOptions;
 use iroh::SecretKey;
 use std::collections::BTreeSet;
 use tokio::runtime::Runtime;
@@ -239,6 +241,66 @@ fn decided_moves_agree() {
     };
     let odd: Vec<_> = found.differences.iter().filter(is_odd).collect();
     assert_eq!(odd, Vec::<&String>::new());
+}
+
+// The shard of a vault moved away from the first node, which kept an earlier save. The decision puts
+// a mark in its place. Everything else that the node has of the vault must stay.
+#[test]
+fn former_holder_marks() {
+    let runtime = Runtime::new().unwrap();
+    let folders = [1, 2, 3].map(|number| OldFolder::new(named_kind(), number));
+    let [first, ..] = replace_saves(&folders, true);
+    let rows = folders.each_ref().map(|folder| node_rows(&folder.from));
+    let keys = node_keys(&rows);
+    let [mut one, mut two, mut three] = rows.each_ref().map(Settings::of);
+    let shard = target_placement_ref(&one.config, &first.target(), Default::default());
+    for event in one.move_shard(shard, (&keys, [1, 2])) {
+        two.apply(&event);
+        three.apply(&event);
+    }
+    for (settings, folder) in [one, two, three].iter().zip(&folders) {
+        settings.store(folder);
+    }
+    let (nodes, cut) = decided_by(folders.map(|folder| {
+        assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
+        states_of(folder)
+    }));
+    for (folder, _) in &nodes {
+        let request = TakeRequest {
+            database_path: folder.to.clone(),
+            cut: cut.clone(),
+        };
+        runtime.block_on(take_decision(request)).unwrap();
+    }
+    let vault = format!("vault {}: ", first.user_id);
+    let compared = || {
+        let files = nodes
+            .iter()
+            .flat_map(|(folder, _)| [&folder.from, &folder.to]);
+        let files: Vec<_> = files.map(|folder| check_folder(folder)).collect();
+        let found = Comparison::read(&files).unwrap();
+        [found.expected, found.differences].map(|mut texts| {
+            texts.retain(|text| text.starts_with(&vault));
+            texts
+        })
+    };
+    let marked = format!("{vault}changed on new by the decision of the realm");
+    assert_eq!(compared(), [vec![marked], Vec::new()]);
+
+    let database = open_database(&nodes[0].0.to);
+    let user = first.user_id.to_storage_key();
+    for space in [VAULT_RETIRED_KEYSPACE, USER_KEY_KEYSPACE] {
+        let rows = database.keyspace(space, KeyspaceOptions::default());
+        let rows = rows.unwrap();
+        let found = rows.iter().map(|row| row.into_inner().unwrap().0);
+        let found: Vec<_> = found.filter(|key| key.starts_with(&user[..])).collect();
+        for key in found {
+            rows.remove(key).unwrap();
+        }
+    }
+    drop(database);
+    let gone = format!("{vault}is gone on new");
+    assert_eq!(compared(), [Vec::new(), vec![gone]]);
 }
 
 // Only the author of a Git history knows that its shard moved from itself to the third node, so

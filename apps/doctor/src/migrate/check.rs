@@ -5,8 +5,8 @@
 
 use super::check_form;
 use super::compare::{
-    AUTHOR, Entry, FLOOR, Finding, Form, GRAPH_STATE, KindSum, Line, NEWEST, NodeLine, Place, RUNS,
-    SETTLE_PLACEMENT, ShardSum, Weight, short,
+    AUTHOR, Entry, FLOOR, Finding, Form, GRAPH_STATE, KindSum, Line, NEWEST, NodeLine, Place,
+    REPLACED, RUNS, SETTLE_PLACEMENT, ShardSum, Weight, short,
 };
 use super::decide::{KEPT_RUNS, hides_compute};
 use super::kinds::{Kind, kind_of};
@@ -409,15 +409,17 @@ impl Check {
                     user_id,
                     revision_id,
                 });
-                let fact = match name {
-                    names::USER_KEY_KEYSPACE => "public keys",
-                    names::VAULT_RETIRED_KEYSPACE => "replaced saves",
-                    _ => "saves",
-                };
                 let held = self.entry("vault", &user_id.to_string(), place);
-                // Another holder may never have had the replaced save.
-                let is_own = name == names::VAULT_RETIRED_KEYSPACE;
-                held.add_row(fact.into(), is_own, key, value);
+                let save = format!("save {revision_id}");
+                match name {
+                    names::USER_KEY_KEYSPACE => held.count("public keys", key, value),
+                    // Another holder may never have had the replaced save.
+                    names::VAULT_RETIRED_KEYSPACE => {
+                        let mark = format!("{REPLACED}{save}").into();
+                        held.facts.push((mark, true, Fact::Number(1)));
+                    }
+                    _ => held.add_row(save.into(), false, key, value),
+                }
             }
             names::DISTRIBUTION_KEYSPACE => {
                 let id = Ulid::from_bytes(id_bytes(key)?).to_string();
@@ -761,8 +763,14 @@ impl Check {
                     }
                     _ => ("other revision", hex::encode(target.storage_key())),
                 };
+                let fact = match other {
+                    DocumentTarget::VaultRevision { revision_id, .. } => {
+                        format!("save {revision_id}").into()
+                    }
+                    _ => "revisions".into(),
+                };
                 let held = self.entry(kind, &id, place);
-                held.count("revisions", key, &encoded(&revision)?);
+                held.add_row(fact, false, key, &encoded(&revision)?);
                 return Ok(());
             }
         };
