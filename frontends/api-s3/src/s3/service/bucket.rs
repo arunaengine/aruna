@@ -135,6 +135,13 @@ impl ArunaS3Service {
             if rule.status.as_str() != ReplicationRuleStatus::ENABLED {
                 continue;
             }
+            // The source is always the whole bucket, so files the rule leaves out would be sent.
+            if names_part(rule) {
+                return Err(s3_error!(
+                    InvalidArgument,
+                    "Replication covers the whole bucket, a rule cannot name a prefix or tags"
+                ));
+            }
             let arn = ArunaArn::parse(&rule.destination.bucket)
                 .map_err(|err| s3_error!(InvalidArgument, "{}", err.to_string()))?;
             if arn.resource_type != aruna_core::structs::storage::replication::ArunaArnType::S3 {
@@ -427,4 +434,14 @@ impl ArunaS3Service {
             );
         }
     }
+}
+
+/// Whether the rule is for a part of its bucket; clients send an empty prefix for all of it.
+fn names_part(rule: &ReplicationRule) -> bool {
+    let named = |prefix: &Option<String>| prefix.as_ref().is_some_and(|prefix| !prefix.is_empty());
+    let filter = rule.filter.as_ref();
+    named(&rule.prefix)
+        || filter.is_some_and(|filter| {
+            named(&filter.prefix) || filter.tag.is_some() || filter.and.is_some()
+        })
 }
