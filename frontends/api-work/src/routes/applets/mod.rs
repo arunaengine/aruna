@@ -205,7 +205,7 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue};
 
     /// SHA-256 of `"edge-secret"`.
-    const EDGE_SECRET_SHA256: [u8; 32] = [
+    pub(super) const EDGE_SECRET_SHA256: [u8; 32] = [
         11, 134, 54, 23, 211, 15, 2, 235, 44, 200, 226, 242, 103, 135, 189, 243, 74, 25, 160, 107,
         122, 183, 44, 125, 167, 33, 133, 237, 115, 79, 206, 19,
     ];
