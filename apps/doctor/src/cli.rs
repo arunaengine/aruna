@@ -131,8 +131,7 @@ pub enum Commands {
         after_help = "The restored node numbers its changes in a new random series, so its peers \
                       take them and return the changes that the backup lacks. A storage folder \
                       copied back by hand has no new series, so its peers ignore some of its \
-                      changes. A peer can keep older usage figures and watches of the node until \
-                      they next change. Never run two copies of one node at the same time."
+                      changes. Never run two copies of one node at the same time."
     )]
     Restore {
         backup_path: String,
