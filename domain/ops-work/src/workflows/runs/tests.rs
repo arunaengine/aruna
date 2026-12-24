@@ -4401,3 +4401,63 @@ fn policy_fault_retried() {
     let refused = checked(AuthorizeError::Policy(denied));
     assert_eq!(refused, Err(CatalogError::Forbidden));
 }
+
+#[test]
+fn stats_linked_size() {
+    use super::data::{DataCall, ReadDataOperation};
+    use aruna_core::structs::execution::source_access::SourceMetadata;
+    use aruna_core::structs::storage::blob::BucketInfo;
+    use aruna_core::structs::storage::format::Compression;
+    use aruna_core::structs::storage::multipart::MultipartChecksumType;
+    use aruna_ops_data::s3::object::head::{HeadObjectError, HeadObjectResult};
+    use std::collections::HashMap;
+
+    let run = sample_run();
+    let info = BucketInfo {
+        group_id: run.group_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: run.created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Compression::Off,
+        distribution: None,
+    };
+    let ver = Ulid::from_bytes([12; 16]);
+    let head = HeadObjectResult {
+        location: None,
+        metadata: HashMap::new(),
+        source_metadata: Some(SourceMetadata {
+            content_length: 10,
+            content_type: None,
+            etag: None,
+            last_modified: None,
+            source_version: None,
+            digests: BTreeMap::new(),
+        }),
+        last_refresh: None,
+        version_created_at: None,
+        version_id: Some(ver),
+        resolved_version_id: Some(ver),
+        checksum_type: MultipartChecksumType::FullObject,
+        composite_hashes: HashMap::new(),
+        part_count: None,
+        source_policies: Vec::new(),
+        source_binding: None,
+    };
+    let call = DataCall::Stat {
+        address: "s3://results/in/linked.dat".into(),
+    };
+    let mut op = ReadDataOperation::new(run.clone(), run.node_id, call);
+    assert!(matches!(op.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let enc = op.next(child(Ok::<_, CatalogError>(info)));
+    assert!(matches!(enc, Ok(Next::Call(IoCall::Read(_)))));
+    let stat = op.next(IoResult::Values(vec![None]));
+    assert!(matches!(stat, Ok(Next::Call(IoCall::Child(_)))));
+    let done = op.next(child(Ok::<_, HeadObjectError>(head))).unwrap();
+    let Next::Done(HostRpcResult::StorageStat { entry: Some(entry) }) = done else {
+        panic!("expected StorageStat entry, got {done:?}");
+    };
+    assert_eq!(entry.size, 10);
+}

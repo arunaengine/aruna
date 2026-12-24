@@ -144,7 +144,7 @@ fn bucket_outcome(read: Result<BucketInfo, GetBucketError>) -> Result<BucketInfo
 
 /// The source's size as described here, so the bar has an end before the first byte moves.
 /// A reference answers from its cached observation.
-fn source_length(head: &HeadObjectResult) -> Option<u64> {
+pub(crate) fn source_length(head: &HeadObjectResult) -> Option<u64> {
     (head.location.as_ref())
         .map(|location| location.blob_size)
         .or_else(|| (head.source_metadata.as_ref()).map(|metadata| metadata.content_length))
