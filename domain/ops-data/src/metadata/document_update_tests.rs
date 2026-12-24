@@ -1224,6 +1224,126 @@ async fn both_openings_finish() {
     }
 }
 
+// A change that no node can build keeps its place in the order without its content. All nodes then
+// hold the same document: one that builds the changes in order, one that gets this change late, and
+// one that set it aside before it could leave out content.
+#[tokio::test]
+async fn unbuildable_change_passes() {
+    use crate::metadata::materialization_queue::RequeueParkedOperation;
+    use aruna_core::metadata::{
+        DeadLetterRecord, MaterializationState, MaterializationStatusRecord, MetadataDot,
+        MetadataMaterializationRecord, MetadataQuadOp,
+    };
+    use aruna_core::storage_entries as entries;
+    use aruna_rdf_graph::{GraphHandle, GraphOptions};
+    use aruna_runner::driver::drive;
+    use aruna_runner::testing::{read_value, send_metadata_effect, test_context, write_entries};
+    use aruna_storage::storage::memory::MemoryStorage;
+    use aruna_test_harness::metadata::{materialization_jobs_exist, process_materialization_batch};
+    use aruna_test_harness::projection::project_create_events;
+
+    let mut shared = record(&actor());
+    shared.public = true;
+    let holders = [7u8, 8].map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public());
+    shared.holder_node_ids.extend(holders);
+    sort_node_ids(&mut shared.holder_node_ids);
+    let change = |(seed, counter): (u8, u64), at_ms: u64, subject: &str, word: &str| {
+        let mut change = holder_change(&shared, seed, [at_ms, at_ms]);
+        let MetadataEventPayload::ApplyBatch { batch, .. } = &mut change.payload else {
+            panic!("a holder's change is a batch");
+        };
+        let actor = [seed; 32];
+        batch.counter = counter;
+        if counter > 1 {
+            let earlier = craqle::ActorId::from_bytes(actor);
+            batch.base_clock.advance(earlier, counter - 1);
+        }
+        batch.ops.push(MetadataQuadOp::Add {
+            subject: format!("<{subject}>"),
+            predicate: "<http://schema.org/keywords>".to_string(),
+            object: format!("\"{word}\""),
+            dot: MetadataDot { actor, counter },
+        });
+        change
+    };
+    let broken = change((7, 1), 2, "./my file.txt", "never");
+    let other = change((8, 1), 3, &shared.graph_iri, "other");
+    let later = change((7, 2), 4, &shared.graph_iri, "later");
+
+    let mut graphs = Vec::new();
+    for (arrivals, set_aside) in [
+        ([vec![&broken, &other, &later], vec![]], false),
+        ([vec![&other], vec![&broken, &later]], false),
+        ([vec![&broken], vec![&other, &later]], true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = MemoryStorage::open();
+        storage.install_metadata_indexes(directory.path());
+        let options = GraphOptions::default();
+        let graph = GraphHandle::open(directory.path(), actor().node_id, None, None, options);
+        let mut context = test_context(storage.clone());
+        context.graph_handle = Some(graph.unwrap());
+        let create = create_event(&shared);
+        for (step, events) in [vec![&create]].into_iter().chain(arrivals).enumerate() {
+            for event in events {
+                write_entries(&storage, entries::logged_event_entries(event).unwrap()).await;
+                let projected = project_create_events(&context, vec![event.clone()], None).await;
+                projected.unwrap();
+            }
+            if set_aside && step == 1 {
+                let job = MetadataMaterializationRecord::new(&broken, 1);
+                let status = MaterializationStatusRecord {
+                    state: MaterializationState::Failed,
+                    ..MaterializationStatusRecord::pending(&broken, 1)
+                };
+                let queued = StorageEffect::Delete {
+                    key_space: DOCUMENT_JOB_KEYSPACE,
+                    key: entries::document_job_key(shared.document_id, broken.event_id),
+                    txn_id: None,
+                };
+                storage.send_storage_effect(queued).await;
+                let letter = DeadLetterRecord {
+                    job,
+                    last_error: "input rejected".to_string(),
+                    parked_at_ms: 1,
+                    parks: 3,
+                    requeue_at_ms: 1,
+                };
+                let rows = vec![
+                    entries::dead_letter_entry(&letter).unwrap(),
+                    entries::materialization_status_entry(&status).unwrap(),
+                ];
+                write_entries(&storage, rows).await;
+                let requeued = drive(RequeueParkedOperation::new(), &context).await;
+                assert_eq!(requeued.unwrap(), 1);
+            }
+            for _ in 0..3 {
+                process_materialization_batch(&context).await.unwrap();
+            }
+        }
+        assert!(!materialization_jobs_exist(&context).await.unwrap());
+        let key = entries::materialization_status_key(shared.document_id).to_vec();
+        let status = read_value(&storage, MATERIALIZATION_STATUS_KEYSPACE, key).await;
+        let status: MaterializationStatusRecord = postcard::from_bytes(&status.unwrap()).unwrap();
+        assert_eq!(status.event_id, later.event_id);
+        assert_eq!(status.state, MaterializationState::Materialized);
+        let graph_iri = shared.graph_iri.clone();
+        let snapshot = MetadataEffect::GraphSnapshot { graph_iri };
+        let snapshot = send_metadata_effect(&context, snapshot).await;
+        let Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) = snapshot else {
+            panic!("the graph is there: {snapshot:?}");
+        };
+        graphs.push(snapshot);
+    }
+    let words = graphs[0].quads.iter().map(|quad| quad.object.0.as_str());
+    let words: Vec<_> = words
+        .filter(|word| ["\"never\"", "\"other\"", "\"later\""].contains(word))
+        .collect();
+    assert_eq!(words.len(), 2, "{words:?}");
+    assert!(!words.contains(&"\"never\""));
+    assert!(graphs.iter().all(|graph| *graph == graphs[0]));
+}
+
 // An id cannot follow the last millisecond that ids can name.
 #[test]
 fn refuses_last_time() {

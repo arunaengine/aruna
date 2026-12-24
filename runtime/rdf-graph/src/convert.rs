@@ -35,7 +35,10 @@ pub(crate) fn error_from_craqle(error: CraqleError) -> MetadataError {
         CraqleError::Merge(error @ craqle::MergeError::MissingDependencies(_)) => {
             MetadataError::MissingDependencies(error.to_string())
         }
-        CraqleError::SyncInputRejected(message) => MetadataError::InvalidInput(message),
+        CraqleError::SyncInputRejected(message)
+        | CraqleError::Merge(craqle::MergeError::InputRejected(message)) => {
+            MetadataError::InvalidInput(message)
+        }
         CraqleError::MultiGraphUpdateUnsupported => {
             MetadataError::InvalidInput("unsupported update across multiple graphs".to_string())
         }

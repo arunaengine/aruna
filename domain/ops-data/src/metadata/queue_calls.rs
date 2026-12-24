@@ -35,15 +35,16 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::{
     DeadLetterRecord, MaterializationState, MaterializationStatusRecord, MetadataBatch,
-    MetadataEffect, MetadataEvent, MetadataEventRecord, MetadataMaterializationRecord,
-    MetadataRawRevision,
+    MetadataBatchSource, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
+    MetadataEventRecord, MetadataMaterializationRecord, MetadataQuadOp, MetadataRawRevision,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::repository::link::schedule_drain;
+use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
     capture_key, create_event_entry, dead_letter_entry, dead_letter_key, document_job_entry,
     document_job_key, document_job_prefix, materialization_job_key, materialization_status_entry,
-    registry_write_entries,
+    metadata_document_key, registry_write_entries,
 };
 use aruna_core::task::{TaskEvent, TaskKey};
 use aruna_core::types::{Key, Value};
@@ -331,6 +332,105 @@ fn prepare_failure_reschedules() {
         Some(FinishedMaterializationJob::Rescheduled { .. })
     ));
     assert!(processed.stop_group);
+}
+
+// Only a change whose content the graph store rejects is merged without it. After any other failure
+// a later try may still build it, and a change that opens the document must not lose its removals.
+#[test]
+fn only_rejected_dropped() {
+    let change = |public: bool| {
+        let mut event = event();
+        event.record.public = public;
+        let batch = MetadataBatch {
+            graph_iri: event.record.graph_iri.clone(),
+            actor: [7; 32],
+            counter: 3,
+            base_clock: craqle::VectorClock::default(),
+            ops: vec![MetadataQuadOp::Remove {
+                subject: "<#a b>".to_string(),
+                predicate: "<http://schema.org/name>".to_string(),
+                object: "\"a\"".to_string(),
+                witnessed: craqle::VectorClock::default(),
+            }],
+            timestamp_millis: 1,
+        };
+        let authored = MetadataBatchSource::UpsertDataEntity {
+            jsonld: "{}".to_string(),
+        };
+        event.payload = MetadataEventPayload::ApplyBatch { batch, authored };
+        event
+    };
+    let merging = |event: &MetadataEventRecord| {
+        let mut run = job_run(None);
+        run.event = Some(event.clone());
+        run.stage = JobStage::Change(None);
+        run
+    };
+    let failed = |error: MetadataError| {
+        let event = MetadataEvent::Error {
+            graph_iri: None,
+            error,
+        };
+        IoResult::Event(Box::new(Event::Metadata(event)))
+    };
+    let invalid = || failed(MetadataError::InvalidInput("term".to_string()));
+    let waits = |turn| {
+        let finished = processed(turn).finished;
+        matches!(
+            finished,
+            Some(FinishedMaterializationJob::Rescheduled { .. })
+        )
+    };
+
+    let text = || "down".to_string();
+    for error in [
+        MetadataError::Persist(text()),
+        MetadataError::Backend(text()),
+        MetadataError::TimedOut(text()),
+        MetadataError::TaskJoin(text()),
+        MetadataError::MissingDependencies(text()),
+        MetadataError::ChannelClosed,
+    ] {
+        let label = format!("{error:?}");
+        assert!(waits(merging(&change(true)).next(failed(error))), "{label}");
+    }
+
+    for (public, open, dropped) in [
+        (true, Some(true), true),
+        (false, Some(false), true),
+        (false, Some(true), true),
+        (true, Some(false), false),
+        (true, None, false),
+    ] {
+        let event = change(public);
+        let mut run = merging(&event);
+        let key = metadata_document_key(event.record.document_id);
+        let read = read_row(DOCUMENT_INDEX_KEYSPACE, key);
+        assert_eq!(run.next(invalid()), Ok(Next::Call(read)));
+        let row = open.map(|public| {
+            let mut record = event.record.clone();
+            record.public = public;
+            postcard::to_allocvec(&record).unwrap().into()
+        });
+        let turn = run.next(IoResult::Values(vec![row]));
+        if !dropped {
+            assert!(waits(turn), "{public} {open:?}");
+            continue;
+        }
+        let MetadataEventPayload::ApplyBatch { mut batch, .. } = event.payload else {
+            panic!("the change is a batch");
+        };
+        batch.ops.clear();
+        let graph_iri = batch.graph_iri.clone();
+        let merge = MetadataEffect::MergeBatch { graph_iri, batch };
+        assert_eq!(turn, Ok(graph_call(merge)), "{public} {open:?}");
+        // The graph store rejects the place in the order too, so nothing is tried again.
+        let finished = processed(run.next(invalid())).finished;
+        let Some(FinishedMaterializationJob::Completed(job)) = finished else {
+            panic!("the build ends: {finished:?}");
+        };
+        assert_eq!(job.status.unwrap().state, MaterializationState::Failed);
+    }
 }
 
 #[test]
