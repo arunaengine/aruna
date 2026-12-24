@@ -844,11 +844,25 @@ impl McpServer {
         }
         let extras = tool_extras("query_sql", &input)?;
         if let Some(output) = &input.output {
-            self.bucket_allowed(&auth, &output.bucket, Permission::WRITE, extras.clone())
+            let target = (output.bucket.as_str(), output.key.as_deref());
+            self.place_allowed(&auth, target, Permission::WRITE, extras.clone())
                 .await?;
         }
-        self.bucket_allowed(&auth, &input.bucket, Permission::READ, extras)
-            .await?;
+        let mut places: Vec<_> = (input.tables.values())
+            .map(|source| match source {
+                TableSource::Key { key, .. } => Some(key.as_str()),
+                TableSource::Prefix { prefix, .. } => Some(prefix.as_str()),
+                TableSource::Table { .. } => None,
+            })
+            .collect();
+        if places.is_empty() {
+            places.push(None);
+        }
+        for place in places {
+            let source = (input.bucket.as_str(), place);
+            self.place_allowed(&auth, source, Permission::READ, extras.clone())
+                .await?;
+        }
         let request = SqlRequest {
             sql: input.sql,
             tables: input.tables,
@@ -877,17 +891,21 @@ impl McpServer {
         Ok(Json(output))
     }
 
-    /// Enforces the policies on a tool whose handler checks the caller's right to each object.
-    async fn bucket_allowed(
+    /// Enforces the policies on a tool whose handler checks the caller's right to each object;
+    /// without a key they judge the bucket.
+    async fn place_allowed(
         &self,
         auth: &AuthContext,
-        bucket: &str,
+        (bucket, key): (&str, Option<&str>),
         permission: Permission,
         extras: aruna_core::request_policy::PolicyRequestExtras,
     ) -> Result<(), CallToolResult> {
         let group_id = self.bucket_info(bucket).await?.group_id;
         let (realm_id, node_id) = (self.state.get_realm_id(), self.state.get_node_id());
-        let path = bucket_permission_path(realm_id, group_id, node_id, bucket);
+        let path = match key {
+            Some(key) => object_permission_path(realm_id, group_id, node_id, bucket, key),
+            None => bucket_permission_path(realm_id, group_id, node_id, bucket),
+        };
         let check = AuthorizeOperation::unless_denied(realm_id, auth, &path, &permission, extras);
         (drive(check, &self.state.get_ctx()).await)
             .map_err(|error| server_error(ServerError::from(error)))
