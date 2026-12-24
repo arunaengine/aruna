@@ -180,12 +180,8 @@ fn property_value_terms(property: &str, value: &Value) -> Result<Vec<Term>, Craq
         ))]),
         Value::Number(number) => Ok(vec![number_literal(number)]),
         Value::String(text) => {
-            let mapped = normalize_entity_id(text);
-            let value = if property_expects_identifier(property) {
-                mapped.as_str()
-            } else {
-                text
-            };
+            let mapped = property_expects_identifier(property).then(|| normalize_entity_id(text));
+            let value = mapped.as_deref().unwrap_or(text);
             Ok(vec![property_value_term(property, value)?])
         }
         Value::Array(values) => {
@@ -361,6 +357,13 @@ fn normalize_term(term: &str) -> String {
 }
 
 fn normalize_entity_id(id: &str) -> String {
+    // A full crate expands a known prefix also when a path follows, as in `prov:a/b`.
+    if let Some((_, local)) = id.split_once(':')
+        && !local.starts_with("//")
+        && let Ok(iri) = expand_compact_iri(id)
+    {
+        return iri.into_string();
+    }
     if id == "ro-crate-metadata.json"
         || id.starts_with("./")
         || id.starts_with("../")

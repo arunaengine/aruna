@@ -188,16 +188,21 @@ async fn merges_converge() {
 #[tokio::test]
 async fn patch_reads_words() {
     // An entity sent alone gives the data it gives inside a full crate of the same version.
-    for (version, source) in [("1.2", ROCRATE_12), ("1.3", ROCRATE_13)] {
+    let cases = [
+        ("1.2", ROCRATE_12, "./flow.cwl"),
+        ("1.3", ROCRATE_13, "wfdesc:flow/1"),
+    ];
+    for (version, source, id) in cases {
         let graph_iri = format!("urn:fixture:aruna:rocrate:{version}");
         let entity = |path: &str| {
             serde_json::json!({
-                "@id": "./flow.cwl",
+                "@id": id,
                 "@type": ["File", "ComputationalWorkflow"],
                 "name": "flow",
                 "localPath": path,
                 "input": {"@id": "#parameter"},
                 "additionalType": {"@id": "wfdesc:Workflow"},
+                "isBasedOn": {"@id": id},
                 "prov:wasDerivedFrom": {"@id": "https://example.org/flow"},
                 "schema:path": "s3://lab/flow.cwl",
                 "conformsTo": {"@id": "https://example.org/profile"},
@@ -205,7 +210,7 @@ async fn patch_reads_words() {
             })
         };
         let mut document: serde_json::Value = serde_json::from_str(source).expect("fixture");
-        document["@graph"][1]["hasPart"] = serde_json::json!({"@id": "./flow.cwl"});
+        document["@graph"][1]["hasPart"] = serde_json::json!({"@id": id});
         let entities = document["@graph"].as_array_mut().expect("graph");
         entities.push(entity("old.cwl"));
         let (_storage_dir, storage) = auth_storage();
