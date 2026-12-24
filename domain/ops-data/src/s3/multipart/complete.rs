@@ -48,9 +48,8 @@ use aruna_core::structs::storage::distribution::{DistributionBinding, OriginalEp
 use aruna_core::structs::storage::encryption::{BucketEncryption, BucketKeyError, SealPlan};
 use aruna_core::structs::storage::format::{Compression, EncodingClass};
 use aruna_core::structs::storage::multipart::{
-    MAX_PART_SIZE, MultipartChecksumType, MultipartPart, MultipartPartKey, MultipartUpload,
-    MultipartUploadStatus, RECEIPT_TTL_MS, UploadReceipt, UploadReceiptKey, WorkingShare,
-    receipt_expiry_key,
+    MultipartChecksumType, MultipartPart, MultipartPartKey, MultipartUpload, MultipartUploadStatus,
+    RECEIPT_TTL_MS, UploadReceipt, UploadReceiptKey, WorkingShare, receipt_expiry_key,
 };
 use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::routing::{PlainTarget, RoutingSnapshot};
@@ -391,7 +390,7 @@ pub struct CompleteUploadOperation {
     reset_done: bool,
     /// Finalize runs that lost a transaction conflict.
     conflicts: u8,
-    /// Working set of a sealed composition, reserved before the piece records load. It stays
+    /// Working set of a sealed composition, reserved before a piece record is kept. It stays
     /// until the operation drops the selected piece records.
     compose_share: Option<WorkingShare>,
     /// Selected parts with their piece records, gathered while the part rows are paged.
@@ -1066,17 +1065,8 @@ impl CompleteUploadOperation {
         };
         self.marked = true;
         self.input.checksum_type = checksum_type;
-        let sealed = record.encryption.is_some();
         self.upload_record = Some(record);
-        if !sealed {
-            return self.read_parts(None);
-        }
-        // Piece records are large, so the composition's share comes before they load.
-        let parts = self.input.completed_parts.len() as u64;
-        let reserve = BlobEffect::ReserveCompose {
-            content: parts.saturating_mul(MAX_PART_SIZE),
-        };
-        self.effect(CompleteUploadState::ReserveCompose, Effect::blob(reserve))
+        self.read_parts(None)
     }
 
     fn compose_reserved(&mut self, event: Event) -> Turn {
@@ -1088,6 +1078,13 @@ impl CompleteUploadOperation {
             Ok(BlobEvent::Error(error)) => Err(error.into()),
             _ => Err(CompleteUploadError::InvalidOperationState),
         }
+    }
+
+    /// Piece records are large, so the parts of an encrypted upload are first read for their sizes
+    /// alone: the composition's share comes before any record is kept.
+    fn sizing(&self) -> bool {
+        let upload = self.upload_record.as_ref();
+        self.compose_share.is_none() && upload.is_some_and(|upload| upload.encryption.is_some())
     }
 
     /// Reads one page of part rows; only the selected parts keep their piece records.
@@ -1108,11 +1105,12 @@ impl CompleteUploadOperation {
         let requested: std::collections::HashSet<u16> = (self.input.completed_parts.iter())
             .map(|part| part.part_number)
             .collect();
+        let sizing = self.sizing();
         for (key, value) in values {
             let part_key = MultipartPartKey::from_bytes(key.as_ref())?;
             let mut part_record = MultipartPart::from_bytes(value.as_ref())?;
             if requested.contains(&part_key.part_number) {
-                if self.compose_share.is_some() {
+                if sizing || self.compose_share.is_some() {
                     let limit = aruna_core::structs::storage::pithos::MAX_SIZE;
                     self.selected_bytes = self
                         .selected_bytes
@@ -1120,8 +1118,13 @@ impl CompleteUploadOperation {
                         .filter(|size| *size <= limit)
                         .ok_or(BlobError::SizeLimitExceeded { limit })?;
                 }
-                self.selected_parts
-                    .insert(part_key.part_number, part_record.clone());
+                if !sizing {
+                    self.selected_parts
+                        .insert(part_key.part_number, part_record.clone());
+                }
+            }
+            if sizing {
+                continue;
             }
             part_record.piece = None;
             self.upload_parts.push(part_record);
@@ -1192,6 +1195,12 @@ impl CompleteUploadOperation {
         if let Some(next) = next.filter(|_| values.len() == PART_PAGE) {
             self.collect_parts(values)?;
             return self.read_parts(Some(next));
+        }
+        if self.sizing() {
+            self.collect_parts(values)?;
+            let content = std::mem::take(&mut self.selected_bytes);
+            let reserve = Effect::blob(BlobEffect::ReserveCompose { content });
+            return self.effect(CompleteUploadState::ReserveCompose, reserve);
         }
 
         let (resolved, upload_parts) = self.extract_requested_parts(values)?;
