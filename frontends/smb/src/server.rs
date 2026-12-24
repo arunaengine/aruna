@@ -4,11 +4,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use aruna_admission::RateLimits;
+use aruna_admission::{RateLimits, enable_keepalive};
 use aruna_core::metrics::{NodeMetrics, SmbMetrics};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -44,7 +44,7 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// One client connection and everything it owns.
 pub(crate) struct Connection<B> {
     pub backend: Arc<B>,
-    pub shared: Arc<Shared>,
+    pub shared: Arc<Shared<B>>,
     pub peer: IpAddr,
     pub force_read_only: bool,
     pub state: Mutex<ConnectionState>,
@@ -491,6 +491,35 @@ impl<B: SmbBackend> Connection<B> {
         }
     }
 
+    /// Ends the session that the login of `session_id` names as its previous one, on whichever
+    /// connection it still runs, so its files are free once the login is answered.
+    pub(crate) async fn end_previous(&self, session_id: u64, previous: u64) {
+        if previous == 0 || previous == session_id {
+            return;
+        }
+        let Ok(credential) = self.state.lock().credential(session_id) else {
+            return;
+        };
+        let connections = self.shared.connections.lock().clone();
+        for connection in connections.iter().filter_map(Weak::upgrade) {
+            let opens = {
+                let mut state = connection.state.lock();
+                // Only a login with the credential of a session may end it.
+                if state.credential(previous).as_ref() != Ok(&credential) {
+                    continue;
+                }
+                let opens = state.expire_session(previous);
+                // Its client left this connection, which ends unless another session is live.
+                let live = |held: &u64| state.credential(*held).is_ok();
+                if !state.sessions.keys().any(live) {
+                    connection.closing.cancel();
+                }
+                opens
+            };
+            connection.close_all(opens).await;
+        }
+    }
+
     fn sign(&self, session_id: u64, message: &mut [u8]) -> Result<(), Fatal> {
         let state = self.state.lock();
         let algorithm = state
@@ -577,7 +606,7 @@ impl<B: SmbBackend> Connection<B> {
 /// An embedded SMB 3.1.1 server over one backend.
 pub struct SmbServer<B> {
     backend: Arc<B>,
-    shared: Arc<Shared>,
+    shared: Arc<Shared<B>>,
 }
 
 impl<B: SmbBackend> SmbServer<B> {
@@ -647,7 +676,8 @@ impl<B: SmbBackend> SmbServer<B> {
                     drop(socket);
                     continue;
                 };
-                if let Err(error) = socket.set_nodelay(true) {
+                let options = socket.set_nodelay(true);
+                if let Err(error) = options.and_then(|()| enable_keepalive(&socket)) {
                     debug!(%error, "SMB socket option failed");
                 }
                 let backend = backend.clone();
@@ -825,7 +855,7 @@ pub enum TunnelError {
 /// Serves tunneled SMB byte streams through the same backend, limits and drain tracker as TCP.
 pub struct SmbTunnel<B> {
     backend: Arc<B>,
-    shared: Arc<Shared>,
+    shared: Arc<Shared<B>>,
     connections: TaskTracker,
     shutdown: CancellationToken,
     abort: CancellationToken,
@@ -886,14 +916,16 @@ impl<B> std::fmt::Debug for SmbTunnel<B> {
 pub(crate) struct Fatal(pub &'static str);
 
 /// Settings shared by every connection of one server.
-pub(crate) struct Shared {
+pub(crate) struct Shared<B> {
     pub config: SmbConfig,
     pub limits: Arc<RateLimits>,
     pub server_guid: [u8; 16],
     pub metrics: SmbMetrics,
+    /// The running connections, where a login finds the previous session it names.
+    connections: Mutex<Vec<Weak<Connection<B>>>>,
 }
 
-impl Shared {
+impl<B> Shared<B> {
     pub fn new(config: SmbConfig, limits: Arc<RateLimits>) -> Result<Self, SmbServerError> {
         let server_guid = random_bytes().map_err(|_| SmbServerError::Random)?;
         Ok(Self {
@@ -901,6 +933,7 @@ impl Shared {
             limits,
             server_guid,
             metrics: SmbMetrics::default(),
+            connections: Mutex::new(Vec::new()),
         })
     }
 
@@ -918,7 +951,7 @@ impl Shared {
 /// in-flight work, then close every open) or `abort` (stop at once).
 pub(crate) async fn serve_stream<B, S>(
     backend: Arc<B>,
-    shared: Arc<Shared>,
+    shared: Arc<Shared<B>>,
     stream: S,
     peer: IpAddr,
     force_read_only: bool,
@@ -980,6 +1013,11 @@ pub(crate) async fn serve_stream<B, S>(
         closing: CancellationToken::new(),
         abort: abort.clone(),
     });
+    {
+        let mut connections = connection.shared.connections.lock();
+        connections.retain(|held| held.strong_count() > 0);
+        connections.push(Arc::downgrade(&connection));
+    }
     let mut revocations = Some(backend.revocations());
     loop {
         tokio::select! {

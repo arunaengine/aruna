@@ -9,4 +9,4 @@ mod slots;
 mod tests;
 
 pub use limits::{RateLimits, VfsLimits};
-pub use slots::{LocalKey, LocalLease, LocalPermit, SlotPermit};
+pub use slots::{LocalKey, LocalLease, LocalPermit, SlotPermit, enable_keepalive};

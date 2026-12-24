@@ -790,6 +790,8 @@ pub(crate) struct TestClient {
     pub next_message: u64,
     pub preauth: PreauthHash,
     pub session_id: u64,
+    /// The session of a lost connection that a login names.
+    pub previous_session: u64,
     pub tree_id: u32,
     pub cipher: Cipher,
     pub signing: Signing,
@@ -997,6 +999,7 @@ impl TestClient {
             next_message: 0,
             preauth: PreauthHash::default(),
             session_id: 0,
+            previous_session: 0,
             tree_id: 0,
             cipher: Cipher::Aes128Gcm,
             signing: Signing::AesCmac,
@@ -1097,7 +1100,7 @@ impl TestClient {
         body.extend_from_slice(&0u32.to_le_bytes());
         body.extend_from_slice(&((HEADER_SIZE + 24) as u16).to_le_bytes());
         body.extend_from_slice(&(security.len() as u16).to_le_bytes());
-        body.extend_from_slice(&0u64.to_le_bytes());
+        body.extend_from_slice(&self.previous_session.to_le_bytes());
         body.extend_from_slice(security);
         let message = Self::message(&header, &body);
         session.update(&message);
