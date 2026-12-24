@@ -412,7 +412,8 @@ impl DocumentReconcileCoalescer {
                 let next = coalescer.queue().next(Instant::now());
                 match next {
                     NextPass::Run(topics) => {
-                        let end = reconcile_inbound_topics(&context, topics.clone()).await;
+                        let search = coalescer.queue().searches(&topics);
+                        let end = reconcile_inbound_topics(&context, topics.clone(), search).await;
                         coalescer.queue().finished(topics, end, Instant::now());
                     }
                     NextPass::Wait(pause) => tokio::select! {
@@ -509,10 +510,12 @@ fn spawn_queue_gauge(coalescer: Weak<DocumentReconcileCoalescer>, shutdown: &Shu
     });
 }
 
-/// Runs one bounded pass and tells what it left and what failed.
+/// Runs one bounded pass and tells what it left and what failed. With `search` it also releases the
+/// waiting admin events that are ready.
 async fn reconcile_inbound_topics(
     context: &Arc<DriverContext>,
     topics: Vec<irokle::TopicId>,
+    search: bool,
 ) -> PassEnd {
     let Some(net_handle) = context.net_handle.clone() else {
         return PassEnd::Applied {
@@ -528,6 +531,7 @@ async fn reconcile_inbound_topics(
     let reconcile = ReconcileTopicsOperation::new(*net_handle.realm_id(), topics)
         .reloading_peers()
         .queuing_followups(net_handle.node_id(), AppliedStep::Metadata)
+        .searching(search)
         .bounded();
     let targets = match drive(reconcile, context).await {
         Ok(targets) => targets,
@@ -757,9 +761,9 @@ fn schedule_sync_maintenance(
             if let Some(net_handle) = &context.net_handle {
                 net_handle.restart_scans();
             }
+            // Whatever kept a waiting admin event that is ready, the next pass releases it.
+            coalescer.queue().search();
             coalescer.trigger_all(context.clone());
-            // Whatever kept a waiting admin event that is ready, it is released here.
-            reconcile_inbound_topics(&context, Vec::new()).await;
             cycle = cycle.saturating_add(1);
             run_maintenance(&context, "periodic", cycle).await;
         }

@@ -104,6 +104,22 @@ fn search_reads_all() {
     assert_eq!(ready(&rows).len(), PAGE);
 }
 
+// A state that cannot be read keeps back what names it, and the release of all others goes on.
+#[test]
+fn unreadable_state_waits() {
+    let mut rows = stored(&[(config(), clock(1))]);
+    let broken = (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&rights()));
+    rows.insert(broken, vec![0xff].into());
+    let mut behind = single_event(3);
+    behind.known_clocks = Some(KnownClocks {
+        rights: clock(1),
+        ..KnownClocks::default()
+    });
+    keep(&mut rows, &behind);
+    keep(&mut rows, &single_event(4));
+    assert_eq!(ready(&rows), [wrapped(single_event(4))]);
+}
+
 // One search finds a whole line of events of which each names the one before.
 #[test]
 fn line_ready_together() {

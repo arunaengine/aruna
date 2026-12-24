@@ -299,6 +299,12 @@ impl ReconcileTopicsOperation {
         self
     }
 
+    /// Also releases the waiting events that are ready by now, as a pass over no topics does.
+    pub fn searching(mut self, search: bool) -> Self {
+        self.took_in |= search;
+        self
+    }
+
     fn call(&mut self, stage: Stage, call: IoCall) -> PassNext {
         self.stage = stage;
         Ok(Next::Call(call))

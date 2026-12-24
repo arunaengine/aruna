@@ -5,28 +5,39 @@
 use super::*;
 use aruna_blob::blob::BlobHandler;
 use aruna_clock::testing::poll_until;
+use aruna_core::admin_documents::{
+    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+};
 use aruna_core::document::{
-    DocumentChange, DocumentChangeKind, DocumentEffect, DocumentNetEvent, DocumentSyncPublish,
-    DocumentSyncRevision,
+    DocumentChange, DocumentChangeKind, DocumentEffect, DocumentEvent, DocumentNetEvent,
+    DocumentSyncPublish, DocumentSyncRevision,
 };
 use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::document_apply::topic_cursor_key;
+use aruna_core::document_apply::waiting::{WaitingEvent, waiting_key};
 use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::events::{Event, NetEvent, StorageEvent};
 use aruna_core::handle::Handle as _;
-use aruna_core::keyspaces::{APPLIED_OPS_KEYSPACE, S3_BUCKET_KEYSPACE};
+use aruna_core::keyspaces::{
+    ADMIN_WAITING_KEYSPACE, APPLIED_OPS_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE,
+    S3_BUCKET_KEYSPACE,
+};
 use aruna_core::metadata::GraphLifecycleRecord;
+use aruna_core::reducer::AdminDocumentState;
 use aruna_core::replication_protocol::{
     LocationSummaryRequest, VersionReplicationManifest, VersionReplicationMessage,
 };
-use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::storage_entries::{reducer_state_entry, reducer_state_key};
+use aruna_core::structs::identity::auth::{Actor, AuthContext};
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BucketInfo};
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::replication::ReplicationItemKind;
+use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::user::id::UserId;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
+use aruna_runner::testing::{read_value, write_entries};
 use aruna_storage::storage::worker::FjallStorage;
 use byteview::ByteView;
 use commonstorage::KeyspaceOptions;
@@ -388,6 +399,121 @@ async fn backlog_applies_fully() {
         (cursors.get(&key).unwrap().as_ref() == Some(&end)).then_some(())
     });
     assert!(applied.await.is_some(), "the backlog did not apply fully");
+    drop(handler);
+    assert!(fixture.stop(Duration::from_secs(30)).await);
+    net.shutdown().await;
+}
+
+/// The creation of a group by the server with the key `secret`, as an event that waits although
+/// nothing it names is missing.
+fn waiting_group(realm_id: RealmId, secret: &iroh::SecretKey, number: u64) -> WaitingEvent {
+    let group_id = Ulid::from_parts(number, 1);
+    let actor = Actor {
+        node_id: secret.public(),
+        user_id: UserId::local(Ulid::from_parts(1, 1), realm_id),
+        realm_id,
+    };
+    let event = AdminDocumentEvent {
+        event_id: Ulid::from_parts(number, 2),
+        target: AdminDocumentTarget::Group { group_id },
+        origin_node_id: actor.node_id,
+        origin_seq: 1,
+        observed: Default::default(),
+        known_clocks: Some(Default::default()),
+        op: AdminDocumentOperation::GroupCreated {
+            realm_id,
+            display_name: "Waiting".to_string(),
+            owner: actor.user_id,
+        },
+        actor,
+    };
+    let placement = PlacementRef {
+        strategy_id: Ulid::from_parts(99, 7),
+        shard: number as u32,
+    };
+    let target = DocumentTarget::GroupAuthorization { group_id };
+    WaitingEvent {
+        identity: SyncQuarantineIdentity {
+            topic: target.sync_topic_id(realm_id, &placement),
+            actor: irokle::ActorId::from_bytes([9; 32]),
+            actor_seq: 1,
+            position: 0,
+        },
+        event: DocumentEvent::AdminOperation {
+            origin_signature: secret.sign(&event.signing_bytes(&placement).unwrap()),
+            target,
+            event: Box::new(event),
+            placement,
+        },
+        since_ms: 1,
+    }
+}
+
+// The first of two waiting groups has a state that cannot be read. It is tried over and over, while
+// the other one applies, and it applies itself once the state is whole, long before the maintenance.
+#[tokio::test]
+async fn failed_release_retries() {
+    let dir = tempdir().unwrap();
+    let (net, context) = fixture_context(&dir).await;
+    let realm_id = *net.realm_id();
+    let secret = iroh::SecretKey::from_bytes(&[31; 32]);
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.ensure_node(secret.public(), RealmNodeKind::Server);
+    let author = Actor {
+        node_id: secret.public(),
+        user_id: UserId::nil(realm_id),
+        realm_id,
+    };
+    let config_target = DocumentTarget::RealmConfig { realm_id };
+    let mut rows = vec![(
+        config_target.storage_keyspace(),
+        config_target.storage_key(),
+        config.to_bytes(&author).unwrap().into(),
+    )];
+    let mut groups = [1, 2].map(|number| waiting_group(realm_id, &secret, number));
+    groups.sort_by_key(|group| group.identity.topic);
+    let [broken, other] = groups.map(|group| {
+        let DocumentEvent::AdminOperation { event, .. } = &group.event else {
+            panic!("a group is created by an admin event");
+        };
+        let waiting = group.to_bytes().unwrap().into();
+        rows.push((ADMIN_WAITING_KEYSPACE, waiting_key(event), waiting));
+        event.target.clone()
+    });
+    let unreadable = ByteView::from(vec![0xff]);
+    rows.push((
+        DOCUMENT_STATE_KEYSPACE,
+        reducer_state_key(&broken),
+        unreadable,
+    ));
+    write_entries(&context.storage_handle, rows).await;
+    let is_here = async |group: &AdminDocumentTarget| {
+        let AdminDocumentTarget::Group { group_id } = *group else {
+            panic!("only groups wait here");
+        };
+        let key = DocumentTarget::Group { group_id }.storage_key().to_vec();
+        let row = read_value(&context.storage_handle, GROUP_KEYSPACE, key).await;
+        row.is_some()
+    };
+
+    let fixture = initialize_incoming_fixture(context.clone()).expect("net handle installs");
+    let handler = fixture.handler.upgrade().expect("handler stays");
+    let coalescer = &handler.document_sync_reconcile;
+    coalescer.queue().search();
+    let topic = irokle::TopicId::from_bytes([7; 32]);
+    coalescer.trigger(context.clone(), vec![topic]);
+    let failing = poll_until(Duration::from_secs(30), async || {
+        (coalescer.lag_snapshot().0 == 1 && is_here(&other).await).then_some(())
+    });
+    assert!(failing.await.is_some(), "the other group did not apply");
+    assert!(!is_here(&broken).await);
+
+    let whole = reducer_state_entry(&AdminDocumentState::new(broken.clone())).unwrap();
+    write_entries(&context.storage_handle, vec![whole]).await;
+    let applied = poll_until(SYNC_MAINTENANCE_INTERVAL / 2, async || {
+        is_here(&broken).await.then_some(())
+    });
+    assert!(applied.await.is_some(), "nobody tried the group again");
     drop(handler);
     assert!(fixture.stop(Duration::from_secs(30)).await);
     net.shutdown().await;

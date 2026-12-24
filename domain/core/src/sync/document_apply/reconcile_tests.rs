@@ -230,6 +230,37 @@ fn waiting_released_last() {
     );
 }
 
+// A pass that is asked to search releases waiting events without a new one of its own. A topic whose
+// release fails is told to the caller and holds back no other topic.
+#[test]
+fn failed_release_told() {
+    let mut pass = loading(&[config_topic()]).searching(true);
+    assert_eq!(pass.next(batch_answer(None)), ready_search());
+    let events = vec![super::super::fixtures::batch_event(wrapped(run_event(2)))];
+    let topics = [config_topic(), other_topic()].map(|topic| (topic, events.clone()));
+    let ready = ReadyEvents {
+        topics: topics.into(),
+        after: None,
+    };
+    let (failing, other) = {
+        let mut order = ready.topics.keys().copied();
+        (order.next().unwrap(), order.next().unwrap())
+    };
+    let release = |topic| {
+        let apply = ApplyBatchOperation::new(topic, realm(), events.clone(), Vec::new());
+        Ok(Next::Call(IoCall::child(apply.releasing())))
+    };
+    assert_eq!(pass.next(child(ready)), release(failing));
+    let unreadable = Err::<BatchOutcome, _>(ApplyError::Invalid("unreadable".to_string()));
+    let answer = IoResult::Child(ChildOutcome::new(unreadable));
+    assert_eq!(pass.next(answer), release(other));
+    assert_eq!(
+        pass.next(child(BatchOutcome::default())),
+        creates_plan(Vec::new(), Vec::new())
+    );
+    assert_eq!(pass.result.failed_topics, BTreeSet::from([failing]));
+}
+
 // A part of a pass moves cursors too, so what waits for its events is released before.
 #[test]
 fn part_releases_first() {

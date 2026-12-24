@@ -51,6 +51,8 @@ pub(crate) struct ApplyQueue {
     broken: Option<(u32, Instant)>,
     /// Since when topics wait for a pass.
     since: Option<Instant>,
+    /// Whether the next pass also looks for waiting events that are ready.
+    search: bool,
 }
 
 impl ApplyQueue {
@@ -94,6 +96,18 @@ impl ApplyQueue {
         self.since = None;
         let most = self.share.unwrap_or(usize::MAX).min(self.ready.len());
         NextPass::Run(self.ready.drain(..most).collect())
+    }
+
+    /// Lets the next pass also look for waiting events that are ready.
+    pub(crate) fn search(&mut self) {
+        self.search = true;
+    }
+
+    /// Whether the pass over `topics` looks for waiting events that are ready. One that repeats a
+    /// failed topic does: what it could not release lies behind its cursor and does not come again.
+    pub(crate) fn searches(&mut self, topics: &[TopicId]) -> bool {
+        let repeats = (topics.iter()).any(|topic_id| self.failed.contains_key(topic_id));
+        std::mem::take(&mut self.search) || repeats
     }
 
     /// Takes in how the pass over `topics` ended.
@@ -218,6 +232,31 @@ mod tests {
             panic!("the failed topic is forgotten");
         };
         assert_eq!(queue.next(now + pause), NextPass::Run(topics([2])));
+    }
+
+    // Only a pass that repeats a failed topic looks for waiting events, and the one after somebody
+    // asked for it. A topic that never applies waits longer each time and holds back no other one.
+    #[test]
+    fn repeated_pass_searches() {
+        let (mut queue, mut now) = (ApplyQueue::default(), Instant::now());
+        queue.add(topics([1]), now);
+        assert_eq!(queue.next(now), NextPass::Run(topics([1])));
+        assert!(!queue.searches(&topics([1])));
+        for tries in 0..5 {
+            queue.finished(topics([1]), applied(Vec::new(), topics([1])), now);
+            let pause = Duration::from_millis(retry_delay_ms(tries));
+            assert_eq!(queue.next(now), NextPass::Wait(pause));
+            queue.add(topics([2]), now);
+            assert_eq!(queue.next(now), NextPass::Run(topics([2])));
+            assert!(!queue.searches(&topics([2])));
+            queue.finished(topics([2]), applied(Vec::new(), Vec::new()), now);
+            now += pause;
+            assert_eq!(queue.next(now), NextPass::Run(topics([1])));
+            assert!(queue.searches(&topics([1])));
+        }
+        queue.search();
+        assert!(queue.searches(&topics([2])));
+        assert!(!queue.searches(&topics([2])));
     }
 
     // Another writer always comes first on the rows of topic 77. All others apply meanwhile, and

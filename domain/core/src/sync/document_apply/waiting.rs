@@ -17,7 +17,7 @@ use crate::errors::ConversionError;
 use crate::keyspaces::{ADMIN_WAITING_KEYSPACE, DOCUMENT_STATE_KEYSPACE};
 use crate::operation::TransactionMode;
 use crate::reducer::AdminDocumentState;
-use crate::row_plan::{PlanRows, Planned, RowPlan};
+use crate::row_plan::{PlanRows, PlanStop, Planned, RowPlan};
 use crate::storage_entries::{reducer_state_entry, reducer_state_key};
 use crate::structs::identity::realm::RealmId;
 use crate::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
@@ -204,7 +204,14 @@ impl RowPlan for FindReadyPlan {
         for (target, _) in named.iter().flatten() {
             let clock = clocks.entry(reducer_state_key(target)).or_default();
             if clock.is_none() {
-                let state = reducer_state(rows, target)?;
+                // One state that cannot be read must not stop the release of all other documents.
+                let state = match reducer_state(rows, target) {
+                    Err(PlanStop::Failed(ApplyError::Invalid(error))) => {
+                        warn!(?target, %error, "The state of an admin document does not decode");
+                        None
+                    }
+                    state => state?,
+                };
                 *clock = Some(state.map(|state| state.clock).unwrap_or_default());
             }
         }
