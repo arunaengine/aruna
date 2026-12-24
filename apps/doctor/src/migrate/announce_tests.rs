@@ -467,3 +467,334 @@ async fn all_nodes_agree() {
         );
     }
 }
+
+// A later save of a vault replaces the row of an earlier one, whose entry in the shard manifest no
+// later node could ever get. Without the entry a node that joins proves the shard.
+#[tokio::test]
+async fn replaced_saves_go() {
+    let folders = old_nodes();
+    let rows = node_rows(&folders[0].from);
+    let (_, value) = rows_of(&rows, VAULT_REVISION_KEYSPACE).next().unwrap();
+    let first: VaultRevision = decode(value).unwrap();
+    let states = folders.iter().map(|folder| {
+        let rows = node_rows(&folder.from);
+        let (_, state) = (rows_of(&rows, NODE_STATE_KEYSPACE))
+            .find(|(key, _)| *key == NODE_STATE_KEY)
+            .unwrap();
+        decode::<PersistedNodeState>(state).unwrap()
+    });
+    let keys = states.map(|state| iroh::SecretKey::from_bytes(&state.net_secret_key));
+    let author = { keys }.find(|key| key.public() == first.node_id).unwrap();
+    let mut second = first.clone();
+    second.revision_id = first.revision_id.increment().unwrap();
+    second.predecessors = vec![first.revision_id];
+    second.signature = None;
+    second.signature = Some(author.sign(&second.signing_bytes().unwrap()));
+    let bytes = second.to_bytes().unwrap();
+    let (writes, deletes) = head_rows(&second, &bytes).unwrap();
+    for folder in &folders {
+        let database = open_database(&folder.from);
+        for (space, key, value) in &writes {
+            insert(&database, space, key, value);
+        }
+        for (space, key) in &deletes {
+            let rows = database.keyspace(space, KeyspaceOptions::default());
+            rows.unwrap().remove(key.clone()).unwrap();
+        }
+    }
+    let replaced = shard_manifest_key(&first.placement, &first.target()).to_vec();
+    let saved = shard_manifest_key(&first.placement, &second.target()).to_vec();
+    for (number, rows) in (1..).zip(converge(&folders).await) {
+        let listed = entered(&rows, SHARD_MANIFEST_KEYSPACE);
+        assert!(listed.contains_key(&saved), "node {number}");
+        assert!(!listed.contains_key(&replaced), "node {number}");
+    }
+    let old = entered(&node_rows(&folders[0].from), SHARD_MANIFEST_KEYSPACE);
+    assert!(old.contains_key(&replaced));
+}
+
+/// The events that node 1 announces of a document with a change, the create first.
+fn changed_document() -> (OldFolder, Vec<MetadataEventRecord>) {
+    let folder = OldFolder::new(named_kind(), 1);
+    let events: Vec<_> = (Announced::of(&folder, None).records.iter())
+        .filter_map(logged)
+        .collect();
+    let changed = events.iter().find(|event| !event.is_create()).unwrap();
+    let document_id = changed.record.document_id;
+    let of_document = |event: &MetadataEventRecord| event.record.document_id == document_id;
+    let events = events.into_iter().filter(of_document).collect();
+    (folder, events)
+}
+
+// The clock of a node was behind when it changed a document of another node, so its change stands
+// before the create in the log. The create is announced first all the same.
+#[test]
+fn late_clock_ordered() {
+    let (folder, events) = changed_document();
+    let (create, change) = (&events[0], &events[1]);
+    let document_id = create.record.document_id;
+    let key = document_event_key(document_id, change.event_id);
+    let rows = node_rows(&folder.from);
+    let old = &rows[&(EVENT_LOG_KEYSPACE.to_string(), key.to_vec())];
+    // The old form differs only in the number of the payload.
+    let new = postcard::to_allocvec(change).unwrap();
+    let number = (0..new.len()).find(|at| new[*at] != old[*at]).unwrap();
+    let mut early = change.clone();
+    let before_ms = create.event_id.timestamp_ms() - 1_000;
+    early.event_id = Ulid::from_parts(before_ms, change.event_id.random());
+    early.record.last_event_id = early.event_id;
+    let mut value = postcard::to_allocvec(&early).unwrap();
+    value[number] = old[number];
+    let database = open_database(&folder.from);
+    let log = database.keyspace(EVENT_LOG_KEYSPACE, KeyspaceOptions::default());
+    log.unwrap().remove(key).unwrap();
+    let key = document_event_key(document_id, early.event_id);
+    insert(&database, EVENT_LOG_KEYSPACE, &key, &value);
+    drop(database);
+    let announced = Announced::of(&folder, None);
+    assert_eq!(announced.problems, Vec::<String>::new());
+    let told = announced.records.iter().filter_map(logged);
+    let told: Vec<_> = told
+        .filter(|event| event.record.document_id == document_id)
+        .map(|event| event.event_id)
+        .collect();
+    assert_eq!(told.len(), events.len());
+    assert_eq!(told[..2], [create.event_id, early.event_id]);
+}
+
+// A document from before the shard manifest is entered there, with its newest change.
+#[test]
+fn unlisted_document_entered() {
+    let (folder, events) = changed_document();
+    let record = &events[0].record;
+    let target = DocumentTarget::MetadataDocumentLifecycle {
+        document_id: record.document_id,
+    };
+    let key = shard_manifest_key(&record.placement, &target);
+    let listed = (SHARD_MANIFEST_KEYSPACE.to_string(), key.to_vec());
+    let before = node_rows(&folder.from)[&listed].clone();
+    let database = open_database(&folder.from);
+    let manifest = database.keyspace(SHARD_MANIFEST_KEYSPACE, KeyspaceOptions::default());
+    manifest.unwrap().remove(key).unwrap();
+    drop(database);
+    let (old, new) = (open_node(&folder), Database::memory());
+    let mut run = Run::new(&old, NewRows::stored(new.clone()));
+    announce_documents(&mut run).unwrap();
+    run.new.finish().unwrap();
+    assert_eq!(run.problems, Vec::<String>::new());
+    assert!(
+        run.notes
+            .iter()
+            .any(|note| note.starts_with("1 documents were missing"))
+    );
+    assert_eq!(database_rows(&new).get(&listed), Some(&before));
+}
+
+// Rows that contradict each other stop the command, which names the document.
+#[test]
+fn odd_documents_named() {
+    let (folder, events) = changed_document();
+    let rows = node_rows(&folder.from);
+    let database = open_database(&folder.from);
+    let create = document_event_key(events[0].record.document_id, events[0].event_id);
+    let log = database.keyspace(EVENT_LOG_KEYSPACE, KeyspaceOptions::default());
+    log.unwrap().remove(create).unwrap();
+    let mut lifecycles = rows_of(&rows, DOCUMENT_LIFECYCLE_KEYSPACE);
+    let (deleted, _) = lifecycles.find(|(_, value)| value[0] == 1).unwrap();
+    insert(&database, DOCUMENT_INDEX_KEYSPACE, deleted, b"");
+    drop(database);
+    let problems = Announced::of(&folder, None).problems;
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].starts_with("2 documents cannot be announced"));
+    let without = format!("{} (it has no create)", events[0].record.document_id);
+    assert!(problems[0].contains(&without), "{problems:?}");
+    let deleted = Ulid::from_bytes(deleted.try_into().unwrap());
+    assert!(problems[0].contains(&format!("{deleted} (it is deleted")));
+}
+
+// A persistent id whose author is gone can be announced by nobody, so the command names it.
+#[test]
+fn lost_author_named() {
+    let folder = OldFolder::new(named_kind(), 1);
+    let gone = iroh::SecretKey::from_bytes(&[77; 32]).public();
+    let rows = node_rows(&folder.from);
+    let (key, value) = rows_of(&rows, ID_MAPPING_KEYSPACE).next().unwrap();
+    let mut mapping: PersistentIdMapping = decode(value).unwrap();
+    mapping.revision.actor = gone;
+    let database = open_database(&folder.from);
+    insert(
+        &database,
+        ID_MAPPING_KEYSPACE,
+        key,
+        &mapping.to_bytes().unwrap(),
+    );
+    let target = DocumentTarget::PersistentIdMapping {
+        document_id: mapping.target,
+    };
+    let is_listed =
+        |(_, value): &(&[u8], &[u8])| decode::<ShardManifestEntry>(value).unwrap().target == target;
+    let (key, value) = rows_of(&rows, SHARD_MANIFEST_KEYSPACE)
+        .find(is_listed)
+        .unwrap();
+    let mut entry: ShardManifestEntry = decode(value).unwrap();
+    entry.revision.actor = gone;
+    let entry = postcard::to_allocvec(&entry).unwrap();
+    insert(&database, SHARD_MANIFEST_KEYSPACE, key, &entry);
+    drop(database);
+    let Announced {
+        notes, problems, ..
+    } = Announced::of(&folder, None);
+    assert_eq!(problems, Vec::<String>::new());
+    let named = |note: &String| {
+        note.contains(&gone.to_string()) && note.contains(&mapping.target.to_string())
+    };
+    assert_eq!(
+        notes.iter().filter(|note| named(note)).count(),
+        1,
+        "{notes:?}"
+    );
+    // A dry run, which writes nothing, tells the same.
+    let old = open_node(&folder);
+    let mut run = Run::new(&old, NewRows::counted());
+    announce_documents(&mut run).unwrap();
+    assert_eq!(run.notes, notes);
+}
+
+// The barriers of an open placement change count events of the old history, so it has to be finished
+// before. A finished one is no obstacle.
+#[test]
+fn open_placement_stops() {
+    let folder = OldFolder::new(named_kind(), 1);
+    let rows = node_rows(&folder.from);
+    let (key, value) = rows_of(&rows, REALM_CONFIG_KEYSPACE).next().unwrap();
+    let mut config: RealmConfigDocument = decode(value).unwrap();
+    let plan = TransitionPlan {
+        transition_id: Ulid::from_parts(1, 1),
+        strategy_id: config.strategies[0].strategy_id,
+        buckets: vec![BucketPlan {
+            bucket: 3,
+            old_holders: Vec::new(),
+            target_holders: Vec::new(),
+            predecessor_epoch: 1,
+        }],
+        target_map_epoch: 1,
+        limits: TransitionLimits::default(),
+        created_by: iroh::SecretKey::from_bytes(&[77; 32]).public(),
+        created_at_ms: 1,
+    };
+    config.placement_transitions = vec![PlacementTransition::new(plan)];
+    for (status, problems) in [
+        (TransitionStatus::Active, 1),
+        (TransitionStatus::Aborted, 0),
+    ] {
+        config.placement_transitions[0].status = status;
+        let value = postcard::to_allocvec(&config).unwrap();
+        insert(
+            &open_database(&folder.from),
+            REALM_CONFIG_KEYSPACE,
+            key,
+            &value,
+        );
+        let found = Announced::of(&folder, None).problems;
+        assert_eq!(found.len(), problems, "{found:?}");
+        assert!(found.iter().all(|problem| problem.contains("abort them")));
+    }
+}
+
+// A node answers for a shard with a stored proof without a comparison. None of the old history may
+// count for the new one, in which a document may still be missing.
+#[tokio::test]
+async fn no_proof_stays() {
+    let folder = OldFolder::new(named_kind(), 1);
+    let old = node_rows(&folder.from);
+    let Announced { node, realm, .. } = Announced::of(&folder, None);
+    let config: RealmConfigDocument =
+        decode(rows_of(&old, REALM_CONFIG_KEYSPACE).next().unwrap().1).unwrap();
+    let mut proven = Vec::new();
+    for rows in [&old, &migrated(&folder)] {
+        let receiver = Receiver::new(rows, (node, realm)).await;
+        let mut count = 0;
+        for strategy in &config.strategies {
+            for shard in 0..strategy.shard_count {
+                let placement = PlacementRef {
+                    strategy_id: strategy.strategy_id,
+                    shard,
+                };
+                let ask = ShardVerifiedOperation::new(realm, &placement);
+                count += u32::from(drive(ask, &receiver.context).await.unwrap());
+            }
+        }
+        proven.push(count);
+    }
+    assert!(proven[0] > 0, "the old node proved its shards");
+    assert_eq!(proven[1], 0);
+}
+
+// The old outbox goes, since its documents are announced. A change that no announcement holds stops
+// the command: one of a document that the node lacks, and one of rights.
+#[test]
+fn open_rows_checked() {
+    let renewed = |folder: &OldFolder| {
+        let old = open_node(folder);
+        let mut run = Run::new(&old, NewRows::counted());
+        renew_outbox(&mut run, SYNC_OUTBOX_KEYSPACE).unwrap();
+        let unreadable = run.counts.iter().filter_map(RowCount::problem);
+        assert_eq!(unreadable.count(), 0);
+        assert!(run.new.finish().unwrap().is_empty());
+        run.problems
+    };
+    for folder in old_nodes() {
+        assert_eq!(renewed(&folder), Vec::<String>::new());
+    }
+    let folder = OldFolder::new(named_kind(), 1);
+    let rows = node_rows(&folder.from);
+    let open = rows_of(&rows, SYNC_OUTBOX_KEYSPACE);
+    let mut open = open.map(|(_, value)| decode::<DocumentOutboxRecord>(value).unwrap());
+    let open = open.find_map(|record| match record.target {
+        DocumentTarget::MetadataDocumentLifecycle { document_id } => Some((record, document_id)),
+        _ => None,
+    });
+    let (open, document_id) = open.unwrap();
+    let logged = document_event_key(document_id, change_of(&open).current.event_id);
+    let database = open_database(&folder.from);
+    let log = database.keyspace(EVENT_LOG_KEYSPACE, KeyspaceOptions::default());
+    log.unwrap().remove(logged).unwrap();
+    drop(database);
+    let problems = renewed(&folder);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].starts_with("1 changes of documents that this node lacks"));
+
+    let user_id = UserId::nil(RealmId::from_bytes([1; 32]));
+    let (id, node_id) = (Ulid::from_parts(9, 9), open.node_id);
+    let renamed = AdminDocumentEvent {
+        event_id: id,
+        target: AdminDocumentTarget::User { user_id },
+        origin_node_id: node_id,
+        origin_seq: 1,
+        observed: AdminDocumentClock::default(),
+        actor: Actor {
+            node_id,
+            user_id,
+            realm_id: user_id.realm_id,
+        },
+        op: AdminDocumentOperation::UserNameSet {
+            name: "another name".to_string(),
+        },
+    };
+    let (event, target) = (
+        DocumentOutboxEvent::admin(renamed),
+        DocumentTarget::User { user_id },
+    );
+    let nil = PlacementRef::NIL;
+    let record = new_identified_record(id, node_id, target, Vec::new(), event, nil, false);
+    let (space, key, value) = outbox_write_entry(&record).unwrap();
+    insert(&open_database(&folder.from), space, &key, &value);
+    let problems = renewed(&folder);
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].starts_with("1 changes of rights"));
+    assert!(
+        problems
+            .iter()
+            .all(|text| text.contains("Start all nodes of the old release"))
+    );
+}
