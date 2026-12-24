@@ -374,9 +374,10 @@ fn stale_checkpoint_seals() {
         edit_generation: 4,
         ..current.clone()
     };
-    // A queued close sealed the instance, but its row still names the older generation.
-    let ahead = InstanceSummary {
-        generation: 3,
+    // The instance rests on the copy of a queued close, which its row does not name.
+    let copied = InstanceSummary {
+        stage_id: Some(id(13)),
+        generation: 1,
         ..current.clone()
     };
     let joined = InstanceSummary {
@@ -386,7 +387,7 @@ fn stale_checkpoint_seals() {
     let cases = [
         (current, CloseStep::Stage),
         (edited, CloseStep::Seal),
-        (ahead, CloseStep::Seal),
+        (copied, CloseStep::Seal),
         (joined, CloseStep::Seal),
     ];
     for (found, step) in cases {

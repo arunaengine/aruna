@@ -24,6 +24,7 @@ use super::smb_client::{DELETE, FILE_CREATE, FILE_OPEN, NOT_DIRECTORY, READ_ATTR
 use super::smb_client::{READ_DATA, SmbClient, WRITER};
 use super::{BUCKET, HostKey, Mounts, answered, drop_publishing, loopback_tls, server_tls};
 use crate::shared::{TestResult, WAIT_CAP, wait_until};
+use crate::shared::{create_s3_credentials, revoke_s3_credentials};
 
 #[tokio::test]
 async fn cross_protocol_mount() -> TestResult<()> {
@@ -793,10 +794,10 @@ async fn revoked_open_retains() -> TestResult<()> {
 /// The NFS backend, its caller and the open `shared.txt` of a writer, which saves `data`.
 async fn nfs_writer(
     mounts: &Mounts,
+    context: Arc<DriverContext>,
     mount: &MountView,
     data: Option<&'static [u8]>,
 ) -> TestResult<(ArunaNfsBackend, Caller, ObjectRef, OwnerKey)> {
-    let context = mounts.seed.context.clone();
     let (nfs, caller) = mounts.nfs_caller(context, mount).await?;
     let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
     let root = ObjectRef {
@@ -833,8 +834,9 @@ async fn revoked_writer_steps(mounts: &Mounts, data: Option<&'static [u8]>) -> T
     let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
     mounts.put("shared.txt", b"first version").await?;
     let (host, mount) = mounts.bind_host(&HostKey::generate()?).await?;
-    let (nfs, caller, object, owner) = nfs_writer(mounts, &mount, data).await?;
-    let (smb, scope) = mounts.smb_caller(mounts.seed.context.clone()).await?;
+    let context = mounts.seed.context.clone();
+    let (nfs, caller, object, owner) = nfs_writer(mounts, context.clone(), &mount, data).await?;
+    let (smb, scope) = mounts.smb_caller(context).await?;
     let handle = smb_edit(&smb, &scope, "shared.txt", (6, b"EDIT")).await?;
     smb.close(&scope, handle).await?;
 
@@ -852,22 +854,48 @@ async fn revoked_writer_steps(mounts: &Mounts, data: Option<&'static [u8]>) -> T
 #[tokio::test]
 async fn queued_checkpoint_stays() -> TestResult<()> {
     let mounts = Mounts::start(false, None).await?;
-    let result = queued_steps(&mounts).await;
+    let result = queued_steps(&mounts, false).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn refused_delete_stays() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = queued_steps(&mounts, true).await;
     mounts.shutdown().await;
     result
 }
 
 /// An SMB user deletes a file that an NFS writer holds open, so the SMB close stays queued with
-/// the bytes of the file. The next COMMIT of the writer leaves them, and the node starts again.
-async fn queued_steps(mounts: &Mounts) -> TestResult<()> {
+/// the bytes of the file. The next COMMITs of the writer leave them, also once the delete was
+/// `refused` after a restart and recovery keeps the bytes, and the node starts again.
+async fn queued_steps(mounts: &Mounts, refused: bool) -> TestResult<()> {
     let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    let (route, token) = (&mounts.seed.base_url, &mounts.token);
     mounts.put("shared.txt", b"first version").await?;
     let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
-    let (nfs, caller, object, _) = nfs_writer(mounts, &mount, Some(b"saved")).await?;
-    let (smb, scope) = mounts.smb_caller(mounts.seed.context.clone()).await?;
+    let context = mounts.seed.context.clone();
+    let mut writer = nfs_writer(mounts, context.clone(), &mount, Some(b"saved")).await?;
+    let (smb, mut scope) = mounts.smb_caller(context).await?;
+    let keys = create_s3_credentials(route, token, &mounts.group_id).await?;
+    scope.credential.access_key = keys.access_key_id.clone();
+    smb.connect_tree(&scope.credential, &scope.share).await?;
     let handle = smb_edit(&smb, &scope, "shared.txt", (0, b"")).await?;
     smb.set_disposition(&scope, handle, true).await?;
     smb.close(&scope, handle).await?;
+    if refused {
+        revoke_s3_credentials(route, token, &keys.access_key_id).await?;
+        let (context, report) = cold_start(mounts, &stage_dir).await?;
+        assert!(report.corrupt.is_empty(), "{report:?}");
+        wait_until("recovery keeps the queued bytes", WAIT_CAP, || async {
+            let kept = kept_stages(mounts).await;
+            kept.is_ok_and(|kept| kept == ["shared.txt: lost_life"])
+        })
+        .await?;
+        writer = nfs_writer(mounts, Arc::new(context), &mount, Some(b"again")).await?;
+    }
+    let (nfs, caller, object, _) = writer;
     let committed = nfs.commit(&caller, object, 0, 0).await;
     committed.map_err(|status| format!("the NFS call failed: {status:?}"))?;
     // The node refuses to start while a checkpoint that a row names is missing.

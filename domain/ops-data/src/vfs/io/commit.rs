@@ -354,9 +354,7 @@ impl VfsCommitOperation {
         if let Some(current) = &current {
             let overflow = VfsError::Vfs(aruna_core::vfs_effects::VfsFailure::Overflow);
             self.input.record.stage_id = current.stage_id;
-            // A queued SMB close may have sealed the instance further than its row names.
-            let next = current.generation.checked_add(1).ok_or(overflow)?;
-            self.input.record.generation = next.max(self.input.record.generation);
+            self.input.record.generation = current.generation.checked_add(1).ok_or(overflow)?;
         }
         self.input.previous = current;
         self.begin()

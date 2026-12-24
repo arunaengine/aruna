@@ -62,22 +62,6 @@ fn begun() -> VfsCommitOperation {
     operation
 }
 
-#[test]
-fn sealed_generation_counts() {
-    // A queued SMB close may have sealed the instance past the generation its row names.
-    let mut operation = committing();
-    operation.input.record.generation = 9;
-    let found = vfs(VfsEvent::Instance(Some(instance())));
-    operation.next(found).unwrap();
-    operation.next(granted()).unwrap();
-    let row = Value::from(dirty_stage().to_bytes().unwrap());
-    let turn = operation.next(IoResult::Values(vec![Some(row)]));
-    assert!(matches!(
-        asked(&turn),
-        VfsEffect::BeginCheckpoint { generation: 9, .. }
-    ));
-}
-
 // A read from a backend the node lost names it and fails for good, so NFS hints no retry.
 #[test]
 fn missing_backend_fails() {
