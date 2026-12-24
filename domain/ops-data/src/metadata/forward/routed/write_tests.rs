@@ -143,9 +143,14 @@ fn silent_holders_unreachable() {
         let error = MetadataError::InvalidInput("bad frame".to_string());
         Err(PeerRequestError::NotSent(error))
     };
+    let hung_up = || Err(PeerRequestError::Failed(MetadataError::HandleMissing));
+    let timed_out = || Err(PeerRequestError::TimedOut);
     for (answers, unreachable) in [
         ([lost(), lost()], true),
+        ([lost(), timed_out()], true),
         ([Ok(refused()), lost()], false),
+        ([Ok(refused()), timed_out()], false),
+        ([Ok(refused()), hung_up()], false),
         ([lost(), broken()], false),
     ] {
         let mut apply = batch();
