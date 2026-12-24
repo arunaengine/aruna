@@ -653,3 +653,77 @@ async fn random_orders_agree() {
         }
     }
 }
+
+fn lifecycle_event(record: &MetadataEventRecord) -> DocumentEvent {
+    let lifecycle = MetadataLifecycleRecord::for_event(record.clone(), None);
+    let change = aruna_core::storage_entries::lifecycle_revision_change(
+        &lifecycle,
+        record.node_id,
+        record.record.placement,
+    );
+    DocumentEvent::Upsert {
+        event_id: record.event_id,
+        target: DocumentTarget::MetadataDocumentLifecycle {
+            document_id: record.record.document_id,
+        },
+        bytes: postcard::to_allocvec(&lifecycle).unwrap(),
+        change,
+    }
+}
+
+// One receiver applies the concurrent changes together, another between deliveries.
+#[tokio::test]
+async fn revision_survives_batching() {
+    use aruna_core::storage_entries::{shard_revision_read, shard_revision_value};
+
+    let topic = packed_topic(SHARDS[0]);
+    let nodes = [91, 92, 93, 94].map(node);
+    let first = packed_node(91, &nodes[1..]).await.0;
+    let second = packed_node(92, &[nodes[0], nodes[2], nodes[3]]).await.0;
+    let (together, batch_store) = packed_node(93, &nodes[..2]).await;
+    let (apart, serial_store) = packed_node(94, &nodes[..2]).await;
+    first.ensure_sync_topics(&[topic], Vec::new()).unwrap();
+    let create = created(SHARDS[0], 1);
+    let event = lifecycle_event(&create);
+    append_pack(&first, topic, vec![payload(&event)]);
+    for receiver in [&second, &together, &apart] {
+        exchange(&first, receiver, &[topic], || false);
+        receiver.reconcile_document_topics([topic]).await.unwrap();
+    }
+    let actor =
+        |service: &DocumentSyncService| ::irokle::actor_id_for(topic, service.node().peer_id());
+    let (early, late) = if actor(&first) < actor(&second) {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    for (writer, version) in [(early, 2), (late, 1)] {
+        let mut update = updated(&create, version);
+        update.node_id = writer.local_node_id().unwrap();
+        append_pack(writer, topic, vec![payload(&lifecycle_event(&update))]);
+        exchange(writer, &apart, &[topic], || false);
+        apart.reconcile_document_topics([topic]).await.unwrap();
+        exchange(writer, &together, &[topic], || false);
+    }
+    together.reconcile_document_topics([topic]).await.unwrap();
+    let (space, key) = shard_revision_read(event.target(), &create.record.placement);
+    let mut revisions = Vec::new();
+    for (service, storage) in [(&apart, serial_store), (&together, batch_store)] {
+        assert!(cursor_advanced(service, topic).await);
+        for version in [1, 2] {
+            assert!(
+                row_of(&storage, &logged(&updated(&create, version)))
+                    .await
+                    .is_some()
+            );
+        }
+        let bytes = read_storage_value(&storage, space, key.clone())
+            .await
+            .unwrap();
+        revisions.push(shard_revision_value(space, &bytes).unwrap().generation);
+        service.shutdown().await;
+    }
+    first.shutdown().await;
+    second.shutdown().await;
+    assert_eq!(revisions[0], revisions[1]);
+}
