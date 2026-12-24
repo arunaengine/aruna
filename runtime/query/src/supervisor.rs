@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use crate::confine::{Confinement, confine, enforced};
 use crate::frames::{
     BUILD_ID, Hello, WorkerLimits, WorkerReply, WorkerRequest, read_frame, write_frame,
 };
-use crate::worker::WORKER_COMMAND;
+use crate::worker::{EXIT_MEMORY, WORKER_COMMAND};
 
 const MIB: u64 = 1 << 20;
 /// Resident memory a worker may use beyond its DataFusion pool: runtime, buffers and clients.
@@ -279,10 +279,18 @@ async fn run_worker(
     };
     let (reaped, grace) = (worker.child.clone(), reply != Err(QueryError::Deadline));
     let reap = tokio::task::spawn_blocking(move || reap(&reaped, grace));
-    let _ = reap.await;
+    let status = reap.await.ok().flatten();
     if let Err(QueryError::Unavailable(reason)) = &reply {
         let tail = stderr.join().unwrap_or_default();
         warn!(%reason, stderr = %tail, "A query worker ended without an answer");
+        let confinement = worker.confinement.as_ref();
+        if status.and_then(|status| status.code()) == Some(EXIT_MEMORY)
+            || confinement.is_some_and(Confinement::limit_reached)
+        {
+            let reason = "the query needs more memory than a worker may use; run large queries \
+                          as compute jobs";
+            return Err(QueryError::Failed(reason.to_string()));
+        }
     }
     reply
 }
@@ -305,20 +313,19 @@ fn exchange(
 }
 
 /// Waits briefly for a worker that answered, then kills whatever is still running; a worker
-/// past its deadline is killed at once.
-fn reap(child: &Mutex<Child>, grace: bool) {
-    let Ok(mut child) = child.lock() else {
-        return;
-    };
+/// past its deadline is killed at once. Answers how a worker ended that was not killed here.
+fn reap(child: &Mutex<Child>, grace: bool) -> Option<ExitStatus> {
+    let mut child = child.lock().ok()?;
     let started = std::time::Instant::now();
     while grace && started.elapsed() < EXIT_GRACE {
-        if let Ok(Some(_)) = child.try_wait() {
-            return;
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     let _ = child.kill();
     let _ = child.wait();
+    None
 }
 
 fn stderr_tail(mut errors: ChildStderr) -> String {
