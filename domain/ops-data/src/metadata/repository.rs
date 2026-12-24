@@ -315,7 +315,8 @@ mod pure_tests {
     use aruna_core::keyspaces::GROUP_UPDATED_KEYSPACE;
     use aruna_core::keyspaces::METADATA_INDEX_KEYSPACE;
     use aruna_core::keyspaces::{
-        PATH_CLAIM_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
+        PATH_CLAIM_KEYSPACE, RECENT_INDEX_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+        SYNC_REVISION_KEYSPACE,
     };
     use aruna_core::metadata::MetadataEventPayload;
     use aruna_core::storage_entries::{
@@ -450,7 +451,8 @@ mod pure_tests {
         let writes = batch_entries(&record, &audit, audit_id, &outbox)?;
         let registry_key = metadata_registry_key(record.group_id, record.document_id);
         let document_key = metadata_document_key(record.document_id);
-        let [(_, group_key, _), (_, claim_key, _)] = registry_index_entries(&record);
+        let [(_, group_key, _), (_, recent_key, _), (_, claim_key, _)] =
+            registry_index_entries(&record);
         let audit_key = metadata_audit_key(record.group_id, record.document_id, audit_id);
         let outbox_row_key = outbox_key(&outbox);
         let manifest_key = shard_manifest_key(&outbox.placement, &outbox.target);
@@ -458,6 +460,7 @@ mod pure_tests {
             (METADATA_INDEX_KEYSPACE, registry_key),
             (DOCUMENT_INDEX_KEYSPACE, document_key),
             (GROUP_UPDATED_KEYSPACE, group_key),
+            (RECENT_INDEX_KEYSPACE, recent_key),
             (PATH_CLAIM_KEYSPACE, claim_key),
             (METADATA_AUDIT_KEYSPACE, audit_key),
             (SYNC_OUTBOX_KEYSPACE, outbox_row_key),
@@ -497,18 +500,20 @@ mod pure_tests {
         let writes = batch_entries(&record, &audit, audit_id, &delete)?;
         let registry_key = metadata_registry_key(record.group_id, record.document_id);
         let document_key = metadata_document_key(record.document_id);
-        let [(_, group_key, _), (_, claim_key, _)] = registry_index_entries(&record);
+        let [(_, group_key, _), (_, recent_key, _), (_, claim_key, _)] =
+            registry_index_entries(&record);
         let audit_key = metadata_audit_key(record.group_id, record.document_id, audit_id);
         let expected = vec![
             (METADATA_INDEX_KEYSPACE, registry_key),
             (DOCUMENT_INDEX_KEYSPACE, document_key),
             (GROUP_UPDATED_KEYSPACE, group_key),
+            (RECENT_INDEX_KEYSPACE, recent_key),
             (PATH_CLAIM_KEYSPACE, claim_key),
             (METADATA_AUDIT_KEYSPACE, audit_key),
             (SYNC_OUTBOX_KEYSPACE, outbox_key(&delete)),
         ];
 
-        assert_eq!(writes.len(), 6);
+        assert_eq!(writes.len(), 7);
         assert_eq!(keys(&writes), expected);
         for (key_space, _, _) in &writes {
             assert_ne!(*key_space, SYNC_REVISION_KEYSPACE);

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::distribution::validate_distribution_authority;
@@ -15,7 +15,9 @@ use crate::admin_checks::{
     origin_may_publish, revocation_origin_full, service_owner, validate_event_scope,
     validate_shape,
 };
-use crate::admin_documents::{AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget};
+use crate::admin_documents::{
+    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
+};
 use crate::config_authority::{AdminEventValidation, validate_config_authority};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::DocumentTarget;
@@ -23,11 +25,13 @@ use crate::keyspaces::GROUP_KEYSPACE;
 use crate::operation::TransactionMode;
 use crate::reducer::AdminDocumentState;
 use crate::row_plan::{PlanRows, Planned, RowPlan};
+use crate::structs::identity::auth::Role;
 use crate::structs::identity::group::{Group, GroupAuthorizationDocument};
 use crate::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use crate::structs::identity::user::User;
 use crate::structs::placement::record::PlacementRef;
 use crate::sync_checks::published_by;
+use crate::types::RoleId;
 use crate::user::validation::{MERGED_INTO_ATTRIBUTE, MERGED_PREFIX};
 
 /// The realm config and its reducer state, read once for a batch of admin events. Decoding both
@@ -67,6 +71,39 @@ impl RowPlan for ValidateAdminPlan {
     }
 }
 
+/// Installs admin events with `plan` in the transaction that checks each of them once more, since
+/// the rights the first check read may have changed. Answers the first verdict that refuses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedPlan<P> {
+    pub checks: Vec<ValidateAdminPlan>,
+    pub plan: P,
+}
+
+impl<P: RowPlan<Error = ApplyError>> RowPlan for CheckedPlan<P> {
+    type Output = Result<P::Output, AdminEventValidation>;
+    type Error = ApplyError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Step<Planned<Self::Output>> {
+        // A snapshot from outside this transaction could hold old rights.
+        let mut cache = None;
+        for check in &self.checks {
+            let verdict = validate_admin_event(rows, check, &mut cache)?;
+            if verdict != AdminEventValidation::Accepted {
+                return Ok(Planned::output(Err(verdict)));
+            }
+        }
+        let planned = self.plan.plan(rows)?;
+        let output = Ok(planned.output);
+        Ok(Planned::changes(output, planned.deletes, planned.writes))
+    }
+
+    fn conflict_retries() -> u32 {
+        P::conflict_retries()
+    }
+}
+
+/// Decides a change of the realm roles: it counts when its author had the right to it in what
+/// they had seen, whatever happened elsewhere at the same time.
 pub fn validate_realm_authority(
     rows: &mut PlanRows,
     event: &AdminDocumentEvent,
@@ -84,18 +121,24 @@ pub fn validate_realm_authority(
                 "stored realm config has the wrong realm".to_string(),
             ));
         }
-        return Ok(
-            if matches!(
-                config.node_kind(&event.origin_node_id),
-                Some(RealmNodeKind::Management)
-            ) {
-                AdminEventValidation::Accepted
-            } else {
-                AdminEventValidation::Rejected(
-                    "event origin is not a current management node".to_string(),
-                )
-            },
-        );
+        if !matches!(
+            config.node_kind(&event.origin_node_id),
+            Some(RealmNodeKind::Management)
+        ) {
+            return Ok(AdminEventValidation::Rejected(
+                "event origin is not a current management node".to_string(),
+            ));
+        }
+        let stored = realm_authorization(rows, realm_id)?.map(|auth| auth.roles);
+        let stored = stored.unwrap_or_default();
+        let first = AdminDocumentState::new(event.target.clone());
+        let state = previous_state.unwrap_or(&first);
+        return Ok(match realm_author_allowed(state, &stored, event) {
+            true => AdminEventValidation::Accepted,
+            false => AdminEventValidation::Rejected(
+                "actor lacked realm administrator authority".to_string(),
+            ),
+        });
     }
 
     let current_auth = realm_authorization(rows, realm_id)?;
@@ -120,6 +163,53 @@ pub fn validate_realm_authority(
             reason: "current realm config is unavailable".to_string(),
         }
     })
+}
+
+/// Whether the author of a change of realm roles had the right to it in what they had seen. Until
+/// somebody administers the realm, a user may claim the administrator role for themselves.
+fn realm_author_allowed(
+    state: &AdminDocumentState,
+    stored: &HashMap<RoleId, Role>,
+    event: &AdminDocumentEvent,
+) -> bool {
+    let (author, realm_id) = (event.actor.user_id, event.actor.realm_id);
+    let (changed, assigned) = match &event.op {
+        AdminDocumentOperation::RealmAssignmentRemoved { user_id, .. } if *user_id == author => {
+            return true;
+        }
+        AdminDocumentOperation::RealmAssignmentAdded { role_id, user_id } => {
+            (user_id.to_string(), Some((*role_id, *user_id)))
+        }
+        AdminDocumentOperation::RealmAssignmentRemoved { user_id, .. } => {
+            (user_id.to_string(), None)
+        }
+        AdminDocumentOperation::RealmRoleAdded { role_id }
+        | AdminDocumentOperation::RealmRoleCreated {
+            role: AdminRoleDefinition { role_id, .. },
+        } => (role_id.to_string(), None),
+        _ => return false,
+    };
+    if !state.administered(stored, &event.observed) {
+        let role_id = match &event.op {
+            AdminDocumentOperation::RealmAssignmentAdded { role_id, user_id }
+                if *user_id == author =>
+            {
+                role_id
+            }
+            AdminDocumentOperation::RealmRoleAdded { role_id }
+            | AdminDocumentOperation::RealmRoleCreated {
+                role: AdminRoleDefinition { role_id, .. },
+            } => role_id,
+            _ => return false,
+        };
+        return state.administrator_role(*role_id, Some(&event.observed));
+    }
+    let roles = state.roles_known(author, stored, &event.observed);
+    // An account merge hands each role of the merged account to the surviving account.
+    let handed =
+        assigned.is_some_and(|(role_id, _)| roles.iter().any(|role| role.role_id == role_id));
+    let path = format!("/{realm_id}/admin/roles/{changed}");
+    handed || has_write_permission(author, &path, roles.iter())
 }
 
 pub fn validate_user_authority(
@@ -452,6 +542,13 @@ pub fn validate_group_authority(
             "stored authorization identity does not match the group".to_string(),
         ));
     }
+    // The group's own roles count as the author had seen them, so every node gives one verdict.
+    let first = AdminDocumentState::new(event.target.clone());
+    let author_roles = previous_state.unwrap_or(&first).roles_known(
+        event.actor.user_id,
+        &group_auth.roles,
+        &event.observed,
+    );
     // An account merge hands each role of the merged account to the surviving account; only a
     // management node merges, after both accounts proved a fresh login.
     if let AdminDocumentOperation::GroupAssignmentAdded { role_id, .. } = &event.op
@@ -459,10 +556,7 @@ pub fn validate_group_authority(
             config.node_kind(&event.origin_node_id),
             Some(RealmNodeKind::Management)
         )
-        && group_auth
-            .roles
-            .get(role_id)
-            .is_some_and(|role| role.assigned_users.contains(&event.actor.user_id))
+        && author_roles.iter().any(|role| role.role_id == *role_id)
     {
         return Ok(AdminEventValidation::Accepted);
     }
@@ -497,13 +591,13 @@ pub fn validate_group_authority(
         has_write_permission(
             event.actor.user_id,
             path,
-            realm_auth.roles.values().chain(group_auth.roles.values()),
+            realm_auth.roles.values().chain(&author_roles),
         )
     });
     Ok(if allowed {
         AdminEventValidation::Accepted
     } else {
-        AdminEventValidation::Rejected("actor lacks current group write authority".to_string())
+        AdminEventValidation::Rejected("actor lacked group write authority".to_string())
     })
 }
 
@@ -545,6 +639,9 @@ pub fn validate_admin_event(
                 return reject("admin event target is not a realm config");
             };
             let snapshot = config_snapshot(rows, cache, event_realm_id)?;
+            if installed(snapshot.state.as_ref(), event) {
+                return Ok(AdminEventValidation::Accepted);
+            }
             let authorized =
                 validate_config_authority(snapshot.config.as_ref(), event, snapshot.state.as_ref());
             if !matches!(authorized, AdminEventValidation::Accepted) {
@@ -554,6 +651,9 @@ pub fn validate_admin_event(
         }
         family => {
             let previous_state = reducer_state(rows, &event.target)?;
+            if installed(previous_state.as_ref(), event) {
+                return Ok(AdminEventValidation::Accepted);
+            }
             let authorized = match family {
                 AdminOperationFamily::RealmAuthorization => {
                     validate_realm_authority(rows, event, previous_state.as_ref())?
@@ -657,6 +757,14 @@ fn config_snapshot(
     });
     *cache = Some(snapshot.clone());
     Ok(snapshot)
+}
+
+/// Whether the event already counts here. A pass that lost its last commit reads its events again,
+/// and a later one of them may have taken the author's right.
+fn installed(state: Option<&AdminDocumentState>, event: &AdminDocumentEvent) -> bool {
+    state.is_some_and(|state| {
+        state.target == event.target && state.applied_event_ids.contains(&event.event_id)
+    })
 }
 
 /// Whether the reducer accepts the event; a rejected reduction is malformed

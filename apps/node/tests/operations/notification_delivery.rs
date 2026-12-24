@@ -49,7 +49,7 @@ use ulid::Ulid;
 use crate::convergence::wait_for_convergence;
 use crate::topology::mesh;
 use crate::topology::store_realm_config;
-use crate::topology::{realm_config_for, user_with_holder};
+use crate::topology::{limit_dials, realm_config_for, user_with_holder};
 use crate::user_calls::{list_for_user, mark_for_user, unread_for_user};
 
 const LIST_LIMIT: u32 = LIST_MAX_LIMIT as u32;
@@ -366,6 +366,7 @@ async fn dispatch_proxies_nonholder() -> Result<(), Box<dyn std::error::Error>> 
     ));
 
     // An unreachable holder surfaces as a Remote proxy error (mapped to 502).
+    limit_dials(nodes.iter().map(|node| &node.net), holder).await;
     nodes[2].net.shutdown().await;
     let remote = wait_dispatch_error(reader_ctx.as_ref(), reader_id, recipient).await;
     assert!(matches!(remote, NotificationDispatchError::Remote(_)));
@@ -761,6 +762,14 @@ impl SettingRealm {
         Ok(drive(set, self.context(index)).await?)
     }
 
+    /// Stops the first `count` nodes, which are management nodes.
+    async fn stop_first(&self, count: usize) {
+        for node in &self.nodes[..count] {
+            limit_dials(self.nodes.iter().map(|node| &node.net), node.net.node_id()).await;
+            node.net.shutdown().await;
+        }
+    }
+
     async fn shutdown(self) {
         shutdown_nodes(self.nodes).await;
     }
@@ -844,8 +853,7 @@ async fn one_manager_opens() -> TestResult<()> {
     let realm = SettingRealm::spawn(85).await?;
     let owner = UserId::local(Ulid::generate(), realm.realm_id);
     let outcome = realm.set(3, owner, HOOK_URL).await?;
-    realm.nodes[0].net.shutdown().await;
-    realm.nodes[1].net.shutdown().await;
+    realm.stop_first(2).await;
     let Delivery::Send(winner) = realm.decide(3, owner).await else {
         panic!("C opens the secret");
     };
@@ -860,9 +868,7 @@ async fn management_outage_waits() -> TestResult<()> {
     // Writes need no management node; a delivery waits while none opens the secret.
     let realm = SettingRealm::spawn(86).await?;
     let owner = UserId::local(Ulid::generate(), realm.realm_id);
-    for node in &realm.nodes[..3] {
-        node.net.shutdown().await;
-    }
+    realm.stop_first(3).await;
     let outcome = realm.set(3, owner, HOOK_URL).await?;
     assert_eq!(outcome.subscription.stamp.counter, 1);
     let Delivery::Wait(_, delay) = realm.decide(3, owner).await else {

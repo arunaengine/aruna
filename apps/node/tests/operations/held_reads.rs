@@ -36,6 +36,7 @@ use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::metadata::shard_sweep::{ShardSweep, ShardSweepOperation};
 use aruna_ops_identity::realm::mutate_placement::RealmPlacementMutation;
 use aruna_runner::driver::{DriverContext, drive};
+use futures_util::future::try_join_all;
 use ulid::Ulid;
 
 use crate::convergence::wait_for_convergence;
@@ -490,8 +491,10 @@ async fn holders_down_answered() -> TestResult<()> {
                 .iter()
                 .all(|holder| doomed[..=down].contains(holder))
         };
-        for node in &running {
-            let auth = caller(&realm, user);
+        // Every node waits for the silent holders itself, so all are asked at the same time.
+        let (realm, model, gone) = (&realm, &model, &gone);
+        let asked = running.iter().map(|node| async move {
+            let auth = caller(realm, user);
             let page = list(
                 node,
                 realm.realm_id,
@@ -522,7 +525,9 @@ async fn holders_down_answered() -> TestResult<()> {
                     assert_eq!(by_id, Err(MetadataApiError::ServiceUnavailable));
                 }
             }
-        }
+            TestResult::Ok(())
+        });
+        try_join_all(asked).await?;
     }
     realm.shutdown().await;
     Ok(())

@@ -10,7 +10,7 @@ use aruna_core::effects::{Effect, IterStart, StorageEffect};
 use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, GROUP_UPDATED_KEYSPACE, METADATA_INDEX_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, RECENT_INDEX_KEYSPACE,
 };
 use aruna_core::metadata::MetadataEventRecord;
 use aruna_core::metadata::api::{ListPosition, MetadataListOrder};
@@ -18,8 +18,8 @@ use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::decode;
 use aruna_core::storage_entries::{
     group_updated_key, logged_event_reads, logged_event_value, metadata_document_key,
-    metadata_registry_key, metadata_registry_prefix, parse_group_updated, pending_projection_key,
-    pending_projection_target,
+    metadata_registry_key, metadata_registry_prefix, parse_group_updated, parse_recent_key,
+    pending_projection_key, pending_projection_target, recent_index_key,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::{GroupId, Key, KeySpace, Value};
@@ -30,9 +30,6 @@ use crate::metadata::repository::held_record;
 
 /// Waiting changes one page looks at. Later ones appear once they are projected.
 const PENDING_BUDGET: usize = 512;
-
-/// The fewest rows read of each group when all are merged by time.
-const GROUP_ROWS: usize = 4;
 
 const LAST_DOCUMENT: Ulid = Ulid::from_bytes([u8::MAX; 16]);
 
@@ -62,10 +59,6 @@ type PageTurn = Result<Next<RecordPage>, LiveRecordsError>;
 #[derive(Debug, PartialEq)]
 enum PageStage {
     Index,
-    /// The first row of the next group, behind the groups found so far.
-    Groups(Vec<GroupId>),
-    /// The latest rows of the last of these groups, with the places of those before it.
-    Latest(Vec<GroupId>, Vec<ListPosition>),
     /// The records of these places of a time index.
     Records(Vec<ListPosition>),
     Markers,
@@ -80,10 +73,34 @@ enum PageStage {
 pub struct RecordPageOperation {
     walk: RecordWalk,
     limit: usize,
-    /// The rows read of each group when all are merged by time.
-    share: usize,
     page: RecordPage,
     stage: PageStage,
+}
+
+impl Operation for RecordPageOperation {
+    type Output = RecordPage;
+    type Error = LiveRecordsError;
+
+    fn first(&mut self) -> PageTurn {
+        self.index()
+    }
+
+    fn next(&mut self, result: IoResult) -> PageTurn {
+        match std::mem::replace(&mut self.stage, PageStage::Index) {
+            PageStage::Index => self.indexed(result),
+            PageStage::Records(places) => self.named(places, result),
+            PageStage::Markers => self.marked(result),
+            PageStage::Waiting(targets) => self.waiting(targets, result),
+            PageStage::Live(mut live) => {
+                let turn = live.next(result)?;
+                Ok(self.finished(turn))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
 }
 
 impl RecordPageOperation {
@@ -91,16 +108,16 @@ impl RecordPageOperation {
         Self {
             walk,
             limit,
-            share: limit,
             page: RecordPage::default(),
             stage: PageStage::Index,
         }
     }
 
-    /// Reads the records in document order, or by the time index, which has each group on its own.
+    /// Reads the records in document order, or backwards by the time of their last change.
     fn index(&mut self) -> PageTurn {
         let (after, group_id) = (self.walk.after, self.walk.group_id);
         self.stage = PageStage::Index;
+        let (at, id) = after.unwrap_or((u64::MAX, LAST_DOCUMENT));
         let (key_space, start) = match (self.walk.order, group_id) {
             (MetadataListOrder::Created, None) => {
                 let start = after.map(|(_, id)| IterStart::After(metadata_document_key(id)));
@@ -112,65 +129,16 @@ impl RecordPageOperation {
                 (METADATA_INDEX_KEYSPACE, start)
             }
             (MetadataListOrder::Recent, Some(group_id)) => {
-                return Ok(Next::Call(self.latest(group_id, self.limit)));
+                let start = IterStart::Before(group_updated_key(group_id, at, id));
+                (GROUP_UPDATED_KEYSPACE, Some(start))
             }
-            (MetadataListOrder::Recent, None) => return Ok(self.next_group(Vec::new())),
+            (MetadataListOrder::Recent, None) => {
+                let start = IterStart::Before(recent_index_key(at, id));
+                (RECENT_INDEX_KEYSPACE, Some(start))
+            }
         };
         let prefix = group_id.map(metadata_registry_prefix);
         Ok(Next::Call(scan(key_space, prefix, start, self.limit)))
-    }
-
-    fn latest(&self, group_id: GroupId, limit: usize) -> IoCall {
-        let (at, id) = self.walk.after.unwrap_or((u64::MAX, LAST_DOCUMENT));
-        let start = IterStart::Before(group_updated_key(group_id, at, id));
-        let prefix = Some(metadata_registry_prefix(group_id));
-        scan(GROUP_UPDATED_KEYSPACE, prefix, Some(start), limit)
-    }
-
-    fn next_group(&mut self, groups: Vec<GroupId>) -> Next<RecordPage> {
-        let last = groups.last();
-        let start =
-            last.map(|id| IterStart::After(group_updated_key(*id, u64::MAX, LAST_DOCUMENT)));
-        self.stage = PageStage::Groups(groups);
-        Next::Call(scan(GROUP_UPDATED_KEYSPACE, None, start, 1))
-    }
-
-    fn grouped(&mut self, mut groups: Vec<GroupId>, result: IoResult) -> PageTurn {
-        let (rows, _) = result.page()?;
-        if let Some((key, _)) = rows.first() {
-            groups.push(parse_group_updated(key).map_err(invalid)?.0);
-            return Ok(self.next_group(groups));
-        }
-        self.share = (self.limit / groups.len().max(1)).max(GROUP_ROWS);
-        self.next_latest(groups, Vec::new())
-    }
-
-    /// Reads the latest rows of each group in turn, then goes on with all of them.
-    fn next_latest(&mut self, groups: Vec<GroupId>, places: Vec<ListPosition>) -> PageTurn {
-        let Some(group_id) = groups.last().copied() else {
-            return self.placed(places);
-        };
-        let latest = self.latest(group_id, self.share);
-        self.stage = PageStage::Latest(groups, places);
-        Ok(Next::Call(latest))
-    }
-
-    /// Adds the rows of a group. A group with more rows ends the step at the last one read, since
-    /// its next one may come before rows of the others.
-    fn latest_read(
-        &mut self,
-        mut groups: Vec<GroupId>,
-        mut places: Vec<ListPosition>,
-        result: IoResult,
-    ) -> PageTurn {
-        let (rows, more) = result.page()?;
-        let read = updated_places(&rows)?;
-        if let Some(end) = more.and(read.last().copied()) {
-            self.page.end = Some(self.page.end.map_or(end, |other| other.max(end)));
-        }
-        places.extend(read);
-        groups.pop();
-        self.next_latest(groups, places)
     }
 
     fn indexed(&mut self, result: IoResult) -> PageTurn {
@@ -183,21 +151,22 @@ impl RecordPageOperation {
             self.page.end = more.and(last);
             return self.markers();
         }
-        let places = updated_places(&rows)?;
+        let places = self.places(&rows).map_err(invalid)?;
         self.page.end = more.and(places.last().copied());
-        self.placed(places)
-    }
-
-    /// Reads the records of these places of the time index, latest first, up to the end of the step.
-    fn placed(&mut self, mut places: Vec<ListPosition>) -> PageTurn {
-        let end = self.page.end;
-        places.retain(|place| end.is_none_or(|end| *place >= end));
-        places.sort_unstable_by(|left, right| right.cmp(left));
         let reads = (places.iter())
             .map(|(_, id)| (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(*id)))
             .collect();
         self.stage = PageStage::Records(places);
         Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    /// The places that rows of a time index name.
+    fn places(&self, rows: &[(Key, Value)]) -> Result<Vec<ListPosition>, ConversionError> {
+        let place = |key: &Key| match self.walk.group_id {
+            Some(_) => parse_group_updated(key).map(|(_, at, id)| (at, id)),
+            None => parse_recent_key(key),
+        };
+        rows.iter().map(|(key, _)| place(key)).collect()
     }
 
     /// Keeps the records that are still at the place their index row names.
@@ -329,34 +298,6 @@ impl RecordPageOperation {
     }
 }
 
-impl Operation for RecordPageOperation {
-    type Output = RecordPage;
-    type Error = LiveRecordsError;
-
-    fn first(&mut self) -> PageTurn {
-        self.index()
-    }
-
-    fn next(&mut self, result: IoResult) -> PageTurn {
-        match std::mem::replace(&mut self.stage, PageStage::Index) {
-            PageStage::Index => self.indexed(result),
-            PageStage::Groups(groups) => self.grouped(groups, result),
-            PageStage::Latest(groups, places) => self.latest_read(groups, places, result),
-            PageStage::Records(places) => self.named(places, result),
-            PageStage::Markers => self.marked(result),
-            PageStage::Waiting(targets) => self.waiting(targets, result),
-            PageStage::Live(mut live) => {
-                let turn = live.next(result)?;
-                Ok(self.finished(turn))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
-    }
-}
-
 /// The record a waiting event leaves, if it changes the stored one; only a create needs none. As
 /// its row will do, it keeps new readers out until the graph of the event is there.
 fn changed(
@@ -371,15 +312,6 @@ fn changed(
         true => held_record(Some(&stored), &event.record),
         false => stored,
     })
-}
-
-/// The places of rows of the time index.
-fn updated_places(rows: &[(Key, Value)]) -> Result<Vec<ListPosition>, LiveRecordsError> {
-    let places = rows.iter().map(|(key, _)| {
-        let (_, updated_at_ms, document_id) = parse_group_updated(key).map_err(invalid)?;
-        Ok((updated_at_ms, document_id))
-    });
-    places.collect()
 }
 
 fn invalid(error: ConversionError) -> LiveRecordsError {

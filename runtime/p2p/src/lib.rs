@@ -626,6 +626,16 @@ impl NetHandle {
         *self.inner.dropped_answer.lock() = Some(payload);
     }
 
+    /// Test hook: a dial to `peer` gives up after `limit`, for a peer that the test stops. The
+    /// limit of every other dial stays.
+    #[cfg(feature = "test-hooks")]
+    pub async fn limit_dials(&self, peer: NodeId, limit: Duration) {
+        let limited = self.inner.connection_pool.limit_dials(peer, limit).await;
+        if let Err(error) = limited {
+            debug!(%peer, %error, "Connection pool stopped before the dial limit");
+        }
+    }
+
     #[cfg(feature = "test-hooks")]
     pub(crate) fn take_dropped(&self, answer: &[u8]) -> bool {
         let mut dropped = self.inner.dropped_answer.lock();

@@ -24,6 +24,7 @@ pub mod overlay;
 pub mod paths;
 pub mod placement;
 pub mod revocation;
+mod rights;
 mod snapshot;
 pub mod targets;
 
@@ -190,6 +191,7 @@ impl AdminDocumentState {
         if self.event_path_stale(event, path) {
             return current;
         }
+        self.keep_replaced(event, path, value.is_none());
         self.remove_superseded_conflicts(event, path);
 
         if self.conflicts.contains_key(path) {
@@ -343,6 +345,8 @@ pub enum AdminDocumentError {
     TargetMismatch,
     #[error("admin document event operation is not supported for target")]
     UnsupportedTarget,
+    #[error("the administrator role cannot be removed or changed")]
+    AdministratorRole,
     #[error("invalid group join request or decision")]
     InvalidJoinRequest,
     #[error("group deletion certificate is invalid")]

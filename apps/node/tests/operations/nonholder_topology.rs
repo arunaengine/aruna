@@ -192,6 +192,7 @@ async fn record_routes_owner() -> TestResult<()> {
     assert_eq!(routed.job_id, submitted.job_id);
     assert_eq!(routed.owner_node_id, owner_id);
 
+    realm.limit_dials(owner_id).await;
     realm.find(owner_id).net.shutdown().await;
     let down = read_record_routed(
         probe.context.as_ref(),
@@ -620,6 +621,7 @@ async fn owner_down_unavailable() -> TestResult<()> {
     .await?;
     let probe = realm.node(1);
 
+    realm.limit_dials(owner_id).await;
     realm.find(owner_id).net.shutdown().await;
 
     let status = read_job_routed(

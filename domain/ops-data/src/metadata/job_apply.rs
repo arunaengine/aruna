@@ -184,10 +184,7 @@ impl StagedJob {
             StagedRaw::Known { .. } => vec![graph_materialization_effect(&self.event)],
             // A batch carries quads only, so the readers of the event come before it.
             StagedRaw::Merge(_) => vec![
-                MetadataEffect::SetGraphPolicy {
-                    graph_iri: graph_iri.clone(),
-                    policy: event_policy(&self.event),
-                },
+                policy_effect(&self.event),
                 graph_materialization_effect(&self.event),
             ],
         };
@@ -696,13 +693,17 @@ impl MaterializationJobOperation {
             self.stage = JobStage::State;
             return Ok(Next::Call(IoCall::child(read)));
         }
-        // A batch carries quads only, so the event's visibility is applied here the
-        // way a crate replacement used to carry it.
-        let effect = MetadataEffect::SetGraphPolicy {
-            graph_iri: event.record.graph_iri.clone(),
-            policy: event_policy(event),
-        };
-        self.change_graph(JobStage::Policy, effect)
+        let (stage, effect) = self.first_change(event);
+        self.change_graph(stage, effect)
+    }
+
+    /// The first of the two calls that change the graph and its readers, as a batch carries quads
+    /// only. Further readers come second, so that no graph names them beside its old content.
+    fn first_change(&self, event: &MetadataEventRecord) -> (JobStage, MetadataEffect) {
+        match self.opens(event) {
+            true => (JobStage::Change, graph_materialization_effect(event)),
+            false => (JobStage::Policy, policy_effect(event)),
+        }
     }
 
     /// Merges the origin's batch or joins a checkpoint's graph state, then re-renders and
@@ -732,6 +733,10 @@ impl MaterializationJobOperation {
         let graph_iri = event.record.graph_iri.clone();
         match stage {
             JobStage::Policy => match graph_event(result)? {
+                MetadataEvent::GraphPolicySet { .. } if self.opens(event) => {
+                    self.stage = JobStage::Export;
+                    Ok(graph_call(MetadataEffect::ExportRoCrate { graph_iri }))
+                }
                 MetadataEvent::GraphPolicySet { .. } => {
                     self.stage = JobStage::Change;
                     Ok(graph_call(graph_materialization_effect(event)))
@@ -744,14 +749,19 @@ impl MaterializationJobOperation {
                 // The shapes of a Profile may come from another node, which no commit waits for.
                 if revision.is_some_and(|revision| submission_profile_tag(&revision.jsonld)) {
                     self.mode.stages = false;
-                    let policy = event_policy(event);
-                    let policy = MetadataEffect::SetGraphPolicy { graph_iri, policy };
-                    return self.change_graph(JobStage::Policy, policy);
+                    let (stage, effect) = self.first_change(event);
+                    return self.change_graph(stage, effect);
                 }
                 // The create may have left rows, which only its status told until this event came.
                 self.stage_job(event, StagedRaw::Merge(RawStateCache::of(state)), false)
             }
             JobStage::Change => match graph_event(result)? {
+                MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. }
+                    if self.opens(event) =>
+                {
+                    self.stage = JobStage::Policy;
+                    Ok(graph_call(policy_effect(event)))
+                }
                 MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. } => {
                     self.stage = JobStage::Export;
                     let export = MetadataEffect::ExportRoCrate { graph_iri };
@@ -955,6 +965,13 @@ fn stamp_verdict(
 /// Whether a registry row belongs to a later revision of its document.
 fn was_revised(row: &MetadataRegistryRecord) -> bool {
     row.last_event_id != row.establishing_event_id
+}
+
+fn policy_effect(event: &MetadataEventRecord) -> MetadataEffect {
+    MetadataEffect::SetGraphPolicy {
+        graph_iri: event.record.graph_iri.clone(),
+        policy: event_policy(event),
+    }
 }
 
 pub(super) fn graph_materialization_effect(event: &MetadataEventRecord) -> MetadataEffect {

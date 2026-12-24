@@ -6,7 +6,9 @@
 use aruna_config::settings::Settings;
 use aruna_core::calls::IoError;
 use aruna_core::errors::StorageError;
-use aruna_core::keyspaces::{NODE_STATE_KEYSPACE, RETIRED_KEYSPACES};
+use aruna_core::keyspaces::{
+    METADATA_INDEX_KEYSPACE, NODE_STATE_KEYSPACE, RECENT_INDEX_KEYSPACE, RETIRED_KEYSPACES,
+};
 use aruna_core::structs::identity::node_layout::{
     LAYOUT_NUMBER, MERGE_ROWS, REFUSED_EXIT_CODE, StoreMerge,
 };
@@ -209,8 +211,8 @@ impl std::fmt::Display for LayoutRefused {
             LayoutError::OldForm { keyspace } => write!(
                 f,
                 "The database at {path} holds metadata documents in an older form: an earlier \
-                 build wrote rows in `{keyspace}`, which this build does not read, so it would \
-                 miss them. {NO_UPGRADE}"
+                 build wrote the rows in `{keyspace}`, and this build would miss documents. \
+                 {NO_UPGRADE}"
             ),
             LayoutError::NoIdentity => write!(
                 f,
@@ -267,21 +269,25 @@ fn holds_rows(storage: &StorageHandle) -> Result<bool, IoError> {
     Ok(false)
 }
 
-/// The first keyspace that only earlier builds wrote and that still holds rows.
+/// The first keyspace with rows of documents that only an earlier build can have written.
 fn retired_rows(storage: &StorageHandle) -> Result<Option<&'static str>, IoError> {
     let Some(database) = storage.database() else {
         return Ok(None);
     };
     let failed =
         |error: commonstorage::Error| IoError::Storage(StorageError::ReadError(error.to_string()));
+    let holds_rows = |name| match database.existing_keyspace(name).map_err(failed)? {
+        Some(rows) => rows.is_empty().map(|empty| !empty).map_err(failed),
+        None => Ok(false),
+    };
     for name in RETIRED_KEYSPACES {
-        if let Some(rows) = database.existing_keyspace(name).map_err(failed)?
-            && !rows.is_empty().map_err(failed)?
-        {
+        if holds_rows(name)? {
             return Ok(Some(name));
         }
     }
-    Ok(None)
+    // Every document has a row in both, unless a build without the index by time entered it.
+    let lacks_index = holds_rows(METADATA_INDEX_KEYSPACE)? && !holds_rows(RECENT_INDEX_KEYSPACE)?;
+    Ok(lacks_index.then_some(METADATA_INDEX_KEYSPACE))
 }
 
 /// The doctor command that copies the node of `settings` to the database they name.
@@ -414,27 +420,35 @@ mod tests {
     #[tokio::test]
     async fn refuses_older_form() {
         for kind in DatabaseKind::DURABLE {
-            let temp = tempdir().expect("temp dir");
-            let number = encode_layout(LAYOUT_NUMBER).to_vec();
-            let identity = b"identity".to_vec();
-            let rows = [(LAYOUT_ROW, number), (NODE_STATE_KEY, identity)];
-            let storage = store_on(*kind, &temp, &rows).await;
-            check_layout(&storage, "/data").await.expect("starts");
-            storage
-                .send_storage_effect(StorageEffect::Write {
-                    key_space: RETIRED_KEYSPACES[0],
-                    key: vec![1].into(),
-                    value: vec![2].into(),
-                    txn_id: None,
-                })
-                .await;
+            for name in RETIRED_KEYSPACES.iter().chain(&[METADATA_INDEX_KEYSPACE]) {
+                let temp = tempdir().expect("temp dir");
+                let number = encode_layout(LAYOUT_NUMBER).to_vec();
+                let identity = b"identity".to_vec();
+                let rows = [(LAYOUT_ROW, number), (NODE_STATE_KEY, identity)];
+                let storage = store_on(*kind, &temp, &rows).await;
+                check_layout(&storage, "/data").await.expect("starts");
+                let write = async |key_space| {
+                    let write = StorageEffect::Write {
+                        key_space,
+                        key: vec![1].into(),
+                        value: vec![2].into(),
+                        txn_id: None,
+                    };
+                    storage.send_storage_effect(write).await;
+                };
+                write(*name).await;
 
-            let refused = check_layout(&storage, "/data").await.expect_err("refused");
+                let refused = check_layout(&storage, "/data").await.expect_err("refused");
 
-            assert_eq!(refused.exit_code(), REFUSED_EXIT_CODE);
-            let message = refused.to_string();
-            assert!(message.contains(RETIRED_KEYSPACES[0]), "{message}");
-            assert!(message.contains(NO_UPGRADE), "{message}");
+                assert_eq!(refused.exit_code(), REFUSED_EXIT_CODE);
+                let message = refused.to_string();
+                assert!(message.contains(*name), "{message}");
+                assert!(message.contains(NO_UPGRADE), "{message}");
+
+                write(RECENT_INDEX_KEYSPACE).await;
+                let whole = check_layout(&storage, "/data").await.is_ok();
+                assert_eq!(whole, *name == METADATA_INDEX_KEYSPACE, "{name}");
+            }
         }
     }
 

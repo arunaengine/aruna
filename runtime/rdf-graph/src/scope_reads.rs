@@ -73,7 +73,9 @@ impl Seen {
             }
             Self::Checked(gate) => {
                 let gate = gate.clone();
-                ReadScope::Visible(Arc::new(move |graph_iri: &str| gate.admits(graph_iri)))
+                ReadScope::Visible(Arc::new(move |graph_iri, policy| {
+                    gate.admits(graph_iri, policy)
+                }))
             }
         }
     }

@@ -11,6 +11,7 @@ use aruna_api::routes::sync::{
     ApiReferenceHandling, ApiSyncMode, CreateSyncRequest, SyncDetailResponse,
     SyncRelationshipResponse, SyncSourceRequest, SyncTargetRequest,
 };
+use aruna_clock::unix_timestamp_millis;
 use aruna_core::compute::SecretBytes;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
@@ -33,13 +34,16 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::encryption::public_key_of;
 use aruna_core::structs::storage::format::EncodingClass;
-use aruna_core::structs::storage::mirror_repair::{SyncMirrorIntent, SyncMirrorRecord};
+use aruna_core::structs::storage::mirror_repair::{
+    RECONCILE_GRACE, SyncMirrorIntent, SyncMirrorRecord, repair_entry,
+};
 use aruna_core::structs::storage::replication_queue::{LiveObligationRecord, live_obligation_key};
 use aruna_core::structs::storage::usage::UsageCounters;
 use aruna_core::structs::sync_relationship::{SyncRelationship, SyncState, sync_relationship_key};
 use aruna_core::user::id::UserId;
 use aruna_kpabe::envelope::Envelope;
 use aruna_kpabe::scheme::UserKey;
+use aruna_ops_data::replication::mirror_repair::drain::RestoreTimerOperation;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_runner::driver::{DriverContext, drive};
@@ -1317,6 +1321,7 @@ async fn orphan_mirror_rollback() -> TestResult<()> {
             .await?;
         let creator_token = harness.add_member(creator_id).await?;
         seed_net.drop_answer(mirror_created_answer());
+        let asked_at = unix_timestamp_millis();
         let response = reqwest::Client::new()
             .post(format!(
                 "{}/api/v1/data/sync/relationships",
@@ -1359,9 +1364,11 @@ async fn orphan_mirror_rollback() -> TestResult<()> {
             return Err(std::io::Error::other("repair keyspace scan failed").into());
         };
         assert_eq!(values.len(), 1);
-        let record: SyncMirrorRecord = postcard::from_bytes(&values[0].1)?;
+        let mut record: SyncMirrorRecord = postcard::from_bytes(&values[0].1)?;
         assert_eq!(record.intent, SyncMirrorIntent::Reconcile);
         assert!(!record.rollback);
+        let grace_ms = RECONCILE_GRACE.as_millis() as u64;
+        assert!(record.due_at_ms >= asked_at + grace_ms);
         assert_eq!(record.relationship.created_by, creator_id);
         assert_eq!(record.relationship.source.bucket(), Some(source_bucket));
         assert_eq!(record.relationship.target.bucket(), Some(target_bucket));
@@ -1431,6 +1438,22 @@ async fn orphan_mirror_rollback() -> TestResult<()> {
             .await?
         );
 
+        // The grace passes: the row is due now, and the timer reads it again.
+        record.due_at_ms = 0;
+        let (key_space, key, value) = repair_entry(record)?;
+        let seed = harness.seed.context.as_ref();
+        let write = StorageEffect::Write {
+            key_space,
+            key,
+            value,
+            txn_id: None,
+        };
+        let written = seed.storage_handle.send_storage_effect(write).await;
+        assert!(matches!(
+            written,
+            Event::Storage(StorageEvent::WriteResult { .. })
+        ));
+        drive(RestoreTimerOperation::new(), seed).await?;
         wait_until("orphan sync mirror rollback", shared::WAIT_CAP, || async {
             let mirror = row_exists(
                 &harness.joiner.context,

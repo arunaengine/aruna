@@ -87,10 +87,9 @@ enum QueryStage {
     Store(MetadataQueryResults),
 }
 
-/// One SPARQL query over the graphs a caller may read, or exactly over those of a filter, which
-/// names only such ones. Without a filter the rights of the caller decide per graph the query
-/// touches, so it loads no list of them. Callers of the same scope share results through the
-/// query cache. The query starts again when a document changed who may read it meanwhile.
+/// One SPARQL query over the graphs a caller may read, or exactly over those of a filter. Without
+/// one the caller's rights decide per graph the query touches. Callers of one scope share results
+/// through the query cache. A document that changed its readers meanwhile starts the query again.
 #[derive(Debug, PartialEq)]
 pub struct LocalQueryOperation {
     realm_id: RealmId,

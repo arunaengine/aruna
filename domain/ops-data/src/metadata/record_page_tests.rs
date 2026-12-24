@@ -182,10 +182,11 @@ async fn walks_in_order() {
     }
 }
 
-// A change of a record leaves no second place in an index, even if its old rows are still there.
+// A change of a record leaves no second place in an index, even if its old rows are still there,
+// and an old row between two records does not end the walk.
 #[tokio::test]
 async fn moved_record_once() {
-    let old = record(group(1), 1, 10);
+    let old = record(group(1), 1, 60);
     let new = MetadataRegistryRecord {
         updated_at_ms: 90,
         document_path: "datasets/renamed".to_string(),
@@ -205,6 +206,95 @@ async fn moved_record_once() {
     }
     store.delete(registry_delete_entries(&new)).await;
     assert_eq!(store.walk(walk(Recent, None), 5).await, vec![2]);
+}
+
+// The latest documents of any number of groups come from one scan and one read of their records.
+#[test]
+fn groups_share_scan() {
+    let records: Vec<_> = (1..=50).map(|id| record(group(id), id, id)).collect();
+    let mut newest: Vec<_> = records.iter().rev().collect();
+    newest.truncate(20);
+    let mut page = RecordPageOperation::new(
+        RecordWalk {
+            pending: false,
+            ..walk(Recent, None)
+        },
+        20,
+    );
+    let start = IterStart::Before(recent_index_key(u64::MAX, LAST_DOCUMENT));
+    let first = scan(RECENT_INDEX_KEYSPACE, None, Some(start), 20);
+    assert_eq!(page.first(), Ok(Next::Call(first)));
+    let row = |record: &&MetadataRegistryRecord| {
+        let key = recent_index_key(record.updated_at_ms, record.document_id);
+        (key, Value::from(Vec::new()))
+    };
+    let rows = IoResult::Page {
+        rows: newest.iter().map(row).collect(),
+        next: Some(recent_index_key(30, LAST_DOCUMENT)),
+    };
+    let reads = (newest.iter())
+        .map(|record| {
+            (
+                DOCUMENT_INDEX_KEYSPACE,
+                metadata_document_key(record.document_id),
+            )
+        })
+        .collect();
+    assert_eq!(page.next(rows), Ok(Next::Call(IoCall::Read(reads))));
+    assert_eq!(
+        page.page.end,
+        newest.last().map(|record| position_of(record))
+    );
+}
+
+// While a caller turns the pages, documents of many groups change, go and come. Each one that
+// stays as it is comes exactly once, and none comes twice, also behind a cursor whose row is gone.
+#[tokio::test]
+async fn cursor_outlives_changes() {
+    for limit in [1, 2, 5] {
+        let records: Vec<_> = (1..=30)
+            .map(|id| record(group(id % 7), id, id * 10))
+            .collect();
+        let store = Store::new(&records).await;
+        let (mut seen, mut changed) = (Vec::new(), Vec::new());
+        let mut walk = walk(Recent, None);
+        for turn in 0.. {
+            let page = store.page(walk.clone(), limit).await;
+            seen.extend(times(&page.records));
+            let Some(end) = page.end else { break };
+            walk.after = Some(end);
+            // The document of the cursor goes or changes, and so does one still to come.
+            let at = end.1.timestamp_ms();
+            for id in [Some(at), at.checked_sub(3 + limit as u64)] {
+                let Some(old) = records.iter().find(|old| {
+                    Some(old.document_id.timestamp_ms()) == id && !changed.contains(&id.unwrap())
+                }) else {
+                    continue;
+                };
+                changed.push(old.document_id.timestamp_ms());
+                if turn % 2 == 0 {
+                    store.delete(registry_delete_entries(old)).await;
+                    continue;
+                }
+                let new = MetadataRegistryRecord {
+                    updated_at_ms: 1_000 + turn,
+                    ..old.clone()
+                };
+                store.delete(stale_index_deletes(old, &new)).await;
+                store.write(registry_write_entries(&new).unwrap()).await;
+            }
+            let created = record(group(turn), 100 + turn, 2_000 + turn);
+            store.write(registry_write_entries(&created).unwrap()).await;
+        }
+        let once: std::collections::BTreeSet<_> = seen.iter().copied().collect();
+        assert_eq!(once.len(), seen.len(), "none twice: {seen:?}");
+        assert!(changed.len() > 5);
+        let mut steady = (1..=30).filter(|id| !changed.contains(id));
+        assert!(
+            steady.all(|id| once.contains(&id)),
+            "none missing: {seen:?}"
+        );
+    }
 }
 
 // Creates and updates that wait for their projection are listed at the place they will have, a

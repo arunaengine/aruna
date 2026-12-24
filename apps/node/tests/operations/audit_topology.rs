@@ -136,6 +136,7 @@ async fn nonholder_audit_trail() -> TestResult<()> {
     // An offline configured holder must surface through list_audit as missing:
     // the completeness set is the configured membership, not who is reachable.
     let offline = holders[0];
+    realm.limit_dials(offline).await;
     realm.find(offline).net.shutdown().await;
     let offline_audit = list_audit(
         reader.context.as_ref(),
