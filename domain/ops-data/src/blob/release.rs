@@ -189,8 +189,11 @@ impl ReleaseRenamedOperation {
         let claim = self.claim()?.clone();
         // A completed tombstone is never written over or cleared: those bytes are gone.
         match value.as_deref() {
-            // An unversioned tombstone lasts only until the row of the deleted file is gone.
-            Some(value) if value == TOMBSTONE && self.file.version.is_empty() => {
+            // An unversioned tombstone lasts only until the row of the deleted file is gone, and
+            // the row of a purged file may still wait for a look at its path.
+            Some(value)
+                if value == TOMBSTONE && (self.file.version.is_empty() || self.file.purged) =>
+            {
                 let forget = ForgetDeletedOperation::new(self.file.clone(), claim);
                 self.tail(IoCall::child(forget))
             }
@@ -1003,7 +1006,8 @@ impl Operation for SettleRowOperation {
             Ok(BlobEvent::ExternalStat { location, .. }) => {
                 self.drop_row(location.map(|left| left.blob_size))
             }
-            _ => Ok(Next::Done(true)),
+            // Without an answer the release looks again later.
+            _ => Ok(Next::Done(false)),
         }
     }
 }

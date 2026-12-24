@@ -182,7 +182,7 @@ fn purged_row_waits() {
         let turn = settle.next(IoResult::Event(Box::new(Event::blob(event))));
         match answered {
             true => assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_))))),
-            false => assert_eq!(turn, Ok(Next::Done(true))),
+            false => assert_eq!(turn, Ok(Next::Done(false))),
         }
     }
     // The row of a renamed file goes without a look at its path.
@@ -499,6 +499,29 @@ async fn keeps_tombstones() {
         .await
         .unwrap();
     assert_eq!(stored.as_deref(), Some(TOMBSTONE));
+}
+
+#[tokio::test]
+async fn purged_tombstone_retried() {
+    // The file is gone, but nothing told what its path holds now, so the release looks again.
+    let (_dir, context) = setup();
+    let claim = claim_key(&old(), "v1").unwrap();
+    let index: Key = [&IMPORT.to_bytes()[..], &claim[..]].concat().into();
+    assert!(claimed(&context, (&claim, &index), Some(TOMBSTONE)).await);
+    renamed_row(&context, IMPORT).await;
+    let purged = ReleaseFile {
+        purged: true,
+        ..file()
+    };
+    let release = || drive(ReleaseRenamedOperation::new(purged.clone()), &context);
+    assert!(!release().await.unwrap());
+    assert!(row(&context, IMPORT).await.is_some());
+    // A row that names another version by now is not this file's to drop.
+    let other = ImportedObject::written(Ulid::from_parts(9, 9), "in/a.csv".to_string(), 3, None);
+    let key = object_key(IMPORT, &old().backend_path);
+    let space = IMPORTED_OBJECT_KEYSPACE;
+    put(&context, space, key, other.to_bytes().unwrap()).await;
+    assert!(release().await.unwrap());
 }
 
 #[tokio::test]
