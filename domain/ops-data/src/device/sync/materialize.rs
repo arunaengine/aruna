@@ -171,14 +171,14 @@ impl MaterializeEntryOperation {
             local: self.input.local.clone(),
             remote: self.input.remote.clone(),
         };
-        // The owner took another version than the realm's newest one: the file is then a local
-        // change of that one, or the next pass would fetch it again. Without a head the ids decide.
+        // The owner took a version the synced one is newer than: the file is then a local change of
+        // the synced one, or a pass would undo the choice. The ids decide unless one is the newest.
         let (chosen, remote) = (self.input.remote_version, self.input.remote.as_ref());
         let head = remote.and_then(|side| side.version_id);
         let newer = self.input.synced.clone().filter(|synced| {
             let version = synced.remote_version_id;
-            let is_newest = head.map_or(version > chosen, |head| version == head);
-            self.input.audit.is_some() && version != chosen && is_newest
+            let is_newer = head == Some(version) || (head != Some(chosen) && version > chosen);
+            self.input.audit.is_some() && version != chosen && is_newer
         });
         match (outcome, written) {
             (MaterializeOutcome::Written, Some((fingerprint, blake3, size))) => SyncBase {
@@ -502,6 +502,17 @@ mod tests {
         assert_eq!(current.entry, EntryState::InSync);
         let version = current.synced.map(|synced| synced.remote_version_id);
         assert_eq!(version, Some(newest));
+    }
+
+    // The realm moved on to a third version. A choice older than the synced version stays as a
+    // local change, and one newer than it follows the realm.
+    #[test]
+    fn choice_survives_third() {
+        let head = Some(Ulid::from_bytes([11; 16]));
+        for (version, entry) in [(10, EntryState::LocalChanged), (8, EntryState::InSync)] {
+            let row = row_after(Some(action()), &synced(version), head);
+            assert_eq!(row.entry, entry);
+        }
     }
 
     // A failed commit fails the materialization instead of reporting the outcome.
