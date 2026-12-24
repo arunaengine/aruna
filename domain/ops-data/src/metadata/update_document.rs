@@ -9,7 +9,7 @@ use aruna_core::events::Event;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, METADATA_ACTOR_KEYSPACE, METADATA_CHECKPOINT_KEYSPACE,
-    METADATA_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
 use aruna_core::metadata::api::UpdateDocumentMutation;
 use aruna_core::metadata::{
@@ -23,8 +23,8 @@ use aruna_core::plugin_runs::{SourceEvent, SourceKind, audited_entries};
 use aruna_core::storage_entries::{
     commit_message_entry, create_event_key, document_event_key, event_log_prefix,
     logged_event_reads, logged_event_value, metadata_actor_entry, metadata_actor_key,
-    metadata_registry_key, pending_projection_target, profile_validation_entry,
-    shard_revision_entry, stale_index_deletes,
+    metadata_registry_key, pending_projection_key, pending_projection_target,
+    profile_validation_entry, shard_revision_entry, stale_index_deletes,
 };
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -130,6 +130,8 @@ pub struct UpdateDocumentOperation {
     ids: IdMint,
     /// Whether a try before this one lost to another change.
     retried: bool,
+    /// The document and the id of the last event in the log, which only a retry reads.
+    logged: Option<(Ulid, Ulid)>,
     stage: UpdateStage,
 }
 
@@ -187,12 +189,7 @@ impl Operation for UpdateDocumentOperation {
         match self.stage {
             UpdateStage::Logged => {
                 let (rows, _) = result.page()?;
-                let last = rows
-                    .first()
-                    .and_then(|(key, _)| pending_projection_target(key));
-                if let Some((_, last)) = last {
-                    self.follow(last)?;
-                }
+                self.logged = (rows.first()).and_then(|(key, _)| pending_projection_target(key));
                 self.read_record()
             }
             UpdateStage::Record => self.record_read(result),
@@ -242,6 +239,7 @@ impl UpdateDocumentOperation {
             now_ms: 0,
             ids: IdMint::new(0),
             retried: false,
+            logged: None,
             stage: UpdateStage::Record,
         }
     }
@@ -324,16 +322,27 @@ impl UpdateDocumentOperation {
     fn read_record(&mut self) -> UpdateTurn {
         self.stage = UpdateStage::Record;
         let key = metadata_registry_key(self.config.group_id, self.config.document_id);
-        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
+        let mut read = vec![(METADATA_INDEX_KEYSPACE, key)];
+        read.extend(self.logged.map(|(document_id, last)| {
+            let marker = pending_projection_key(document_id, last);
+            (PENDING_PROJECTION_KEYSPACE, marker)
+        }));
         Ok(Next::Call(IoCall::Read(read)))
     }
 
     fn record_read(&mut self, result: IoResult) -> UpdateTurn {
-        let bytes = result
-            .value()?
-            .ok_or(UpdateDocumentError::DocumentNotFound)?;
+        let mut values = result.values()?.into_iter();
+        let bytes = (values.next().flatten()).ok_or(UpdateDocumentError::DocumentNotFound)?;
         let record: MetadataRegistryRecord =
             postcard::from_bytes(&bytes).map_err(ConversionError::from)?;
+        if let Some((_, last)) = self.logged {
+            // An event that this node holds back must not pass its time on to this change.
+            let is_held = values.next().flatten().is_some();
+            if is_held && last > record.last_event_id {
+                return Err(UpdateDocumentError::GraphPending { expected: last });
+            }
+            self.follow(last)?;
+        }
         let mut reads = vec![(
             REALM_CONFIG_KEYSPACE,
             ByteView::from(*record.realm_id.as_bytes()),
