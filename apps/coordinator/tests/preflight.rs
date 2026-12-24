@@ -302,12 +302,13 @@ const SHOUT_RULE: &str = r#"rule shout:
         "tr a-z A-Z < {input.text} > {output.shouted}"
 "#;
 
-/// Lowers a workflow with one step of `tool` and plays it with the wir and `beside`.
+/// Lowers a workflow with two steps of the tool in `file` and plays it with the wir and `beside`.
 async fn plays_beside(host: &mut FakeHost, file: (&str, &str), beside: &[(&str, &str)]) -> bool {
     let catalog_tools = tool_cards(host, &[file], file.0).await;
     let (id, version) = (&catalog_tools[0]["id"], &catalog_tools[0]["version"]);
     let uwe_yaml = format!(
         "uwe_version: \"1\"\nname: loud\ninputs:\n  text:\n    type: file\nsteps:\n  first:\n    \
+         tool: {id}\n    version: {version}\n    in:\n      text: text\n  second:\n    \
          tool: {id}\n    version: {version}\n    in:\n      text: text\n"
     );
     let result = host

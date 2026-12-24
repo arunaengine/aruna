@@ -246,11 +246,14 @@ fn wrapper_files(folder: &Path, lowered: &mut Lowered) -> Vec<SourceFile> {
                 source.digest = Some(digest.to_string());
             }
         }
-        files.push(SourceFile {
-            path: named,
-            content,
-            executable: false,
-        });
+        // Steps of one tool with the same inputs share their script.
+        if files.iter().all(|file: &SourceFile| file.path != named) {
+            files.push(SourceFile {
+                path: named,
+                content,
+                executable: false,
+            });
+        }
     }
     files
 }
