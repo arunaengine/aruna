@@ -32,6 +32,7 @@ use aruna_storage::storage::memory::MemoryStorage;
 use byteview::ByteView;
 use ulid::Ulid;
 
+use super::named_clocks_tests::{ACCOUNT_CHANGES, by_topic, service_account};
 use crate::auth::revoke_token::{RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenOperation};
 use crate::document_repository::GetConfigOperation;
 use crate::groups::add_member::{AddUserInput, AddUserOperation};
@@ -747,6 +748,8 @@ fn rights(context: &DriverContext, group_id: GroupId, realm_id: RealmId) -> Vec<
 #[tokio::test]
 async fn local_change_checked() {
     let (base, first, case) = local_case().await;
+    let account = service_account(&first, &case, "first");
+    drive(account, &base).await.unwrap();
     let (group_id, realm_id) = (case.group_id, first.realm_id);
     let elsewhere = Actor {
         node_id: case.actor.node_id,
@@ -768,15 +771,22 @@ async fn local_change_checked() {
         },
         ..case
     };
-    for ((name, change), realm) in (GROUP_CHANGES.iter().map(|change| (change, false)))
-        .chain(REALM_CHANGES.iter().map(|change| (change, true)))
-    {
-        let loss = if realm { &from_realm } else { &from_group };
+    let of_group = GROUP_CHANGES
+        .iter()
+        .map(|change| (change, vec![&from_group]));
+    let of_realm = REALM_CHANGES
+        .iter()
+        .map(|change| (change, vec![&from_realm]));
+    let both = || vec![&from_group, &from_realm];
+    let of_account = ACCOUNT_CHANGES.iter().map(|change| (change, both()));
+    for ((name, change), losses) in of_group.chain(of_realm).chain(of_account) {
         let mut refused = false;
         for at in 0.. {
             let context = copy_of(&base).await;
             let lose = async {
-                receive(&context, batch(realm_id, loss, 2)).await;
+                for loss in &losses {
+                    receive(&context, batch(realm_id, loss, 2)).await;
+                }
             };
             let running = change(&context, &case);
             let ran = run_between(&context.storage_handle, at, running, lose).await;
@@ -786,9 +796,10 @@ async fn local_change_checked() {
             };
             refused |= !changed;
             let other = copy_of(&base).await;
-            receive(&other, batch(realm_id, loss, 2)).await;
-            let records = sent(&base, &context);
-            if !records.is_empty() {
+            for loss in &losses {
+                receive(&other, batch(realm_id, loss, 2)).await;
+            }
+            for records in by_topic(sent(&base, &context), &case) {
                 let applied = receive(&other, batch(realm_id, &records, 1)).await;
                 let reasons: Vec<_> = applied.rejections.iter().map(|one| &one.reason).collect();
                 assert!(reasons.is_empty(), "{name} at call {at}: {reasons:?}");

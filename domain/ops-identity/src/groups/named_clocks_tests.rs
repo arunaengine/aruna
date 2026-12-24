@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use aruna_core::admin_documents::{AdminDocumentClock, AdminDocumentTarget, KnownClocks};
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
@@ -25,7 +26,7 @@ use crate::users::oidc_user::{ResolveOidcInput, ResolveOidcOperation};
 use crate::users::service_account::create::{CreateServiceConfig, CreateServiceOperation};
 use crate::users::update_user::{UpdateUserInput, UpdateUserOperation};
 
-const OTHER_CHANGES: [LocalChange; 5] = [
+const OTHER_CHANGES: [LocalChange; 2] = [
     ("new group", |context, case| {
         let create = CreateGroupOperation::new(CreateGroupConfig {
             actor: case.actor.clone(),
@@ -51,6 +52,10 @@ const OTHER_CHANGES: [LocalChange; 5] = [
         });
         Box::pin(async { drive(resolve, context).await.is_ok() })
     }),
+];
+
+/// Changes of accounts that need the group or the realm role of their author.
+pub(super) const ACCOUNT_CHANGES: [LocalChange; 3] = [
     ("service account", |context, case| {
         let create = service_account(&case.actor, case, "another");
         Box::pin(async { drive(create, context).await.is_ok() })
@@ -87,7 +92,7 @@ fn account(case: &Case) -> UserId {
     UserId::local(Ulid::from_parts(6, 6), case.actor.realm_id)
 }
 
-fn service_account(actor: &Actor, case: &Case, name: &str) -> CreateServiceOperation {
+pub(super) fn service_account(actor: &Actor, case: &Case, name: &str) -> CreateServiceOperation {
     let first = name == "first";
     let new = UserId::local(Ulid::generate(), actor.realm_id);
     CreateServiceOperation::new(CreateServiceConfig {
@@ -101,7 +106,10 @@ fn service_account(actor: &Actor, case: &Case, name: &str) -> CreateServiceOpera
 }
 
 /// The changes of rights, groups and users among `records`, by the topic they go to.
-fn by_topic(records: Vec<DocumentOutboxRecord>, case: &Case) -> Vec<Vec<DocumentOutboxRecord>> {
+pub(super) fn by_topic(
+    records: Vec<DocumentOutboxRecord>,
+    case: &Case,
+) -> Vec<Vec<DocumentOutboxRecord>> {
     let mut topics: BTreeMap<irokle::TopicId, Vec<DocumentOutboxRecord>> = BTreeMap::new();
     for record in records {
         let topic = (record.target).sync_topic_id(case.actor.realm_id, &record.placement);
@@ -150,6 +158,7 @@ async fn changes_name_clocks() {
     let changes = GROUP_CHANGES
         .iter()
         .chain(&REALM_CHANGES)
+        .chain(&ACCOUNT_CHANGES)
         .chain(&OTHER_CHANGES);
     for (name, change) in changes {
         let context = copy_of(&base).await;
@@ -220,4 +229,38 @@ async fn founding_names_clocks() {
     for record in sent(&base, &context) {
         assert_eq!(named(&record).1.unwrap().nodes, config.node_clock());
     }
+}
+
+/// The changes that need no right somebody could take away: they found something new, or a user
+/// changes their own account.
+const UNCHECKED: [&str; 5] = [
+    "groups/create_group.rs",
+    "realm/claim_admin.rs",
+    "realm/create_realm.rs",
+    "users/merge/stage.rs",
+    "users/oidc_user.rs",
+];
+
+// Nothing shows on the node itself when an operation checks its right outside of its write, so a
+// source that makes such an event has to use the checked write.
+#[test]
+fn every_change_checked() {
+    let domain = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let unchecked = UNCHECKED.map(|name| domain.join("ops-identity/src").join(name));
+    let (mut folders, mut makers) = (vec![domain.to_path_buf()], 0);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|kind| kind == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                if source.contains("::known_admin(") && !unchecked.contains(&path) {
+                    assert!(source.contains("CheckedWrite::new("), "{path:?}");
+                    makers += 1;
+                }
+            }
+        }
+    }
+    assert!(makers >= 12, "the sources are found");
 }

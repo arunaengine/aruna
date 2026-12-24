@@ -39,6 +39,7 @@ use thiserror::Error;
 use ulid::Ulid;
 
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::checked_write::CheckedWrite;
 use crate::auth::epoch_due::DueMarks;
 use crate::auth::known_clocks::{clock_reads, group_read, known_clocks, with_group};
 use crate::sync::outbox::record::{
@@ -182,6 +183,8 @@ pub struct UpdateUserOperation {
     input: UpdateUserInput,
     audit: Option<AdminAuditRecord>,
     guard: Option<aruna_core::plugin_installs::InstallGuard>,
+    /// The right the write checks once more in its own transaction.
+    check: Option<CheckPermissionsConfig>,
     step: Step,
     user: Option<User>,
 }
@@ -209,12 +212,14 @@ impl Operation for UpdateUserOperation {
             }
             return self.write();
         }
+        let check = CheckPermissionsConfig {
+            auth_context: self.input.auth_context.clone(),
+            path: format!("/{}/admin/u/{}", self.input.self_realm_id, target),
+            required_permission: Permission::WRITE,
+        };
+        self.check = Some(check.clone());
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: self.input.auth_context.clone(),
-                path: format!("/{}/admin/u/{}", self.input.self_realm_id, target),
-                required_permission: Permission::WRITE,
-            },
+            check,
         ))))
     }
 
@@ -251,6 +256,7 @@ impl UpdateUserOperation {
             input,
             audit: None,
             guard: None,
+            check: None,
             step: Step::Check,
             user: None,
         }
@@ -259,6 +265,12 @@ impl UpdateUserOperation {
     /// Changes the user only while the install record is still at the guard's revision.
     pub fn guarded(mut self, guard: Option<aruna_core::plugin_installs::InstallGuard>) -> Self {
         self.guard = guard;
+        self
+    }
+
+    /// Writes only while `check` still allows it, for a caller that checked the right itself.
+    pub fn checked(mut self, check: Option<CheckPermissionsConfig>) -> Self {
+        self.check = check;
         self
     }
 
@@ -286,11 +298,13 @@ impl UpdateUserOperation {
         write.audit = self.audit.clone();
         write.guard = self.guard;
         self.step = Step::Write;
+        let write = CheckedWrite::new(self.check.clone(), write);
         Ok(Next::Call(IoCall::child(write)))
     }
 
     fn written(&mut self, result: IoResult) -> Result<Next<User>, UpdateUserError> {
-        let (user, outbox) = result.child::<UserWritten, UpdateUserError>()??;
+        let written = result.child::<Option<UserWritten>, UpdateUserError>()??;
+        let (user, outbox) = written.ok_or(UpdateUserError::Unauthorized)?;
         if outbox {
             // A failed drain timer leaves the durable outbox retryable.
             let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
