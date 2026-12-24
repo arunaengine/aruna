@@ -338,6 +338,7 @@ impl DeleteLocalOperation {
                 } => BulkDeleteEntry {
                     key,
                     version_id: Some(version_id),
+                    if_match: None,
                 },
             })
             .collect();
