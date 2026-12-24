@@ -491,6 +491,42 @@ fn refuses_long_list() {
     }
 }
 
+// A step that ended with 0 but whose child failed, such as over too many files, still shows its
+// logs; those of a step with secrets are never stored.
+#[test]
+fn failed_child_logs() {
+    use aruna_workflow_contract::host::SecretPlaceholder;
+
+    let fixture = Family::new([1; 32]);
+    let mut ran = projection(&fixture, node(2), Vec::new());
+    ran.state = LogicalJobState::Failed;
+    let files = ["exit", "stdout", "stderr"].map(|name| (name.to_owned(), b"0".to_vec()));
+    for secret in [false, true] {
+        let mut request = start_task();
+        if secret {
+            request.secret_placeholders.push(SecretPlaceholder {
+                name: "TOKEN".into(),
+                placeholder: "__TOKEN__".into(),
+                env_name: None,
+            });
+        }
+        let run = sample_run();
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(request));
+        let summary = ChildSummary::from_projection(&ran);
+        let mut expected = task.record(RunState::Failed);
+        expected.child_job_id = Some(summary.job_id);
+        expected.error = Some("the child job failed".into());
+        expected.finished_at_ms = Some(0);
+        if !secret {
+            expected.stdout_tail = b"0".to_vec();
+            expected.stderr_tail = b"0".to_vec();
+        }
+        let change = task.collected(summary, BTreeMap::from(files.clone()));
+        let stored = change_call(run.run_id, vec![RunChange::Task(Box::new(expected))]);
+        assert_eq!(change, Ok(Next::Call(stored)), "secret: {secret}");
+    }
+}
+
 /// What a task does with a refused child submission.
 #[derive(Debug, PartialEq)]
 enum Outcome {

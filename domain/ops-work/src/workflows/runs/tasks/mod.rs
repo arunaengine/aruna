@@ -1114,11 +1114,11 @@ impl RunTaskOperation {
         let exit_code = text("exit")
             .and_then(|code| code.parse().ok())
             .or(summary.exit_code);
-        let tail = |name: &str, fallback: Option<&String>| {
-            files
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| fallback.cloned().unwrap_or_default().into_bytes())
+        let has_secrets = !self.request.secret_placeholders.is_empty();
+        let tail = |name: &str, fallback: Option<&String>| match (has_secrets, files.get(name)) {
+            (true, _) => Vec::new(),
+            (false, Some(bytes)) => bytes.clone(),
+            (false, None) => fallback.cloned().unwrap_or_default().into_bytes(),
         };
         // A failed child that left no exit code of its own ran no script to its end.
         if summary.failed && (!files.contains_key("exit") || exit_code == Some(0)) {
@@ -1127,6 +1127,8 @@ impl RunTaskOperation {
             task.child_job_id = Some(summary.job_id);
             task.error = Some(error.clone());
             task.finished_at_ms = Some(self.now_ms);
+            task.stdout_tail = tail("stdout", summary.stdout.as_ref());
+            task.stderr_tail = tail("stderr", summary.stderr.as_ref());
             let finished = TaskFinished {
                 exit_code: exit_code.filter(|code| *code != 0),
                 error: Some(error),
@@ -1162,21 +1164,14 @@ impl RunTaskOperation {
             (INLINE_DIR_BYTES, DIR_PAGE_BYTES),
         )?;
         let seconds = |name: &str| text(name).and_then(|value| value.parse::<f64>().ok());
-        let has_secrets = !self.request.secret_placeholders.is_empty();
         let finished = TaskFinished {
             exit_code,
             error: None,
             retryable: false,
             cancelled: false,
             outputs,
-            stdout_tail: match has_secrets {
-                true => Vec::new(),
-                false => tail("stdout", summary.stdout.as_ref()),
-            },
-            stderr_tail: match has_secrets {
-                true => Vec::new(),
-                false => tail("stderr", summary.stderr.as_ref()),
-            },
+            stdout_tail: tail("stdout", summary.stdout.as_ref()),
+            stderr_tail: tail("stderr", summary.stderr.as_ref()),
             started: seconds("start"),
             ended: seconds("end"),
             usage: None,
