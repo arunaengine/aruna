@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::backup::publish_file;
 use crate::error::CliError;
 use crate::repair::node_layout::FJALL_MARKER;
 use aruna_config::identity::IdentityStore;
@@ -15,7 +16,7 @@ use aruna_storage::snapshot::{SnapshotReader, SnapshotRecord, SnapshotWriter};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::worker::FjallStorage;
 use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, PersistMode};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -110,26 +111,18 @@ pub async fn import(snapshot_path: String, target_path: String) -> Result<(), Cl
     Ok(())
 }
 
+/// Writes the snapshot through [`publish_file`], as it holds the private keys of the node.
 pub fn snapshot_database(
     db_path: impl AsRef<Path>,
     snapshot_path: impl AsRef<Path>,
 ) -> Result<SnapshotStats, SnapshotError> {
-    let snapshot_path = snapshot_path.as_ref();
-    if snapshot_path.exists() {
-        return Err(SnapshotError::SnapshotPathExists(
-            snapshot_path.to_path_buf(),
-        ));
-    }
-
-    let db = OptimisticTxDatabase::builder(db_path.as_ref()).open()?;
-    let file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(snapshot_path)?;
-    let mut writer = SnapshotWriter::new(BufWriter::new(file), unix_now()?)?;
-    writer.database(db.inner(), "")?;
-    let (writer, stats) = writer.finish()?;
-    writer.get_ref().sync_all()?;
+    let (_, stats) = publish_file(snapshot_path.as_ref(), |file| {
+        let db = OptimisticTxDatabase::builder(db_path.as_ref()).open()?;
+        let mut writer = SnapshotWriter::new(BufWriter::new(file), unix_now()?)?;
+        writer.database(db.inner(), "")?;
+        writer.finish()?;
+        Ok(())
+    })?;
     Ok(stats)
 }
 
@@ -384,6 +377,18 @@ mod tests {
         }
         let staged = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(staged, 1, "only the snapshot file is left");
+    }
+
+    // The snapshot holds the private node key, so no other user of the host may read the file.
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("node.snapshot");
+        snapshot_database(dir.path().join("database"), &target).unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
     }
 
     // Every restored directory is synced once, and no file is reopened for it: a file opened
