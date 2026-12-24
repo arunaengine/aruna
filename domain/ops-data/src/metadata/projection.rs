@@ -1330,7 +1330,17 @@ impl Operation for ReplayPageOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, MetadataProjectionError> {
         if self.projecting {
-            let projected = result.child::<usize, MetadataProjectionError>()??;
+            let projected = match result.child::<usize, MetadataProjectionError>()? {
+                // The others of the page are projected, and the markers of these stay for the drain.
+                Err(MetadataProjectionError::ClockSkewDeferred { deferred }) => {
+                    warn!(
+                        deferred,
+                        "Replay leaves events stamped too far ahead for later"
+                    );
+                    0
+                }
+                projected => projected?,
+            };
             return Ok(Next::Done((projected, self.next.take())));
         }
         if let Some(mut events) = self.events.take() {
