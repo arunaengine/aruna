@@ -26,7 +26,8 @@ use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::user::vault::head_rows;
 use aruna_core::structs::placement::transition::{
-    BucketPlan, PlacementTransition, TransitionLimits, TransitionPlan, TransitionStatus,
+    BucketCompletion, BucketDrain, BucketPlan, PlacementTransition, TransitionLimits,
+    TransitionPlan, TransitionStatus,
 };
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::user::id::UserId;
@@ -713,49 +714,80 @@ fn lost_author_named() {
     assert_eq!(run.notes, notes);
 }
 
-// The barriers of an open placement change count events of the old history, so it has to be
-// finished before. A finished one is no obstacle.
-#[test]
-fn open_placement_stops() {
-    let folder = OldFolder::new(named_kind(), 1);
+/// What stops `folder` whose only placement change takes shard 3 from `former`. It is open, unless
+/// `edit` ends it.
+fn move_problems(
+    folder: &OldFolder,
+    former: NodeId,
+    edit: impl Fn(&mut PlacementTransition),
+) -> Vec<String> {
     let rows = node_rows(&folder.from);
     let (key, value) = rows_of(&rows, REALM_CONFIG_KEYSPACE).next().unwrap();
     let mut config: RealmConfigDocument = decode(value).unwrap();
-    let plan = TransitionPlan {
+    let mut change = PlacementTransition::new(TransitionPlan {
         transition_id: Ulid::from_parts(1, 1),
         strategy_id: config.strategies[0].strategy_id,
         buckets: vec![BucketPlan {
             bucket: 3,
-            old_holders: Vec::new(),
+            old_holders: vec![former],
             target_holders: Vec::new(),
             predecessor_epoch: 1,
         }],
         target_map_epoch: 1,
         limits: TransitionLimits::default(),
-        created_by: iroh::SecretKey::from_bytes(&[77; 32]).public(),
+        created_by: former,
         created_at_ms: 1,
+    });
+    edit(&mut change);
+    config.placement_transitions = vec![change];
+    let value = postcard::to_allocvec(&config).unwrap();
+    insert(
+        &open_database(&folder.from),
+        REALM_CONFIG_KEYSPACE,
+        key,
+        &value,
+    );
+    Announced::of(folder, None).problems
+}
+
+// The barriers of an open placement change count events of the old history, so it has to be
+// finished before. A finished one is no obstacle.
+#[test]
+fn open_placement_stops() {
+    let folder = OldFolder::new(named_kind(), 1);
+    let node = folder.open().node;
+    let found = move_problems(&folder, node, |_| ());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("counts no active transition"));
+    let abort = |change: &mut PlacementTransition| change.status = TransitionStatus::Aborted;
+    assert_eq!(move_problems(&folder, node, abort), Vec::<String>::new());
+}
+
+// A node that lost a shard in a finished change may hold changes that it never sent. It stops the
+// command until it reported that it sent all. No other node waits for it, since it can be gone.
+#[test]
+fn former_holder_stops() {
+    let folder = OldFolder::new(named_kind(), 1);
+    let node = folder.open().node;
+    let other = iroh::SecretKey::from_bytes(&[77; 32]).public();
+    let finish = |change: &mut PlacementTransition| {
+        change.completed.push(BucketCompletion {
+            bucket: 3,
+            completed_at_ms: 1,
+        });
     };
-    config.placement_transitions = vec![PlacementTransition::new(plan)];
-    for (status, problems) in [
-        (TransitionStatus::Active, 1),
-        (TransitionStatus::Aborted, 0),
-    ] {
-        config.placement_transitions[0].status = status;
-        let value = postcard::to_allocvec(&config).unwrap();
-        insert(
-            &open_database(&folder.from),
-            REALM_CONFIG_KEYSPACE,
-            key,
-            &value,
-        );
-        let found = Announced::of(&folder, None).problems;
-        assert_eq!(found.len(), problems, "{found:?}");
-        assert!(
-            found
-                .iter()
-                .all(|problem| problem.contains("counts no active transition"))
-        );
-    }
+    let report = |change: &mut PlacementTransition| {
+        finish(change);
+        change.drained.push(BucketDrain {
+            bucket: 3,
+            reported_by: node,
+        });
+    };
+    let found = move_problems(&folder, node, finish);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("1 shards moved away from this node"));
+    assert_eq!(move_problems(&folder, node, report), Vec::<String>::new());
+    assert_eq!(move_problems(&folder, other, finish), Vec::<String>::new());
 }
 
 // A node answers for a shard with a stored proof without a comparison. None of the old history may
