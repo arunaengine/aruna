@@ -295,13 +295,24 @@ fn named_inputs_captured() {
             .collect()
     };
     assert_eq!(captured(&spec), [paths[1]]);
-    for patterns in [
-        r#"["/work/in/x.bam","/work/in/x.bam.bai"]"#,
-        r#"["/work/in/*.{bam,bai}"]"#,
+    let bam = &paths[..2];
+    for (patterns, expected) in [
+        (r#"["/work/in/x.bam","/work/in/x.bam.bai"]"#, bam),
+        (r#"["/work/in/x.bam","/work/in/x.bam"]"#, bam),
+        (r#"["/work/in/*.{bam,bai}"]"#, bam),
+        (r#"["/work/in/*.bam{,.bai}"]"#, bam),
+        (r#"["/work/**/*.bam"]"#, bam),
+        // A folder gives back what lies in it.
+        (r#"["/work/in"]"#, &paths[..]),
+        (r#"["/work/*"]"#, &paths[..]),
     ] {
         let tag = WORKFLOW_OUTPUTS_TAG.to_string();
         spec.tags.insert(tag, patterns.to_string());
-        assert_eq!(captured(&spec), [paths[0], paths[1]], "{patterns}");
+        let mut found = captured(&spec);
+        found.sort();
+        let mut expected = expected.to_vec();
+        expected.sort();
+        assert_eq!(found, expected, "{patterns}");
     }
 }
 

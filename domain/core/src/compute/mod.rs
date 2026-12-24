@@ -854,6 +854,7 @@ fn build_glob(pattern: &str) -> Result<Glob, String> {
     // `literal_separator` keeps `*` and `?` inside one path component, as POSIX requires.
     GlobBuilder::new(pattern)
         .literal_separator(true)
+        .empty_alternates(true)
         .build()
         .map_err(|error| error.to_string())
 }
@@ -1175,6 +1176,12 @@ mod tests {
         assert!(glob.is_match("/out/a.bai"));
         assert!(!glob.is_match("/out/a.sam"));
         assert!(!glob.is_match("/out/a.{bam,bai}"));
+        // An empty alternative and a group in a group select as in Bash.
+        let glob = output_glob("/out/*.bam{,.{bai,csi}}").unwrap();
+        for path in ["/out/a.bam", "/out/a.bam.bai", "/out/.b.bam.csi"] {
+            assert!(glob.is_match(path), "{path}");
+        }
+        assert!(!glob.is_match("/out/a.bam.md5"));
         let glob = output_glob("/out/{a,b}/*.txt").unwrap();
         assert!(glob.is_match("/out/a/x.txt"));
         assert!(!glob.is_match("/out/c/x.txt"));
