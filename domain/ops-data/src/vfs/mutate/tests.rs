@@ -455,6 +455,27 @@ fn later_open_moves() {
 }
 
 #[test]
+fn foreign_open_stays() {
+    // An open of an earlier file with this name keeps its own bytes and does not move along.
+    let mut input = moving(HandleKind::File);
+    (input.handle_id, input.instance_id) = (None, None);
+    let mut operation = VfsRenameOperation::new(input).with_destination_put(prepared("q/b"));
+    operation.first().unwrap();
+    permit_taken(&mut operation).unwrap();
+    let foreign = InstanceSummary {
+        identity: HandleIdentity::File(FileIdentity::Committed { life_id: id(7) }),
+        ..instance()
+    };
+    let found = vfs(VfsEvent::Instance(Some(foreign)));
+    operation.next(found).unwrap();
+    let Ok(Next::Call(IoCall::Read(reads))) = operation.next(no_open()) else {
+        panic!("the move reads its rows");
+    };
+    let handle = state_key(&VfsKey::Handle(scope(), 4)).unwrap();
+    assert!(!reads.iter().any(|(_, key)| *key == handle));
+}
+
+#[test]
 fn moved_source_refused() {
     // A changed source or destination refuses the whole move; nothing waits on a receipt.
     let mut operation = admitted(HandleKind::File);
