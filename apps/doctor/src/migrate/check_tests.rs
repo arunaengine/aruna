@@ -270,7 +270,7 @@ const DAMAGES: &[Damage] = &[
     (
         "after, metadata_recent_index",
         |rows| remove_row(rows, names::RECENT_INDEX_KEYSPACE),
-        "1 documents that a list of documents lacks",
+        "documents that a list of documents lacks: 1,",
     ),
     (
         "after, node:default",
@@ -282,7 +282,7 @@ const DAMAGES: &[Damage] = &[
             location.backend_path.push_str("-other");
             *value = encoded(&location).unwrap();
         },
-        "1 stored copies without their file",
+        "stored copies without their file: 1,",
     ),
 ];
 
@@ -571,7 +571,7 @@ fn names_undefined_administrators() {
     ];
     let found = Comparison::read(&files).unwrap();
     let text = format!(
-        "after, this node: 2 {NO_DEFINITION}: {}",
+        "after, this node, {NO_DEFINITION}: 2: {}",
         expected.join(", ")
     );
     assert_eq!(found.differences, [text]);

@@ -419,7 +419,7 @@ impl Display for Comparison {
         }
         let single = self.single.iter();
         let single: Vec<_> = single
-            .map(|(kind, number)| format!("{number} {kind}"))
+            .map(|(kind, number)| format!("{kind} {number}"))
             .collect();
         let single = (!single.is_empty()).then(|| {
             let single = single.join(", ");
@@ -441,7 +441,7 @@ impl Display for Comparison {
         }
         let kinds = self.kinds.iter();
         let kinds: Vec<_> = kinds
-            .map(|(kind, number)| format!("{number} {kind}"))
+            .map(|(kind, number)| format!("{kind} {number}"))
             .collect();
         match (kinds.is_empty(), self.is_partial) {
             (false, _) => writeln!(f, "\nNO: something differs ({}).", kinds.join(", ")),
@@ -688,7 +688,7 @@ impl Display for Finding {
             NO_DEFINITION => ": ",
             _ => ", the first is ",
         };
-        write!(f, "{at}: {number} {what}{link}{first}")
+        write!(f, "{at}, {what}: {number}{link}{first}")
     }
 }
 
@@ -912,8 +912,8 @@ mod tests {
         let open = found.open_shards().unwrap().shards;
         assert_eq!(open, [shard(1), shard(4)].into_iter().collect());
         let text = found.to_string();
-        assert!(text.contains("not compared with the others: 1 bucket"));
-        assert!(text.ends_with("NO: something differs (4 document).\n"));
+        assert!(text.contains("not compared with the others: bucket 1"));
+        assert!(text.ends_with("NO: something differs (document 4).\n"));
 
         let two = Comparison::read(&files[..2]).unwrap();
         assert!(two.notes[0].ends_with("are not here: c"), "{:?}", two.notes);
