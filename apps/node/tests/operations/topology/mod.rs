@@ -1436,9 +1436,20 @@ async fn seed_config_topic(
         if node.node_id() == seeder.node_id() || !node.is_sync_eligible() {
             continue;
         }
-        sync_topics(node.context.as_ref(), vec![topic], Vec::new()).await?;
+        join_topic(node, topic).await?;
     }
     Ok(())
+}
+
+/// Pulls `topic` from the peers of `node`. The nodes exchange a new topic on their own as well,
+/// which can end one pull early, so the node asks again as it does in production.
+pub async fn join_topic(node: &TestNode, topic: irokle::TopicId) -> TestResult<()> {
+    let label = format!("node {} never got the topic {topic}", node.net.node_id());
+    wait_for_convergence(&label, || async {
+        let pulled = sync_topics(node.context.as_ref(), vec![topic], Vec::new()).await;
+        Ok(usize::from(pulled.is_err()))
+    })
+    .await
 }
 
 /// Runs one reconcile pass on every node concurrently, as the other reconcile

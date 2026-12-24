@@ -36,12 +36,11 @@ use aruna_ops_identity::sync::replicate_documents::{
 use aruna_ops_work::node::info::flows::SeedInfoOperation;
 use aruna_runner::driver::node_facts;
 use aruna_runner::driver::{drive, drive_retry};
-use aruna_test_harness::documents::sync_topics;
 use ulid::Ulid;
 
 use crate::convergence;
 use crate::topology::store_realm_config;
-use crate::topology::{TestNode, settle_replicas, spawn_replicas};
+use crate::topology::{TestNode, join_topic, settle_replicas, spawn_replicas};
 use convergence::wait_for_convergence;
 
 // #261 Definition of Done: placement policy converges over the real admin topic, every node
@@ -553,7 +552,7 @@ async fn seed_config_topic(
         }
     }
 
-    sync_topics(nodes[0].context.as_ref(), vec![topic], Vec::new()).await?;
+    join_topic(&nodes[0], topic).await?;
     Ok(())
 }
 
