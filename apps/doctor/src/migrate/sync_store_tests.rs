@@ -3,10 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{Change, DOCUMENT_EVENTS, FANOUT, GRAPH_EVENTS, RECORDS, SCHEMA, own_peer, shown_time};
+use super::{Change, DOCUMENT_EVENTS, FANOUT, GRAPH_EVENTS, RECORDS, SCHEMA, shown_time};
 use crate::bundle::tests::insert;
 use crate::copy::tests::NodeRows;
-use crate::migrate::rows::OldNode;
 use crate::migrate::tests::{OldFolder, Stepped};
 use crate::repair::topic_rows::cursor_key;
 use crate::tests::fixtures::{built_kinds, named_kind, open_database};
@@ -40,10 +39,7 @@ fn read_kind<T: DeserializeOwned>(
 
 /// The first event that another node published to a topic of documents, with what it changed.
 fn foreign_event(old: &OldFolder) -> (Op, Change) {
-    let folders = ["document-sync", "craqle/store"].map(|folder| old.from.join(folder));
-    let node = OldNode::open(open_database(&old.from), &folders[0], &folders[1]).unwrap();
-    let own = own_peer(&node).unwrap();
-    drop(node);
+    let own = *old.open().node.as_bytes();
     let ops = read_kind::<Op>(&records(old), b"o", 33);
     let found = ops.into_iter().find_map(|(_, op)| {
         let body = &op.signed.body;
@@ -51,7 +47,7 @@ fn foreign_event(old: &OldFolder) -> (Op, Change) {
             if event.type_id == DOCUMENT_EVENTS);
         let change = Change::of_payload(&body.topic_id, body.author, &body.payload);
         let change = change.filter(|change| change.subject.starts_with("the document"));
-        (is_document && body.author != own).then_some((op.clone(), change?))
+        (is_document && *body.author.as_bytes() != own).then_some((op.clone(), change?))
     });
     found.unwrap()
 }
@@ -76,6 +72,9 @@ fn leaves_old_history() {
         [2927, 246, 0, 0, 0, 13],
         [2921, 246, 0, 0, 0, 7],
         [2917, 241, 0, 0, 0, 8],
+        [3238, 249, 0, 0, 0, 6],
+        [3488, 249, 0, 0, 0, 256],
+        [3180, 197, 0, 0, 0, 0],
     ];
     for kind in built_kinds() {
         for (number, expected) in (1..).zip(expected) {

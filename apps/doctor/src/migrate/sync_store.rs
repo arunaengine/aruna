@@ -9,10 +9,8 @@ use crate::repair::topic_rows::cursor_key;
 use aruna_core::document::{DocumentEvent, DocumentTarget};
 use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::keyspaces::{
-    APPLIED_OPS_KEYSPACE, CRAQLE_GRAPHS_KEYSPACE, NODE_STATE_KEY, NODE_STATE_KEYSPACE,
-    SYNC_QUARANTINE_KEYSPACE,
+    APPLIED_OPS_KEYSPACE, CRAQLE_GRAPHS_KEYSPACE, SYNC_QUARANTINE_KEYSPACE,
 };
-use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::sync_quarantine::SyncQuarantineEvidence;
 use chrono::{DateTime, SecondsFormat, Utc};
 use commonstorage::backup::BackupError;
@@ -195,7 +193,7 @@ impl History {
 
     /// Reads the events behind the cursors and those that no other node confirmed, one by one.
     fn find_gaps(&self, old: &OldNode) -> Result<Gaps, BackupError> {
-        let own = own_peer(old)?;
+        let own = PeerId::from_bytes(*old.node.as_bytes());
         let mut gaps = Gaps::default();
         for state in &self.topics {
             let topic = Topic { old, state };
@@ -460,15 +458,6 @@ fn is_record(key: &[u8]) -> bool {
         74 => kind == b"as",
         _ => false,
     }
-}
-
-/// This node as the author of signed events.
-fn own_peer(old: &OldNode) -> Result<PeerId, BackupError> {
-    let missing = BackupError::InvalidStructure("the node store holds no readable identity");
-    let stored = old.get(NODE_STATE_KEYSPACE, NODE_STATE_KEY)?;
-    let state = stored.and_then(|state| decode::<PersistedNodeState>(&state).ok());
-    let key = iroh::SecretKey::from_bytes(&state.ok_or(missing)?.net_secret_key);
-    Ok(PeerId::from_bytes(*key.public().as_bytes()))
 }
 
 /// What a change concerns, as an operator can look it up.

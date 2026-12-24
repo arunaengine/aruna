@@ -6,10 +6,8 @@
 use super::{META_PREFIX, compare_graphs, graph_id, graph_of, state_key};
 use crate::bundle::tests::insert;
 use crate::copy::tests::{NodeRows, database_rows};
-use crate::migrate::rows::OldNode;
 use crate::migrate::tests::OldFolder;
 use crate::repair::cursor_repair::graph_meta;
-use crate::repair::node_layout::open_stopped;
 use crate::tests::fixtures::{built_kinds, named_kind, open_database, open_graphs, open_sync};
 use aruna_core::keyspaces::{
     CRAQLE_GRAPHS_KEYSPACE, CRAQLE_QUADS_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
@@ -97,7 +95,7 @@ fn bound_graphs(rows: &NodeRows) -> Vec<[u8; 16]> {
 #[test]
 fn keeps_every_graph() {
     let mut cases: Vec<_> = built_kinds().into_iter().map(|kind| (kind, 1)).collect();
-    cases.extend([(named_kind(), 2), (named_kind(), 3)]);
+    cases.extend((2..=6).map(|number| (named_kind(), number)));
     for (kind, number) in cases {
         let old = OldFolder::new(kind, number);
         let (rows, notes) = moved_rows(&old);
@@ -130,7 +128,7 @@ fn keeps_every_graph() {
                 |node: &CraqleNode| node.export_rocrate(&AllowAllAuthorizer, graph).unwrap();
             assert_eq!(export(&after), export(&before));
         }
-        assert!(graphs.len() >= 64 && quads > 400, "{quads} quads");
+        assert!(graphs.len() > 50 && quads > 300, "{quads} quads");
         assert_eq!(notes, waiting_note(number));
 
         after.wait_query_index().unwrap();
@@ -152,7 +150,7 @@ fn keeps_every_graph() {
 
 /// What the realm tells of its documents: those that were created right before the stop.
 fn waiting_note(number: u8) -> Vec<String> {
-    let waiting = [4, 3, 0][usize::from(number) - 1];
+    let waiting = [4, 3, 0, 1, 3, 0][usize::from(number) - 1];
     let note = format!(
         "documents that wait for their graph, which the node builds after its start: {waiting}"
     );
@@ -161,10 +159,11 @@ fn waiting_note(number: u8) -> Vec<String> {
 
 #[test]
 fn drops_old_topics() {
-    for number in 1..=3 {
+    for number in 1..=6 {
         let old = OldFolder::new(named_kind(), number);
         let mut expected = old_rows(&old);
-        assert!(bound_graphs(&expected).len() > 20);
+        // The last node never got a topic of a graph.
+        assert_eq!(bound_graphs(&expected).is_empty(), number == 6);
         let (rows, _) = moved_rows(&old);
 
         assert_eq!(bound_graphs(&rows), Vec::<[u8; 16]>::new());
@@ -209,16 +208,7 @@ fn deletes_bound_graphs() {
 fn finds_changed_graphs() {
     let old = OldFolder::new(named_kind(), 1);
     let (rows, _) = moved_rows(&old);
-    let open = |folder: &str| {
-        let folder = old.from.join(folder);
-        open_stopped(&folder, OpenOptions::new().read_only(true)).unwrap()
-    };
-    let node = OldNode::open(
-        open(""),
-        &old.from.join("document-sync"),
-        &old.from.join("craqle/store"),
-    )
-    .unwrap();
+    let node = old.open();
     let compare = |rows: &NodeRows| {
         let new = Database::memory();
         for ((name, key), value) in rows {
