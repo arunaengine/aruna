@@ -15,6 +15,7 @@ use aruna_ops_data::s3::bucket::routing::{
     GetRoutingError, GetRoutingOperation, PutRoutingOperation,
 };
 use aruna_ops_data::transfer::bucket_jobs::{ActiveJob, JobKind};
+use aruna_ops_identity::auth::check_permissions::CheckPermissionsConfig;
 use aruna_ops_identity::groups::backends::query::GetBackendOperation;
 use aruna_ops_identity::groups::default_rule::PutDefaultOperation;
 use aruna_ops_identity::groups::storage_routing::{
@@ -592,6 +593,7 @@ pub async fn put_group_routing(
         (Some(RoutingTarget::Backend(BackendRef::Group(backend_id))), bucket) => {
             let operation =
                 PutDefaultOperation::new(group_id, backend_id, bucket, auth.user_id, now)
+                    .with_check(admin_check(&state, &auth, group_id))
                     .with_template(request.bucket_template)
                     .with_limits(request.bucket_limits.map(Into::into));
             drive(operation, &state.get_ctx()).await
@@ -603,7 +605,8 @@ pub async fn put_group_routing(
             ));
         }
         (target, _) => {
-            let operation = PutGroupOperation::new(group_id, target, auth.user_id, now);
+            let operation = PutGroupOperation::new(group_id, target, auth.user_id, now)
+                .with_check(admin_check(&state, &auth, group_id));
             drive(operation, &state.get_ctx()).await
         }
     }
@@ -787,13 +790,21 @@ pub(crate) async fn ensure_group_admin(
     auth: &AuthContext,
     group_id: Ulid,
 ) -> ServerResult<()> {
-    crate::auth::ensure_permission(
-        state,
-        auth,
-        format!("/{}/g/{group_id}/admin/**", state.get_realm_id()),
-        Permission::WRITE,
-    )
-    .await
+    let check = admin_check(state, auth, group_id);
+    crate::auth::ensure_permission(state, auth, check.path, check.required_permission).await
+}
+
+/// The right that [`ensure_group_admin`] asks for, which the transaction of a change checks again.
+pub(crate) fn admin_check(
+    state: &ServerState,
+    auth: &AuthContext,
+    group_id: Ulid,
+) -> CheckPermissionsConfig {
+    CheckPermissionsConfig {
+        auth_context: auth.clone(),
+        path: format!("/{}/g/{group_id}/admin/**", state.get_realm_id()),
+        required_permission: Permission::WRITE,
+    }
 }
 
 /// Which provider buckets a group storage target uses.
