@@ -22,8 +22,9 @@ use aruna_core::keyspaces::{
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
     DeadLetterRecord, EVENT_LIMIT, GraphLifecycleRecord, MaterializationState,
-    MaterializationStatusRecord, MetadataEffect, MetadataEvent, MetadataEventPayload,
-    MetadataEventRecord, MetadataMaterializationRecord, MetadataQueryResults, RAW_BYTES_LIMIT,
+    MaterializationStatusRecord, MetadataBatchSource, MetadataEffect, MetadataEvent,
+    MetadataEventPayload, MetadataEventRecord, MetadataMaterializationRecord, MetadataQueryResults,
+    RAW_BYTES_LIMIT,
 };
 use aruna_core::operation::Operation;
 use aruna_core::placement::resolver::{
@@ -49,6 +50,7 @@ use aruna_ops_data::metadata::create_document::{
 };
 use aruna_ops_data::metadata::delete_document::DeleteDocumentOperation;
 use aruna_ops_data::metadata::get_document::{GetDocumentError, GetDocumentOperation};
+use aruna_ops_data::metadata::iri_index::ReferenceLookupOperation;
 use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
 use aruna_ops_data::metadata::local_query::LocalQueryOperation;
 use aruna_ops_data::metadata::materialization_queue::RequeueParkedOperation;
@@ -62,7 +64,7 @@ use aruna_p2p::NetHandle;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_scheduler::TaskHandle;
 use aruna_storage::storage::memory::MemoryStorage;
-use aruna_test_harness::metadata::process_materialization_batch;
+use aruna_test_harness::metadata::{SecondNode, deliver_changes, process_materialization_batch};
 use aruna_test_harness::projection::{drain_projection_queue, project_create_events};
 use aruna_test_harness::projection::{
     project_logged_event, replay_event_log, schedule_projection_drain,
@@ -429,6 +431,57 @@ async fn replaced_words_go() -> Result<(), Box<dyn std::error::Error>> {
     let objects = snapshot.quads.iter().map(|quad| quad.object.0.as_str());
     let names: Vec<&str> = objects.filter(|name| name.contains("Crate ")).collect();
     assert_eq!(names, ["\"Crate 2\""]);
+    Ok(())
+}
+
+/// A file of a crate that names what it is based on.
+fn based_file(id: &str, source: &str) -> MetadataBatchSource {
+    let jsonld = format!(
+        r#"{{"@id": "{id}", "@type": "File", "name": "{id}", "isBasedOn": {{"@id": "{source}"}}}}"#
+    );
+    MetadataBatchSource::UpsertDataEntity { jsonld }
+}
+
+/// How many documents name `object` through this property of schema.org.
+async fn naming(
+    test: &TestContext,
+    property: &str,
+    object: &str,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let property = format!("http://schema.org/{property}");
+    let lookup = ReferenceLookupOperation::new((&property, object), (None, 10));
+    Ok(drive(lookup, test.context.as_ref()).await?.0.len())
+}
+
+// Another node changed a document before this node did, and its changes arrive afterwards. A search
+// by reference then finds what they named, not what one of them took back, and still all the rest.
+#[tokio::test]
+async fn late_references_found() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/late-references").await?;
+    let mut other = SecondNode::join(context, &record).await;
+    let (kept, gone) = ("https://example.org/kept", "https://example.org/gone");
+    let removal = MetadataBatchSource::RemoveDataEntity {
+        id: "gone.txt".to_string(),
+    };
+    let mut changes = Vec::new();
+    for source in [
+        based_file("kept.txt", kept),
+        based_file("gone.txt", gone),
+        removal,
+    ] {
+        changes.push(other.change(source).await);
+    }
+
+    replace_crate(&test, &record, (false, "Crate 1")).await?;
+    process_materialization_batch(context).await?;
+    let license = "https://creativecommons.org/licenses/by/4.0/";
+    assert_eq!(naming(&test, "license", license).await?, 1);
+    deliver_changes(context, changes).await;
+    assert_eq!(naming(&test, "license", license).await?, 1, "as before");
+    assert_eq!(naming(&test, "isBasedOn", kept).await?, 1, "merged late");
+    assert_eq!(naming(&test, "isBasedOn", gone).await?, 0, "taken back");
     Ok(())
 }
 

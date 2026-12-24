@@ -181,6 +181,8 @@ pub(super) struct MaterializedCreateEvent {
     pub(super) raw_revision: Option<MetadataRawRevision>,
     pub(super) raw_state_write: (&'static str, ByteView, ByteView),
     pub(super) validation_write: Option<(&'static str, ByteView, ByteView)>,
+    /// The newest event the graph holds, which a late merge is not.
+    pub(super) newest: Ulid,
 }
 
 impl Operation for MaterializationJobOperation {
@@ -251,7 +253,8 @@ impl Operation for MaterializationJobOperation {
                         warn!(document_id = %document_id, %error, "Metadata checkpoint failed")
                     }
                 }
-                let document = (document_id, event.event_id, event.record.graph_iri.clone());
+                let graph_iri = event.record.graph_iri.clone();
+                let document = (document_id, materialized.newest, graph_iri);
                 self.stage = JobStage::Project(materialized);
                 Ok(Next::Call(IoCall::child(ProjectRowsOperation::new(
                     document,
@@ -478,6 +481,7 @@ impl MaterializationJobOperation {
             JobStage::Merged(mut status) => {
                 let plan = result.child::<RawEventPlan, RawReadError>()??;
                 plan.cache(&mut self.cache);
+                let newest = plan.state.last_event_id;
                 status.dataset_revision = event.event_id;
                 status.dataset_digest =
                     (plan.revision.as_ref()).and_then(|revision| revision.dataset_digest);
@@ -488,6 +492,7 @@ impl MaterializationJobOperation {
                         raw_revision: plan.revision,
                         raw_state_write: plan.state_write,
                         validation_write: Some(validation_write),
+                        newest,
                     },
                 )
             }
@@ -508,6 +513,7 @@ impl MaterializationJobOperation {
                             raw_revision: plan.revision,
                             raw_state_write: plan.state_write,
                             validation_write: None,
+                            newest: event.event_id,
                         },
                     )
                 }

@@ -448,6 +448,7 @@ fn materialized(raw_revision: Option<MetadataRawRevision>) -> MaterializedCreate
         raw_revision,
         raw_state_write: state_write,
         validation_write: None,
+        newest: ids().1,
     }
 }
 

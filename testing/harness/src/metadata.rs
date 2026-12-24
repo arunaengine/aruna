@@ -7,7 +7,14 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::git::GitNode;
-use aruna_core::metadata::{GraphLifecycleRecord, MetadataEffect, MetadataError, MetadataEvent};
+use aruna_core::id::NodeId;
+use aruna_core::metadata::{
+    GraphLifecycleRecord, MetadataBatchSource, MetadataEffect, MetadataError, MetadataEvent,
+    MetadataEventPayload, MetadataEventRecord,
+};
+use aruna_core::storage_entries::create_projection_entries;
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::user::id::UserId;
 use aruna_ops_data::metadata::materialization_queue::{
     JobsExistOperation, MaterializationBatchOperation, MetadataDrainResult,
     MetadataMaterializationError, UNKNOWN_CORES, group_concurrency,
@@ -16,9 +23,13 @@ use aruna_ops_data::metadata::prune_queue::{
     GraphDrainResult, MetadataGraphError, PruneBatchOperation, TombstoneProcessingResult,
     TombstonesOperation, jobs_queued,
 };
+use aruna_rdf_graph::{GraphHandle, GraphOptions};
 use aruna_runner::driver::{DriverContext, drive, node_routing};
-use aruna_runner::testing::send_metadata_effect;
+use aruna_runner::testing::{send_metadata_effect, write_entries};
 use aruna_storage::storage::handle::StorageHandle;
+use tempfile::TempDir;
+
+use crate::projection::project_create_events;
 
 /// Runs one pass of the metadata materialization drain, as the drain task does.
 pub async fn process_materialization_batch(
@@ -36,6 +47,105 @@ pub async fn process_materialization_batch(
         context,
     )
     .await
+}
+
+/// Another node that took over the graph of one document and changes it on its own.
+pub struct SecondNode {
+    _dir: TempDir,
+    node_id: NodeId,
+    graph: GraphHandle,
+    record: MetadataRegistryRecord,
+    counter: u64,
+}
+
+impl SecondNode {
+    /// Takes over the graph of `record` as the node of `context` has it now.
+    pub async fn join(context: &DriverContext, record: &MetadataRegistryRecord) -> Self {
+        let dir = tempfile::tempdir().expect("a graph folder");
+        let node_id = iroh::SecretKey::from_bytes(&[77; 32]).public();
+        let options = GraphOptions::default().with_validation_disabled(true);
+        let graph = GraphHandle::open(dir.path(), node_id, None, None, options).expect("a graph");
+        let graph_iri = record.graph_iri.clone();
+        let read = MetadataEffect::GraphSnapshot {
+            graph_iri: graph_iri.clone(),
+        };
+        let read = send_metadata_effect(context, read).await;
+        let Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) = read else {
+            panic!("the graph is there: {read:?}");
+        };
+        let install = MetadataEffect::InstallSnapshot {
+            graph_iri,
+            snapshot,
+        };
+        let installed = graph.run(install).await;
+        assert!(
+            matches!(installed, MetadataEvent::SnapshotInstalled { .. }),
+            "{installed:?}"
+        );
+        Self {
+            _dir: dir,
+            node_id,
+            graph,
+            record: record.clone(),
+            counter: 0,
+        }
+    }
+
+    /// Changes the document here only. The event takes the id right behind the last one, so what
+    /// the other node writes from now on is newer.
+    pub async fn change(&mut self, source: MetadataBatchSource) -> MetadataEventRecord {
+        self.counter += 1;
+        let plan = MetadataEffect::PlanBatch {
+            graph_iri: self.record.graph_iri.clone(),
+            actor: *self.node_id.as_bytes(),
+            counter: self.counter,
+            source: source.clone(),
+        };
+        let planned = self.graph.run(plan).await;
+        let MetadataEvent::BatchPlanned { batch, .. } = planned else {
+            panic!("the change is planned: {planned:?}");
+        };
+        let merge = MetadataEffect::MergeBatch {
+            graph_iri: self.record.graph_iri.clone(),
+            batch: batch.clone(),
+        };
+        let merged = self.graph.run(merge).await;
+        assert!(
+            matches!(merged, MetadataEvent::BatchMerged { .. }),
+            "{merged:?}"
+        );
+        let event_id = (self.record.last_event_id.increment()).expect("a later id");
+        self.record.last_event_id = event_id;
+        self.record.updated_at_ms = event_id.timestamp_ms();
+        MetadataEventRecord {
+            event_id,
+            record: self.record.clone(),
+            user_id: UserId::nil(self.record.realm_id),
+            node_id: self.node_id,
+            payload: MetadataEventPayload::ApplyBatch {
+                batch,
+                authored: source,
+            },
+            occurred_at_ms: event_id.timestamp_ms(),
+        }
+    }
+}
+
+/// Hands the changes of another node to this one together, which then builds them in one pass.
+pub async fn deliver_changes(context: &DriverContext, changes: Vec<MetadataEventRecord>) {
+    for change in &changes {
+        let rows = create_projection_entries(change).expect("the rows of a received change");
+        write_entries(&context.storage_handle, rows).await;
+    }
+    let count = changes.len();
+    let projected = project_create_events(context, changes, None).await;
+    projected.expect("the changes are taken");
+    let built = process_materialization_batch(context).await;
+    assert_eq!(
+        built.expect("a pass").processed,
+        count,
+        "every change is built"
+    );
 }
 
 /// Whether a live metadata materialization job is queued; dead ones it meets are deleted.

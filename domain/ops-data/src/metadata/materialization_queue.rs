@@ -565,6 +565,7 @@ fn plan_rows(
     let mut planned: HashMap<Ulid, MaterializationStatusRecord> = HashMap::new();
     let mut superseding: HashMap<Ulid, Ulid> = HashMap::new();
     let mut counted: BTreeMap<Ulid, u64> = BTreeMap::new();
+    let mut index_rows = HashMap::new();
     for finished in finished {
         match finished {
             FinishedMaterializationJob::Completed(job) => {
@@ -591,8 +592,8 @@ fn plan_rows(
                             plan.opened.push(record);
                         }
                         superseding.insert(status.document_id, status.event_id);
-                        plan.writes.extend(job.iri_index_writes);
-                        plan.deletes.extend(job.link_deletes);
+                        let rows = (job.iri_index_writes, job.link_deletes);
+                        index_rows.insert(status.document_id, rows);
                         if let Some(raw_state_write) = job.raw_state_write {
                             plan.writes.push(raw_state_write);
                         }
@@ -613,6 +614,8 @@ fn plan_rows(
                             ..current.clone()
                         };
                         ready = Some(status.document_id);
+                        let rows = (job.iri_index_writes, job.link_deletes);
+                        index_rows.insert(status.document_id, rows);
                         plan.writes.push(raw_state_write);
                         plan.writes.push(materialization_status_entry(&status)?);
                         planned.insert(status.document_id, status);
@@ -722,6 +725,11 @@ fn plan_rows(
                 planned.insert(status.document_id, status);
             }
         }
+    }
+    // Each graph replaces the stored rows of its document, so only those of the last one count.
+    for (writes, deletes) in index_rows.into_values() {
+        plan.writes.extend(writes);
+        plan.deletes.extend(deletes);
     }
     for (document_id, next) in counted {
         let key = ByteView::from(document_id.to_bytes().to_vec());
