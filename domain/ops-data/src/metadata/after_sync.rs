@@ -183,11 +183,7 @@ impl Operation for AfterSyncOperation {
                 if let Some(error) = self.unscheduled.take() {
                     return Err(AfterSyncError::Wake(error));
                 }
-                // Changes stamped far ahead keep their markers, which the woken drain projects in
-                // their time, so nothing else has to wait for them.
-                if let Some(error) = self.unprojected.take()
-                    && !matches!(error, MetadataProjectionError::ClockSkewDeferred { .. })
-                {
+                if let Some(error) = self.unprojected.take() {
                     return Err(AfterSyncError::Project(error));
                 }
                 self.timings.prune = elapsed(self.pruning_ms, self.now_ms);

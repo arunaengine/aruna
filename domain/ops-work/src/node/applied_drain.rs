@@ -670,66 +670,6 @@ mod tests {
         assert_eq!(drain.next(IoResult::Done), Ok(Next::Done(None)));
     }
 
-    // A change stamped far ahead waits for its time alone: the other document of its batch goes on.
-    // Once the time came, it is projected before the change that follows it.
-    #[tokio::test]
-    async fn future_change_waits() {
-        use aruna_core::keyspaces::DOCUMENT_INDEX_KEYSPACE;
-        use aruna_core::metadata::MetadataEventRecord;
-        use aruna_core::storage_entries::{create_projection_entries, metadata_document_key};
-        use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
-        use aruna_ops_data::metadata::projection::{ProjectionRunOperation, store_clock_skew};
-        use aruna_runner::driver::drive;
-        use aruna_runner::testing::{read_value, task_context, write_entries};
-
-        let change = |document: u64, time_ms: u64| {
-            let event_id = Ulid::from_parts(time_ms, 1);
-            let mut event = aruna_ops_data::testing::metadata_event(event_id, time_ms);
-            event.record.document_id = Ulid::from_parts(document, 2);
-            event.record.graph_iri =
-                MetadataRegistryRecord::graph_iri_for(event.record.document_id);
-            event.record.establishing_event_id = Ulid::from_parts(document, 1);
-            event
-        };
-        let ahead_ms = 1u64 << 42;
-        let future = [change(1, ahead_ms), change(1, ahead_ms + 1)];
-        let ordinary = [change(2, 10), change(2, 11)];
-        let context = task_context(aruna_storage::storage::memory::MemoryStorage::open());
-        let storage = &context.storage_handle;
-        for sequence in [0, 1] {
-            let mut batch = applied(Some(realm()), AppliedStep::Metadata);
-            batch.id = Ulid::from_parts(1_000 + sequence as u64, 1);
-            let events = [future[sequence].clone(), ordinary[sequence].clone()];
-            batch.result.metadata_create_events = events.to_vec();
-            let mut rows = vec![applied_sync_entry(&batch).unwrap()];
-            for event in &events {
-                rows.extend(create_projection_entries(event).unwrap());
-                let key = order_entry_key(event.record.document_id, sequence as u64);
-                let owner = Value::from(batch.id.to_bytes().to_vec());
-                rows.push((APPLIED_ORDER_KEYSPACE, key, owner));
-            }
-            write_entries(storage, rows).await;
-        }
-        let shown = async |event: &MetadataEventRecord| {
-            let key = metadata_document_key(event.record.document_id).to_vec();
-            let row = read_value(storage, DOCUMENT_INDEX_KEYSPACE, key).await?;
-            let row: MetadataRegistryRecord = postcard::from_bytes(&row).unwrap();
-            Some(row.last_event_id)
-        };
-
-        let left = drive(AppliedDrainOperation::new(), context.as_ref()).await;
-        assert_eq!(shown(&ordinary[1]).await, Some(ordinary[1].event_id));
-        assert_eq!(left, Ok(None), "the markers hold the changes that wait");
-        assert_eq!(shown(&future[0]).await, None);
-
-        drive(store_clock_skew(u64::MAX), context.as_ref())
-            .await
-            .unwrap();
-        let drained = drive(ProjectionRunOperation::new(Some(node())), context.as_ref()).await;
-        assert_eq!(drained, Ok(None));
-        assert_eq!(shown(&future[1]).await, Some(future[1].event_id));
-    }
-
     // The timer run and the run a sync settles inline are the same operation under one hold,
     // so two drains over the same order head never both project its batch.
     #[test]
