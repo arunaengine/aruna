@@ -479,6 +479,24 @@ async fn replacement_keeps_rights() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn new_group_narrows() {
+    // Members of the old group count as others now, and those of the new group did before.
+    for (old, kept) in [
+        (0o100604, 0o600),
+        (0o100640, 0o600),
+        (0o100644, 0o644),
+        (0o100664, 0o644),
+        (0o100775, 0o755),
+        (0o100646, 0o644),
+    ] {
+        let rights = kept_rights(old, false);
+        assert_eq!(rights, kept, "{old:o} gives {rights:o}");
+        assert_eq!(kept_rights(old, true), old & 0o777);
+    }
+}
+
 #[test]
 fn splits_exact_sizes() {
     // No parts for an empty file, no zero-length last part, and a zero part size means one byte.

@@ -787,16 +787,26 @@ fn scratch_file(dest: &Path) -> std::io::Result<tempfile::NamedTempFile> {
         builder.permissions(Permissions::from_mode(created));
         let scratch = builder.tempfile_in(folder)?;
         if let Some(old) = replaced {
-            // Another group gets no rights; a mount that refuses the change keeps the file private.
             let same_group = scratch.as_file().metadata()?.gid() == old.gid();
-            let shown = if same_group { 0o777 } else { 0o707 };
-            let rights = Permissions::from_mode(old.mode() & shown);
+            let rights = Permissions::from_mode(kept_rights(old.mode(), same_group));
+            // A mount that refuses the change keeps the file private.
             let _ = scratch.as_file().set_permissions(rights);
         }
         Ok(scratch)
     }
     #[cfg(not(unix))]
     builder.tempfile_in(folder)
+}
+
+/// The rights a file with the mode `old` passes on. The members of its group count as others in
+/// a file of another group, so there both get only what both had.
+#[cfg(unix)]
+fn kept_rights(old: u32, same_group: bool) -> u32 {
+    if same_group {
+        return old & 0o777;
+    }
+    let shared = (old >> 3) & old & 0o7;
+    (old & 0o700) | (shared << 3) | shared
 }
 
 /// Whether a file name has the `.<name>.<random>.aruna-part` form of `scratch_file`.
