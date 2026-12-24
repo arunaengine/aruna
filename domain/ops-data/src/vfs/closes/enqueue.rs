@@ -171,7 +171,9 @@ impl EnqueueCloseOperation {
                     return self.insert_record();
                 }
                 let base = stage_base_of(&summary, self.record.version_id)?;
+                // With an NFS handle a live row may name this file, which its next commit removes.
                 if let Some(stage_id) = summary.stage_id
+                    && summary.handle_id.is_none()
                     && summary.sealed_edit == Some(summary.edit_generation)
                 {
                     self.record.sealed_checkpoint = Some(SealedClose {

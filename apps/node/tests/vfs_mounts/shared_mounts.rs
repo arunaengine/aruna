@@ -848,3 +848,30 @@ async fn revoked_writer_steps(mounts: &Mounts, data: Option<&'static [u8]>) -> T
     assert_eq!(std::fs::read(path)?, expected);
     Ok(())
 }
+
+#[tokio::test]
+async fn queued_checkpoint_stays() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = queued_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// An SMB user deletes a file that an NFS writer holds open, so the SMB close stays queued with
+/// the bytes of the file. The next COMMIT of the writer leaves them, and the node starts again.
+async fn queued_steps(mounts: &Mounts) -> TestResult<()> {
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    mounts.put("shared.txt", b"first version").await?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let (nfs, caller, object, _) = nfs_writer(mounts, &mount, Some(b"saved")).await?;
+    let (smb, scope) = mounts.smb_caller(mounts.seed.context.clone()).await?;
+    let handle = smb_edit(&smb, &scope, "shared.txt", (0, b"")).await?;
+    smb.set_disposition(&scope, handle, true).await?;
+    smb.close(&scope, handle).await?;
+    let committed = nfs.commit(&caller, object, 0, 0).await;
+    committed.map_err(|status| format!("the NFS call failed: {status:?}"))?;
+    // The node refuses to start while a checkpoint that a row names is missing.
+    let (_, report) = cold_start(mounts, &stage_dir).await?;
+    assert!(report.corrupt.is_empty(), "{report:?}");
+    Ok(())
+}

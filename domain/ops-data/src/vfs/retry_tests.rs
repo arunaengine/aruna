@@ -154,8 +154,14 @@ fn sealed_edit_gate() {
         ..instance()
     };
     assert_eq!(seal_state(&writing, &record), Seal::Held);
-    let rebound = InstanceSummary {
+    // A queued close sealed the instance further than its row names.
+    let ahead = InstanceSummary {
         generation: 3,
+        ..instance()
+    };
+    assert_eq!(seal_state(&ahead, &record), Seal::Stale);
+    let rebound = InstanceSummary {
+        stage_id: Some(id(13)),
         ..instance()
     };
     assert_eq!(seal_state(&rebound, &record), Seal::Held);
