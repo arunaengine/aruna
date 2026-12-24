@@ -1087,3 +1087,58 @@ async fn copies_skip_unreadable() {
     let ticket = dataset_ticket(State(test.state.clone()), visit, request).await;
     assert!(ticket.is_ok(), "{ticket:?}");
 }
+
+// A part added after the link was made opens no other place in a bucket of another group, though
+// the link's creator may read it; the dataset's own group shares what it adds.
+#[tokio::test]
+async fn later_parts_closed() {
+    use super::dataset::{DatasetTicketRequest, dataset_ticket};
+    use crate::routes::metadata::rocrate::add_data_entity;
+    use aruna_core::structs::storage::replication::VersionedObjectArn;
+    let test = crate::tests::metadata_state::setup_state().await;
+    let (creator, other) = (test.auth.user_id, Ulid::from_bytes([31; 16]));
+    group_bucket(&test, (other, creator), "partner").await;
+    group_bucket(&test, (other, creator), "private").await;
+    crate::tests::datasets::store_bucket(&test, "own").await;
+    let (realm, node) = (test.auth.realm_id, test.state.get_node_id());
+    let folder = format!("arn:aruna:{realm}:{node}:s3/partner/in/");
+    let document_id = crate::tests::datasets::describe(&test, "/shared", false, &folder).await;
+    let visit = dataset_visit(&test, document_id).await;
+    assert_eq!(
+        listed_parts(&test, &visit).await,
+        std::slice::from_ref(&folder)
+    );
+    let version = Ulid::from_bytes([7; 16]);
+    let file = |bucket, key| {
+        VersionedObjectArn::new(realm, node, bucket, key, version)
+            .unwrap()
+            .to_w3id()
+    };
+    let own = file("own", "a.txt");
+    let inside = file("partner", "in/b.txt");
+    let beside = file("partner", "c.txt");
+    let private = file("private", "d.txt");
+    for id in [&own, &inside, &beside, &private] {
+        let entity = serde_json::json!({"@id": id, "@type": "File", "name": "later"});
+        let added = add_data_entity(
+            State(test.state.clone()),
+            crate::auth::RealmAuth(test.auth.clone()),
+            axum::Extension(None),
+            Path(document_id.to_string()),
+            JsonBody(entity),
+        );
+        let _ = added.await.unwrap();
+        crate::tests::metadata_fixtures::drain_metadata_background(&test.state).await;
+    }
+    let mut expected = [folder, own, inside];
+    expected.sort();
+    assert_eq!(listed_parts(&test, &visit).await, expected);
+    for id in [beside, private] {
+        let request = JsonBody(DatasetTicketRequest {
+            entity_id: id,
+            name: None,
+        });
+        let ticket = dataset_ticket(State(test.state.clone()), visit.clone(), request).await;
+        assert_eq!(code(ticket.unwrap_err()), "share_unavailable");
+    }
+}

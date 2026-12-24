@@ -25,7 +25,7 @@ use aruna_ops_data::shares::dataset::{
     DatasetFile, FilePlace, MemberSet, NamedSets, dataset_files, named_sets,
 };
 use aruna_ops_data::shares::rules::{
-    NodeScope, bucket_pattern, exact_pattern, relative_path, visit_context,
+    NodeScope, bucket_pattern, exact_pattern, opens_place, relative_path, visit_context,
 };
 use aruna_ops_data::transfer::status::read_view;
 use aruna_runner::driver::{drive, drive_until};
@@ -116,6 +116,8 @@ pub struct DatasetTicketRequest {
   only.
 - A file named by content hash is served with that content only, also when its `s3://` path
   holds other bytes now.
+- In buckets of other groups than the dataset's, only places the dataset named when the link was
+  made are listed.
 - Files the creator can no longer read, and parts in buckets this node lacks, are left out."#,
     responses(
         (status = 200, description = "The dataset and its local parts", body = DatasetView, example = json!({"dataset_id": "01JMETADATA0123456789ABCDE", "rocrate": {"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": []}, "files": [{"entity_id": "https://w3id.org/aruna/data/<blake3>", "name": "table.csv", "kind": "file"}]})),
@@ -134,7 +136,9 @@ pub async fn read_dataset(
     for part in parts {
         // A part in a bucket this node does not hold is skipped, never the whole dataset.
         let readable = match part.folder {
-            true => bucket_info(&state, &part.bucket).await.is_ok(),
+            true => part_scope(&state, &link, &part.bucket, &part.key, true)
+                .await
+                .is_ok(),
             false => reads_object(&state, &link, &part.bucket, &part.key).await,
         };
         if readable {
@@ -182,11 +186,7 @@ pub async fn list_part(
             "this part is a file; request a ticket for it".into(),
         ));
     }
-    let prefix = part.key.clone();
-    let (bucket, info, auth) = part_scope(&state, &link, &part.bucket, |base| {
-        format!("{base}{}**", exact_pattern(&prefix))
-    })
-    .await?;
+    let (bucket, info, auth) = part_scope(&state, &link, &part.bucket, &part.key, true).await?;
     let list = VisitListQuery {
         prefix: query.prefix,
         cursor: query.cursor,
@@ -265,8 +265,37 @@ pub(crate) async fn resolve_dataset(
     let (record, _) = export_here(state, auth.clone(), document_id)
         .await
         .map_err(export_error)?;
-    let target = ShareTarget::Dataset { document_id };
+    let target = ShareTarget::Dataset {
+        document_id,
+        places: None,
+    };
     Ok((record.group_id, target, record.permission_path))
+}
+
+/// Notes on a new dataset link where the dataset names data in buckets of other groups.
+pub(crate) async fn note_places(state: &ServerState, link: &mut ShareLink) -> ServerResult<()> {
+    let ShareTarget::Dataset { document_id, .. } = link.target else {
+        return Ok(());
+    };
+    let mut noted = Vec::new();
+    for part in local_parts(state, link, None).await?.2 {
+        let (bucket, key) = (part.bucket, part.key);
+        let info = bucket_info(state, &bucket).await;
+        if info.is_ok_and(|info| info.group_id != link.group_id) {
+            noted.push(match part.folder {
+                true => ShareTarget::Folder {
+                    bucket,
+                    prefix: key,
+                },
+                false => ShareTarget::Object { bucket, key },
+            });
+        }
+    }
+    link.target = ShareTarget::Dataset {
+        document_id,
+        places: Some(noted),
+    };
+    Ok(())
 }
 
 /// Checks that a ticket names an object the link still covers, and returns its scope.
@@ -321,7 +350,7 @@ async fn local_parts(
     link: &ShareLink,
     only: Option<&str>,
 ) -> ServerResult<(Ulid, serde_json::Value, Vec<LocalPart>)> {
-    let ShareTarget::Dataset { document_id } = link.target else {
+    let ShareTarget::Dataset { document_id, .. } = link.target else {
         return Err(ServerError::Refused(
             StatusCode::BAD_REQUEST,
             "not_dataset",
@@ -556,26 +585,29 @@ async fn object_scope(
     bucket: &str,
     key: &str,
 ) -> ServerResult<(String, BucketInfo, AuthContext)> {
-    part_scope(state, link, bucket, |base| {
-        format!("{base}{}", exact_pattern(key))
-    })
-    .await
+    part_scope(state, link, bucket, key, false).await
 }
 
-/// The bucket of one part and the creator narrowed to `pattern` in it; `pattern` gets the
-/// pattern of the bucket's permission path, on every member of a distributed one, with `/`.
+/// The bucket of one part and the creator narrowed to `key` in it, or to every key below a
+/// `folder`, on every member of a distributed one.
 async fn part_scope(
     state: &ServerState,
     link: &ShareLink,
     bucket: &str,
-    pattern: impl FnOnce(&str) -> String,
+    key: &str,
+    folder: bool,
 ) -> ServerResult<(String, BucketInfo, AuthContext)> {
     let info = bucket_info(state, bucket)
         .await
         .map_err(|_| unavailable())?;
+    if !opens_place(link, info.group_id, (bucket, key), folder) {
+        return Err(unavailable());
+    }
     let nodes = NodeScope::of(&info, state.get_node_id());
     let base = bucket_pattern(state.get_realm_id(), info.group_id, nodes, bucket);
-    let auth = visit_context(link, state.get_realm_id(), pattern(&format!("{base}/")));
+    let below = if folder { "**" } else { "" };
+    let pattern = format!("{base}/{}{below}", exact_pattern(key));
+    let auth = visit_context(link, state.get_realm_id(), pattern);
     Ok((bucket.to_string(), info, auth))
 }
 

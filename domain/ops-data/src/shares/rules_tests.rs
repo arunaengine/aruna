@@ -54,6 +54,7 @@ fn uploads_need_folder() {
     assert_eq!(validate_link(&link(object, ShareMode::Read), 100), Ok(()));
     let dataset = ShareTarget::Dataset {
         document_id: Ulid::from_bytes([7; 16]),
+        places: None,
     };
     let upload = link(dataset, ShareMode::ReadUpload);
     assert_eq!(
@@ -204,4 +205,23 @@ fn only_scripts_hidden() {
     ] {
         assert!(!hidden_key(&whole, key), "{key}");
     }
+}
+
+#[test]
+fn noted_places_open() {
+    let target = |places| ShareTarget::Dataset {
+        document_id: Ulid::from_bytes([7; 16]),
+        places: Some(places),
+    };
+    let object = ShareTarget::Object {
+        bucket: "data".into(),
+        key: "in".into(),
+    };
+    let shared = link(target(vec![object, folder("runs/")]), ShareMode::Read);
+    let other = Ulid::from_bytes([31; 16]);
+    let opens = |key, below| opens_place(&shared, other, ("data", key), below);
+    assert!(opens("in", false) && opens("runs/", true) && opens("runs/1/a.txt", false));
+    // A noted file opens no folder of its name, and a noted folder none above it.
+    assert!(!opens("in", true) && !opens("", true) && !opens("run.txt", false));
+    assert!(opens_place(&shared, shared.group_id, ("data", ""), true));
 }

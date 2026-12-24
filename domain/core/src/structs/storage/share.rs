@@ -47,6 +47,9 @@ pub enum ShareTarget {
     /// A metadata dataset and the files it names on this node.
     Dataset {
         document_id: Ulid,
+        /// Where its parts lay in buckets of other groups when the link was made, as folders and
+        /// objects; the link opens nothing else there. `None` only until that is noted.
+        places: Option<Vec<ShareTarget>>,
     },
 }
 
