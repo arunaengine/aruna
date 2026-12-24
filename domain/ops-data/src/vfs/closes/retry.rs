@@ -575,6 +575,13 @@ impl RetryCloseOperation {
 
     /// Reads the name head once the sealed checkpoint is intact on disk.
     fn read_head(&mut self, result: IoResult) -> RetryCloseTurn {
+        if self.record.wants_delete() {
+            // Without its file a refused delete has nothing to keep, and no row may name it.
+            if let Ok(VfsEvent::StageChecked { valid: false, .. }) = vfs_event(result) {
+                self.record.sealed_checkpoint = None;
+            }
+            return self.start_restored_delete();
+        }
         match vfs_event(result) {
             Ok(VfsEvent::StageChecked { valid: true, .. }) => self.read_name(),
             Ok(VfsEvent::StageChecked { valid: false, size }) => {
@@ -928,7 +935,7 @@ impl RetryCloseOperation {
     }
 
     fn recover_after_restart(&mut self) -> RetryCloseTurn {
-        if self.record.wants_delete() {
+        if self.record.wants_delete() && self.record.sealed_checkpoint.is_none() {
             return self.start_restored_delete();
         }
         if let Some(sealed) = &self.record.sealed_checkpoint {

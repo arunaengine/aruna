@@ -1102,8 +1102,18 @@ fn dirty_delete_seals() {
         Next::Call(IoCall::Effect(ref effect))
             if matches!(**effect, Effect::Vfs(ref vfs) if matches!(**vfs, VfsEffect::BeginCheckpoint { .. }))
     ));
+}
 
+#[test]
+fn restored_delete_first() {
     // Restart with delete still active honors delete first instead of publishing the checkpoint.
+    for held in [true, false] {
+        restored_delete(held);
+    }
+}
+
+/// Retries a queued delete after a restart, whose checkpoint is still on disk when `held`.
+fn restored_delete(held: bool) {
     let mut deleting = sample_record(None);
     deleting.delete_pending = true;
     deleting.sealed_checkpoint = Some(SealedClose {
@@ -1127,11 +1137,23 @@ fn dirty_delete_seals() {
             VfsError,
         >(Some(claimed)))))
         .unwrap();
-    let turn = retry_del
+    let mut turn = retry_del
         .next(IoResult::Values(vec![boot_value(5)]))
         .unwrap();
-    // Runs VfsRemoveOperation child directly, NOT VfsEffect::CheckStage.
+    // The checkpoint may be looked up first; whether it is there or not, the delete runs.
+    if matches!(turn, Next::Call(IoCall::Effect(_))) {
+        let size = if held { 4 } else { 0 };
+        let checked = VfsEvent::StageChecked { valid: held, size };
+        turn = retry_del.next(vfs_result(checked)).unwrap();
+    }
     assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    // A refused delete keeps the bytes for recovery, unless the final delete took them along.
+    let refused = Err::<(), _>(VfsError::Denied);
+    let turn = retry_del.next(IoResult::Child(ChildOutcome::new(refused)));
+    match held {
+        true => assert!(matches!(turn, Ok(Next::Call(IoCall::Write(_))))),
+        false => assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_))))),
+    }
 }
 
 #[test]

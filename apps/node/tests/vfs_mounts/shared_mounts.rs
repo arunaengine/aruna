@@ -875,3 +875,29 @@ async fn queued_steps(mounts: &Mounts) -> TestResult<()> {
     assert!(report.corrupt.is_empty(), "{report:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn final_delete_starts() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = final_delete_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// Two SMB users hold a file open. One edits and deletes it, so that close stays queued with the
+/// bytes; the close of the other deletes file and bytes. The node still starts after that.
+async fn final_delete_steps(mounts: &Mounts) -> TestResult<()> {
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    mounts.put("shared.txt", b"first version").await?;
+    let (smb, scope) = mounts.smb_caller(mounts.seed.context.clone()).await?;
+    let other = smb_edit(&smb, &scope, "shared.txt", (0, b"")).await?;
+    let handle = smb_edit(&smb, &scope, "shared.txt", (0, b"EDIT!")).await?;
+    smb.set_disposition(&scope, handle, true).await?;
+    smb.close(&scope, handle).await?;
+    assert_eq!(checkpoints(&stage_dir)?.len(), 1, "the close is queued");
+    smb.close(&scope, other).await?;
+    assert_eq!(checkpoints(&stage_dir)?.len(), 0, "the file is deleted");
+    let (_, report) = cold_start(mounts, &stage_dir).await?;
+    assert!(report.corrupt.is_empty(), "{report:?}");
+    Ok(())
+}
