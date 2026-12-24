@@ -13,7 +13,7 @@ use aruna_runner::driver::drive;
 use aruna_workflow_contract::message::{
     CoordinatorMode, CoordinatorToHost, HostToCoordinator, LiveWorkflowEvent,
 };
-use aruna_workflow_contract::preflight::RunLogEntry;
+use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
 use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -29,7 +29,7 @@ use super::super::tests::{Runs, encrypt, runs, task};
 use super::super::{ChangeRunOperation, RunChange, RunTasksOperation};
 use super::{
     CompareRunsOperation, RunChangesOperation, RunReportOperation, RunTimeOperation,
-    TaskWhyOperation, time_json,
+    TaskWhyOperation, logged_end, time_json,
 };
 use crate::workflows::CatalogError;
 use crate::workflows::tests::write;
@@ -63,9 +63,15 @@ async fn ended_run(runs: &Runs, run: WorkflowRunRecord, logged: bool) -> Workflo
         let begin = RunLogEntry::Begin {
             run_start_json: json!({"run": run.run_id.to_string()}),
         };
-        drive(AppendLogOperation::new(run.run_id, begin), context)
-            .await
-            .unwrap();
+        let end = RunLogEntry::Change {
+            seq: 1,
+            change_json: json!({"change": "ended"}),
+        };
+        for entry in [begin, end] {
+            drive(AppendLogOperation::new(run.run_id, entry), context)
+                .await
+                .unwrap();
+        }
     }
     let finish = FinishRunOperation::new(run.run_id, RunState::Succeeded, None);
     drive(finish, context).await.unwrap()
@@ -325,6 +331,23 @@ async fn reports_time_changes() {
     assert_eq!(html, "<html>uwe</html>");
     let hidden = RunReportOperation::new(&runs.fixture.stranger, run.run_id);
     assert_eq!(drive(hidden, context).await, Err(CatalogError::NotFound));
+}
+
+// A run that ended without a logged end is dated by its records, whatever an earlier run logged.
+#[test]
+fn own_end_counts() {
+    let begin = || RunLogEntry::Begin {
+        run_start_json: json!({}),
+    };
+    let change = |change: &str| RunLogEntry::Change {
+        seq: 1,
+        change_json: json!({"change": change}),
+    };
+    let page = |entries| RunLogPage { entries };
+    let earlier = page(vec![begin(), change("ended")]);
+    assert!(logged_end(&[earlier.clone()]));
+    let cut = page(vec![begin(), change("started")]);
+    assert!(!logged_end(&[earlier, cut]));
 }
 
 fn by_id<'a>(document: &'a Value, id: &str) -> &'a Value {

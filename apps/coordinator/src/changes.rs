@@ -399,6 +399,17 @@ pub fn replay_pages(
     pages: &[RunLogPage],
     relocation: Option<&Relocation>,
 ) -> Result<(), ContractError> {
+    let starts = pages.iter().flat_map(|page| &page.entries);
+    let starts = starts.filter_map(|entry| match entry {
+        RunLogEntry::Begin { run_start_json } => run_start_json[TIME_KEY].as_i64(),
+        RunLogEntry::Change { .. } => None,
+    });
+    // A run without times ran before every run of its lineage that has them.
+    let untimed = starts.min().map(|first| first - 1);
+    let logged_time = |record: &Value| {
+        let time = record[TIME_KEY].as_i64().or(untimed);
+        time.unwrap_or_else(now)
+    };
     let mut run: Option<String> = None;
     let mut last_seq: Option<u64> = None;
     for entry in pages.iter().flat_map(|page| &page.entries) {
@@ -445,10 +456,6 @@ pub fn has_times(pages: &[RunLogPage]) -> bool {
         RunLogEntry::Begin { run_start_json } => run_start_json[TIME_KEY].is_i64(),
         RunLogEntry::Change { .. } => true,
     })
-}
-
-fn logged_time(record: &Value) -> i64 {
-    record[TIME_KEY].as_i64().unwrap_or_else(now)
 }
 
 fn invalid_log(message: String) -> ContractError {
