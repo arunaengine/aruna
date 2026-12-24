@@ -1,7 +1,9 @@
-//! Runs a metadata document create: id minting, Profile validation and the retried operation,
-//! which wakes the drains behind it.
+//! Runs a metadata document create: id minting, Profile validation, the retried operation and
+//! the projection and materialization wakeups.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
+
+use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
@@ -20,6 +22,7 @@ use crate::metadata::profile::rules::not_profiled_status;
 use crate::metadata::profile::validation::{
     MetadataProfilePreview, ProfileAssessOperation, submission_verdict,
 };
+use crate::metadata::repository::{schedule_materialization, schedule_projection};
 use aruna_core::metadata::api::CreateDocumentPayload;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 
@@ -119,7 +122,7 @@ enum EntryStage {
 
 /// A metadata document create from its entry: only a local create with the nil id mints one
 /// here, supplied and forwarded ids persist. The Profile verdict is enforced before the create
-/// runs, retried after lost conflicts.
+/// runs, retried after lost conflicts, and the projection and materialization drains wake after.
 #[derive(Debug, PartialEq)]
 pub struct CreateEntryOperation {
     template: Option<CreateDocumentOperation>,
@@ -190,8 +193,7 @@ impl CreateEntryOperation {
         let template = self
             .template
             .take()
-            .ok_or_else(|| MetadataError::Backend("the create was already started".into()))?
-            .on_node(self.local_node);
+            .ok_or_else(|| MetadataError::Backend("the create was already started".into()))?;
         let seed = template.config.document_id.to_bytes();
         let create = IoCall::retry_with(move || template.fresh_copy(), &seed);
         self.stage = EntryStage::Create;
@@ -220,9 +222,16 @@ impl Operation for CreateEntryOperation {
         match self.stage {
             EntryStage::Mint => self.minted(result),
             EntryStage::Validate => self.validated(result),
-            EntryStage::Create => Ok(Next::Done(
-                result.child::<CreateDocumentResult, CreateDocumentError>()??,
-            )),
+            EntryStage::Create => {
+                let created = result.child::<CreateDocumentResult, CreateDocumentError>()??;
+                Ok(Next::Then {
+                    output: created,
+                    calls: vec![
+                        IoCall::Effect(Box::new(schedule_projection(Duration::ZERO))),
+                        IoCall::Effect(Box::new(schedule_materialization())),
+                    ],
+                })
+            }
         }
     }
 }
@@ -311,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn scaffold_create_runs() {
+    fn scaffold_create_wakes() {
         // A supplied id persists and a scaffold carries no Profile, so the create runs at once.
         let document_id = Ulid::from_parts(9, 9);
         let template = CreateDocumentOperation::new(config(document_id, scaffold()));
@@ -319,7 +328,16 @@ mod tests {
         assert!(matches!(entry.first(), Ok(Next::Call(IoCall::Child(_)))));
         assert_eq!(entry.stage, EntryStage::Create);
         let done = child(Ok::<_, CreateDocumentError>(created(document_id)));
-        assert_eq!(entry.next(done), Ok(Next::Done(created(document_id))));
+        assert_eq!(
+            entry.next(done),
+            Ok(Next::Then {
+                output: created(document_id),
+                calls: vec![
+                    IoCall::Effect(Box::new(schedule_projection(Duration::ZERO))),
+                    IoCall::Effect(Box::new(schedule_materialization())),
+                ],
+            })
+        );
     }
 
     #[test]

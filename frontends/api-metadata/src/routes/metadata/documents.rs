@@ -502,8 +502,7 @@ caller whose identity may read it, and existence is hidden, so an anonymous call
 **Behavior**
 - The read is routed to the document's current holders and answered by the first holder that
   returns a matching record.
-- A record whose create was only just accepted may still answer 404 until it lands on a holder,
-  and 503 until its graph is built."#,
+- A record whose create was only just accepted may still answer 404 until it lands on a holder."#,
     params(("document_id" = String, Path, description = "Metadata document id, a structured document ULID as returned by create or list")),
     responses(
         (

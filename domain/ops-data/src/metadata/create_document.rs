@@ -2,8 +2,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::time::Duration;
-
 use aruna_core::id_mint::IdMint;
 use aruna_core::metadata::api::CreateDocumentPayload;
 
@@ -13,19 +11,15 @@ use aruna_core::effects::Effect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{
-    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
-};
+use aruna_core::keyspaces::{DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE};
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MaterializationStatusRecord, MetadataCrateRequest, MetadataEffect,
-    MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord, MetadataGraphPolicy,
-    MetadataMaterializationRecord, MetadataRequestDurability, ProfileValidationStatus,
+    MetadataCrateRequest, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
+    MetadataEventRecord, MetadataGraphPolicy, MetadataRequestDurability, ProfileValidationStatus,
     RAW_BYTES_LIMIT, raw_quotas,
 };
 use aruna_core::operation::{AfterConflict, Operation, TransactionMode};
 use aruna_core::storage_entries::{
-    commit_message_entry, create_event_key, graph_lifecycle_key, logged_event_entries,
-    metadata_document_key, profile_validation_entry,
+    commit_message_entry, create_event_key, metadata_document_key, profile_validation_entry,
 };
 use aruna_core::structs::execution::job::identity::RETENTION_MS;
 use aruna_core::structs::execution::job::input::JobPayload;
@@ -44,23 +38,17 @@ use aruna_core::types::{GroupId, Key, Value};
 use thiserror::Error;
 use ulid::Ulid;
 
-use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::id_mapping::{mapping_revision, mapping_route_for, transition_entries};
 use crate::metadata::profile::rules::{
     CrateRoot, not_profiled_status, profile_path_rule, unprofiled_create,
 };
-use crate::metadata::repository::{
-    audit_entry, create_materialization_entries, create_outbox_record, event_audit,
-    schedule_materialization, schedule_projection,
-};
-use aruna_core::placement::fence::write_generation;
+use crate::metadata::repository::{audit_entry, event_audit};
 use aruna_core::placement::resolver::{
     PlacementResolutionContext, meta_bucket_subject, strategy_for_target,
 };
 use aruna_core::placement::{choose_origin_bucket, holds_placement, resolve_shard_holders};
 use aruna_core::plugin_runs::{SourceEvent, audited_entries};
 use aruna_core::storage_entries::create_projection_entries;
-use aruna_ops_identity::sync::outbox::record::schedule_drain_effect;
 use aruna_ops_identity::sync::shard_placement::sort_node_ids;
 
 /// The largest time and the largest nonce of a structured id, both 48 bits wide.
@@ -149,8 +137,6 @@ pub struct CreateDocumentOperation {
     pub route_profile_status: Option<ProfileValidationStatus>,
     /// The root of the crate; none for a scaffold and for a crate that cannot be read.
     root: Option<CrateRoot>,
-    /// This node, whose own creates write the rows of their document in their commit.
-    local_node: Option<NodeId>,
     /// The author's commit message for the ARC snapshot of this create.
     message: Option<String>,
 }
@@ -216,15 +202,8 @@ impl CreateDocumentOperation {
             stage: CreateStage::Validate,
             route_profile_status,
             root,
-            local_node: None,
             message: None,
         }
-    }
-
-    /// Runs the create on the node `local_node`.
-    pub(super) fn on_node(mut self, local_node: Option<NodeId>) -> Self {
-        self.local_node = local_node;
-        self
     }
 
     pub fn new_generated_id(config: CreateDocumentConfig) -> Self {
@@ -270,7 +249,6 @@ impl CreateDocumentOperation {
             stage: CreateStage::Validate,
             route_profile_status: self.route_profile_status.clone(),
             root: self.root.clone(),
-            local_node: self.local_node,
             message: self.message.clone(),
         }
     }
@@ -379,7 +357,6 @@ impl CreateDocumentOperation {
             message: self.message.clone(),
             ids: IdMint::new(0),
             stage: CommitStage::Fence,
-            writes_rows: self.local_node == Some(self.config.actor.node_id),
             pending: None,
             created: None,
             now_ms: 0,
@@ -389,7 +366,6 @@ impl CreateDocumentOperation {
 
 /// The write transaction of a metadata create: reads its fences, resolves the placement from
 /// the id and appends the create event with all its rows. A matching accepted create is replayed.
-/// On its own node it leaves what the projection would, else a marker for the projection.
 #[derive(Debug, PartialEq)]
 pub struct CreateCommitOperation {
     config: CreateDocumentConfig,
@@ -398,8 +374,6 @@ pub struct CreateCommitOperation {
     /// The fresh ids of this run.
     ids: IdMint,
     stage: CommitStage,
-    /// Whether the rows of the document go into this commit.
-    writes_rows: bool,
     pending: Option<Resolved>,
     created: Option<CreateDocumentResult>,
     now_ms: u64,
@@ -414,9 +388,6 @@ enum CommitStage {
     /// Writing the create event and its rows.
     Write,
 }
-
-/// The persistent id mapping of a new document and the rows it brings.
-type PidRows = (PersistentIdMapping, Vec<(&'static str, Key, Value)>);
 
 /// The placement a create resolved, kept while its persistent id fence is read.
 type Resolved = (RealmConfigDocument, PlacementRef, Vec<NodeId>);
@@ -449,8 +420,7 @@ impl Operation for CreateCommitOperation {
             CommitStage::PidFence => self.pid_fence_read(result),
             CommitStage::Write => {
                 result.done()?;
-                let created = self.created.clone().ok_or(IoError::Unfinished)?;
-                Ok(self.finished(created))
+                Ok(Next::Done(self.created.clone().ok_or(IoError::Unfinished)?))
             }
         }
     }
@@ -546,61 +516,18 @@ impl CreateCommitOperation {
         let realm_target = DocumentTarget::RealmConfig {
             realm_id: self.config.actor.realm_id,
         };
-        let mut reads = vec![
+        vec![
             (
                 EVENT_LOG_KEYSPACE,
                 create_event_key(self.config.document_id),
             ),
             (realm_target.storage_keyspace(), realm_target.storage_key()),
             aruna_ops_identity::groups::fence::group_fence_key(self.config.group_id),
-        ];
-        if self.writes_rows {
-            let lifecycle = graph_lifecycle_key(&graph_iri(&self.config));
-            let registry = metadata_document_key(self.config.document_id);
-            reads.push((GRAPH_LIFECYCLE_KEYSPACE, lifecycle));
-            reads.push((DOCUMENT_INDEX_KEYSPACE, registry));
-        }
-        reads
-    }
-
-    /// A deleted graph and a document the node knows already are left to the projection.
-    fn is_new(rows: &[Option<Value>]) -> Result<bool, CreateDocumentError> {
-        let [lifecycle, registry] = rows else {
-            return Ok(false);
-        };
-        let lifecycle = (lifecycle.as_ref())
-            .map(|bytes| postcard::from_bytes::<GraphLifecycleRecord>(bytes))
-            .transpose()
-            .map_err(aruna_core::errors::ConversionError::from)?;
-        Ok(registry.is_none() && !lifecycle.is_some_and(|record| record.is_deleted()))
-    }
-
-    /// Wakes the drains that go on with the rows. The answer follows the news to the caches, so
-    /// a list its caller asks for next holds the document.
-    fn finished(&self, created: CreateDocumentResult) -> Next<CreateDocumentResult> {
-        let mut calls = match self.writes_rows {
-            true => vec![
-                metadata_call(MetadataEffect::CacheRecords {
-                    records: vec![created.record.clone()],
-                    generation: None,
-                }),
-                IoCall::Effect(Box::new(schedule_drain_effect())),
-            ],
-            false => vec![IoCall::Effect(Box::new(schedule_projection(
-                Duration::ZERO,
-            )))],
-        };
-        calls.push(IoCall::Effect(Box::new(schedule_materialization())));
-        Next::Then {
-            output: created,
-            calls,
-        }
+        ]
     }
 
     fn fence_read(&mut self, result: IoResult) -> CommitTurn {
-        let mut values = result.values()?;
-        let known = values.split_off(values.len().min(3));
-        self.writes_rows = self.writes_rows && Self::is_new(&known)?;
+        let values = result.values()?;
         let [acceptance, realm_config, group_fence] =
             <[_; 3]>::try_from(values).map_err(|_| IoError::Unexpected {
                 expected: "three create fence values",
@@ -613,7 +540,7 @@ impl CreateCommitOperation {
             if !accepted_create_matches(&self.config, &event) {
                 return Err(CreateDocumentError::DocumentAlreadyExists);
             }
-            return Ok(self.finished(CreateDocumentResult {
+            return Ok(Next::Done(CreateDocumentResult {
                 record: event.record,
                 event_id: event.event_id,
             }));
@@ -707,10 +634,7 @@ impl CreateCommitOperation {
         };
         status.document_id = create_event.record.document_id;
         status.dataset_revision = create_event.event_id;
-        let mut writes = match self.writes_rows {
-            true => logged_event_entries(&create_event)?,
-            false => create_projection_entries(&create_event)?,
-        };
+        let mut writes = create_projection_entries(&create_event)?;
         // The event itself tells a create without a Profile, all but the time of its check.
         let unprofiled = ProfileValidationStatus {
             validated_at_ms: status.validated_at_ms,
@@ -727,40 +651,13 @@ impl CreateCommitOperation {
         if let Some(message) = &self.message {
             writes.push(commit_message_entry(&create_event, message)?);
         }
-        let (mapping, rows) = self.pid_entries(realm_config, &create_event)?;
-        writes.extend(rows);
-        if self.writes_rows {
-            writes.extend(self.document_rows(realm_config, &create_event, mapping)?);
-        }
+        writes.extend(self.pid_entries(realm_config, &create_event)?);
         self.created = Some(CreateDocumentResult {
             record: create_event.record,
             event_id: create_event.event_id,
         });
         self.stage = CommitStage::Write;
         Ok(Next::Call(IoCall::Write(writes)))
-    }
-
-    /// The registry rows, the event for the other holders and the graph job, as the projection
-    /// writes them for an event of this node. The audit row is in the commit already.
-    fn document_rows(
-        &self,
-        realm_config: &RealmConfigDocument,
-        event: &MetadataEventRecord,
-        mapping: PersistentIdMapping,
-    ) -> Result<Vec<(&'static str, Key, Value)>, aruna_core::errors::ConversionError> {
-        let mapping = Some(mapping).filter(PersistentIdMapping::is_active);
-        let news = (self.message.as_deref(), mapping);
-        let generation = write_generation(realm_config, &event.record.placement).unwrap_or(0);
-        let outbox =
-            create_outbox_record(event, news, Some(realm_config), true).fenced_at(generation);
-        create_materialization_entries(
-            &event.record,
-            None,
-            event.event_id,
-            Some(&outbox),
-            &MaterializationStatusRecord::pending(event, self.now_ms),
-            &MetadataMaterializationRecord::new(event, self.now_ms),
-        )
     }
 
     /// The persistent id mapping of the new document. The document's authority decides mints, so
@@ -770,7 +667,7 @@ impl CreateCommitOperation {
         &mut self,
         realm_config: &RealmConfigDocument,
         create_event: &MetadataEventRecord,
-    ) -> Result<PidRows, aruna_core::errors::ConversionError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, aruna_core::errors::ConversionError> {
         let profile = match &self.config.payload {
             CreateDocumentPayload::Scaffold { .. } => false,
             CreateDocumentPayload::RoCrate { jsonld } => {
@@ -816,7 +713,7 @@ impl CreateCommitOperation {
                 aruna_core::errors::ConversionError::FromStrError(error.to_string())
             })?,
         );
-        Ok((mapping, writes))
+        Ok(writes)
     }
 
     /// The job that mints the document's persistent id on its authority.
@@ -1072,7 +969,3 @@ fn bucket_from_placement(placement: &PlacementRef) -> Result<BucketId, CreateDoc
 #[cfg(test)]
 #[path = "document_create_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "own_rows_tests.rs"]
-mod row_tests;
