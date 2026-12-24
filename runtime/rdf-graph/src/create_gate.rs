@@ -18,8 +18,9 @@ const WAIT_TURNS: u32 = 5;
 /// Creates that go on between two batches at most. These are two full batches, and as many
 /// commits as the storage takes at once, so the drain still gets its turns.
 const UNBUILT_CREATES: u64 = 1_024;
-/// Forwarded creates that wait at once. Each holds an incoming stream other requests need too.
-const FORWARDED_WAITS: usize = 128;
+/// Forwarded creates that wait at once. Each holds one of the 100 streams that a connection has
+/// by default, and the reads of the same node need some of them.
+const FORWARDED_WAITS: usize = 64;
 
 /// The line of the creates that wait, and what the drain said last.
 pub(crate) struct CreateGate {
@@ -292,5 +293,14 @@ mod tests {
         assert_eq!(gate.enter(false, true).now_or_never(), None);
         line.pop();
         assert_eq!(gate.enter(true, true).now_or_never(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forwards_leave_capacity() {
+        // One node with the 100 streams of its connection cannot fill all of them.
+        let gate = gate(SLOW_MS);
+        let mut line: Vec<_> = (0..100).map(|_| gate.enter(true, true).boxed()).collect();
+        let answers = line.iter_mut().filter_map(FutureExt::now_or_never);
+        assert_eq!(answers.count(), 100 - FORWARDED_WAITS);
     }
 }
