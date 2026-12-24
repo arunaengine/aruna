@@ -257,8 +257,9 @@ pub struct Automation {
 
 impl Automation {
     /// Whether this automation should hold an active service account and role right now.
+    /// A pause keeps both, since runs that have started act as this account until they end.
     pub fn wants_account(&self) -> bool {
-        self.lifecycle == Lifecycle::Active && self.approved_by.is_some()
+        self.lifecycle != Lifecycle::Removed && self.approved_by.is_some()
     }
 
     /// Whether the service account or role needs synchronization with the current revision.
