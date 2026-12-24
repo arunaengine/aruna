@@ -46,6 +46,8 @@ use aruna_storage::storage;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use byteview::ByteView;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1175,6 +1177,66 @@ async fn folds_group_buckets() {
             bucket_permission_path(realm_id, group_id, node_id, "beta"),
         ]
     );
+}
+
+#[tokio::test]
+async fn hides_denied_buckets() {
+    // A bucket a role denies the caller shows on no page, and no token names it.
+    let (state, _tempdir) = setup_state().await;
+    let (realm_id, node_id) = (state.get_realm_id(), state.get_node_id());
+    let owner = UserId::local(Ulid::generate(), realm_id);
+    let group_id = seed_group(&state, owner).await;
+    for bucket in ["alpha", "secret", "zeta"] {
+        seed_bucket(&state, bucket, group_id).await;
+    }
+    let path = |bucket: &str| bucket_permission_path(realm_id, group_id, node_id, bucket);
+    let mut auth_doc = GroupAuthorizationDocument::default_group_doc(owner, realm_id, group_id);
+    for role in auth_doc.roles.values_mut() {
+        for denied in [path("secret"), path("secret/**")] {
+            role.permissions.insert(denied, Permission::DENY);
+        }
+    }
+    let actor = Actor {
+        node_id,
+        user_id: owner,
+        realm_id,
+    };
+    store_bytes(
+        &state,
+        AUTH_KEYSPACE,
+        group_id.to_bytes().to_vec(),
+        auth_doc.to_bytes(&actor).unwrap(),
+    )
+    .await;
+
+    let (mut paths, mut tokens) = (Vec::new(), Vec::new());
+    loop {
+        let query = DataPathsQuery {
+            continuation_token: tokens.last().cloned(),
+            limit: Some(2),
+            ..Default::default()
+        };
+        let (_, Json(body)) = list_data_paths(
+            State(state.clone()),
+            UnrestrictedAuth(member_auth(owner)),
+            Extension(None),
+            Path(group_id.to_string()),
+            Query(query),
+        )
+        .await
+        .unwrap();
+        paths.extend(body.entries.into_iter().map(|entry| entry.permission_path));
+        match body.continuation_token {
+            Some(token) => tokens.push(token),
+            None => break,
+        }
+    }
+    assert_eq!(paths, [path("alpha"), path("zeta")]);
+    for token in tokens {
+        let text = STANDARD.decode(&token).unwrap_or_default();
+        let name = aruna_core::cursor::decode_value::<Vec<u8>>(text);
+        assert_ne!(name.unwrap_or_default(), b"secret");
+    }
 }
 
 #[tokio::test]

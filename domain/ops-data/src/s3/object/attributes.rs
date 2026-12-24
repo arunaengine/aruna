@@ -9,6 +9,7 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::managed_copy::ManagedCopyError;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::source_access::SourceMetadata;
+use aruna_core::structs::execution::staging::VersionSourceBinding;
 use aruna_core::structs::storage::blob::BackendLocation;
 use aruna_core::structs::storage::multipart::{
     MultipartChecksumType, MultipartObjectPart, MultipartObjectSummary,
@@ -67,6 +68,7 @@ pub struct GetAttributesInput {
 pub struct GetAttributesResult {
     pub location: Option<BackendLocation>,
     pub source_metadata: Option<SourceMetadata>,
+    pub source_binding: Option<VersionSourceBinding>,
     pub version_created_at: Option<std::time::SystemTime>,
     pub version_id: Option<Ulid>,
     pub resolved_version_id: Option<Ulid>,
@@ -140,6 +142,7 @@ impl GetAttributesOperation {
         GetAttributesResult {
             location: found.location,
             source_metadata: found.source_metadata,
+            source_binding: found.source_binding,
             version_created_at: found.created_at,
             version_id: found.version_id.or(self.requested),
             resolved_version_id: found.version_id,
@@ -459,6 +462,7 @@ mod tests {
         let multipart = GetAttributesResult {
             location: None,
             source_metadata: None,
+            source_binding: None,
             version_created_at: None,
             version_id: None,
             resolved_version_id: None,

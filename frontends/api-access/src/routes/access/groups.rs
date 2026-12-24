@@ -53,11 +53,10 @@ use aruna_ops_identity::groups::update_group::{
 };
 use aruna_ops_identity::users::resolve_users::{ResolveUsersInput, ResolveUsersOperation};
 use aruna_runner::driver::drive;
+use aruna_runner::position::{open_cursor, seal_cursor};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1118,13 +1117,14 @@ bucket level and READ on the bucket or listed prefix inside one.
   prefix belonging to another node is rejected.
 - Bucket names are globally unique: naming a bucket owned by another group returns an empty page
   instead of an error.
+- Only what the caller may read shows, so a page can hold fewer entries than `limit`, also none.
 - Paging is forward-only through an opaque token that must be echoed back unchanged; a response
   without one is the last page."#,
     params(
         ("id" = String, Path, description = "Group id as a 26-character ULID"),
         ("prefix" = Option<String>, Query, description = "Data permission path to browse under; empty or the group data path lists buckets; a bucket path lists that bucket's contents; any other bare segment filters bucket names by that prefix"),
         ("delimiter" = Option<String>, Query, description = "Folder delimiter that collapses keys sharing a prefix into one folder entry, typically '/'; when omitted every matching object is listed individually"),
-        ("continuation_token" = Option<String>, Query, description = "Opaque base64 token copied from the previous page; omit it to start at the beginning, and pass back the exact value received"),
+        ("continuation_token" = Option<String>, Query, description = "Opaque token copied from the previous page; omit it to start at the beginning, and pass back the exact value received"),
         ("limit" = Option<u32>, Query, description = "Maximum entries per page; defaults to 1000 and is clamped to the range 1-1000")
     ),
     responses(
@@ -1222,7 +1222,7 @@ pub async fn list_data_paths(
             let name_filter = (!remainder.is_empty()).then_some(remainder.as_str());
             list_group_buckets(
                 &state,
-                group_id,
+                (group_id, &auth),
                 name_filter,
                 query.continuation_token.as_deref(),
                 limit,
@@ -2130,14 +2130,16 @@ async fn listed_bucket(
 
 async fn list_group_buckets(
     state: &ServerState,
-    group_id: Ulid,
+    (group_id, auth): (Ulid, &AuthContext),
     name_filter: Option<&str>,
     continuation_token: Option<&str>,
     limit: usize,
 ) -> ServerResult<DataPathsResponse> {
     let realm_id = state.get_realm_id();
     let node_id = state.get_node_id();
-    let continuation_token = decode_bucket_token(continuation_token)?;
+    let continuation_token = continuation_token
+        .map(|token| open_cursor(token).ok_or(ServerError::BadRequest))
+        .transpose()?;
     let result = drive(
         ListBucketsOperation::new(ListBucketsInput {
             group_id,
@@ -2150,33 +2152,27 @@ async fn list_group_buckets(
     .await
     .map_err(|err| ServerError::InternalError(err.into()))?;
 
-    let entries = result
-        .buckets
-        .into_iter()
-        .map(|(bucket, _info)| DataPathEntry {
-            permission_path: bucket_permission_path(realm_id, group_id, node_id, &bucket),
-            kind: DataPathKind::Folder,
+    let mut entries = Vec::new();
+    for (bucket, _info) in result.buckets {
+        let permission_path = bucket_permission_path(realm_id, group_id, node_id, &bucket);
+        if permission_granted(state, auth, permission_path.clone(), Permission::READ).await? {
+            entries.push(DataPathEntry {
+                permission_path,
+                kind: DataPathKind::Folder,
+            });
+        }
+    }
+    // Sealed, as the token may stand at a bucket the caller may not read.
+    let continuation_token = (result.continuation_token)
+        .map(|token| {
+            seal_cursor(&token)
+                .ok_or_else(|| ServerError::InternalError("cannot seal the token".into()))
         })
-        .collect();
+        .transpose()?;
     Ok(DataPathsResponse {
         entries,
-        continuation_token: result.continuation_token.map(encode_bucket_token),
+        continuation_token,
     })
-}
-
-fn decode_bucket_token(token: Option<&str>) -> ServerResult<Option<String>> {
-    token
-        .map(|token| {
-            let bytes = STANDARD
-                .decode(token)
-                .map_err(|_| ServerError::BadRequest)?;
-            String::from_utf8(bytes).map_err(|_| ServerError::BadRequest)
-        })
-        .transpose()
-}
-
-fn encode_bucket_token(bucket: String) -> String {
-    STANDARD.encode(bucket.as_bytes())
 }
 
 async fn member_page(
