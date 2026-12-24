@@ -4,7 +4,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::rows::Run;
-use super::{announce, documents, earlier_rows, events, graphs, postings, sync_store};
+use super::{
+    admin_events, announce, documents, earlier_rows, events, graphs, postings, sync_store,
+};
 use aruna_core::git;
 use aruna_core::keyspaces as names;
 use aruna_core::structs::placement::policy::attachment as policies;
@@ -55,9 +57,10 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         | names::SUBJECT_INDEX_KEYSPACE
         | names::SUBJECT_CLAIMS_KEYSPACE
         | names::DISTRIBUTION_KEYSPACE
-        | names::DISTRIBUTION_PUBLISHER_KEYSPACE
-        | names::DISTRIBUTION_PARKED_KEYSPACE
-        | names::PARKED_INDEX_KEYSPACE => Kind::Rights,
+        | names::DISTRIBUTION_PUBLISHER_KEYSPACE => Kind::Rights,
+        names::DISTRIBUTION_PARKED_KEYSPACE | names::PARKED_INDEX_KEYSPACE => {
+            Kind::Step(admin_events::list_parked)
+        }
         names::EVENT_LOG_KEYSPACE => Kind::Step(events::rewrite_events),
         names::EVENT_SIZE_KEYSPACE => Kind::Step(events::drop_sizes),
         names::METADATA_INDEX_KEYSPACE => Kind::Step(documents::index_documents),

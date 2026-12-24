@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::admin_events::OpenChange;
 use super::kinds::{Kind, kind_of};
 use super::rows::{NewRows, OldNode, RowCount, Run};
 use super::{MigrateOutput, MigrateRequest, migrate};
@@ -79,6 +80,7 @@ impl OldFolder {
         Stepped {
             rows: database_rows(&database),
             unreadable: run.counts.iter().filter_map(RowCount::problem).collect(),
+            open_changes: run.open_changes,
             notes: run.notes,
         }
     }
@@ -115,6 +117,7 @@ impl OldFolder {
 pub(super) struct Stepped {
     pub(super) rows: NodeRows,
     pub(super) unreadable: Vec<String>,
+    pub(super) open_changes: Vec<OpenChange>,
     pub(super) notes: Vec<String>,
 }
 
@@ -150,7 +153,7 @@ fn keeps_named_rows() {
         kept.retain(|(name, _), _| matches!(kind_of(name), Some(Kind::Keep | Kind::Rights)));
         assert!(kept.keys().any(|(name, _)| name == AUTH_KEYSPACE));
         let open = (NODE_STATE_KEYSPACE.to_string(), MIGRATION_ROW.to_vec());
-        kept.insert(open, b"rights".to_vec());
+        kept.insert(open, b"[]".to_vec());
         // The node announces its own usage, info and watch interest.
         let mut written = node_rows(&old.to);
         written.retain(|(name, _), _| name != SYNC_OUTBOX_KEYSPACE);
