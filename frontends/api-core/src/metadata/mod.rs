@@ -75,6 +75,7 @@ impl From<CreateDocumentError> for ServerError {
             CreateDocumentError::StorageError(StorageError::TransactionConflict) => {
                 ServerError::Conflict("concurrent metadata create conflict; retry".to_string())
             }
+            CreateDocumentError::StorageError(error) => ServerError::from(error),
             CreateDocumentError::PlacementBinding(
                 aruna_core::structs::placement::binding_directory::BindingError::Conflicted(_),
             ) => ServerError::ServiceUnavailableReason("placement_binding_conflict".to_string()),

@@ -713,6 +713,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn full_storage_retryable() {
+        // The storage refused the create before it stored anything, so it can be sent again.
+        use aruna_ops_data::metadata::create_document::CreateDocumentError;
+        let full =
+            CreateDocumentError::StorageError(aruna_core::errors::StorageError::CleanupCapacity);
+        let response = ServerError::from(full).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get(axum::http::header::RETRY_AFTER),
+            Some(&axum::http::HeaderValue::from_static("1"))
+        );
+    }
+
     #[tokio::test]
     async fn busy_node_typed() {
         let busy = aruna_core::metadata::MetadataError::NodeBusy;
