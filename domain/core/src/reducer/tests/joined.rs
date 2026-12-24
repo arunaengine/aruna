@@ -8,9 +8,13 @@ use super::*;
 pub(super) fn joined(states: &[&AdminDocumentState]) -> AdminDocumentState {
     let mut states: Vec<_> = states.iter().map(|state| (*state).clone()).collect();
     let joined = AdminDocumentState::joined(&states).unwrap();
-    for _ in 0..states.len() {
-        states.rotate_left(1);
-        assert_eq!(AdminDocumentState::joined(&states).as_ref(), Some(&joined));
+    // Turned in both directions, three states come in each of their orders.
+    for _ in 0..2 {
+        states.reverse();
+        for _ in 0..states.len() {
+            states.rotate_left(1);
+            assert_eq!(AdminDocumentState::joined(&states).as_ref(), Some(&joined));
+        }
     }
     joined
 }
@@ -73,6 +77,34 @@ fn longest_revocation_stays() {
     let all = with(&realm_config_state(), &events.each_ref());
     assert_eq!(all.materialized_revoked_tokens().len(), 2);
     assert_eq!(joined(&states.each_ref()), all);
+}
+
+// An account stays off if one of the changes that contradict each other switched it off. The reason
+// of an administrator goes before that of a plugin.
+#[test]
+fn switched_off_stays() {
+    let key = DEACTIVATED_ATTRIBUTE.to_string();
+    let changed = |seed: u8, value: Option<&str>| {
+        let key = key.clone();
+        let op = match value.map(str::to_string) {
+            Some(value) => AdminDocumentOperation::UserAttributeSet { key, value },
+            None => AdminDocumentOperation::UserAttributeRemoved { key },
+        };
+        let change = event(seed, node(seed), 1, AdminDocumentClock::default(), op);
+        with(&user_state(), &[&change])
+    };
+    let (off, stopped) = (Some("true"), Some(STOPPED_BY_INSTALL));
+    for (one, other, reason) in [
+        (off, stopped, off),
+        (None, off, off),
+        (stopped, None, stopped),
+    ] {
+        let state = joined(&[&changed(1, one), &changed(2, other)]);
+        let shown = state.whole_user(user_id()).attributes.remove(&key);
+        assert_eq!(shown.as_deref(), reason);
+        let path = user_attribute_path(&key);
+        assert_eq!(state.live_values()[&path].as_deref(), reason);
+    }
 }
 
 // Of two reports of one node only the first counts, also if a node has only the second.

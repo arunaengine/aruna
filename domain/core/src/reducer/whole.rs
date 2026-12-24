@@ -23,6 +23,7 @@ use crate::structs::identity::user::User;
 use crate::types::RoleId;
 use crate::user::id::UserId;
 use crate::user::profile::VISIBILITY_PREFIX;
+use crate::user::validation::DEACTIVATED_ATTRIBUTE;
 
 /// The settings of which a document keeps the value it had while two changes contradict.
 const KEPT_PATHS: [&str; 14] = [
@@ -86,6 +87,8 @@ impl AdminDocumentState {
             key.starts_with(VISIBILITY_PREFIX).then(|| key.to_string())
         });
         attributes.extend(hidden.map(|key| (key, "private".to_string())));
+        let status = self.contradicted_status();
+        attributes.extend(status.map(|status| (DEACTIVATED_ATTRIBUTE.to_string(), status)));
         let aliases = self.user_subject_ids.iter().filter_map(|(path, version)| {
             let alias = path.strip_prefix(USER_ALIAS_PREFIX)?;
             (version.value.as_ref()).and_then(|_| UserId::from_string(alias).ok())
