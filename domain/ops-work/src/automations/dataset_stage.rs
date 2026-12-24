@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::automation::firing::Firing;
+use aruna_core::automation::glob::format_date;
 use aruna_core::automation::record::{Automation, StageKind};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
@@ -46,6 +47,7 @@ pub struct DatasetStageOp {
     name: String,
     description: String,
     license: Option<String>,
+    public: bool,
     local: (NodeId, RealmId),
     auth: Option<AuthContext>,
     intent: CallIntent,
@@ -231,7 +233,7 @@ impl DatasetStageOp {
         stage_idx: usize,
         local: (NodeId, RealmId),
     ) -> Result<Self, AutomationError> {
-        let (stage_name, from_stage, metadata_path, name_template, description, license) =
+        let (stage_name, from_stage, metadata_path, name_template, description, license, public) =
             match firing.spec.stages.get(stage_idx) {
                 Some(stage) => match &stage.kind {
                     StageKind::Dataset {
@@ -240,7 +242,7 @@ impl DatasetStageOp {
                         name_template,
                         description,
                         license,
-                        ..
+                        public,
                     } => (
                         stage.name.clone(),
                         from_stage.clone(),
@@ -248,6 +250,7 @@ impl DatasetStageOp {
                         name_template.clone(),
                         description.clone(),
                         license.clone(),
+                        *public,
                     ),
                     _ => {
                         return Err(AutomationError::Invalid(
@@ -270,6 +273,7 @@ impl DatasetStageOp {
             name,
             description,
             license,
+            public,
             local,
             auth: None,
             intent,
@@ -324,6 +328,7 @@ impl DatasetStageOp {
             "@type": "Dataset",
             "name": self.name,
             "description": self.description,
+            "datePublished": format_date(self.firing.created_at_ms),
             "hasPart": parts,
         });
         if let Some(lic) = &self.license {
@@ -362,7 +367,8 @@ impl DatasetStageOp {
                     (actor, Some(self.local.0)),
                     (auth, extras),
                     (**pinned).clone(),
-                );
+                )
+                .with_public(self.public);
                 self.phase = DatasetPhase::Create;
                 Ok(Next::Call(IoCall::child(op)))
             }
@@ -402,6 +408,127 @@ impl DatasetStageOp {
                 self.phase = DatasetPhase::RecordIntent(StageOutcome::NeedsAttention(msg, None));
                 Ok(Next::Call(IoCall::Write(vec![row])))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use aruna_core::automation::firing::{StageState, TriggerPayload};
+    use aruna_core::automation::record::{Spec, Stage, Trigger, When};
+    use aruna_core::automation::scope::Scope;
+    use aruna_core::structs::execution::workflow_run::RunFile;
+    use aruna_core::structs::identity::features::{Feature, FeatureMode};
+    use aruna_ops_data::metadata::live_records::LiveRecordOperation;
+    use aruna_runner::driver::drive;
+    use aruna_test_harness::plugins::{Fixture, edit_config};
+    use aruna_test_harness::projection::drain_projection_queue;
+
+    use super::*;
+    use crate::automations::flow_tests::Env;
+
+    #[tokio::test]
+    async fn dataset_visibility_kept() {
+        // A dataset is stored as public exactly when its approved stage says so.
+        let fixture = Fixture::new().await;
+        edit_config(&fixture, |config| {
+            let on = FeatureMode::Scoped {
+                default: true,
+                groups: BTreeMap::new(),
+            };
+            config.features.insert(Feature::Automations, on.clone());
+            config.features.insert(Feature::Workflows, on);
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta");
+        let node = fixture.actor.node_id;
+        let options = aruna_rdf_graph::GraphOptions::default();
+        let graph = aruna_rdf_graph::GraphHandle::open(&path, node, None, None, options).unwrap();
+        let mut ctx = fixture.ctx.clone();
+        ctx.storage_handle.install_metadata_indexes(path);
+        ctx.graph_handle = Some(graph);
+        let env = Env {
+            ctx,
+            realm: fixture.actor.realm_id,
+            node,
+            group: fixture.group_id,
+            owner: fixture.auth(),
+            member: fixture.auth(),
+            stranger: fixture.auth(),
+        };
+        for public in [true, false] {
+            let stage = |name: &str, needs: Vec<String>, kind| Stage {
+                name: name.into(),
+                needs: Some(needs),
+                when: When::Passed,
+                kind,
+            };
+            let workflow_id = Ulid::from_bytes([62; 16]);
+            let run = StageKind::Run {
+                workflow_id,
+                version: 1,
+                values_json: "{}".into(),
+                inputs_json: None,
+                output_bucket: None,
+                output_prefix: None,
+                placement_site: None,
+                secrets: BTreeMap::new(),
+                provenance_crate: false,
+            };
+            let dataset = StageKind::Dataset {
+                from_stage: "run".into(),
+                metadata_path: format!("results/{public}"),
+                name_template: "Results".into(),
+                description: "Results of a run".into(),
+                license: Some("https://creativecommons.org/licenses/by/4.0/".into()),
+                public,
+            };
+            let spec = Spec {
+                triggers: vec![Trigger::Manual { form_json: None }],
+                conditions: Default::default(),
+                stages: vec![
+                    stage("run", Vec::new(), run),
+                    stage("publish", vec!["run".into()], dataset),
+                ],
+                scope: Scope {
+                    metadata: vec!["results".into()],
+                    workflows: vec![(workflow_id, 1)],
+                    ..Scope::default()
+                },
+            };
+            let auto = env.create_active(spec.clone()).await;
+            let mut firing = Firing::new(
+                Ulid::generate(),
+                auto.automation_id,
+                auto.group_id,
+                auto.revision,
+                &spec,
+                TriggerPayload::Manual {
+                    values_json: "{}".into(),
+                    actor: env.owner.user_id,
+                },
+                10,
+            );
+            firing.stages[0].state = StageState::Succeeded;
+            firing.stages[0].receipt.outputs = vec![RunFile {
+                name: "report.html".into(),
+                bucket: Some("out".into()),
+                key: Some("runs/report.html".into()),
+                version_id: Some(Ulid::from_bytes([7; 16]).to_string()),
+                ..RunFile::default()
+            }];
+            let stage = DatasetStageOp::new(auto, firing, 1, (env.node, env.realm)).unwrap();
+            let outcome = drive(stage, &env.ctx).await.unwrap();
+            let StageOutcome::Dataset(document_id) = outcome else {
+                panic!("expected a dataset: {outcome:?}");
+            };
+            drain_projection_queue(&env.ctx).await.unwrap();
+            let stored = drive(LiveRecordOperation::new(document_id), &env.ctx).await;
+            let stored = stored.unwrap().map(|record| record.public);
+            assert_eq!(stored, Some(public));
         }
     }
 }

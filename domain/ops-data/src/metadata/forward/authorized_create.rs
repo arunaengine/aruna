@@ -256,6 +256,7 @@ pub struct PinnedCreateOperation {
     auth: AuthContext,
     extras: PolicyRequestExtras,
     create: PinnedCreate,
+    public: bool,
     local_node: Option<NodeId>,
     stage: PinnedStage,
     now_ms: u64,
@@ -338,11 +339,18 @@ impl PinnedCreateOperation {
             auth,
             extras,
             create,
+            public: false,
             local_node,
             stage: PinnedStage::Authorize,
             now_ms: 0,
             permission_started_ms: 0,
         }
+    }
+
+    /// Lets everyone read the new document; without it only the group does.
+    pub fn with_public(mut self, public: bool) -> Self {
+        self.public = public;
+        self
     }
 
     fn config(&self) -> CreateDocumentConfig {
@@ -351,7 +359,7 @@ impl PinnedCreateOperation {
             group_id: self.create.group_id,
             document_id: self.create.document_id,
             document_path: self.create.path.clone(),
-            public: false,
+            public: self.public,
             payload: self.create.payload.clone(),
         }
     }
