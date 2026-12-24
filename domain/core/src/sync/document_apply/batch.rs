@@ -16,6 +16,7 @@ use super::events::{ApplyEventPlan, ApplyOutcome, family_target};
 use super::followups::{FollowUpNode, QueuedApply};
 use super::quarantine::{SupersededInfoPlan, superseded_by};
 use super::reconcile::net_answer;
+use super::stated::StatePlan;
 use super::validate::{CheckedPlan, ConfigSnapshot, ValidateAdminPlan};
 use super::waiting::{RefusedPlan, WaitPlan, WaitingEvent, waiting_key};
 use super::{ApplyError, plan_call};
@@ -23,7 +24,7 @@ use crate::admin_checks::coalescible_config_op;
 use crate::admin_documents::{AdminDocumentClock, AdminDocumentEvent, AdminDocumentTarget};
 use crate::calls::{IoCall, IoError, IoResult, Next};
 use crate::config_authority::AdminEventValidation;
-use crate::deferred_topics::{DocumentSyncDependency, satisfied_dependencies};
+use crate::deferred_topics::{DocumentSyncDependency, satisfied_dependencies, stated_dependencies};
 use crate::document::{
     BatchEvent, DocumentEffect, DocumentEvent, DocumentNetEvent, DocumentTarget,
 };
@@ -109,6 +110,8 @@ enum Wait {
     RetryParked(Box<AdminItem>),
     /// An event moves into its waiting row.
     Kept(Turn),
+    /// The state of a whole document is installed where there is none.
+    Stated(SyncQuarantineIdentity, Box<DocumentEvent>),
     /// The clocks take in refused events, which then become evidence.
     Refused(Vec<SyncRejection>, Turn),
 }
@@ -215,6 +218,10 @@ impl Operation for ApplyBatchOperation {
             Wait::RetryParked(item) => {
                 result.child::<(), ApplyError>()??;
                 self.retry_done(*item)
+            }
+            Wait::Stated(identity, event) => {
+                let installed = result.child::<Result<bool, String>, ApplyError>()??;
+                self.stated(identity, *event, installed)
             }
             Wait::Kept(turn) => {
                 result.child::<(), ApplyError>()??;
@@ -443,9 +450,12 @@ impl ApplyBatchOperation {
         let target_topic = event
             .target()
             .sync_topic_id(self.realm_id, &event.placement());
-        // An admin event has the signature of its origin and says what that node knew. It counts
-        // whoever brings it, also when that node holds the shard no longer.
-        let signed = matches!(event, DocumentEvent::AdminOperation { .. });
+        // An admin event has the signature of its origin, or of the realm, and says what was known.
+        // It counts whoever brings it, also when that node holds the shard no longer.
+        let signed = matches!(
+            event,
+            DocumentEvent::AdminOperation { .. } | DocumentEvent::AdminState { .. }
+        );
         match screen_event(
             self.topic_id,
             target_topic,
@@ -478,6 +488,24 @@ impl ApplyBatchOperation {
                 };
                 let check = self.check_call(&item);
                 Some(self.call(Wait::Checked(Box::new(item)), check))
+            }
+            DocumentEvent::AdminState {
+                target,
+                state,
+                placement,
+            } => {
+                let plan = StatePlan {
+                    target: target.clone(),
+                    signed: (*state).clone(),
+                    realm_id: self.realm_id,
+                };
+                let call = self.apply_call(plan, identity);
+                let event = DocumentEvent::AdminState {
+                    target,
+                    state,
+                    placement,
+                };
+                Some(self.call(Wait::Stated(identity, Box::new(event)), call))
             }
             event => {
                 let direct = self.direct > 0;
@@ -599,6 +627,31 @@ impl ApplyBatchOperation {
                 self.advance()
             }
         }
+    }
+
+    /// Goes on after a state event: what waited for the document can count now.
+    fn stated(
+        &mut self,
+        identity: SyncQuarantineIdentity,
+        event: DocumentEvent,
+        installed: Result<bool, String>,
+    ) -> BatchNext {
+        match (installed, event) {
+            (Ok(true), DocumentEvent::AdminState { target, state, .. }) => {
+                let dependencies = stated_dependencies(&state.payload.state);
+                self.outcome.satisfied.extend(dependencies);
+                self.outcome.applied_targets.push(target);
+                self.outcome.took_in = true;
+                self.forget_config();
+            }
+            (Ok(_), _) => {}
+            (Err(reason), event) => {
+                warn!(topic_id = %self.topic_id, %reason, "Rejecting the state of an admin document");
+                let rejection = SyncRejection::new(identity, event, reason);
+                self.outcome.rejections.push(rejection);
+            }
+        }
+        self.advance()
     }
 
     /// Lets an event wait in a row of its own, so that the topic goes on without it.

@@ -15,6 +15,7 @@ use crate::admin_documents::{AdminDocumentEvent, KnownClocks};
 use crate::document_apply::ApplyError;
 use crate::effects::Effect;
 use crate::errors::ConversionError;
+use crate::federation::Signed;
 use crate::id::{NodeId, TopicId};
 use crate::keyspaces::{
     APPLIED_SYNC_KEYSPACE, AUTH_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EMAIL_SETTINGS_KEYSPACE,
@@ -26,6 +27,7 @@ use crate::keyspaces::{
 };
 use crate::metadata::{GraphLifecycleRecord, MetadataEventRecord};
 use crate::repository::link::link_key;
+use crate::state_event::StateEvent;
 use crate::storage_entries::{document_event_key, document_lifecycle_key, graph_lifecycle_key};
 use crate::structs::execution::notification_watch::{interest_node_key, watch_subscription_key};
 use crate::structs::execution::setting::setting_key;
@@ -513,6 +515,10 @@ pub enum DocumentOutboxEvent {
     Delete {
         change: DocumentChange,
     },
+    /// A whole admin document signed with the realm key. Any holder of its shard publishes it.
+    AdminState {
+        state: Box<Signed<StateEvent>>,
+    },
 }
 
 impl DocumentOutboxEvent {
@@ -545,7 +551,7 @@ impl DocumentOutboxEvent {
 impl DocumentOutboxEvent {
     pub fn kind(&self) -> &'static [u8] {
         match self {
-            Self::Upsert { .. } => b"upsert",
+            Self::Upsert { .. } | Self::AdminState { .. } => b"upsert",
             Self::Delete { .. } => b"delete",
             Self::AdminOperation { .. } => b"admin-operation",
         }
@@ -653,6 +659,12 @@ pub enum DocumentSyncPublish {
         change: DocumentChange,
         allow_genesis: bool,
     },
+    AdminState {
+        target: DocumentTarget,
+        state: Box<Signed<StateEvent>>,
+        placement: PlacementRef,
+        allow_genesis: bool,
+    },
 }
 
 impl DocumentSyncPublish {
@@ -660,7 +672,8 @@ impl DocumentSyncPublish {
         match self {
             Self::Upsert { target, .. }
             | Self::Delete { target, .. }
-            | Self::AdminOperation { target, .. } => target,
+            | Self::AdminOperation { target, .. }
+            | Self::AdminState { target, .. } => target,
         }
     }
 
@@ -668,6 +681,7 @@ impl DocumentSyncPublish {
         match self {
             Self::Upsert { event_id, .. } | Self::Delete { event_id, .. } => *event_id,
             Self::AdminOperation { event, .. } => event.event_id,
+            Self::AdminState { state, .. } => state.payload.event_id,
         }
     }
 
@@ -675,7 +689,8 @@ impl DocumentSyncPublish {
         match self {
             Self::Upsert { allow_genesis, .. }
             | Self::Delete { allow_genesis, .. }
-            | Self::AdminOperation { allow_genesis, .. } => *allow_genesis,
+            | Self::AdminOperation { allow_genesis, .. }
+            | Self::AdminState { allow_genesis, .. } => *allow_genesis,
         }
     }
 }
@@ -903,6 +918,12 @@ pub enum DocumentEvent {
         target: DocumentTarget,
         change: DocumentChange,
     },
+    /// A whole admin document signed with the realm key, for nodes that have none of it.
+    AdminState {
+        target: DocumentTarget,
+        state: Box<Signed<StateEvent>>,
+        placement: PlacementRef,
+    },
 }
 
 impl DocumentEvent {
@@ -916,17 +937,18 @@ impl DocumentEvent {
     }
 
     pub fn target(&self) -> &DocumentTarget {
-        match self {
-            Self::Upsert { target, .. }
-            | Self::Delete { target, .. }
-            | Self::AdminOperation { target, .. } => target,
-        }
+        let (Self::Upsert { target, .. }
+        | Self::Delete { target, .. }
+        | Self::AdminOperation { target, .. }
+        | Self::AdminState { target, .. }) = self;
+        target
     }
 
     pub fn event_id(&self) -> Ulid {
         match self {
             Self::Upsert { event_id, .. } | Self::Delete { event_id, .. } => *event_id,
             Self::AdminOperation { event, .. } => event.event_id,
+            Self::AdminState { state, .. } => state.payload.event_id,
         }
     }
 
@@ -936,7 +958,9 @@ impl DocumentEvent {
     pub fn placement(&self) -> PlacementRef {
         match self {
             Self::Upsert { change, .. } | Self::Delete { change, .. } => change.placement,
-            Self::AdminOperation { placement, .. } => *placement,
+            Self::AdminOperation { placement, .. } | Self::AdminState { placement, .. } => {
+                *placement
+            }
         }
     }
 }

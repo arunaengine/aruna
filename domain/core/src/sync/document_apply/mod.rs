@@ -21,6 +21,7 @@ pub mod reconcile;
 pub mod registry;
 #[cfg(test)]
 mod rights_tests;
+pub mod stated;
 pub mod validate;
 pub mod waiting;
 

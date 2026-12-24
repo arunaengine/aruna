@@ -412,6 +412,21 @@ impl SetFolds {
     }
 }
 
+/// The rows of a set whose whole state came at once, with the event `last_event`.
+pub(super) fn set_rows(
+    rows: &mut PlanRows,
+    set_id: Ulid,
+    state: &AdminDocumentState,
+    last_event: Ulid,
+) -> Step<Vec<Row>> {
+    let fold = SetFold {
+        state: state.clone(),
+        applied: true,
+        last_event,
+    };
+    set_writes(rows, set_id, &fold)
+}
+
 fn set_writes(rows: &mut PlanRows, set_id: Ulid, fold: &SetFold) -> Step<Vec<Row>> {
     if !fold.applied {
         return Ok(Vec::new());

@@ -430,6 +430,16 @@ impl DocumentSyncService {
                 target,
                 change,
             },
+            DocumentSyncPublish::AdminState {
+                target,
+                state,
+                placement,
+                ..
+            } => DocumentEvent::AdminState {
+                target,
+                state,
+                placement,
+            },
             DocumentSyncPublish::AdminOperation {
                 target,
                 event,
