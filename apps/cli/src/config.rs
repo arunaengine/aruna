@@ -16,6 +16,9 @@ const PROFILE_FILE: &str = "profile.json";
 pub struct Profile {
     pub api: String,
     pub website: String,
+    /// Whether a person named the website at login; missing in older profiles.
+    #[serde(default)]
+    pub website_given: bool,
     pub node_id: Option<String>,
     pub realm_id: Option<String>,
     pub user_id: Option<String>,
@@ -179,6 +182,7 @@ mod tests {
         let profile = Profile {
             api: "https://node.example/api/v1/".into(),
             website: "https://node.example".into(),
+            website_given: true,
             node_id: Some("n1".into()),
             realm_id: Some("r1".into()),
             user_id: Some("u1".into()),
@@ -191,7 +195,8 @@ mod tests {
         let fields = |saved: Profile| {
             let ids = (saved.node_id, saved.realm_id, saved.user_id);
             let user = (saved.user_name, saved.session_id, saved.expires_at);
-            (saved.api, saved.website, ids, user)
+            let website = (saved.website, saved.website_given);
+            (saved.api, website, ids, user)
         };
         assert_eq!(fields(loaded), fields(profile));
     }
