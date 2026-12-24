@@ -152,10 +152,7 @@ pub fn create_outbox_entries(
     }
     if let Some(outbox) = outbox {
         writes.push(aruna_ops_identity::sync::outbox::record::outbox_write_entry(outbox)?);
-        // An older event that goes out late leaves the revision of the newer entry.
-        if record.last_event_id == outbox.outbox_id
-            && let Some((lifecycle, change)) = outbox_lifecycle_upsert(outbox)?
-        {
+        if let Some((lifecycle, change)) = outbox_lifecycle_upsert(outbox)? {
             writes.push(lifecycle_revision_entry(
                 &lifecycle,
                 outbox.node_id,
