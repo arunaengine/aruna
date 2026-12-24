@@ -56,6 +56,9 @@ pub enum GitError {
     Exists,
     #[error("{0}")]
     Refused(String),
+    /// A quota or a placement rule stops the write; unlike `Refused`, it can pass later.
+    #[error("{0}")]
+    WriteRefused(String),
     #[error("the merge has conflicts")]
     MergeConflict(Box<MergeConflict>),
     #[error("only a push's own receive hook may record it")]

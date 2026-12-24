@@ -236,7 +236,9 @@ fn map_applet(error: AppletError) -> AutomationError {
         AppletError::FeatureOff(feature, resolved) => {
             AutomationError::FeatureOff(feature, resolved)
         }
-        AppletError::Invalid(reason) => AutomationError::Invalid(reason),
+        AppletError::Invalid(reason) | AppletError::TooLarge(reason) => {
+            AutomationError::Invalid(reason)
+        }
         AppletError::Conflict(reason) => AutomationError::Conflict(reason),
         AppletError::Limited(reason) => AutomationError::limited(reason, APPLET_RETRY_SECONDS),
         AppletError::Elsewhere(node) => AutomationError::Conflict(format!(

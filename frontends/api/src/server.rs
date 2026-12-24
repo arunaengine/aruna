@@ -37,6 +37,7 @@ const TIMEOUT_EXEMPT_ROUTES: &[&str] = &[
     "/git/{repository}/info/lfs/objects/{oid}",
     "/git/{repository}/{service}",
     "/shares/visit/uploads",
+    "/edge/v1/applets/{applet_id}/uploads",
     "/data/vfs/smb/tunnel",
     // Table work runs several workers in a row, each with its own deadline of up to 300 s;
     // a cut between two of them leaves a table created, collected or committed in part.
@@ -399,6 +400,9 @@ mod tests {
     fn matches_exempt_route() {
         assert!(is_exempt(Some("/metadata/rocrate/uploads")));
         assert!(is_exempt(Some("/api/v1/metadata/rocrate/uploads")));
+        assert!(is_exempt(Some(
+            "/api/v1/edge/v1/applets/{applet_id}/uploads"
+        )));
         assert!(!is_exempt(Some("/api/v1/metadata/rocrate/imports")));
         assert!(!is_exempt(None));
     }

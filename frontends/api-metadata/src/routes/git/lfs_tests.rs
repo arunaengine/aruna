@@ -1,4 +1,5 @@
-//! Tests the LFS batch route: an oversized object gets its own error and the rest is answered.
+//! Tests the LFS batch route, where an oversized object gets its own error and the rest is
+//! answered, and the answer of an upload into a full group.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -44,4 +45,13 @@ async fn batch_reports_oversized() {
     assert_eq!(objects[1]["oid"], large);
     assert_eq!(objects[1]["error"]["code"], 422);
     assert!(objects[1]["actions"].is_null());
+}
+
+// A full group is told as such, without the advice to try again at once.
+#[test]
+fn full_group_conflicts() {
+    let full = GitError::WriteRefused("the quota is used up".to_string());
+    let response = ServerError::from(full).into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(!response.headers().contains_key(header::RETRY_AFTER));
 }
