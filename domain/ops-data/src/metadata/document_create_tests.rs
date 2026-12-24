@@ -28,6 +28,7 @@ use aruna_storage::storage::handle::{EffectReceiver, StorageHandle};
 use aruna_storage::storage::memory::MemoryStorage;
 
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::{scan_prefix, write_value};
 
 type Rows = Vec<(&'static str, Key, Value)>;
 
@@ -257,7 +258,7 @@ fn create_runs_ordered() {
     let Ok(Next::Call(IoCall::Effect(validation))) = operation.first() else {
         panic!("expected the crate validation");
     };
-    let Effect::Metadata(MetadataEffect::ValidateCreateCrate { request }) = *validation else {
+    let Effect::Metadata(MetadataEffect::ValidateCreateCrate { request, .. }) = *validation else {
         panic!("expected the create crate validation");
     };
     assert_eq!(
@@ -760,4 +761,81 @@ async fn retry_exhausts_conflict() {
     drop(context);
     let starts = actor_thread.join().unwrap();
     assert_eq!(starts, 4, "four attempts each open one txn");
+}
+
+#[test]
+fn validation_names_caller() {
+    // A conflict retry must not turn a request into a create that never gets refused.
+    let (_, _, config) = held_create(51, "datasets/fast-create");
+    let mut request = CreateDocumentOperation::new_generated_id(config.clone());
+    request.refusable = true;
+    let job = CreateDocumentOperation::new_generated_id(config.clone());
+    let forwarded = CreateDocumentOperation::new_forwarded(config);
+    for (create, named) in [
+        (request, (false, true)),
+        (job, (false, false)),
+        (forwarded, (true, false)),
+    ] {
+        let Ok(Next::Call(IoCall::Effect(effect))) = create.fresh_copy().first() else {
+            panic!("expected the crate validation");
+        };
+        assert!(matches!(
+            *effect,
+            Effect::Metadata(MetadataEffect::ValidateCreateCrate { forwarded, refusable, .. })
+                if (forwarded, refusable) == named
+        ));
+    }
+}
+
+// The clock is paused only while creates wait, as none of them reaches the storage thread then.
+#[tokio::test]
+async fn refused_create_unstored() {
+    const ROWS: [&str; 5] = [
+        CREATE_ACCEPTANCE_KEYSPACE,
+        DOCUMENT_INDEX_KEYSPACE,
+        EVENT_LOG_KEYSPACE,
+        PENDING_PROJECTION_KEYSPACE,
+        RAW_BUDGET_KEYSPACE,
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let context = conflict_test_context(MemoryStorage::open(), temp.path());
+    let (actor, realm_config, config) = held_create(52, "datasets/fast-create");
+    let bytes = realm_config.to_bytes(&actor).unwrap();
+    let key = actor.realm_id.as_bytes().to_vec();
+    let storage = &context.storage_handle;
+    write_value(storage, REALM_CONFIG_KEYSPACE, key, bytes).await;
+    let graph = context.graph_handle.clone().unwrap();
+    let built = |lag_ms| graph.run(MetadataEffect::CreatesBuilt { count: 1, lag_ms });
+    built(60_000).await;
+    let create = || {
+        let mut create = CreateDocumentOperation::new_generated_id(config.clone());
+        create.refusable = true;
+        CreateEntryOperation::new(create, Some(actor.node_id))
+    };
+    let Ok(Next::Call(IoCall::Effect(validation))) =
+        CreateDocumentOperation::new(config.clone()).first()
+    else {
+        panic!("expected the crate validation");
+    };
+    let Effect::Metadata(validation) = *validation else {
+        panic!("expected the crate validation");
+    };
+
+    tokio::time::pause();
+    let ahead = futures_util::future::join_all((0..10).map(|_| graph.run(validation.clone())));
+    let (_, refused) = tokio::join!(ahead, drive(create(), &context));
+    tokio::time::resume();
+    let busy = CreateDocumentError::MetadataError(MetadataError::NodeBusy);
+    assert_eq!(refused, Err(busy));
+    for space in ROWS {
+        assert!(scan_prefix(storage, space, &[]).await.is_empty(), "{space}");
+    }
+
+    // The same create, sent again once the node keeps up, is stored once.
+    built(0).await;
+    let created = drive(create(), &context).await.unwrap();
+    assert_eq!(created.record.document_id, config.document_id);
+    for space in [EVENT_LOG_KEYSPACE, PENDING_PROJECTION_KEYSPACE] {
+        assert_eq!(scan_prefix(storage, space, &[]).await.len(), 1, "{space}");
+    }
 }

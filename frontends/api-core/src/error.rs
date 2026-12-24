@@ -111,6 +111,11 @@ pub enum ServerError {
         message: String,
         retry_after: u64,
     },
+    /// The node cannot keep up with new documents; the create was not stored.
+    #[error(
+        "this node cannot keep up with new documents; nothing was stored, try again in 5 seconds"
+    )]
+    NodeBusy,
     /// A feature the node, realm or group has off refused a new start or write.
     #[error("{}", feature_message(.0, .1))]
     FeatureOff(Feature, Resolved),
@@ -445,6 +450,12 @@ impl IntoResponse for ServerError {
                 axum::http::HeaderValue::from_static("1"),
             );
         }
+        if matches!(&self, ServerError::NodeBusy) {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("5"),
+            );
+        }
         if let ServerError::AssistantQuota { retry_after, .. }
         | ServerError::Limited { retry_after, .. } = &self
         {
@@ -524,6 +535,7 @@ impl ServerError {
             | ServerError::RelayFailed => StatusCode::BAD_GATEWAY,
             ServerError::ServiceUnavailable
             | ServerError::ServiceUnavailableReason(_)
+            | ServerError::NodeBusy
             | ServerError::NoManagementNode => StatusCode::SERVICE_UNAVAILABLE,
             ServerError::Refused(status, ..) => *status,
             ServerError::Limited { .. } => StatusCode::TOO_MANY_REQUESTS,
@@ -562,6 +574,7 @@ impl ServerError {
                 "Service unavailable".to_string()
             }
             ServerError::NoManagementNode => "no_management_node".to_string(),
+            ServerError::NodeBusy => "node_busy".to_string(),
             ServerError::RelayFailed => "relay_failed".to_string(),
             ServerError::Refused(_, code, _) => (*code).to_string(),
             ServerError::Limited { code, .. } => (*code).to_string(),
@@ -698,6 +711,21 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn busy_node_typed() {
+        let busy = aruna_core::metadata::MetadataError::NodeBusy;
+        let create = aruna_ops_data::metadata::create_document::CreateDocumentError::from(busy);
+        let response = ServerError::from(create).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get(axum::http::header::RETRY_AFTER),
+            Some(&axum::http::HeaderValue::from_static("5"))
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.code.as_deref(), Some("node_busy"));
     }
 
     #[tokio::test]

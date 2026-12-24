@@ -117,6 +117,7 @@ impl From<MetadataError> for ServerError {
                 ServerError::MetadataProfileValidation(findings)
             }
             MetadataError::GraphNotFound => ServerError::ServiceUnavailable,
+            MetadataError::NodeBusy => ServerError::NodeBusy,
             other => ServerError::InternalError(other.into()),
         }
     }
