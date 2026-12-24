@@ -38,6 +38,7 @@ mod kinds;
 mod postings;
 mod rows;
 mod sync_store;
+pub mod take;
 
 /// The commit of the doctor that has to prepare the node, and the storage layout it leaves.
 const PREPARING_DOCTOR: &str = "a7e94a903a";

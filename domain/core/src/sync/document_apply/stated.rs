@@ -12,12 +12,19 @@ use super::{ApplyError, Step, invalid};
 use crate::admin_documents::AdminDocumentTarget;
 use crate::document::DocumentTarget;
 use crate::federation::Signed;
-use crate::keyspaces::OWNER_INDEX_KEYSPACE;
+use crate::keyspaces::{
+    AUTH_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_STATE_KEYSPACE, FEDERATION_KEYSPACE,
+    GROUP_KEYSPACE, OWNER_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE,
+    SUBJECT_INDEX_KEYSPACE, USER_KEYSPACE,
+};
+use crate::link::alias_claims_key;
 use crate::row_plan::{PlanRows, Planned, RowPlan};
 use crate::state_event::{StateEvent, StatedDocument, verify_state};
 use crate::storage_entries::{conflict_write_entries, group_deletion_entries, reducer_state_entry};
 use crate::structs::identity::group::owner_group_key;
 use crate::structs::identity::realm::RealmId;
+use crate::structs::identity::user::User;
+use crate::types::{Key, KeySpace};
 
 /// Answers whether the state was installed, or why the event is refused. A node that has a state of
 /// the document keeps it: the event only begins a document, it never changes one.
@@ -100,6 +107,75 @@ impl RowPlan for StatePlan {
     /// The same bound as for the events of the document.
     fn conflict_retries() -> u32 {
         super::admin::AdminOperationPlan::conflict_retries()
+    }
+}
+
+/// The rows of admin documents, which a decision over the whole realm replaces together.
+const DECIDED_SPACES: [KeySpace; 9] = [
+    DOCUMENT_STATE_KEYSPACE,
+    DOCUMENT_CONFLICT_KEYSPACE,
+    REALM_CONFIG_KEYSPACE,
+    AUTH_KEYSPACE,
+    GROUP_KEYSPACE,
+    USER_KEYSPACE,
+    SUBJECT_CLAIMS_KEYSPACE,
+    SUBJECT_INDEX_KEYSPACE,
+    OWNER_INDEX_KEYSPACE,
+];
+
+/// Replaces all admin documents of a node by those its realm decided on, in one transaction with
+/// the other changes that belong to it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecidedPlan {
+    pub events: Vec<Signed<StateEvent>>,
+    pub realm_id: RealmId,
+    pub deletes: Vec<(KeySpace, Key)>,
+    pub writes: Vec<Row>,
+}
+
+impl RowPlan for DecidedPlan {
+    type Output = ();
+    type Error = ApplyError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Step<Planned<()>> {
+        rows.start_run();
+        let mut old = self.deletes.clone();
+        for space in DECIDED_SPACES {
+            let stored = rows.scan(space, None)?;
+            for (_, value) in stored.iter().filter(|_| space == USER_KEYSPACE) {
+                let user = User::from_bytes(value).map_err(invalid)?;
+                let claims = user.alias_user_ids.iter().map(alias_claims_key);
+                old.extend(claims.map(|key| (FEDERATION_KEYSPACE, key.into())));
+            }
+            old.extend(stored.into_iter().map(|(key, _)| (space, key)));
+        }
+        rows.stage(old, self.writes.clone());
+        // Who owns a login can depend on other accounts, so all of them are there first.
+        for signed in &self.events {
+            let target = signed.payload.sync_target();
+            if let Ok(StatedDocument::User(user)) = signed.payload.document(rows.now_ms()) {
+                let user = postcard::to_allocvec(&user).map_err(invalid)?;
+                let row = (target.storage_keyspace(), target.storage_key(), user.into());
+                rows.stage(Vec::new(), vec![row]);
+            }
+        }
+        for signed in &self.events {
+            let plan = StatePlan {
+                target: signed.payload.sync_target(),
+                signed: signed.clone(),
+                realm_id: self.realm_id,
+            };
+            let planned = plan.plan(rows)?;
+            match planned.output {
+                Ok(true) => rows.stage(planned.deletes, planned.writes),
+                Ok(false) => {
+                    let twice = "a document was decided twice".to_string();
+                    return Err(ApplyError::Invalid(twice).into());
+                }
+                Err(reason) => return Err(ApplyError::Invalid(reason).into()),
+            }
+        }
+        Ok(rows.end_run())
     }
 }
 
