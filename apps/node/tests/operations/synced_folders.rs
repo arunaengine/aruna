@@ -1137,8 +1137,8 @@ async fn conflicting_edits(
 
     let file = root.join("paper.txt");
     std::fs::write(&file, b"first")?;
-    let folder = bind(realm, root, group_id).await?;
     realm.hold_tasks(device.node_id()).await;
+    let folder = bind(realm, root, group_id).await?;
     reconcile_folder(&device.context, &folder).await?;
     await_uploads(realm).await?;
 
