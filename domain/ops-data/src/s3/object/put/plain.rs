@@ -359,6 +359,8 @@ impl PutObjectOperation {
             .filter(|_| !self.written_intent.is_empty())?;
         let (plain, written) = (self.plain.as_ref()?, self.get_written_location()?);
         intent.written = Some(written.get_blake3()?.try_into().ok()?);
+        // The version of bytes written ahead may still be refused, and no import may revive it.
+        intent.refused = self.ahead;
         let key = intent_key(
             plain.target.import_id,
             &written.backend_path,
