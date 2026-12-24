@@ -1053,6 +1053,30 @@ fn time_follows_event() {
     }
 }
 
+// A received change is in the log while its registry row is still missing, and the clock here is
+// behind it. A change that lost to it comes after it at the next try.
+#[test]
+fn retry_follows_log() {
+    let record = record(&actor());
+    let logged = Ulid::from_parts(fixed_ms() + 1_000, 1);
+    for mutation in [upsert(), UpdateDocumentMutation::Checkpoint] {
+        let lost = UpdateDocumentOperation::new(config(actor(), &record, mutation));
+        let mut retry = lost.fresh_copy();
+        assert_eq!(retry.on_conflict(1), AfterConflict::Rerun);
+        retry.stamp(fixed_ms());
+        retry.seed(ENTROPY);
+        assert!(matches!(retry.first(), Ok(Next::Call(IoCall::Effect(_)))));
+        let row = (event_log_key(record.document_id, logged), Vec::new().into());
+        let read = retry.next(page(vec![row], None));
+        assert!(matches!(read, Ok(Next::Call(IoCall::Read(_)))));
+        retry
+            .next(IoResult::Values(vec![encoded(&record)]))
+            .unwrap();
+        retry.next(IoResult::Values(vec![None, None])).unwrap();
+        assert!(retry.event_id > logged);
+    }
+}
+
 fn fixed_ms() -> u64 {
     1_700_000_000_000
 }

@@ -19,13 +19,14 @@ use aruna_core::metadata::{
     MetadataLifecycleRecord, MetadataMaterializationRecord, ProfileValidationStatus,
     RAW_BYTES_LIMIT, RawOriginBudget, raw_quotas,
 };
-use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::operation::{AfterConflict, Operation, TransactionMode};
 use aruna_core::plugin_runs::{SourceEvent, SourceKind, journal_entries};
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
     commit_message_entry, create_acceptance_key, document_lifecycle_entry, event_log_key,
     event_log_prefix, metadata_actor_entry, metadata_actor_key, metadata_registry_key,
-    profile_validation_entry, raw_budget_entry, raw_budget_key, sync_revision_entry,
+    pending_projection_target, profile_validation_entry, raw_budget_entry, raw_budget_key,
+    sync_revision_entry,
 };
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -130,11 +131,15 @@ pub struct UpdateDocumentOperation {
     now_ms: u64,
     /// The fresh ids of this run.
     ids: IdMint,
+    /// Whether a try before this one lost to another change.
+    retried: bool,
     stage: UpdateStage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum UpdateStage {
+    /// Reading the last event of the log, whose registry row may still be missing.
+    Logged,
     /// Reading the registry row outside any transaction.
     Record,
     /// Reading the realm config and, for a planned change, this node's actor.
@@ -163,13 +168,36 @@ impl Operation for UpdateDocumentOperation {
         if self.event_id.is_nil() {
             self.event_id = self.ids.mint(self.now_ms);
         }
-        let key = metadata_registry_key(self.config.group_id, self.config.document_id);
-        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
-        Ok(Next::Call(IoCall::Read(read)))
+        if self.retried {
+            self.stage = UpdateStage::Logged;
+            let last = StorageEffect::Last {
+                key_space: EVENT_LOG_KEYSPACE,
+                prefix: Some(event_log_prefix(self.config.document_id)),
+                txn_id: None,
+            };
+            return Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(last)))));
+        }
+        self.read_record()
+    }
+
+    /// A received change may be in the log without its registry row, so a retry looks there too.
+    fn on_conflict(&mut self, attempt: u32) -> AfterConflict<MetadataRegistryRecord> {
+        self.retried = true;
+        AfterConflict::rerun_within(attempt, Self::conflict_retries())
     }
 
     fn next(&mut self, result: IoResult) -> UpdateTurn {
         match self.stage {
+            UpdateStage::Logged => {
+                let (rows, _) = result.page()?;
+                let last = rows
+                    .first()
+                    .and_then(|(key, _)| pending_projection_target(key));
+                if let Some((_, last)) = last {
+                    self.follow(last)?;
+                }
+                self.read_record()
+            }
             UpdateStage::Record => self.record_read(result),
             UpdateStage::Config => self.config_read(result),
             UpdateStage::Snapshot => self.snapshot_taken(result),
@@ -216,6 +244,7 @@ impl UpdateDocumentOperation {
             message: None,
             now_ms: 0,
             ids: IdMint::new(0),
+            retried: false,
             stage: UpdateStage::Record,
         }
     }
@@ -293,6 +322,13 @@ impl UpdateDocumentOperation {
             self.config.mutation,
             UpdateDocumentMutation::ApplyBatch { .. } | UpdateDocumentMutation::Checkpoint
         )
+    }
+
+    fn read_record(&mut self) -> UpdateTurn {
+        self.stage = UpdateStage::Record;
+        let key = metadata_registry_key(self.config.group_id, self.config.document_id);
+        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
+        Ok(Next::Call(IoCall::Read(read)))
     }
 
     fn record_read(&mut self, result: IoResult) -> UpdateTurn {
