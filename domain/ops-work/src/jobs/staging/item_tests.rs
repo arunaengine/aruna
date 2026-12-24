@@ -6,6 +6,7 @@ use super::*;
 use crate::jobs::staging::pure_tests::{child_answer, test_bucket, test_run};
 use aruna_core::bucket_read::GetBucketError;
 use aruna_core::errors::{StagingSourceError, StorageError};
+use aruna_core::structs::storage::blob::ensure_confined_path;
 use aruna_core::structs::storage::distribution::route::RouteError;
 use aruna_ops_data::distribution::guard::GuardError;
 
@@ -169,9 +170,13 @@ fn copy_failures_map() {
         Copy::Write(PutObjectError::ChecksumMismatch("SHA256")),
         Copy::Write(PutObjectError::IncompleteBody),
         Copy::Write(PutObjectError::BlobWriteFailed(BlobError::KeyTooLong)),
+        // Every storage refuses a name with a control character, such as `Icon\r`.
+        Copy::Write(PutObjectError::BlobWriteFailed(
+            ensure_confined_path("Icon\r".as_ref()).unwrap_err().into(),
+        )),
     ];
     assert_eq!(passing.map(&retried), [true; 5]);
-    assert_eq!(lasting.map(&retried), [false; 6]);
+    assert_eq!(lasting.map(&retried), [false; 7]);
 }
 
 #[test]

@@ -23,7 +23,7 @@ use super::walk::{
     authority_call, file_access, item_phase, local_ranges, record_failure, rules_call,
 };
 use super::{ItemFailure, PageFailure, StagingRun, pinned};
-use aruna_core::errors::{AuthorizationError, BlobError};
+use aruna_core::errors::{AuthorizationError, BlobError, ConversionError};
 use aruna_core::live_version::{LiveVersionInput, LiveVersionOperation};
 use aruna_ops_data::s3::object::put::PutObjectError;
 use aruna_ops_data::s3::object::reference::{
@@ -443,7 +443,10 @@ fn lasting_write(error: PutObjectError) -> bool {
         | PutObjectError::ChecksumMismatch(_)
         | PutObjectError::MissingExpectedChecksum(_)
         | PutObjectError::BlobWriteFailed(
-            BlobError::KeyTooLong | BlobError::PathTaken | BlobError::SizeLimitExceeded { .. },
+            BlobError::KeyTooLong
+            | BlobError::PathTaken
+            | BlobError::SizeLimitExceeded { .. }
+            | BlobError::ConversionError(ConversionError::UnsafePath(_)),
         ) => true,
         PutObjectError::Distribution(error)
         | PutObjectError::PurgeFence(PurgeFenceError::Distribution(error)) => error.moved_away(),
