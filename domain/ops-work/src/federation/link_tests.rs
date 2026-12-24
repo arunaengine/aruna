@@ -24,7 +24,7 @@ use aruna_ops_identity::realm::set_admin::{SetAdminConfig, SetAdminOperation};
 use aruna_ops_identity::users::update_user::{UserWrite, UserWritten};
 use aruna_runner::driver::drive_retry;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::{run_between, task_context};
+use aruna_runner::testing::{run_between, task_context, write_entries};
 use aruna_storage::storage::memory::MemoryStorage;
 use ed25519_dalek::SigningKey;
 use tempfile::{TempDir, tempdir};
@@ -473,25 +473,42 @@ async fn unlink_checks_again() {
         alias_user_ids: [foreign()].into(),
         attributes: Default::default(),
     };
+    let copy_of = async |context: &DriverContext| {
+        let rows = MemoryStorage::rows(&context.storage_handle).into_iter();
+        let rows = rows.map(|((space, key), value)| (space, key, value));
+        let copy = task_context(MemoryStorage::open());
+        write_entries(&copy.storage_handle, rows.collect()).await;
+        copy
+    };
+    let base = task_context(MemoryStorage::open());
+    let found = CreateRealmOperation::new(CreateRealmConfig {
+        actor: first.clone(),
+        realm_description: "realm".to_string(),
+        oidc_providers: Vec::new(),
+        node_location: None,
+        node_weight: None,
+        node_labels: Default::default(),
+    });
+    drive(found, &base).await.unwrap();
+    let actor = first.clone();
+    let claim = ClaimInitialOperation::new(ClaimInitialInput { actor });
+    drive(claim, &base).await.unwrap();
+    drive(set_admin(true), &base).await.unwrap();
+    let bytes = user.to_bytes(&first).unwrap();
+    put(&base, USER_KEYSPACE, local(4).to_bytes(), bytes).await;
+    // The loss comes as finished rows, since an operation would wait for the paused one.
+    let after = copy_of(&base).await;
+    drive(set_admin(false), &after).await.unwrap();
+    let before = MemoryStorage::rows(&base.storage_handle);
+    let loss = MemoryStorage::rows(&after.storage_handle).into_iter();
+    let loss = loss.filter(|(row, value)| before.get(row) != Some(value));
+    let loss: Vec<_> = loss
+        .map(|((space, key), value)| (space, key, value))
+        .collect();
+
     let mut refused = false;
     for at in 0.. {
-        let context = task_context(MemoryStorage::open());
-        let found = CreateRealmOperation::new(CreateRealmConfig {
-            actor: first.clone(),
-            realm_description: "realm".to_string(),
-            oidc_providers: Vec::new(),
-            node_location: None,
-            node_weight: None,
-            node_labels: Default::default(),
-        });
-        drive(found, &context).await.unwrap();
-        let actor = first.clone();
-        let claim = ClaimInitialOperation::new(ClaimInitialInput { actor });
-        drive(claim, &context).await.unwrap();
-        drive(set_admin(true), &context).await.unwrap();
-        let bytes = user.to_bytes(&first).unwrap();
-        put(&context, USER_KEYSPACE, local(4).to_bytes(), bytes).await;
-
+        let context = copy_of(&base).await;
         let caller = self::actor(local(3));
         let unlink = UnlinkLoginOperation::new(UnlinkLoginConfig {
             auth_context: AuthContext::from(&caller),
@@ -500,9 +517,7 @@ async fn unlink_checks_again() {
             alias: foreign(),
             now: unix_timestamp_secs(),
         });
-        let lose = async {
-            drive(set_admin(false), &context).await.unwrap();
-        };
+        let lose = write_entries(&context.storage_handle, loss.clone());
         let running = drive(unlink, &context);
         let Some(done) = run_between(&context.storage_handle, at, running, lose).await else {
             assert!(refused, "the right never went before the change");
