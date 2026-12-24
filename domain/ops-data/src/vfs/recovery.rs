@@ -155,7 +155,7 @@ impl VfsReceiptOperation {
     }
 
     /// The current head decides the committed life; then the handle row and the reverse rows of
-    /// every ancestor are read to advance witnesses that rest on the changed name.
+    /// every ancestor are read to advance witnesses that rest on a changed name.
     fn head_read(&mut self, result: IoResult) -> ReceiptTurn {
         let [head] = aruna_core::rows::values::<1>(result)?;
         let head = head_of(head.as_ref())?;
@@ -180,6 +180,10 @@ impl VfsReceiptOperation {
             let parents = ancestors(key).into_iter();
             self.keys
                 .extend(parents.map(|parent| VfsKey::Name(scope.clone(), parent)));
+        }
+        for update in &self.input.updates {
+            let name = VfsKey::Name(scope.clone(), update.key.clone());
+            self.keys.push(name);
         }
         if self.keys.is_empty() {
             return self.settle(Vec::new());
@@ -216,15 +220,14 @@ impl VfsReceiptOperation {
     }
 
     /// Advances the published handle to its committed life and every ancestor witness that
-    /// rested on the unpublished name, in one guarded transaction.
+    /// rested on the unpublished, moved or removed name, in one guarded transaction.
     fn rows_finalized(&mut self, result: IoResult) -> ReceiptTurn {
         let values = result.values()?;
         let receipt = self.receipt.clone().ok_or(VfsError::Conflict)?;
-        let ReceiptChange::FilePublish { key, .. } = &receipt.change else {
-            return self.settle(Vec::new());
-        };
-        let Some(life_id) = self.life_id else {
-            return self.settle(Vec::new());
+        let (key, life_id) = match (&receipt.change, self.life_id) {
+            (ReceiptChange::FilePublish { key, .. }, Some(life_id)) => (key.as_str(), life_id),
+            // Nothing was published, so no row rests on the empty key.
+            _ => ("", Ulid::nil()),
         };
         let mut plan = MovePlan::default();
         let mut updates = Vec::new();
@@ -236,29 +239,36 @@ impl VfsReceiptOperation {
             let VfsKey::Handle(_, handle_id) = row_key else {
                 continue;
             };
+            let named = self.input.updates.iter().find(|update| {
+                let replaced = update.replaced.clone().map(HandleIdentity::Directory);
+                update.key == live.key && replaced.as_ref() == Some(&live.identity)
+            });
             let advanced = match &live.identity {
-                HandleIdentity::File(_) if live.key == *key => {
+                HandleIdentity::File(_) if live.key == key => {
                     Some(HandleIdentity::File(FileIdentity::Committed { life_id }))
                 }
                 HandleIdentity::Directory(witness) if rests_on(witness, key) => {
                     let replacement = DirectoryWitness::Descendant {
-                        key: key.clone(),
+                        key: key.to_string(),
                         life_id,
                     };
                     let witness = advance_witness(witness, key, Some(&replacement));
                     witness.map(HandleIdentity::Directory)
                 }
-                _ => None,
+                _ => named.map(|update| HandleIdentity::Directory(update.witness.clone())),
             };
             let Some(identity) = advanced.filter(|identity| *identity != live.identity) else {
                 continue;
             };
             plan.guard(row_key, value.clone())?;
-            if let HandleIdentity::Directory(witness) = &identity {
+            if let HandleIdentity::Directory(witness) = &identity
+                && named.is_none()
+            {
                 updates.push(WitnessUpdate {
                     key: live.key.clone(),
                     handle_id: Some(*handle_id),
                     witness: witness.clone(),
+                    replaced: None,
                 });
             }
             live.identity = identity;

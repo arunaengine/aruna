@@ -738,8 +738,10 @@ impl VfsHandle {
                 .or_else(|| bucket.by_key.get(&update.key))
                 .copied();
             let instance = id.and_then(|id| bucket.instances.get_mut(&id));
+            let replaced = update.replaced.map(HandleIdentity::Directory);
             if let Some(instance) = instance
                 && instance.kind == HandleKind::Directory
+                && replaced.is_none_or(|replaced| instance.identity == replaced)
             {
                 instance.identity = HandleIdentity::Directory(update.witness);
             }

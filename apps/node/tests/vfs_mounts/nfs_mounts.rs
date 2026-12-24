@@ -164,3 +164,70 @@ async fn exclusive_steps(mounts: &Mounts) -> TestResult<()> {
     handle.wait().await;
     result
 }
+
+// A folder uploaded over S3 has no marker, so its open handle rests on its first file. The
+// handle and those of the folders above it keep working after that file is removed or renamed.
+#[tokio::test]
+async fn nfs_empties_uploaded() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = emptied_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn emptied_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    for key in ["d/a", "d/b", "p/q/a", "p/q/b", "p/q/c"] {
+        mounts.put(key, b"uploaded").await?;
+    }
+    let mut client = nfs_client::plain(address).await?;
+    let root = client.export_root(&mount.mount_id).await?;
+    let folder = client.lookup(&root, "d").await?;
+    client.remove(&folder, "a").await?;
+    client.remove(&folder, "b").await?;
+    client.remove(&root, "d").await?;
+    let upper = client.lookup(&root, "p").await?;
+    let lower = client.lookup(&upper, "q").await?;
+    for name in ["a", "b", "c"] {
+        client.remove(&lower, name).await?;
+    }
+    client.remove(&upper, "q").await?;
+    client.remove(&root, "p").await?;
+    assert_eq!(client.listed(&root).await?, Vec::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn nfs_renames_uploaded() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = renamed_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn renamed_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    for key in ["d/a", "d/b", "p/q/a", "p/q/b", "p/q/c"] {
+        mounts.put(key, b"uploaded").await?;
+    }
+    let mut client = nfs_client::plain(address).await?;
+    let root = client.export_root(&mount.mount_id).await?;
+    // The move inside the folder leaves it its new name, the moves out of it a marker.
+    let folder = client.lookup(&root, "d").await?;
+    client.rename((&folder, "a"), (&folder, "z")).await?;
+    client.rename((&folder, "z"), (&root, "z")).await?;
+    client.rename((&folder, "b"), (&root, "b")).await?;
+    assert_eq!(client.listed(&folder).await?, Vec::new());
+    // The marker a removal wrote is live when the file the handles rest on moves out.
+    let upper = client.lookup(&root, "p").await?;
+    let lower = client.lookup(&upper, "q").await?;
+    client.remove(&lower, "c").await?;
+    client.rename((&lower, "a"), (&upper, "a")).await?;
+    client.rename((&lower, "b"), (&upper, "b")).await?;
+    client.remove(&upper, "q").await?;
+    let names = client.listed(&upper).await?.into_iter();
+    assert_eq!(names.map(|(name, _)| name).collect::<Vec<_>>(), ["a", "b"]);
+    Ok(())
+}

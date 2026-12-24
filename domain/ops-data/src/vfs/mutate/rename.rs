@@ -18,7 +18,7 @@ use super::super::{
 use super::plan::GuardedWriteOperation;
 use super::{
     Scan, bucket_of, committed_move, head_page, head_range, identity_present, marker_admitted,
-    move_refusal, page_scan, scope_of, share_checked, unpublished_move,
+    move_refusal, page_scan, parent_updates, scope_of, share_checked, unpublished_move,
 };
 use crate::s3::object::put::{
     ParentMarker, PutObjectConfig, PutObjectError, PutObjectOperation, PutObjectResult, RowFence,
@@ -32,7 +32,7 @@ use aruna_core::structs::storage::vfs::{
     NfsStageRecord, VfsKey,
 };
 use aruna_core::types::{Key, Value};
-use aruna_core::vfs_effects::{VfsEffect, VfsEvent, VfsProtocol};
+use aruna_core::vfs_effects::{VfsEffect, VfsEvent, VfsProtocol, WitnessUpdate};
 use ulid::Ulid;
 
 /// The refusal of a committed move whose caller prepared no destination write: a committed
@@ -88,6 +88,8 @@ pub struct VfsRenameOperation {
     /// The destination's handle the move displaced, detached once the move is settled.
     displaced: Option<u64>,
     probe_after: Option<Key>,
+    /// What the directories that rested on the source or a replaced target rest on instead.
+    updates: Vec<WitnessUpdate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,6 +248,7 @@ impl VfsRenameOperation {
             replacing: false,
             displaced: None,
             probe_after: None,
+            updates: Vec::new(),
         }
     }
 
@@ -306,7 +309,8 @@ impl VfsRenameOperation {
         Ok(())
     }
 
-    /// Source and destination heads, watch keys, the destination marker and the nfs rows.
+    /// Source and destination heads, watch keys, the destination marker, the nfs rows and the
+    /// marker of a parent the move leaves.
     fn read_rows(&mut self) -> RenameTurn {
         let scope = self.scope()?;
         let (source, _) = self.heads();
@@ -329,6 +333,9 @@ impl VfsRenameOperation {
             return Err(VfsError::Conflict);
         };
         reads.extend(state);
+        if let Some(marker) = self.left_parent() {
+            reads.push((BLOB_HEAD_KEYSPACE, head_key(&scope.bucket, &marker)?));
+        }
         self.call(RenameStep::Rows, IoCall::Read(reads))
     }
 
@@ -573,6 +580,17 @@ impl VfsRenameOperation {
             self.now_ms,
         )?;
         self.displaced = plan.displaced;
+        // The left parent's marker follows the source handle row and keeps a life it has.
+        let parent = at(8 + usize::from(self.input.handle_id.is_some()));
+        let marker = self.parent_marker();
+        let parent = live_life(head_of(parent.as_ref())?.as_ref());
+        let parent = parent.or(marker.as_ref().map(|marker| marker.life_id));
+        let mut left = vec![(target.clone(), fresh)];
+        left.extend(self.left_parent().zip(parent));
+        let moved = life_id.map(|life_id| (source.clone(), life_id));
+        let replaced = live_life(target_head.as_ref()).map(|life_id| (target.clone(), life_id));
+        let gone = moved.iter().chain(&replaced);
+        self.updates = gone.flat_map(|gone| parent_updates(gone, &left)).collect();
         // A replaced NFS directory keeps only its own marker, which the put overwrites.
         let kept = match self.replacing {
             true => Some(head_key(&scope.bucket, &target)?),
@@ -609,7 +627,7 @@ impl VfsRenameOperation {
         if let Some(delete) = delete {
             put = put.with_source_delete(delete);
         }
-        if let Some(marker) = self.parent_marker() {
+        if let Some(marker) = marker {
             put = put.with_parent_marker(marker);
         }
         self.begun = true;
@@ -671,7 +689,7 @@ impl VfsRenameOperation {
             scope: self.scope()?,
             attempt_id: self.input.attempt_id,
             instance_id: self.input.instance_id,
-            updates: Vec::new(),
+            updates: std::mem::take(&mut self.updates),
             logical_size: None,
             expected_edit: None,
         };

@@ -479,6 +479,8 @@ pub struct WitnessUpdate {
     pub key: String,
     pub handle_id: Option<u64>,
     pub witness: DirectoryWitness,
+    /// When given, only a directory that still rests on this witness advances.
+    pub replaced: Option<DirectoryWitness>,
 }
 
 /// One checkpoint file discovered on disk during cold-start inventory.

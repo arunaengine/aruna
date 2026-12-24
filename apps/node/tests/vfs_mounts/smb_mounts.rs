@@ -197,6 +197,48 @@ async fn marker_steps(mounts: &Mounts, at_create: bool) -> TestResult<()> {
     Ok(())
 }
 
+// The listing of an uploaded folder goes on after the file the folder rested on is deleted,
+// renamed, moved away or replaced.
+#[tokio::test]
+async fn smb_listing_continues() -> TestResult<()> {
+    let mounts = Mounts::start(true, None).await?;
+    let result = listing_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn listing_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.smb.ok_or("no SMB listener")?;
+    let mut client = SmbClient::login(address, &mounts.keys, BUCKET).await?;
+    mounts.put("new", b"new").await?;
+    for (folder, change) in [
+        ("deleted", None),
+        ("renamed", Some(("renamed\\a", "renamed\\z"))),
+        ("left", Some(("left\\a", "moved"))),
+        ("replaced", Some(("new", "replaced\\a"))),
+    ] {
+        for name in ["a", "b"] {
+            mounts.put(&format!("{folder}/{name}"), b"uploaded").await?;
+        }
+        let listed = client.open(folder, READ_DATA, FILE_OPEN, DIRECTORY).await?;
+        assert_eq!(client.next_name(listed).await?, "a");
+        let (source, target) = change.unzip();
+        let source = source.map_or(format!("{folder}\\a"), str::to_string);
+        let file = client
+            .open(&source, WRITER, FILE_OPEN, NOT_DIRECTORY)
+            .await?;
+        match target {
+            Some(target) => client.rename(file, target, true).await?,
+            None => client.dispose(file).await?,
+        }
+        client.close(file).await?;
+        let next = client.next_name(listed).await;
+        assert_eq!(next.map_err(|error| format!("{folder}: {error}"))?, "b");
+        client.close(listed).await?;
+    }
+    Ok(())
+}
+
 /// The range both opens of `smb_lock_cancel` contend for.
 const LOCKED: (u64, u64) = (0, 16);
 
