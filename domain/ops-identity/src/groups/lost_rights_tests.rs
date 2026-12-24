@@ -26,6 +26,7 @@ use aruna_core::structs::identity::realm::{
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::types::{GroupId, RoleId};
 use aruna_core::user::id::UserId;
+use aruna_runner::clock::stamp_time;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::{read_value, task_context, write_entries, write_value};
 use aruna_storage::storage::memory::MemoryStorage;
@@ -240,9 +241,10 @@ async fn lost_right_refused() {
     ] {
         // While the right holds, the same batch counts, so the refusal has no other reason.
         let unchanged = copy_of(&base).await;
-        let allowed = drive(batch(&first, &record), &unchanged).await;
-        let reasons = allowed.unwrap().rejections;
+        let allowed = drive(batch(&first, &record), &unchanged).await.unwrap();
+        let reasons = &allowed.rejections;
         assert!(reasons.is_empty(), "{name}: {reasons:?}");
+        assert_eq!(allowed.applied_targets, [record.target.clone()], "{name}");
 
         let accepted = (AdminEventValidation::Accepted, None::<Arc<ConfigSnapshot>>);
         let accepted = ChildOutcome::new(Ok::<_, ApplyError>(accepted));
@@ -261,6 +263,29 @@ async fn lost_right_refused() {
         }
     }
     assert_eq!(counted, Vec::<&str>::new(), "changes without a right");
+}
+
+// A pass that lost its last commit reads its events again. A revocation that is stored counts
+// then too, although the node that made it has left the realm.
+#[tokio::test]
+async fn revocation_replays() {
+    let (context, first, second, ..) = two_admins().await;
+    let revoked = AdminDocumentOperation::ConfigTokenRevoked {
+        token_hash: "a".repeat(64),
+        expires_at: stamp_time() / 1_000 + 3_600,
+        token_owner: second.user_id,
+    };
+    let record = config_change(&context, &second, revoked).await;
+    let node_id = second.node_id.to_string();
+    for pass in 1..=2 {
+        let applied = drive(batch(&first, &record), &context).await;
+        let applied = applied.expect("a stored revocation never fails its topic");
+        assert_eq!(applied.applied_targets, [record.target.clone()], "{pass}");
+        set_nodes(&context, &first, |config| {
+            config.nodes.retain(|node| node.node_id != node_id);
+        })
+        .await;
+    }
 }
 
 /// Whether `operation` changes rows of a copy of `base` although its check no longer holds.
