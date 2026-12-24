@@ -19,7 +19,7 @@ threads-required = 2
 
 # The longest tests start first instead of trailing the run.
 [[profile.default.overrides]]
-filter = 'test(/holders_down_answered|moving_shard_listed|joiner_issues_credential|merged_node_syncs|history_passes_cap|tag_edits_survive|sets_match_single|compose_part_sizes|readers_follow_history|outage_turnover_bounded|writers_share_rows|copying_survives_faults|random_changes_match|jobs_survive_turnovers|joining_survives_faults|hidden_run_resumes|execution_cancel_terminalizes/)'
+filter = 'test(/holders_down_answered|moving_shard_listed|joiner_issues_credential|merged_node_syncs|history_passes_cap|tag_edits_survive|sets_match_single|compose_part_sizes|readers_follow_history|outage_turnover_bounded|writers_share_rows|copying_survives_faults|random_changes_match|jobs_survive_turnovers|joining_survives_faults|hidden_run_resumes|execution_cancel_terminalizes|realm_fanout_recovers|offline_peer_bounded|stopped_mixed_whole|stopped_apply_whole|host_ceiling_kept/)'
 priority = 100
 
 # The audited no-I/O selection: operations and decisions that run as plain
