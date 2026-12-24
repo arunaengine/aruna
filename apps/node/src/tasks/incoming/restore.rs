@@ -25,7 +25,6 @@ use aruna_ops_data::vfs::{STAGE_RETENTION_MS, TOMBSTONE_RETENTION_MS};
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::placement::process_transitions::owes_transition;
 use aruna_ops_identity::sync::document_outbox::OutboxTimerOperation;
-use aruna_ops_identity::sync::shard_placement::PLACEMENT_RETRY_AFTER;
 use aruna_ops_work::jobs::drain::DrainTimerOperation;
 use aruna_ops_work::jobs::prune::PruneTimerOperation;
 use aruna_ops_work::jobs::records::prune::pass::ArmFamiliesOperation;
@@ -35,7 +34,7 @@ use aruna_ops_work::notifications::prune::RestorePruneOperation;
 use aruna_ops_work::notifications::watch::digest::InterestOperation;
 use aruna_ops_work::notifications::watch::table::RebuildTableOperation;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::effect_adapters::task::{arm_unless_stored, change_timer};
+use aruna_runner::effect_adapters::task::arm_unless_stored;
 use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_scheduler::TaskHandle;
 use aruna_scheduler::shutdown::Shutdown;
@@ -565,17 +564,8 @@ async fn restore_placement_timer(context: &DriverContext, task_handle: &TaskHand
     let config = drive(GetConfigOperation::new(realm_id), context).await;
     if config.is_ok_and(|config| owes_transition(&config, node_id, unix_timestamp_millis())) {
         let key = TaskKey::SyncPlacements { realm_id, node_id };
-        let idle = task_handle.schedule_idle_timer(key.clone(), Duration::ZERO);
-        let mut armed = Event::Task(idle.await);
-        // The end of a grace time may be armed far ahead and must not hide the step.
-        if let Event::Task(TaskEvent::TimerScheduled { after, .. }) = &armed
-            && *after > PLACEMENT_RETRY_AFTER
-        {
-            let after = PLACEMENT_RETRY_AFTER;
-            let arm = TaskEffect::ShortenTimer { key, after };
-            armed = change_timer(&context.storage_handle, Some(task_handle), arm, false).await;
-        }
-        if let Event::Task(TaskEvent::Error { message, .. }) = armed {
+        let armed = task_handle.schedule_idle_timer(key, Duration::ZERO).await;
+        if let TaskEvent::Error { message, .. } = armed {
             warn!(message = %message, "Failed to arm the shard placements");
         }
     }
@@ -742,14 +732,13 @@ mod stop_tests {
     }
 
     // A change of the realm config that woke nobody asks this node for its barrier. The loop arms
-    // the placements for it, unless they run or come soon, and no longer once it is reported.
+    // the placements for it, unless they run already, and no longer once the barrier is reported.
     #[tokio::test]
     async fn missed_transition_starts() {
         use aruna_core::structs::identity::realm::RealmConfigDocument;
         use aruna_core::structs::placement::transition::{
             BucketBarrier, BucketPlan, PlacementTransition, TransitionLimits, TransitionPlan,
         };
-        use aruna_ops_identity::sync::shard_placement::schedule_placement_deadline;
         use aruna_runner::testing::{RecordingTaskHandler, local_net, test_context, write_entries};
         let storage = aruna_storage::storage::memory::MemoryStorage::open();
         let net = aruna_p2p::NetHandle::new(local_net(), storage.clone());
@@ -803,21 +792,10 @@ mod stop_tests {
             write_entries(&storage, vec![row]).await;
             restore_placement_timer(&context, &task_handle).await;
             if !reported {
-                let holder = async |after| {
-                    let (_, plan) = task_handle.plan_shorten(placements.clone(), after, 1).await;
-                    plan.expect("the scheduler answers").holder
-                };
                 restore_placement_timer(&context, &task_handle).await;
-                assert_eq!(holder(Duration::ZERO).await, Some(1), "no run follows");
-                let hour = Duration::from_secs(3600);
-                let grace = schedule_placement_deadline(realm_id, node_id, hour);
-                task_handle.send_effect(grace).await;
-                restore_placement_timer(&context, &task_handle).await;
-                assert_ne!(
-                    holder(PLACEMENT_RETRY_AFTER).await,
-                    Some(1),
-                    "a run comes soon"
-                );
+                let plan = task_handle.plan_shorten(placements.clone(), Duration::ZERO, 1);
+                let holder = plan.await.1.expect("the scheduler answers").holder;
+                assert_eq!(holder, Some(1), "nothing is armed behind the run");
                 assert_eq!(seen_rx.recv().await, Some(held.clone()));
             }
             restore_info_timer(&task_handle, Duration::from_millis(50)).await;
