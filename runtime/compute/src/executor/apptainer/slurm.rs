@@ -22,7 +22,7 @@ use super::state::{
     AttemptRecord, BindMount, ControlGuard, StateRoot, read_json, read_optional, write_json,
 };
 use super::{
-    attempt_logs, commit_attempt, declared_outputs, host_path, io_error, list_workspace,
+    attempt_logs, commit_attempt, declared_outputs, diskless, host_path, io_error, list_workspace,
     output_error, process_identity, remove_staging_temps, remove_tree, stage_attempt, stage_files,
     stream_file, validate_control, validate_spec,
 };
@@ -200,7 +200,7 @@ impl ExecutorBackend for SlurmBackend {
                 location: location.to_string(),
                 labels: self.config.execution_labels.clone(),
             }),
-            limits: self.config.envelope,
+            limits: diskless(self.config.envelope),
             ..BackendCaps::default()
         }
     }

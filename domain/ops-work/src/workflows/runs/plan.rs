@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::compute::digest_pinned;
 use aruna_core::id::NodeId;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
@@ -506,6 +507,7 @@ impl PlanRunOperation {
             network_open,
             vault,
             tags,
+            digest_pinned: task.image.as_deref().is_some_and(digest_pinned),
         }
     }
 
@@ -719,6 +721,8 @@ struct PreviewKey {
     network_open: bool,
     vault: (bool, bool),
     tags: Vec<(String, String)>,
+    /// Some backends take only an image named by its digest.
+    digest_pinned: bool,
 }
 
 fn missing() -> CatalogError {

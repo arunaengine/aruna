@@ -1417,7 +1417,9 @@ jobs:
 
       - name: Run cargo-deny
         if: ${{ !cancelled() }}
-        run: cargo deny --locked check
+        run: |
+          cargo deny --locked check
+          cargo deny --manifest-path apps/coordinator/Cargo.toml --locked check
 
       # Explicit manifest: nested image/helper build scripts and the
       # extensionless POSIX launcher each need their own dialect.

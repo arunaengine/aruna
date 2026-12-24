@@ -523,6 +523,8 @@ pub(super) struct SnapshotPageOperation {
     writes: Vec<(KeySpace, Key, Value)>,
     deletes: Vec<(KeySpace, Key)>,
     bucket: Option<BucketInfo>,
+    /// Whether a file of this page failed, which a replay could write a second time.
+    file_failed: bool,
     step: SnapshotStep,
 }
 
@@ -590,14 +592,21 @@ impl Operation for SnapshotPageOperation {
                     next.bytes_current = next.bytes_current.saturating_add(size);
                     Ok(self.report())
                 }
+                Err(ItemFailure::System(message)) if !self.file_failed => {
+                    Err(PageFailure::Retry(message))
+                }
                 // A key whose range moved meanwhile belongs to its new coordinator's job.
-                Err(ItemFailure::Denied(message) | ItemFailure::Stage(message)) => {
+                Err(
+                    ItemFailure::Denied(message)
+                    | ItemFailure::Stage(message)
+                    | ItemFailure::System(message),
+                ) => {
+                    self.file_failed = true;
                     self.step = SnapshotStep::Moved(message);
                     let file = self.current.as_ref().ok_or(lost("file"))?;
                     let moved = ElsewhereOperation::new(self.run.clone(), file.target_key.clone());
                     Ok(Next::Call(IoCall::child(moved)))
                 }
-                Err(ItemFailure::System(message)) => Err(PageFailure::Retry(message)),
                 Err(ItemFailure::Lasting(message)) => Err(PageFailure::Permanent(message)),
             },
             SnapshotStep::Moved(message) => {
@@ -643,6 +652,7 @@ impl SnapshotPageOperation {
             writes,
             deletes,
             bucket: None,
+            file_failed: false,
             step: SnapshotStep::Bucket,
         }
     }

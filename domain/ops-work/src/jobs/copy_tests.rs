@@ -10,11 +10,13 @@ use aruna_core::jobs::JobStops;
 use aruna_core::structs::execution::job::local::JobErrorKind;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::storage::format::Compression;
+use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
+use aruna_core::structs::storage::format::{Compression, StoredFormat};
 use aruna_core::user::id::UserId;
 use ulid::Ulid;
 
 use super::*;
+use aruna_ops_data::s3::purge_fence::PurgeFenceError;
 
 fn realm() -> RealmId {
     RealmId([1; 32])
@@ -157,6 +159,71 @@ fn moved_bucket_refused() {
     copy.next(bucket(group())).unwrap();
     let moved = bucket(Ulid::from_bytes([9; 16]));
     assert_eq!(failure_kind(copy.next(moved)), JobErrorKind::Permanent);
+}
+
+// A source, a holder or a storage that is away for a while is tried again; a refusal is final.
+#[test]
+fn copy_failures_judged() {
+    let source = |error| CopyObjectError::Get(GetObjectError::StagingSourceError(error));
+    let blob = |error| CopyObjectError::Put(PutObjectError::BlobWriteFailed(error));
+    let away = || "connection refused".to_string();
+    // A file whose end was not confirmed; one of the tenant's own folders is never cleaned up.
+    let unconfirmed = |backend| BlobError::WriteCleanup {
+        location: BackendLocation {
+            backend,
+            storage_class: None,
+            root: "/tmp".to_string(),
+            storage_bucket: String::new(),
+            backend_path: "folder/data".to_string(),
+            ulid: Ulid::from_bytes([7; 16]),
+            format: StoredFormat::default(),
+            created_by: UserId::default(),
+            created_at: SystemTime::UNIX_EPOCH,
+            staging: false,
+            partial: false,
+            blob_size: 4,
+            hashes: Default::default(),
+        },
+        message: "timed out".to_string(),
+    };
+    let passing = [
+        source(StagingSourceError::StatError(away())),
+        source(StagingSourceError::ReadError(away())),
+        GetObjectError::from(SourceResolutionError::from(StorageError::Timeout)).into(),
+        GetObjectError::HoldersUnavailable.into(),
+        GetObjectError::ReferenceSourceChanged.into(),
+        GetObjectError::SpoolBudgetExhausted.into(),
+        GetObjectError::GetObjectFailed.into(),
+        blob(BlobError::WriteError(away())),
+        blob(BlobError::ConnectionFailed(away())),
+        blob(BlobError::SpoolBudgetExhausted { limit: 1 }),
+        blob(unconfirmed(BackendRef::node_default())),
+        PutObjectError::WriteFailed(away()).into(),
+    ];
+    let ended: Vec<_> = (passing.into_iter().map(copy_error))
+        .filter(|error| error.kind != JobErrorKind::Retryable)
+        .collect();
+    assert!(ended.is_empty(), "{ended:?}");
+    let lasting = [
+        source(StagingSourceError::NotFound),
+        source(StagingSourceError::AccessDenied),
+        GetObjectError::from(SourceResolutionError::NotFound).into(),
+        GetObjectError::NoSuchKey.into(),
+        GetObjectError::HolderAccessDenied.into(),
+        blob(BlobError::KeyTooLong),
+        blob(BlobError::IntegrityCheckFailed(away())),
+        PutObjectError::QuotaExceeded { limit: 1, usage: 2 }.into(),
+        PutObjectError::PurgeFence(PurgeFenceError::TableBucket).into(),
+        // These come after the file is written, and a retry would store it once more.
+        blob(unconfirmed(BackendRef::Group(Ulid::from_bytes([8; 16])))),
+        PutObjectError::UsageRebuilding.into(),
+        PutObjectError::PurgeFence(PurgeFenceError::Suspended).into(),
+        CopyObjectError::EncryptionDowngrade,
+    ];
+    let retried: Vec<_> = (lasting.into_iter().map(copy_error))
+        .filter(|error| error.kind != JobErrorKind::Permanent)
+        .collect();
+    assert!(retried.is_empty(), "{retried:?}");
 }
 
 // Without a known size the copy starts at once, and its result is reported and returned.

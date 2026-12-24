@@ -14,8 +14,9 @@ use aruna_core::compute::runtimes::SESSION_SOCKET_PATH;
 use aruna_core::compute::{
     AdoptableEvidence, ArtifactEvidence, AttemptPhase, AttemptStatus, BackendError, CancelEvidence,
     ExecutorKind, FenceContext, GrantedResources, LogLimits, LogTails, MAX_OUTPUT_MATCHES,
-    NetworkAccess, OutputMatcher, ReconcileEvidence, ResumePoint, StagingMode, TaskOutput,
-    TaskSpec, TombstoneEvidence, TombstoneSpec, UserSpec, literal_prefix, normalize_container_path,
+    NetworkAccess, OutputMatcher, ReconcileEvidence, ResourceEnvelope, ResumePoint, StagingMode,
+    TaskOutput, TaskSpec, TombstoneEvidence, TombstoneSpec, UserSpec, literal_prefix,
+    normalize_container_path,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -291,7 +292,7 @@ impl ExecutorBackend for ApptainerBackend {
     }
 
     fn capabilities(&self) -> BackendCaps {
-        host_capabilities(self.config.envelope)
+        host_capabilities(diskless(self.config.envelope))
     }
 
     fn granted(&self, spec: &TaskSpec) -> Result<GrantedResources, BackendError> {
@@ -725,6 +726,14 @@ fn check_identity(run_as: UserSpec, process: UserSpec) -> Result<(), BackendErro
         ));
     }
     Ok(())
+}
+
+/// The offered ceilings: no disk size at all, since `validate_spec` refuses every one.
+fn diskless(envelope: ResourceEnvelope) -> ResourceEnvelope {
+    ResourceEnvelope {
+        max_disk_bytes: Some(0),
+        ..envelope
+    }
 }
 
 fn validate_spec(context: &FenceContext, spec: &TaskSpec) -> Result<(), BackendError> {

@@ -1250,3 +1250,86 @@ async fn local_key_refused() {
         Err(StagingSourceError::InvalidListing(_))
     ));
 }
+
+/// The access of a source that answers HEAD with `head` and every other request with `other`.
+async fn refusing_access(kind: SourceConnectorKind, head: u16, other: u16) -> ResolvedSourceAccess {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move |method: http::Method| async move {
+        let status = if method == http::Method::HEAD {
+            head
+        } else {
+            other
+        };
+        let status = http::StatusCode::from_u16(status).unwrap();
+        (status, [("etag", "\"v1\"")])
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut config = HashMap::from([("endpoint".to_string(), endpoint)]);
+    if kind == SourceConnectorKind::S3 {
+        for (key, value) in [
+            ("bucket", "reads"),
+            ("region", "eu-central-1"),
+            ("access_key_id", "AKIA"),
+            ("secret_access_key", "secret"),
+        ] {
+            config.insert(key.to_string(), value.to_string());
+        }
+    }
+    ResolvedSourceAccess::OpenDal {
+        kind,
+        config,
+        path: "docs/file.txt".to_string(),
+        version: None,
+    }
+}
+
+// A refused file is told apart from a failing server, whichever request the source refuses.
+#[tokio::test]
+async fn refused_files_denied() {
+    let guard = test_guard();
+    let mut found = Vec::new();
+    for kind in [SourceConnectorKind::Http, SourceConnectorKind::S3] {
+        let access = refusing_access(kind, 403, 403).await;
+        found.push(head_staging_source(&guard, &access).await.err());
+        let expected = recorded("\"v1\"");
+        let bound = read_staging_source(&guard, &access, None, Some(&expected)).await;
+        found.push(bound.err());
+        let access = refusing_access(kind, 200, 403).await;
+        let read = read_staging_source(&guard, &access, None, None).await;
+        found.push(read.err());
+    }
+    let denied = || Some(StagingSourceError::AccessDenied);
+    assert_eq!(found, std::array::from_fn::<_, 6, _>(|_| denied()));
+}
+
+// A file that is gone for the GET after its HEAD is missing, not a broken read.
+#[tokio::test]
+async fn vanished_file_missing() {
+    for kind in [SourceConnectorKind::Http, SourceConnectorKind::S3] {
+        let access = refusing_access(kind, 200, 404).await;
+        let read = read_staging_source(&test_guard(), &access, None, None).await;
+        assert_eq!(read.err(), Some(StagingSourceError::NotFound));
+    }
+}
+
+// The import skips a folder the account may not list and goes on with the next one.
+#[tokio::test]
+async fn refused_folder_denied() {
+    let access = refusing_access(SourceConnectorKind::Webdav, 401, 401).await;
+    let request = list_request(10, false, false);
+    let listed = list_staging_source(&test_guard(), &access, &request).await;
+    assert_eq!(listed.err(), Some(StagingSourceError::AccessDenied));
+}
+
+// The node's own egress guard refuses with the same kind, but it is no answer of the source.
+#[tokio::test]
+async fn blocked_target_named() {
+    let access = refusing_access(SourceConnectorKind::Http, 200, 200).await;
+    let guard = EgressGuard::new(EgressPolicy::strict()).unwrap();
+    let headed = head_staging_source(&guard, &access).await;
+    assert!(
+        matches!(headed, Err(StagingSourceError::EgressDenied(_))),
+        "{headed:?}"
+    );
+}
