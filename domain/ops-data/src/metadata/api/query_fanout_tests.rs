@@ -315,3 +315,48 @@ fn remote_asks_peer() {
         (node(2), Duration::from_millis(4_000))
     );
 }
+
+/// What a node reads when its store refuses the query for good.
+fn refused() -> Result<MetadataQueryResults, MetadataReadError> {
+    let partition = Partition::Local(realm(), None);
+    let mut fetch = TieFetchOperation::new(partition, (None, ASK.to_string()), None, 5_000);
+    fetch.first().unwrap();
+    let limit = MetadataError::InvalidInput("result rows exceeds limit 10000".to_string());
+    let answer = ChildOutcome::new(Err::<MetadataQueryResults, _>(limit));
+    fetch.next(IoResult::Child(answer)).map(|_| subjects(&[]))
+}
+
+#[test]
+fn refused_query_fails() {
+    // One store holding every row would refuse the query too, so no partial answer hides it.
+    let answer = |mode, results: Vec<Result<MetadataQueryResults, MetadataReadError>>| {
+        let nodes = (1..=results.len() as u8).map(node).collect();
+        let calls = QueryCalls {
+            realm_id: realm(),
+            auth: None,
+            auth_token: None,
+            graph_iris: None,
+            partition: ASK.to_string(),
+            ties: None,
+            deadline_ms: 5_000,
+        };
+        let scope = MetadataFanoutScope::new(Some(mode), Some(nodes), true);
+        let label = MetadataFanoutOperation::Query;
+        let mut fanout = NodeFanoutOperation::new((realm(), node(1)), scope, label, calls);
+        fanout.first().unwrap();
+        let results = (results.into_iter())
+            .map(|part| GroupResult::Done(Box::new(Event::Child(ChildOutcome::new(part)))))
+            .collect();
+        fanout.next(IoResult::Group(GroupEvent::Finished { results }))
+    };
+    let answers = [
+        answer(ApiQueryMode::Distributed, vec![refused(), refused()]),
+        answer(
+            ApiQueryMode::Distributed,
+            vec![Ok(subjects(&["<urn:a>"])), refused()],
+        ),
+        answer(ApiQueryMode::Local, vec![refused()]),
+    ];
+    let refusal = |answer: &_| matches!(answer, &Err(MetadataApiError::InvalidQuery(_)));
+    assert!(answers.iter().all(refusal), "{answers:?}");
+}

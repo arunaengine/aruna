@@ -15,6 +15,7 @@ use ulid::Ulid;
 
 use super::ServeNode;
 use crate::metadata::api::MetadataApiError;
+use crate::metadata::api::document_query::replica_error;
 use crate::metadata::api::export::VisibleRecordOperation;
 use crate::metadata::api::export_types::GetVisibleRequest;
 use crate::metadata::api::path::{LocalPathOperation, LookupPathOperation};
@@ -153,7 +154,7 @@ impl PathReadOperation {
         Ok(match &self.ask {
             PathAsk::Query { .. } => MetadataTransportMessage::DocumentQueryResults {
                 result: (result.child::<MetadataQueryResults, MetadataError>()?)
-                    .map_err(|_| MetadataReadError::Unavailable),
+                    .map_err(replica_error),
             },
             PathAsk::Lookup { .. } => MetadataTransportMessage::ForwardedPathLookup {
                 result: (result.child::<Vec<MetadataPathCandidate>, MetadataApiError>()?)

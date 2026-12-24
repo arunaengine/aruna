@@ -168,8 +168,8 @@ pub(super) trait NodeCalls: Send + std::fmt::Debug + PartialEq + 'static {
 pub(super) type FanoutParts<T> = (Vec<(NodeId, T)>, MetadataFanoutStats);
 
 /// Asks this node alone in local mode, else at most `QUERY_MAX_NODES` realm nodes by rank,
-/// `QUERY_FANOUT_LIMIT` at a time, within the scope's deadline. A forbidden answer fails it,
-/// a document missing anywhere is unavailable, and a failed node fails a complete answer.
+/// `QUERY_FANOUT_LIMIT` at a time, within the scope's deadline. A forbidden or refused answer
+/// fails it, a document missing anywhere is unavailable, and a failed node fails a complete one.
 #[derive(Debug, PartialEq)]
 pub(super) struct NodeFanoutOperation<C: NodeCalls> {
     realm_id: RealmId,
@@ -396,8 +396,9 @@ impl<C: NodeCalls> NodeFanoutOperation<C> {
                     stats.failed_partitions.push(node);
                     warn!(node_id = ?node, operation = self.label.label(), "distributed metadata skipped unauthorized node result");
                 }
-                // An authenticated denial anywhere fails the whole query.
-                Err(error @ MetadataReadError::Forbidden) => {
+                // An authenticated denial anywhere fails the whole query. So does a refusal, since
+                // one store with the rows of all nodes would refuse the query too.
+                Err(error @ (MetadataReadError::Forbidden | MetadataReadError::Refused)) => {
                     stats.nodes_failed += 1;
                     stats.failed_partitions.push(node);
                     auth_error.get_or_insert(map_read_error(error));

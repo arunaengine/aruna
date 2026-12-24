@@ -91,6 +91,12 @@ pub fn aggregate_query_results(
                     let key = serde_json::to_string(&row)
                         .map_err(|err| MetadataApiError::Internal(err.to_string()))?;
                     if seen.insert(key) {
+                        // A cut would read as a complete answer, so only the caller's LIMIT cuts.
+                        if merged.len() >= row_limit {
+                            return Err(MetadataApiError::InvalidQuery(format!(
+                                "the query matches more than {QUERY_MAX_ROWS} rows; add a LIMIT"
+                            )));
+                        }
                         merged_bytes = merged_bytes.saturating_add(
                             serde_json::to_vec(&row)
                                 .map_err(|err| MetadataApiError::Internal(err.to_string()))?
@@ -101,7 +107,7 @@ pub fn aggregate_query_results(
                             return Err(MetadataApiError::BadRequest);
                         }
                         merged.push(row);
-                        if merged.len() >= row_limit {
+                        if select_limit.is_some() && merged.len() >= row_limit {
                             return Ok(MetadataQueryResults::Solutions(merged));
                         }
                     }

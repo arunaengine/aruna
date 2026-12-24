@@ -186,6 +186,7 @@ caller may read, so an anonymous request sees the public documents alone.
 - Only `SELECT` and `ASK` are accepted.
 - The query text is limited to 64 KiB.
 - A `LIMIT` above 10000 rows is rejected.
+- A query without a `LIMIT` that matches more than 10000 rows is refused with 400.
 - `SERVICE` clauses are refused.
 - A distributed query must be union-safe: only an `ASK` or a `SELECT DISTINCT` over a single
   pattern, without `OFFSET`, can be merged across partitions. Such a `SELECT` may use `ORDER BY`
