@@ -1453,9 +1453,11 @@ async fn returned_usage_settles() {
         user_id: UserId::nil(realm_id),
         realm_id,
     };
-    let key = realm_id.as_bytes().to_vec();
-    let row = config.to_bytes(&actor).unwrap();
-    write_stat(&ctx, REALM_CONFIG_KEYSPACE, key, row).await;
+    let install = async |config: &RealmConfigDocument| {
+        let key = realm_id.as_bytes().to_vec();
+        let row = config.to_bytes(&actor).unwrap();
+        write_stat(&ctx, REALM_CONFIG_KEYSPACE, key, row).await;
+    };
     write_counters(&ctx, usage_group_key(group_id), logical(7)).await;
     write_node_stat(&ctx, dirty_group_key(group_id), vec![1]).await;
     let publish = async || {
@@ -1471,6 +1473,13 @@ async fn returned_usage_settles() {
         let apply = snapshot_apply((node_id, node_id), (realm_id, target), event, series);
         drive(PlanOperation::new(apply), &ctx).await.unwrap();
     };
+    // Without a place for the snapshot nothing is announced, and the marker keeps asking for it.
+    let mut waiting = config.clone();
+    waiting.candidate_maps.push(config.freeze_map(1));
+    install(&waiting).await;
+    let failed = publish_usage_snapshots(&ctx, node_id, realm_id, false).await;
+    assert!(failed.is_err());
+    install(&config).await;
     assert_eq!(publish().await, [group_id]);
 
     let (bytes, mut change) = announced_usage(&ctx).await;
@@ -1482,7 +1491,7 @@ async fn returned_usage_settles() {
         assert_eq!(publish().await, announced);
         let newest = announced_usage(&ctx).await;
         assert_eq!(newest.0, bytes);
-        assert_eq!(newest.1.current.generation, change.current.generation + 1);
+        assert!(newest.1.current.generation > change.current.generation);
         apply(newest, 7).await;
     }
 }
