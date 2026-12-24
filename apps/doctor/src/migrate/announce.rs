@@ -70,7 +70,8 @@ pub(super) fn announce_documents(run: &mut Run<'_>) -> Result<(), BackupError> {
     if changes > 0 {
         run.problems.push(format!(
             "{changes} placement changes are not finished. Start all nodes of the old release \
-             again, and wait until they are, or abort them"
+             again and keep them running until GET /api/v1/system/realm/placement counts no active \
+             transition. That release has no way to abort one"
         ));
     }
     announcer.announce_events(run)?;
