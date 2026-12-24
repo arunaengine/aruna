@@ -25,8 +25,10 @@ pub(super) const AUTHOR: &str = "author";
 const SETTLED: [&str; 2] = ["group", "user"];
 
 /// What the operator has to do before the migration if the nodes still move shards.
-const SETTLE_PLACEMENT: &str = "All nodes of the old release have to run until their placement \
-                                changes are finished or aborted and their settings are equal";
+pub(super) const SETTLE_PLACEMENT: &str = "Keep all nodes of the old release running until GET \
+                                /api/v1/system/realm/placement answers `transitions.active` 0 on \
+                                each management node. Then add no node and no placement strategy \
+                                before the stop. A move whose old node is gone never ends";
 
 /// One `compare` invocation.
 #[derive(Clone, Debug)]
@@ -71,8 +73,10 @@ pub(super) struct Comparison {
     single: BTreeMap<String, u64>,
     /// How many differences each kind has.
     kinds: BTreeMap<String, u64>,
-    /// Whether some files were not checked.
+    /// Whether something was not checked.
     is_partial: bool,
+    /// Whether the nodes still move shards, which they have to finish before the migration.
+    is_moving: bool,
     open: ShardSet,
 }
 
@@ -111,6 +115,13 @@ impl Comparison {
                     first.name, file.name
                 )));
             }
+            if file.line.untouched != first.line.untouched {
+                return Err(refused(format!(
+                    "the first step of the migration ran only on one of {} and {}, and it changes \
+                     rows. Compare files from before it with each other",
+                    first.name, file.name
+                )));
+            }
             let is_same = |other: &&NodeFile| {
                 (&other.line.node, other.line.form) == (&file.line.node, file.line.form)
             };
@@ -133,6 +144,7 @@ impl Comparison {
             single: BTreeMap::new(),
             kinds: BTreeMap::new(),
             is_partial: false,
+            is_moving: false,
             open: ShardSet::default(),
         };
         for form in [Form::Old, Form::New] {
@@ -268,7 +280,7 @@ impl Comparison {
             .collect();
         faults.extend(tell_facts(&names(&there), &facts));
         if name.kind == "realm settings" && faults.iter().any(|fault| fault.contains("placement")) {
-            faults.push(SETTLE_PLACEMENT.to_string());
+            self.is_moving = true;
         }
         if let Place::Shard(placement) = first.place
             && !SETTLED.contains(&name.kind.as_str())
@@ -361,14 +373,13 @@ impl Comparison {
                 && finding.what != NO_DEFINITION;
             if is_known {
                 text.push_str(". It was so before the migration");
-            } else if finding.what == OPEN_CHANGES {
-                text.push_str(&format!(". {SETTLE_PLACEMENT}"));
             } else if [NO_FILE, NO_FOLDER].contains(&finding.what.as_str()) {
                 text.push_str(". If the files lie elsewhere, run `check` with --files-at");
             }
             // A backup holds no files, but a folder that was there before is lost.
             let is_lost = finding.what == NO_FOLDER && before.is_some();
             if (finding.weight == Weight::Lost || is_lost) && !is_known {
+                self.is_moving |= finding.what == OPEN_CHANGES;
                 self.differences.push(text);
                 *self.kinds.entry("gap".to_string()).or_default() += 1;
             } else {
@@ -415,7 +426,17 @@ impl Display for Comparison {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         writeln!(f, "Compared, realm {}:", self.nodes[0].line.realm)?;
         for Node { name, line } in &self.nodes {
-            writeln!(f, "- {name}: node {}, {}", short(&line.node), line.form)?;
+            let step = if line.untouched {
+                " and its first step"
+            } else {
+                ""
+            };
+            writeln!(
+                f,
+                "- {name}: node {}, {}{step}",
+                short(&line.node),
+                line.form
+            )?;
         }
         let single = self.single.iter();
         let single: Vec<_> = single
@@ -439,6 +460,9 @@ impl Display for Comparison {
                 writeln!(f, "- {text}")?;
             }
         }
+        if self.is_moving {
+            writeln!(f, "\nTo do before the migration:\n- {SETTLE_PLACEMENT}")?;
+        }
         let kinds = self.kinds.iter();
         let kinds: Vec<_> = kinds
             .map(|(kind, number)| format!("{kind} {number}"))
@@ -448,7 +472,8 @@ impl Display for Comparison {
             (true, false) => writeln!(f, "\nYES: nothing is missing, and nothing differs."),
             (true, true) => writeln!(
                 f,
-                "\nYES, but some files were not checked: nothing else is missing or differs."
+                "\nYES, but not everything was checked (see `To know`): nothing else is missing or \
+                 differs."
             ),
         }
     }
@@ -500,7 +525,7 @@ fn joined(names: &[String]) -> String {
 }
 
 /// The first characters of a node id, as the portal shows them.
-fn short(id: &str) -> &str {
+pub(super) fn short(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
@@ -597,6 +622,8 @@ pub(super) struct NodeLine {
     pub(super) realm: String,
     pub(super) node: String,
     pub(super) form: Form,
+    /// Whether the first step of the migration never ran on this node.
+    pub(super) untouched: bool,
     /// The nodes that hold documents by the settings of the realm.
     pub(super) realm_nodes: Vec<String>,
     /// The shards of each node by the settings that this node has.
@@ -685,6 +712,7 @@ impl Display for Finding {
             ..
         } = self;
         let link = match what.as_str() {
+            OPEN_CHANGES => return write!(f, "{what} {at}: {number} {first}"),
             NO_DEFINITION => ": ",
             _ => ", the first is ",
         };
@@ -823,6 +851,7 @@ mod tests {
             realm: "realm".to_string(),
             node: id.to_string(),
             form,
+            untouched: false,
             realm_nodes: ["a", "b", "c"].map(String::from).to_vec(),
             holders: BTreeMap::from(holders),
         })
@@ -943,14 +972,14 @@ mod tests {
         ];
         let two = [two, document("2", 1), settings("1 bb"), Line::End];
         let files = [folder.write("one", &one), folder.write("two", &two)];
-        let mut found = Comparison::read(&files).unwrap().differences;
-        let settings = found.pop().unwrap();
-        assert!(settings.ends_with(SETTLE_PLACEMENT), "{settings}");
+        let found = Comparison::read(&files).unwrap();
+        assert!(found.to_string().contains(SETTLE_PLACEMENT), "{found}");
         let expected = [
             "document 1: missing on two, there on one",
             "document 2: missing on one, there on two",
+            "realm settings all: another content of placement activations (one against two)",
         ];
-        assert_eq!(found, expected);
+        assert_eq!(found.differences, expected);
 
         // By the settings of the second node only the first one could announce the document.
         let Ok(mut comparison) = Comparison::read(&files) else {

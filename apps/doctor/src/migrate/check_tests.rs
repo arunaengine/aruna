@@ -8,8 +8,9 @@ use super::super::tests::OldFolder;
 use super::super::{MigrateRequest, migrate};
 use super::*;
 use crate::bundle::tests::insert;
-use crate::copy::tests::{NodeRows, node_rows};
+use crate::copy::tests::{NodeRows, database_rows, node_rows};
 use crate::tests::fixtures::{built_kinds, named_kind, open_database};
+use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
 use aruna_core::structs::placement::transition::TransitionStatus;
 use commonstorage::{DatabaseKind, KeyspaceOptions};
 
@@ -92,6 +93,31 @@ impl Checked {
         insert(&main, names::REALM_CONFIG_KEYSPACE, &key, &config);
         let outbox = main.keyspace(names::SYNC_OUTBOX_KEYSPACE, KeyspaceOptions::default());
         outbox.unwrap().clear().unwrap();
+    }
+
+    /// Shortens the rows that the first step of the migration ended with empty fields.
+    fn shorten(&self) {
+        let main = open_database(&self.old.from);
+        for ((space, key), value) in database_rows(&main) {
+            let short = match space.as_str() {
+                names::REALM_CONFIG_KEYSPACE => value.strip_suffix(&[0; 6]).unwrap().to_vec(),
+                names::ID_MAPPING_KEYSPACE => value.strip_suffix(&[0]).unwrap().to_vec(),
+                names::BLOB_HEAD_KEYSPACE => {
+                    let head: CurrentVersionPointer = decode(&value).unwrap();
+                    encoded(&(head.version_id, head.generation, head.epoch)).unwrap()
+                }
+                _ => continue,
+            };
+            insert(&main, &space, &key, &short);
+        }
+    }
+
+    /// Makes the node as it was before the first step.
+    fn untouch(&self) {
+        self.shorten();
+        let main = open_database(&self.old.from);
+        let states = main.keyspace(names::NODE_STATE_KEYSPACE, KeyspaceOptions::default());
+        states.unwrap().remove(LAYOUT_ROW).unwrap();
     }
 
     /// The rows of the node after its migration.
@@ -599,6 +625,12 @@ fn names_open_changes() {
     let mut config: RealmConfigDocument = decode(value).unwrap();
     let change = config.placement_transitions.first_mut().unwrap();
     (change.status, change.completed) = (TransitionStatus::Active, Vec::new());
+    change.plan.buckets.truncate(2);
+    // One of the nodes that have to hand their shards over left the realm.
+    let gone = iroh::SecretKey::from_bytes(&[9; 32]).public();
+    change.plan.buckets[1].old_holders = vec![gone];
+    let shards = change.plan.buckets.iter().map(|plan| plan.bucket);
+    let shards = tell_ranges(shards.collect());
     let change = change.plan.transition_id.to_string();
     let main = open_database(&node.old.from);
     insert(
@@ -610,6 +642,78 @@ fn names_open_changes() {
     drop(main);
 
     let found = open();
-    assert_eq!((found[0].weight, found[0].number), (Weight::Lost, 1));
-    assert_eq!(found[0].first, change);
+    assert_eq!((found.len(), found[0].weight), (1, Weight::Lost));
+    assert_eq!(
+        (found[0].at.as_str(), found[0].number),
+        (change.as_str(), 2)
+    );
+    let text = &found[0].first;
+    assert!(
+        text.starts_with(&format!("shards {shards} of strategy")),
+        "{text}"
+    );
+    let gone = &gone.to_string()[..8];
+    assert!(
+        text.contains(&format!("{gone} (no node of the realm)")),
+        "{text}"
+    );
+    assert_eq!(text.matches("(no node of the realm)").count(), 1);
+}
+
+#[test]
+fn reads_untouched_nodes() {
+    let nodes = [1, 2, 3].map(|number| Checked::new(named_kind(), number));
+    let check = |kind: &str| {
+        let names = ["one", "two", "three"];
+        std::array::from_fn::<_, 3, _>(|at| {
+            let node = &nodes[at];
+            let path = node.check(&node.old.from, &format!("{}.json", names[at]));
+            let kept = node.dir.path().join(kind);
+            std::fs::create_dir_all(&kept).unwrap();
+            let kept = kept.join(path.file_name().unwrap());
+            std::fs::rename(path, &kept).unwrap();
+            kept
+        })
+    };
+    let prepared = check("prepared");
+    nodes.iter().for_each(Checked::untouch);
+    let untouched = check("untouched");
+
+    let found = Comparison::read(&untouched).unwrap();
+
+    assert!(of_kind(&found.differences, "group ").len() == 10);
+    let expected = Comparison::read(&prepared).unwrap().differences;
+    assert_eq!(found.differences, expected);
+    let mixed = [prepared[0].clone(), untouched[1].clone()];
+    let error = Comparison::read(&mixed).err().unwrap().to_string();
+    assert!(error.contains("the first step"), "{error}");
+}
+
+#[test]
+fn names_older_rows() {
+    let node = Checked::new(named_kind(), 1);
+    // A node after the first step has no shorter rows.
+    node.shorten();
+    let error = Check::read(node.request(&node.old.from)).err().unwrap();
+    assert!(error.to_string().contains("unknown form"), "{error}");
+
+    let node = Checked::new(named_kind(), 1);
+    node.untouch();
+    let main = open_database(&node.old.from);
+    drop(main.keyspace("former", KeyspaceOptions::default()).unwrap());
+    insert(&main, names::USER_KEYSPACE, b"odd", b"");
+    drop(main);
+    let mut found = Check::read(node.request(&node.old.from))
+        .unwrap()
+        .findings();
+    found.retain(|found| found.what == OTHER_ROWS);
+    let places: Vec<_> = found.iter().map(|found| found.at.as_str()).collect();
+    assert_eq!(places, ["former", names::USER_KEYSPACE]);
+    assert!(found.iter().all(|found| found.weight == Weight::Unchecked));
+}
+
+#[test]
+fn shortens_shard_lists() {
+    let numbers = [0, 1, 2, 5, 7, 8];
+    assert_eq!(tell_ranges(numbers.into_iter().collect()), "0-2 5 7-8");
 }
