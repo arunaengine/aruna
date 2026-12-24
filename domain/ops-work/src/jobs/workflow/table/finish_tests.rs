@@ -81,9 +81,10 @@ fn revoked_tokens_refused() {
     // A cutoff after the admitting token refuses the job; its lifetime alone never does.
     let mut finish = operation();
     finish.next(rows(Some(claimed()), false)).unwrap();
-    finish
-        .next(child(Ok::<_, ArunaBearerError>(false)))
-        .unwrap();
+    // Signing out ends the admitting token too, so the cutoff of the sessions is the one asked.
+    let asked = finish.next(child(Ok::<_, ArunaBearerError>(false)));
+    let asked = format!("{:?}", asked.unwrap());
+    assert!(asked.contains("sessions: true"), "{asked}");
     let issued = finish.finish.job.grant.issued_at_secs;
     let cut = child(Ok::<_, ArunaBearerError>(Some(issued + 1)));
     assert!(matches!(finish.next(cut), Err(FinishError::Refused(_))));

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::revoke_token::{
-    RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenError, RevokeTokenOperation, owner_cutoff,
+    RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenError, RevokeTokenOperation, session_cutoff,
 };
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
@@ -18,11 +18,11 @@ use aruna_core::user::id::UserId;
 use thiserror::Error;
 use ulid::Ulid;
 
-/// Moves the actor's token cutoff past `issued_at`, which ends every token the actor was issued
+/// Moves the actor's session cutoff past `issued_at`, which ends every token the actor was issued
 /// up to then. One entry per user, so it is admitted when the per-token set is full.
 pub fn cutoff_revocation(actor: Actor, issued_at: u64, now: u64) -> RevokeTokenConfig {
     let owner = actor.user_id;
-    owner_cutoff(actor, owner, issued_at, now)
+    session_cutoff(actor, owner, issued_at, now)
 }
 
 /// Where a session revocation stands before its write transaction.
@@ -135,8 +135,8 @@ impl RevokeSessionOperation {
         let revoked = result.child::<RealmConfigDocument, RevokeTokenError>()?;
         match revoked {
             Ok(_) => Ok(self.write()),
-            // A full revocation set never keeps a session alive: the user's cutoff moves past
-            // it, which also signs out the user's older sessions.
+            // A full revocation set never keeps a session alive: the user's session cutoff moves
+            // past it, which also signs out the user's older sessions.
             Err(RevokeTokenError::CapacityReached)
                 if self.state == RevokeSessionState::RevokeToken =>
             {
@@ -145,7 +145,7 @@ impl RevokeSessionOperation {
                     .as_ref()
                     .ok_or(RevokeSessionError::NotFinished)?;
                 let config =
-                    owner_cutoff(self.actor.clone(), self.owner, session.created_at, self.now);
+                    session_cutoff(self.actor.clone(), self.owner, session.created_at, self.now);
                 self.state = RevokeSessionState::RaiseCutoff;
                 Ok(Next::Call(IoCall::child(RevokeTokenOperation::new(config))))
             }
@@ -255,7 +255,7 @@ impl Operation for SessionWrite {
 #[cfg(test)]
 mod pure_tests {
     use super::*;
-    use aruna_core::auth::{user_cutoff_expiry, user_cutoff_hash};
+    use aruna_core::auth::{session_cutoff_hash, user_cutoff_expiry};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::identity::auth::SessionKind;
     use aruna_core::structs::identity::realm::RealmId;
@@ -362,7 +362,7 @@ mod pure_tests {
         assert!(matches!(raised, Ok(Next::Call(IoCall::Child(_)))));
         assert_eq!(operation.state, RevokeSessionState::RaiseCutoff);
         let cutoff = cutoff_revocation(actor.clone(), record.created_at, 15);
-        assert_eq!(cutoff.token_hash, user_cutoff_hash(&user_id));
+        assert_eq!(cutoff.token_hash, session_cutoff_hash(&user_id));
         assert_eq!(cutoff.admission, RevokeTokenAdmission::Privileged);
         // Tokens issued in the session's second or before are cut off.
         assert_eq!(cutoff.expires_at, user_cutoff_expiry(11));

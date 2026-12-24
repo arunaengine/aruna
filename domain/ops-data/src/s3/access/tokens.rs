@@ -395,10 +395,13 @@ impl Cutoffs<'_> {
     }
 
     pub fn session(&self, session: UserSession) -> GroupToken {
+        let cutoff = self
+            .config
+            .and_then(|config| config.session_cutoff(&session.user_id, self.now));
         let status = self.status(
             &session.user_id,
             Some(session.created_at),
-            session.revoked,
+            session.revoked || cutoff.is_some_and(|cutoff| session.created_at < cutoff),
             session.expires_at,
         );
         GroupToken {
