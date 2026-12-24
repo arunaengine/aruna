@@ -91,7 +91,17 @@ fn date_published(record: &OaiRecord) -> String {
         .map(|(_, value)| value.clone())
         .chain(std::iter::once(record.header.datestamp.clone()))
         .find(|value| parse_datestamp_ms(value).is_some())
+        .and_then(|value| crate_date(&value))
         .unwrap_or_else(|| UNKNOWN_DATE.to_string())
+}
+
+/// The parser takes more forms than the crate check, such as a space before the time.
+fn crate_date(value: &str) -> Option<String> {
+    if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some(instant.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
+    }
+    let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+    Some(date.to_string())
 }
 
 /// Element local names in first-seen order, without duplicates.
@@ -367,6 +377,23 @@ mod pure_tests {
             .dc
             .push(("date".to_string(), "2020-05-06".to_string()));
         assert_eq!(root(&dc_to_jsonld(&record))["datePublished"], "2020-05-06");
+    }
+
+    // a date with a space or without leading zeros is stored in a form the crate check takes
+    #[test]
+    fn loose_dates_pass() {
+        for (date, published) in [
+            ("2020-05-06 10:00:00+00:00", "2020-05-06T10:00:00Z"),
+            ("2020-05-06T10:00:00+02:00", "2020-05-06T10:00:00+02:00"),
+            ("2020-5-6", "2020-05-06"),
+        ] {
+            let mut record = record();
+            record.dc.push(("date".to_string(), date.to_string()));
+            let jsonld = dc_to_jsonld(&record);
+            let checked = craqle::validate_rocrate_jsonld(&jsonld);
+            assert!(checked.is_ok(), "{date}: {checked:?}");
+            assert_eq!(root(&jsonld)["datePublished"], published);
+        }
     }
 
     #[test]
