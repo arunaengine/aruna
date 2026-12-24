@@ -509,6 +509,12 @@ impl<B: SmbBackend> Connection<B> {
                     continue;
                 }
                 let opens = state.expire_session(previous);
+                // A LOCK that still waits would take its range for a file that is closed.
+                for waiting in state.waiting.values() {
+                    if waiting.lock && waiting.session_id == previous {
+                        waiting.token.cancel();
+                    }
+                }
                 // Its client left this connection, which ends unless another session is live.
                 let live = |held: &u64| state.credential(*held).is_ok();
                 if !state.sessions.keys().any(live) {

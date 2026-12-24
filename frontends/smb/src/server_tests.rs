@@ -902,6 +902,45 @@ async fn previous_session_ends() {
     ended.await.expect("the old connection ends");
 }
 
+// A lock the old session still waits for ends with it, also when another session holds the range
+// on the same connection. Else the closed file would take the range later.
+#[tokio::test(start_paused = true)]
+async fn previous_lock_ends() {
+    let backend = MockBackend::new();
+    backend.put("a.txt", ObjectKind::File, b"x");
+    let server =
+        SmbServer::new(backend.clone(), test_limits(), SmbConfig::default()).expect("server");
+    let (tunnel, _handle) = server.into_tunnel(CancellationToken::new());
+    let connect = || {
+        let (client, server_side) = tokio::io::duplex(1 << 20);
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let task = tunnel.try_serve(server_side, peer, false).expect("admit");
+        (TestClient::new(client), task)
+    };
+    let (mut lost, _task) = connect();
+    lost.login().await;
+    let held = lost.create("a.txt", FILE_WRITE_DATA, OPEN, 0).await;
+    let body = lock_body(held.file_id(), &[(0, 8, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)]);
+    let taken = lost.call(Command::Lock, &body).await;
+    assert_eq!(taken.status(), status::SUCCESS);
+
+    lost.session_id = 0;
+    let login = lost.setup(ACCESS_KEY, SECRET, Wrapping::Spnego).await;
+    assert_eq!(login.status(), status::SUCCESS);
+    lost.tree_id = lost.connect(BUCKET).await.header.tree_id;
+    let open = lost.create("a.txt", FILE_WRITE_DATA, OPEN, 0).await;
+    let body = lock_body(open.file_id(), &[(0, 8, LOCK_EXCLUSIVE)]);
+    let interim = lost.call(Command::Lock, &body).await;
+    assert_eq!(interim.status(), status::PENDING);
+
+    let (mut back, _task) = connect();
+    back.previous_session = lost.session_id;
+    back.login().await;
+    let answer = tokio::time::timeout(Duration::from_secs(60), lost.receive()).await;
+    let answer = answer.expect("the waiting LOCK ends").expect("answer");
+    assert_eq!(answer.status(), status::CANCELLED);
+}
+
 /// The kernel timer on the server's socket to `client`: its kind, 0 for none and 2 for the
 /// keepalive, and the hundredths of a second left.
 #[cfg(target_os = "linux")]
