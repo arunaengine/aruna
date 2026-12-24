@@ -680,11 +680,19 @@ async fn counts_empty_columns() {
     let spill = tempfile::tempdir().unwrap();
     let request = request(&spill);
     let worker = worker(&request).await;
-    let files = [("sale/1.csv", "price,discount\n10,\n")];
-    let table = text_table(&worker, "sale", FileFormat::Csv, &files).await;
+    let row = [("sale/1.csv", "price,discount\n10,\n")];
+    let headers = [
+        ("none/1.csv", "price,discount\n"),
+        ("none/2.csv", "price,discount\n"),
+    ];
+    let tables = vec![
+        text_table(&worker, "sale", FileFormat::Csv, &row).await,
+        text_table(&worker, "none", FileFormat::Csv, &headers).await,
+    ];
 
-    let text = "SELECT COALESCE(price - discount, price) AS net FROM sale";
-    let (_, rows) = json_rows(&worker, text, vec![table]).await;
+    let text = "SELECT COALESCE(price - discount, price) AS net FROM sale \
+        UNION ALL SELECT price - discount FROM none";
+    let (_, rows) = json_rows(&worker, text, tables).await;
 
     assert_eq!(rows, serde_json::json!([{"net": 10}]));
 }

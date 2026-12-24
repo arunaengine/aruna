@@ -394,10 +394,10 @@ pub(crate) async fn read_files(
                 if rows > 0 || schema.fields().is_empty() {
                     schema = found;
                 }
-                if rows == options.schema_infer_max_records || index + 1 < urls.len() {
-                    schema = text_nulls(&schema);
-                }
                 if rows > 0 {
+                    if rows == options.schema_infer_max_records || index + 1 < urls.len() {
+                        schema = text_nulls(&schema);
+                    }
                     break;
                 }
             }
