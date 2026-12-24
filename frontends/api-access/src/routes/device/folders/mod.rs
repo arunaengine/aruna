@@ -22,7 +22,8 @@ use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::id::NodeId;
 use aruna_core::structs::synced_folder::{
-    ActionKind, ActionOutcome, ActionScope, FolderMode, FolderState, RemoteBinding,
+    ActionKind, ActionOutcome, ActionScope, EntryState, FolderMode, FolderState, RemoteBinding,
+    SyncBase,
 };
 use aruna_core::types::Key;
 use aruna_ops_data::device::sync::actions::{ApplyActionInput, ExpectedEntry, apply_action};
@@ -899,6 +900,19 @@ async fn act_on_entry(
         return Err(ServerError::PreconditionFailed(
             "the file changed since the owner saw it".to_string(),
         ));
+    }
+    // The entry of a file that is in the trash is gone, so the answer tells what became of it.
+    if record.trashed_to.is_some() {
+        let removed = SyncBase {
+            synced: None,
+            local_version_id: None,
+            synced_at_ms: record.at_ms,
+            entry: EntryState::LocalDeleted,
+            pending_at: None,
+            local: None,
+            remote: None,
+        };
+        return Ok(Json(entry_view(path, removed)));
     }
     let base = drive(read_entry(folder_id, &path), &context)
         .await
