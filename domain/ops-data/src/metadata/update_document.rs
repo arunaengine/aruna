@@ -319,6 +319,7 @@ impl UpdateDocumentOperation {
         if let Some(bytes) = values.next().flatten() {
             self.realm_config = Some(RealmConfigDocument::from_bytes(&bytes)?);
         }
+        self.follow(self.record()?.last_event_id)?;
         if let UpdateDocumentMutation::Checkpoint = self.config.mutation {
             let graph_iri = self.record()?.graph_iri.clone();
             self.stage = UpdateStage::Snapshot;
@@ -352,7 +353,6 @@ impl UpdateDocumentOperation {
             .map(postcard::from_bytes::<MetadataActor>)
             .transpose()
             .map_err(ConversionError::from)?;
-        self.follow(self.record()?.last_event_id)?;
         if let Some(current) = &current {
             self.follow(current.last_event_id)?;
         }

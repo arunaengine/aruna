@@ -949,6 +949,23 @@ fn refuses_last_time() {
     assert_eq!(refused, Err(UpdateDocumentError::RawLimit));
 }
 
+// A change that a device made and a checkpoint come after the last event too, also with a clock
+// behind it, so that the next change can name them as its base.
+#[test]
+fn device_revision_advances() {
+    let mut record = record(&actor());
+    record.last_event_id = Ulid::from_parts(fixed_ms() + 1_000, ENTROPY);
+    let device = UpdateDocumentMutation::ApplyBatch {
+        batch: Box::new(batch(&record)),
+        authored: batch_source(&upsert()).expect("a batch source"),
+    };
+    for mutation in [device, UpdateDocumentMutation::Checkpoint] {
+        let mut operation = UpdateDocumentOperation::new(config(actor(), &record, mutation));
+        to_plan(&mut operation, &record).unwrap();
+        assert!(operation.event_id > record.last_event_id);
+    }
+}
+
 fn fixed_ms() -> u64 {
     1_700_000_000_000
 }
