@@ -104,6 +104,8 @@ impl Checked {
             let space = format!("{}{space}", names::GRAPH_SPACE_PREFIX);
             rows.insert((space, key), value);
         }
+        // The graph store of this release counts its quads.
+        rows.insert(("graph/qv3_counts".to_string(), vec![1]), Vec::new());
         rows
     }
 }
@@ -415,8 +417,17 @@ fn refuses_unknown_data() {
     insert(&main, names::EVENT_LOG_KEYSPACE, &[0; 32], b"odd");
     drop(main);
 
-    let error = Check::read(node.request(&node.old.from)).err().unwrap();
+    let new = node.dir.path().join("new");
+    let mut rows = Checked::new(named_kind(), 1).new_rows();
+    rows.insert(("later".to_string(), vec![1]), Vec::new());
+    write_rows(&new, &rows);
+    let error = Check::read(node.request(&new)).err().unwrap().to_string();
+    assert!(
+        error.ends_with("\n- this command does not know the keyspace later"),
+        "{error}"
+    );
 
+    let error = Check::read(node.request(&node.old.from)).err().unwrap();
     let error = error.to_string();
     for text in [
         "does not know the keyspace later",

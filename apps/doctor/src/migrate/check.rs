@@ -274,7 +274,9 @@ impl Check {
     }
 
     fn read_keyspace(&mut self, name: &str) -> Result<(), BackupError> {
-        let Some(kind) = kind_of(name) else {
+        // The graph store of this release makes keyspaces of its own, which no old node has.
+        let is_own = self.node.form() == Form::New && name.starts_with(names::GRAPH_SPACE_PREFIX);
+        let Some(kind) = kind_of(name).or(is_own.then_some(Kind::Absent)) else {
             let problem = format!("this command does not know the keyspace {name}");
             self.problems.push(problem);
             return Ok(());
