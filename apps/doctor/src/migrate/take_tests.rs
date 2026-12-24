@@ -197,7 +197,8 @@ fn joined_node_learns() {
     let group_id = Ulid::from_parts(4, 4);
     let (folders, cut) = decided_by([1, 2, 3].map(|number| {
         let folder = OldFolder::new(named_kind(), number);
-        assert_eq!(folder.add_deleted(), group_id);
+        // The management node stopped before it heard that the others finished the deletion.
+        assert_eq!(folder.add_deleted(number != 1), group_id);
         assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
         states_of(folder)
     }));

@@ -24,7 +24,7 @@ use aruna_core::reducer::{AdminAttributeVersion, AdminDocumentState};
 use aruna_core::storage_entries::reducer_state_entry;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::group_delete::{
-    GroupDeleteCertificate, GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
+    GroupDeleteCertificate, GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord, MembershipFence,
 };
 use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, MIGRATION_ROW, encode_layout};
 use aruna_core::structs::identity::realm::RealmId;
@@ -73,8 +73,9 @@ impl OldFolder {
         migrate(&request, |_| Ok(u64::MAX))
     }
 
-    /// Adds a group that was deleted long ago, with its event in the form of the old release.
-    pub(super) fn add_deleted(&self) -> Ulid {
+    /// Adds a group that was deleted long ago, with its event in the form of the old release. If it
+    /// is not finished, this node has only confirmed the deletion and never heard of its end.
+    pub(super) fn add_deleted(&self, is_finished: bool) -> Ulid {
         let rows = node_rows(&self.from);
         let mut keys = rows
             .keys()
@@ -127,9 +128,19 @@ impl OldFolder {
         let old = postcard::to_allocvec(&old).unwrap();
         assert!(GroupDeleteRecord::from_bytes(&old).is_err());
         let main = open_database(&self.from);
-        insert(&main, GROUP_DELETE_KEYSPACE, &group_id.to_bytes(), &old);
         let cancelled = record.plan.cancelled_key();
         insert(&main, GROUP_DELETE_KEYSPACE, &cancelled, &[1]);
+        if !is_finished {
+            let pending = [group_id].into();
+            let fence = MembershipFence { pending }.entry(realm_id).unwrap();
+            insert(&main, fence.0, &fence.1, &fence.2);
+            let phase = GroupDeletePhase::Preparing;
+            let open = (&record.plan, phase, None::<UserId>, None::<()>);
+            let open = postcard::to_allocvec(&open).unwrap();
+            insert(&main, GROUP_DELETE_KEYSPACE, &group_id.to_bytes(), &open);
+            return group_id;
+        }
+        insert(&main, GROUP_DELETE_KEYSPACE, &group_id.to_bytes(), &old);
         let (space, key, value) = reducer_state_entry(&state).unwrap();
         insert(&main, space, &key, &value);
         group_id

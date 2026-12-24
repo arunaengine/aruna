@@ -15,7 +15,9 @@ use aruna_core::structs::execution::job::rows::job_schedule_key;
 use aruna_core::structs::execution::notification::{
     NotificationClass, NotificationKind, NotificationOutboxRecord, NotificationRecord,
 };
-use aruna_core::structs::identity::group_delete::GroupDeleteRecord;
+use aruna_core::structs::identity::group_delete::{
+    GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
+};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, TokenRevocation};
 use aruna_core::structs::storage::distribution::source_root::SourceRoot;
 use aruna_core::structs::storage::group_backend::{BUCKET_TEMPLATE, GroupStorage};
@@ -41,13 +43,24 @@ enum Renewed {
 }
 
 /// The record of a deleted group loses its event, which has another form now and belongs to the
-/// history that stays behind. The rows with longer keys tell of attempts and stay.
+/// history that stays behind. An attempt that is still open ends on every node, and with it the
+/// fence that keeps new nodes out. If one node had finished it, the realm decides on that deletion.
 pub(super) fn renew_deletions(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
+    let mut open = Vec::new();
     renew(run, name, |key, value| {
+        if key.starts_with(b"realm") {
+            return Ok(Renewed::Gone);
+        }
         if key.len() != size_of::<Ulid>() {
             return Ok(Renewed::Same);
         }
-        let (plan, phase, deleted_by, _event): (_, _, _, Option<OldAdminEvent>) = decode(value)?;
+        type OldDeletion = (GroupDeletePlan, GroupDeletePhase, Option<UserId>);
+        let ((plan, phase, deleted_by), _event): (OldDeletion, Option<OldAdminEvent>) =
+            decode(value)?;
+        if phase == GroupDeletePhase::Preparing {
+            open.push(plan.group_id);
+            return Ok(Renewed::Gone);
+        }
         let record = GroupDeleteRecord {
             plan,
             phase,
@@ -55,7 +68,14 @@ pub(super) fn renew_deletions(run: &mut Run<'_>, name: &str) -> Result<(), Backu
             event: None,
         };
         Ok(Renewed::Value(record.to_bytes()?))
-    })
+    })?;
+    run.notes.extend(open.into_iter().map(|group_id| {
+        format!(
+            "the deletion of group {group_id} was still open here and ends. The group stays, unless \
+             another node had finished the deletion"
+        )
+    }));
+    Ok(())
 }
 
 /// Notices and their outbox gain the watch they were sent for, which older ones do not name.
@@ -243,7 +263,7 @@ pub(super) fn extend_revocations(entries: &mut [TokenRevocation]) {
 fn renew(
     run: &mut Run<'_>,
     name: &str,
-    renewed: impl Fn(&[u8], &[u8]) -> Result<Renewed, RowError>,
+    mut renewed: impl FnMut(&[u8], &[u8]) -> Result<Renewed, RowError>,
 ) -> Result<(), BackupError> {
     run.each_row(name, |new, key, value| {
         Ok(match renewed(key, value)? {
@@ -304,7 +324,6 @@ mod tests {
     use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobState};
     use aruna_core::structs::execution::job::local::{due_index_key, external_due_key};
     use aruna_core::structs::execution::source_connector::SourceConnectorKind;
-    use aruna_core::structs::identity::group_delete::GroupDeletePhase;
     use aruna_core::structs::identity::user::User;
     use aruna_core::structs::storage::backend_import::TokenGrant;
     use aruna_core::structs::storage::blob::UserAccess;
@@ -360,7 +379,7 @@ mod tests {
     #[test]
     fn deletions_lose_events() {
         let old = OldFolder::new(named_kind(), 1);
-        let group_id = old.add_deleted();
+        let group_id = old.add_deleted(true);
         let mut before = node_rows(&old.from);
         before.retain(|(space, _), _| space == GROUP_DELETE_KEYSPACE);
         let mut new = old.step(GROUP_DELETE_KEYSPACE);
@@ -373,6 +392,17 @@ mod tests {
         // The mark of an attempt that was cancelled stays as it was.
         before.remove(&row);
         assert_eq!((new.rows, before.len()), (before.clone(), 1));
+
+        // An open attempt ends together with its fence.
+        let old = OldFolder::new(named_kind(), 1);
+        old.add_deleted(false);
+        let new = old.step(GROUP_DELETE_KEYSPACE);
+        assert_eq!((new.unreadable, new.rows), (Vec::new(), before));
+        assert!(
+            new.notes[0].contains(&group_id.to_string()),
+            "{:?}",
+            new.notes
+        );
     }
 
     #[test]
