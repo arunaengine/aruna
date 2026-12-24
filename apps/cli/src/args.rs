@@ -416,7 +416,7 @@ pub enum JobsCommand {
     Status { id: String },
     /// Cancel a task.
     Cancel { id: String },
-    /// Poll a task until it ends.
+    /// Poll a task until it ends, and fail unless it completed.
     Watch {
         id: String,
         /// Seconds between polls.

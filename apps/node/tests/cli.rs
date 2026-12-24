@@ -248,6 +248,44 @@ async fn data_round_trip() -> TestResult<()> {
     result
 }
 
+/// An API where every task has ended, in the state its id names.
+async fn ended_tasks() -> TestResult<String> {
+    use axum::{Json, Router, extract::Path, routing::get};
+    let task =
+        |Path(id): Path<String>| async move { Json(serde_json::json!({ "id": id, "state": id })) };
+    let app = Router::new().route("/api/v1/ga4gh/tes/v1/tasks/{id}", get(task));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    Ok(base)
+}
+
+#[tokio::test]
+async fn watch_fails_unfinished() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config");
+    let (seed, _, _) = signed_in(&config, "cli-watch").await?;
+    let result = async {
+        let api = ended_tasks().await?;
+        let watch = |state| ["--api", &api, "jobs", "watch", state];
+        cli(&config, &watch("COMPLETE")).await?;
+        cli_json(&config, &watch("COMPLETE")).await?;
+        for state in ["EXECUTOR_ERROR", "SYSTEM_ERROR", "CANCELED", "PREEMPTED"] {
+            for watched in [
+                cli(&config, &watch(state)).await.err(),
+                cli_json(&config, &watch(state)).await.err(),
+            ] {
+                let error = watched.ok_or(format!("watch succeeded for {state}"))?;
+                assert!(error.to_string().contains(state), "{error}");
+            }
+        }
+        Ok(())
+    }
+    .await;
+    seed.shutdown().await;
+    result
+}
+
 #[tokio::test]
 async fn revokes_unusable_session() -> TestResult<()> {
     let dir = tempfile::tempdir()?;
