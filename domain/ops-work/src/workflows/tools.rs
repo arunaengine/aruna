@@ -843,6 +843,7 @@ fn named(definition: &Value) -> Result<(String, String, String), CatalogError> {
 
 /// The files that the tool in `main` runs with: itself, each file that one of them names, such as
 /// a script or an import, and the `nextflow.config` beside it, which Nextflow reads unasked.
+/// Imports of Nextflow and Python leave the ending of the file out.
 fn needed_files<'a>(source: &'a WorkflowSource, main: &'a SourceFile) -> Vec<&'a SourceFile> {
     let mut needed = vec![main];
     if let Some(stem) = main.path.strip_suffix(".nf") {
@@ -857,7 +858,11 @@ fn needed_files<'a>(source: &'a WorkflowSource, main: &'a SourceFile) -> Vec<&'a
         let words: BTreeSet<&str> = text.split(|c| !word(c)).collect();
         for file in &source.files {
             let name = file.path.rsplit('/').next().unwrap_or_default();
-            if words.contains(name) && needed.iter().all(|known| known.path != file.path) {
+            let import = [".nf", ".py"]
+                .iter()
+                .find_map(|ending| name.strip_suffix(ending));
+            let named = words.contains(name) || import.is_some_and(|name| words.contains(name));
+            if named && needed.iter().all(|known| known.path != file.path) {
                 needed.push(file);
             }
         }

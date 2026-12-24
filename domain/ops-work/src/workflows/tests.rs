@@ -32,6 +32,7 @@ use ulid::Ulid;
 use super::CatalogError;
 use super::import::{
     AddVersionOperation, CreateWorkflowOperation, GitInput, NewWorkflow, ObjectsInput, SourceInput,
+    catalog_tools,
 };
 use super::inspect::{
     Draft, Facet, FacetValue, InspectOperation, ValidateDraftOperation, ValidateValuesOperation,
@@ -1051,14 +1052,15 @@ async fn tool_companions_kept() {
             "rules/Snakefile",
             "rule plot:\n    script: \"../scripts/plot.py\"",
         ),
-        file("rules/main.nf", "process PLOT { }"),
+        file("rules/main.nf", "include { twice } from './lib'"),
+        file("rules/lib.nf", "def twice(x) { x * 2 }"),
         file("rules/nextflow.config", "process.container = 'debian'"),
-        file("scripts/plot.py", "from colors import red  # colors.py"),
+        file("scripts/plot.py", "from colors import red"),
         file("scripts/colors.py", "red = 1"),
         file("README.md", "Plots."),
     ];
     let snakemake = ["rules/Snakefile", "scripts/plot.py", "scripts/colors.py"];
-    let nextflow = ["rules/main.nf", "rules/nextflow.config"];
+    let nextflow = ["rules/main.nf", "rules/nextflow.config", "rules/lib.nf"];
     for (language, kept) in [
         (StoredWorkflowLanguage::Snakemake, &snakemake[..]),
         (StoredWorkflowLanguage::Nextflow, &nextflow[..]),
@@ -1078,6 +1080,19 @@ async fn tool_companions_kept() {
             .collect();
         assert_eq!(stored, expected);
     }
+}
+
+// A request to lower a workflow holds the files of the tools it names only, however many tools the
+// group has.
+#[tokio::test]
+async fn unused_files_omitted() {
+    let fixture = fixture().await;
+    let tool = fixture.tool(&fixture.alice, fixture.group_a).await.unwrap();
+    let tools = [tool.record];
+    let (definitions, sent) = catalog_tools(&tools, COMPOSED).unwrap();
+    assert_eq!((definitions.len(), sent.files.len()), (1, 1));
+    let (definitions, sent) = catalog_tools(&tools, "steps: {}").unwrap();
+    assert_eq!((definitions.len(), sent.files.len()), (1, 0));
 }
 
 #[tokio::test]

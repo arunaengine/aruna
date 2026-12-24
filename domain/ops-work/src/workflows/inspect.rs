@@ -552,8 +552,8 @@ impl ValidateDraftOperation {
     }
 
     fn lower(&mut self, tools: &[ToolRecord]) -> Result<Next<DraftReport>, CatalogError> {
-        let (catalog_tools, tool_files) = catalog_tools(tools)?;
         let uwe_yaml = self.draft.uwe_yaml.clone().unwrap_or_default();
+        let (catalog_tools, tool_files) = catalog_tools(tools, &uwe_yaml)?;
         self.stage = DraftStage::Lower;
         Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
             uwe_yaml,

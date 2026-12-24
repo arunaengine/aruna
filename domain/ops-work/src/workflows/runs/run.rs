@@ -354,7 +354,6 @@ impl PrepareRunOperation {
             .map(|(_, tool)| tool)
             .collect();
         let tools = filter_tools(self.record()?, tools);
-        let (catalog_tools, tool_files) = catalog_tools(&tools)?;
         let text = view.version.uwe_yaml.clone().or_else(|| {
             (view.files.as_ref())
                 .and_then(|files| files.files.iter().find(|file| file.path == COMPOSED_ENTRY))
@@ -363,6 +362,7 @@ impl PrepareRunOperation {
         let Some(uwe_yaml) = text else {
             return self.fail("the composed workflow has no .uwe.yaml text".into());
         };
+        let (catalog_tools, tool_files) = catalog_tools(&tools, &uwe_yaml)?;
         self.step = PrepareStep::Lower(view, tool_files.clone());
         Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
             uwe_yaml,
