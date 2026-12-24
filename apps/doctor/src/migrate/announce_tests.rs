@@ -37,6 +37,7 @@ use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::{scan_prefix, test_context, write_entries};
 use aruna_storage::storage::memory::MemoryStorage;
 use commonstorage::{Database, KeyspaceOptions};
+use craqle::{ActorId, GraphId, GraphReplicaSnapshot, VectorClock};
 use nodes::check_folder;
 use std::collections::BTreeSet;
 
@@ -696,32 +697,43 @@ fn lost_edit_named() {
     };
     let edit = postcard::to_allocvec(&(2_u8, "{}", 7_u64)).unwrap();
     add(deleted, 1, &edit);
-    // A checkpoint of the old release from before the document had its graph.
-    add(
-        document_id,
-        1,
-        &postcard::to_allocvec(&(6_u8, None::<()>, 7_u64)).unwrap(),
-    );
-    add(document_id, 2, &edit);
+    let checkpoint = |state: Option<&GraphReplicaSnapshot>| {
+        add(
+            document_id,
+            1,
+            &postcard::to_allocvec(&(6_u8, state, 7_u64)).unwrap(),
+        );
+    };
     let problems = || Announced::of(&folder, None).problems;
-    assert_eq!(problems(), Vec::<String>::new());
-
     let store = open_database(folder.from.join("craqle/store"));
     let graphs = store
         .keyspace("graphs", KeyspaceOptions::default())
         .unwrap();
-    let iri = format!("craqle-term/v1\0<{}>", events[0].record.graph_iri);
-    let id = blake3::hash(iri.as_bytes());
+    let iri = &events[0].record.graph_iri;
+    let id = blake3::hash(format!("craqle-term/v1\0<{iri}>").as_bytes());
     for prefix in [b"M", b"K"] {
         graphs
             .remove([&prefix[..], &id.as_bytes()[..16]].concat())
             .unwrap();
     }
     drop((graphs, store));
-    let found = problems();
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert!(found[0].starts_with("1 documents cannot be announced"));
-    assert!(found[0].contains(&format!("{document_id} (it has no graph")));
+    // The old release wrote this checkpoint itself, before the document had a graph.
+    checkpoint(None);
+    assert_eq!(problems(), Vec::<String>::new());
+    add(document_id, 2, &edit);
+    let mut state = GraphReplicaSnapshot {
+        graph: GraphId::new(iri),
+        clock: VectorClock::new(),
+        quads: Vec::new(),
+    };
+    state.clock.0.insert(ActorId([5; 32]), 3);
+    for state in [None, Some(&state)] {
+        checkpoint(state);
+        let found = problems();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("1 documents cannot be announced"));
+        assert!(found[0].contains(&format!("{document_id} (it has no graph")));
+    }
 
     let rows = node_rows(&folder.from);
     let (key, value) = rows_of(&rows, REALM_CONFIG_KEYSPACE).next().unwrap();

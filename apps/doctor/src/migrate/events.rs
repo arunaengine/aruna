@@ -19,6 +19,7 @@ use aruna_core::storage_entries::{
     logged_event_entries, materialization_job_entry, materialization_status_key,
     metadata_document_key, path_claim_entry,
 };
+use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::user::id::UserId;
 use commonstorage::backup::{BackupError, RowWriter};
@@ -129,6 +130,8 @@ pub(super) struct EventReader<'a> {
     edited: Option<Ulid>,
     /// How many old edits it replaced by checkpoints.
     replaced: u64,
+    /// The documents, with their shards, whose old edits stand for the state of a missing graph.
+    pub(super) stateless: Vec<(Ulid, PlacementRef)>,
 }
 
 impl<'a> EventReader<'a> {
@@ -139,6 +142,7 @@ impl<'a> EventReader<'a> {
             created: None,
             edited: None,
             replaced: 0,
+            stateless: Vec::new(),
         }
     }
 
@@ -179,6 +183,9 @@ impl<'a> EventReader<'a> {
                     true => self.graph_state(&event.record.graph_iri)?,
                     false => None,
                 };
+                if is_first && snapshot.is_none() {
+                    self.stateless.push((document_id, event.record.placement));
+                }
                 MetadataEventPayload::Checkpoint { snapshot }
             }
         };
