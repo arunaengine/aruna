@@ -760,7 +760,8 @@ async fn stored_parts(
     }
 }
 
-/// A new file `.<name>.<random>.aruna-part` beside `dest`, removed on drop unless persisted.
+/// A new file `.<name>.<random>.aruna-part` beside `dest`, removed on drop unless persisted. It
+/// has the rights of the file it replaces, else those of any new file.
 fn scratch_file(dest: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     let folder = match dest.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -769,11 +770,43 @@ fn scratch_file(dest: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     let mut prefix = std::ffi::OsString::from(".");
     prefix.push(dest.file_name().unwrap_or_default());
     prefix.push(".");
-    tempfile::Builder::new()
+    let mut builder = tempfile::Builder::new();
+    builder
         .prefix(&prefix)
         .rand_bytes(SCRATCH_RANDOM)
-        .suffix(PARTIAL_SUFFIX)
-        .tempfile_in(folder)
+        .suffix(PARTIAL_SUFFIX);
+    #[cfg(unix)]
+    {
+        use std::fs::Permissions;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // A link is replaced itself, so only a file passes its rights on.
+        let replaced = std::fs::symlink_metadata(dest)
+            .ok()
+            .filter(|old| old.is_file());
+        let created = if replaced.is_some() { 0o600 } else { 0o666 };
+        builder.permissions(Permissions::from_mode(created));
+        let scratch = builder.tempfile_in(folder)?;
+        if let Some(old) = replaced {
+            let same_group = scratch.as_file().metadata()?.gid() == old.gid();
+            let rights = Permissions::from_mode(kept_rights(old.mode(), same_group));
+            // A mount that refuses the change keeps the file private.
+            let _ = scratch.as_file().set_permissions(rights);
+        }
+        Ok(scratch)
+    }
+    #[cfg(not(unix))]
+    builder.tempfile_in(folder)
+}
+
+/// The rights a file with the mode `old` passes on. The members of its group count as others in
+/// a file of another group, so there both get only what both had.
+#[cfg(unix)]
+fn kept_rights(old: u32, same_group: bool) -> u32 {
+    if same_group {
+        return old & 0o777;
+    }
+    let shared = (old >> 3) & old & 0o7;
+    (old & 0o700) | (shared << 3) | shared
 }
 
 /// Whether a file name has the `.<name>.<random>.aruna-part` form of `scratch_file`.
