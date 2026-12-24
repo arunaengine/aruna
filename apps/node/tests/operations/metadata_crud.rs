@@ -489,6 +489,35 @@ async fn late_references_found() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// More changes arrive late than one finish usually takes, and the last one takes back what the one
+// before it named. They still count together.
+#[tokio::test]
+async fn late_batch_whole() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/late-batch").await?;
+    let mut other = SecondNode::join(context, &record).await;
+    let mut changes = Vec::new();
+    for index in 0..255 {
+        let source = based_file("kept.txt", &format!("https://example.org/{index}"));
+        changes.push(other.change(source).await);
+    }
+    let gone = "https://example.org/gone";
+    changes.push(other.change(based_file("gone.txt", gone)).await);
+    let removal = MetadataBatchSource::RemoveDataEntity {
+        id: "gone.txt".to_string(),
+    };
+    changes.push(other.change(removal).await);
+
+    replace_crate(&test, &record, (false, "Crate 1")).await?;
+    process_materialization_batch(context).await?;
+    deliver_changes(context, changes).await;
+    let kept = "https://example.org/254";
+    assert_eq!(naming(&test, "isBasedOn", kept).await?, 1, "merged late");
+    assert_eq!(naming(&test, "isBasedOn", gone).await?, 0, "taken back");
+    Ok(())
+}
+
 // The verdict on a document counts for the crate with the change that was merged late. It covers a
 // later private change as well, so an entry from before that one does not show it.
 #[tokio::test]

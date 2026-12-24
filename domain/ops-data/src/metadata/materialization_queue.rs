@@ -70,8 +70,8 @@ const MATERIALIZATION_MAX_FAILURES: u32 = 10;
 const REQUEUE_BASE_MS: u64 = 60_000;
 const REQUEUE_MAX_MS: u64 = 3_600_000;
 const REQUEUE_PAGE_SIZE: usize = 256;
-// Jobs per finish transaction. Small enough that a failed commit costs little,
-// large enough that a full batch commits in a handful of transactions.
+// Jobs per finish transaction, and the rest of its last document. Small enough that a failed commit
+// costs little, large enough that a full batch commits in a handful of transactions.
 const MATERIALIZATION_FINISH_CHUNK: usize = 256;
 
 pub const MATERIALIZATION_POLL_AFTER: Duration = Duration::from_secs(5);
@@ -250,7 +250,13 @@ impl Operation for MaterializationBatchOperation {
                 let mut finished = finished.into_iter().peekable();
                 while finished.peek().is_some() {
                     let chunk = finished.by_ref().take(MATERIALIZATION_FINISH_CHUNK);
-                    self.chunks.push_back(chunk.collect());
+                    let mut chunk: Vec<_> = chunk.collect();
+                    // The jobs of a document all replace the index rows from before this batch.
+                    let last = chunk.last().map(finished_document_id);
+                    chunk.extend(std::iter::from_fn(|| {
+                        finished.next_if(|job| Some(finished_document_id(job)) == last)
+                    }));
+                    self.chunks.push_back(chunk);
                 }
                 self.finish()
             }
