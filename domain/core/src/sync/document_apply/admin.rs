@@ -8,6 +8,7 @@ use byteview::ByteView;
 use ulid::Ulid;
 
 use super::registry::Row;
+use super::validate::installed;
 use super::{ApplyError, Step, invalid};
 use crate::admin_checks::{
     coalescible_config_op, config_mutation_allowed, validate_config_actor, validate_config_target,
@@ -799,7 +800,7 @@ fn apply_realm_config(
     let raw_now = now_ms / 1000;
     let previous_state = stored_state(rows, &event.target)?;
     let previous_config = stored_config(rows, target)?;
-    if is_revocation {
+    if is_revocation && !installed(previous_state.as_ref(), event) {
         validate_revocation_snapshot(
             previous_config.as_ref(),
             previous_state.as_ref(),

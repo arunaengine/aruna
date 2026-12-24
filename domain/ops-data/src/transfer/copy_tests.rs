@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::s3::multipart::create::{CreateMultipartInput, CreateMultipartOperation};
 use crate::s3::object::get::GetObjectOperation;
 use crate::testing_objects::put_config;
 use crate::tests::policy::{seed_gate, subject};
+use crate::transfer::part_copy::{PartCopyInput, PartCopyOperation};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE};
@@ -233,7 +235,7 @@ fn pins_head_version() {
         source_version: None,
         step: BytesStep::Source,
     };
-    let stale_read = GetObjectResult {
+    let stale_read = |holder_encrypted| GetObjectResult {
         blob: aruna_core::stream::BackendStream::empty(),
         location: None,
         metadata: HashMap::new(),
@@ -256,10 +258,16 @@ fn pins_head_version() {
         source_policies: Vec::new(),
         served_source: None,
         reference_bound: true,
+        holder_encrypted,
     };
     assert_eq!(
-        bytes.next(child::<_, GetObjectError>(Ok(stale_read))),
+        bytes.next(child::<_, GetObjectError>(Ok(stale_read(false)))),
         Err(CopyObjectError::PreconditionFailed)
+    );
+    // An unencrypted bucket takes no bytes that another member reads from an encrypted one.
+    assert_eq!(
+        bytes.next(child::<_, GetObjectError>(Ok(stale_read(true)))),
+        Err(CopyObjectError::EncryptionDowngrade)
     );
 }
 
@@ -1562,6 +1570,39 @@ async fn cross_bucket_encryption() {
     // Default encrypted -> plain is refused.
     let refused = copy_object(&context, make("enc-a", "secret.txt", "plain", "leak.txt")).await;
     assert_eq!(refused, Err(CopyObjectError::EncryptionDowngrade));
+
+    // Clients copy large files in parts, so a part follows the same rule.
+    let part_copy = async |bucket: &str| {
+        let create = CreateMultipartOperation::new(CreateMultipartInput {
+            bucket: bucket.to_string(),
+            key: "parts.txt".to_string(),
+            group_id,
+            created_by: user_id,
+            checksum_hint: None,
+            routing: RoutingSnapshot::single(group_id),
+        });
+        let upload = drive(create, &context).await.unwrap().record;
+        let input = PartCopyInput {
+            source_bucket: "enc-a".to_string(),
+            source_key: "secret.txt".to_string(),
+            source_version_id: None,
+            source_group_id: group_id,
+            dest_bucket: bucket.to_string(),
+            dest_key: upload.key,
+            upload_id: upload.upload_id,
+            part_number: 1,
+            range: None,
+            user_id,
+            node_id,
+            source_auth_context: auth_context(user_id),
+            conditions: CopySourceConditions::default(),
+        };
+        let part = drive(PartCopyOperation::new(input, None), &context).await;
+        part.map(drop).map_err(|error| error.to_string())
+    };
+    assert_eq!(part_copy("enc-b").await, Ok(()));
+    let downgrade = CopyObjectError::EncryptionDowngrade.to_string();
+    assert_eq!(part_copy("plain").await, Err(downgrade));
 
     // Explicit opt-in allows encrypted -> plain and writes unencrypted bytes.
     let op = CopyObjectOperation::new(

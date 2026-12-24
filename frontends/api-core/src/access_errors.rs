@@ -439,9 +439,7 @@ impl From<ActionError> for ServerError {
     fn from(error: ActionError) -> Self {
         match error {
             ActionError::NotFound => ServerError::NotFound,
-            ActionError::NoRemoteVersion | ActionError::ExpectedMissing => {
-                ServerError::BadRequestReason(error.to_string())
-            }
+            ActionError::ExpectedMissing => ServerError::BadRequestReason(error.to_string()),
             ActionError::RemoteUnavailable | ActionError::Unavailable => {
                 ServerError::ServiceUnavailableReason(error.to_string())
             }
@@ -707,6 +705,14 @@ impl From<PromoteNodeError> for ServerError {
                 ServerError::NotFound
             }
             PromoteNodeError::NotManagementNode => ServerError::Forbidden,
+            PromoteNodeError::Authorize(error) => error.into(),
+            PromoteNodeError::NotRecorded => ServerError::Refused(
+                StatusCode::FORBIDDEN,
+                "promotion_not_recorded",
+                "the permission was withdrawn during the promotion: the node may hold the realm key. \
+                 This request did not record the promotion."
+                    .to_string(),
+            ),
             PromoteNodeError::NotServer => {
                 ServerError::Conflict("only another server node can be promoted".to_string())
             }

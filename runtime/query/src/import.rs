@@ -10,11 +10,13 @@ use aruna_core::query::{
     ColumnOverride, FileCompression, FileFormat, InferredColumn, QueryError, QueryOutput, QueryTask,
 };
 use datafusion::arrow::array::{ArrayRef, AsArray, RecordBatch, new_null_array};
+use datafusion::arrow::compute::kernels::cmp::neq;
 use datafusion::arrow::compute::{
     CastOptions, SortColumn, SortOptions, cast_with_options, concat_batches, lexsort_to_indices,
     take_record_batch,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Schema, SchemaRef};
+use datafusion::arrow::error::ArrowError;
 use datafusion::datasource::MemTable;
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::prelude::{DataFrame, SessionContext};
@@ -374,8 +376,48 @@ fn new_schema(
         .map_err(|error| refused(format!("the columns make no Iceberg schema: {error}")))
 }
 
+/// The type of the values in a column that may be stored encoded.
+fn value_type(stored: &DataType) -> &DataType {
+    match stored {
+        DataType::Dictionary(_, values) => value_type(values),
+        DataType::RunEndEncoded(_, values) => value_type(values.data_type()),
+        plain => plain,
+    }
+}
+
+/// Whether a cast to integers can cut something off a column of this type without an error.
+pub(crate) fn holds_fractions(stored: &DataType) -> bool {
+    match value_type(stored) {
+        DataType::Decimal32(_, scale)
+        | DataType::Decimal64(_, scale)
+        | DataType::Decimal128(_, scale)
+        | DataType::Decimal256(_, scale) => *scale > 0,
+        plain => plain.is_floating(),
+    }
+}
+
+/// Whether `column`, the integers cast from `read`, still holds all of its values.
+fn all_whole(read: &ArrayRef, column: &ArrayRef) -> Result<bool, ArrowError> {
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let plain = value_type(read.data_type());
+    if plain.is_floating() {
+        // A float rounds integers from 2^53 on, so such a value may have been another one.
+        let read = cast_with_options(read, &DataType::Float64, &options)?;
+        let mut values = read.as_primitive::<Float64Type>().iter().flatten();
+        return Ok(
+            values.all(|value| value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0)
+        );
+    }
+    let read = cast_with_options(read, plain, &options)?;
+    let back = cast_with_options(column, plain, &options)?;
+    Ok(neq(&back, &read)?.true_count() == 0)
+}
+
 /// The rows cast to `target`: columns matched by name, a missing optional one all null.
-fn fit(rows: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, QueryError> {
+pub(crate) fn fit(rows: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, QueryError> {
     let known: HashSet<&str> = target.fields().iter().map(|f| f.name().as_str()).collect();
     let incoming = rows.schema();
     if let Some(extra) = (incoming.fields().iter()).find(|f| !known.contains(f.name().as_str())) {
@@ -404,20 +446,17 @@ fn fit(rows: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, QueryError
                 )));
             }
         };
-        // The cast cuts fractions off without an error, and a float rounds integers from 2^53 on.
+        // The cast cuts fractions off without an error.
         if let Some(read) = rows.column_by_name(name)
-            && read.data_type().is_floating()
+            && holds_fractions(read.data_type())
             && column.data_type().is_integer()
+            && !all_whole(read, &column).map_err(failed)?
         {
-            let read = cast_with_options(read, &DataType::Float64, &options).map_err(failed)?;
-            let mut values = read.as_primitive::<Float64Type>().iter().flatten();
-            if !values.all(|value| value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0) {
-                return Err(refused(format!(
-                    "column {name} holds fractions, or decimals beside very large numbers, and \
-                     cannot be read as {}",
-                    field.data_type()
-                )));
-            }
+            return Err(refused(format!(
+                "column {name} holds fractions, or decimals beside very large numbers, and \
+                 cannot be read as {}",
+                field.data_type()
+            )));
         }
         columns.push(column);
     }

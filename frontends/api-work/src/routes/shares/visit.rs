@@ -34,6 +34,7 @@ use aruna_ops_data::shares::rules::{
 };
 use aruna_ops_data::shares::store::GetShareOperation;
 use aruna_ops_data::transfer::read::GetRoutedOperation;
+use aruna_ops_identity::auth::bearer_token::UserCutoffOperation;
 use aruna_ops_identity::sync::notification_outbox::{
     EmitNotificationsInput, EmitNotificationsOperation,
 };
@@ -224,6 +225,7 @@ pub async fn open_share(
         ));
     }
     let config = OpenShareConfig {
+        realm_id: state.get_realm_id(),
         token,
         password: request.and_then(|Json(request)| request.password),
         now: unix_timestamp_secs(),
@@ -377,7 +379,7 @@ pub async fn create_ticket(
     Ok(Json(sign_ticket(
         (&link, visit_end),
         (&bucket, &key),
-        version,
+        (version, None),
     )?))
 }
 
@@ -810,12 +812,12 @@ pub(crate) async fn current_version(
     }
 }
 
-/// Signs a one-minute single-use ticket for `bucket`/`key` of `link`.
+/// Signs a one-minute single-use ticket for `bucket`/`key` of `link`, asked for as `entity_id`.
 /// A ticket never outlives the visit that asked for it.
 pub(crate) fn sign_ticket(
     (link, visit_end): (&ShareLink, u64),
     (bucket, key): (&str, &str),
-    version_id: Option<Ulid>,
+    (version_id, entity_id): (Option<Ulid>, Option<String>),
 ) -> ServerResult<TicketResponse> {
     let expires_at = (unix_timestamp_secs() + TICKET_SECS).min(visit_end);
     let body = TicketBody {
@@ -823,6 +825,7 @@ pub(crate) fn sign_ticket(
         bucket: bucket.to_string(),
         key: key.to_string(),
         version_id,
+        entity_id,
         expires_at,
         nonce: rand::random(),
     };
@@ -902,11 +905,16 @@ async fn active_link(state: &ServerState, id: Ulid, now: u64) -> ServerResult<Sh
         ));
     }
     sharing?;
-    // A deactivated creator ends every link at once.
+    // A deactivated creator ends every link at once, and a cutoff every link made before it.
     crate::routes::access::users::ensure_active(state, link.created_by)
         .await
         .map_err(|_| unavailable())?;
-    Ok(link)
+    let cutoff = UserCutoffOperation::new(state.get_realm_id(), &link.created_by);
+    let cutoff = drive(cutoff, &state.get_ctx()).await;
+    match link.cut_off(cutoff.map_err(|_| unavailable())?) {
+        true => Err(unavailable()),
+        false => Ok(link),
+    }
 }
 
 /// Reads `key` where an S3 request of `user` would be answered.

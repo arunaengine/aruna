@@ -51,8 +51,8 @@ use aruna_core::structs::storage::object_read::ResolvedObjectRange;
 
 type Blob = BackendStream<Result<Bytes, StreamError>>;
 
-/// The bytes a holder streams and the ETag it names for them.
-type Served = (Blob, Option<String>);
+/// The bytes a holder streams, the ETag it names for them, and whether its bucket is encrypted.
+type Served = (Blob, Option<String>, bool);
 
 /// A read through the holders, with the fill the caller may run beside it.
 #[derive(Debug, PartialEq)]
@@ -73,6 +73,7 @@ pub struct PullThroughOperation {
     fill: Option<FillOperation>,
     location: Option<BackendLocation>,
     etag: Option<String>,
+    encrypted: bool,
 }
 
 /// What the pending call of a read through the holders answers.
@@ -102,13 +103,13 @@ impl Operation for PullThroughOperation {
         match self.step {
             PullStep::Member => self.planned(result.child::<Member, GetObjectError>()??),
             PullStep::Serve => {
-                let (blob, etag) = result.child::<Served, GetObjectError>()??;
-                self.etag = etag;
+                let (blob, etag, encrypted) = result.child::<Served, GetObjectError>()??;
+                (self.etag, self.encrypted) = (etag, encrypted);
                 self.finish(blob)
             }
             PullStep::Whole => {
-                let (whole, etag) = result.child::<Served, GetObjectError>()??;
-                self.etag = etag;
+                let (whole, etag, encrypted) = result.child::<Served, GetObjectError>()??;
+                (self.etag, self.encrypted) = (etag, encrypted);
                 self.spool(whole)
             }
             PullStep::Spool => self.spooled(result.event()?),
@@ -144,6 +145,7 @@ impl PullThroughOperation {
             fill: None,
             location: None,
             etag: None,
+            encrypted: false,
         }
     }
 
@@ -250,6 +252,7 @@ impl PullThroughOperation {
                 source_policies: held.source_policies,
                 served_source: None,
                 reference_bound: true,
+                holder_encrypted: self.encrypted,
             },
             fill: self.fill.take(),
         }))
@@ -325,7 +328,9 @@ impl Operation for FillOperation {
                 }
             },
             FillStep::Holders => match result.child::<Served, GetObjectError>()? {
-                Ok((whole, _)) => self.spool(whole),
+                // A kept copy is plain text, so an encrypted holder's bytes only stream.
+                Ok((_, _, true)) => self.release(),
+                Ok((whole, _, false)) => self.spool(whole),
                 Err(error) => self.failed(&error.to_string()),
             },
             FillStep::Spool => self.spooled(result.event()?),
@@ -775,7 +780,8 @@ impl PullMemberOperation {
     }
 }
 
-/// Streams the version, or only `range` of it, from the first holder that serves it.
+/// Streams the version, or only `range` of it, from the first holder that serves it, and tells
+/// whether that holder's bucket is encrypted.
 #[derive(Debug, PartialEq)]
 struct FromHoldersOperation {
     request: BaoReadRequest,
@@ -813,8 +819,14 @@ impl Operation for FromHoldersOperation {
             read,
             Err(BaoReadError::Blob(_) | BaoReadError::Refused(BaoReadRefusal::BackendFailure))
         );
-        if let Some(BaoReadOutput::Stream { blob, etag, .. }) = self.failures.consider(read) {
-            return Ok(Next::Done((blob, etag)));
+        if let Some(BaoReadOutput::Stream {
+            blob,
+            etag,
+            encrypted,
+            ..
+        }) = self.failures.consider(read)
+        {
+            return Ok(Next::Done((blob, etag, encrypted)));
         }
         if !failed {
             return self.ask_next();

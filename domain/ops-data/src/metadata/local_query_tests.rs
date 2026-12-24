@@ -82,13 +82,15 @@ fn filtered_query_caches() {
         ASK,
     )
     .bytes();
-    let get = graph_call(MetadataEffect::QueryCacheGet { key });
+    // Another reader may have stored what the document got after it closed.
+    let get = checked_call(MetadataEffect::QueryCacheGet { key }, &[record(1)]);
     assert_eq!(lookup, Ok(Next::Call(get)));
-    let read = graph_call(MetadataEffect::QueryScope {
+    let read = MetadataEffect::QueryScope {
         graph_iris: vec![graph_iri],
         exact: true,
         sparql: ASK.to_string(),
-    });
+    };
+    let read = checked_call(read, &[record(1)]);
     assert_eq!(query.next(entry(None)), Ok(Next::Call(read)));
     let results = MetadataQueryResults::Boolean(true);
     let store = graph_call(MetadataEffect::QueryCachePut {
@@ -108,12 +110,13 @@ fn filtered_query_caches() {
 #[test]
 fn open_query_reads() {
     let (mut query, lookup) = looked_up(None, vec![record(1), record(2)]);
-    assert!(matches!(lookup, Ok(Next::Call(IoCall::Effect(_)))));
-    let read = graph_call(MetadataEffect::QueryScope {
+    assert!(runs_child(lookup));
+    let read = MetadataEffect::QueryScope {
         graph_iris: vec![record(1).graph_iri, record(2).graph_iri],
         exact: false,
         sparql: ASK.to_string(),
-    });
+    };
+    let read = checked_call(read, &[record(1), record(2)]);
     assert_eq!(query.next(entry(None)), Ok(Next::Call(read)));
 }
 
@@ -130,4 +133,22 @@ fn hidden_graph_fails() {
     let filter = vec![record(1).graph_iri, record(2).graph_iri];
     let (_, lookup) = looked_up(Some(filter), vec![record(1)]);
     assert_eq!(lookup, Err(MetadataError::GraphNotFound));
+}
+
+// Documents that keep closing end the query as unavailable instead of repeating it for ever.
+#[test]
+fn closed_query_repeats() {
+    let (mut query, _) = looked_up(None, vec![record(1)]);
+    let closed = || MetadataError::LocalUnavailable("closed".to_string());
+    let refused = || {
+        let (graph_iri, error) = (None, closed());
+        answer(MetadataEvent::Error { graph_iri, error })
+    };
+    for _ in 0..READ_REPEATS {
+        query.stage = QueryStage::Query;
+        let stamp = graph_call(MetadataEffect::QueryCacheStamp);
+        assert_eq!(query.next(refused()), Ok(Next::Call(stamp)));
+    }
+    query.stage = QueryStage::Query;
+    assert_eq!(query.next(refused()), Err(closed()));
 }

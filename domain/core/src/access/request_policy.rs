@@ -418,6 +418,10 @@ impl CompiledPolicySet {
 
     /// Evaluates the set against a request; the first deny wins.
     pub fn evaluate(&self, request: &PolicyRequest) -> PolicyDecision {
+        // Lists ask this for each document, and the context costs far more than the answer.
+        if self.policies.iter().all(|policy| !policy.enabled) {
+            return PolicyDecision::Allowed;
+        }
         let context = self.build_context(request);
         for policy in &self.policies {
             if !policy.enabled {

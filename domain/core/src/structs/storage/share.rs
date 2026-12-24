@@ -47,6 +47,12 @@ pub enum ShareTarget {
     /// A metadata dataset and the files it names on this node.
     Dataset {
         document_id: Ulid,
+        /// Where its parts lay in buckets of other groups when the link was made, as folders and
+        /// objects; the link opens nothing else there. `None` only until that is noted.
+        places: Option<Vec<ShareTarget>>,
+        /// The hashes that led to files there. Such content opens wherever a readable copy lies,
+        /// but the key where one was found opens for nothing else.
+        contents: Vec<[u8; 32]>,
     },
 }
 
@@ -152,6 +158,11 @@ impl ShareLink {
         self.revoked_at.is_none() && self.expires_at.is_none_or(|expiry| now < expiry)
     }
 
+    /// Whether the creator's `cutoff` (Unix seconds) ends this link: it was made before.
+    pub fn cut_off(&self, cutoff: Option<u64>) -> bool {
+        cutoff.is_some_and(|cutoff| self.created_at < cutoff)
+    }
+
     /// The token the link URL carries in its fragment: `<id>.<secret>`.
     pub fn link_token(&self) -> String {
         format!("{}.{}", self.id, URL_SAFE_NO_PAD.encode(self.secret))
@@ -226,6 +237,8 @@ pub struct TicketBody {
     pub bucket: String,
     pub key: String,
     pub version_id: Option<Ulid>,
+    /// The entity of a shared dataset it was asked for; `None` for every other link.
+    pub entity_id: Option<String>,
     pub expires_at: u64,
     pub nonce: [u8; 16],
 }

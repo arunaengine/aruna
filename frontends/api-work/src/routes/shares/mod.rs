@@ -23,6 +23,7 @@ use aruna_ops_data::shares::rules::required_permission;
 use aruna_ops_data::shares::store::{
     GetShareOperation, ListSharesOperation, ReadUsesOperation, ShareEventsOperation,
 };
+use aruna_ops_identity::auth::bearer_token::UserCutoffOperation;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_runner::driver::{drive, drive_retry};
 use axum::Json;
@@ -94,7 +95,7 @@ impl From<&ShareTarget> for ShareTargetBody {
                 bucket: bucket.clone(),
                 key: key.clone(),
             },
-            ShareTarget::Dataset { document_id } => Self::Dataset {
+            ShareTarget::Dataset { document_id, .. } => Self::Dataset {
                 dataset_id: document_id.to_string(),
             },
         }
@@ -229,6 +230,8 @@ The caller needs READ on the target, or WRITE for `read_upload` and `upload`.
 - Upload modes need a bucket or folder target.
 - A link to a whole bucket leaves out `.aruna/scripts/`, where the scripts of runs lie, and takes
   no uploads there. A link to a folder or file inside it shows it.
+- A dataset link follows the dataset: visitors see parts that are added later, too. In buckets
+  of other groups than the dataset's it opens only places and content named when it was made.
 - A link to a distributed bucket is served by this node, which reads and writes the keys of
   other members' ranges there; each member checks the creator on its own path.
 - The returned `token` goes into the URL fragment (`/s/<node>#<token>`), never into a path.
@@ -283,13 +286,15 @@ pub async fn create_share(
         }
         None => None,
     };
-    let link = ShareLink {
+    // As with a session, a link made before a cutoff that lies ahead would be closed at once.
+    let created_at = now.max(links_cutoff(&state, &auth).await?.unwrap_or(0));
+    let mut link = ShareLink {
         id: Ulid::generate(),
         group_id,
         target,
         mode: request.mode.into(),
         created_by: auth.user_id,
-        created_at: now,
+        created_at,
         label: request.label,
         expires_at: request
             .expires_at
@@ -299,6 +304,7 @@ pub async fn create_share(
         signing_key: rand::random(),
         revoked_at: None,
     };
+    dataset::note_places(&state, &mut link).await?;
     let config = CreateShareConfig {
         auth,
         link,
@@ -310,7 +316,7 @@ pub async fn create_share(
         .map_err(share_error)?;
     tracing::info!(share_id = %link.id, "Created share link");
     let details = ShareDetails {
-        share: share_info(&link, ShareUses::default(), now),
+        share: share_info(&link, ShareUses::default(), (now, None)),
         token: link.link_token(),
     };
     Ok((StatusCode::CREATED, Json(details)))
@@ -358,11 +364,11 @@ pub async fn list_shares(
         ])
     });
     let uses = link_uses(&state, &links).await?;
-    let now = unix_timestamp_secs();
+    let times = (unix_timestamp_secs(), links_cutoff(&state, &auth).await?);
     let shares = links
         .iter()
         .zip(uses)
-        .map(|(link, uses)| share_info(link, uses, now))
+        .map(|(link, uses)| share_info(link, uses, times))
         .collect();
     Ok(Json(ShareList {
         shares,
@@ -395,8 +401,9 @@ pub async fn get_share(
     let link = own_share(&state, &auth, &id).await?;
     let uses = link_uses(&state, std::slice::from_ref(&link)).await?;
     let uses = uses.first().copied().unwrap_or_default();
+    let times = (unix_timestamp_secs(), links_cutoff(&state, &auth).await?);
     Ok(Json(ShareDetails {
-        share: share_info(&link, uses, unix_timestamp_secs()),
+        share: share_info(&link, uses, times),
         token: link.link_token(),
     }))
 }
@@ -497,11 +504,19 @@ pub async fn share_log(
     }))
 }
 
-pub(crate) fn share_info(link: &ShareLink, uses: ShareUses, now: u64) -> ShareInfo {
-    let status = match (link.revoked_at, link.active(now)) {
-        (Some(_), _) => ShareStatus::Revoked,
-        (None, true) => ShareStatus::Active,
-        (None, false) => ShareStatus::Expired,
+/// The cutoff of the caller, which ends every link the caller made before it.
+async fn links_cutoff(state: &ServerState, auth: &AuthContext) -> ServerResult<Option<u64>> {
+    let read = UserCutoffOperation::new(state.get_realm_id(), &auth.user_id);
+    let cutoff = drive(read, &state.get_ctx()).await;
+    cutoff.map_err(|error| ServerError::InternalError(error.into()))
+}
+
+fn share_info(link: &ShareLink, uses: ShareUses, (now, cutoff): (u64, Option<u64>)) -> ShareInfo {
+    let ended = link.revoked_at.is_some() || link.cut_off(cutoff);
+    let status = match (ended, link.active(now)) {
+        (true, _) => ShareStatus::Revoked,
+        (false, true) => ShareStatus::Active,
+        (false, false) => ShareStatus::Expired,
     };
     ShareInfo {
         id: link.id.to_string(),

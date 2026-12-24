@@ -21,6 +21,7 @@ use super::{
     ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, event_read, graph_call, sidecar_read,
     status_read,
 };
+use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::graph_deleted::GraphDeletedError;
 use crate::metadata::raw_events::RawRevisionState;
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
@@ -28,8 +29,9 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::git::{CaptureMark, GitNode, schedule_capture_drain};
 use aruna_core::keyspaces::{
-    CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
-    MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, RAW_REVISION_KEYSPACE,
+    CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
+    DOCUMENT_JOB_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
+    RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, MaterializationState, MaterializationStatusRecord, MetadataBatch,
@@ -41,6 +43,7 @@ use aruna_core::repository::link::schedule_drain;
 use aruna_core::storage_entries::{
     capture_key, create_event_entry, dead_letter_entry, dead_letter_key, document_job_entry,
     document_job_key, document_job_prefix, materialization_job_key, materialization_status_entry,
+    registry_write_entries,
 };
 use aruna_core::task::{TaskEvent, TaskKey};
 use aruna_core::types::{Key, Value};
@@ -530,6 +533,75 @@ fn applied_scaffold_marked() {
     let created = IoResult::Event(Box::new(Event::Metadata(created)));
     let export = MetadataEffect::ExportRoCrate { graph_iri };
     assert_eq!(operation.next(created), Ok(graph_call(export)));
+}
+
+// The commit that stores the graph and the raw text of the newest event also lets in the readers
+// the row held back; an event before the newest one lets in nobody.
+#[test]
+fn finish_opens_row() {
+    for newest in [true, false] {
+        let mut row = event().record;
+        row.public = false;
+        if !newest {
+            row.last_event_id = row.last_event_id.increment().unwrap();
+        }
+        let status = materialization_success_status(&job(1), &event(), None, 50);
+        let raw = materialized(None).raw_state_write;
+        let mut stored = CompletedMaterializationJob::without_rows(job_key(), sidecar_key(), None);
+        stored.status = Some(status);
+        stored.raw_state_write = Some(raw.clone());
+        stored.public = true;
+        let mut commit =
+            CommitFinishOperation::new(vec![FinishedMaterializationJob::Completed(stored)]);
+        commit.first().unwrap();
+        let held = Some(postcard::to_allocvec(&row).unwrap().into());
+        let written = commit.next(IoResult::Values(vec![None, held]));
+        let Ok(Next::Call(IoCall::Write(writes))) = written else {
+            panic!("expected the finish writes, got {written:?}");
+        };
+        assert!(writes.contains(&raw));
+        row.public = true;
+        for entry in registry_write_entries(&row).unwrap() {
+            assert_eq!(writes.contains(&entry), newest, "{}", entry.0);
+        }
+        commit.next(IoResult::Done).unwrap();
+        let cache = MetadataEffect::CacheRecords {
+            records: vec![row],
+            generation: None,
+        };
+        let done = match newest {
+            true => Next::Then {
+                output: (),
+                calls: vec![metadata_call(cache)],
+            },
+            false => Next::Done(()),
+        };
+        assert_eq!(commit.next(IoResult::Done), Ok(done));
+    }
+}
+
+// One finish of an older public change and the newest private one keeps the document closed.
+#[test]
+fn close_wins_batch() {
+    let mut first = captured(ids().1, "open", true);
+    let FinishedMaterializationJob::Completed(job) = &mut first else {
+        panic!("a completed job");
+    };
+    job.public = true;
+    let id = ids().1.increment().unwrap();
+    let mut last = create_event(ids().0, id, "closed");
+    last.record.public = false;
+    let pending = MaterializationStatusRecord::pending(&last, 45);
+    let row = postcard::to_allocvec(&last.record).unwrap().into();
+    let status = materialization_status_entry(&pending).unwrap().2;
+
+    let mut finish = CommitFinishOperation::new(vec![first, captured(id, "closed", true)]);
+    finish.first().unwrap();
+    let written = finish.next(IoResult::Values(vec![Some(status), Some(row), None]));
+    let Ok(Next::Call(IoCall::Write(writes))) = written else {
+        panic!("expected the finish writes, got {written:?}");
+    };
+    assert!((writes.iter()).all(|(space, _, _)| *space != DOCUMENT_INDEX_KEYSPACE));
 }
 
 // The finish that stores a job's graph queues its capture mark under the document's next

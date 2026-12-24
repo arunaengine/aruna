@@ -8,9 +8,7 @@ use std::collections::HashSet;
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::effects::{Effect, EffectGroup, GroupForm};
 use aruna_core::events::{Event, GroupEvent, GroupResult};
-use aruna_core::metadata::{
-    MetadataEffect, MetadataError, MetadataEvent, REGISTRY_CANDIDATE_LIMIT,
-};
+use aruna_core::metadata::{MetadataEffect, MetadataError, MetadataEvent};
 use aruna_core::operation::{Operation, boxed_suboperation};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -143,7 +141,7 @@ impl Operation for GroupPurposeOperation {
                     return Ok(Next::Done(None));
                 }
                 self.stage = PurposeStage::Records;
-                let records = GroupRecordsOperation::new(self.group_id, REGISTRY_CANDIDATE_LIMIT);
+                let records = GroupRecordsOperation::new(self.group_id);
                 Ok(Next::Call(IoCall::child(records)))
             }
             PurposeStage::Records => {

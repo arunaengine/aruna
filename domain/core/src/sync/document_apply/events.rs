@@ -1160,8 +1160,10 @@ fn delete_changes(
             group_id,
             document_id,
         } => DeleteRegistryPlan {
+            realm_id,
             group_id: *group_id,
             document_id: *document_id,
+            change: *change,
         }
         .plan(rows),
         _ if reduced_admin_target(target).is_some() => Err(ApplyError::Invalid(

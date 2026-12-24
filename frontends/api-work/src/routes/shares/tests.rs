@@ -467,6 +467,70 @@ async fn upload_never_overwrites() {
     assert_eq!(uploaded, b"new");
 }
 
+/// Lets the node hold datasets, and stores one of its group whose root names `file`.
+async fn describe_file(node: &Node, file: serde_json::Value) -> Ulid {
+    use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
+    let (realm_id, node_id) = (node.owner.realm_id, node.state.get_node_id());
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.seed_default_placement();
+    config.ensure_node(node_id, RealmNodeKind::Server);
+    config.seed_job_control(node_id, 0);
+    let actor = Actor {
+        node_id,
+        user_id: node.owner.user_id,
+        realm_id,
+    };
+    let config = config.to_bytes(&actor).unwrap();
+    let key = realm_id.as_bytes().to_vec().into();
+    let context = node.state.get_ctx();
+    crate::tests::routes::write_doc(&context, REALM_CONFIG_KEYSPACE, key, config.into()).await;
+    let owner = (&node.state, &node.owner, node.group_id);
+    crate::tests::datasets::describe_entities(owner, "/shared", false, vec![file]).await
+}
+
+// A dataset file named by its content and its path is served with that content, also after the
+// path holds other bytes.
+#[tokio::test]
+async fn named_content_served() {
+    use super::dataset::{DatasetTicketRequest, dataset_ticket};
+    use aruna_core::structs::storage::data::identity::content_id;
+    let node = node_state().await;
+    put_text(&node, "data/a.csv", "first").await;
+    let entity_id = content_id(*blake3::hash(b"first").as_bytes());
+    let file = serde_json::json!({
+        "@id": entity_id,
+        "@type": "File",
+        "contentUrl": format!("s3://{BUCKET}/data/a.csv"),
+    });
+    let document_id = describe_file(&node, file).await;
+    let request = CreateShareRequest {
+        target: ShareTargetBody::Dataset {
+            dataset_id: document_id.to_string(),
+        },
+        ..folder_request("", ShareModeBody::Read)
+    };
+    let link = create(&node, &node.owner, request).await.unwrap();
+    let visit = open(&node, &link.token, None).await.unwrap();
+    let served = async || {
+        let request = JsonBody(DatasetTicketRequest {
+            entity_id: entity_id.clone(),
+            name: None,
+        });
+        let state = State(node.state.clone());
+        let Json(ticket) = dataset_ticket(state, share_headers(&visit), request)
+            .await
+            .unwrap();
+        fetch(&node, ticket.path.split_once("ticket=").unwrap().1)
+            .await
+            .unwrap()
+    };
+    assert_eq!(served().await, b"first");
+    put_text(&node, "data/a.csv", "second").await;
+    assert_eq!(served().await, b"first");
+}
+
 /// Gives `user` a role in the node's group with exactly `rules` below the bucket.
 async fn grant(node: &Node, user: aruna_core::user::id::UserId, rules: &[(&str, Permission)]) {
     use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE};
@@ -755,4 +819,69 @@ async fn deactivation_ends_open() {
     .await
     .unwrap();
     assert!(log.entries.is_empty());
+}
+
+// Ending all access of a user also closes the links they made, for open visits too. A link made
+// after that works.
+#[tokio::test]
+async fn cutoff_closes_links() {
+    use aruna_core::auth::{user_cutoff_expiry, user_cutoff_hash};
+    use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::realm::TokenRevocation;
+    use aruna_ops_data::shares::store::save_rows;
+    use aruna_ops_identity::document_repository::GetConfigOperation;
+    let node = node_state().await;
+    let context = node.state.get_ctx();
+    let realm_id = node.owner.realm_id;
+    let request = || folder_request("shared/", ShareModeBody::ReadUpload);
+    let old = create(&node, &node.owner, request()).await.unwrap();
+    let visit = open(&node, &old.token, None).await.unwrap();
+    // The link is dated back, so that the cutoff lies between it and the next one.
+    let id = Ulid::from_string(&old.share.id).unwrap();
+    let read = drive(GetShareOperation::new(id), &context).await;
+    let mut link = read.unwrap().unwrap();
+    link.created_at -= 100;
+    for (key_space, key, value) in save_rows(&link).unwrap() {
+        crate::tests::routes::write_doc(&context, key_space, key, value).await;
+    }
+    let read = drive(GetConfigOperation::new(realm_id), &context).await;
+    let mut config = read.unwrap();
+    config.revoked_tokens.push(TokenRevocation {
+        token_hash: user_cutoff_hash(&node.owner.user_id),
+        expires_at: user_cutoff_expiry(link.created_at + 50),
+    });
+    let actor = Actor {
+        node_id: node.state.get_node_id(),
+        user_id: node.owner.user_id,
+        realm_id,
+    };
+    let key = realm_id.as_bytes().to_vec().into();
+    let value = config.to_bytes(&actor).unwrap().into();
+    crate::tests::routes::write_doc(&context, REALM_CONFIG_KEYSPACE, key, value).await;
+
+    let opened = open(&node, &old.token, None).await.map(|_| ());
+    let listed = list(&node, &visit, "").await.map(|_| ());
+    let uploaded = upload(&node, &visit, "a.txt", "x").await.map(|_| ());
+    let answers = [opened, listed, uploaded].map(|answer| answer.map_err(code));
+    assert_eq!(answers, [Err("share_unavailable"); 3]);
+    let owner = || UnrestrictedAuth(node.owner.clone());
+    let path = Path(old.share.id.clone());
+    let read = get_share(State(node.state.clone()), owner(), path).await;
+    assert_eq!(read.unwrap().0.share.status, ShareStatus::Revoked);
+    let page = Query(InventoryQuery::default());
+    let links = list_shares(State(node.state.clone()), owner(), page).await;
+    assert_eq!(links.unwrap().0.shares[0].status, ShareStatus::Revoked);
+
+    // A deactivation moves the cutoff some minutes ahead; a link made in them still works.
+    config.revoked_tokens.push(TokenRevocation {
+        token_hash: user_cutoff_hash(&node.owner.user_id),
+        expires_at: user_cutoff_expiry(aruna_clock::unix_timestamp_secs() + 300),
+    });
+    let value = config.to_bytes(&actor).unwrap().into();
+    let key = realm_id.as_bytes().to_vec().into();
+    crate::tests::routes::write_doc(&context, REALM_CONFIG_KEYSPACE, key, value).await;
+    let new = create(&node, &node.owner, request()).await.unwrap();
+    let visit = open(&node, &new.token, None).await.unwrap();
+    assert!(upload(&node, &visit, "b.txt", "x").await.is_ok());
 }

@@ -2,43 +2,62 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aruna::tasks::incoming::restore::start_task_queues;
+use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::document::DocumentTarget;
+use aruna_core::document_apply::PlacementOutcome;
+use aruna_core::document_apply::registry::RegistryUpsertPlan;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
-    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
+    AUTH_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE,
+    GROUP_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
     METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
     REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MetadataEffect, MetadataEventPayload, MetadataEventRecord,
+    DeadLetterRecord, EVENT_LIMIT, GraphLifecycleRecord, MaterializationState,
+    MaterializationStatusRecord, MetadataEffect, MetadataEvent, MetadataEventPayload,
+    MetadataEventRecord, MetadataMaterializationRecord, MetadataQueryResults, RAW_BYTES_LIMIT,
 };
-use aruna_core::placement::choose_origin_bucket;
+use aruna_core::operation::Operation;
 use aruna_core::placement::resolver::{
     PlacementResolutionContext, strategy_for_target, subject_bytes,
 };
+use aruna_core::placement::{choose_origin_bucket, resolve_shard_holders};
+use aruna_core::row_plan::PlanOperation;
 use aruna_core::storage_entries::{
-    create_event_entry, create_projection_entries, event_log_prefix, graph_lifecycle_entry,
-    metadata_document_key, metadata_registry_key, pending_projection_key, registry_write_entries,
+    create_event_entry, create_projection_entries, dead_letter_entry, document_job_entry,
+    document_job_key, event_log_prefix, graph_lifecycle_entry, materialization_job_entry,
+    materialization_status_key, metadata_document_key, metadata_registry_key,
+    pending_projection_key, registry_write_entries,
 };
 use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
-use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::structs::placement::record::{NodePlacementEntry, PlacementRef};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::StructuredId;
+use aruna_ops_data::metadata::checkpoint_window::{CheckpointWindowOperation, due};
 use aruna_ops_data::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentError, CreateDocumentOperation, mint_local_document,
 };
 use aruna_ops_data::metadata::delete_document::DeleteDocumentOperation;
 use aruna_ops_data::metadata::get_document::{GetDocumentError, GetDocumentOperation};
 use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
+use aruna_ops_data::metadata::local_query::LocalQueryOperation;
+use aruna_ops_data::metadata::materialization_queue::RequeueParkedOperation;
 use aruna_ops_data::metadata::registry_cache::RegistryReadOperation;
-use aruna_ops_data::metadata::update_document::{UpdateDocumentConfig, UpdateDocumentOperation};
+use aruna_ops_data::metadata::text_search::LocalSearchOperation;
+use aruna_ops_data::metadata::update_document::{
+    UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,
+};
+use aruna_ops_data::metadata::update_entry::UpdateEntryOperation;
 use aruna_p2p::NetHandle;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_scheduler::TaskHandle;
@@ -259,7 +278,7 @@ async fn metadata_roundtrip_works() -> Result<(), Box<dyn std::error::Error>> {
             actor: test.actor.clone(),
             group_id,
             document_id,
-            public: true,
+            public: Some(true),
             mutation: UpdateDocumentMutation::ReplaceRoCrate {
                 jsonld: updated_jsonld,
             },
@@ -303,6 +322,447 @@ async fn metadata_roundtrip_works() -> Result<(), Box<dyn std::error::Error>> {
         net_handle.shutdown().await;
     }
 
+    Ok(())
+}
+
+/// Runs an operation without its pauses.
+#[derive(Debug, PartialEq)]
+struct Unpaused<O>(O);
+
+impl<O: Operation> Operation for Unpaused<O> {
+    type Output = O::Output;
+    type Error = O::Error;
+
+    fn first(&mut self) -> Result<Next<O::Output>, O::Error> {
+        self.0.first()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<O::Output>, O::Error> {
+        match self.0.next(result)? {
+            Next::Call(IoCall::Delay(_)) => self.next(IoResult::Woke),
+            next => Ok(next),
+        }
+    }
+}
+
+/// Creates a private document and builds its graph.
+async fn built_document(
+    test: &TestContext,
+    path: &str,
+) -> Result<MetadataRegistryRecord, Box<dyn std::error::Error>> {
+    let group_id = Ulid::generate();
+    let (ids, now_ms) = (
+        &mut crate::fresh_ids(),
+        aruna_core::time::unix_timestamp_millis(),
+    );
+    let document_id =
+        mint_local_document(&test.config, &test.actor, group_id, path, ids, now_ms)?.as_ulid();
+    let create = CreateDocumentOperation::new(CreateDocumentConfig {
+        actor: test.actor.clone(),
+        group_id,
+        document_id,
+        document_path: path.to_string(),
+        public: false,
+        payload: CreateDocumentPayload::Scaffold {
+            name: "Crate 0".to_string(),
+            description: "Replaced by its tests".to_string(),
+            date_published: "2026-01-01".to_string(),
+            license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+        },
+    });
+    let created = drive(create, test.context.as_ref()).await?;
+    replay_event_log(test.context.as_ref()).await?;
+    process_materialization_batch(test.context.as_ref()).await?;
+    Ok(created.record)
+}
+
+/// Replaces the crate of `record` by one with this name.
+async fn replace_crate(
+    test: &TestContext,
+    record: &MetadataRegistryRecord,
+    (public, name): (bool, &str),
+) -> Result<MetadataRegistryRecord, UpdateDocumentError> {
+    let graph_iri = &record.graph_iri;
+    let jsonld = format!(
+        r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+            {{"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+              "conformsTo": {{"@id": "https://w3id.org/ro/crate/1.2"}},
+              "about": {{"@id": "{graph_iri}"}}}},
+            {{"@id": "{graph_iri}", "@type": "Dataset", "name": "{name}",
+              "description": "A revision", "datePublished": "2026-12-24",
+              "license": {{"@id": "https://creativecommons.org/licenses/by/4.0/"}}}}]}}"#
+    );
+    let update = UpdateDocumentOperation::new(UpdateDocumentConfig {
+        actor: test.actor.clone(),
+        group_id: record.group_id,
+        document_id: record.document_id,
+        public: Some(public),
+        mutation: UpdateDocumentMutation::ReplaceRoCrate { jsonld },
+        expected_revision: None,
+    });
+    let entry = UpdateEntryOperation::new(update, Some(test.actor.node_id));
+    drive(Unpaused(entry), test.context.as_ref()).await
+}
+
+// A crate that replaces another takes back all of it, also when the graph of the other one was not
+// built yet. An export shows one name of several, so the graph itself is asked.
+#[tokio::test]
+async fn replaced_words_go() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/replaced").await?;
+    replace_crate(&test, &record, (false, "Crate 1")).await?;
+    if let Err(error) = replace_crate(&test, &record, (true, "Crate 2")).await {
+        assert!(matches!(error, UpdateDocumentError::GraphPending { .. }));
+        process_materialization_batch(context).await?;
+        replace_crate(&test, &record, (true, "Crate 2")).await?;
+    }
+    process_materialization_batch(context).await?;
+
+    let snapshot = MetadataEffect::GraphSnapshot {
+        graph_iri: record.graph_iri,
+    };
+    let snapshot = aruna_runner::testing::send_metadata_effect(context, snapshot).await;
+    let Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) = snapshot else {
+        panic!("the graph is there: {snapshot:?}");
+    };
+    let objects = snapshot.quads.iter().map(|quad| quad.object.0.as_str());
+    let names: Vec<&str> = objects.filter(|name| name.contains("Crate ")).collect();
+    assert_eq!(names, ["\"Crate 2\""]);
+    Ok(())
+}
+
+// The marker of a create stays while no holder can open its topic. Its graph is there, so it holds
+// back no change.
+#[tokio::test]
+async fn kept_marker_passes() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let record = built_document(&test, "datasets/kept-marker").await?;
+    let marker = StorageEffect::Write {
+        key_space: PENDING_PROJECTION_KEYSPACE,
+        key: pending_projection_key(record.document_id, record.last_event_id),
+        value: ByteView::from(Vec::new()),
+        txn_id: None,
+    };
+    let storage = &test.context.storage_handle;
+    let written = storage.send_storage_effect(marker).await;
+    assert!(matches!(
+        written,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
+    replace_crate(&test, &record, (false, "Crate 1")).await?;
+    Ok(())
+}
+
+/// Stores the group, whose policies every read asks for.
+async fn seed_group(test: &TestContext, group_id: Ulid) -> Result<(), Box<dyn std::error::Error>> {
+    let Actor {
+        user_id, realm_id, ..
+    } = test.actor;
+    let rights = GroupAuthorizationDocument::default_group_doc(user_id, realm_id, group_id);
+    let group = Group {
+        display_name: "readers".to_string(),
+        group_id,
+        realm_id,
+        roles: rights.roles.keys().copied().collect(),
+        owner: user_id,
+    };
+    let key = ByteView::from(group_id.to_bytes());
+    let rows = vec![
+        (
+            GROUP_KEYSPACE,
+            key.clone(),
+            group.to_bytes(&test.actor)?.into(),
+        ),
+        (AUTH_KEYSPACE, key, rights.to_bytes(&test.actor)?.into()),
+    ];
+    aruna_runner::testing::write_entries(&test.context.storage_handle, rows).await;
+    Ok(())
+}
+
+/// The names of the crates that everybody may read.
+async fn open_names(test: &TestContext) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let sparql = "SELECT ?name WHERE { ?crate <http://schema.org/name> ?name }".to_string();
+    let query = LocalQueryOperation::new((test.actor.realm_id, None), None, sparql);
+    let MetadataQueryResults::Solutions(rows) = drive(query, test.context.as_ref()).await? else {
+        return Err("a selection answers with rows".into());
+    };
+    Ok(rows.into_iter().flat_map(BTreeMap::into_values).collect())
+}
+
+// A change that replaces the crate and opens the document lets everybody in once the new crate is
+// there, so nobody new reads the one before it.
+#[tokio::test]
+async fn readers_follow_content() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let record = built_document(&test, "datasets/opened").await?;
+    seed_group(&test, record.group_id).await?;
+
+    let updated = replace_crate(&test, &record, (true, "Crate 1")).await?;
+    assert!(updated.public, "the caller hears of the change it made");
+    let names = open_names(&test).await?;
+    assert!(names.is_empty(), "read before the new crate: {names:?}");
+
+    process_materialization_batch(test.context.as_ref()).await?;
+    assert_eq!(open_names(&test).await?, ["\"Crate 1\""]);
+    Ok(())
+}
+
+// A change that opens a document may fill the history. Its build makes room for the next change,
+// and everybody reads the new crate, and nothing before it, once that checkpoint is built too.
+#[tokio::test]
+async fn opening_checks_window() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/opening-window").await?;
+    seed_group(&test, record.group_id).await?;
+    // The log holds each text twice, in the crate and in its graph changes.
+    let text = |letter: &str, parts: u64| letter.repeat((RAW_BYTES_LIMIT / 64 * parts) as usize);
+    let window_due = async |holders: u64| {
+        let window = CheckpointWindowOperation::new(record.document_id);
+        let share = (
+            u64::from(EVENT_LIMIT - 1) / holders,
+            RAW_BYTES_LIMIT / holders,
+        );
+        drive(window, context)
+            .await
+            .map(|used| due(used, share, true))
+    };
+    replace_crate(&test, &record, (false, &text("a", 8))).await?;
+    process_materialization_batch(context).await?;
+    assert!(!window_due(1).await?);
+    replace_crate(&test, &record, (true, &text("b", 12))).await?;
+    assert!(window_due(1).await?, "the opening fills the window");
+
+    process_materialization_batch(context).await?;
+    let events = read_create_events(&test, record.document_id).await?;
+    let kinds = events
+        .iter()
+        .map(|event| event.payload.materialization_kind());
+    let kinds: Vec<_> = kinds.collect();
+    assert_eq!(
+        kinds,
+        ["scaffold", "apply_batch", "apply_batch", "checkpoint"]
+    );
+    assert!(!window_due(3).await?, "a checkpoint asks for no other one");
+    let early = open_names(&test).await?;
+    assert!(early.is_empty(), "{} names shown too early", early.len());
+
+    // A node that starts now reads its log again.
+    replay_event_log(context).await?;
+    process_materialization_batch(context).await?;
+    let shown = open_names(&test).await?;
+    let opened = format!("\"{}\"", text("b", 12));
+    assert!(shown == [opened], "{} names", shown.len());
+    // The checkpoint counts from the next change on, so the one after that finds room again.
+    for letter in ["c", "d"] {
+        replace_crate(&test, &record, (false, &text(letter, 9))).await?;
+        process_materialization_batch(context).await?;
+        process_materialization_batch(context).await?;
+    }
+    Ok(())
+}
+
+/// Sets the queued build of a change aside, as after many failures.
+async fn set_aside(
+    context: &DriverContext,
+    change: &MetadataEventRecord,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let letter = DeadLetterRecord {
+        job: MetadataMaterializationRecord::new(change, 1),
+        last_error: "failed too often".to_string(),
+        parked_at_ms: 1,
+        parks: 1,
+        requeue_at_ms: 1,
+    };
+    let rows = vec![dead_letter_entry(&letter)?];
+    aruna_runner::testing::write_entries(&context.storage_handle, rows).await;
+    let queued = StorageEffect::Delete {
+        key_space: DOCUMENT_JOB_KEYSPACE,
+        key: document_job_key(change.record.document_id, change.event_id),
+        txn_id: None,
+    };
+    context.storage_handle.send_storage_effect(queued).await;
+    Ok(())
+}
+
+// The build of a change is set aside, so the graph lacks its words and a new crate could not take
+// them back. A closed document waits for that build, while an open one goes on as before.
+#[tokio::test]
+async fn closed_change_waits() -> Result<(), Box<dyn std::error::Error>> {
+    for open in [false, true] {
+        let test = build_offline_context().await?;
+        let context = test.context.as_ref();
+        let record = built_document(&test, "datasets/change-aside").await?;
+        seed_group(&test, record.group_id).await?;
+        replace_crate(&test, &record, (open, "Crate 1")).await?;
+        process_materialization_batch(context).await?;
+        let aside = replace_crate(&test, &record, (open, "Crate 2")).await?;
+        let events = read_create_events(&test, record.document_id).await?;
+        let aside = events
+            .into_iter()
+            .find(|event| event.event_id == aside.last_event_id)
+            .ok_or("the logged change")?;
+        set_aside(context, &aside).await?;
+
+        let planned = replace_crate(&test, &record, (true, "Crate 3")).await;
+        if open {
+            planned?;
+            continue;
+        }
+        let expected = aside.event_id;
+        assert_eq!(planned, Err(UpdateDocumentError::GraphPending { expected }));
+        let tried = drive(RequeueParkedOperation::new(), context).await?;
+        assert_eq!(tried, 1, "the change set aside is tried again");
+        process_materialization_batch(context).await?;
+        replace_crate(&test, &record, (true, "Crate 3")).await?;
+        process_materialization_batch(context).await?;
+        assert_eq!(open_names(&test).await?, ["\"Crate 3\""]);
+    }
+    Ok(())
+}
+
+// A checkpoint without a snapshot is built while the change before it waits for another try, or is
+// set aside after many. It opens no closed document on its own, but an open one goes on. Once both
+// are built, everybody reads the new crate.
+#[tokio::test]
+async fn empty_checkpoint_waits() -> Result<(), Box<dyn std::error::Error>> {
+    for (open_before, aside) in [(false, false), (false, true), (true, false)] {
+        let test = build_offline_context().await?;
+        let context = test.context.as_ref();
+        let record = built_document(&test, "datasets/waiting-change").await?;
+        seed_group(&test, record.group_id).await?;
+        replace_crate(&test, &record, (open_before, "Crate 1")).await?;
+        process_materialization_batch(context).await?;
+        let waiting = replace_crate(&test, &record, (true, "Crate 2")).await?;
+        let events = read_create_events(&test, record.document_id).await?;
+        let waiting = events
+            .into_iter()
+            .find(|event| event.event_id == waiting.last_event_id)
+            .ok_or("the logged change")?;
+        let mut checkpoint = waiting.clone();
+        checkpoint.event_id = waiting.event_id.increment().expect("a later id");
+        checkpoint.record.last_event_id = checkpoint.event_id;
+        checkpoint.payload = MetadataEventPayload::Checkpoint { snapshot: None };
+        // Moves the queued job of a change to another time.
+        let due = async |event: &MetadataEventRecord, due_ms| {
+            let key = document_job_key(record.document_id, event.event_id).to_vec();
+            let storage = &context.storage_handle;
+            let job = aruna_runner::testing::read_value(storage, DOCUMENT_JOB_KEYSPACE, key).await;
+            let mut job: MetadataMaterializationRecord =
+                postcard::from_bytes(&job.ok_or("a queued job")?)?;
+            job.due_at_ms = due_ms;
+            let rows = vec![document_job_entry(&job)?, materialization_job_entry(&job)?];
+            aruna_runner::testing::write_entries(storage, rows).await;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        if aside {
+            set_aside(context, &waiting).await?;
+        } else {
+            due(&waiting, u64::MAX).await?;
+        }
+        write_pending_event(&test, &checkpoint).await?;
+        let projected = project_create_events(context, vec![checkpoint.clone()], None).await?;
+        assert_eq!(projected, 1);
+
+        process_materialization_batch(context).await?;
+        let shown = open_names(&test).await?;
+        let before: &[&str] = if open_before { &["\"Crate 1\""] } else { &[] };
+        assert_eq!(shown, before);
+        let key = materialization_status_key(record.document_id).to_vec();
+        let space = MATERIALIZATION_STATUS_KEYSPACE;
+        let status = aruna_runner::testing::read_value(&context.storage_handle, space, key).await;
+        let status: MaterializationStatusRecord =
+            postcard::from_bytes(&status.ok_or("a stored status")?)?;
+        assert_eq!(status.event_id, checkpoint.event_id);
+        let built = status.state == MaterializationState::Materialized;
+        assert_eq!(built, open_before, "{status:?}");
+
+        if aside {
+            let tried = drive(RequeueParkedOperation::new(), context).await?;
+            assert_eq!(tried, 1, "the change set aside is tried again");
+        } else {
+            due(&waiting, 1).await?;
+        }
+        if !open_before {
+            due(&checkpoint, 1).await?;
+        }
+        process_materialization_batch(context).await?;
+        assert_eq!(open_names(&test).await?, ["\"Crate 2\""]);
+    }
+    Ok(())
+}
+
+// The list of documents in memory may be older than the change that closed one of them. A query
+// then does not show the crate that came with that change.
+#[tokio::test]
+async fn closed_crate_hidden() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let record = built_document(&test, "datasets/closed").await?;
+    seed_group(&test, record.group_id).await?;
+    replace_crate(&test, &record, (true, "Crate 1")).await?;
+    process_materialization_batch(test.context.as_ref()).await?;
+    assert_eq!(open_names(&test).await?, ["\"Crate 1\""]);
+
+    replace_crate(&test, &record, (false, "Crate 2")).await?;
+    process_materialization_batch(test.context.as_ref()).await?;
+    let names = open_names(&test).await?;
+    assert!(
+        names.is_empty(),
+        "read after the document closed: {names:?}"
+    );
+    Ok(())
+}
+
+// A node that handed a document over gets its entry, but no longer its changes. Once somebody opens
+// the document, a query and a search there show the older text to nobody new.
+#[tokio::test]
+async fn handed_over_hidden() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/handed-over").await?;
+    seed_group(&test, record.group_id).await?;
+    let holder = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
+    let mut config = test.config.clone();
+    config.ensure_node(holder, RealmNodeKind::Server);
+    config.placement_map.push(NodePlacementEntry {
+        node_id: test.actor.node_id,
+        location: String::new(),
+        weight: 1,
+        full: true,
+        draining: false,
+        labels: BTreeMap::new(),
+    });
+    assert_eq!(resolve_shard_holders(&config, &record.placement), [holder]);
+    let row = (
+        REALM_CONFIG_KEYSPACE,
+        ByteView::from(*test.actor.realm_id.as_bytes()),
+        ByteView::from(config.to_bytes(&test.actor)?),
+    );
+    aruna_runner::testing::write_entries(&context.storage_handle, vec![row]).await;
+
+    let graph_iri = record.graph_iri.clone();
+    let opened = MetadataRegistryRecord {
+        public: true,
+        updated_at_ms: record.updated_at_ms + 1,
+        last_event_id: record.last_event_id.increment().expect("a later id"),
+        ..record
+    };
+    let received = RegistryUpsertPlan {
+        primary_bytes: postcard::to_allocvec(&opened)?,
+        record: opened,
+    };
+    let applied = drive(PlanOperation::new(received), context).await?;
+    assert_eq!(applied, PlacementOutcome::Accepted(()));
+
+    let graph = context.graph_handle.as_ref().ok_or("a graph store")?;
+    assert!(graph.contains_graph(graph_iri).await?);
+    graph.flush_search_updates().await?;
+    let names = open_names(&test).await?;
+    let (stranger, asked) = ((test.actor.realm_id, None), ("Crate".to_string(), 5));
+    let search = LocalSearchOperation::new(stranger, (None, None), asked, None);
+    let hits = drive(search, context).await?;
+    assert_eq!((names.len(), hits.len()), (0, 0), "{names:?}, {hits:?}");
     Ok(())
 }
 

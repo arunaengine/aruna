@@ -16,11 +16,11 @@ use super::events::{ApplyEventPlan, ApplyOutcome, family_target};
 use super::followups::{FollowUpNode, QueuedApply};
 use super::quarantine::{SupersededInfoPlan, superseded_by};
 use super::reconcile::net_answer;
-use super::validate::{ConfigSnapshot, ValidateAdminPlan};
+use super::validate::{CheckedPlan, ConfigSnapshot, ValidateAdminPlan};
 use super::{ApplyError, plan_call};
 use crate::admin_checks::coalescible_config_op;
 use crate::admin_documents::{AdminDocumentEvent, AdminDocumentTarget};
-use crate::calls::{IoCall, IoResult, Next};
+use crate::calls::{IoCall, IoError, IoResult, Next};
 use crate::config_authority::AdminEventValidation;
 use crate::deferred_topics::{DocumentSyncDependency, satisfied_dependencies};
 use crate::document::{
@@ -61,9 +61,8 @@ pub struct ApplyBatchOperation {
     events: VecDeque<BatchEvent>,
     current: Option<BatchEvent>,
     outcome: BatchOutcome,
-    run: Option<(DocumentTarget, Vec<AdminDocumentEvent>)>,
-    /// The last event of the run, whose identity keys the run's follow-up row.
-    run_identity: Option<SyncQuarantineIdentity>,
+    /// Config events that apply together; the last one keys the run's follow-up row.
+    run: Vec<AdminItem>,
     /// The node whose drain runs the follow-ups, stored with each apply when set.
     followups: Option<FollowUpNode>,
     snapshot: Option<Arc<ConfigSnapshot>>,
@@ -113,24 +112,21 @@ impl Operation for ApplyBatchOperation {
 
     fn next(&mut self, result: IoResult) -> BatchNext {
         let Some(wait) = self.wait.take() else {
-            return Err(crate::calls::IoError::Unfinished.into());
+            return Err(IoError::Unfinished.into());
         };
         match wait {
-            Wait::Flushed => {
-                result.child::<(), ApplyError>()??;
-                self.snapshot = None;
-                self.handle_current()
-            }
-            Wait::FlushedForRun(item) => {
-                result.child::<(), ApplyError>()??;
-                self.snapshot = None;
-                self.start_run(*item)
-            }
-            Wait::FlushedLast => {
-                result.child::<(), ApplyError>()??;
-                self.snapshot = None;
-                self.start_retry()
-            }
+            Wait::Flushed => match self.flushed(result)? {
+                true => self.handle_current(),
+                false => self.repeat_run(None),
+            },
+            Wait::FlushedForRun(item) => match self.flushed(result)? {
+                true => self.join_run(*item),
+                false => self.repeat_run(Some(*item)),
+            },
+            Wait::FlushedLast => match self.flushed(result)? {
+                true => self.start_retry(),
+                false => self.repeat_run(None),
+            },
             Wait::Checked(item) => {
                 let validation = self.checked(result)?;
                 self.on_checked(*item, validation)
@@ -162,10 +158,10 @@ impl Operation for ApplyBatchOperation {
                     "unexpected git record answer: {other:?}"
                 ))),
             },
-            Wait::AdminApplied(item) => {
-                let follow = result.child::<AdminFollowUp, ApplyError>()??;
-                self.follow_up(follow, *item)
-            }
+            Wait::AdminApplied(item) => match self.installed::<AdminFollowUp>(result)? {
+                Ok(follow) => self.follow_up(follow, *item),
+                Err(verdict) => self.on_checked(*item, verdict),
+            },
             Wait::Synced(parked, item) => {
                 result.done()?;
                 self.after_sync(parked, *item)
@@ -174,23 +170,25 @@ impl Operation for ApplyBatchOperation {
                 result.child::<(), ApplyError>()??;
                 self.admin_done(*item)
             }
-            Wait::Distributed(item) => {
+            Wait::Distributed(item) => match self.installed::<Handled>(result)? {
                 // The cursor still moves on; an overflow replay revisits this batch later.
-                let handled = result.child::<Handled, ApplyError>()??;
-                self.outcome.overflowed |= handled == Handled::Full;
-                self.admin_done(*item)
-            }
+                Ok(handled) => {
+                    self.outcome.overflowed |= handled == Handled::Full;
+                    self.admin_done(*item)
+                }
+                Err(verdict) => self.on_checked(*item, verdict),
+            },
             Wait::RetryChecked(item) => {
                 let validation = self.checked(result)?;
                 self.on_retry_checked(*item, validation)
             }
-            Wait::RetryApplied(item) => {
-                let follow = result.child::<AdminFollowUp, ApplyError>()??;
-                if follow.sync {
-                    return self.call(Wait::RetrySynced(follow.retry_parked, item), IoCall::Sync);
+            Wait::RetryApplied(item) => match self.installed::<AdminFollowUp>(result)? {
+                Ok(follow) if follow.sync => {
+                    self.call(Wait::RetrySynced(follow.retry_parked, item), IoCall::Sync)
                 }
-                self.retry_sync(follow.retry_parked, *item)
-            }
+                Ok(follow) => self.retry_sync(follow.retry_parked, *item),
+                Err(verdict) => self.on_retry_checked(*item, verdict),
+            },
             Wait::RetrySynced(parked, item) => {
                 result.done()?;
                 self.retry_sync(parked, *item)
@@ -221,8 +219,7 @@ impl ApplyBatchOperation {
                 rejections,
                 ..BatchOutcome::default()
             },
-            run: None,
-            run_identity: None,
+            run: Vec::new(),
             followups: None,
             snapshot: None,
             late: Vec::new(),
@@ -263,11 +260,67 @@ impl ApplyBatchOperation {
         }
     }
 
+    /// Runs `plan` for the admin events of `items` while they still pass their checks.
+    fn install_call<P>(&self, plan: P, items: &[AdminItem]) -> Option<IoCall>
+    where
+        P: RowPlan<Error = ApplyError> + Clone + 'static,
+        P::Output: PartialEq + 'static,
+        QueuedApply<P>: RowPlan<Output = P::Output, Error = ApplyError> + Clone,
+    {
+        let identity = items.last()?.identity;
+        let checks = items.iter().map(|item| self.check_plan(item, None));
+        let checks = checks.collect();
+        Some(match self.followups {
+            Some(node) => plan_call(CheckedPlan {
+                checks,
+                plan: QueuedApply {
+                    plan,
+                    node,
+                    identity,
+                },
+            }),
+            None => plan_call(CheckedPlan { checks, plan }),
+        })
+    }
+
+    /// The answer of an install. A verdict that refuses means that the rights changed after the
+    /// first check, and the snapshot of that check with them.
+    fn installed<T: PartialEq + 'static>(
+        &mut self,
+        result: IoResult,
+    ) -> Result<Result<T, AdminEventValidation>, ApplyError> {
+        let installed = result.child::<Result<T, AdminEventValidation>, ApplyError>()??;
+        self.snapshot = None;
+        Ok(installed)
+    }
+
+    /// Applies the run and keeps its events until the answer. No call without a run.
     fn flush(&mut self, wait: Wait) -> Option<BatchNext> {
-        let (target, events) = self.run.take()?;
-        let identity = self.run_identity.take()?;
-        let call = self.apply_call(ConfigRunPlan { target, events }, identity);
+        let target = self.run.first()?.target.clone();
+        let events = self.run.iter().map(|item| item.event.clone()).collect();
+        let call = self.install_call(ConfigRunPlan { target, events }, &self.run)?;
         Some(self.call(wait, call))
+    }
+
+    /// Whether the run applied; its events count only then.
+    fn flushed(&mut self, result: IoResult) -> Result<bool, ApplyError> {
+        let applied = self.installed::<()>(result)?.is_ok();
+        if applied {
+            for item in std::mem::take(&mut self.run) {
+                self.finish_admin(&item);
+            }
+        }
+        Ok(applied)
+    }
+
+    /// Checks the events of a refused run again, before `next` and the current event.
+    fn repeat_run(&mut self, next: Option<AdminItem>) -> BatchNext {
+        let run = std::mem::take(&mut self.run).into_iter();
+        let events = (run.chain(next).map(AdminItem::batch_event)).chain(self.current.take());
+        for event in events.collect::<Vec<_>>().into_iter().rev() {
+            self.events.push_front(event);
+        }
+        self.advance()
     }
 
     /// Moves to the next event, or to the end of the batch.
@@ -415,7 +468,15 @@ impl ApplyBatchOperation {
     }
 
     fn check_call(&self, item: &AdminItem) -> IoCall {
-        plan_call(ValidateAdminPlan {
+        plan_call(self.check_plan(item, self.snapshot.clone()))
+    }
+
+    fn check_plan(
+        &self,
+        item: &AdminItem,
+        cache: Option<Arc<ConfigSnapshot>>,
+    ) -> ValidateAdminPlan {
+        ValidateAdminPlan {
             topic_id: self.topic_id,
             actor_id: item.identity.actor,
             target: item.target.clone(),
@@ -423,8 +484,8 @@ impl ApplyBatchOperation {
             realm_id: self.realm_id,
             placement: item.placement,
             signature: item.signature,
-            cache: self.snapshot.clone(),
-        })
+            cache,
+        }
     }
 
     fn checked(&mut self, result: IoResult) -> Result<AdminEventValidation, ApplyError> {
@@ -458,39 +519,32 @@ impl ApplyBatchOperation {
         if matches!(item.target, DocumentTarget::RealmConfig { .. })
             && coalescible_config_op(&item.event.op)
         {
-            return match &mut self.run {
-                Some((target, events)) if *target == item.target => {
-                    events.push(item.event.clone());
-                    self.run_identity = Some(item.identity);
-                    self.finish_admin(&item);
-                    self.advance()
-                }
-                _ => match self.flush(Wait::FlushedForRun(Box::new(item.clone()))) {
-                    Some(next) => next,
-                    None => self.start_run(item),
-                },
-            };
+            if self
+                .run
+                .first()
+                .is_none_or(|first| first.target == item.target)
+            {
+                return self.join_run(item);
+            }
+            let flushed = self.flush(Wait::FlushedForRun(Box::new(item)));
+            return flushed.unwrap_or_else(|| Err(IoError::Unfinished.into()));
         }
-        if matches!(item.event.target, AdminDocumentTarget::Distribution { .. }) {
-            let plan = DistributionPlan {
-                target: item.target.clone(),
-                event: item.event.clone(),
-            };
-            let call = self.apply_call(plan, item.identity);
-            return self.call(Wait::Distributed(Box::new(item)), call);
-        }
-        let plan = AdminOperationPlan {
-            target: item.target.clone(),
-            event: item.event.clone(),
+        let (target, event) = (item.target.clone(), item.event.clone());
+        let items = std::slice::from_ref(&item);
+        let distributed = matches!(event.target, AdminDocumentTarget::Distribution { .. });
+        let call = match distributed {
+            true => self.install_call(DistributionPlan { target, event }, items),
+            false => self.install_call(AdminOperationPlan { target, event }, items),
         };
-        let call = self.apply_call(plan, item.identity);
-        self.call(Wait::AdminApplied(Box::new(item)), call)
+        let call = call.ok_or(IoError::Unfinished)?;
+        match distributed {
+            true => self.call(Wait::Distributed(Box::new(item)), call),
+            false => self.call(Wait::AdminApplied(Box::new(item)), call),
+        }
     }
 
-    fn start_run(&mut self, item: AdminItem) -> BatchNext {
-        self.run = Some((item.target.clone(), vec![item.event.clone()]));
-        self.run_identity = Some(item.identity);
-        self.finish_admin(&item);
+    fn join_run(&mut self, item: AdminItem) -> BatchNext {
+        self.run.push(item);
         self.advance()
     }
 
@@ -612,7 +666,8 @@ impl ApplyBatchOperation {
                     target: item.target.clone(),
                     event: item.event.clone(),
                 };
-                let call = self.apply_call(plan, item.identity);
+                let call = self.install_call(plan, std::slice::from_ref(&item));
+                let call = call.ok_or(IoError::Unfinished)?;
                 self.call(Wait::RetryApplied(Box::new(item)), call)
             }
             AdminEventValidation::Rejected(reason) => {
@@ -660,17 +715,23 @@ struct AdminItem {
 }
 
 impl AdminItem {
-    fn rejection(self, reason: impl Into<String>) -> SyncRejection {
-        SyncRejection::new(
-            self.identity,
-            DocumentEvent::AdminOperation {
+    /// The event this item came from, which passed the screen before.
+    fn batch_event(self) -> BatchEvent {
+        BatchEvent {
+            actor: self.identity.actor,
+            actor_seq: self.identity.actor_seq,
+            publisher_allowed: true,
+            event: DocumentEvent::AdminOperation {
                 target: self.target,
                 event: Box::new(self.event),
                 placement: self.placement,
                 origin_signature: self.signature,
             },
-            reason.into(),
-        )
+        }
+    }
+
+    fn rejection(self, reason: impl Into<String>) -> SyncRejection {
+        SyncRejection::new(self.identity, self.batch_event().event, reason.into())
     }
 }
 

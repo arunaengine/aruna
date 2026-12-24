@@ -109,6 +109,8 @@ pub struct ManagementCall {
     pub headers: Vec<RawHeader>,
     pub body: Bytes,
     pub targets: Vec<String>,
+    /// How many management peers the realm names, also those that are no target.
+    pub named: usize,
 }
 
 impl std::fmt::Debug for ManagementCall {
@@ -214,9 +216,17 @@ impl ManagementRelayOperation {
     }
 
     fn try_next(&mut self) -> RelayTurn {
-        let targets = self.call.targets.iter().take(RELAY_TARGET_LIMIT);
+        // One node holds the row of a session, so only an answer of every node says it is gone.
+        let ends_session = self.call.route == "/access/sessions/{session_id}";
+        let limit = match ends_session {
+            true => usize::MAX,
+            false => RELAY_TARGET_LIMIT,
+        };
+        let targets = self.call.targets.iter().take(limit);
         let Some(target) = targets.clone().nth(self.tried).cloned() else {
-            if let Some(body) = self.kept.take() {
+            let unasked = self.call.targets.len() < self.call.named;
+            let unsure = ends_session && (unasked || self.marks.iter().any(|mark| mark.failed));
+            if let Some(body) = self.kept.take().filter(|_| !unsure) {
                 return self.read(body);
             }
             warn!(
@@ -460,13 +470,14 @@ fn no_redirect_route(route: &str) -> bool {
     route == "/access/users/register"
 }
 
-/// Whether a node-local enrollment miss may be tried on the next target.
+/// Whether a node-local miss of an enrollment or a session may be tried on the next target.
 fn may_try_response(route: &str, status: u16) -> bool {
     matches!(
         (route, status),
         (
             "/access/onboarding/secrets/{id}"
                 | "/access/onboarding/secrets/{id}/status"
+                | "/access/sessions/{session_id}"
                 | "/access/users/me/devices/{id}",
             404
         ) | ("/access/onboarding/bootstrap", 401)

@@ -3,14 +3,18 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::shares::store::{GetShareOperation, save_rows};
 use aruna_core::auth::{user_cutoff_expiry, user_cutoff_hash};
 use aruna_core::calls::ChildOutcome;
 use aruna_core::credential_encryption::EncryptedS3Secret;
+use aruna_core::effects::StorageEffect;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::TokenRevocation;
 use aruna_core::structs::storage::blob::never_expiry;
+use aruna_core::structs::storage::share::{ShareLink, ShareMode, ShareTarget};
 use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
+use aruna_runner::driver::drive;
 
 const CUTOFF: u64 = 1_000_000;
 
@@ -109,11 +113,13 @@ fn deletes_cut_off() {
         panic!("expected the next page, got {next:?}");
     };
     assert_eq!(after, Some(last));
-    let empty = IoResult::Page {
+    let empty = || IoResult::Page {
         rows: Vec::new(),
         next: None,
     };
-    assert_eq!(operation.next(empty), Ok(Next::Done(1)));
+    let next = operation.next(empty());
+    assert!(matches!(next, Ok(Next::Call(IoCall::Page { .. }))));
+    assert_eq!(operation.next(empty()), Ok(Next::Done(1)));
 }
 
 #[test]
@@ -140,4 +146,67 @@ fn missing_config_finishes() {
         operation.next(wrong),
         Err(CutoffSweepError::Io(IoError::Unexpected { .. }))
     ));
+}
+
+/// A never-expiring share link `owner` made at unix second `created_at`.
+fn share_link(owner: UserId, created_at: u64, serial: u8) -> ShareLink {
+    ShareLink {
+        id: Ulid::from_bytes([serial; 16]),
+        group_id: Ulid::from_bytes([9; 16]),
+        target: ShareTarget::Bucket {
+            bucket: "data".into(),
+        },
+        mode: ShareMode::Read,
+        created_by: owner,
+        created_at,
+        label: String::new(),
+        expires_at: None,
+        password: None,
+        secret: [5; 32],
+        signing_key: [6; 32],
+        revoked_at: None,
+    }
+}
+
+// A cutoff leaves the revocation set one day, so the sweep must end the links themselves.
+#[tokio::test]
+async fn closes_cut_links() {
+    let context = aruna_runner::testing::memory_context();
+    let actor = Actor {
+        node_id: node(1),
+        user_id: user(2),
+        realm_id: realm(),
+    };
+    let target = DocumentTarget::RealmConfig { realm_id: realm() };
+    let config = cutoffs(user(2)).to_bytes(&actor).unwrap();
+    let mut writes = vec![(
+        target.storage_keyspace(),
+        target.storage_key(),
+        config.into(),
+    )];
+    let links = [
+        share_link(user(2), CUTOFF - 10, 1),
+        share_link(user(2), CUTOFF, 2),
+        share_link(user(4), CUTOFF - 10, 3),
+    ];
+    for link in &links {
+        writes.extend(save_rows(link).unwrap());
+    }
+    // A link in an older form cannot be read and must not keep the others open.
+    let older = (vec![0u8; 16].into(), b"older form".to_vec().into());
+    writes.push((SHARE_LINK_KEYSPACE, older.0, older.1));
+    let effect = StorageEffect::BatchWrite {
+        writes,
+        txn_id: None,
+    };
+    context.storage_handle.send_storage_effect(effect).await;
+
+    drive(sweep(CUTOFF + 60), &context).await.unwrap();
+
+    let mut ended = Vec::new();
+    for link in links {
+        let read = drive(GetShareOperation::new(link.id), &context).await;
+        ended.push(read.unwrap().unwrap().revoked_at);
+    }
+    assert_eq!(ended, [Some(CUTOFF + 60), None, None]);
 }
