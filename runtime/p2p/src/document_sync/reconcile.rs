@@ -81,16 +81,10 @@ impl DocumentSyncService {
                             DocumentBatch::TYPE_ID
                         )));
                     }
-                    let history_cutoff = if verified_topics.contains(&topic_id) {
-                        Some(
-                            self.node
-                                .storage()
-                                .actor_clock(&topic_id)
-                                .map_err(|error| NetError::Bootstrap(error.to_string()))?,
-                        )
-                    } else {
-                        None
-                    };
+                    let verified = verified_topics.contains(&topic_id);
+                    let history_cutoff = verified
+                        .then(|| self.history_cutoff(topic_id))
+                        .transpose()?;
                     policies.push((
                         topic_id,
                         ShardPublisherPolicy {
@@ -331,6 +325,47 @@ impl DocumentSyncService {
 }
 
 impl DocumentSyncService {
+    /// The clock up to which a topic's history counts from any author. For an author outside the set
+    /// installed before, it stays where that set had it: what came since waits or was refused.
+    fn history_cutoff(&self, topic_id: ::irokle::TopicId) -> Result<::irokle::ActorClock> {
+        let clock = (self.node.storage().actor_clock(&topic_id))
+            .map_err(|error| NetError::Bootstrap(error.to_string()))?;
+        let policies = self.shard_publishers.read();
+        let Some(ShardPublisherPolicy {
+            current,
+            history_cutoff: Some(before),
+        }) = policies.get(&topic_id)
+        else {
+            return Ok(clock);
+        };
+        let mut cutoff = ::irokle::ActorClock::default();
+        for (actor_id, actor_seq) in clock.iter() {
+            let mut holders = current.iter();
+            let kept = match holders.any(|peer| actor_id.belongs_to(topic_id, *peer)) {
+                true => *actor_seq,
+                false => before.get(actor_id).min(*actor_seq),
+            };
+            cutoff.observe(*actor_id, kept);
+        }
+        Ok(cutoff)
+    }
+
+    /// The holder set of a shard topic with the topic's members. A member that the set does not name
+    /// may have learned first that it holds the shard, so its documents wait for the next set instead
+    /// of being refused for good.
+    fn holder_view(
+        &self,
+        topic_id: ::irokle::TopicId,
+    ) -> Result<Option<(ShardPublisherPolicy, BTreeSet<PeerId>)>> {
+        let Some(policy) = self.shard_publishers.read().get(&topic_id).cloned() else {
+            return Ok(None);
+        };
+        let state = (self.node.storage().topic_state(&topic_id))
+            .map_err(|error| NetError::Bootstrap(error.to_string()))?;
+        let members = state.map(|state| state.members).unwrap_or_default();
+        Ok(Some((policy, members)))
+    }
+
     /// Returns one bounded causal batch above a component-wise cursor. It holds whole signed events
     /// only, so a cursor never stands between two documents of one.
     pub(in crate::document_sync) fn document_event_batch(
@@ -343,6 +378,8 @@ impl DocumentSyncService {
         let topic_clock = storage
             .actor_clock(&topic_id)
             .map_err(|error| NetError::Bootstrap(error.to_string()))?;
+        let holders = self.holder_view(topic_id)?;
+        let mut held_back = false;
         let mut working_cursor = cursor.clone();
         let mut queued = BTreeSet::new();
         for (actor_id, actor_tip) in topic_clock.iter() {
@@ -443,7 +480,24 @@ impl DocumentSyncService {
                     "document sync operation exceeds replay frame limit".into(),
                 ));
             }
+            let mut identity = SyncQuarantineIdentity {
+                topic: topic_id,
+                actor: actor_id,
+                actor_seq,
+                position: 0,
+            };
             let envelope = match &op.signed.body.payload {
+                // Only documents wait: what the holders publish may build on a change of members.
+                TopicPayload::Event(_)
+                    if holders.as_ref().is_some_and(|(policy, members)| {
+                        let mut members = members.iter();
+                        !policy.allows(&identity)
+                            && members.any(|peer| actor_id.belongs_to(topic_id, *peer))
+                    }) =>
+                {
+                    held_back = true;
+                    continue;
+                }
                 TopicPayload::Event(envelope) => Some((envelope, DocumentBatch::read(envelope))),
                 TopicPayload::Genesis(_) | TopicPayload::Control(_) => None,
             };
@@ -457,12 +511,6 @@ impl DocumentSyncService {
             {
                 break;
             }
-            let mut identity = SyncQuarantineIdentity {
-                topic: topic_id,
-                actor: actor_id,
-                actor_seq,
-                position: 0,
-            };
             // An undecodable payload is permanent: it becomes raw evidence and the cursor advances
             // instead of replaying forever. The other documents of its event apply.
             let undecodable = |identity, (type_id, payload): (&str, &[u8]), error: String| {
@@ -517,7 +565,7 @@ impl DocumentSyncService {
         }
 
         if processed == 0 {
-            if !cursor.dominates(&topic_clock) {
+            if !held_back && !cursor.dominates(&topic_clock) {
                 return Err(NetError::Bootstrap(
                     "document sync causal replay made no progress".into(),
                 ));

@@ -738,6 +738,17 @@ async fn revision_survives_batching() {
     assert_eq!(revisions, [newest; 2]);
 }
 
+/// [`packed_node`] after a restore, which gave it a new series.
+async fn restored_node(seed: u8, peers: &[NodeId]) -> (DocumentSyncService, StorageHandle) {
+    let (_, storage) = test_storage();
+    // As the doctor writes it, since a store in memory keeps other rows beside its database.
+    let (key_space, key) = aruna_core::node::state::author_series_row();
+    let database = StoragePort::database(&storage).unwrap();
+    let states = database.keyspace(key_space, KeyspaceOptions::default());
+    states.unwrap().insert(&*key, 7_u32.to_be_bytes()).unwrap();
+    packed_on(storage, seed, peers).await
+}
+
 // A node restored from a backup goes on in a new series. Its peer applies the new event, gives back
 // the one that the backup lacks, and both nodes end with both.
 #[tokio::test]
@@ -747,15 +758,7 @@ async fn restored_writer_converges() {
     let (peer, peer_rows) = packed_node(92, &nodes[..1]).await;
     peer.ensure_sync_topics(&[topic], Vec::new()).unwrap();
     let (writer, _) = packed_node(91, &nodes[1..]).await;
-    let (restored, rows) = {
-        let (_, storage) = test_storage();
-        // As the doctor writes it, since a store in memory keeps other rows beside its database.
-        let (key_space, key) = aruna_core::node::state::author_series_row();
-        let database = StoragePort::database(&storage).unwrap();
-        let states = database.keyspace(key_space, KeyspaceOptions::default());
-        states.unwrap().insert(&*key, 7_u32.to_be_bytes()).unwrap();
-        packed_on(storage, 91, &nodes[1..]).await
-    };
+    let (restored, rows) = restored_node(91, &nodes[1..]).await;
     // The backup holds the topic without the event that the writer publishes after it.
     for service in [&writer, &restored] {
         exchange(&peer, service, &[topic], || false);
@@ -800,4 +803,129 @@ async fn restored_writer_converges() {
     for service in [peer, restored] {
         service.shutdown().await;
     }
+}
+
+// A third holder receives a document but loses that history before its first apply.
+#[tokio::test]
+async fn relayed_eviction_applies() {
+    let topic = packed_topic(SHARDS[0]);
+    let nodes = [91, 92, 93].map(node);
+    let first = packed_node(91, &nodes[1..]).await.0;
+    let second = packed_node(92, &[nodes[0], nodes[2]]).await.0;
+    let (relay, storage) = packed_node(93, &nodes[..2]).await;
+    for service in [&first, &second] {
+        service.ensure_sync_topics(&[topic], Vec::new()).unwrap();
+    }
+    let genesis = |service: &DocumentSyncService| service.topic_genesis(topic).unwrap().unwrap();
+    let (winner, loser) = if genesis(&first) < genesis(&second) {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    let mut create = created(SHARDS[0], 1);
+    create.node_id = loser.local_node_id().unwrap();
+    let document = lifecycle_event(&create);
+    let event = loser
+        .publish_documents(vec![publishable(document.clone())], Vec::new())
+        .await;
+    assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+    exchange(loser, &relay, &[topic], || false);
+    assert_eq!(held_events(&relay, topic), vec![document.event_id()]);
+    exchange(winner, &relay, &[topic], || false);
+    let journal = relay.pending_evictions().await.unwrap();
+    assert_eq!(journal.len(), 1);
+    assert_eq!(journal[0].documents.len(), 1);
+    assert_eq!(journal[0].documents[0].event_id, document.event_id());
+    assert!(!journal[0].documents[0].allow_genesis);
+    relay.clear_eviction(journal[0].key).await.unwrap();
+    let event = relay
+        .publish_documents(vec![publishable(document)], Vec::new())
+        .await;
+    assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+    for _ in 0..2 {
+        relay.reconcile_document_topics([topic]).await.unwrap();
+    }
+    let covered = cursor_advanced(&relay, topic).await;
+    let present = row_of(&storage, &logged(&create)).await.is_some();
+    for service in [&first, &second, &relay] {
+        service.shutdown().await;
+    }
+    assert_eq!((covered, present), (true, true));
+}
+
+// Installs the holder set of a topic whose history was compared with the other holders.
+async fn install_set(
+    service: &DocumentSyncService,
+    topic: ::irokle::TopicId,
+    (members, publishers): (&[NodeId], &[NodeId]),
+) {
+    let (none, topics) = (BTreeSet::new(), BTreeSet::from([topic]));
+    let (members, publishers) = (members.to_vec(), publishers.to_vec());
+    let set = service
+        .reconcile_shard_membership(&[topic], members, publishers, &none, &topics)
+        .await;
+    set.expect("the holder set installs");
+}
+
+// A target of a moving shard learns first that it became a holder, and publishes. A node that still
+// has it as a mere member must not refuse its document for good, also not after a restore.
+#[tokio::test]
+async fn early_holder_waits() {
+    for restored in [false, true] {
+        let topic = packed_topic(SHARDS[0]);
+        let nodes = [91, 92].map(node);
+        let early = match restored {
+            true => restored_node(91, &nodes[1..]).await.0,
+            false => packed_node(91, &nodes[1..]).await.0,
+        };
+        let (service, storage) = packed_node(92, &nodes[..1]).await;
+        let peers = vec![nodes[0]];
+        service.ensure_sync_topics(&[topic], peers).unwrap();
+        exchange(&service, &early, &[topic], || false);
+        let create = created(SHARDS[0], 1);
+        let document = publishable(lifecycle_event(&create));
+        let event = early.publish_documents(vec![document], Vec::new()).await;
+        assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+        // The same set installed again must not let the document in as history either.
+        for _ in 0..2 {
+            install_set(&service, topic, (&nodes, &nodes[1..])).await;
+            exchange(&early, &service, &[topic], || false);
+            service.reconcile_document_topics([topic]).await.unwrap();
+            assert!(refused(&storage).await.is_empty(), "refused for good");
+            let present = row_of(&storage, &logged(&create)).await.is_some();
+            assert!(!present, "let in too early");
+        }
+
+        install_set(&service, topic, (&nodes, &nodes)).await;
+        service.reconcile_document_topics([topic]).await.unwrap();
+        let present = row_of(&storage, &logged(&create)).await.is_some();
+        early.shutdown().await;
+        service.shutdown().await;
+        assert!(present, "the document of the new holder is missing");
+    }
+}
+
+// Only the documents of a mere member wait. A peer that it adds counts at once, since what the
+// holders publish afterwards builds on it.
+#[tokio::test]
+async fn member_change_passes() {
+    let topic = packed_topic(SHARDS[0]);
+    let nodes = [91, 92].map(node);
+    let early = packed_node(91, &nodes[1..]).await.0;
+    let service = packed_node(92, &nodes[..1]).await.0;
+    let peers = vec![nodes[0]];
+    service.ensure_sync_topics(&[topic], peers).unwrap();
+    exchange(&service, &early, &[topic], || false);
+    install_set(&service, topic, (&nodes, &nodes[1..])).await;
+    early.allow_topic_peers(&[topic], vec![node(93)]).unwrap();
+    exchange(&early, &service, &[topic], || false);
+    let clock = service.node().storage().actor_clock(&topic).unwrap();
+    let actor = ::irokle::actor_id_for(topic, early.node().peer_id());
+    assert_eq!(clock.get(&actor), 1);
+
+    service.reconcile_document_topics([topic]).await.unwrap();
+    let caught_up = cursor_advanced(&service, topic).await;
+    early.shutdown().await;
+    service.shutdown().await;
+    assert!(caught_up, "a change of members holds the cursor back");
 }
