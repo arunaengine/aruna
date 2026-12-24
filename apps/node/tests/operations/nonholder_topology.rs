@@ -1036,7 +1036,9 @@ async fn bystander_writes_forward() -> TestResult<()> {
         .await?;
     }
     wait_until("delete reaches non-holder", bystander.node_id(), || async {
-        !registry_row_present(bystander, document_id).await
+        let read = DocumentRecordOperation::new(document_id);
+        let record = drive(read, bystander.context.as_ref()).await;
+        record.is_ok_and(|record| record.is_none())
     })
     .await?;
 

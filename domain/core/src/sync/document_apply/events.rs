@@ -1160,6 +1160,7 @@ fn delete_changes(
             group_id,
             document_id,
         } => DeleteRegistryPlan {
+            realm_id,
             group_id: *group_id,
             document_id: *document_id,
             change: *change,

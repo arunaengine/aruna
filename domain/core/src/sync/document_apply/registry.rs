@@ -93,7 +93,7 @@ impl RowPlan for RegistryUpsertPlan {
             let deletes = registry_delete_entries(stale.as_ref().unwrap_or(record));
             return Ok(Planned::changes(accepted, deletes, Vec::new()));
         }
-        if group_fence(rows, record.group_id)? || entry_deleted(rows, &target, record)? {
+        if group_fence(rows, record.group_id)? {
             return Ok(Planned::output(accepted));
         }
         match placement_fence(rows, record)? {
@@ -289,9 +289,10 @@ impl RowPlan for PolicyDocumentPlan {
 }
 
 /// Removes the registry row of a document whose stored delete covers it. Only holders get that
-/// delete, so another node goes by the time of `change` and keeps it against older rows.
+/// delete, so another node goes by the time of `change` and marks the graph as deleted itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeleteRegistryPlan {
+    pub realm_id: RealmId,
     pub group_id: Ulid,
     pub document_id: Ulid,
     pub change: DocumentChange,
@@ -306,22 +307,31 @@ impl RowPlan for DeleteRegistryPlan {
             let deletes = registry_cleanup(rows, self.group_id, self.document_id, &delete)?;
             return Ok(Planned::changes((), deletes, Vec::new()));
         }
+        let current = self.change.current;
         let target = DocumentTarget::MetadataRegistry {
             group_id: self.group_id,
             document_id: self.document_id,
         };
         let deletes = match rows.read(target.storage_keyspace(), target.storage_key())? {
             Some(value) => {
-                let record = postcard::from_bytes(&value).map_err(invalid)?;
-                if !delete_covers(&self.change, &record) {
+                let record: MetadataRegistryRecord =
+                    postcard::from_bytes(&value).map_err(invalid)?;
+                if record.freshness() > (current.generation, current.event_id) {
                     return Ok(Planned::output(()));
                 }
                 registry_delete_entries(&record)
             }
             None => Vec::new(),
         };
-        let revision = sync_revision_entry(&target, &self.change).map_err(invalid)?;
-        Ok(Planned::changes((), deletes, vec![revision]))
+        let mark = GraphLifecycleRecord::deleted(
+            MetadataRegistryRecord::graph_iri_for(self.document_id),
+            self.realm_id,
+            self.group_id,
+            self.document_id,
+            current.generation,
+        );
+        let mark = graph_lifecycle_entry(&mark).map_err(invalid)?;
+        Ok(Planned::changes((), deletes, vec![mark]))
     }
 }
 
@@ -573,23 +583,6 @@ pub fn record_fenced(rows: &mut PlanRows, record: &MetadataRegistryRecord) -> St
         return Ok(!registry_live(rows, record.group_id, record.document_id, &delete)?.0);
     }
     Ok(graph_record(rows, &record.graph_iri)?.is_some_and(|record| record.is_deleted()))
-}
-
-/// Whether a kept delete of this registry entry covers `record`.
-fn entry_deleted(
-    rows: &mut PlanRows,
-    target: &DocumentTarget,
-    record: &MetadataRegistryRecord,
-) -> Step<bool> {
-    let Some(value) = rows.read(SYNC_REVISION_KEYSPACE, sync_revision_key(target))? else {
-        return Ok(false);
-    };
-    let delete: DocumentChange = postcard::from_bytes(&value).map_err(invalid)?;
-    Ok(delete_covers(&delete, record))
-}
-
-fn delete_covers(delete: &DocumentChange, record: &MetadataRegistryRecord) -> bool {
-    record.freshness() <= (delete.current.generation, delete.current.event_id)
 }
 
 fn registry_cleanup(

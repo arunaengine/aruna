@@ -925,7 +925,7 @@ async fn stale_delete_preserves() {
     );
     write_document_lifecycle(&storage, &stale_delete).await;
 
-    delete_registry_record(&storage, group_id, &stale_delete)
+    delete_registry_record(&storage, &stale_delete)
         .await
         .expect("stale registry delete is fenced");
 
@@ -1172,7 +1172,7 @@ async fn older_delete_skips() {
 
     let (event_id, after_id) = (Ulid::from_parts(33, 1), Ulid::from_parts(31, 1));
     let older = metadata_delete_lifecycle(group_id, document_id, 99, event_id, after_id);
-    delete_registry_record(&storage, group_id, &older)
+    delete_registry_record(&storage, &older)
         .await
         .expect("a delete older than the entry is skipped");
 

@@ -527,6 +527,7 @@ fn lifecycle_refuses_mismatch() {
 #[test]
 fn removes_deleted_registry() {
     let plan = DeleteRegistryPlan {
+        realm_id: realm(),
         group_id: group_id(),
         document_id: document_id(),
         change: change(DocumentChangeKind::Delete, placed()),
@@ -541,12 +542,13 @@ fn removes_deleted_registry() {
 
 // A node that does not store the document gets only the delete of its registry entry.
 #[test]
-fn kept_delete_fences() {
+fn delete_marks_graph() {
     let record = registry_record(placed());
     let delete = |generation| {
         let mut change = change(DocumentChangeKind::Delete, placed());
         change.current.generation = generation;
         DeleteRegistryPlan {
+            realm_id: realm(),
             group_id: group_id(),
             document_id: document_id(),
             change,
@@ -561,19 +563,17 @@ fn kept_delete_fences() {
     assert_eq!(ran.deletes, registry_delete_entries(&record));
     assert_eq!(ran.writes.len(), 1);
 
+    // No entry comes back, also not after another delete that is older.
     let deleted = with_row(nothing(), ran.writes.remove(0));
-    let upsert = |updated_at_ms| RegistryUpsertPlan {
-        record: MetadataRegistryRecord {
-            updated_at_ms,
-            ..record.clone()
-        },
+    let mut again = run(delete(record.updated_at_ms - 1), &deleted);
+    let deleted = with_row(deleted, again.writes.remove(0));
+    let late = RegistryUpsertPlan {
+        record,
         primary_bytes: vec![1],
     };
-    let late = run(upsert(record.updated_at_ms), &deleted);
-    assert!(late.unchanged());
+    let late = run(late, &deleted);
+    assert!(late.writes.is_empty());
     assert_eq!(late.output(), PlacementOutcome::Accepted(()));
-    let newer = run(upsert(record.updated_at_ms + 2), &deleted);
-    assert_eq!(newer.output(), config_missing());
 }
 
 #[test]
