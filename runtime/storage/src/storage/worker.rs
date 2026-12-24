@@ -246,6 +246,10 @@ impl FjallStorage {
         let Some(txn_id) = effect_txn_id(effect) else {
             return;
         };
+        // An abort overtakes the bulk lane, and nobody would end what opens after it.
+        if !self.is_live(txn_id) {
+            return;
+        }
         let mut outcome = match (calls.attached, calls.start) {
             (Some(attached), _) => {
                 self.adopt_transaction(txn_id, attached);
@@ -265,6 +269,13 @@ impl FjallStorage {
         if let Err(error) = outcome {
             self.failed_txns.entry(txn_id).or_insert(error);
         }
+    }
+
+    /// Whether the transaction has not ended yet for its caller.
+    fn is_live(&self, txn_id: Ulid) -> bool {
+        let pending = self.transaction_cleanup.lock();
+        let ended = |kind| matches!(kind, CleanupKind::Aborted | CleanupKind::Committed(_));
+        (pending.get(&txn_id)).is_some_and(|entry| !ended(entry.kind))
     }
 
     /// The failure that answers `effect` in place of its own result.

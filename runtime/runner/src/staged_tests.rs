@@ -8,7 +8,7 @@ use std::path::Path;
 use std::pin::pin;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -31,6 +31,7 @@ use craqle::commonstorage::{self, DatabaseKind, Durability, ErrorKind, Failure};
 use irokle::{BoundEvent, DatabaseStorage, EventEnvelope, Irokle, Storage, actor_id_for};
 use serde::{Deserialize, Serialize};
 use tempfile::{TempDir, tempdir};
+use tokio::sync::oneshot;
 
 use crate::driver::{DriverContext, drive, drive_retry};
 use crate::explore::{Scenario, assert_sound};
@@ -385,6 +386,67 @@ async fn gone_callers_free() {
         }
         assert!(gone > 0, "no caller left");
         assert_free(&context, 0).await;
+    })
+    .await;
+}
+
+/// Tells that the storage thread reached the end of its commit, and holds the thread there.
+struct Gate(oneshot::Sender<()>, mpsc::Receiver<()>);
+
+impl CommitPart for Gate {
+    fn durability(&self) -> Durability {
+        Durability::Buffer
+    }
+
+    fn publish(self: Box<Self>) {
+        let Self(reached, open) = *self;
+        let _ = reached.send(());
+        let _ = open.recv();
+    }
+
+    fn refuse(self: Box<Self>, _error: &commonstorage::Error) {}
+}
+
+// The abort of a caller that left overtakes its read on the bulk lane, which brings the start of
+// the transaction. The graph and the place among the staged transactions are free all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overtaken_starts_free() {
+    every_node(async |_dir, context| {
+        let storage = &context.storage_handle;
+        // As many as may be staged at once.
+        for graph in 0..24 {
+            let (reached, at_gate) = oneshot::channel();
+            let (open, gate) = mpsc::channel();
+            let txn = storage.database().expect("a database").transaction();
+            let gate = Box::new(Gate(reached, gate));
+            let owner = StoragePort::attach(storage, txn.expect("a transaction"), gate);
+            let mut owner = owner.expect("attached");
+            let txn_id = owner.id().expect("it is open");
+            let commit = StorageEffect::CommitTransaction { txn_id };
+            let other = storage.clone();
+            let commit = tokio::spawn(async move { other.send_storage_effect(commit).await });
+            at_gate.await.expect("the commit ends");
+            owner.finish();
+
+            let bulk = context.bulk();
+            let run = drive(StoreNames::new(&[(graph, Some("late"))]), &bulk);
+            let queued = async {
+                while storage.in_flight() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                ended = run => panic!("the run waits for its read: {ended:?}"),
+                () = queued => {}
+            }
+            open.send(()).expect("the storage thread waits");
+            commit.await.expect("the commit is answered");
+        }
+        while storage.in_flight() > 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_free(&context, 0).await;
+        assert_free(&context, 24).await;
     })
     .await;
 }

@@ -565,6 +565,34 @@ async fn late_commits_whole() {
     .await;
 }
 
+// An abort overtakes a bulk read that brings the start of its transaction. The transaction does
+// not open after its end, or its part would keep what it holds for good.
+#[tokio::test(start_paused = true)]
+async fn late_start_ends() {
+    every_kind(async |kind| {
+        for (name, times_out) in [("timeout", true), ("dropped", false)] {
+            let mut node = Node::open(kind);
+            let owner = node.attach(name, &[]);
+            let mut read = Box::pin(send_read(node.handle.bulk(), owner.id()));
+            poll_queued(&mut read).await;
+            match times_out {
+                true => assert_eq!(failed(read.await), StorageError::Timeout),
+                false => drop(read),
+            }
+            drop(owner);
+            node.serve();
+            let mut late = node.receivers.bulk.try_recv().unwrap();
+            node.storage.admit(&mut late);
+            let slow = &mut SlowQueueAggregator::default();
+            node.storage.process_single(late, slow);
+            assert_eq!(node.taken(), [format!("{name} ended")]);
+            assert!(node.storage.txns.is_empty() && !node.holds(name));
+            assert_eq!(node.handle.pending_transactions(), 0);
+        }
+    })
+    .await;
+}
+
 async fn send_read(handle: StorageHandle, txn_id: Option<Ulid>) -> Event {
     let read = StorageEffect::Read {
         key_space: SPACE,
