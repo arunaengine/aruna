@@ -21,6 +21,9 @@ use crate::export::export_bucket;
 use crate::info::print_info;
 use crate::iroh_check::print_iroh_check;
 use crate::merge::{MergeRequest, merge_databases};
+use crate::migrate::check::{CheckRequest, check_node};
+use crate::migrate::compare::compare_nodes;
+use crate::migrate::{MigrateRequest, migrate_node};
 use crate::portal::update_portal;
 use crate::raw_export::{RawExport, export_raw};
 use crate::reclaim::{print_status as reclaim_status, seed_backend};
@@ -43,6 +46,7 @@ mod export;
 mod info;
 mod iroh_check;
 mod merge;
+mod migrate;
 mod portal;
 mod raw_export;
 mod reclaim;
@@ -218,6 +222,33 @@ async fn run_command() -> Result<(), CliError> {
             })
             .await?
         }
+        Commands::Migrate {
+            from,
+            to,
+            craqle_path,
+            sync_path,
+            dry_run,
+        } => {
+            migrate_node(MigrateRequest {
+                from,
+                to,
+                craqle_path,
+                sync_path,
+                dry_run,
+            })
+            .await?
+        }
+        Commands::Check {
+            database_path,
+            output,
+        } => {
+            check_node(CheckRequest {
+                database_path,
+                output,
+            })
+            .await?
+        }
+        Commands::Compare { files } => compare_nodes(files).await?,
         Commands::Iroh { command } => match command {
             IrohCommands::Check {
                 info_url,

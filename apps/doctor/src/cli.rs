@@ -167,6 +167,42 @@ pub enum Commands {
         #[arg(long)]
         sync_path: Option<PathBuf>,
     },
+    /// Bring a stopped node of release 3.0.0-alpha.159 into a new folder in the form of this
+    /// release. Run `migrate` of the image built from a7e94a903a on the old folder first. Compares
+    /// every row before the new folder appears, and never writes to the old one.
+    Migrate {
+        /// Folder of the stopped node (`DATABASE_DIR`, formerly `STORAGE_PATH`).
+        #[arg(long)]
+        from: PathBuf,
+        /// New folder of the node; it must not exist, but its parent must.
+        #[arg(long, required_unless_present = "dry_run")]
+        to: Option<PathBuf>,
+        /// Metadata folder (`CRAQLE_STORAGE_PATH`); defaults to `<from>/craqle`.
+        #[arg(long)]
+        craqle_path: Option<PathBuf>,
+        /// Document sync database (`DOCUMENT_SYNC_STORAGE_PATH`); defaults to
+        /// `<from>/document-sync`.
+        #[arg(long)]
+        sync_path: Option<PathBuf>,
+        /// Read everything, write nothing and name each row that cannot be migrated.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Read a migrated node completely, before its first start, and write what it holds into a file
+    /// for `compare`. Refuses anything it does not know.
+    Check {
+        /// Folder of the stopped node (`DATABASE_DIR`).
+        #[arg(long)]
+        database_path: PathBuf,
+        /// New file for the result; without it the result is printed.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Compare the files that `check` wrote on the nodes of one realm.
+    Compare {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     Iroh {
         #[command(subcommand)]
         command: IrohCommands,
