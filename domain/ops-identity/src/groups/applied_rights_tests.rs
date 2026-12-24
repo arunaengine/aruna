@@ -9,6 +9,7 @@ use std::sync::Arc;
 use aruna_core::admin_documents::{
     AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
 };
+use aruna_core::auth::bearer_token_hash;
 use aruna_core::document::{
     BatchEvent, DocumentEvent, DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget,
 };
@@ -31,6 +32,7 @@ use aruna_storage::storage::memory::MemoryStorage;
 use byteview::ByteView;
 use ulid::Ulid;
 
+use crate::auth::revoke_token::{RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenOperation};
 use crate::document_repository::GetConfigOperation;
 use crate::groups::add_member::{AddUserInput, AddUserOperation};
 use crate::groups::add_role::{AddRoleConfig, AddRoleOperation};
@@ -461,6 +463,32 @@ async fn left_node_counts() {
             assert!(counted(&context, &records).await, "{name} at call {at}");
         }
     }
+}
+
+// A revocation that expired before it was sent has a number like every change, and what comes after
+// it names that number. So it still goes out, or the later changes would wait for ever.
+#[tokio::test]
+async fn expired_revocation_sent() {
+    let (base, _, second, ..) = two_nodes().await;
+    let remote = copy_of(&base).await;
+    for (token, now) in [("stale", 1_000), ("fresh", 3_000)] {
+        let revoke = RevokeTokenOperation::new(RevokeTokenConfig {
+            actor: second.clone(),
+            token_hash: bearer_token_hash(token),
+            expires_at: now + 1_000,
+            token_owner: second.user_id,
+            admission: RevokeTokenAdmission::SelfService,
+            now,
+        });
+        drive(revoke, &remote).await.unwrap();
+    }
+    let records = sent(&base, &remote);
+    let context = copy_of(&base).await;
+    receive(&context, batch(second.realm_id, &records, 2)).await;
+    let realm_id = second.realm_id;
+    let target = AdminDocumentTarget::RealmConfig { realm_id };
+    let made = state_of(&remote, &target).await.clock;
+    assert!(state_of(&context, &target).await.clock.covers(&made));
 }
 
 // A change of a node that already knew of its removal counts nowhere, not even where the removal

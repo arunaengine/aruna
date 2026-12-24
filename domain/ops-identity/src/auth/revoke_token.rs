@@ -504,25 +504,20 @@ impl Revocation {
                 ]);
                 continue;
             };
-            let Some((token_hash, expires_at, token_owner)) = self.pending_revocation(&record)
-            else {
-                pending_deletes.extend([
-                    (SYNC_OUTBOX_KEYSPACE, outbox_key),
-                    (OUTBOX_INDEX_KEYSPACE, index_key),
-                ]);
+            let pending = self.pending_revocation(&record);
+            let now = self.config.now;
+            let pending =
+                pending.filter(|(_, expires_at, _)| revocation_retained(*expires_at, now));
+            // An expired one counts for no capacity, but it is still sent: later changes of the
+            // config name its number, and other nodes would wait for it for ever.
+            let Some((token_hash, _, token_owner)) = pending else {
+                pending_deletes.push((OUTBOX_INDEX_KEYSPACE, index_key));
                 continue;
             };
-            if !revocation_retained(expires_at, self.config.now) {
-                pending_deletes.extend([
-                    (SYNC_OUTBOX_KEYSPACE, outbox_key),
-                    (OUTBOX_INDEX_KEYSPACE, index_key),
-                ]);
-            } else {
-                pending_live
-                    .entry(token_hash)
-                    .or_default()
-                    .insert(token_owner);
-            }
+            pending_live
+                .entry(token_hash)
+                .or_default()
+                .insert(token_owner);
         }
         self.pending_deletes = pending_deletes;
         self.pending_live = pending_live;
