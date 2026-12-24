@@ -22,18 +22,29 @@ use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
 /// The nodes of a packed realm after their export; the first one decides.
 fn packed_realm(numbers: [u8; 3]) -> ([(OldFolder, PathBuf); 3], DecideRequest) {
     let nodes = numbers.map(exported);
-    let request = DecideRequest {
+    let request = request_of(&nodes);
+    (nodes, request)
+}
+
+fn request_of(nodes: &[(OldFolder, PathBuf); 3]) -> DecideRequest {
+    DecideRequest {
         database_path: nodes[0].0.to.clone(),
         files: nodes.iter().map(|(_, file)| file.clone()).collect(),
         output: nodes[0].0.to.with_file_name("cut"),
         confirm: None,
-    };
-    (nodes, request)
+    }
 }
 
 /// The nodes of a packed realm and the file with what they decided.
 pub(in crate::migrate) fn decided(numbers: [u8; 3]) -> ([(OldFolder, PathBuf); 3], PathBuf) {
-    let (nodes, mut request) = packed_realm(numbers);
+    decided_by(numbers.map(exported))
+}
+
+/// These nodes after their export and the file with what they decided.
+pub(in crate::migrate) fn decided_by(
+    nodes: [(OldFolder, PathBuf); 3],
+) -> ([(OldFolder, PathBuf); 3], PathBuf) {
+    let mut request = request_of(&nodes);
     request.confirm = Some(code_of(&decide(&request).unwrap_err()));
     decide(&request).unwrap();
     (nodes, request.output)

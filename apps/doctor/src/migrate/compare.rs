@@ -6,12 +6,13 @@
 use super::check::{CHANGED_KEYSPACE, NO_DEFINITION, NO_FILE, NO_FOLDER, OPEN_CHANGES, row_hash};
 use crate::error::CliError;
 use crate::merge::refused;
+use aruna_core::id::NodeId;
 use aruna_core::placement::cover::ShardSet;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use commonstorage::backup::BackupError;
 use serde::{Deserialize, Serialize, Serializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Lines, Write};
@@ -420,16 +421,30 @@ impl Comparison {
         (self.nodes.iter()).position(|old| is_old(old) && old.line.node == new.node)
     }
 
-    /// The shards whose holders differ, which only the files of several nodes tell.
+    /// The shards whose holders differ, which only the files of all nodes together tell. Files from
+    /// before the migration and from after it are not compared with each other.
     pub(super) fn open_shards(&self) -> Result<OpenShards, BackupError> {
-        let has_nodes = |form| self.of_form(form).len() > 1;
-        if !has_nodes(Form::Old) && !has_nodes(Form::New) {
-            return Err(refused(
-                "the shards need the files of several nodes".to_string(),
-            ));
+        let realm = self.nodes.iter().flat_map(|node| &node.line.realm_nodes);
+        let realm: BTreeSet<_> = realm.cloned().collect();
+        let missing = [Form::Old, Form::New].map(|form| {
+            let mut missing = realm.clone();
+            for node in self.of_form(form) {
+                missing.remove(&self.nodes[node].line.node);
+            }
+            missing
+        });
+        let missing = missing.iter().min_by_key(|missing| missing.len());
+        if let Some(missing) = missing.filter(|missing| !missing.is_empty()) {
+            let missing: Vec<_> = missing.iter().map(|id| short(id)).collect();
+            return Err(refused(format!(
+                "no list of shards was written, since it needs the files of all nodes of the realm. \
+                 Missing: {}",
+                missing.join(", ")
+            )));
         }
         Ok(OpenShards {
             realm: self.nodes[0].line.realm.clone(),
+            nodes: realm.into_iter().collect(),
             shards: self.open.clone(),
         })
     }
@@ -809,12 +824,14 @@ fn write_sum<S: Serializer>(sum: &u128, serializer: S) -> Result<S::Ok, S::Error
 }
 
 /// The shards whose holders lack documents of each other or are not the same by each node, so that
-/// every holder announces all it has. A JSON file: `{"realm": "<id>", "shards": {"<strategy id>":
-/// [3, 17]}}`.
+/// every holder announces all it has. A JSON file: `{"realm": "<id>", "nodes": ["<id>"], "shards":
+/// {"<strategy id>": [3, 17]}}`.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OpenShards {
     pub(super) realm: String,
+    /// The nodes whose files were compared. That a file was older than its node nobody notices.
+    pub(super) nodes: Vec<String>,
     /// Empty if somebody compared and nothing differs.
     pub(super) shards: ShardSet,
 }
@@ -828,8 +845,12 @@ impl OpenShards {
     }
 }
 
-/// Reads the file that [`OpenShards::write`] made for `realm`, and refuses that of another one.
-pub(super) fn read_shards(path: &Path, realm: &RealmId) -> Result<OpenShards, BackupError> {
+/// Reads the file that [`OpenShards::write`] made for `realm` with the file of `node`, and refuses
+/// any other one.
+pub(super) fn read_shards(
+    path: &Path,
+    (realm, node): (&RealmId, &NodeId),
+) -> Result<OpenShards, BackupError> {
     let open: OpenShards = serde_json::from_reader(BufReader::new(File::open(path)?))
         .map_err(|error| refused(format!("{} names no shards: {error}", path.display())))?;
     if open.realm != realm.to_string() {
@@ -837,6 +858,12 @@ pub(super) fn read_shards(path: &Path, realm: &RealmId) -> Result<OpenShards, Ba
             "{} names the shards of realm {}, and this node is in realm {realm}",
             path.display(),
             open.realm
+        )));
+    }
+    if !open.nodes.contains(&node.to_string()) {
+        return Err(refused(format!(
+            "{} was made without the file of this node, {node}",
+            path.display()
         )));
     }
     Ok(open)
@@ -964,6 +991,13 @@ mod tests {
         assert!(two.notes[0].ends_with("are not here: c"), "{:?}", two.notes);
         // The third node may have the document of its shard.
         assert!(!two.differences.iter().any(|text| text.contains("away")));
+        let error = two.open_shards().unwrap_err().to_string();
+        assert!(error.ends_with("Missing: c"), "{error}");
+        // The file of the third node is there, but from after its migration.
+        let late = folder.write("late", &[node("c", Form::New), Line::End]);
+        let mixed = Comparison::read(&[files[0].clone(), files[1].clone(), late]).unwrap();
+        let error = mixed.open_shards().unwrap_err().to_string();
+        assert!(error.ends_with("Missing: c"), "{error}");
     }
 
     #[test]
@@ -972,8 +1006,10 @@ mod tests {
         let document = |on: u32| entry("document", "1", Place::Shard(shard(on)), &[(NEWEST, "5")]);
         let one = [node("a", Form::Old), document(1), Line::End];
         let two = [node("b", Form::Old), document(1), Line::End];
+        let three = [node("c", Form::Old), document(1), Line::End];
         let open = |two: &[Line]| {
-            let files = [folder.write("one", &one), folder.write("two", two)];
+            let files = [("one", &one[..]), ("two", two), ("three", &three)];
+            let files = files.map(|(name, lines)| folder.write(name, lines));
             let found = Comparison::read(&files).unwrap();
             assert_eq!(found.differences, Vec::<String>::new());
             found.open_shards().unwrap().shards
@@ -1128,19 +1164,23 @@ mod tests {
         let path = folder.path().join("shards.json");
         let realm = RealmId::from_bytes([7; 32]);
         let shards = [shard(3), shard(17)].into_iter().collect();
+        let [node, stranger] = [1, 2].map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public());
         let open = OpenShards {
             realm: realm.to_string(),
+            nodes: vec![node.to_string()],
             shards,
         };
         open.write(&path).unwrap();
-        assert_eq!(read_shards(&path, &realm).unwrap(), open);
+        assert_eq!(read_shards(&path, (&realm, &node)).unwrap(), open);
+        let other = read_shards(&path, (&realm, &stranger)).unwrap_err();
+        assert!(other.to_string().contains("without the file of this node"));
         assert!(open.write(&path).is_err(), "no file is replaced");
 
-        let other = read_shards(&path, &RealmId::from_bytes([8; 32])).unwrap_err();
+        let other = read_shards(&path, (&RealmId::from_bytes([8; 32]), &node)).unwrap_err();
         assert!(other.to_string().contains("this node is in realm"));
         for text in ["", "{}", r#"{"realm": "x", "shards": [], "more": 1}"#] {
             std::fs::write(&path, text).unwrap();
-            let odd = read_shards(&path, &realm).unwrap_err();
+            let odd = read_shards(&path, (&realm, &node)).unwrap_err();
             assert!(odd.to_string().contains("names no shards"), "{odd}");
         }
     }

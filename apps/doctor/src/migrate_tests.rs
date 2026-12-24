@@ -10,6 +10,7 @@ use super::{MigrateOutput, MigrateRequest, migrate};
 use crate::bundle::tests::{insert, leftovers};
 use crate::copy::tests::{NodeRows, database_rows, node_rows};
 use crate::repair::node_layout::open_stopped;
+use crate::repair::node_state;
 use crate::tests::fixtures::{built_kinds, named_kind, open_database, write_realm_node};
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, JOB_KEYSPACE, NODE_STATE_KEYSPACE, RECENT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
@@ -221,19 +222,26 @@ fn refuses_other_forms() {
 fn refuses_foreign_shards() {
     let old = OldFolder::new(named_kind(), 1);
     let path = old.from.with_file_name("shards.json");
-    let foreign = r#"{"realm": "another", "shards": {}}"#;
-    std::fs::write(&path, foreign).unwrap();
     let request = MigrateRequest {
         from: old.from.clone(),
         to: None,
         craqle_path: None,
         sync_path: None,
-        open_shards: Some(path),
+        open_shards: Some(path.clone()),
         dry_run: true,
     };
-    let refused = migrate(&request, |_| Ok(u64::MAX)).unwrap_err();
-    let refused = refused.to_string();
-    assert!(refused.contains("the shards of realm another"), "{refused}");
+    let state = node_state(&open_database(&old.from)).unwrap().unwrap();
+    let realm = state.realm_id.to_string();
+    let reasons = [
+        ("another", "the shards of realm another"),
+        (&realm, "without the file of this node"),
+    ];
+    for (realm, reason) in reasons {
+        let foreign = format!(r#"{{"realm": "{realm}", "nodes": ["another"], "shards": {{}}}}"#);
+        std::fs::write(&path, foreign).unwrap();
+        let refused = migrate(&request, |_| Ok(u64::MAX)).unwrap_err();
+        assert!(refused.to_string().contains(reason), "{refused}");
+    }
 }
 
 #[test]

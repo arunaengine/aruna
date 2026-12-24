@@ -70,6 +70,7 @@ impl Announced {
         let old = folder.open();
         let open = open.map(|shards| OpenShards {
             realm: String::new(),
+            nodes: Vec::new(),
             shards,
         });
         let database = Database::memory();
