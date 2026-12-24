@@ -240,6 +240,8 @@ pub struct UnlinkLoginConfig {
 #[derive(Debug, PartialEq)]
 pub struct UnlinkLoginOperation {
     config: UnlinkLoginConfig,
+    /// The administrator's right, which the change checks once more in its own transaction.
+    check: Option<CheckPermissionsConfig>,
     phase: UnlinkPhase,
 }
 
@@ -276,11 +278,13 @@ impl Operation for UnlinkLoginOperation {
                 }
                 let realm_id = self.config.actor.realm_id;
                 self.phase = UnlinkPhase::Authorize;
-                let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
+                let check = CheckPermissionsConfig {
                     auth_context: self.config.auth_context.clone(),
                     path: format!("/{realm_id}/admin/u/{}", self.config.user_id),
                     required_permission: Permission::WRITE,
-                });
+                };
+                self.check = Some(check.clone());
+                let check = CheckPermissionsOperation::new(check);
                 Ok(Next::Call(IoCall::child(check)))
             }
             UnlinkPhase::Authorize => match result.child::<bool, AuthorizationError>()? {
@@ -311,6 +315,7 @@ impl UnlinkLoginOperation {
     pub fn new(config: UnlinkLoginConfig) -> Self {
         Self {
             config,
+            check: None,
             phase: UnlinkPhase::Read,
         }
     }
@@ -356,7 +361,8 @@ impl UnlinkLoginOperation {
             system: true,
             alias: Some(AliasChange::Remove(config.alias)),
             subject: None,
-        });
+        })
+        .checked(self.check.clone());
         self.phase = UnlinkPhase::Update;
         Ok(Next::Call(IoCall::child(update)))
     }
