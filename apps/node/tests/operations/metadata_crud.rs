@@ -513,18 +513,21 @@ async fn opening_checks_window() -> Result<(), Box<dyn std::error::Error>> {
     seed_group(&test, record.group_id).await?;
     // The log holds each text twice, in the crate and in its graph changes.
     let text = |letter: &str, parts: u64| letter.repeat((RAW_BYTES_LIMIT / 64 * parts) as usize);
-    let window_due = async || {
+    let window_due = async |holders: u64| {
         let window = CheckpointWindowOperation::new(record.document_id);
-        let share = (u64::from(EVENT_LIMIT - 1), RAW_BYTES_LIMIT);
+        let share = (
+            u64::from(EVENT_LIMIT - 1) / holders,
+            RAW_BYTES_LIMIT / holders,
+        );
         drive(window, context)
             .await
             .map(|used| due(used, share, true))
     };
     replace_crate(&test, &record, (false, &text("a", 8))).await?;
     process_materialization_batch(context).await?;
-    assert!(!window_due().await?);
-    replace_crate(&test, &record, (true, &text("b", 10))).await?;
-    assert!(window_due().await?, "the opening fills the window");
+    assert!(!window_due(1).await?);
+    replace_crate(&test, &record, (true, &text("b", 12))).await?;
+    assert!(window_due(1).await?, "the opening fills the window");
 
     process_materialization_batch(context).await?;
     let events = read_create_events(&test, record.document_id).await?;
@@ -536,6 +539,7 @@ async fn opening_checks_window() -> Result<(), Box<dyn std::error::Error>> {
         kinds,
         ["scaffold", "apply_batch", "apply_batch", "checkpoint"]
     );
+    assert!(!window_due(3).await?, "a checkpoint asks for no other one");
     let early = open_names(&test).await?;
     assert!(early.is_empty(), "{} names shown too early", early.len());
 
@@ -543,7 +547,7 @@ async fn opening_checks_window() -> Result<(), Box<dyn std::error::Error>> {
     replay_event_log(context).await?;
     process_materialization_batch(context).await?;
     let shown = open_names(&test).await?;
-    let opened = format!("\"{}\"", text("b", 10));
+    let opened = format!("\"{}\"", text("b", 12));
     assert!(shown == [opened], "{} names", shown.len());
     replace_crate(&test, &record, (false, &text("c", 15))).await?;
     Ok(())
