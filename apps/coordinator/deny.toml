@@ -8,8 +8,8 @@ all-features = true
 [advisories]
 yanked = "deny"
 ignore = [
-    # Timing of rsa 0.9 (transitive, storage logins of Azure and Google): the coordinator only
-    # signs with it, never decrypts, and nobody outside can measure how long a signature takes.
+    # Timing of rsa 0.9 (transitive, storage logins of Azure and Google): never reached, because
+    # the coordinator refuses both storages, and those logins only sign and never decrypt.
     "RUSTSEC-2023-0071",
 ]
 
