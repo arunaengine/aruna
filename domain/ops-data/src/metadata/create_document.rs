@@ -613,6 +613,8 @@ impl CreateCommitOperation {
             if !accepted_create_matches(&self.config, &event) {
                 return Err(CreateDocumentError::DocumentAlreadyExists);
             }
+            // This run writes nothing, and the event may still wait for its projection.
+            self.writes_rows = false;
             return Ok(self.finished(CreateDocumentResult {
                 record: event.record,
                 event_id: event.event_id,
