@@ -591,3 +591,28 @@ async fn sealed_on_receipt() {
     assert_eq!(location.get_blake3(), source.get_blake3());
     assert_eq!(opened(&handler, &location, private).await.unwrap(), data);
 }
+
+#[tokio::test]
+async fn waits_for_hashing() {
+    // The sender hashes the whole file before its first message, longer than a control message
+    // may take.
+    let context = setup_two_backends().await;
+    let handler = context.blob_handle.handler.clone();
+    let data = b"hashed for more than the control limit".repeat(2000);
+    let source = plain(&handler, &data).await;
+    let (sending, inbound) = loopback(&handler).await;
+    let target = (ResolvedBackend::node_default(), None);
+    let mut received = Box::pin(handler.handle_incoming_replication(None, inbound, target, true));
+    assert!(futures::poll!(&mut received).is_pending());
+
+    tokio::time::pause();
+    tokio::time::advance(handler.io_timeout() * 2).await;
+    tokio::time::resume();
+    let sending = handler.replicate_blob(Ulid::generate(), sending, source, true);
+    let (received, _) = tokio::join!(received, sending);
+
+    let BlobEvent::ReplicationFinished { location } = received else {
+        panic!("receive failed: {received:?}")
+    };
+    assert_eq!(super::read_back(&handler, location).await, data);
+}

@@ -502,9 +502,10 @@ impl BlobHandler {
             };
             let mut stream = stream.lock().await;
 
+            // The sender reads and hashes the whole file before it sends this message.
             match read_replication_message(
                 &mut stream.1,
-                self.io_timeout(),
+                self.transfer_idle_timeout(),
                 "waiting for incoming replication tree info",
             )
             .await
