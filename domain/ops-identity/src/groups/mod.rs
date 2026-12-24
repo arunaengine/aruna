@@ -15,6 +15,8 @@ pub mod forward;
 pub mod join_request;
 pub mod list_groups;
 pub mod list_requests;
+#[cfg(test)]
+mod lost_rights_tests;
 pub mod remove_member;
 pub mod remove_role;
 pub mod routing;
