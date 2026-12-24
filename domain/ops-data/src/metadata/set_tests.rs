@@ -11,7 +11,7 @@ use aruna_core::document::DocumentReconcileResult;
 use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
     DATA_LINK_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, LINK_CHANGE_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE,
+    NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE,
 };
 use aruna_core::metadata::api::{
     ExportMetadataResult, MetadataRawView, RoCrateExportView, UpdateDocumentMutation,
@@ -20,6 +20,7 @@ use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataBatch, MetadataBatchSource, MetadataDot, MetadataQuadOp,
     MetadataQueryResults, MetadataSearchHit,
 };
+use aruna_core::shard_records::leave_records;
 use aruna_core::storage_entries::{
     create_event_key, create_projection_entries, graph_lifecycle_entry, metadata_document_key,
 };
@@ -31,6 +32,7 @@ use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::task::{PersistedTaskTimer, TaskKey};
 use aruna_core::time::unix_timestamp_millis;
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::shard::records::ShardRecordsOperation;
 use aruna_ops_identity::sync::shard_placement::sort_node_ids;
 use aruna_rdf_graph::{GraphHandle, GraphOptions};
 use aruna_runner::driver::{DriverContext, drive};
@@ -1193,6 +1195,70 @@ async fn replay_preserves_export() {
     holder.materialize(true).await;
     assert_eq!(full().await, Ok(before));
     assert_eq!(status_event(&holder, document(1)), changed.last_event_id);
+}
+
+/// Moves the entry of a document aside, as a node does that left the shard.
+async fn move_aside(node: &Node, document_id: Ulid) {
+    let row = (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id));
+    let row = MemoryStorage::rows(&node.storage).remove(&row).unwrap();
+    let record: MetadataRegistryRecord = postcard::from_bytes(&row).unwrap();
+    let left = leave_records(
+        (NODE_STATE_KEYSPACE, Key::default(), None),
+        &[(record, row)],
+    );
+    let deletes = StorageEffect::BatchDelete {
+        deletes: left.deletes,
+        txn_id: None,
+    };
+    node.storage.send_storage_effect(deletes).await;
+    write_entries(&node.storage, left.writes).await;
+}
+
+// A node starts again after it left the shard of a document, which others may have deleted since.
+// The replay of its log must not bring the entry back. Once the node holds the shard again, it has
+// the rows and graphs of a node that never left, whenever it built the document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn left_document_returns() {
+    let (changes, newer) = three_documents();
+    let documents = documents_of(&changes);
+    let placement = newer.record.placement;
+    let newer = [Change::Event(newer)];
+    let run = async |away: bool, built: usize| {
+        let node = Node::new();
+        node.receive(&changes).await;
+        assert!(node.follow_up(&changes).await);
+        for step in 0..3 {
+            if step == built {
+                node.materialize(true).await;
+            }
+            if step == 0 && away {
+                move_aside(&node, document(2)).await;
+                let replay = ReplayPageOperation::new(None, Some(super::tests::node(9)));
+                let replayed = drive(replay, &node.context).await;
+                assert_eq!(replayed.expect("the replay runs").1, None);
+                let row = (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document(2)));
+                let rows = MemoryStorage::rows(&node.storage);
+                assert!(
+                    !rows.contains_key(&row),
+                    "the replay brought the entry back"
+                );
+            }
+            if step == 1 && away {
+                let enter = ShardRecordsOperation::new(REALM, placement);
+                drive(enter, &node.context)
+                    .await
+                    .expect("the entry returns");
+            }
+        }
+        node.receive(&newer).await;
+        assert!(node.follow_up(&newer).await);
+        node.materialize(true).await;
+        node.left(&documents).await
+    };
+    for built in 0..3 {
+        let (stayed, returned) = (run(false, built).await, run(true, built).await);
+        returned.assert_same(&stayed, &format!("built at step {built}"));
+    }
 }
 
 // A change that a device made and a checkpoint come after the last event too, also with a clock

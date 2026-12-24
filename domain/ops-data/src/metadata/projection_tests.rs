@@ -9,7 +9,6 @@ use aruna_core::events::StorageEvent;
 use aruna_core::handle::Handle;
 use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload, MetadataLifecycleRecord};
 use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW};
-use aruna_core::shard_records::leave_records;
 use aruna_core::storage_entries::{
     commit_message_entry, create_event_entry, lifecycle_revision_change, pending_projection_key,
     registry_index_entries, registry_write_entries, shard_revision_entry, shard_revision_read,
@@ -1998,8 +1997,8 @@ async fn mint_preserves_update() {
     assert_eq!(revision.event_id, update.event_id);
 }
 
-// The node leaves a shard, which keeps the manifest, and starts again while the shard is away. The
-// replay of its create publishes it once more, but the manifest still names a peer's newer change.
+// The entry of a document is lost, and the node starts again. The replay of its create publishes it
+// once more, but the manifest still names a peer's newer change.
 #[tokio::test]
 async fn replay_keeps_manifest() {
     let storage = MemoryStorage::open();
@@ -2027,17 +2026,11 @@ async fn replay_keeps_manifest() {
     let revision = shard_revision_entry(&target, &change).unwrap();
     write_entries(&storage, vec![revision]).await;
 
-    let key = metadata_document_key(create.record.document_id).to_vec();
-    let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
-    let record: MetadataRegistryRecord = decode(&row.clone().unwrap()).unwrap();
-    let config = (NODE_STATE_KEYSPACE, Key::default(), None);
-    let left = leave_records(config, &[(record, row.unwrap())]);
     let deleted = storage.send_storage_effect(StorageEffect::BatchDelete {
-        deletes: left.deletes,
+        deletes: registry_delete_entries(&create.record),
         txn_id: None,
     });
     deleted.await;
-    write_entries(&storage, left.writes).await;
 
     let replayed = drive(ReplayPageOperation::new(None, local), &context).await;
     assert_eq!(replayed.unwrap().0, 1);

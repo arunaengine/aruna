@@ -1633,12 +1633,14 @@ impl DrainProjectionOperation {
 
 /// Replays one page of the event log into the projection; answers what it projected and where
 /// the next page starts, so a shell can stop at a page boundary. Events a queued applied batch
-/// owns are left to the applied drain, which projects them in acceptance order.
+/// owns are left to the applied drain. A document whose entry this node moved aside stays out.
 #[derive(Debug, PartialEq)]
 pub struct ReplayPageOperation {
     after: Option<Key>,
     local_node: Option<NodeId>,
     next: Option<Key>,
+    /// The page's events while the entries moved aside are read.
+    page: Option<Vec<MetadataEventRecord>>,
     /// The page's events while the owned ones are looked up.
     events: Option<Vec<MetadataEventRecord>>,
     projecting: bool,
@@ -1679,15 +1681,28 @@ impl Operation for ReplayPageOperation {
             let project = ProjectEventsOperation::new(events, self.local_node);
             return Ok(Next::Call(IoCall::child(project)));
         }
+        if let Some(mut events) = self.page.take() {
+            // Nobody tells this node any more what became of such a document, and its entry returns
+            // with the shard. An event that still waits has a marker for the drain.
+            let mut left = result.values()?.into_iter();
+            events.retain(|_| left.next().is_some_and(|row| row.is_none()));
+            let documents = events.iter().map(|event| event.record.document_id);
+            let owned = OwnedEventsOperation::new(documents);
+            self.events = Some(events);
+            return Ok(Next::Call(IoCall::child(owned)));
+        }
         let (rows, next) = result.page()?;
         self.next = next;
         let events = (rows.iter())
             .map(|(_, value)| decode::<MetadataEventRecord>(value))
             .collect::<Result<Vec<_>, _>>()?;
-        let documents = events.iter().map(|event| event.record.document_id);
-        let owned = OwnedEventsOperation::new(documents);
-        self.events = Some(events);
-        Ok(Next::Call(IoCall::child(owned)))
+        let left = events.iter().map(|event| {
+            let key = left_record_key(&event.record.placement, event.record.document_id);
+            (LEFT_RECORD_KEYSPACE, key)
+        });
+        let reads = left.collect();
+        self.page = Some(events);
+        Ok(Next::Call(IoCall::Read(reads)))
     }
 }
 
@@ -1697,6 +1712,7 @@ impl ReplayPageOperation {
             after,
             local_node,
             next: None,
+            page: None,
             events: None,
             projecting: false,
         }
