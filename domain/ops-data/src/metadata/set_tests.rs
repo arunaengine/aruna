@@ -50,7 +50,7 @@ use crate::metadata::api::export::ExportOperation;
 use crate::metadata::api::export_types::ExportMetadataRequest;
 use crate::metadata::deletion_guard::PruneGraphsOperation;
 use crate::metadata::local_query::LocalQueryOperation;
-use crate::metadata::projection::ProjectEventsOperation;
+use crate::metadata::projection::{ProjectEventsOperation, ReplayPageOperation};
 use crate::metadata::text_search::LocalSearchOperation;
 use crate::metadata::update_document::{
     UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,
@@ -1175,6 +1175,22 @@ fn new_file() -> UpdateDocumentMutation {
     UpdateDocumentMutation::UpsertDataEntity {
         jsonld: r#"{"@id":"new.csv","@type":"File","name":"New"}"#.to_string(),
     }
+}
+
+// A change with a clock behind the last one is the newest all the same. The replay of the log at
+// a start keeps its row, and the document stays readable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_preserves_export() {
+    let (holder, record) = behind_node().await;
+    let changed = holder.change(&record, new_file(), None).await.unwrap();
+    let full = || holder.export(document(1), RoCrateExportView::Full);
+    let before = full().await.expect("the document is readable");
+    let replay = ReplayPageOperation::new(None, Some(node(9)));
+    let (_, next) = drive(replay, &holder.context).await.unwrap();
+    assert_eq!(next, None);
+    holder.materialize(true).await;
+    assert_eq!(full().await, Ok(before));
+    assert_eq!(status_event(&holder, document(1)), changed.last_event_id);
 }
 
 // A change that a device made and a checkpoint come after the last event too, also with a clock
