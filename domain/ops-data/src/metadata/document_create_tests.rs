@@ -813,3 +813,31 @@ async fn refused_create_unstored() {
         assert_eq!(scan_prefix(storage, space, &[]).await.len(), 1, "{space}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn dropped_create_skipped() {
+    // A caller that closes its connection drops its create, which then uses up no turn.
+    let temp = tempfile::tempdir().unwrap();
+    let context = conflict_test_context(MemoryStorage::open(), temp.path());
+    let graph = context.graph_handle.clone().unwrap();
+    let built = |lag_ms| graph.run(MetadataEffect::CreatesBuilt { count: 1, lag_ms });
+    let wait = || {
+        graph.run(MetadataEffect::AwaitCreate {
+            forwarded: false,
+            refusable: true,
+        })
+    };
+    assert_eq!(wait().await, MetadataEvent::CreateNoted);
+    built(60_000).await;
+    let (_, _, config) = held_create(53, "datasets/fast-create");
+    let entry = CreateEntryOperation::new(CreateDocumentOperation::new_generated_id(config), None);
+    let mut dropped = Box::pin(drive(entry, &context));
+    assert!(futures_util::poll!(&mut dropped).is_pending());
+    let mut next = Box::pin(wait());
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(dropped);
+    // This batch lets exactly one create go on.
+    built(500).await;
+    let answer = futures_util::poll!(&mut next);
+    assert_eq!(answer, std::task::Poll::Ready(MetadataEvent::CreateNoted));
+}
