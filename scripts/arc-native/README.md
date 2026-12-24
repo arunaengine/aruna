@@ -86,7 +86,8 @@ https://node.example/api/v1/git/<document-id>.git
 | Distinct commits per push (new commits plus updated ref targets) | 128 |
 | Paths per tree | 10,000 |
 
-Store large files with Git LFS.
+Store large files with Git LFS. A dataset that needs more paths gets no snapshot, and the `error` of
+its repository status says so.
 
 ### Checks before a push becomes visible
 
@@ -232,6 +233,7 @@ The ISA RO-Crate profile is a draft, and the converter is pinned to ARCtrl 3.2.1
   - `aruna-metadata.json` and the derived `ro-crate-metadata.json` are updated.
   - ISA workbooks are replaced only when their ISA meaning differs from the graph.
   - Client files, data, and LFS pointers stay untouched.
+  - In a plain RO-Crate, an LFS pointer that is still the one Aruna wrote follows the dataset.
   - Pull before pushing again, as with any shared Git branch.
 
 ### From a push to the graph

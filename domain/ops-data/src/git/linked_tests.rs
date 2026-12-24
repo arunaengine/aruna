@@ -178,6 +178,22 @@ fn links_readable_files() {
     assert_eq!(found[0].path.as_deref(), Some("data/a.csv"));
 }
 
+// No file is left out without a word: the snapshot refuses a dataset that is too large.
+#[test]
+fn keeps_every_file() {
+    let file = |index: u128| {
+        let exact = VersionedObjectArn::new(realm(), node(1), "bucket", "key", Ulid::from(index));
+        serde_json::json!({"@id": exact.unwrap().to_w3id(), "@type": "File"})
+    };
+    let entities: Vec<_> = (1..=10_001).map(file).collect();
+    let graph = serde_json::json!({ "@graph": entities });
+    let links = linked(ids(), &dataset(), &graph.to_string(), &auth());
+    assert_eq!(links.files.len(), 10_001);
+    // Every file that may be linked is checked for a restricted writer as well.
+    let check = unreadable_file(Some(node(1)), &auth(), &entities);
+    assert_eq!(check.files.len(), 10_001);
+}
+
 #[test]
 fn readable_entities_pass() {
     let mut check = unreadable_file(Some(node(1)), &auth(), &[]);
