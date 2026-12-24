@@ -208,13 +208,19 @@ impl RowPlan for FindReadyPlan {
                 *clock = Some(state.map(|state| state.clock).unwrap_or_default());
             }
         }
-        let here = |(target, clock): &(AdminDocumentTarget, AdminDocumentClock)| {
-            let taken = clocks.get(&reducer_state_key(target));
-            (taken.and_then(Option::as_ref)).is_some_and(|taken| taken.covers(clock))
-        };
         for (row, named) in waiting.into_iter().zip(&named) {
+            let here = |(target, clock): &(AdminDocumentTarget, AdminDocumentClock)| {
+                let taken = clocks.get(&reducer_state_key(target));
+                (taken.and_then(Option::as_ref)).is_some_and(|taken| taken.covers(clock))
+            };
             if !named.iter().all(here) {
                 continue;
+            }
+            // The rows of an origin lie in order, so the next one may name this one.
+            if let DocumentEvent::AdminOperation { event, .. } = &row.event
+                && let Some(Some(clock)) = clocks.get_mut(&reducer_state_key(&event.target))
+            {
+                clock.advance(event.origin_node_id, event.origin_seq);
             }
             let topic = ready.topics.entry(row.identity.topic).or_default();
             topic.push(BatchEvent {

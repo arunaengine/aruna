@@ -98,10 +98,22 @@ fn search_reads_all() {
     let mut rows = stored(&[(config(), clock(1))]);
     for number in 1..=(PAGE as u64 * 2 + 1) {
         let mut event = single_event(number);
-        event.observed = clock(if number % 2 == 0 { 1 } else { 9 });
+        event.observed = clock(if number % 2 == 0 { 1 } else { 9_000 });
         keep(&mut rows, &event);
     }
     assert_eq!(ready(&rows).len(), PAGE);
+}
+
+// One search finds a whole line of events of which each names the one before.
+#[test]
+fn line_ready_together() {
+    let mut rows = stored(&[(config(), clock(1))]);
+    for number in 2..=9 {
+        let mut event = single_event(number);
+        event.observed = clock(number - 1);
+        keep(&mut rows, &event);
+    }
+    assert_eq!(ready(&rows).len(), 8);
 }
 
 // A repeated pass keeps the time an event began to wait, and two events of one number both wait.
