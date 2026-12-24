@@ -255,6 +255,44 @@ async fn removes_ended_workspace() {
 }
 
 #[tokio::test]
+async fn missing_output_permanent() {
+    // The ended task never wrote its output, and a second read finds the same workspace.
+    let root = tempdir().unwrap();
+    let backend = test_backend(root.path());
+    let context = identity_context();
+    drop(backend.state.control(&context).unwrap());
+    let directory = backend.state.attempt_dir(&context);
+    std::fs::create_dir_all(directory.join("workspace/root/out")).unwrap();
+    let attempt = AttemptRecord {
+        attempt_epoch: 1,
+        pinned_image: "alpine".to_string(),
+        layout_digest: String::new(),
+        output_paths: vec!["/out/result.txt".to_string()],
+    };
+    write_json(&directory.join("attempt.json"), &attempt).unwrap();
+    let status = StatusRecord {
+        phase: AttemptPhase::Exited { code: 0 },
+        started_at_ms: Some(1),
+        finished_at_ms: 2,
+    };
+    write_json(&directory.join("status.json"), &status).unwrap();
+
+    let output = directory.join("workspace/root/out/result.txt");
+    for looped in [false, true] {
+        if looped {
+            std::os::unix::fs::symlink("result.txt", &output).unwrap();
+        }
+        let fetched = backend.fetch_output(&context, "/out/result.txt").await;
+
+        let error = fetched.unwrap_err();
+        assert!(
+            matches!(&error, BackendError::InvalidSpec(reason) if reason.contains("/out/result.txt")),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn dotted_job_temp() {
     let root = tempdir().unwrap();
     let backend = test_backend(root.path());

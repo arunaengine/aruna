@@ -20,13 +20,13 @@ use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_ops_data::git::GitError;
+use aruna_ops_data::git::objects::{Blob, put};
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
-use bytes::Bytes;
 use byteview::ByteView;
 
-use super::release::{git_error, put_named};
+use super::release::git_error;
 use super::visits::CountVisitOperation;
 use super::{AppletError, allowed, authorize_path, feature_answer, feature_call};
 
@@ -84,7 +84,8 @@ pub struct IntakeOperation {
     applet: Applet,
     visit: Visit,
     name: String,
-    bytes: Option<Bytes>,
+    size: u64,
+    body: Option<Blob>,
     submission: Option<Vec<SubmissionFile>>,
     verified: Vec<SubmissionFile>,
     auth: Option<AuthContext>,
@@ -98,7 +99,7 @@ impl IntakeOperation {
         node: &GitNode,
         applet: &Applet,
         visit: Visit,
-        (name, bytes): (&str, Bytes),
+        (name, size, body): (&str, u64, Blob),
     ) -> Self {
         Self {
             node: node.clone(),
@@ -106,7 +107,8 @@ impl IntakeOperation {
             applet: applet.clone(),
             visit,
             name: name.to_string(),
-            bytes: Some(bytes),
+            size,
+            body: Some(body),
             submission: None,
             verified: Vec::new(),
             auth: None,
@@ -186,9 +188,8 @@ impl Operation for IntakeOperation {
             .map(|(_, realm)| realm)
             .ok_or(IoError::Unfinished)?;
         self.auth = Some(applet_auth(&self.applet, realm_id).ok_or(AppletError::Forbidden)?);
-        let size = self.bytes.as_ref().map_or(0, |bytes| bytes.len() as u64);
-        if let Some(max) = self.max_bytes().filter(|max| size > *max) {
-            return Err(AppletError::Limited(format!(
+        if let Some(max) = self.max_bytes().filter(|max| self.size > *max) {
+            return Err(AppletError::TooLarge(format!(
                 "a hand-in holds at most {max} bytes"
             )));
         }
@@ -256,11 +257,12 @@ impl Operation for IntakeOperation {
                     return Err(AppletError::Forbidden);
                 }
                 let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
-                let bytes = self.bytes.take().ok_or(IoError::Unfinished)?;
-                let folder = self.folder()?.bucket.clone();
-                let target = (folder.as_str(), *bucket);
-                let call = put_named(&self.node, auth, target, self.key.clone(), bytes);
-                Ok(Next::Call(call))
+                let body = self.body.take().ok_or(IoError::Unfinished)?;
+                let target = (self.folder()?.bucket.as_str(), *bucket);
+                let scope = (self.node.node(), &self.node.routing);
+                let object = (self.key.clone(), self.size, None);
+                let write = put(scope, auth, target, object, body);
+                Ok(Next::Call(IoCall::child(write)))
             }
             IntakeStep::Put => {
                 let stored = result

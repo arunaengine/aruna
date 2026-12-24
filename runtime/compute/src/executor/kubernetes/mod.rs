@@ -11,6 +11,8 @@ use aruna_core::compute::{
     ArtifactEvidence, AttemptPhase, AttemptStatus, BackendError, FenceContext, NOBODY,
     OutputMatcher, StagingMode, TaskSpec, normalize_container_path,
 };
+use aruna_core::structs::execution::job::family::tail_str;
+use futures_util::io::AsyncReadExt;
 use json_patch::Patch as JsonPatch;
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{ConfigMap, PersistentVolume, PersistentVolumeClaim, Pod, Secret};
@@ -25,6 +27,7 @@ use kube::{Client, ResourceExt};
 use serde_json::{Value, json};
 
 use super::config::{KubernetesConfig, MAX_SELECTOR_ENTRIES};
+use super::logs::BoundedTail;
 use super::staging::StageLayout;
 use super::{ExecutorBackend, SessionChannel, digest_pinned};
 
@@ -75,6 +78,8 @@ const RANGE_TRIES: u32 = 5;
 const CONFLICT_ATTEMPTS: u32 = 5;
 /// The finalizer that keeps a Job until its attempt is tombstoned.
 const PROTECTION_FINALIZER: &str = "aruna-engine.org/attempt-protection";
+/// Bounds the log text one logs record keeps; a ConfigMap holds at most 1 MiB.
+const SAVED_LOG_BYTES: usize = 512 * 1024;
 /// Bounds the termination evidence kept on a terminal status.
 const MAX_TERMINATION_DETAIL: usize = 2048;
 /// The key of the logs record that keeps why the task logs could not be read.
@@ -765,6 +770,26 @@ impl KubernetesBackend {
         Ok(status)
     }
 
+    /// The last `cap` bytes of the task log. It is read to its end, because `limitBytes`
+    /// keeps the start of a log.
+    async fn log_tail(&self, pod: &Pod, cap: usize) -> Result<BoundedTail, BackendError> {
+        let params = LogParams {
+            container: Some("task".to_string()),
+            ..LogParams::default()
+        };
+        let pods = self.pods();
+        let mut log = (pods.log_stream(&pod.name_any(), &params).await).map_err(kube_error)?;
+        let mut tail = BoundedTail::new(cap);
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let count = log.read(&mut buffer).await.map_err(io_error)?;
+            if count == 0 {
+                return Ok(tail);
+            }
+            tail.push(&buffer[..count]);
+        }
+    }
+
     async fn save_logs(&self, context: &FenceContext) -> Result<(), BackendError> {
         let name = logs_name(&context.attempt.external_name());
         if self
@@ -777,24 +802,18 @@ impl KubernetesBackend {
             return Ok(());
         }
         let pods = self.task_pods(context).await?;
-        let Some(pod) = pods.first().filter(|pod| task_started(pod)) else {
+        let Some(pod) = newest_pod(&pods).filter(|pod| task_started(pod)) else {
             return Ok(());
         };
-        let logs = self
-            .pods()
-            .logs(
-                &pod.name_any(),
-                &LogParams {
-                    container: Some("task".to_string()),
-                    limit_bytes: Some(512 * 1024),
-                    ..LogParams::default()
-                },
-            )
-            .await;
         // The pods go after this save, so a failed read is kept for the later log fetch.
-        let data = match logs {
-            Ok(logs) => json!({"stdout": logs}),
-            Err(error) => json!({UNREAD_KEY: kube_error(error).to_string()}),
+        let data = match self.log_tail(pod, SAVED_LOG_BYTES).await {
+            Ok(tail) => {
+                // Text that replaces invalid bytes is longer than they were, so it is cut again.
+                let bytes = tail.into_bytes();
+                let text = String::from_utf8_lossy(&bytes);
+                json!({"stdout": tail_str(&text, SAVED_LOG_BYTES)})
+            }
+            Err(error) => json!({UNREAD_KEY: error.to_string()}),
         };
         let marker: ConfigMap = serde_json::from_value(json!({
             "apiVersion":"v1","kind":"ConfigMap",

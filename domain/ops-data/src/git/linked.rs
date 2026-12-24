@@ -38,8 +38,6 @@ type Document = MetadataRegistryRecord;
 
 /// Lookups that run at the same time for one graph.
 const LOOKUPS: usize = 8;
-/// More file entities than this are left out of a repository.
-const MAX_FILES: usize = 10_000;
 /// Candidates tried per source; a few are enough to find a readable one.
 const MAX_CANDIDATES: usize = 4;
 
@@ -108,7 +106,6 @@ pub(super) fn linked(
         .flat_map(|value| value["@graph"].as_array().into_iter().flatten());
     let files = entities
         .filter(|entity| is_file(entity))
-        .take(MAX_FILES)
         .filter_map(|entity| {
             let id = entity["@id"].as_str()?;
             Some(LinkedFile {
@@ -656,9 +653,6 @@ fn exact_files<'a>(
         };
         if exact.realm_id == realm_id {
             files.push((id.to_string(), exact));
-        }
-        if files.len() >= 10_000 {
-            break;
         }
     }
     files

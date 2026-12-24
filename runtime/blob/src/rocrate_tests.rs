@@ -294,6 +294,175 @@ async fn snapshots_stored_files() {
     assert_eq!(graph[2]["localPath"], "data/c.csv");
 }
 
+/// An LFS pointer file to twelve bytes of content.
+fn pointer(oid: &str) -> String {
+    format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 12\n")
+}
+
+// Content Aruna replaced follows on a main a client edited; content the client replaced stays.
+#[tokio::test]
+async fn follows_replaced_files() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path();
+    git(path, &["init", "-q", "--initial-branch=main"]).await;
+    let (mut live, linked) = stored();
+    let mut refs = Refs::new();
+    let advance = async |live: &Value, linked: &LinkedObject, refs: &mut Refs| {
+        let mut source = snapshot(live.to_string());
+        source.objects = vec![linked.clone()];
+        let (aruna, main) = crate::arc::generate(path, source, refs)
+            .await
+            .expect("generate runs")
+            .expect("plain snapshot");
+        let main = main.expect("main follows");
+        git(path, &["reset", "-q", "--hard", &main]).await;
+        refs.insert("refs/heads/aruna".into(), aruna);
+        refs.insert("refs/heads/main".into(), main);
+    };
+    let held = async |refs: &Refs| {
+        let file = format!("{}:data/c.csv", refs["refs/heads/main"]);
+        git(path, &["show", &file]).await
+    };
+    advance(&live, &linked, &mut refs).await;
+    let pushed = commit(path, &[("notes.txt", "kept\n")], &[]).await;
+    refs.insert("refs/heads/main".into(), pushed);
+    let mut replaced = linked.clone();
+    replaced.object.sha256 = "b".repeat(64);
+    live["@graph"][2]["name"] = json!("second.csv");
+    advance(&live, &replaced, &mut refs).await;
+    assert_eq!(held(&refs).await, pointer(&"b".repeat(64)).trim_end());
+    let listing = tree(path, &refs["refs/heads/main"]).await;
+    assert!(listing.iter().any(|name| name == "notes.txt"));
+
+    let client = pointer(&"c".repeat(64));
+    let pushed = commit(path, &[("data/c.csv", client.as_str())], &[]).await;
+    refs.insert("refs/heads/main".into(), pushed);
+    live["@graph"][2]["name"] = json!("third.csv");
+    advance(&live, &replaced, &mut refs).await;
+    assert_eq!(held(&refs).await, client.trim_end());
+
+    // A client without Git LFS pushes the bytes themselves, which count as the same content.
+    let pushed = commit(path, &[("data/c.csv", "hello world\n")], &[]).await;
+    refs.insert("refs/heads/main".into(), pushed);
+    replaced.object.sha256 =
+        "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447".into();
+    live["@graph"][2]["name"] = json!("fourth.csv");
+    advance(&live, &replaced, &mut refs).await;
+    live["@graph"][2]["name"] = json!("fifth.csv");
+    advance(&live, &replaced, &mut refs).await;
+    assert_eq!(held(&refs).await, "hello world");
+    replaced.object.sha256 = "d".repeat(64);
+    live["@graph"][2]["name"] = json!("sixth.csv");
+    advance(&live, &replaced, &mut refs).await;
+    assert_eq!(held(&refs).await, pointer(&"d".repeat(64)).trim_end());
+
+    // Bytes over the read limit are a client's as well: small in a push, too large to compare.
+    let large = "0".repeat(aruna_core::git::MAX_GIT_BYTES + 1);
+    let pushed = commit(path, &[("data/c.csv", large.as_str())], &[]).await;
+    refs.insert("refs/heads/main".into(), pushed);
+    live["@graph"][2]["name"] = json!("seventh.csv");
+    advance(&live, &replaced, &mut refs).await;
+    let file = format!("{}:data/c.csv", refs["refs/heads/main"]);
+    let size = git(path, &["cat-file", "-s", &file]).await;
+    assert_eq!(size, large.len().to_string());
+}
+
+// A linked LICENSE is a file like any other here, and a file a client made executable stays so.
+#[cfg(unix)]
+#[tokio::test]
+async fn replaces_linked_license() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path();
+    git(path, &["init", "-q", "--initial-branch=main"]).await;
+    let (mut live, mut linked) = stored();
+    linked.path = Some("LICENSE".into());
+    let mut refs = Refs::new();
+    for oid in ["a", "b"] {
+        linked.object.sha256 = oid.repeat(64);
+        live["@graph"][2]["name"] = json!(oid);
+        let mut source = snapshot(live.to_string());
+        source.objects = vec![linked.clone()];
+        let snapshot = crate::arc::generate(path, source, &refs).await;
+        let (aruna, main) = snapshot.expect("generate runs").expect("plain snapshot");
+        git(
+            path,
+            &["reset", "-q", "--hard", &main.expect("main follows")],
+        )
+        .await;
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(path.join("LICENSE"), mode).expect("mode is set");
+        let notes = commit(path, &[("notes.txt", oid)], &[]).await;
+        refs.insert("refs/heads/aruna".into(), aruna);
+        refs.insert("refs/heads/main".into(), notes);
+        let parent = git(path, &["ls-tree", "HEAD^", "LICENSE"]).await;
+        assert_eq!(parent.starts_with("100755"), oid == "b", "{parent}");
+    }
+    let held = git(path, &["show", "HEAD:LICENSE"]).await;
+    assert_eq!(held, pointer(&"b".repeat(64)).trim_end());
+}
+
+/// A snapshot source with `count` linked files.
+fn many(count: usize) -> GitSnapshot {
+    let (live, linked) = stored();
+    let mut source = snapshot(live.to_string());
+    let object = |index: usize| LinkedObject {
+        entity: format!("data/{index}.csv"),
+        path: Some(format!("data/{index}.csv")),
+        ..linked.clone()
+    };
+    source.objects = (0..count).map(object).collect();
+    source
+}
+
+// Older repositories hold snapshots with more paths than a push may have.
+#[tokio::test]
+async fn reads_large_snapshots() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path();
+    git(path, &["init", "-q", "--initial-branch=main"]).await;
+    let source = many(9_999);
+    let files = files(&source.jsonld, &source.objects).expect("plain files");
+    let (aruna, _) = crate::arc::snapshot_commit(path, &source, &Refs::new(), files)
+        .await
+        .expect("commit");
+    let rocrate = read(path, &aruna).await.expect("tree is read");
+    assert!(rocrate.is_ok());
+}
+
+// A snapshot has to fit the paths a push may have, its two metadata files included.
+#[tokio::test]
+async fn refuses_large_snapshots() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path();
+    git(path, &["init", "-q", "--initial-branch=main"]).await;
+    let (aruna, _) = crate::arc::generate(path, many(9_998), &Refs::new())
+        .await
+        .expect("generate runs")
+        .expect("snapshot fits");
+    assert_eq!(tree(path, &aruna).await.len(), 10_000);
+    let error = crate::arc::generate(path, many(9_999), &Refs::new())
+        .await
+        .expect("generate runs")
+        .expect_err("one path too many");
+    assert!(error.contains("at most 10000 files"), "{error}");
+
+    // The files a client added to a branch count as well.
+    let (live, linked) = stored();
+    let mut source = snapshot(live.to_string());
+    source.objects = vec![linked];
+    let refs = Refs::from([("refs/heads/main".to_string(), aruna.clone())]);
+    let main = crate::arc::generate(path, source.clone(), &refs)
+        .await
+        .expect("generate runs");
+    let draft = crate::arc::edit(path, &aruna, source, "Edit".into())
+        .await
+        .expect("edit runs");
+    let full = "a Git repository holds at most 10000 files, but this dataset needs 10001";
+    let refused = Some(full.to_string());
+    assert_eq!([main.err(), draft.err()], [refused.clone(), refused]);
+}
+
 #[tokio::test]
 async fn switches_arc_main() {
     let (directory, first) = repository().await;
