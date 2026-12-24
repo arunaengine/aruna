@@ -104,7 +104,8 @@ fn parse_checksum_request(
     include_content_md5: bool,
     trailer: Option<ChecksumAlgorithm>,
 ) -> S3Result<UploadChecksumRequest> {
-    let (checksum_type, checksum_type_declared) = parse_checksum_type(headers)?;
+    let (checksum_type, checksum_type_declared) =
+        parse_checksum_type(headers, !include_content_md5)?;
     let composite = checksum_type.as_str() == ChecksumType::COMPOSITE;
     let (expected, composite_part_count) =
         parse_expected_checksums(headers, composite, include_content_md5)?;
@@ -397,8 +398,16 @@ fn parse_declared_algorithm(headers: &HeaderMap) -> S3Result<Option<ChecksumAlgo
     Ok(Some(parsed))
 }
 
-fn parse_checksum_type(headers: &HeaderMap) -> S3Result<(ChecksumType, bool)> {
+/// The checksum type a request names. Only a composite SHA checksum of a completion carries a
+/// number of parts, so there the number names the type.
+fn parse_checksum_type(headers: &HeaderMap, completion: bool) -> S3Result<(ChecksumType, bool)> {
     let Some(value) = header_str(headers, CHECKSUM_TYPE)? else {
+        let counted = |name| {
+            header_str(headers, name).map(|value| value.is_some_and(|value| value.contains('-')))
+        };
+        if completion && (counted(CHECKSUM_SHA1)? || counted(CHECKSUM_SHA256)?) {
+            return Ok((ChecksumType::from_static(ChecksumType::COMPOSITE), true));
+        }
         return Ok((ChecksumType::from_static(ChecksumType::FULL_OBJECT), false));
     };
 
@@ -750,6 +759,32 @@ mod tests {
         let err = parse_upload_checksum(&headers, None).unwrap_err();
 
         assert_eq!(err.code().as_str(), "InvalidRequest");
+    }
+
+    #[test]
+    fn completion_infers_composite() {
+        // Only a composite SHA checksum of a completion names a number of parts, so it needs no
+        // type; without a number, for a CRC and for an upload the type stays unnamed.
+        let digest = STANDARD.encode([7u8; 32]);
+        let with = |name: &'static str, value: String| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, value.parse().unwrap());
+            headers
+        };
+        let counted = with(CHECKSUM_SHA256, format!("{digest}-2"));
+        let request = parse_completion_checksum(&counted).unwrap();
+        assert_eq!(request.expected[0].digest, vec![7u8; 32]);
+        assert_eq!(request.checksum_type.as_str(), ChecksumType::COMPOSITE);
+        assert!(request.checksum_type_declared);
+        assert!(validate_part_count(&request, 2).is_ok());
+        assert!(validate_part_count(&request, 3).is_err());
+
+        let plain = parse_completion_checksum(&with(CHECKSUM_SHA256, digest)).unwrap();
+        assert_eq!(plain.checksum_type.as_str(), ChecksumType::FULL_OBJECT);
+        assert!(!plain.checksum_type_declared);
+        let crc = with(CHECKSUM_CRC32, "y/Q5Jg==-2".to_string());
+        assert!(parse_completion_checksum(&crc).is_err());
+        assert!(parse_upload_checksum(&counted, None).is_err());
     }
 
     /// The headers a body digest can travel in, with their algorithms.

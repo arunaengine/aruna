@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::metadata::{AuthToken, MetadataError, MetadataQueryResults};
 use aruna_core::operation::Operation;
@@ -17,13 +17,15 @@ use super::fanout::ensure_query_form;
 use super::fanout_types::MetadataFanoutStats;
 use super::read_types::{ApiQueryMode, DocumentQueryRequest, MetadataQueryExecution};
 use super::readable::RecordReadableOperation;
-use super::{MetadataApiError, MetadataReadError, map_query_error, replica_query_nodes};
+use super::{
+    MetadataApiError, MetadataReadError, map_query_error, map_read_error, replica_query_nodes,
+};
 use crate::metadata::live_records::{LiveRecordOperation, LiveRecordsError};
 use crate::metadata::local_query::LocalQueryOperation;
 use crate::metadata::record_reads::RecordMaterializedOperation;
 use aruna_core::errors::StorageReadError;
 use aruna_core::metadata::protocol::{
-    MetadataTransportMessage, encode_message, peer_call, peer_reply,
+    MetadataTransportMessage, encode_message, metadata_read_error, peer_call, peer_reply,
 };
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 
@@ -33,8 +35,8 @@ const HOLDER_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 type QueryTurn = Result<Next<MetadataQueryExecution>, MetadataApiError>;
 
 /// Queries one live, readable document. A local query answers from this node; otherwise the
-/// document's replicas are asked one after the other, this node first when it holds one, and
-/// the first answer wins. A refusal is kept for when no replica answers.
+/// document's replicas are asked one after the other, this node first when it holds one, until
+/// one answers or its store refuses the query. A denial is kept for when no replica answers.
 #[derive(Debug, PartialEq)]
 pub struct DocumentQueryOperation {
     realm_id: RealmId,
@@ -116,10 +118,7 @@ impl Operation for DocumentQueryOperation {
                 }
                 (Err(error), _) => Err(error),
             },
-            QueryStage::Local => {
-                let answer = queried(result);
-                self.local_answer(answer)
-            }
+            QueryStage::Local => self.local_answer(result),
             QueryStage::Remote(holder) => {
                 let answer = match peer_reply(holder, result)? {
                     Ok(MetadataTransportMessage::DocumentQueryResults { result }) => result,
@@ -230,6 +229,8 @@ impl DocumentQueryOperation {
                 (self.auth_error).get_or_insert(MetadataApiError::Forbidden);
             }
             Err(MetadataReadError::NotFound) => {}
+            // Every replica holds the same graph and would refuse the query too.
+            Err(error @ MetadataReadError::Refused) => return Err(map_read_error(error)),
             Err(MetadataReadError::Unavailable | MetadataReadError::TooLarge) => {
                 self.stats.nodes_failed += 1;
                 self.stats.failed_partitions.push(holder);
@@ -240,13 +241,10 @@ impl DocumentQueryOperation {
     }
 
     /// The local answer for the caller's role.
-    fn local_answer(
-        &mut self,
-        result: Result<MetadataQueryResults, MetadataApiError>,
-    ) -> QueryTurn {
+    fn local_answer(&mut self, result: IoResult) -> QueryTurn {
         let stats = match self.role {
             LocalRole::Replica => {
-                let result = result.map_err(|_| MetadataReadError::Unavailable);
+                let result = queried(result, replica_error);
                 return self.answered(self.local_node, result);
             }
             LocalRole::Only => MetadataFanoutStats {
@@ -261,7 +259,7 @@ impl DocumentQueryOperation {
             },
         };
         Ok(Next::Done(MetadataQueryExecution {
-            results: result?,
+            results: queried(result, map_query_error)?,
             fanout_stats: stats,
         }))
     }
@@ -277,10 +275,22 @@ fn materialized(result: IoResult) -> Result<(), MetadataApiError> {
 }
 
 /// The results of a local query, or why there are none.
-fn queried(result: IoResult) -> Result<MetadataQueryResults, MetadataApiError> {
+fn queried<E: From<IoError>>(
+    result: IoResult,
+    refusal: fn(MetadataError) -> E,
+) -> Result<MetadataQueryResults, E> {
     result
         .child::<MetadataQueryResults, MetadataError>()?
-        .map_err(map_query_error)
+        .map_err(refusal)
+}
+
+/// Why a replica has no results: every replica refuses what its store refuses, anything else
+/// may only be this replica, also a graph it does not hold yet.
+pub(crate) fn replica_error(error: MetadataError) -> MetadataReadError {
+    match metadata_read_error(error) {
+        MetadataReadError::Refused => MetadataReadError::Refused,
+        _ => MetadataReadError::Unavailable,
+    }
 }
 
 #[cfg(test)]

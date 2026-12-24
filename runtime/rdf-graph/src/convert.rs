@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::entity_patch::craqle_patch_request;
+use aruna_core::entity_patch::{craqle_patch_request, normalize_entity_id};
 use aruna_core::id::NodeId;
 use aruna_core::metadata::{
     MetadataBatch, MetadataBatchSource, MetadataCrateRequest, MetadataDot, MetadataError,
@@ -221,27 +221,31 @@ pub(crate) fn plan_batch(
             format!("metadata graph `{graph_iri}` is not materialized yet"),
         ))));
     }
+    let entity = |jsonld: &str| {
+        let version = node.crate_version(&graph).unwrap_or_default();
+        craqle_patch_request(&graph, version, jsonld).map_err(Box::new)
+    };
     let plan = || -> Result<_, Box<CraqleError>> {
         let changes = match source {
             MetadataBatchSource::ReplaceRoCrate { jsonld } => {
                 node.plan_rocrate_document_checked(auth, &graph, jsonld)
             }
             MetadataBatchSource::UpsertDataEntity { jsonld } => {
-                node.plan_patch_data(auth, &craqle_patch_request(&graph, jsonld)?)
+                node.plan_patch_data(auth, &entity(jsonld)?)
             }
             MetadataBatchSource::UpsertContextualEntity { jsonld } => {
-                node.plan_patch_contextual(auth, &craqle_patch_request(&graph, jsonld)?)
+                node.plan_patch_contextual(auth, &entity(jsonld)?)
             }
             MetadataBatchSource::RemoveDataEntity { id } => {
                 let request = RemoveEntityRequest {
                     graph: graph.clone(),
-                    entity_id: id.clone(),
+                    entity_id: normalize_entity_id(id),
                 };
                 node.plan_remove_data(auth, &request)
             }
             MetadataBatchSource::ReplaceDataEntity { jsonld } => {
                 // Every stored predicate of the subject is replaced, so the ones the entity omits go.
-                let mut request = craqle_patch_request(&graph, jsonld)?;
+                let mut request = entity(jsonld)?;
                 let subject = DescribeRequest {
                     graph: &graph,
                     subject_id: &request.entity.entity_id,

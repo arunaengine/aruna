@@ -137,6 +137,32 @@ async fn head_through_holder() {
     assert_eq!(output.version_id.as_deref(), Some(version.as_str()));
 }
 
+// The AWS command line asks for the tags of a file before it copies it in parts: a version a
+// HEAD describes has none, here and through the member that holds it.
+#[tokio::test]
+async fn empty_tag_set() {
+    let members = members(3, &["h", "p"], 0).await;
+    let version = put(&members, 1, "q/far", b"held").await;
+    for on in [2, 0] {
+        let node = &members.nodes[on];
+        let tags = async |key: &str| {
+            let input = s3s::dto::GetObjectTaggingInput {
+                bucket: BUCKET.to_string(),
+                key: key.to_string(),
+                ..Default::default()
+            };
+            let get = request(input, Method::GET, members.user_on(on), node.bucket().await);
+            let answer = node.service.get_object_tagging(at(get, key, "tagging"));
+            answer.await.map(|response| response.output)
+        };
+        let output = tags("q/far").await.unwrap();
+        assert!(output.tag_set.is_empty());
+        assert_eq!(output.version_id.as_deref(), Some(version.as_str()));
+        let missing = tags("q/none").await.unwrap_err();
+        assert_eq!(missing.status_code(), Some(http::StatusCode::NOT_FOUND));
+    }
+}
+
 // A delete of a key another member coordinates sets its marker there, and a bulk delete
 // keeps local keys and exact versions here while each foreign key goes to its coordinator.
 #[tokio::test]
@@ -909,7 +935,9 @@ async fn part_copy_paths() {
         copy.headers
             .insert("x-amz-copy-source", header.parse().unwrap());
         let output = node.service.upload_part_copy(copy).await.unwrap().output;
-        assert!(output.copy_part_result.is_some(), "{source}");
+        // The completion of an upload with a composite SHA256 has to name each part's checksum.
+        let part = output.copy_part_result.expect("a part result");
+        assert!(part.checksum_sha256.is_some(), "{source}");
     }
     assert_eq!(
         listed(&members, 0, key, &upload_id).await,
@@ -1730,6 +1758,15 @@ async fn copies_answer_stale() {
         let answer = node.service.head_object(head).await.unwrap();
         assert_eq!(answer.output.content_length, Some(3));
         assert_eq!(answer.headers.get(STALE_HEADER).unwrap(), stale.as_str());
+        let input = s3s::dto::GetObjectTaggingInput {
+            bucket: BUCKET.to_string(),
+            key: "k/1".to_string(),
+            ..Default::default()
+        };
+        let tags = request(input, Method::GET, members.user_on(on), node.bucket().await);
+        let answer = node.service.get_object_tagging(at(tags, "k/1", "tagging"));
+        let mark = answer.await.unwrap().headers.remove(STALE_HEADER);
+        assert_eq!(mark.expect("the tags are marked"), stale.as_str());
 
         let error = get_error(&members, on, "k/none").await;
         assert_eq!(*error.code(), s3s::S3ErrorCode::NoSuchKey);
@@ -1805,4 +1842,70 @@ async fn copy_read_marked() {
         .await;
     let text = service.answer_text(answer.unwrap()).await.unwrap();
     assert_eq!(text, "k/1");
+}
+
+/// The errors of a replication rule from and to a bucket whose set has `count` members.
+async fn rule_errors(count: u8, boundaries: &[&str]) -> Vec<Option<String>> {
+    use aruna_core::structs::storage::replication::ArunaArn;
+    use s3s::dto::{
+        Destination, PutBucketReplicationInput, ReplicationConfiguration, ReplicationRule,
+        ReplicationRuleStatus,
+    };
+    let members = members(count, boundaries, 0).await;
+    let node = &members.nodes[0];
+    let bound = node.bucket().await;
+    let mut plain = bound.clone();
+    plain.distribution = None;
+    let create = aruna_ops_data::s3::bucket::create::CreateBucketOperation::new;
+    let create = create("plain".to_string(), plain.clone());
+    let created = aruna_runner::driver::drive(create, node.service.state.as_ref()).await;
+    created.unwrap();
+    let mut codes = Vec::new();
+    for (source, target, info) in [(BUCKET, "plain", bound), ("plain", BUCKET, plain)] {
+        let target = ArunaArn::s3_bucket(members.realm_id, node.node_id(), target).unwrap();
+        let rule = ReplicationRule {
+            delete_marker_replication: None,
+            destination: Destination {
+                access_control_translation: None,
+                account: None,
+                bucket: target.to_string(),
+                encryption_configuration: None,
+                metrics: None,
+                replication_time: None,
+                storage_class: None,
+            },
+            existing_object_replication: None,
+            filter: None,
+            id: None,
+            prefix: None,
+            priority: None,
+            source_selection_criteria: None,
+            status: ReplicationRuleStatus::from_static(ReplicationRuleStatus::ENABLED),
+        };
+        let input = PutBucketReplicationInput {
+            bucket: source.to_string(),
+            replication_configuration: ReplicationConfiguration {
+                role: "arn:aruna:replication-role".to_string(),
+                rules: vec![rule],
+            },
+            checksum_algorithm: None,
+            content_md5: None,
+            expected_bucket_owner: None,
+            token: None,
+        };
+        let put = request(input, Method::PUT, members.user_on(0), info);
+        let answer = node.service.put_bucket_replication(put).await;
+        codes.push(answer.err().map(|error| error.code().as_str().to_string()));
+    }
+    codes
+}
+
+// A bucket stored on several nodes is neither the source nor the target of a replication rule.
+// The only member of a set has every file, so its bucket is a source.
+#[tokio::test]
+async fn replication_refused() {
+    let refused = Some("InvalidRequest".to_string());
+    let several = rule_errors(2, &["h"]).await;
+    assert_eq!(several, [refused.clone(), refused.clone()]);
+    assert_eq!(rule_errors(1, &[]).await, [None, refused]);
 }

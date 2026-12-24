@@ -129,6 +129,12 @@ impl DistributionSnapshot {
             .find(|member| member.member_id == member_id)
     }
 
+    /// Whether `member_id` alone stores the bucket; a leaving member holds no range.
+    pub fn sole_member(&self, member_id: Ulid) -> bool {
+        (self.config.members.iter())
+            .all(|member| member.member_id == member_id || member.state == MemberState::Leaving)
+    }
+
     /// The range holding `key`; ranges are complete, so a valid snapshot always has one.
     pub fn range_for(&self, key: &str) -> Option<&KeyRange> {
         let ranges = &self.config.ranges;

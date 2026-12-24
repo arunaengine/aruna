@@ -294,6 +294,56 @@ async fn copy_stage_checks() {
     let planned: CopiedFile = postcard::from_bytes(&rows[0].2).unwrap();
     assert_eq!(SetHint::of_version(planned.dest_version), dist.hint());
 
+    // Two results of one name would replace each other in the target, so nothing is copied.
+    let copy_names = |mut firing: Firing| -> Result<Vec<String>, String> {
+        while firing.stages[1].receipt.copied.len() < firing.stages[0].receipt.outputs.len() {
+            let local = (env.node, env.realm);
+            let mut op = CopyStageOp::new(auto.clone(), firing.clone(), 1, local).unwrap();
+            op.stamp(1_000);
+            if let Next::Done(StageOutcome::Failed(reason)) = op.first().unwrap() {
+                return Err(reason);
+            }
+            let begun = Ok::<_, crate::plugins::rows::StoreError>(Begun::Fresh);
+            op.next(IoResult::Child(ChildOutcome::new(begun))).unwrap();
+            for _ in 0..2 {
+                let info = Ok::<_, GetBucketError>(bucket(env.group, None));
+                op.next(IoResult::Child(ChildOutcome::new(info))).unwrap();
+            }
+            let head = Ok::<_, HeadObjectError>(ref_head(100));
+            op.next(IoResult::Child(ChildOutcome::new(head))).unwrap();
+            for _ in 0..2 {
+                let allowed = Ok::<_, AuthorizeError>(());
+                op.next(IoResult::Child(ChildOutcome::new(allowed)))
+                    .unwrap();
+            }
+            let config = RealmConfigDocument::default_for_realm(env.realm, Vec::new());
+            let config = Ok::<_, GetConfigError>(config);
+            op.next(IoResult::Child(ChildOutcome::new(config))).unwrap();
+            let counted = Ok::<_, AutomationError>(());
+            let planned = op.next(IoResult::Child(ChildOutcome::new(counted)));
+            let Next::Call(IoCall::Write(rows)) = planned.unwrap() else {
+                panic!("expected copy plan write");
+            };
+            let copied = postcard::from_bytes(&rows[0].2).unwrap();
+            firing.stages[1].receipt.copied.push(copied);
+        }
+        let copied = firing.stages[1].receipt.copied.iter();
+        Ok(copied.map(|file| file.dest_key.clone()).collect())
+    };
+    let delivered = copy_names(firing.clone());
+    assert_eq!(delivered, Ok(vec!["d/f1.dat".into(), "d/f2.dat".into()]));
+    let mut samples = firing.clone();
+    for (file, key) in (samples.stages[0].receipt.outputs.iter_mut())
+        .zip(["r/sampleA/report.html", "r/sampleB/report.html"])
+    {
+        file.key = Some(key.into());
+    }
+    let clash = copy_names(samples);
+    assert!(
+        matches!(&clash, Err(reason) if reason.contains("d/report.html")),
+        "{clash:?}"
+    );
+
     // Resolving file 1 of 2 as done fails when the destination object is missing.
     let stage_id = stage_intent_id(firing.firing_id, "copy");
     let intent = call_intent(

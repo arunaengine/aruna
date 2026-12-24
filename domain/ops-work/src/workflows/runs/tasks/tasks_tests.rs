@@ -1095,7 +1095,7 @@ fn refreshes_peer_demand() {
                 groups: vec![DemandGroup {
                     group_id: run.group_id,
                     families,
-                    truncated: false,
+                    rest: Default::default(),
                 }],
                 ..Default::default()
             },
