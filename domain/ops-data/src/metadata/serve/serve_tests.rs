@@ -600,3 +600,44 @@ fn refused_query_told() {
     };
     assert_eq!(result, Err(MetadataReadError::Refused));
 }
+
+/// A realm config under which every node of `seeds` may hold metadata.
+fn holding(seeds: &[u8]) -> RealmConfigDocument {
+    let mut config = RealmConfigDocument::default_for_realm(RealmId([1u8; 32]), Vec::new());
+    config.seed_default_placement();
+    for seed in seeds {
+        config.ensure_node(node(*seed), RealmNodeKind::Server);
+    }
+    config
+}
+
+fn held_record() -> MetadataRegistryRecord {
+    let ExportMetadataResult::Raw { record, .. } = profile_export("{}") else {
+        panic!("expected a raw export");
+    };
+    record
+}
+
+#[test]
+fn refused_document_told() {
+    let holders = holding(&[1, 2]);
+    let ask = PathAsk::Query {
+        document_id: profile_id(),
+        sparql: "ASK {}".to_string(),
+    };
+    let digest = holders.digest().unwrap();
+    let mut query = PathReadOperation::new((node(2), local()), None, digest, ask);
+    query.first().unwrap();
+    assert!(runs_child(
+        query.next(child(Ok::<_, GetConfigError>(holders)))
+    ));
+    let anonymous: Result<Option<AuthContext>, MetadataReadError> = Ok(None);
+    assert!(runs_child(query.next(child(anonymous))));
+    let record: Result<MetadataRegistryRecord, MetadataApiError> = Ok(held_record());
+    assert!(runs_child(query.next(child(record))));
+    let answer = query.next(over_limit());
+    let Ok(Next::Done(MetadataTransportMessage::DocumentQueryResults { result })) = answer else {
+        panic!("expected the query answer");
+    };
+    assert_eq!(result, Err(MetadataReadError::Refused));
+}

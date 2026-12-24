@@ -158,3 +158,26 @@ fn refusal_outlasts_misses() {
     let forbidden = query.answered(node(2), Err(MetadataReadError::Forbidden));
     assert_eq!(forbidden, Err(MetadataApiError::Forbidden));
 }
+
+#[test]
+fn refused_query_ends() {
+    // No other replica can answer a query the store refuses for good; one out of time may pass.
+    let answered = |error: MetadataError| {
+        let (mut query, _) = readable(request(None, false));
+        query.holders = VecDeque::from([node(1), node(2)]);
+        query.next_holder().unwrap();
+        query.next(child(Ok::<_, StorageReadError>(true))).unwrap();
+        query.next(child(Err::<MetadataQueryResults, _>(error)))
+    };
+    let limit = MetadataError::InvalidInput("result rows exceeds limit 10000".to_string());
+    let refused = answered(limit);
+    assert!(
+        matches!(refused, Err(MetadataApiError::InvalidQuery(_))),
+        "{refused:?}"
+    );
+    let late = answered(MetadataError::TimedOut("too slow".to_string()));
+    assert!(
+        matches!(late, Ok(Next::Call(IoCall::Effect(_)))),
+        "{late:?}"
+    );
+}
