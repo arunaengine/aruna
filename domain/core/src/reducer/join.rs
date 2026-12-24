@@ -20,7 +20,6 @@ use crate::admin_documents::{AdminDocumentDot, AdminDocumentTarget, AdminRoleDef
 use crate::id::NodeId;
 use crate::id_mint::NewEvent;
 use crate::structs::identity::auth::Role;
-use crate::user::validation::DEACTIVATED_ATTRIBUTE;
 
 /// The versions of one path that nothing replaced yet.
 type Live = BTreeMap<AdminDocumentDot, Option<String>>;
@@ -63,12 +62,10 @@ impl AdminDocumentState {
         let paths = self
             .held_paths()
             .filter(|path| !path.starts_with(REPLACED_PREFIX));
-        let status_path = user_attribute_path(DEACTIVATED_ATTRIBUTE);
         let value = |path: String| {
             let version = self.version_for_path(&path);
             let value = version.and_then(|version| version.value.clone());
-            let status = || self.contradicted_status().filter(|_| path == status_path);
-            (path.clone(), value.or_else(status))
+            (path, value)
         };
         paths.map(value).collect()
     }

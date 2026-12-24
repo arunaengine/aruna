@@ -102,8 +102,6 @@ fn switched_off_stays() {
         let state = joined(&[&changed(1, one), &changed(2, other)]);
         let shown = state.whole_user(user_id()).attributes.remove(&key);
         assert_eq!(shown.as_deref(), reason);
-        let path = user_attribute_path(&key);
-        assert_eq!(state.live_values()[&path].as_deref(), reason);
     }
 }
 

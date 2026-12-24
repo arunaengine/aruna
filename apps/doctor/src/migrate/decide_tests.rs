@@ -6,10 +6,15 @@ use super::super::admin_events::{OpenCause, OpenChange};
 use super::super::export::tests::exported;
 use super::super::tests::OldFolder;
 use super::*;
-use aruna_core::reducer::paths::group_user_path;
+use aruna_core::admin_documents::AdminDocumentDot;
+use aruna_core::reducer::AdminAttributeVersion;
+use aruna_core::reducer::paths::{GROUP_DELETED_PATH, group_user_path};
 use aruna_core::state_event::verify_state;
 use aruna_core::structs::identity::features::resolve;
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+use aruna_core::structs::identity::group_delete::{
+    GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
+};
 use aruna_core::structs::identity::realm::{
     MetadataReplicationConfig, RealmAuthorizationDocument, RealmDiscoveryConfig, RealmNodeKind,
 };
@@ -335,6 +340,14 @@ fn tells_leaving_documents() {
     assert!(entry.starts_with(&format!("group {}", group())), "{entry}");
     assert!(leaves(1, 2) || leaves(2, 1), "{entry}");
 
+    // A node takes an account that it lacks for an active one.
+    let off = switched(user(7), 1, Some("true"));
+    let config = placed_settings(Some(1), Vec::new());
+    let nodes_off = [1, 2].map(|seed| holding(seed, vec![config.clone(), off.clone()]));
+    let list = Decision::new(&nodes_off, node(1)).unwrap().differences;
+    let told = |entry: &&String| entry.contains("missing counts as active on node");
+    assert_eq!(list.others.iter().filter(told).count(), 1, "{list}");
+
     // Without a holder it would go away on every node.
     let nowhere = AffinityRule {
         matcher: LabelMatch {
@@ -442,11 +455,31 @@ fn lists_disabled_account() {
         switched(user_id, 2, None),
     ];
     let old = AdminDocumentState::joined(&states).unwrap();
+    let mut settled = old.clone();
+    let (key, value) = (DEACTIVATED_ATTRIBUTE.to_string(), "true".to_string());
+    let set = AdminDocumentOperation::UserAttributeSet { key, value };
+    change(&mut settled, 2, set);
+    let nodes = [
+        holding(1, vec![settings(), old.clone()]),
+        holding(2, vec![settings(), settled]),
+    ];
+    // Another node has settled it already.
+    let list = Decision::new(&nodes, node(1))
+        .unwrap()
+        .differences
+        .to_string();
+    let told = format!(
+        "that the account is switched off counts for all. node {} had",
+        node(1)
+    );
+    assert!(list.contains(&told), "{list}");
     let nodes = [1, 2].map(|seed| holding(seed, vec![settings(), old.clone()]));
     let decision = Decision::new(&nodes, node(1)).unwrap();
     let list = decision.differences.to_string();
     assert!(
-        list.contains(&format!("user {user_id}: changes of its status")),
+        list.contains(&format!(
+            "user {user_id}: that the account is switched off counts"
+        )),
         "{list}"
     );
 }
@@ -488,8 +521,134 @@ fn keeps_active_administrator() {
         error.contains("no administrator with an active account"),
         "{error}"
     );
-    // Where all nodes agree on such an administrator, the decision changes nothing.
-    Decision::new(&nodes(&given), node(1)).unwrap();
+    // The first node still had that account active. Where all have it off, nothing changes.
+    let mut split = nodes(&given);
+    assert!(Decision::new(&split, node(1)).is_err());
+    split[0].states.push(off.clone());
+    Decision::new(&split, node(1)).unwrap();
+    // If one node alone holds the account, only its word counts.
+    let held_by = |holder: u8| {
+        [1, 2].map(|seed| {
+            let mut states = vec![placed_settings(Some(1), Vec::new()), given.clone()];
+            states.extend((seed == holder).then(|| off.clone()));
+            holding(seed, states)
+        })
+    };
+    let decided = [1, 2].map(|holder| Decision::new(&held_by(holder), node(1)).is_ok());
+    assert_ne!(decided[0], decided[1]);
+}
+
+// One node removes a role while another one gives it to a user. The role goes, and the list promises
+// it to nobody.
+#[test]
+fn removed_role_goes() {
+    let (mut base, _) = members();
+    let roles = GroupAuthorizationDocument::default_group_doc(user(1), REALM, group()).roles;
+    let role = roles
+        .into_values()
+        .find(|role| role.name == "viewer")
+        .unwrap();
+    let (role_id, user_id) = (role.role_id, user(7));
+    let role = AdminRoleDefinition::from(&role);
+    change(
+        &mut base,
+        1,
+        AdminDocumentOperation::GroupRoleCreated { role },
+    );
+    let mut granted = base.clone();
+    let grant = AdminDocumentOperation::GroupAssignmentAdded { role_id, user_id };
+    change(&mut granted, 1, grant);
+    change(
+        &mut base,
+        2,
+        AdminDocumentOperation::GroupRoleRemoved { role_id },
+    );
+    let nodes = [
+        holding(1, vec![settings(), granted]),
+        holding(2, vec![settings(), base]),
+    ];
+    let list = Decision::new(&nodes, node(1)).unwrap().differences;
+    let [entry] = &list.others[..] else {
+        panic!("{list}");
+    };
+    let told = format!("the role {role_id} goes for all. node {} had", node(1));
+    assert!(entry.contains(&told), "{entry}");
+}
+
+// Two changes show and hide a part of a profile. It is hidden, and the list says so. Two names leave
+// the account without one.
+#[test]
+fn tells_hidden_profile() {
+    let shown = |seed, value: &str| {
+        let mut state = AdminDocumentState::new(AdminDocumentTarget::User { user_id: user(7) });
+        let key = "profile.visibility.email".to_string();
+        let name = format!("name {seed}");
+        let value = value.to_string();
+        change(
+            &mut state,
+            seed,
+            AdminDocumentOperation::UserAttributeSet { key, value },
+        );
+        change(
+            &mut state,
+            seed,
+            AdminDocumentOperation::UserNameSet { name },
+        );
+        holding(seed, vec![settings(), state])
+    };
+    let nodes = [shown(1, "public"), shown(2, "private")];
+    let list = Decision::new(&nodes, node(1))
+        .unwrap()
+        .differences
+        .to_string();
+    let hidden = format!(
+        "profile.visibility.email` counts for all. node {} had",
+        node(1)
+    );
+    assert!(list.contains(&hidden), "{list}");
+    assert!(list.contains("`user.name` goes for all"), "{list}");
+}
+
+// Only one node heard that a group was deleted. That is one line, and not one for each value.
+#[test]
+fn tells_deleted_group() {
+    let (state, _) = members();
+    let mut deleted = state.clone();
+    let plan = GroupDeletePlan {
+        request_id: Ulid::from_parts(6, 6),
+        group_id: group(),
+        realm_id: REALM,
+        owner: user(1),
+        requested_by: user(1),
+        coordinator: node(2),
+        nodes: [node(1), node(2)].into(),
+    };
+    let record = GroupDeleteRecord {
+        plan,
+        phase: GroupDeletePhase::Deleted,
+        deleted_by: Some(user(1)),
+        event: None,
+    };
+    let version = AdminAttributeVersion {
+        value: Some(serde_json::to_string(&record).unwrap()),
+        dot: AdminDocumentDot {
+            event_id: Ulid::from_parts(9, 9),
+            origin_node_id: node(2),
+            origin_seq: 1,
+        },
+    };
+    let path = GROUP_DELETED_PATH.to_string();
+    deleted.user_subject_ids.insert(path, version);
+    let nodes = [
+        holding(1, vec![settings(), state]),
+        holding(2, vec![settings(), deleted]),
+    ];
+    let list = Decision::new(&nodes, node(1)).unwrap().differences;
+    let [entry] = &list.others[..] else {
+        panic!("{list}");
+    };
+    let told = format!("its deletion counts for all. node {} had", node(1));
+    assert!(entry.contains(&told), "{entry}");
 }
 
 // Two nodes gave a group different owners. The list names the one that counts.
@@ -567,12 +726,28 @@ fn decides_other_settings() {
         let strategy_id = Ulid::from_bytes([seed; 16]);
         let set = AdminDocumentOperation::JobFamilySet { strategy_id };
         change(&mut state, seed, set);
+        let strategy = PlacementStrategy {
+            strategy_id: Ulid::from_bytes([9; 16]),
+            name: format!("strategy of node {seed}"),
+            replica_count: None,
+            distinct_locations: false,
+            affinity: Vec::new(),
+            shard_count: 4,
+        };
+        let set = AdminDocumentOperation::PlacementStrategyUpserted { strategy };
+        change(&mut state, seed, set);
         holding(seed, vec![state])
     });
     let decision = Decision::new(&nodes, node(1)).unwrap();
     let config = decision.states.iter().find_map(whole_config).unwrap();
     assert_eq!(config.description, "realm of node 2");
     assert_eq!(config.family_strategy_id, Ulid::from_bytes([2; 16]));
+    // A strategy with two definitions counts nowhere, as in the old release.
+    let strategy_id = Ulid::from_bytes([9; 16]);
+    assert!(config.strategy(&strategy_id).is_none());
+    let list = decision.differences.to_string();
+    let told = format!("strategies.{strategy_id}` goes for all");
+    assert!(list.contains(&told), "{list}");
     assert_eq!(decision.differences.added.len(), 2);
 }
 

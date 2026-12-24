@@ -10,8 +10,9 @@ use aruna_core::id::NodeId;
 use aruna_core::placement::{target_placement_ref, try_resolve_holders};
 use aruna_core::reducer::AdminDocumentState;
 use aruna_core::reducer::paths::{
-    DISPLAY_NAME_PATH, GROUP_OWNER_PATH, parse_config_node, parse_group_assignment,
-    parse_group_role, parse_realm_assignment, parse_realm_role,
+    DISPLAY_NAME_PATH, GROUP_DELETED_PATH, GROUP_OWNER_PATH, parse_config_node,
+    parse_group_assignment, parse_group_role, parse_realm_assignment, parse_realm_role,
+    user_attribute_path,
 };
 use aruna_core::reducer::revocation::revoked_token_entry;
 use aruna_core::state_event::sync_target;
@@ -19,6 +20,7 @@ use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::types::RoleId;
 use aruna_core::user::id::UserId;
+use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
 use commonstorage::backup::BackupError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
@@ -54,18 +56,9 @@ impl Differences {
         let target = sync_target(&joined.target);
         let document = document_name(joined);
         let key = reducer_state_key(&joined.target);
-        // A last administrator stays assigned, although the values contradict each other.
-        let mut assigned = result.materialized_group_assignments();
-        assigned.extend(result.materialized_realm_assignments());
-        let is_assigned = |(role_id, user_id): (RoleId, UserId)| {
-            (assigned.get(&role_id)).is_some_and(|users| users.contains(&user_id))
-        };
-        let mut values = joined.live_values();
-        for (path, value) in &mut values {
-            if let Some(found) = assignment(path).filter(|found| is_assigned(*found)) {
-                *value = Some(found.1.to_string());
-            }
-        }
+        let values = new_values(joined, result);
+        let counts = |path: &String| values.get(path).is_some_and(Option::is_some);
+        let is_deleted = result.group_deletion().is_some();
         let empty = AdminDocumentState::new(joined.target.clone());
         let mut refused: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
         let mut changed: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
@@ -82,10 +75,7 @@ impl Differences {
             });
             let events = events.map(|change| change.event_id).collect();
             let mut refusals = joined.refused_paths(held.unwrap_or(&empty), &events);
-            refusals.retain(|path| match assignment(path) {
-                Some(found) => is_assigned(found),
-                None => gives_right(path),
-            });
+            refusals.retain(|path| gives_right(path) && counts(path));
             for path in &refusals {
                 refused.entry(path.clone()).or_default().push(node.node_id);
             }
@@ -98,13 +88,19 @@ impl Differences {
             if !keeps {
                 leaving.push(node.node_id);
             }
-            let own = held.live_values();
+            let own = old_values(held);
+            // The list names a role that goes, and not each of its users.
+            let gone = &roles_of(&own) - &roles_of(&values);
+            let is_gone =
+                |path: &str| assignment(path).is_some_and(|(role, _)| gone.contains(&role));
             let paths: BTreeSet<&String> = values.keys().chain(own.keys()).collect();
             let differs = |path: &&String| {
                 let value = |values: &BTreeMap<String, Option<String>>| {
                     values.get(*path).cloned().flatten()
                 };
-                value(&values) != value(&own) && !refusals.contains(*path)
+                let is_told = !is_deleted || *path == GROUP_DELETED_PATH;
+                let is_known = refusals.contains(*path) || is_gone(path);
+                value(&values) != value(&own) && is_told && !is_known
             };
             let (tokens, paths): (Vec<_>, Vec<_>) = (paths.into_iter().filter(differs))
                 .partition(|path| revoked_token_entry(path).is_some());
@@ -133,6 +129,12 @@ impl Differences {
             self.others.push(format!(
                 "{document} leaves {nodes}, since its shard is on {keepers}"
             ));
+            if counts(&user_attribute_path(DEACTIVATED_ATTRIBUTE)) {
+                self.others.push(format!(
+                    "{document} is switched off, but an account that is missing counts as active on \
+                     {nodes}. Keys that this user got there after the switch may still work"
+                ));
+            }
         }
         self.others.extend(revoked);
         for (path, nodes) in refused {
@@ -249,6 +251,64 @@ fn target_name(target: &AdminDocumentTarget) -> String {
     }
 }
 
+type Values = BTreeMap<String, Option<String>>;
+
+/// What counts for all after the decision. The `result` also knows the definitions of its roles, so
+/// it tells which last administrator stays.
+fn new_values(joined: &AdminDocumentState, result: &AdminDocumentState) -> Values {
+    let mut assigned = result.materialized_group_assignments();
+    assigned.extend(result.materialized_realm_assignments());
+    let mut values = shown_values(joined);
+    for (path, value) in &mut values {
+        if let Some((role_id, user_id)) = assignment(path) {
+            let users = assigned.get(&role_id);
+            let is_assigned = users.is_some_and(|users| users.contains(&user_id));
+            *value = is_assigned.then(|| user_id.to_string());
+        }
+    }
+    values
+}
+
+/// What the old release made of a state. Contradicting changes left an account active there, and it
+/// knew no last administrator.
+fn old_values(held: &AdminDocumentState) -> Values {
+    let mut values = shown_values(held);
+    if held.contradicted_status().is_some() {
+        values.insert(user_attribute_path(DEACTIVATED_ATTRIBUTE), None);
+    }
+    let roles = roles_of(&values);
+    for (path, value) in &mut values {
+        if assignment(path).is_some_and(|(role_id, _)| !roles.contains(&role_id)) {
+            *value = None;
+        }
+    }
+    values
+}
+
+/// The values of a state, where a contradiction decides over some: it hides a part of a profile. Of a
+/// deleted group nothing else counts.
+fn shown_values(state: &AdminDocumentState) -> Values {
+    if state.group_deletion().is_some() {
+        return [(GROUP_DELETED_PATH.to_string(), Some(String::new()))].into();
+    }
+    let mut values = state.live_values();
+    if let AdminDocumentTarget::User { user_id } = state.target {
+        let mut shown = state.whole_user(user_id).attributes;
+        for (path, value) in &mut values {
+            if let Some(key) = path.strip_prefix("user.attributes.") {
+                *value = shown.remove(key);
+            }
+        }
+    }
+    values
+}
+
+fn roles_of(values: &Values) -> BTreeSet<RoleId> {
+    let live = values.iter().filter(|(_, value)| value.is_some());
+    live.filter_map(|(path, _)| parse_group_role(path).or_else(|| parse_realm_role(path)))
+        .collect()
+}
+
 fn assignment(path: &str) -> Option<(RoleId, UserId)> {
     parse_group_assignment(path).or_else(|| parse_realm_assignment(path))
 }
@@ -292,6 +352,12 @@ fn value_name(state: &AdminDocumentState, path: &str) -> String {
     }
     if let Some(role_id) = parse_group_role(path).or_else(|| parse_realm_role(path)) {
         return role(role_id);
+    }
+    if path == GROUP_DELETED_PATH {
+        return "its deletion".to_string();
+    }
+    if path == user_attribute_path(DEACTIVATED_ATTRIBUTE) {
+        return "that the account is switched off".to_string();
     }
     match parse_config_node(path) {
         Some(node_id) => format!("node {node_id} in the realm"),
