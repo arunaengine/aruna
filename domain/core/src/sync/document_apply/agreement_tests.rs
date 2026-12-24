@@ -36,7 +36,7 @@ use crate::structs::identity::realm::{
 };
 use crate::structs::identity::user::User;
 use crate::user::id::UserId;
-use crate::user::validation::SERVICE_GROUP_ATTRIBUTE;
+use crate::user::validation::{DEACTIVATED_ATTRIBUTE, INSTALL_ATTRIBUTE, SERVICE_GROUP_ATTRIBUTE};
 
 /// The first nodes are honest, the last one is not.
 const HONEST: usize = NODES - 1;
@@ -689,6 +689,69 @@ fn stopped_state_releases() {
     world.nodes.push((node, BTreeSet::new()));
     let state = world.state(world.nodes.len() - 1, Subject::Group);
     assert_eq!(state.materialized_group_name().as_deref(), Some("group 7"));
+}
+
+/// Gives node 1 everything but the account, and the first two users the group.
+fn without_account() -> World {
+    let mut world = World::new();
+    world.make(0, 0, Change::Role(Subject::Group, 1, true));
+    let known = (0..world.rules.sent.len())
+        .filter(|index| world.rules.sent[*index].subject != Subject::Account);
+    world.give(1, &known.collect::<Vec<_>>(), false);
+    world
+}
+
+/// Lets a user who administers only the group change its account on a node, which takes that in.
+fn manage(world: &mut World, node: usize, op: AdminDocumentOperation) -> usize {
+    let (own, known) = world.clocks(node, Subject::Account);
+    let event = world.event(node, 1, Subject::Account, op, own, known);
+    world.send(event, Subject::Account, 1, None);
+    let index = world.rules.sent.len() - 1;
+    world.give(node, &[index], false);
+    index
+}
+
+// Two nodes create one service account before they hear of each other. Both creations count
+// everywhere, and so does what each of them does with the account before and after.
+#[test]
+fn twice_created_agrees() {
+    let set = |key: &str, value: String| AdminDocumentOperation::UserAttributeSet {
+        key: key.to_string(),
+        value,
+    };
+    let off = |since: u64| set(DEACTIVATED_ATTRIBUTE, since.to_string());
+    let on = || AdminDocumentOperation::UserAttributeRemoved {
+        key: DEACTIVATED_ATTRIBUTE.to_string(),
+    };
+    let mut world = without_account();
+    let marker = || set(INSTALL_ATTRIBUTE, "install".to_string());
+    let create = set(SERVICE_GROUP_ATTRIBUTE, group().to_string());
+    let second = [create, marker(), off(5), on()];
+    let second = second.map(|op| manage(&mut world, 1, op));
+    let first = [marker(), off(7)].map(|op| manage(&mut world, 0, op));
+    world.give(0, &second, false);
+    let missing = |world: &World, node: usize| -> Vec<usize> {
+        let all = 0..world.rules.sent.len();
+        all.filter(|index| !world.nodes[node].1.contains(index))
+            .collect()
+    };
+    let rest = missing(&world, 1);
+    assert!(rest.ends_with(&first));
+    world.give(1, &rest, false);
+    // A third node hears of the second creation first.
+    let mut late = missing(&world, 2);
+    let account = |index: &usize| world.rules.sent[*index].subject == Subject::Account;
+    late.sort_by_key(|index| account(index) && !second.contains(index));
+    world.give(2, &late, false);
+    for node in [1, 2] {
+        assert_eq!(world.agreed(node), world.agreed(0), "node {node} agrees");
+    }
+    assert_eq!(world.agreed(0).account.service_group(), Some(group()));
+    let last = manage(&mut world, 1, on());
+    for node in [0, 2] {
+        world.give(node, &[last], false);
+        assert_eq!(world.agreed(node), world.agreed(1), "node {node} agrees");
+    }
 }
 
 proptest! {
