@@ -655,9 +655,11 @@ does not hold the document forwards the write to a holder that re-runs that chec
 caller's own token.
 
 **Behavior**
-- The entity is matched by its `@id`: the properties sent replace the stored ones of an existing
-  data entity with that id, and omitted properties stay. A property sent as `null` or `[]` is
-  removed. An entity with a new id is added and linked from the crate's root dataset.
+- The entity is matched by its `@id`. Every request needs `@type` and `name`, also for an existing
+  data entity, and both replace the stored ones. An entity with a new id is added and linked from
+  the crate's root dataset.
+- Of the other properties, those sent replace the stored ones and omitted properties stay. One
+  sent as `null` or `[]` is removed.
 - The rest of the crate, including its RO-Crate 1.2 or 1.3 version, is left untouched, and the
   document's visibility is unchanged.
 - Acceptance is durable but asynchronous: the revision may not be materialized, queryable,
@@ -871,9 +873,10 @@ does not hold the document forwards the write to a holder that re-runs that chec
 caller's own token.
 
 **Behavior**
-- The entity is matched by its `@id`: the properties sent replace the stored ones of an existing
-  contextual entity with that id, and omitted properties stay. A property sent as `null` or `[]`
-  is removed. An entity with a new id is added.
+- The entity is matched by its `@id`. Every request needs `@type` and `name`, also for an existing
+  contextual entity, and both replace the stored ones. An entity with a new id is added.
+- Of the other properties, those sent replace the stored ones and omitted properties stay. One
+  sent as `null` or `[]` is removed.
 - Contextual entities describe people, organizations, licenses and the like and are not linked
   from the root dataset as parts.
 - The surrounding crate retains its RO-Crate 1.2 or 1.3 version.
