@@ -8,7 +8,9 @@ use crate::tests::calls::{caller_of, child, node, runs_child};
 use aruna_core::bucket_read::GetBucketError;
 use aruna_core::metadata::api::{ExportMetadataResult, MetadataRawView};
 use aruna_core::metadata::protocol::MetadataPathCandidate;
-use aruna_core::metadata::{MaterializationState, MetadataRawRevision};
+use aruna_core::metadata::{
+    MaterializationState, MetadataError, MetadataQueryResults, MetadataRawRevision,
+};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::placement::record::{METADATA_HANDLE, PlacementRef};
@@ -572,4 +574,29 @@ fn create_needs_path() {
         write.next(child(caller)),
         Ok(Next::Done(MetadataTransportMessage::Reject(refused)))
     );
+}
+
+/// The store's answer to a query it refuses for good.
+fn over_limit() -> IoResult {
+    let limit = MetadataError::InvalidInput("result rows exceeds limit 10000".to_string());
+    child(Err::<MetadataQueryResults, _>(limit))
+}
+
+#[test]
+fn refused_query_told() {
+    // The asking node must tell a refused query from an outage of this node.
+    let request = MetadataTransportMessage::QueryGraphs {
+        auth_token: None,
+        graph_iris: None,
+        sparql: "ASK {}".to_string(),
+    };
+    let mut read = CallerReadOperation::new(node(2), local(), request, ReadReply::Query);
+    read.first().unwrap();
+    let anonymous: Result<Option<AuthContext>, MetadataReadError> = Ok(None);
+    assert!(runs_child(read.next(child(anonymous))));
+    let Ok(Next::Done(MetadataTransportMessage::QueryResults { result })) = read.next(over_limit())
+    else {
+        panic!("expected the query answer");
+    };
+    assert_eq!(result, Err(MetadataReadError::Refused));
 }

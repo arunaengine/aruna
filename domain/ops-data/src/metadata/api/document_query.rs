@@ -230,7 +230,11 @@ impl DocumentQueryOperation {
                 (self.auth_error).get_or_insert(MetadataApiError::Forbidden);
             }
             Err(MetadataReadError::NotFound) => {}
-            Err(MetadataReadError::Unavailable | MetadataReadError::TooLarge) => {
+            Err(
+                MetadataReadError::Unavailable
+                | MetadataReadError::TooLarge
+                | MetadataReadError::Refused,
+            ) => {
                 self.stats.nodes_failed += 1;
                 self.stats.failed_partitions.push(holder);
                 warn!(%holder, "Document query holder unavailable; trying the next replica");

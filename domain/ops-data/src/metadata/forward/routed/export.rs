@@ -318,7 +318,9 @@ impl RoutedExportOperation {
                     auth_error.get_or_insert(error);
                 }
                 Err(MetadataReadError::NotFound) => not_found += 1,
-                Err(MetadataReadError::Unavailable) => unavailable = true,
+                Err(MetadataReadError::Unavailable | MetadataReadError::Refused) => {
+                    unavailable = true
+                }
                 Err(MetadataReadError::TooLarge) => too_large = true,
             }
         }

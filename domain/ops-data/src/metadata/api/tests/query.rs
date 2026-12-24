@@ -570,11 +570,15 @@ fn unordered_runs_once() {
 #[test]
 fn failed_fetch_unavailable() {
     let query = ordered_query("SELECT DISTINCT ?s WHERE { ?s ?p ?o } ORDER BY ?s LIMIT 1");
-    let (fetched, runs) = run_fetch(&query.unwrap().unwrap(), Some(1), |_| {
-        Err(MetadataError::Backend("storage".to_string()))
-    });
-    assert_eq!(runs.len(), 1);
-    assert_eq!(fetched, Err(MetadataReadError::Unavailable));
+    let query = query.unwrap().unwrap();
+    for error in [
+        MetadataError::Backend("storage".to_string()),
+        MetadataError::TimedOut("too slow".to_string()),
+    ] {
+        let (fetched, runs) = run_fetch(&query, Some(1), |_| Err(error.clone()));
+        assert_eq!(runs.len(), 1);
+        assert_eq!(fetched, Err(MetadataReadError::Unavailable));
+    }
 }
 
 /// Runs a partition like craqle, which refuses results over its row limit instead of cutting them.

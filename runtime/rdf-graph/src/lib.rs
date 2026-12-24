@@ -461,6 +461,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn query_refusals_typed() {
+        // A query over the row limit never passes, while one out of time may pass on another node.
+        let dir = tempfile::tempdir().expect("graph dir");
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
+            .expect("graph opens");
+        let query = async |sparql: String, timeout| {
+            let scope = crate::read::ReadScope::Visible(Arc::new(|_| true));
+            (graph.query(scope, sparql, timeout, &tracing::Span::none())).await
+        };
+        let values = (0..=100)
+            .map(|value| format!("{value} "))
+            .collect::<String>();
+        let large =
+            format!("SELECT ?a ?b WHERE {{ VALUES ?a {{ {values} }} VALUES ?b {{ {values} }} }}");
+        let refused = query(large, std::time::Duration::from_secs(600)).await;
+        assert!(
+            matches!(refused, Err(MetadataError::InvalidInput(_))),
+            "{refused:?}"
+        );
+        let permits = graph.inner.read_permits.clone();
+        let all = u32::try_from(permits.available_permits()).expect("permits fit");
+        let _held = permits.acquire_many_owned(all).await.expect("permits");
+        let late = query("ASK {}".to_string(), std::time::Duration::ZERO).await;
+        assert!(matches!(late, Err(MetadataError::TimedOut(_))), "{late:?}");
+    }
+
+    #[tokio::test]
     async fn flush_without_sync() {
         let dir = tempfile::tempdir().expect("graph dir");
         let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())

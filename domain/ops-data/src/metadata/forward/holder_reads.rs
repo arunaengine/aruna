@@ -90,7 +90,11 @@ pub fn collect_profile_export(
                 auth_error.get_or_insert(error);
             }
             Err(MetadataReadError::NotFound) => not_found += 1,
-            Err(MetadataReadError::Unavailable | MetadataReadError::TooLarge) => unavailable = true,
+            Err(
+                MetadataReadError::Unavailable
+                | MetadataReadError::TooLarge
+                | MetadataReadError::Refused,
+            ) => unavailable = true,
         }
     }
     let all_not_found = holder_count > 0 && not_found == holder_count;
