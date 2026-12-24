@@ -47,7 +47,7 @@ pub struct SyncUpload {
     pub size: u64,
     /// Device-local version the realm node reads. Absent for a delete.
     pub local_version: Option<Ulid>,
-    /// The realm head a two-way delete expects to replace.
+    /// The realm head a two-way delete or upload expects to replace; the nil id expects none.
     pub remote_version: Option<Ulid>,
     pub queued_at_ms: u64,
     pub state: UploadState,

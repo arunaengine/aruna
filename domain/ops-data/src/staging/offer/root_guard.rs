@@ -11,7 +11,7 @@ use aruna_core::operation::Operation;
 use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::synced_folder::SyncBase;
 use aruna_core::types::{Key, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use ulid::Ulid;
 
 use super::super::offered_directory::OfferedDirectoryError;
@@ -19,25 +19,31 @@ use super::run::{source_answer, source_call};
 
 type OfferError = OfferedDirectoryError;
 
+/// The file id kept while no root is remembered; no file system gives it to a directory.
+const NO_ROOT: u64 = u64::MAX;
+
+/// The file id of a root and the paths below it that a drive is mounted at.
+pub(super) type RootLook = (u64, BTreeSet<String>);
+
 /// What a folder pass knows of its folder before the walk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RootGuard {
     pub folder_id: Ulid,
 }
 
-/// Runs after a walk and before its result is recorded. An unmounted drive leaves a directory with
-/// another file id, so only the remembered one may miss synced files. Another one is remembered
+/// Runs after a walk and before its result is recorded. An unmounted drive leaves another file id
+/// or a mount point less, so only the remembered root may miss synced files. Another is remembered
 /// once it holds all of them, the first one, as after an upgrade, once it holds any unchanged.
 #[derive(Debug, PartialEq)]
 pub(super) struct GuardRootOperation {
     guard: RootGuard,
     root: String,
-    /// The file id of the root before the walk.
-    opened: u64,
-    /// Whether the root was the same directory after the walk.
+    /// The root before the walk.
+    opened: RootLook,
+    /// Whether it was the same after the walk.
     steady: bool,
-    /// Whether an earlier pass remembered a directory.
-    known: bool,
+    /// The remembered root and every drive seen below it since.
+    known: RootLook,
     /// Whether the walk found any synced file unchanged, and whether it missed one.
     found: bool,
     missed: bool,
@@ -51,6 +57,7 @@ pub(super) struct GuardRootOperation {
 enum GuardStep {
     Identify,
     Remembered,
+    Seen,
     Bases,
     Store,
 }
@@ -68,14 +75,23 @@ impl Operation for GuardRootOperation {
     fn next(&mut self, result: IoResult) -> GuardTurn {
         match self.step {
             GuardStep::Identify => {
-                self.steady = root_answer(result)? == self.opened;
+                let closed = root_answer(result)?;
+                self.steady = closed == self.opened;
+                // Nobody knows what the walk missed while a drive came or went.
+                self.missed = closed.1 != self.opened.1;
+                self.known.1 = &closed.1 | &self.opened.1;
                 self.step = GuardStep::Remembered;
                 let key = root_key(self.guard.folder_id);
                 Ok(Next::Call(read_row(NODE_STATE_KEYSPACE, key)))
             }
-            GuardStep::Remembered => self.remembered(result.value()?),
+            GuardStep::Remembered => self.remembered(result.value()?.as_deref()),
+            GuardStep::Seen => {
+                result.done()?;
+                self.judge()
+            }
             GuardStep::Bases => {
-                let strict = self.known || !self.steady;
+                let away = self.known.1 != self.opened.1;
+                let strict = self.known.0 != NO_ROOT || !self.steady || away;
                 for (key, base) in self.bases.take(result)? {
                     let Some((path, fingerprint)) = synced_file(&key, &base) else {
                         continue;
@@ -106,7 +122,7 @@ impl GuardRootOperation {
     pub(super) fn new(
         guard: RootGuard,
         root: String,
-        opened: u64,
+        opened: RootLook,
         walked: BTreeMap<String, String>,
     ) -> Self {
         let prefix = Key::from(guard.folder_id.to_bytes().to_vec());
@@ -115,7 +131,7 @@ impl GuardRootOperation {
             root,
             opened,
             steady: false,
-            known: false,
+            known: RootLook::default(),
             found: false,
             missed: false,
             walked,
@@ -124,10 +140,23 @@ impl GuardRootOperation {
         }
     }
 
-    fn remembered(&mut self, row: Option<Value>) -> GuardTurn {
-        self.known = row.is_some();
-        let same = (row.as_ref()).is_some_and(|row| row[..] == self.opened.to_be_bytes()[..]);
-        if same && self.steady {
+    /// Reads the remembered root. A drive this walk saw for the first time is added before the
+    /// walk is judged, so it stays known when the walk is refused.
+    fn remembered(&mut self, row: Option<&[u8]>) -> GuardTurn {
+        let row = row.and_then(<[u8]>::split_first_chunk);
+        self.known.0 = row.map_or(NO_ROOT, |(file_id, _)| u64::from_be_bytes(*file_id));
+        let mounts = String::from_utf8_lossy(row.map_or(&[], |(_, mounts)| mounts));
+        let mounts: BTreeSet<_> = mounts.split_terminator('\0').map(String::from).collect();
+        let seen = !self.known.1.is_subset(&mounts);
+        self.known.1.extend(mounts);
+        match seen {
+            true => self.store(GuardStep::Seen),
+            false => self.judge(),
+        }
+    }
+
+    fn judge(&mut self) -> GuardTurn {
+        if self.steady && self.known == self.opened {
             return Ok(Next::Done(()));
         }
         self.step = GuardStep::Bases;
@@ -139,8 +168,15 @@ impl GuardRootOperation {
         if !self.steady {
             return Ok(Next::Done(()));
         }
-        self.step = GuardStep::Store;
-        let value = Value::from(self.opened.to_be_bytes().to_vec());
+        self.known = self.opened.clone();
+        self.store(GuardStep::Store)
+    }
+
+    /// Writes the known root: the file id, then the mount points with a NUL between them.
+    fn store(&mut self, step: GuardStep) -> GuardTurn {
+        self.step = step;
+        let mounts = Vec::from_iter(self.known.1.clone()).join("\0");
+        let value = Value::from([&self.known.0.to_be_bytes(), mounts.as_bytes()].concat());
         let row = (NODE_STATE_KEYSPACE, root_key(self.guard.folder_id), value);
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
@@ -169,9 +205,9 @@ pub(super) fn root_call(root: &str) -> IoCall {
     })
 }
 
-pub(super) fn root_answer(result: IoResult) -> Result<u64, OfferError> {
+pub(super) fn root_answer(result: IoResult) -> Result<RootLook, OfferError> {
     match source_answer(result)? {
-        StagingSourceEvent::RootId { file_id } => Ok(file_id),
+        StagingSourceEvent::RootId { file_id, mounts } => Ok((file_id, mounts)),
         _ => Err(StagingSourceError::InvalidEffect.into()),
     }
 }
@@ -186,8 +222,13 @@ mod tests {
     const VOLUME: u64 = 2;
     const MOUNT_POINT: u64 = 4711;
 
-    fn root_id(file_id: u64) -> IoResult {
-        let event = StagingSourceEvent::RootId { file_id };
+    fn look(file_id: u64, mounts: &str) -> RootLook {
+        let mounts = mounts.split_terminator('\0').map(String::from);
+        (file_id, mounts.collect())
+    }
+
+    fn root_id((file_id, mounts): RootLook) -> IoResult {
+        let event = StagingSourceEvent::RootId { file_id, mounts };
         IoResult::Event(Box::new(Event::staging(event)))
     }
 
@@ -228,6 +269,7 @@ mod tests {
         let walked = (walked.iter())
             .map(|path| (path.trim_end_matches('*').to_string(), path.to_string()))
             .collect();
+        let (opened, closed) = (look(opened, ""), look(closed, ""));
         let mut operation = GuardRootOperation::new(guard, "/data".to_string(), opened, walked);
         operation.first().unwrap();
         operation.next(root_id(closed)).unwrap();
@@ -287,6 +329,69 @@ mod tests {
     fn admits_emptied_folder() {
         let turn = judged((VOLUME, VOLUME), Some(VOLUME), (&[], &["a"]));
         assert_eq!(turn, Ok(Next::Done(())));
+    }
+
+    /// The drives a pass leaves remembered and its answer, for the drives before and after its
+    /// walk. The files `b` and `ext/a` are synced.
+    fn drive_pass(
+        (file_id, known): (u64, &str),
+        (opened, closed): (&str, &str),
+        walked: &[&str],
+    ) -> (String, GuardTurn) {
+        let guard = RootGuard { folder_id: FOLDER };
+        let mut row = Value::from([&file_id.to_be_bytes(), known.as_bytes()].concat());
+        let walked = (walked.iter()).map(|path| (path.to_string(), path.to_string()));
+        let (root, opened) = ("/data".to_string(), look(VOLUME, opened));
+        let mut operation = GuardRootOperation::new(guard, root, opened, walked.collect());
+        operation.first().unwrap();
+        let mut turn = operation.next(root_id(look(VOLUME, closed)));
+        loop {
+            let answer = match turn {
+                Ok(Next::Call(IoCall::Read(_))) => IoResult::Values(vec![Some(row.clone())]),
+                Ok(Next::Call(IoCall::Page { .. })) => IoResult::Page {
+                    rows: vec![base("b"), base("ext/a")],
+                    next: None,
+                },
+                Ok(Next::Call(IoCall::Write(rows))) => {
+                    row = rows[0].2.clone();
+                    IoResult::Done
+                }
+                turn => return (String::from_utf8(row[8..].to_vec()).unwrap(), turn),
+            };
+            turn = operation.next(answer);
+        }
+    }
+
+    // While a drive is away the pass is refused and the drive stays remembered. One that comes or
+    // goes during the walk is remembered too, whatever the walk still saw.
+    #[test]
+    fn refuses_absent_drive() {
+        let refused = ("ext".to_string(), Err(OfferError::RootReplaced));
+        for file_id in [VOLUME, NO_ROOT] {
+            let away = drive_pass((file_id, "ext"), ("", ""), &["b", "ext/stray"]);
+            assert_eq!(away, refused);
+            for look in [("ext", ""), ("", "ext")] {
+                for known in ["", "ext"] {
+                    let pass = drive_pass((file_id, known), look, &["b", "ext/a"]);
+                    assert_eq!(pass, refused);
+                }
+            }
+        }
+    }
+
+    // With its drive mounted a missing file was deleted. A plain folder that holds all the files
+    // again takes the place of the drive.
+    #[test]
+    fn admits_mounted_drive() {
+        let admitted = |mounts: &str| (mounts.to_string(), Ok(Next::Done(())));
+        for file_id in [VOLUME, NO_ROOT] {
+            for known in ["", "ext"] {
+                let pass = drive_pass((file_id, known), ("ext", "ext"), &["b"]);
+                assert_eq!(pass, admitted("ext"));
+            }
+            let plain = drive_pass((file_id, "ext"), ("", ""), &["b", "ext/a"]);
+            assert_eq!(plain, admitted(""));
+        }
     }
 
     // A directory with every synced file is adopted, unless it changed meanwhile.

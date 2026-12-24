@@ -14,7 +14,7 @@ use aruna_core::structs::execution::source_access::{
 };
 use aruna_core::structs::execution::source_connector::SourceConnectorKind;
 use bytes::Bytes;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 use tokio::io::AsyncSeekExt;
@@ -74,19 +74,35 @@ pub(crate) async fn check_root(root: &str, recover: bool) -> Result<(), StagingS
     }
 }
 
-/// The file id of the directory `root` names: its inode, or its file index on Windows. The
-/// device number is left out, because it can change with every mount of the same drive.
-pub(crate) async fn root_id(root: &str) -> Result<u64, StagingSourceError> {
+/// The file id of the directory `root` names, its inode or its file index on Windows, and the
+/// paths below it that a drive is mounted at. The device number is left out, because it can change
+/// with every mount of the same drive.
+pub(crate) async fn root_id(root: &str) -> Result<(u64, BTreeSet<String>), StagingSourceError> {
     let root = root.to_string();
     tokio::task::spawn_blocking(move || {
-        let directory = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority());
+        let directory = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority());
         let metadata = directory.and_then(|directory| directory.dir_metadata());
-        Ok(cap_fs_ext::MetadataExt::ino(
-            &metadata.map_err(map_io_error)?,
-        ))
+        let file_id = cap_fs_ext::MetadataExt::ino(&metadata.map_err(map_io_error)?);
+        // Only Linux has this table, so no drive is named on other systems.
+        let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+        let root = std::fs::canonicalize(&root).map_err(map_io_error)?;
+        let mounts = mounts_below(&String::from_utf8_lossy(&table), &root);
+        Ok((file_id, mounts))
     })
     .await
     .map_err(|error| StagingSourceError::ReadError(error.to_string()))?
+}
+
+/// The mount points of a `mountinfo` table below `root`, relative to it.
+fn mounts_below(table: &str, root: &Path) -> BTreeSet<String> {
+    let points = (table.lines()).filter_map(|line| line.split(' ').nth(4));
+    let below = points.filter_map(|point| {
+        // The table writes a space, and the backslash of that escape, as octal numbers.
+        let point = point.replace("\\040", " ").replace("\\134", "\\");
+        let below = Path::new(&point).strip_prefix(root).ok()?.to_str()?;
+        (!below.is_empty()).then(|| below.to_string())
+    });
+    below.collect()
 }
 
 /// Opens one jailed file and fingerprints that handle before any bytes are read.
@@ -630,6 +646,18 @@ pub(crate) mod tests {
         assert_eq!(root_id(path).await, Err(StagingSourceError::NotFound));
         std::fs::create_dir(&root).unwrap();
         assert_ne!(root_id(path).await.unwrap(), filled);
+    }
+
+    // Only mount points below the folder count, never the folder itself or one beside it.
+    #[test]
+    fn names_nested_mounts() {
+        let table = "40 1 0:34 / / rw shared:1 - btrfs /dev/vda3 rw\n\
+                     41 40 8:1 / /data rw shared:2 - ext4 /dev/sda1 rw\n\
+                     42 41 8:2 / /data/ext rw shared:3 - ext4 /dev/sdb1 rw\n\
+                     43 41 8:3 / /data/lab/my\\040drive rw - vfat /dev/sdc1 rw\n\
+                     44 40 8:4 / /data-old rw - ext4 /dev/sdd1 rw\n";
+        let below = mounts_below(table, Path::new("/data"));
+        assert!(below.iter().eq(["ext", "lab/my drive"]));
     }
 
     // The bound stops the scan of a wide directory itself, and names a page already passed get

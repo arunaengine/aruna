@@ -659,6 +659,71 @@ async fn fences_stale_delete() -> TestResult<()> {
     Ok(())
 }
 
+/// An upload that waited while a colleague saved the same key is refused, so the next pass keeps
+/// the colleague's version beside the local file, also when the file was new on both sides.
+#[tokio::test]
+async fn keeps_colleague_version() -> TestResult<()> {
+    let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
+    let group_id = realm.seed_group().await?;
+    let device = manual_context(&realm.user_node().context);
+    let server = realm.node(0);
+    create_bucket(&server.context, group_id, realm.user_id).await?;
+    let root = tempfile::tempdir()?;
+    for key in ["note.txt", "gone.txt"] {
+        std::fs::write(root.path().join(key), b"first")?;
+    }
+    let folder = bind(&realm, root.path(), group_id).await?;
+    reconcile_folder(&device, &folder).await?;
+    await_uploads(&realm).await?;
+    delete_object(&realm, &server.context, group_id, "gone.txt").await?;
+
+    // All uploads are planned, and a colleague saves two of the keys before the first one runs.
+    let keys = ["note.txt", "new.txt"];
+    for key in ["note.txt", "new.txt", "gone.txt"] {
+        std::fs::write(root.path().join(key), b"from the laptop")?;
+    }
+    assert_eq!(reconcile_folder(&device, &folder).await?.uploads, 3);
+    for key in keys {
+        put_object(&realm, &server.context, group_id, key, b"from a colleague").await?;
+    }
+    await_uploads(&realm).await?;
+
+    // While the copy of the colleague's version cannot be written, the local edit waits too.
+    let spool = root.path().join(".aruna/tmp");
+    std::fs::create_dir_all(root.path().join(".aruna"))?;
+    std::fs::write(&spool, b"no directory")?;
+    reconcile_folder(&device, &folder).await?;
+    await_uploads(&realm).await?;
+    let saved = read_object(&realm, &server.context, group_id, "note.txt").await?;
+    assert_eq!(saved, b"from a colleague", "covered without a copy");
+    std::fs::remove_file(&spool)?;
+    reconcile_folder(&device, &folder).await?;
+
+    let mut copies = 0;
+    for entry in std::fs::read_dir(root.path())? {
+        let path = entry?.path();
+        if path.to_string_lossy().contains("conflicted copy") {
+            assert_eq!(std::fs::read(&path)?, b"from a colleague");
+            copies += 1;
+        }
+    }
+    assert_eq!(
+        copies, 2,
+        "each version of the colleague lies on the device"
+    );
+    for key in keys {
+        assert_eq!(std::fs::read(root.path().join(key))?, b"from the laptop");
+    }
+    await_uploads(&realm).await?;
+    for key in ["note.txt", "gone.txt"] {
+        let edited = read_object(&realm, &server.context, group_id, key).await?;
+        assert_eq!(edited, b"from the laptop", "a local edit still wins");
+    }
+    let unknown = read_object(&realm, &server.context, group_id, "new.txt").await?;
+    assert_eq!(unknown, b"from a colleague", "the owner decides a new file");
+    Ok(())
+}
+
 /// A pulled version names the device it came from, and only that device keeps which local
 /// file it was.
 #[tokio::test]
