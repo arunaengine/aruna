@@ -22,6 +22,13 @@ use super::create::{CreateAppletOperation, Hosting, NewApplet};
 use super::feed::FeedOperation;
 use super::visits::CountVisitOperation;
 
+// A purge that runs or counters that are rebuilt pass by themselves, so the visitor may try again.
+#[test]
+fn busy_storage_passes() {
+    let error = super::release::git_error(aruna_ops_data::git::GitError::Unavailable);
+    assert!(matches!(error, AppletError::Unavailable(_)), "{error:?}");
+}
+
 #[tokio::test]
 async fn drafts_notices_caps() {
     let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
@@ -138,11 +145,4 @@ async fn drafts_notices_caps() {
         matches!(applet_cap, Err(AppletError::Limited(_))),
         "{applet_cap:?}"
     );
-}
-
-// A purge that runs or counters that are rebuilt pass by themselves, so the visitor may try again.
-#[test]
-fn busy_storage_passes() {
-    let error = super::release::git_error(aruna_ops_data::git::GitError::Unavailable);
-    assert!(matches!(error, AppletError::Unavailable(_)), "{error:?}");
 }
