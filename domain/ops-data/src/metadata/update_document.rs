@@ -1119,11 +1119,13 @@ impl UpdateCommitOperation {
         let (reconstructed, history_events, history_bytes) =
             self.history_budget(&values, next_start_after.as_ref())?;
         // Log keys end in the event id, so the last one is the newest event.
-        let current = values
+        let logged = values
             .last()
             .and_then(|(key, _)| key.get(16..32))
             .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
             .map_or(Ulid::nil(), Ulid::from_bytes);
+        // An entry can arrive before its event, and a change has to follow that one as well.
+        let current = (self.stored.as_ref()).map_or(logged, |row| logged.max(row.last_event_id));
         if let Some(expected) = self.config.expected_revision
             && expected != current
         {

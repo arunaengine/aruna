@@ -25,6 +25,7 @@ use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
 use aruna_core::compute::Secret;
 use aruna_core::credential_encryption::EncryptedS3Secret;
+use aruna_core::egress::EgressPolicy;
 use aruna_core::structs::assistant_provider::{
     AssistantHeaders, AssistantProvider, AssistantProviderKind, AssistantProviderSecret,
     AssistantProviderStatus,
@@ -217,7 +218,8 @@ refused. The provider is registered for the calling user alone.
 - At most 64 custom headers are accepted, and authentication and hop-by-hop header names are
   refused among them.
 - `base_url` must be an HTTP origin without credentials, query or fragment. A server node also
-  requires https and a public host, while a user node may name a loopback or private address."#,
+  requires https and a public host that its operator has not denied, while a user node may name
+  a loopback or private address."#,
     request_body(
         content = CreateProviderRequest,
         description = "Provider kind and label, the credentials to encrypt, and the models the portal already fetched",
@@ -649,10 +651,12 @@ fn provider_base_url(
 }
 
 pub(super) fn validate_base_url(state: &ServerState, input: &str) -> ServerResult<String> {
-    validate_url_mode(input, state.is_user_node())
+    let policy = (!state.is_user_node()).then(|| state.egress_policy());
+    validate_url_mode(input, policy)
 }
 
-fn validate_url_mode(input: &str, user_node: bool) -> ServerResult<String> {
+/// Checks a provider URL; `policy` screens it on a server node and is `None` on a user node.
+fn validate_url_mode(input: &str, policy: Option<&EgressPolicy>) -> ServerResult<String> {
     let url = Url::parse(input)
         .map_err(|_| ServerError::BadRequestReason("base_url is invalid".to_string()))?;
     if !matches!(url.scheme(), "http" | "https")
@@ -665,7 +669,7 @@ fn validate_url_mode(input: &str, user_node: bool) -> ServerResult<String> {
             "base_url must be an HTTP origin without credentials, query, or fragment".to_string(),
         ));
     }
-    if !user_node {
+    if let Some(policy) = policy {
         if url.scheme() != "https" {
             return Err(ServerError::BadRequestReason(
                 "server nodes require an https public base_url".to_string(),
@@ -680,8 +684,8 @@ fn validate_url_mode(input: &str, user_node: bool) -> ServerResult<String> {
                     ));
                 }
             }
-            Some(Host::Ipv4(address)) if egress::public_address(address.into()) => {}
-            Some(Host::Ipv6(address)) if egress::public_address(address.into()) => {}
+            Some(Host::Ipv4(address)) if egress::public_address(policy, address.into()) => {}
+            Some(Host::Ipv6(address)) if egress::public_address(policy, address.into()) => {}
             _ => {
                 return Err(ServerError::BadRequestReason(
                     "server nodes require a public base_url host".to_string(),

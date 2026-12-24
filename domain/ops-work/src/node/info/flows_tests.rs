@@ -459,7 +459,7 @@ fn group_demand_merges() {
     let group = Ulid::from_parts(1, 1);
     let mut operation = GroupDemandOperation::new(REALM, node(), group, BTreeMap::new());
     assert_eq!(operation.first(), Ok(Next::Call(config_call(REALM))));
-    let demand = DemandSnapshotOperation::new(AdvertisementEpoch::default());
+    let demand = DemandSnapshotOperation::of_group(group);
     let answer = operation.next(child::<_, GetConfigError>(Ok(config())));
     assert_eq!(answer, Ok(Next::Call(IoCall::child(demand))));
     let local = ComputeDemandSnapshot::default();

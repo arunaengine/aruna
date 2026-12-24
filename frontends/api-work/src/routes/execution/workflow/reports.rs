@@ -143,9 +143,8 @@ pub async fn compare_runs(
 **Behavior**
 - `started` and `ended` are milliseconds since the Unix epoch; `ran`, `waited`, `busy`, `before`
   and `after` are milliseconds. `critical_path` is the chain of tasks that set the run's length.
-- `before`, `gap` and `after` include the time tasks waited, since a run log names no request times.
-- Without a run log the answer comes from the task records, `source` is `record`, and waits and
-  the critical path are left empty.
+- Without a run log, or with one from before logs held times, the answer comes from the task
+  records, `source` is `record`, and waits and the critical path are left empty.
 
 **Errors**
 - 404 for an unknown run or one the caller cannot read.

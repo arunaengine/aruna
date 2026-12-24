@@ -177,6 +177,9 @@ pub enum StagingSourceError {
     SourceUnstable,
     #[error("Invalid listing request: {0}")]
     InvalidListing(String),
+    /// The source answered the folder with a page that is no directory index.
+    #[error("List error: {0}")]
+    NoIndex(String),
     /// The source no longer holds the representation the read was bound to.
     #[error("Source changed since its observation was recorded")]
     ConditionFailed,
