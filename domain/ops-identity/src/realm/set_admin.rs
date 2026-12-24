@@ -315,7 +315,7 @@ impl SetAdminWrite {
             admin_events.push(reducer_state.apply_operation(
                 actor,
                 AdminDocumentOperation::RealmRoleAdded { role_id },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
         let user_id = self.config.user_id;
@@ -327,7 +327,7 @@ impl SetAdminWrite {
         admin_events.push(reducer_state.apply_operation(
             actor,
             change,
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?);
 
         let roles_before = auth_doc.roles.clone();

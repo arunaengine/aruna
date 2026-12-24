@@ -468,7 +468,7 @@ impl PublishEntryOperation {
         let event = reducer_state.apply_operation(
             &self.config.actor,
             operation,
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?;
         document.plugins = reducer_state.materialized_plugins();
         let document_target = self.document();

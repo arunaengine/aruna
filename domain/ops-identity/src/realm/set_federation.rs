@@ -283,7 +283,7 @@ impl FederationWrite {
             AdminDocumentOperation::ConfigFederationSet {
                 settings: Box::new(settings),
             },
-            self.write.ids.mint(self.write.now_ms),
+            self.write.ids.mint_event(self.write.now_ms),
         )?;
         // Materialized reducer state keeps local and replicated conflict outcomes equal.
         apply_reducer_federation(&mut document, &reducer_state);
@@ -294,7 +294,7 @@ impl FederationWrite {
             admin_events.push(reducer_state.apply_operation(
                 &self.config.actor,
                 AdminDocumentOperation::ConfigDescriptionSet { description },
-                self.write.ids.mint(self.write.now_ms),
+                self.write.ids.mint_event(self.write.now_ms),
             )?);
             if !reducer_state
                 .conflicts

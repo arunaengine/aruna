@@ -290,7 +290,7 @@ impl PoliciesWrite {
             AdminDocumentOperation::ConfigPoliciesSet {
                 policies: self.config.policies.clone(),
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?;
         // Mirror the replicated overlay: a conflicted policies path leaves the
         // last agreed set in place instead of clobbering it with the input.

@@ -379,7 +379,7 @@ impl EmailWrite {
             events.push(reducer_state.apply_operation(
                 &self.config.actor,
                 operation,
-                self.write.ids.mint(self.write.now_ms),
+                self.write.ids.mint_event(self.write.now_ms),
             )?);
         }
         document.email = reducer_state.materialized_realm_email();

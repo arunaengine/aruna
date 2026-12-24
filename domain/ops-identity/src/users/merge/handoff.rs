@@ -148,7 +148,7 @@ impl HandoffWrite {
             AdminDocumentOperation::MergeCoordinatorSet {
                 node_id: self.config.node_id,
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?;
         overlay_reducer_state(&mut config, &change.state, self.now_ms);
         let document = DocumentTarget::RealmConfig { realm_id };

@@ -929,7 +929,7 @@ impl PlacementWrite {
             let admin_event = reducer_state.apply_operation(
                 &self.actor,
                 mutation.admin_operation(&document)?,
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?;
             overlay_placement(&mut document, &reducer_state, self.now_ms);
             admin_events.push(admin_event);

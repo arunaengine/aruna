@@ -249,7 +249,7 @@ impl ComputeWrite {
             AdminDocumentOperation::ConfigComputeSet {
                 compute: self.config.compute.clone(),
             },
-            self.write.ids.mint(self.write.now_ms),
+            self.write.ids.mint_event(self.write.now_ms),
         )?;
         // Materialized reducer state keeps local and replicated compute conflict outcomes equal.
         apply_reducer_compute(&mut document, &reducer_state);

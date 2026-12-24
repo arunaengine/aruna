@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use aruna_core::admin_documents::{AdminDocumentClock, AdminDocumentTarget, KnownClocks};
+use aruna_core::admin_documents::{
+    AdminDocumentClock, AdminDocumentEvent, AdminDocumentTarget, KnownClocks,
+};
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::user::id::UserId;
@@ -16,7 +18,7 @@ use ulid::Ulid;
 
 use super::applied_rights_tests::{
     Case, GROUP_CHANGES, LocalChange, REALM_CHANGES, batch, change_node, copy_of, counted,
-    local_case, receive, remove, sent, set_admin, state_of, two_nodes,
+    local_case, receive, remove, restored, sent, set_admin, state_of, two_nodes,
 };
 use crate::groups::create_group::{CreateGroupConfig, CreateGroupOperation};
 use crate::realm::claim_admin::{ClaimInitialInput, ClaimInitialOperation};
@@ -110,10 +112,15 @@ fn by_topic(records: Vec<DocumentOutboxRecord>, case: &Case) -> Vec<Vec<Document
     topics.into_values().collect()
 }
 
-fn named(record: &DocumentOutboxRecord) -> (&AdminDocumentTarget, Option<&KnownClocks>) {
+fn admin_event(record: &DocumentOutboxRecord) -> &AdminDocumentEvent {
     let DocumentOutboxEvent::AdminOperation { event, .. } = &record.event else {
         panic!("these operations queue admin events");
     };
+    event
+}
+
+fn named(record: &DocumentOutboxRecord) -> (&AdminDocumentTarget, Option<&KnownClocks>) {
+    let event = admin_event(record);
     (&event.target, event.known_clocks.as_ref())
 }
 
@@ -127,7 +134,8 @@ async fn known(context: &DriverContext, case: &Case) -> [AdminDocumentClock; 3] 
 }
 
 // Another node has heard that the author lost every role and that its node left the realm. The
-// changes made before still count there, because each names the events its author knew.
+// changes made before still count there, because each names the events its author knew. That node
+// was restored from a backup, so each change also has a number of its new series.
 #[tokio::test]
 async fn changes_name_clocks() {
     let (base, first, case) = local_case().await;
@@ -152,11 +160,12 @@ async fn changes_name_clocks() {
         .chain(&REALM_CHANGES)
         .chain(&OTHER_CHANGES);
     for (name, change) in changes {
-        let context = copy_of(&base).await;
+        let context = restored(&base, 7).await;
         assert!(change(&context, &case).await, "{name}");
         let records = sent(&base, &context);
         assert!(!records.is_empty(), "{name}");
         for record in &records {
+            assert_eq!(admin_event(record).series(), 7, "{name}");
             let expected = match named(record).0 {
                 AdminDocumentTarget::Realm { .. } => KnownClocks {
                     nodes: nodes.clone(),

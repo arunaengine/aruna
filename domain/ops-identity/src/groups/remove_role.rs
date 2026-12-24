@@ -432,7 +432,7 @@ fn apply_reducer_updates(
         AdminDocumentOperation::GroupRoleRemoved {
             role_id: input.role_id,
         },
-        ids.mint(now_ms),
+        ids.mint_event(now_ms),
     )?;
     Ok(vec![event])
 }

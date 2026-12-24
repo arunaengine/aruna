@@ -10,7 +10,7 @@ use aruna_core::auth::{
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
 use aruna_core::errors::{ConversionError, StorageError};
-use aruna_core::id_mint::IdMint;
+use aruna_core::id_mint::{IdMint, NewEvent};
 use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, OUTBOX_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::reducer::revocation::REVOCATIONS_PER_ORIGIN;
@@ -25,7 +25,6 @@ use aruna_core::types::{Key, KeySpace, Value};
 use aruna_core::user::id::UserId;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
-use ulid::Ulid;
 
 use crate::auth::epoch_due::DueMarks;
 use crate::sync::outbox::record::{admin_outbox_prefix, revocation_index_entry};
@@ -214,7 +213,7 @@ impl Operation for RevocationWrite {
     }
 
     fn first(&mut self) -> Result<Next<Revoked>, RevokeTokenError> {
-        self.revocation.set_event(self.ids.mint(self.now_ms));
+        self.revocation.set_event(self.ids.mint_event(self.now_ms));
         Ok(Next::Call(self.revocation.first()))
     }
 
@@ -275,8 +274,8 @@ pub struct Revocation {
     outbox: bool,
     cutoff_raised: bool,
     refused: bool,
-    /// The id of the revocation event, which the run that folds this in mints.
-    event_id: Ulid,
+    /// What the run that folds this in minted for the revocation event.
+    minted: NewEvent,
 }
 
 impl Revocation {
@@ -298,13 +297,13 @@ impl Revocation {
             outbox: false,
             cutoff_raised: false,
             refused: false,
-            event_id: Ulid::nil(),
+            minted: NewEvent::default(),
         }
     }
 
-    /// Takes the id of the revocation event from the run that folds this in.
-    pub fn set_event(&mut self, event_id: Ulid) {
-        self.event_id = event_id;
+    /// Takes what the run that folds this in minted for the revocation event.
+    pub fn set_event(&mut self, minted: NewEvent) {
+        self.minted = minted;
     }
 
     fn document_ref(&self) -> DocumentTarget {
@@ -606,7 +605,7 @@ impl Revocation {
                     token_owner: self.config.token_owner,
                 },
                 &mut revocation_index,
-                self.event_id,
+                self.minted,
             )
         });
         let admin_event = admin_event.transpose()?;

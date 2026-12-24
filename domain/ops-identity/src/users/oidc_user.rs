@@ -398,7 +398,7 @@ fn seed_admin_events(
     .chain(email_hash)
     .chain(email)
     {
-        let event = state.apply_operation(&input.actor, operation, ids.mint(now_ms))?;
+        let event = state.apply_operation(&input.actor, operation, ids.mint_event(now_ms))?;
         events.push(event);
     }
 

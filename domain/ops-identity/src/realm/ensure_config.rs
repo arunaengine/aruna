@@ -30,7 +30,6 @@ use aruna_core::structured_id::PlacementHandle;
 use aruna_core::types::{Key, KeySpace, Value};
 use thiserror::Error;
 use tracing::warn;
-use ulid::Ulid;
 
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
@@ -332,19 +331,20 @@ impl EnsureConfigOperation {
     ) -> Result<Vec<AdminDocumentEvent>, EnsureConfigError> {
         let mut events = Vec::with_capacity(5);
         if !node_is_noop {
-            events.push(apply_node_ensure(
-                reducer_state,
+            events.push(reducer_state.apply_operation(
                 &self.config.actor,
-                self.config.target_node_id,
-                self.config.target_node_kind.clone(),
-                self.ids.mint(self.now_ms),
+                AdminDocumentOperation::ConfigNodeEnsured {
+                    node_id: self.config.target_node_id,
+                    kind: self.config.target_node_kind.clone(),
+                },
+                self.ids.mint_event(self.now_ms),
             )?);
         }
         if let Some(pool) = resources.seed_pool {
             events.push(reducer_state.apply_operation(
                 &self.config.actor,
                 AdminDocumentOperation::BandPoolAssigned { pool },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
         if !resources.range_is_noop {
@@ -353,21 +353,21 @@ impl EnsureConfigOperation {
                 AdminDocumentOperation::HandleRangeGranted {
                     range: resources.assigned_range,
                 },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
         if let Some(binding) = resources.job_binding {
             events.push(reducer_state.apply_operation(
                 &self.config.actor,
                 AdminDocumentOperation::PlacementBindingAppended { binding },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
         if let Some(pool) = resources.transfer_pool {
             events.push(reducer_state.apply_operation(
                 &self.config.actor,
                 AdminDocumentOperation::BandPoolAssigned { pool },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
         // Reducer events preserve fresh placement identity and family routing during rebuilds.
@@ -540,28 +540,6 @@ fn pool_transfer_slice(spans: &[(u32, u32)], consumed: &[HandleRange]) -> Option
     let (start, end) = best?;
     let bands = (end - start) / HANDLE_RANGE_SIZE;
     (bands >= 2).then(|| (start + bands.div_ceil(2) * HANDLE_RANGE_SIZE, end))
-}
-
-fn apply_node_ensure(
-    state: &mut AdminDocumentState,
-    actor: &Actor,
-    node_id: NodeId,
-    kind: RealmNodeKind,
-    event_id: Ulid,
-) -> Result<AdminDocumentEvent, AdminDocumentError> {
-    let observed = state.clock.clone();
-    let event = AdminDocumentEvent {
-        event_id,
-        target: state.target.clone(),
-        origin_node_id: actor.node_id,
-        origin_seq: observed.sequence_for(&actor.node_id) + 1,
-        observed,
-        known_clocks: None,
-        actor: actor.clone(),
-        op: AdminDocumentOperation::ConfigNodeEnsured { node_id, kind },
-    };
-    state.apply(&event)?;
-    Ok(event)
 }
 
 pub fn overlay_reducer_state(

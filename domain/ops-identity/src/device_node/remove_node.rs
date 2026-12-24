@@ -346,7 +346,7 @@ impl RemoveNodeOperation {
                 // A publisher is never removed here, so no set needs a cutoff yet.
                 cutoffs: Vec::new(),
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?;
         // The stored document is derived from the reducer, exactly as the
         // replicated overlay derives it on every other node.

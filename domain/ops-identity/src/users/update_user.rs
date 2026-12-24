@@ -582,7 +582,7 @@ impl UserWrite {
                 AdminDocumentOperation::SubjectIdAdded {
                     subject_id: subject.clone(),
                 },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
         let previous_document_revision = revision_value
@@ -725,7 +725,7 @@ fn apply_reducer_updates(
 ) -> Result<Vec<AdminDocumentEvent>, AdminDocumentError> {
     let mut events = Vec::new();
     for operation in admin_document_operations(input) {
-        events.push(state.apply_operation(&input.actor, operation, ids.mint(now_ms))?);
+        events.push(state.apply_operation(&input.actor, operation, ids.mint_event(now_ms))?);
     }
 
     Ok(events)

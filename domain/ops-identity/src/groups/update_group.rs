@@ -357,7 +357,7 @@ impl GroupUpdate {
         let admin_event = reducer_state.apply_operation(
             &self.config.actor,
             change.clone(),
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?;
         if let AdminDocumentOperation::DisplayNameSet { display_name } = change {
             group.display_name = display_name;
