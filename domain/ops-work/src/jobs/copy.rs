@@ -257,6 +257,11 @@ impl Operation for CopyJobOperation {
 /// anything else names the source or destination and is final.
 pub fn copy_error(error: CopyObjectError) -> JobError {
     match &error {
+        // Such a file stays at its path in the tenant's folders, so a retry would add a second one.
+        CopyObjectError::Put(PutObjectError::BlobWriteFailed(BlobError::WriteCleanup {
+            location,
+            ..
+        })) if location.is_external() => JobError::permanent(error.to_string()),
         CopyObjectError::Get(
             GetObjectError::StorageError(_)
             | GetObjectError::ResolveReferenceError(SourceResolutionError::StorageError(_))
