@@ -17,7 +17,9 @@ use aruna_core::events::{Event, NetEvent, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::placement::record::PlacementStrategy;
-use aruna_core::structs::placement::transition::BucketCompletion;
+use aruna_core::structs::placement::transition::{
+    BucketBarrier, BucketCompletion, BucketDrain, BucketPlan, PlacementActivation, TransitionPlan,
+};
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_p2p::shard_manifest::{
     close_shard_stream, read_manifest_request, write_manifest, write_rejection,
@@ -407,6 +409,121 @@ async fn one_issuer_publishes() {
         load_config(&context, realm_id).await.newest_map_epoch(),
         Some(1)
     );
+}
+
+/// Whether a pass of the node with this seed finds a step that has something to do.
+fn finds_step(config: &RealmConfigDocument, seed: u8, now_ms: u64) -> bool {
+    let (realm_id, local) = (config.realm_id, node(seed));
+    let mut pass = ProcessTransitionsOperation::new(realm_id, local, Arc::new(config.clone()));
+    pass.now_ms = now_ms;
+    pass.plan_work();
+    let work = std::mem::take(&mut pass.work);
+    work.into_iter().any(|work| match work {
+        BucketWork::Drain(..) => true,
+        BucketWork::Barrier(index, placement) => {
+            let transition = pass.transition(index).unwrap();
+            let step = BarrierStepOperation::new(realm_id, local, &transition, &placement).first();
+            matches!(step, Ok(Next::Call(_)))
+        }
+        BucketWork::Completion(index, placement) => {
+            let transition = pass.transition(index).unwrap();
+            let step =
+                CompletionStepOperation::new(realm_id, local, &transition, &placement).first();
+            matches!(step, Ok(Next::Call(_)))
+        }
+    })
+}
+
+// At each stage of a transition exactly those nodes owe a step whose pass finds one, so nobody is
+// woken for nothing. Holders 1 and 2 hand both buckets to 3 and 4, one bucket after the other.
+#[test]
+fn owed_steps_found() {
+    let realm_id = RealmId::from_bytes([3; 32]);
+    let strategy_id = Ulid::from_parts(1, 1);
+    let bucket = |bucket: u32| BucketPlan {
+        bucket,
+        old_holders: vec![node(1), node(2)],
+        target_holders: vec![node(3), node(4)],
+        predecessor_epoch: 1,
+    };
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.placement_activations = (0..2)
+        .map(|shard| PlacementActivation {
+            strategy_id,
+            shard,
+            activation_epoch: 1,
+            candidate_map_epoch: 1,
+            transition_id: None,
+        })
+        .collect();
+    config.placement_transitions = vec![PlacementTransition::new(TransitionPlan {
+        transition_id: Ulid::from_parts(1, 2),
+        strategy_id,
+        buckets: vec![bucket(0), bucket(1)],
+        target_map_epoch: 2,
+        limits: TransitionLimits {
+            max_incomplete_buckets: 1,
+            grace_ms: 1_000,
+        },
+        created_by: node(1),
+        created_at_ms: 1,
+    })];
+    let check = |config: &RealmConfigDocument, now_ms: u64, expected: &[u8]| {
+        let owing = |seed: &u8| owes_transition(config, node(*seed), now_ms);
+        let finding = |seed: &u8| finds_step(config, *seed, now_ms);
+        assert_eq!((1..=5).filter(owing).collect::<Vec<u8>>(), expected);
+        assert_eq!((1..=5).filter(finding).collect::<Vec<u8>>(), expected);
+    };
+    check(&config, 0, &[1, 2]);
+    let mut stale = config.clone();
+    for activation in &mut stale.placement_activations {
+        activation.activation_epoch = 2;
+    }
+    check(&stale, 0, &[]);
+
+    for (seed, left) in [(1, &[2][..]), (2, &[3, 4])] {
+        let barrier = BucketBarrier {
+            bucket: 0,
+            reported_by: node(seed),
+            frontier: vec![seed],
+        };
+        config.placement_transitions[0].barriers.push(barrier);
+        check(&config, 0, left);
+    }
+    for (seed, left) in [(3, &[4][..]), (4, &[])] {
+        let transition = &mut config.placement_transitions[0];
+        let claim = ProofClaim {
+            realm_id,
+            transition_id: transition.plan.transition_id,
+            strategy_id,
+            bucket: 0,
+            old_activation_epoch: 1,
+            target_map_epoch: 2,
+            barrier_digest: transition.barrier_digest(0),
+            checkpoint_root: [1; 32],
+            holder: node(seed),
+        };
+        let proof = claim.sign(&iroh::SecretKey::from_bytes(&[seed; 32]));
+        transition.proofs.push(proof);
+        check(&config, 0, left);
+    }
+
+    config.placement_activations[0].activation_epoch = 2;
+    config.placement_transitions[0]
+        .completed
+        .push(BucketCompletion {
+            bucket: 0,
+            completed_at_ms: 100,
+        });
+    check(&config, 1_099, &[1, 2]);
+    config.placement_transitions[0].status = TransitionStatus::Aborted;
+    check(&config, 1_099, &[]);
+    check(&config, 1_100, &[1, 2]);
+    config.placement_transitions[0].drained.push(BucketDrain {
+        bucket: 0,
+        reported_by: node(1),
+    });
+    check(&config, 1_100, &[2]);
 }
 
 /// Bucket zero handed from the local node to a peer, cut over and past its
