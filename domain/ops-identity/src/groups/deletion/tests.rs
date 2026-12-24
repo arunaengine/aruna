@@ -6,10 +6,14 @@ use super::commit::CommitOperation;
 use super::prepare::PrepareOperation;
 use crate::groups::create_group::{CreateGroupConfig, CreateGroupError, CreateGroupOperation};
 use crate::tests::deletion::{Fixture, node, read, write};
-use aruna_core::admin_documents::AdminDocumentEvent;
+use aruna_core::admin_documents::{
+    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, KnownClocks,
+};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::*;
+use aruna_core::reducer::AdminDocumentState;
+use aruna_core::storage_entries::reducer_state_entry;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::group::{GroupAuthorizationDocument, owner_group_key};
 use aruna_core::structs::identity::group_delete::*;
@@ -78,7 +82,36 @@ async fn commit_releases_owner() {
         Err(CreateGroupError::GroupLimitReached { limit: 1 })
     ));
     let proof = prepare(&fixture, 1).await.unwrap();
+    // The deletion names the node changes and the realm roles this node knows.
+    let realm_id = fixture.actor.realm_id;
+    let mut config = AdminDocumentState::new(AdminDocumentTarget::RealmConfig { realm_id });
+    let member = AdminDocumentOperation::ConfigNodeEnsured {
+        node_id: node(1),
+        kind: RealmNodeKind::Management,
+    };
+    let description = AdminDocumentOperation::ConfigDescriptionSet {
+        description: "names no node".into(),
+    };
+    for op in [member, description] {
+        let event_id = Ulid::generate();
+        config
+            .apply_operation(&fixture.actor, op, event_id)
+            .unwrap();
+    }
+    let mut rights = AdminDocumentState::new(AdminDocumentTarget::Realm { realm_id });
+    rights.clock.advance(node(1), 7);
+    for state in [&config, &rights] {
+        let (space, key, value) = reducer_state_entry(state).unwrap();
+        write(&fixture.context, space, key.to_vec(), value.to_vec()).await;
+    }
     let deleted = commit(&fixture, vec![proof.clone()]).await.unwrap();
+    let known = KnownClocks {
+        nodes: config.node_clock(),
+        rights: rights.clock,
+        group: None,
+    };
+    assert_ne!(known.nodes, config.clock);
+    assert_eq!(deleted.known_clocks, Some(known));
     for space in [GROUP_KEYSPACE, AUTH_KEYSPACE] {
         assert!(
             read(

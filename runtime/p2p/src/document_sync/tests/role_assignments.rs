@@ -153,7 +153,7 @@ async fn seeded_group_materializes() {
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
-        known_clocks: None,
+        known_clocks: Some(Default::default()),
         actor: actor.clone(),
         op: AdminDocumentOperation::GroupRoleAdded { role_id },
     };
@@ -171,7 +171,7 @@ async fn seeded_group_materializes() {
         origin_node_id: actor.node_id,
         origin_seq: 2,
         observed: AdminDocumentClock::default(),
-        known_clocks: None,
+        known_clocks: Some(Default::default()),
         actor: actor.clone(),
         op: AdminDocumentOperation::GroupAssignmentAdded {
             role_id,
@@ -225,7 +225,7 @@ async fn seeded_group_materializes() {
         origin_node_id: actor.node_id,
         origin_seq: 3,
         observed: AdminDocumentClock::default(),
-        known_clocks: None,
+        known_clocks: Some(Default::default()),
         actor,
         op: AdminDocumentOperation::GroupAssignmentRemoved {
             role_id,
@@ -463,7 +463,7 @@ async fn assignment_conflict_materializes() {
         origin_node_id: add_origin,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
-        known_clocks: None,
+        known_clocks: Some(Default::default()),
         actor: actor.clone(),
         op: AdminDocumentOperation::GroupAssignmentAdded {
             role_id,
@@ -483,7 +483,7 @@ async fn assignment_conflict_materializes() {
         origin_node_id: remove_origin,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
-        known_clocks: None,
+        known_clocks: Some(Default::default()),
         actor: actor.clone(),
         op: AdminDocumentOperation::GroupAssignmentRemoved {
             role_id,
@@ -517,7 +517,7 @@ async fn assignment_conflict_materializes() {
         observed: AdminDocumentClock::default()
             .with_observed(add_origin, 1)
             .with_observed(remove_origin, 1),
-        known_clocks: None,
+        known_clocks: Some(Default::default()),
         actor,
         op: AdminDocumentOperation::GroupAssignmentRemoved {
             role_id,
@@ -599,7 +599,7 @@ async fn conflicting_add_removes() {
             origin_node_id: remove_origin,
             origin_seq: 1,
             observed: AdminDocumentClock::default(),
-            known_clocks: None,
+            known_clocks: Some(Default::default()),
             actor: actor.clone(),
             op: AdminDocumentOperation::RealmAssignmentRemoved {
                 role_id,
@@ -633,7 +633,7 @@ async fn conflicting_add_removes() {
             origin_node_id: add_origin,
             origin_seq: 1,
             observed: AdminDocumentClock::default(),
-            known_clocks: None,
+            known_clocks: Some(Default::default()),
             actor,
             op: AdminDocumentOperation::RealmAssignmentAdded {
                 role_id,
@@ -705,7 +705,7 @@ async fn seeded_realm_materializes() {
         origin_node_id: actor.node_id,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
-        known_clocks: None,
+        known_clocks: Some(Default::default()),
         actor: actor.clone(),
         op: AdminDocumentOperation::RealmRoleAdded { role_id },
     };
@@ -723,7 +723,7 @@ async fn seeded_realm_materializes() {
         origin_node_id: actor.node_id,
         origin_seq: 2,
         observed: AdminDocumentClock::default(),
-        known_clocks: None,
+        known_clocks: Some(Default::default()),
         actor: actor.clone(),
         op: AdminDocumentOperation::RealmAssignmentAdded {
             role_id,
@@ -778,7 +778,7 @@ async fn seeded_realm_materializes() {
         origin_node_id: actor.node_id,
         origin_seq: 3,
         observed: AdminDocumentClock::default(),
-        known_clocks: None,
+        known_clocks: Some(Default::default()),
         actor,
         op: AdminDocumentOperation::RealmAssignmentRemoved {
             role_id,

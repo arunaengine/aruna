@@ -324,13 +324,15 @@ pub(crate) fn test_admin_event(
     origin_seq: u64,
     op: AdminDocumentOperation,
 ) -> AdminDocumentEvent {
+    // The realm documents of these tests have no state, so there is nothing to name.
+    let known_clocks = target.names_clocks().then(Default::default);
     AdminDocumentEvent {
         event_id,
         target,
         origin_node_id: actor.node_id,
         origin_seq,
         observed: AdminDocumentClock::default(),
-        known_clocks: None,
+        known_clocks,
         actor: actor.clone(),
         op,
     }

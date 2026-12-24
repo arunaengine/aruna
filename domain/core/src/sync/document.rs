@@ -518,6 +518,8 @@ pub enum DocumentOutboxEvent {
 impl DocumentOutboxEvent {
     /// Admin record originated by this node; the publisher signs the envelope.
     pub fn admin(event: AdminDocumentEvent) -> Self {
+        // Without the clocks other nodes refuse the change, which nobody would see here.
+        debug_assert_eq!(event.known_clocks.is_some(), event.target.names_clocks());
         Self::AdminOperation {
             event: Box::new(event),
             origin_signature: None,

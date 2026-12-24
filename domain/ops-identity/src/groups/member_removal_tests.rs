@@ -369,7 +369,8 @@ fn emit_failure_succeeds() {
         role_ids: Some(HashSet::from([role_id])),
     });
     operation.first().unwrap();
-    let rows = vec![Some(auth_doc.to_bytes(&actor).unwrap().into()), None, None];
+    let document = Some(auth_doc.to_bytes(&actor).unwrap().into());
+    let rows = vec![document, None, None, None, None];
     assert!(matches!(
         operation.next(IoResult::Values(rows)),
         Ok(Next::Call(IoCall::Write(_)))

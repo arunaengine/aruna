@@ -7,20 +7,18 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::reducer::paths::GROUP_POLICIES_PATH;
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::request_policy::{RequestPolicy, policy_set_hash, validate_policy_set};
 use aruna_core::storage_entries::{
-    conflict_write_entries, reducer_state_entry, reducer_state_key, stale_conflict_deletes,
+    conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
 };
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::types::{GroupId, Value};
-use byteview::ByteView;
 use thiserror::Error;
 
 use crate::auth::check_permissions::{
@@ -194,16 +192,10 @@ impl Operation for GroupPoliciesWrite {
     }
 
     fn first(&mut self) -> Result<Next<GroupAuthorizationDocument>, SetGroupError> {
-        let document = self.document_ref();
-        let target = self.admin_target();
-        Ok(Next::Call(IoCall::Read(vec![
-            (document.storage_keyspace(), document.storage_key()),
-            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
-            (
-                REALM_CONFIG_KEYSPACE,
-                ByteView::from(*self.config.actor.realm_id.as_bytes()),
-            ),
-        ])))
+        Ok(Next::Call(super::member_reads(
+            self.config.group_id,
+            self.config.actor.realm_id,
+        )))
     }
 
     fn next(
@@ -319,7 +311,7 @@ impl GroupPoliciesWrite {
             self.config.actor.node_id,
             document_target,
             Vec::new(),
-            DocumentOutboxEvent::admin(admin_event),
+            DocumentOutboxEvent::known_admin(admin_event, &self.write.known_clocks),
             placement,
             false,
         )

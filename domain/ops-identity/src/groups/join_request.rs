@@ -5,6 +5,7 @@
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
 use crate::auth::checked_write::CheckedWrite;
 use crate::auth::epoch_due::DueMarks;
+use crate::auth::known_clocks::{clock_reads, known_clocks};
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
@@ -219,15 +220,15 @@ impl Operation for JoinWrite {
         let target = AdminDocumentTarget::Group {
             group_id: self.input.group_id,
         };
-        Ok(Next::Call(IoCall::Read(vec![
+        let realm_id = self.input.actor.realm_id;
+        let rows = [
             (GROUP_KEYSPACE, group_key.clone()),
             (AUTH_KEYSPACE, group_key),
             (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
-            (
-                REALM_CONFIG_KEYSPACE,
-                self.input.actor.realm_id.as_bytes().to_vec().into(),
-            ),
-        ])))
+            (REALM_CONFIG_KEYSPACE, realm_id.as_bytes().to_vec().into()),
+        ];
+        let rows = rows.into_iter().chain(clock_reads(realm_id));
+        Ok(Next::Call(IoCall::Read(rows.collect())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<JoinRequestState>, GroupJoinError> {
@@ -287,8 +288,9 @@ impl JoinWrite {
         &mut self,
         values: Vec<Option<Value>>,
     ) -> Result<Next<JoinRequestState>, GroupJoinError> {
-        let [group, auth, reducer, config] =
-            <[_; 4]>::try_from(values).map_err(|_| GroupJoinError::UnexpectedEvent)?;
+        let [group, auth, reducer, config, nodes, rights] =
+            <[_; 6]>::try_from(values).map_err(|_| GroupJoinError::UnexpectedEvent)?;
+        let known = known_clocks(nodes, rights)?;
         let group = Group::from_bytes(group.as_deref().ok_or(GroupJoinError::NotFound)?)?;
         let mut auth = GroupAuthorizationDocument::from_bytes(
             auth.as_deref().ok_or(GroupJoinError::NotFound)?,
@@ -478,7 +480,7 @@ impl JoinWrite {
             self.input.actor.node_id,
             target,
             Vec::new(),
-            DocumentOutboxEvent::admin(event),
+            DocumentOutboxEvent::known_admin(event, &known),
             placement,
             false,
         )
@@ -689,6 +691,8 @@ mod pure_tests {
             Some(auth_doc.to_bytes(&actor).unwrap().into()),
             Some(reducer_state_entry(&reducer).unwrap().2),
             Some(config.to_bytes(&actor).unwrap().into()),
+            None,
+            None,
         ];
         let requestor = Actor {
             user_id: UserId::local(Ulid::from_bytes([8; 16]), realm_id),
@@ -841,6 +845,8 @@ mod pure_tests {
             Some(auth_doc.to_bytes(&actor).unwrap().into()),
             Some(reducer_state_entry(&reducer).unwrap().2),
             Some(config.to_bytes(&actor).unwrap().into()),
+            None,
+            None,
         ];
         let decide = |values: Vec<Option<Value>>| {
             let mut operation = JoinWrite::new(input.clone());
