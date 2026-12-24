@@ -209,10 +209,7 @@ impl RouteCreateOperation {
                 detail = %detail,
                 "Metadata write reached a non-holder and no holder accepted the forward"
             );
-            return Err(match self.silent > 0 && self.silent == self.asked {
-                true => MetadataWriteError::Unreachable(detail),
-                false => MetadataWriteError::Undeliverable(detail),
-            });
+            return Err(self.undelivered(detail));
         };
         let request = metadata_request(peer, self.frame.clone(), FORWARD_CREATE_TIMEOUT);
         let effect = Effect::Net(NetEffect::MetadataRequest(Box::new(request)));
@@ -246,11 +243,11 @@ impl RouteCreateOperation {
             }
             Err(PeerRequestError::Failed(error)) => {
                 let detail = possibly_applied(holder, &error.to_string());
-                return Err(MetadataWriteError::Unreachable(detail));
+                return Err(self.undelivered(detail));
             }
             Err(PeerRequestError::TimedOut) => {
                 let detail = possibly_applied(holder, "no answer in time");
-                return Err(MetadataWriteError::Unreachable(detail));
+                return Err(self.undelivered(detail));
             }
         };
         match message {
@@ -284,6 +281,15 @@ impl RouteCreateOperation {
                 )))
             }
             response => self.created(response),
+        }
+    }
+
+    /// The create reached nobody only if every holder asked so far was silent.
+    fn undelivered(&self, detail: String) -> MetadataWriteError {
+        let answered = self.asked - self.holders.len();
+        match self.silent > 0 && self.silent == answered {
+            true => MetadataWriteError::Unreachable(detail),
+            false => MetadataWriteError::Undeliverable(detail),
         }
     }
 

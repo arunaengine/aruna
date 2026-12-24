@@ -150,6 +150,28 @@ fn unsent_tries_next() {
     assert!(detail.contains("refusing to replay"));
 }
 
+// A holder that refused counts, also when the next one gives no answer. Holders that were not asked
+// yet change nothing.
+#[test]
+fn refusal_before_timeout() {
+    let refused = || reply(MetadataTransportMessage::ForwardedWriteUnavailable);
+    let lost = || Err(PeerRequestError::NotSent(MetadataError::HandleMissing));
+    let hung_up = || Err(PeerRequestError::Failed(MetadataError::HandleMissing));
+    let timed_out = || Err(PeerRequestError::TimedOut);
+    for (first, second, unreachable) in [
+        (refused(), timed_out(), false),
+        (refused(), hung_up(), false),
+        (lost(), timed_out(), true),
+        (lost(), hung_up(), true),
+    ] {
+        let mut route = forwarding(&[node(2), node(3), node(4)]);
+        assert!(route.next(answered(node(2), first)).is_ok());
+        let end = route.next(answered(node(3), second));
+        let found = matches!(end, Err(MetadataWriteError::Unreachable(_)));
+        assert_eq!(found, unreachable, "{end:?}");
+    }
+}
+
 #[test]
 fn unavailable_holders_exhaust() {
     let mut route = forwarding(&[node(2)]);
