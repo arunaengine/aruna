@@ -16,7 +16,7 @@ use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::dataset_location::default_bucket;
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
-use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
+use aruna_core::structs::storage::routing::{NodeRouting, RoutingError, RoutingSnapshot};
 use aruna_core::types::GroupId;
 use bytes::Bytes;
 use tracing::debug;
@@ -35,7 +35,9 @@ use crate::s3::object::put::{
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::groups::routing::{BucketRules, RoutingInputsError, SnapshotOperation};
-use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError, GateOperation};
+use aruna_ops_identity::placement::policy::gate::{
+    GateContext, GateContextError, GateOperation, PolicyGateError,
+};
 
 pub type Blob = BackendStream<Result<Bytes, StreamError>>;
 
@@ -231,7 +233,7 @@ impl Operation for StoreObjectOperation {
                     (self.node, &self.routing),
                     &self.auth,
                     (default_bucket(self.document.group_id), bucket),
-                    (self.key.clone(), self.size, self.sha256.clone()),
+                    (self.key.clone(), self.size, Some(self.sha256.clone())),
                     body,
                 );
                 self.step = StoreStep::Put;
@@ -261,19 +263,19 @@ enum PutStep {
 }
 
 /// Writes content to `key` in a bucket of this node through the ordinary put with its quota,
-/// gate and routing guards, after checking its SHA-256.
+/// gate and routing guards, after checking its size and, where the caller knows it, its SHA-256.
 pub fn put(
     scope: (Option<NodeId>, &NodeRouting),
     auth: &AuthContext,
     (name, bucket): (&str, BucketInfo),
-    (key, size, sha256): (String, u64, &str),
+    (key, size, sha256): (String, u64, Option<&str>),
     body: Blob,
 ) -> PutBlobOperation {
     PutBlobOperation::new(
         scope,
         auth,
         (name.to_string(), bucket),
-        (key, size, sha256.to_string()),
+        (key, size, sha256.map(str::to_string)),
         body,
     )
 }
@@ -287,7 +289,7 @@ pub struct PutBlobOperation {
     group_id: GroupId,
     key: String,
     size: u64,
-    sha256: String,
+    sha256: Option<String>,
     body: Option<Blob>,
     routing: Option<SnapshotOperation>,
     snapshot: Option<RoutingSnapshot>,
@@ -303,7 +305,7 @@ impl PutBlobOperation {
         (node, routing): (Option<NodeId>, &NodeRouting),
         auth: &AuthContext,
         (name, bucket): (String, BucketInfo),
-        (key, size, sha256): (String, u64, String),
+        (key, size, sha256): (String, u64, Option<String>),
         body: Blob,
     ) -> Self {
         let rules = BucketRules::of(&bucket);
@@ -327,7 +329,13 @@ impl PutBlobOperation {
 
     fn put(&mut self, config: RealmConfigDocument) -> PutTurn {
         let auth = &self.auth;
-        let digest = hex::decode(&self.sha256).map_err(|_| GitError::Invalid)?;
+        let mut expected_checksums = Vec::new();
+        if let Some(sha256) = &self.sha256 {
+            expected_checksums.push(ExpectedChecksum {
+                algorithm: ChecksumAlgorithm::Sha256,
+                digest: hex::decode(sha256).map_err(|_| GitError::Invalid)?,
+            });
+        }
         let mut put = PutObjectOperation::new(PutObjectConfig {
             user_id: auth.user_id,
             group_id: self.group_id,
@@ -339,10 +347,7 @@ impl PutBlobOperation {
                 content_length: Some(self.size),
                 body: Some(self.body.take().ok_or(IoError::Unfinished)?),
             },
-            expected_checksums: vec![ExpectedChecksum {
-                algorithm: ChecksumAlgorithm::Sha256,
-                digest,
-            }],
+            expected_checksums,
             checksum_type: None,
             exists: false,
             version_source: None,
@@ -400,6 +405,11 @@ impl Operation for PutBlobOperation {
                     PutObjectError::IncompleteBody
                     | PutObjectError::MissingBody
                     | PutObjectError::ChecksumMismatch(_) => GitError::Invalid,
+                    PutObjectError::QuotaExceeded { .. }
+                    | PutObjectError::RoutingFailed(RoutingError::BackendFull(_))
+                    | PutObjectError::PolicyGate(PolicyGateError::Denied { .. }) => {
+                        GitError::WriteRefused(error.to_string())
+                    }
                     _ => GitError::Unavailable,
                 })?;
                 self.step = PutStep::Describe;

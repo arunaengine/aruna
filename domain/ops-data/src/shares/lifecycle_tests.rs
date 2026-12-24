@@ -116,6 +116,7 @@ fn refuses_before_io() {
 
 fn open(link: &ShareLink, password: Option<&str>) -> OpenShareOperation {
     OpenShareOperation::new(OpenShareConfig {
+        realm_id: RealmId::from_bytes([1; 32]),
         token: ShareToken::parse(&link.link_token()).unwrap(),
         password: password.map(str::to_string),
         now: 500,
@@ -156,7 +157,7 @@ fn open_checks_password() {
     assert!(guarded.admits(&visit, 500));
 }
 
-/// The creator's user document read: absent, active or deactivated.
+/// The creator's user document read, absent, active or deactivated, without a realm config.
 fn creator(deactivated: Option<bool>) -> IoResult {
     let value = deactivated.map(|deactivated| {
         let attributes = match deactivated {
@@ -181,7 +182,7 @@ fn creator(deactivated: Option<bool>) -> IoResult {
         };
         account.to_bytes(&actor).unwrap().into()
     });
-    IoResult::Values(vec![value])
+    IoResult::Values(vec![value, None])
 }
 
 #[test]
@@ -211,12 +212,15 @@ fn open_hides_ended() {
         operation.next(read_result(&revoked)),
         Err(ShareError::Unavailable)
     );
-    let mut unknown = open(&link(ShareMode::Read), None);
-    unknown.first().unwrap();
-    assert_eq!(
-        unknown.next(IoResult::Values(vec![None])),
-        Err(ShareError::Unavailable)
-    );
+    // An unknown link and one whose row cannot be read.
+    for row in [None, Some(vec![0xff; 3].into())] {
+        let mut unknown = open(&link(ShareMode::Read), None);
+        unknown.first().unwrap();
+        assert_eq!(
+            unknown.next(IoResult::Values(vec![row])),
+            Err(ShareError::Unavailable)
+        );
+    }
     // A visit token cannot reopen a link to skip its password.
     let own = link(ShareMode::Read);
     let mut replay = OpenShareOperation::new(OpenShareConfig {

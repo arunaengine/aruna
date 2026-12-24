@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
-use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
+use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
@@ -28,9 +28,7 @@ use thiserror::Error;
 use tracing::warn;
 use ulid::Ulid;
 
-use aruna_ops_identity::auth::check_permissions::{
-    CheckPermissionsConfig, CheckPermissionsOperation,
-};
+use aruna_ops_identity::auth::check_permissions::CheckPermissionsConfig;
 use aruna_ops_identity::realm::mutate_placement::is_management;
 use aruna_ops_identity::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
@@ -126,13 +124,9 @@ impl Operation for InstallEntryOperation {
         if self.config.auth_context.realm_id != self.config.actor.realm_id || !self.matches() {
             return Err(RecordError::Mismatch);
         }
-        let realm_id = self.config.actor.realm_id;
-        let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
-            auth_context: self.config.auth_context.clone(),
-            path: group_admin_path(realm_id, self.config.group_id),
-            required_permission: Permission::WRITE,
-        });
-        Ok(Next::Call(IoCall::child(check)))
+        let reads = self.check().reads();
+        let reads = reads.map_err(|_| RecordError::Unauthorized)?;
+        Ok(Next::Call(IoCall::Read(reads)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, RecordError> {
@@ -201,11 +195,19 @@ impl InstallEntryOperation {
         })
     }
 
+    fn check(&self) -> CheckPermissionsConfig {
+        CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: group_admin_path(self.config.actor.realm_id, self.config.group_id),
+            required_permission: Permission::WRITE,
+        }
+    }
+
+    /// Decides on rows of this transaction, so a right lost before the commit stops the write.
     fn authorized(&mut self, result: IoResult) -> Result<IoCall, RecordError> {
-        match result.child::<bool, AuthorizationError>()? {
+        match self.check().allowed(result.values()?) {
             Ok(true) => Ok(self.read()),
             Ok(false) => Err(RecordError::Unauthorized),
-            Err(AuthorizationError::StorageError(error)) => Err(error.into()),
             Err(error) => {
                 warn!(%error, "Plugin install authorization check failed");
                 Err(RecordError::Unauthorized)

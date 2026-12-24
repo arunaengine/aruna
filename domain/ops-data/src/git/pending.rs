@@ -360,7 +360,7 @@ impl ApplyMergeOperation {
             },
             group_id: document.group_id,
             document_id: document.document_id,
-            public: document.public,
+            public: None,
             mutation: UpdateDocumentMutation::ReplaceRoCrate { jsonld },
             expected_revision: None,
         })
@@ -481,6 +481,9 @@ mod tests {
     fn failure_keeps_order() {
         let failed = child(Err::<(), _>(GitError::Unavailable));
         assert_eq!(applying().next(failed), Err(GitError::Unavailable));
+        // A full group has room again later, so its merge is never dropped.
+        let full = || GitError::WriteRefused("full".to_string());
+        assert_eq!(applying().next(child(Err::<(), _>(full()))), Err(full()));
     }
 
     fn exported() -> IoResult {

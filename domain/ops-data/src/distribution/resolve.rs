@@ -799,6 +799,8 @@ enum ContentStep {
 pub struct ResolveContentOperation {
     ids: NodeRealm,
     identity: [u8; 32],
+    /// Looks only in the sets this version id hints at, and no further once it is found.
+    near: Option<Ulid>,
     /// How long the run may ask members, counted from its start.
     within: Duration,
     deadline_ms: u64,
@@ -821,6 +823,7 @@ pub fn resolve_content(
     ResolveContentOperation {
         ids,
         identity,
+        near: None,
         within,
         deadline_ms: 0,
         now_ms: 0,
@@ -845,6 +848,14 @@ pub fn content_resolved(run: Result<ContentResolution, IoError>) -> ContentResol
 type ResolvingContent = Result<Next<ContentResolution>, IoError>;
 
 impl ResolveContentOperation {
+    /// Narrows the lookup to the sets `version_id` may lie in; it ends once that version is found.
+    pub fn near(self, version_id: Option<Ulid>) -> Self {
+        Self {
+            near: version_id,
+            ..self
+        }
+    }
+
     fn done(&mut self) -> ResolvingContent {
         Ok(Next::Done(std::mem::take(&mut self.resolution)))
     }
@@ -882,6 +893,10 @@ impl ResolveContentOperation {
     }
 
     fn next_probe(&mut self, local: NodeId) -> ResolvingContent {
+        let mut found = self.resolution.versions.iter();
+        if found.any(|found| Some(found.version_id) == self.near) {
+            return self.done();
+        }
         let node_id = match self.walk.step() {
             Probe::Ask(node_id) => node_id,
             Probe::GroupEnd { covered } => {
@@ -912,7 +927,9 @@ impl Operation for ResolveContentOperation {
 
     fn first(&mut self) -> ResolvingContent {
         self.deadline_ms = deadline_after(self.now_ms, self.within);
-        let scan = ScanSetsOperation::new(SetFilter::All, MAX_SETS);
+        let hinted = |version_id| SetFilter::Hinted(SetHint::of_version(version_id));
+        let filter = self.near.map_or(SetFilter::All, hinted);
+        let scan = ScanSetsOperation::new(filter, MAX_SETS);
         Ok(Next::Call(IoCall::child(scan)))
     }
 

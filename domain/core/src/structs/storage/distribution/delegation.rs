@@ -308,11 +308,13 @@ pub fn request_digest(
 pub const COPY_CONTEXT_HEADER: &str = "x-aruna-copy-context";
 
 /// What a copy that reaches its coordinator as a write keeps of its source, as a local copy
-/// would: the source's placement refs and the copy origin.
+/// would: the source's placement refs, the copy origin and the need for encryption.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CopyContext {
     pub policies: Vec<PlacementPolicyRef>,
     pub origin: Option<VersionOrigin>,
+    /// The source lies in an encrypted bucket, so an unencrypted one takes no copy of it.
+    pub encrypted: bool,
 }
 
 impl CopyContext {
@@ -325,9 +327,11 @@ impl CopyContext {
         if value.len() > MAX_ENCODED {
             return Err(DelegationError::Encoding);
         }
-        let bytes = URL_SAFE_NO_PAD
+        let mut bytes = URL_SAFE_NO_PAD
             .decode(value)
             .map_err(|_| DelegationError::Encoding)?;
+        // An older node sends no `encrypted`, which then reads as false; else this byte is spare.
+        bytes.push(0);
         let context: Self = postcard::from_bytes(&bytes).map_err(|_| DelegationError::Encoding)?;
         // A copy names only the version it copied, within the origin's size budget.
         match &context.origin {
@@ -388,9 +392,18 @@ mod tests {
                 }),
                 job_id: None,
             }),
+            encrypted: true,
         };
         let encoded = context.encode().unwrap();
-        assert_eq!(CopyContext::decode(&encoded), Ok(context));
+        assert_eq!(CopyContext::decode(&encoded), Ok(context.clone()));
+        // An older node ends its context before `encrypted`.
+        let older = postcard::to_allocvec(&(&context.policies, &context.origin)).unwrap();
+        let plain = CopyContext {
+            encrypted: false,
+            ..context
+        };
+        let older = CopyContext::decode(&URL_SAFE_NO_PAD.encode(older));
+        assert_eq!(older, Ok(plain));
         let upload = CopyContext {
             policies: Vec::new(),
             origin: Some(VersionOrigin::Upload {
@@ -398,6 +411,7 @@ mod tests {
                 device: None,
                 client: None,
             }),
+            encrypted: false,
         };
         let encoded = upload.encode().unwrap();
         assert_eq!(

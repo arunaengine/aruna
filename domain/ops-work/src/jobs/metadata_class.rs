@@ -45,7 +45,7 @@ pub fn metadata_is_transient(error: &MetadataWriteError) -> bool {
         MetadataWriteError::Unauthorized
         | MetadataWriteError::Forbidden
         | MetadataWriteError::NotFound => false,
-        MetadataWriteError::Undeliverable(_) => true,
+        MetadataWriteError::Undeliverable(_) | MetadataWriteError::Unreachable(_) => true,
         MetadataWriteError::Create(error) => match error {
             CreateDocumentError::StorageError(error) => error.is_transient(),
             CreateDocumentError::MetadataError(error) => error.is_transient(),
@@ -59,7 +59,8 @@ pub fn metadata_is_transient(error: &MetadataWriteError) -> bool {
         MetadataWriteError::Update(error) => match error {
             UpdateDocumentError::StorageError(error) => error.is_transient(),
             UpdateDocumentError::MetadataError(error) => error.is_transient(),
-            UpdateDocumentError::TopicAnnouncement(_) => true,
+            UpdateDocumentError::TopicAnnouncement(_)
+            | UpdateDocumentError::GraphPending { .. } => true,
             _ => false,
         },
         MetadataWriteError::Delete(error) => match error {
@@ -216,6 +217,7 @@ mod pure_tests {
 
         let retryable: Vec<MetadataWriteError> = vec![
             MetadataWriteError::Undeliverable("no holder".to_string()),
+            MetadataWriteError::Unreachable("no connection".to_string()),
             create(CreateDocumentError::StorageError(
                 StorageError::TransactionConflict,
             )),
@@ -264,6 +266,9 @@ mod pure_tests {
             update(UpdateDocumentError::TopicAnnouncement(
                 "no topic".to_string(),
             )),
+            update(UpdateDocumentError::GraphPending {
+                expected: ulid::Ulid::from_bytes([1; 16]),
+            }),
             update(UpdateDocumentError::MetadataError(MetadataError::Backend(
                 "busy".to_string(),
             ))),

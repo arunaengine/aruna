@@ -46,6 +46,9 @@ pub enum ReplicateDocumentsError {
     ConfigMissing,
     #[error("document sync failed: {0}")]
     DocumentSync(String),
+    /// A strict run stopped at one document, with `left` more behind it.
+    #[error("document sync failed: {error}")]
+    Refused { left: usize, error: String },
     #[error("placement persistence failed: {0}")]
     Placement(String),
     #[error(transparent)]
@@ -153,6 +156,11 @@ impl ReplicateDocumentsOperation {
         self
     }
 
+    fn refused(&self, error: impl std::fmt::Display) -> ReplicateDocumentsError {
+        let (left, error) = (self.pending_documents.len(), error.to_string());
+        ReplicateDocumentsError::Refused { left, error }
+    }
+
     fn emit_next_publish(&mut self) -> Result<Next<()>, ReplicateDocumentsError> {
         while let Some(document) = self.pending_documents.pop() {
             if let Some(next) = self.publish(document)? {
@@ -192,9 +200,7 @@ impl ReplicateDocumentsOperation {
         let plan = match plan_target_placement(realm_config, &document, Default::default()) {
             Ok(Some(plan)) => plan,
             Ok(None) => return Ok(None),
-            Err(error) if self.strict => {
-                return Err(ReplicateDocumentsError::DocumentSync(error.to_string()));
-            }
+            Err(error) if self.strict => return Err(self.refused(error)),
             Err(_) => {
                 // Unresolvable bucket: keep a durable pending record so the
                 // reconciler retries, and announce nothing to nonholders.
@@ -310,9 +316,7 @@ impl ReplicateDocumentsOperation {
     ) -> Result<Next<()>, ReplicateDocumentsError> {
         match result {
             Ok(()) => self.emit_placement_update(),
-            Err(error) if self.strict => {
-                Err(ReplicateDocumentsError::DocumentSync(error.to_string()))
-            }
+            Err(error) if self.strict => Err(self.refused(error)),
             Err(error) => self.retry_failed_publish(error.to_string()),
         }
     }
@@ -683,7 +687,7 @@ mod pure_tests {
 
         assert!(matches!(
             operation.next(synced(Err("outbox write failed"))),
-            Err(ReplicateDocumentsError::DocumentSync(_))
+            Err(ReplicateDocumentsError::Refused { .. })
         ));
     }
 

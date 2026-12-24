@@ -7,7 +7,8 @@ use aruna_core::events::StorageEvent;
 use aruna_core::keyspaces::{FAMILY_PROJECTION_KEYSPACE, JOB_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::{
-    JobFamilyRecord, JobRecordEnvelope, LogicalJobState, PhysicalExecutionState,
+    JobFamilyRecord, JobRecordBody, JobRecordEnvelope, LogicalJobState, PhysicalExecutionResult,
+    PhysicalExecutionState,
 };
 use aruna_core::structs::execution::job::identity::JobState;
 use aruna_core::structs::execution::job::input::JobPayload;
@@ -338,6 +339,38 @@ fn late_result_corrects() {
         let written = run.written_job().map(|record| record.state);
         assert_eq!(written, after, "over {before:?}");
     }
+}
+
+#[test]
+fn failure_names_outputs() {
+    // A failed run supplies the outputs its signed result names, and no others.
+    let family = Family::new([11u8; 32]);
+    let mut records = family.run(1, 0, PhysicalExecutionState::Failed);
+    let outputs = |records: &[JobRecordEnvelope]| {
+        let projection = reduce_family(family.family(), records).expect("records reduce");
+        projection.expect("a claimed family").outputs.into_inner()
+    };
+    assert!(outputs(&records).is_empty());
+    let (JobFamilyRecord::Output(kept), JobFamilyRecord::Update(closing)) =
+        (records[5].record.clone(), records[7].record.clone())
+    else {
+        panic!("the run fixture keeps its order");
+    };
+    let mut naming = |digest| {
+        let mut closing = closing.clone();
+        closing.result = Some(PhysicalExecutionResult {
+            exit_code: Some(0),
+            output_digest: Some(digest),
+            message: None,
+            stdout: None,
+            stderr: None,
+        });
+        records[7] = family.sign(&family.target, JobFamilyRecord::Update(closing));
+        outputs(&records)
+    };
+    assert!(naming([1; 32]).is_empty());
+    let digest = kept.digest().expect("output digest");
+    assert_eq!(naming(digest), kept.outputs.into_inner());
 }
 
 #[test]

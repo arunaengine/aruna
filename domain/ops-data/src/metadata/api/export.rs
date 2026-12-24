@@ -4,19 +4,19 @@
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::events::Event;
-use aruna_core::metadata::{MaterializationState, MetadataEffect, MetadataEvent};
+use aruna_core::metadata::{MaterializationState, MetadataEffect, MetadataError, MetadataEvent};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 
 use super::export_types::{ExportMetadataRequest, GetVisibleRequest, PAGE_DEFAULT, PAGE_MAX};
 use super::readable::RecordReadableOperation;
 use super::{MetadataApiError, RealmId, Ulid, map_event_error};
-use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::live_records::{LiveRecordOperation, LiveRecordsError};
 use crate::metadata::raw_events::RawReadError;
 use crate::metadata::raw_revision::rendered_revision;
 use crate::metadata::record_reads::RecordMaterializedOperation;
 use crate::metadata::revision_read::RawDisplayOperation;
+use crate::metadata::visible_scope::checked_call;
 use aruna_core::errors::StorageReadError;
 use aruna_core::metadata::api::{ExportMetadataResult, MetadataRawView, RoCrateExportView};
 
@@ -173,8 +173,9 @@ impl ExportOperation {
                 }
             }
         };
+        let read = checked_call(effect, std::slice::from_ref(record));
         self.stage = ExportStage::Export;
-        Ok(Next::Call(graph_effect(effect)))
+        Ok(Next::Call(read))
     }
 
     /// Accepts only the answer of the asked view for this record's graph.
@@ -381,7 +382,8 @@ impl RawExportOperation {
         if let Err(pending) = embedded::<(), Option<ExportMetadataResult>>(turn) {
             return Ok(pending);
         }
-        let mut raw = RawDisplayOperation::new(self.request.document_id);
+        let record = self.record.as_ref().ok_or(MetadataApiError::NotFound)?;
+        let mut raw = RawDisplayOperation::of_record(record);
         let turn = raw.first().map_err(raw_error)?;
         self.stage = RawStage::Raw(raw);
         self.raw_turn(turn)
@@ -423,8 +425,7 @@ impl RawExportOperation {
 /// accepted that document, since the cached summary carries no authorization data.
 #[derive(Debug, PartialEq)]
 pub struct SummaryOperation {
-    graph_iri: String,
-    cursor: Ulid,
+    record: MetadataRegistryRecord,
 }
 
 impl Operation for SummaryOperation {
@@ -432,10 +433,12 @@ impl Operation for SummaryOperation {
     type Error = MetadataApiError;
 
     fn first(&mut self) -> Result<Next<String>, MetadataApiError> {
-        Ok(Next::Call(graph_effect(MetadataEffect::ExportSummaryAt {
-            graph_iri: self.graph_iri.clone(),
-            cursor: self.cursor,
-        })))
+        let effect = MetadataEffect::ExportSummaryAt {
+            graph_iri: self.record.graph_iri.clone(),
+            cursor: self.record.last_event_id,
+        };
+        let records = std::slice::from_ref(&self.record);
+        Ok(Next::Call(checked_call(effect, records)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<String>, MetadataApiError> {
@@ -450,10 +453,9 @@ impl Operation for SummaryOperation {
 }
 
 impl SummaryOperation {
-    pub fn new(graph_iri: &str, cursor: Ulid) -> Self {
+    pub fn new(record: &MetadataRegistryRecord) -> Self {
         Self {
-            graph_iri: graph_iri.to_string(),
-            cursor,
+            record: record.clone(),
         }
     }
 }
@@ -468,10 +470,6 @@ fn exported(result: IoResult) -> Result<MetadataEvent, MetadataApiError> {
             other.label()
         ))),
     }
-}
-
-fn graph_effect(effect: MetadataEffect) -> IoCall {
-    metadata_call(effect)
 }
 
 fn live(result: IoResult) -> Result<MetadataRegistryRecord, MetadataApiError> {
@@ -526,7 +524,10 @@ pub(super) fn raw_identity_matches(
 
 fn raw_error(error: RawReadError) -> MetadataApiError {
     match error {
-        RawReadError::LimitExceeded(_) => MetadataApiError::ServiceUnavailable,
+        RawReadError::LimitExceeded(_)
+        | RawReadError::Metadata(MetadataError::LocalUnavailable(_)) => {
+            MetadataApiError::ServiceUnavailable
+        }
         error => MetadataApiError::Internal(error.to_string()),
     }
 }
@@ -537,7 +538,7 @@ mod call_tests {
 
     use super::*;
     use aruna_core::calls::ChildOutcome;
-    use aruna_core::metadata::{MetadataError, MetadataRawRevision, raw_context_digest};
+    use aruna_core::metadata::{MetadataRawRevision, raw_context_digest};
 
     fn realm() -> RealmId {
         RealmId::from_bytes([1; 32])
@@ -619,9 +620,12 @@ mod call_tests {
         let graph_iri = record(5).graph_iri;
         assert_eq!(
             export.next(child(Ok::<_, StorageReadError>(true))),
-            Ok(Next::Call(graph_effect(MetadataEffect::ExportRoCrate {
-                graph_iri: graph_iri.clone(),
-            })))
+            Ok(Next::Call(checked_call(
+                MetadataEffect::ExportRoCrate {
+                    graph_iri: graph_iri.clone(),
+                },
+                &[record(5)],
+            )))
         );
         let jsonld = r#"{"@context":"https://w3id.org/ro/crate/1.2/context","@graph":[]}"#;
         let full = answer(MetadataEvent::RoCrateExportResult {
@@ -729,10 +733,13 @@ mod call_tests {
         let cursor = record(5).last_event_id;
         assert_eq!(
             turn,
-            Ok(Next::Call(graph_effect(MetadataEffect::ExportSummaryAt {
-                graph_iri: record(5).graph_iri,
-                cursor,
-            })))
+            Ok(Next::Call(checked_call(
+                MetadataEffect::ExportSummaryAt {
+                    graph_iri: record(5).graph_iri,
+                    cursor,
+                },
+                &[record(5)],
+            )))
         );
         let summary = answer(MetadataEvent::RoCrateSummaryResult {
             graph_iri: record(5).graph_iri,

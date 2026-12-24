@@ -179,6 +179,11 @@ pub async fn node_state() -> Node {
 
 /// Writes a link at `key` to a target in a group the owner cannot read.
 pub async fn hidden_link(node: &Node, key: &str) {
+    write_link(node, key, ulid::Ulid::from_parts(9, 9)).await;
+}
+
+/// Writes a link at `key` to a target in a bucket of `group_id`.
+pub async fn write_link(node: &Node, key: &str, group_id: Ulid) {
     use aruna_core::structs::storage::link::LinkTarget;
     use aruna_core::structs::storage::replication::VersionedObjectArn;
     use aruna_ops_data::s3::object::reference::{ReferenceWrite, WriteReferenceOperation};
@@ -190,7 +195,7 @@ pub async fn hidden_link(node: &Node, key: &str) {
             key: "x".to_string(),
             version: ulid::Ulid::from_parts(5, 5),
         },
-        group_id: ulid::Ulid::from_parts(9, 9),
+        group_id,
     };
     let write = ReferenceWrite {
         job_id: None,

@@ -61,9 +61,11 @@ impl From<MetadataWriteError> for ServerError {
             MetadataWriteError::Create(error) => ServerError::from(error),
             MetadataWriteError::Update(error) => ServerError::from(error),
             MetadataWriteError::Delete(error) => ServerError::InternalError(error.into()),
-            MetadataWriteError::Undeliverable(error) => ServerError::ServiceUnavailableReason(
-                format!("metadata write is undeliverable: {error}"),
-            ),
+            MetadataWriteError::Undeliverable(error) | MetadataWriteError::Unreachable(error) => {
+                ServerError::ServiceUnavailableReason(format!(
+                    "metadata write is undeliverable: {error}"
+                ))
+            }
         }
     }
 }
@@ -116,7 +118,9 @@ impl From<MetadataError> for ServerError {
             MetadataError::ProfileValidation(findings) => {
                 ServerError::MetadataProfileValidation(findings)
             }
-            MetadataError::GraphNotFound => ServerError::ServiceUnavailable,
+            MetadataError::GraphNotFound | MetadataError::LocalUnavailable(_) => {
+                ServerError::ServiceUnavailable
+            }
             other => ServerError::InternalError(other.into()),
         }
     }

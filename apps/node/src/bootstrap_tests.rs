@@ -31,6 +31,7 @@ use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::test_context;
+use aruna_scheduler::TaskHandle;
 use aruna_storage::storage::worker::FjallStorage;
 use aruna_test_harness::documents::read_outbox_records;
 use aruna_test_harness::documents::reconcile_topics;
@@ -146,7 +147,7 @@ fn context_net(
         net_handle: Some(net_handle),
         blob_handle: None,
         graph_handle: None,
-        task_handle: None,
+        task_handle: Some(TaskHandle::new()),
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,

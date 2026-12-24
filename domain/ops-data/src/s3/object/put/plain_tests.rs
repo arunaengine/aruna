@@ -1177,6 +1177,14 @@ fn marks_refused_intent() {
 
     let turn = operation.next(IoResult::Done);
     assert_eq!(turn.err(), Some(PutObjectError::PreconditionFailed));
+
+    // Else the file of a full group would appear once the group has room again.
+    operation.state = PutObjectState::Publish;
+    let full = PutObjectError::QuotaExceeded { limit: 1, usage: 2 };
+    let refused = ChildOutcome::new(Err::<PutObjectResult, PutObjectError>(full));
+    let turn = operation.next(IoResult::Child(refused));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
+    assert_eq!(operation.state, PutObjectState::MarkRefusedIntent);
 }
 
 /// The rules of the provider buckets `lab` and `lab-2`; the second one takes new files.

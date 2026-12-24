@@ -12,9 +12,9 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    COMMIT_MESSAGE_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE,
-    GRAPH_LIFECYCLE_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, NODE_STATE_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE,
+    COMMIT_MESSAGE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
+    EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationStatusRecord, MetadataEffect, MetadataError,
@@ -29,7 +29,8 @@ use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
     delete_projection_entry, document_job_entry, document_lifecycle_entry, document_lifecycle_key,
     event_log_key, graph_lifecycle_key, materialization_job_entry, materialization_status_key,
-    pending_projection_key, pending_projection_target, registry_delete_entries,
+    metadata_document_key, pending_projection_key, pending_projection_target,
+    registry_delete_entries,
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::storage::metadata_registry::{
@@ -46,7 +47,7 @@ use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
 use crate::metadata::owned_events::{Owned, OwnedEventsOperation};
 use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::repository::{
-    create_materialization_entries, create_outbox_entries, create_outbox_record,
+    create_materialization_entries, create_outbox_entries, create_outbox_record, held_record,
     registry_outbox_record, schedule_materialization, schedule_projection,
 };
 use aruna_core::errors::StorageReadError;
@@ -66,6 +67,9 @@ pub const DEFAULT_SKEW_MS: u64 = 300_000;
 
 /// The row of `NODE_STATE_KEYSPACE` that holds the largest clock skew a projection accepts.
 const CLOCK_SKEW_KEY: &[u8] = b"max_clock_skew";
+
+/// How often one run plans its events again after a row it read changed before the commit.
+const MAX_REPLANS: u32 = 4;
 
 type ProjectTurn = Result<Next<usize>, MetadataProjectionError>;
 
@@ -147,7 +151,8 @@ impl Operation for StoreSkewOperation {
 }
 
 /// Projects logged metadata events into the registry: their registry rows, materialization
-/// jobs, outboxes and audit rows, fenced on the graph lifecycle and the bucket fence.
+/// jobs, outboxes and audit rows, fenced on the graph lifecycle and the bucket fence. When a
+/// registry, status or journal row it planned from changes before the commit, it plans again.
 #[derive(Debug, PartialEq)]
 pub struct ProjectEventsOperation {
     events: VecDeque<MetadataEventRecord>,
@@ -161,6 +166,11 @@ pub struct ProjectEventsOperation {
     lifecycle_cache: BTreeMap<String, bool>,
     registry_cache: BTreeMap<Ulid, Option<MetadataRegistryRecord>>,
     status_cache: BTreeMap<Ulid, Option<MaterializationStatusRecord>>,
+    /// The registry, status and journal rows the plan rests on, as they were read.
+    held: BTreeMap<(&'static str, Key), Option<Value>>,
+    /// The events planned so far, to plan them again.
+    planned: Vec<MetadataEventRecord>,
+    replans: u32,
     writes: Vec<(&'static str, ByteView, ByteView)>,
     repair_deletes: Vec<(&'static str, ByteView)>,
     repaired: Vec<Ulid>,
@@ -333,6 +343,9 @@ impl ProjectEventsOperation {
             lifecycle_cache: BTreeMap::new(),
             registry_cache: BTreeMap::new(),
             status_cache: BTreeMap::new(),
+            held: BTreeMap::new(),
+            planned: Vec::new(),
+            replans: 0,
             writes: Vec::new(),
             repair_deletes: Vec::new(),
             repaired: Vec::new(),
@@ -365,8 +378,10 @@ impl ProjectEventsOperation {
     fn advance(&mut self, mut answer: Option<IoResult>) -> ProjectTurn {
         loop {
             if let Some(finishing) = self.finishing.take() {
-                self.tail_answered(finishing, answer.take())?;
-                return self.next_tail();
+                return match self.tail_answered(finishing, answer.take())? {
+                    true => self.next_tail(),
+                    false => self.replan(),
+                };
             }
             let Some(mut current) = self.current.take() else {
                 let Some(event) = self.events.pop_front() else {
@@ -384,9 +399,36 @@ impl ProjectEventsOperation {
                     return Ok(Next::Call(call));
                 }
                 Flow::Continue => self.current = Some(current),
-                Flow::EventDone => {}
+                Flow::EventDone => self.planned.push(current.event),
             }
         }
+    }
+
+    /// Plans every event again from the rows as they are now.
+    fn replan(&mut self) -> ProjectTurn {
+        let fresh = Self::new(std::mem::take(&mut self.planned), self.local_node);
+        *self = Self {
+            max_skew_ms: self.max_skew_ms,
+            now_ms: self.now_ms,
+            started: true,
+            replans: self.replans.saturating_add(1),
+            pending_retries: std::mem::take(&mut self.pending_retries),
+            ..fresh
+        };
+        Ok(Next::Call(metadata_call(MetadataEffect::CacheGeneration)))
+    }
+
+    /// Reads a row the plan rests on and keeps it for the commit.
+    fn held_value(
+        &mut self,
+        (space, key): (&'static str, Key),
+        result: IoResult,
+    ) -> Result<Option<Value>, MetadataProjectionError> {
+        let value = result.value()?;
+        self.held
+            .entry((space, key))
+            .or_insert_with(|| value.clone());
+        Ok(value)
     }
 
     /// Starts one event, or defers it when it is stamped too far in the future.
@@ -520,16 +562,14 @@ impl ProjectEventsOperation {
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
         let document_id = current.event.record.document_id;
+        let row = (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id));
         let existing = match (self.registry_cache.get(&document_id), answer) {
             (Some(record), _) => record.clone(),
-            (None, None) => {
-                return Ok(Flow::Call(IoCall::child(DocumentRecordOperation::new(
-                    document_id,
-                ))));
-            }
+            (None, None) => return Ok(Flow::Call(IoCall::Read(vec![row]))),
             (None, Some(result)) => {
-                let record =
-                    result.child::<Option<MetadataRegistryRecord>, StorageReadError>()??;
+                let record = self.held_value(row, result)?;
+                let record = record.map(|bytes| decode::<MetadataRegistryRecord>(&bytes));
+                let record = record.transpose()?;
                 self.registry_cache.insert(document_id, record.clone());
                 record
             }
@@ -550,15 +590,14 @@ impl ProjectEventsOperation {
         current.needs_materialization = match &current.registry {
             None => true,
             Some(_) => {
+                let key = materialization_status_key(document_id);
+                let row = (MATERIALIZATION_STATUS_KEYSPACE, key);
                 let status = match (self.status_cache.get(&document_id), answer) {
                     (Some(status), _) => status.clone(),
-                    (None, None) => {
-                        let key = materialization_status_key(document_id);
-                        return Ok(Flow::Call(read_row(MATERIALIZATION_STATUS_KEYSPACE, key)));
-                    }
+                    (None, None) => return Ok(Flow::Call(IoCall::Read(vec![row]))),
                     (None, Some(result)) => {
-                        let status = result
-                            .value()?
+                        let status = self
+                            .held_value(row, result)?
                             .map(|bytes| decode::<MaterializationStatusRecord>(&bytes))
                             .transpose()?;
                         self.status_cache.insert(document_id, status.clone());
@@ -612,10 +651,7 @@ impl ProjectEventsOperation {
             .as_ref()
             .map(|source| source_key(&source.source));
         let key = key.unwrap_or_default();
-        Ok(Flow::Call(read_row(
-            aruna_core::keyspaces::EVENT_JOURNAL_KEYSPACE,
-            key,
-        )))
+        Ok(Flow::Call(read_row(EVENT_JOURNAL_KEYSPACE, key)))
     }
 
     fn journaled_step(
@@ -623,8 +659,16 @@ impl ProjectEventsOperation {
         current: &mut Current,
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
+        let source = current
+            .source
+            .as_ref()
+            .map(|source| source_key(&source.source));
+        let row = (
+            EVENT_JOURNAL_KEYSPACE,
+            Key::from(source.unwrap_or_default()),
+        );
         let journaled = match answer {
-            Some(result) => result.value()?.is_some(),
+            Some(result) => self.held_value(row, result)?.is_some(),
             None => true,
         };
         if !journaled && let Some(source) = current.source.as_ref() {
@@ -671,8 +715,7 @@ impl ProjectEventsOperation {
             (current.event.record.updated_at_ms, current.event.event_id)
                 > (record.updated_at_ms, record.last_event_id)
         });
-        let holders_changed = (current.registry.as_ref())
-            .is_some_and(|record| record.holder_node_ids != current.event.record.holder_node_ids);
+        let holders_changed = holders_changed(current);
         current.needs_projection = current.registry.is_none()
             || event_is_newer
             || holders_changed
@@ -706,8 +749,7 @@ impl ProjectEventsOperation {
     }
 
     fn authored_change(&self, current: &Current) -> bool {
-        let holders_changed = (current.registry.as_ref())
-            .is_some_and(|record| record.holder_node_ids != current.event.record.holder_node_ids);
+        let holders_changed = holders_changed(current);
         self.authored_here(&current.event)
             && (current.registry.is_none()
                 || current.needs_materialization
@@ -828,11 +870,20 @@ impl ProjectEventsOperation {
             })
             .flatten();
         let audit = audit_record(&event, message.as_deref());
+        // A newer entry can arrive before its event, and it stays. While the graph of an older
+        // private change is built, it lets nobody new in either.
+        let record = match &current.registry {
+            Some(newer) if newer.freshness() > event.record.freshness() => MetadataRegistryRecord {
+                public: newer.public && (event.record.public || !current.needs_materialization),
+                ..newer.clone()
+            },
+            stored => held_record(stored.as_ref(), &event.record),
+        };
         if current.needs_materialization {
             let status = MaterializationStatusRecord::pending(&event, self.now_ms);
             let job = MetadataMaterializationRecord::new(&event, self.now_ms);
             self.writes.extend(create_materialization_entries(
-                &event.record,
+                &record,
                 &audit,
                 event.event_id,
                 outbox.as_ref(),
@@ -843,7 +894,7 @@ impl ProjectEventsOperation {
             self.status_cache.insert(document_id, Some(status));
         } else {
             self.writes.extend(create_outbox_entries(
-                &event.record,
+                &record,
                 &audit,
                 event.event_id,
                 outbox.as_ref(),
@@ -865,8 +916,8 @@ impl ProjectEventsOperation {
             )?);
         }
         self.registry_cache
-            .insert(document_id, Some(event.record.clone()));
-        self.projected_records.push(event.record);
+            .insert(document_id, Some(record.clone()));
+        self.projected_records.push(record);
         self.projected = self.projected.saturating_add(1);
         Ok(Flow::EventDone)
     }
@@ -928,6 +979,9 @@ impl ProjectEventsOperation {
                 let commit = ProjectionCommitOperation {
                     writes: std::mem::take(&mut self.writes),
                     graph_iris,
+                    held: (std::mem::take(&mut self.held).into_iter())
+                        .map(|((space, key), value)| (space, key, value))
+                        .collect(),
                     fence: self.fence.clone(),
                 };
                 (IoCall::child(commit), Answer::Child)
@@ -964,22 +1018,30 @@ impl ProjectEventsOperation {
         Ok(Next::Call(call))
     }
 
+    /// Takes the answer of a tail call; `false` when the commit lost a row the plan rests on and
+    /// the events have to be planned again.
     fn tail_answered(
         &mut self,
         expected: Answer,
         answer: Option<IoResult>,
-    ) -> Result<(), MetadataProjectionError> {
+    ) -> Result<bool, MetadataProjectionError> {
         let Some(result) = answer else {
             return Err(MetadataProjectionError::UnexpectedEvent(
                 "no answer".to_string(),
             ));
         };
         match expected {
-            Answer::Done => Ok(result.done()?),
-            Answer::Child => Ok(result.child::<(), MetadataProjectionError>()??),
+            Answer::Done => result.done()?,
+            Answer::Child => match result.child::<(), MetadataProjectionError>()? {
+                Err(MetadataProjectionError::Storage(StorageError::TransactionConflict))
+                    if self.replans < MAX_REPLANS =>
+                {
+                    return Ok(false);
+                }
+                committed => committed?,
+            },
             Answer::Ignored => {
                 let _ = result.event();
-                Ok(())
             }
             Answer::Wake => {
                 if let Ok(Event::Task(aruna_core::task::TaskEvent::Error { message, .. })) =
@@ -987,19 +1049,21 @@ impl ProjectEventsOperation {
                 {
                     warn!(%message, "Failed to wake a metadata drain after projection");
                 }
-                Ok(())
             }
         }
+        Ok(true)
     }
 }
 
 /// Writes a projection's rows in one transaction that reads the graph lifecycle of every
-/// projected graph and the bucket fence, so a delete commit or a departing holder's close
-/// conflicts the write instead of resurrecting a document.
+/// projected graph, the rows it was planned from and the bucket fence, so a delete commit, a
+/// newer event or a departing holder's close conflicts the write instead of being undone by it.
 #[derive(Debug, PartialEq)]
 pub struct ProjectionCommitOperation {
     writes: Vec<(&'static str, ByteView, ByteView)>,
     graph_iris: BTreeSet<String>,
+    /// The rows the writes were planned from, as they were read.
+    held: Vec<(&'static str, Key, Option<Value>)>,
     fence: WriteFence,
 }
 
@@ -1020,6 +1084,7 @@ impl Operation for ProjectionCommitOperation {
         let mut reads: Vec<(&'static str, Key)> = (self.graph_iris.iter())
             .map(|graph_iri| (GRAPH_LIFECYCLE_KEYSPACE, graph_lifecycle_key(graph_iri)))
             .collect();
+        reads.extend((self.held.iter()).map(|(space, key, _)| (*space, key.clone())));
         reads.extend(self.fence.reads());
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -1031,14 +1096,15 @@ impl Operation for ProjectionCommitOperation {
         }
         let read: Vec<Option<Value>> = result.values()?;
         let lifecycle_reads = self.graph_iris.len();
-        if read.len() != lifecycle_reads + self.fence.reads().len() {
+        let held_reads = lifecycle_reads + self.held.len();
+        if read.len() != held_reads + self.fence.reads().len() {
             return Err(MetadataProjectionError::UnexpectedEvent(
                 "a short projection fence read".to_string(),
             ));
         }
         let fence_reads: Vec<(Key, Option<Value>)> = (self.fence.reads().into_iter())
             .map(|(_, key)| key)
-            .zip(read[lifecycle_reads..].iter().cloned())
+            .zip(read[held_reads..].iter().cloned())
             .collect();
         if !self.fence.admits(&fence_reads) {
             return Err(MetadataProjectionError::PlacementFenced);
@@ -1047,6 +1113,10 @@ impl Operation for ProjectionCommitOperation {
             if decode::<GraphLifecycleRecord>(value)?.is_deleted() {
                 return Err(StorageError::TransactionConflict.into());
             }
+        }
+        let held = self.held.iter().map(|(_, _, value)| value);
+        if !held.eq(&read[lifecycle_reads..held_reads]) {
+            return Err(StorageError::TransactionConflict.into());
         }
         Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.writes))))
     }
@@ -1189,6 +1259,8 @@ pub struct DrainProjectionOperation {
     after: Option<Key>,
     /// Markers left for the applied drain; they count as examined.
     deferred: usize,
+    /// Events that wait since they are stamped too far ahead.
+    skewed: usize,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1253,7 +1325,21 @@ impl Operation for DrainProjectionOperation {
                 self.project(targets)
             }
             DrainStage::Project => {
-                let logged = result.child::<LoggedProjection, MetadataProjectionError>()??;
+                let logged = match result.child::<LoggedProjection, MetadataProjectionError>()? {
+                    // These events wait for their time, but not the documents behind them.
+                    Err(MetadataProjectionError::ClockSkewDeferred { deferred })
+                        if self.has_more =>
+                    {
+                        self.skewed = self.skewed.saturating_add(deferred);
+                        return self.page();
+                    }
+                    logged => logged?,
+                };
+                // The error brings the drain back later for the markers that stay.
+                if self.skewed > 0 && !self.has_more {
+                    let deferred = self.skewed;
+                    return Err(MetadataProjectionError::ClockSkewDeferred { deferred });
+                }
                 Ok(Next::Done(PendingProjectionResult {
                     markers_examined: logged.existing.saturating_add(self.deferred),
                     projected: logged.projected,
@@ -1272,6 +1358,7 @@ impl DrainProjectionOperation {
             has_more: false,
             after: None,
             deferred: 0,
+            skewed: 0,
         }
     }
 
@@ -1329,7 +1416,17 @@ impl Operation for ReplayPageOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, MetadataProjectionError> {
         if self.projecting {
-            let projected = result.child::<usize, MetadataProjectionError>()??;
+            let projected = match result.child::<usize, MetadataProjectionError>()? {
+                // The others of the page are projected, and the markers of these stay for the drain.
+                Err(MetadataProjectionError::ClockSkewDeferred { deferred }) => {
+                    warn!(
+                        deferred,
+                        "Replay leaves events stamped too far ahead for later"
+                    );
+                    0
+                }
+                projected => projected?,
+            };
             return Ok(Next::Done((projected, self.next.take())));
         }
         if let Some(mut events) = self.events.take() {
@@ -1511,6 +1608,16 @@ impl ProjectionRunOperation {
     pub fn new(local_node: Option<NodeId>) -> Self {
         Self { local_node }
     }
+}
+
+/// Whether the entry lists other holders than its event. The entry of a newer event keeps its own,
+/// so an older one is not planned again each time it arrives.
+fn holders_changed(current: &Current) -> bool {
+    let event = &current.event;
+    (current.registry.as_ref()).is_some_and(|stored| {
+        (stored.updated_at_ms, stored.last_event_id) <= (event.record.updated_at_ms, event.event_id)
+            && stored.holder_node_ids != event.record.holder_node_ids
+    })
 }
 
 fn exceeds_clock_skew(event: &MetadataEventRecord, now_ms: u64, max_skew_ms: u64) -> bool {

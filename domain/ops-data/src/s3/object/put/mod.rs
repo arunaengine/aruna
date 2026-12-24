@@ -1506,12 +1506,12 @@ impl PutObjectOperation {
             Err(error) => error,
         };
         let error = match error {
-            error @ (PutObjectError::ObjectExists | PutObjectError::PreconditionFailed) => {
-                match self.mark_refused_intent(error) {
-                    Ok(turn) => return turn,
-                    Err(error) => error,
-                }
-            }
+            error @ (PutObjectError::ObjectExists
+            | PutObjectError::PreconditionFailed
+            | PutObjectError::QuotaExceeded { .. }) => match self.mark_refused_intent(error) {
+                Ok(turn) => return turn,
+                Err(error) => error,
+            },
             error => error,
         };
         self.state = PutObjectState::Error;

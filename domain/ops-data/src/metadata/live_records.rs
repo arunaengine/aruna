@@ -23,8 +23,6 @@ use ulid::Ulid;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum LiveRecordsError {
-    #[error("metadata candidate limit exceeded")]
-    TooMany,
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error("{0}")]
@@ -43,32 +41,43 @@ impl From<IoError> for LiveRecordsError {
     }
 }
 
-/// Reads the graph and document lifecycle of every record in one batch, in
-/// `txn_id` when given, and keeps the records neither marks as deleted.
+/// Reads the graph and document lifecycle of every record, [`REGISTRY_CANDIDATE_LIMIT`] records
+/// per batch, in `txn_id` when given, and keeps the records neither marks as deleted.
 #[derive(Debug, PartialEq)]
 pub struct LiveRecordsOperation {
     records: Vec<MetadataRegistryRecord>,
     txn_id: Option<TxnId>,
+    checked: usize,
+    live: Vec<MetadataRegistryRecord>,
 }
 
 impl LiveRecordsOperation {
     pub fn new(records: Vec<MetadataRegistryRecord>, txn_id: Option<TxnId>) -> Self {
-        Self { records, txn_id }
+        Self {
+            records,
+            txn_id,
+            checked: 0,
+            live: Vec::new(),
+        }
     }
 
-    fn live(
-        &self,
-        values: Vec<Option<Value>>,
-    ) -> Result<Vec<MetadataRegistryRecord>, LiveRecordsError> {
-        if values.len() != self.records.len().saturating_mul(2) {
+    /// The records whose lifecycle rows the next batch reads.
+    fn batch(&self) -> &[MetadataRegistryRecord] {
+        let rest = &self.records[self.checked..];
+        &rest[..rest.len().min(REGISTRY_CANDIDATE_LIMIT)]
+    }
+
+    fn check(&mut self, values: Vec<Option<Value>>) -> Result<(), LiveRecordsError> {
+        let batch = self.batch();
+        if values.len() != batch.len().saturating_mul(2) {
             return Err(LiveRecordsError::Invalid(format!(
                 "metadata lifecycle batch returned {} values for {} records",
                 values.len(),
-                self.records.len()
+                batch.len()
             )));
         }
-        let mut live = Vec::with_capacity(self.records.len());
-        for (record, pair) in self.records.iter().zip(values.as_chunks::<2>().0) {
+        let mut live = Vec::with_capacity(batch.len());
+        for (record, pair) in batch.iter().zip(values.as_chunks::<2>().0) {
             let graph_deleted = pair[0]
                 .as_ref()
                 .map(|value| graph_lifecycle_deleted(record, value))
@@ -83,7 +92,10 @@ impl LiveRecordsOperation {
                 live.push(record.clone());
             }
         }
-        Ok(live)
+        let checked = batch.len();
+        self.checked += checked;
+        self.live.append(&mut live);
+        Ok(())
     }
 }
 
@@ -92,13 +104,10 @@ impl Operation for LiveRecordsOperation {
     type Error = LiveRecordsError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, LiveRecordsError> {
-        if self.records.len() > REGISTRY_CANDIDATE_LIMIT {
-            return Err(LiveRecordsError::TooMany);
+        if self.batch().is_empty() {
+            return Ok(Next::Done(std::mem::take(&mut self.live)));
         }
-        if self.records.is_empty() {
-            return Ok(Next::Done(Vec::new()));
-        }
-        let reads = lifecycle_reads(&self.records);
+        let reads = lifecycle_reads(self.batch());
         Ok(Next::Call(match self.txn_id {
             // The caller's transaction is not the runner's, so the read goes out as an effect.
             Some(txn_id) => IoCall::Effect(Box::new(Effect::Storage(StorageEffect::BatchRead {
@@ -110,8 +119,8 @@ impl Operation for LiveRecordsOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, LiveRecordsError> {
-        let values = result.values()?;
-        Ok(Next::Done(self.live(values)?))
+        self.check(result.values()?)?;
+        self.first()
     }
 }
 
@@ -330,13 +339,20 @@ mod call_tests {
     }
 
     #[test]
-    fn empty_and_capped() {
-        // No records need no read; more than the candidate limit refuse before reading.
+    fn reads_in_batches() {
+        // No records need no read; more than one batch holds are read one batch after another.
         let mut empty = LiveRecordsOperation::new(Vec::new(), None);
         assert_eq!(empty.first(), Ok(Next::Done(Vec::new())));
-        let mut capped =
-            LiveRecordsOperation::new(vec![record(1); REGISTRY_CANDIDATE_LIMIT + 1], None);
-        assert_eq!(capped.first(), Err(LiveRecordsError::TooMany));
+        let records = [vec![record(1); REGISTRY_CANDIDATE_LIMIT], vec![record(2)]];
+        let mut operation = LiveRecordsOperation::new(records.concat(), None);
+        let read =
+            |batch: &[MetadataRegistryRecord]| Ok(Next::Call(IoCall::Read(lifecycle_reads(batch))));
+        assert_eq!(operation.first(), read(&records[0]));
+        let values = vec![None; 2 * REGISTRY_CANDIDATE_LIMIT];
+        assert_eq!(operation.next(IoResult::Values(values)), read(&records[1]));
+        let gone = vec![graph_deleted(&record(2)), None];
+        let live = operation.next(IoResult::Values(gone));
+        assert_eq!(live, Ok(Next::Done(records[0].clone())));
     }
 
     #[test]

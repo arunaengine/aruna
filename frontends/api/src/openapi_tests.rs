@@ -735,6 +735,7 @@ fn pins_transport_docs() {
                     | "/git/{repository}/info/lfs/objects/{oid}"
                     | "/git/{repository}/{service}"
                     | "/shares/visit/uploads"
+                    | "/edge/v1/applets/{applet_id}/uploads"
                     | "/data/vfs/smb/tunnel"
                     | "/data/buckets/{bucket}/tables/import/preview"
                     | "/data/buckets/{bucket}/tables/{namespace}/{table}/import"

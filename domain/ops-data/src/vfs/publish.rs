@@ -570,6 +570,13 @@ impl VfsPublishOperation {
         };
         self.step = PublishStep::Finalized;
         let mut calls = self.held.release();
+        // The version replaces the checkpoint; one that a later edit still rests on refuses to go.
+        if let Some(stage) = &self.input.stage {
+            calls.push(vfs_call(VfsEffect::RemoveCheckpoint {
+                stage_id: stage.stage_id,
+                generation: stage.generation,
+            }));
+        }
         calls.push(self.completion(version_id)?);
         Ok(Next::Then { output, calls })
     }
@@ -1154,7 +1161,7 @@ impl VfsCloseOperation {
             && found.dirty
             && found.detached.is_none()
             && !found.delete_pending
-            && self.input.publish.is_some();
+            && (self.input.publish.is_some() || self.detach_unstable);
         if !pending && !detached_stage && !dirty {
             if self.keep_dirty && found.dirty && found.detached.is_none() {
                 return Ok(Next::Done(CloseOutcome::Pending));
@@ -1452,7 +1459,11 @@ impl VfsCloseOperation {
 
     fn publish(&mut self) -> CloseTurn {
         let Some((input, put)) = self.input.publish.take() else {
-            return Ok(Next::Done(CloseOutcome::Pending));
+            // A revoked writer publishes nothing, but others may have saved into its open file.
+            return match self.detach_unstable && self.input.stage.is_some() {
+                true => self.check_seal(),
+                false => Ok(Next::Done(CloseOutcome::Pending)),
+            };
         };
         let publish = VfsPublishOperation::new(input, put);
         self.call(CloseStep::Publish, IoCall::child(publish))
@@ -1511,7 +1522,7 @@ impl VfsCloseOperation {
             },
             previous: Some(stage),
         });
-        self.call(CloseStep::Seal, IoCall::child(commit))
+        self.call(CloseStep::Seal, IoCall::child(commit.with_recovery()))
     }
 
     /// Retains the row as the seal left it; after a refusal for good, the older checkpoint.

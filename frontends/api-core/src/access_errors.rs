@@ -27,6 +27,7 @@ use aruna_ops_identity::groups::remove_member::RemoveFromError;
 use aruna_ops_identity::groups::update_group::UpdateGroupError;
 use aruna_ops_identity::onboarding::consume_secret::ConsumeSecretError;
 use aruna_ops_identity::onboarding::create_secret::CreateSecretError;
+use aruna_ops_identity::onboarding::creator_right::CreatorRightError;
 use aruna_ops_identity::onboarding::delete_secret::DeleteSecretError;
 use aruna_ops_identity::onboarding::finalize_bootstrap::BootstrapFinalizeError;
 use aruna_ops_identity::onboarding::inspect_secret::InspectSecretError;
@@ -439,9 +440,7 @@ impl From<ActionError> for ServerError {
     fn from(error: ActionError) -> Self {
         match error {
             ActionError::NotFound => ServerError::NotFound,
-            ActionError::NoRemoteVersion | ActionError::ExpectedMissing => {
-                ServerError::BadRequestReason(error.to_string())
-            }
+            ActionError::ExpectedMissing => ServerError::BadRequestReason(error.to_string()),
             ActionError::RemoteUnavailable | ActionError::Unavailable => {
                 ServerError::ServiceUnavailableReason(error.to_string())
             }
@@ -660,6 +659,21 @@ impl From<InspectSecretError> for ServerError {
     }
 }
 
+impl From<CreatorRightError> for ServerError {
+    fn from(error: CreatorRightError) -> Self {
+        let why = match error {
+            CreatorRightError::Unknown => "its creator is missing or cannot be read",
+            CreatorRightError::Lost => "its creator may no longer make one",
+            CreatorRightError::Check(error) => return error.into(),
+        };
+        ServerError::Refused(
+            StatusCode::FORBIDDEN,
+            "onboarding_secret_withdrawn",
+            format!("the onboarding secret no longer counts, because {why}; make a new one"),
+        )
+    }
+}
+
 impl From<CreateSecretError> for ServerError {
     fn from(error: CreateSecretError) -> Self {
         match error {
@@ -707,6 +721,14 @@ impl From<PromoteNodeError> for ServerError {
                 ServerError::NotFound
             }
             PromoteNodeError::NotManagementNode => ServerError::Forbidden,
+            PromoteNodeError::Authorize(error) => error.into(),
+            PromoteNodeError::NotRecorded => ServerError::Refused(
+                StatusCode::FORBIDDEN,
+                "promotion_not_recorded",
+                "the permission was withdrawn during the promotion: the node may hold the realm key. \
+                 This request did not record the promotion."
+                    .to_string(),
+            ),
             PromoteNodeError::NotServer => {
                 ServerError::Conflict("only another server node can be promoted".to_string())
             }

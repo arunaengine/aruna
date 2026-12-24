@@ -19,8 +19,8 @@ use aruna_core::keyspaces::{
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{
-    InputMode, InputSelection, InputSource, OutputDestination, WORKFLOW_RUN_TAG, WORKFLOW_TASK_TAG,
-    is_run_area, node_tag,
+    InputMode, InputSelection, InputSource, OutputDestination, WORKFLOW_CONTROL_TAG,
+    WORKFLOW_RUN_TAG, WORKFLOW_TASK_TAG, is_run_area, node_tag,
 };
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::workflow_run::{
@@ -1694,7 +1694,7 @@ fn builds_child_spec() {
     let spec = task_spec(&run, &request, &key).unwrap();
     assert_eq!(spec.tags[WORKFLOW_RUN_TAG], run.run_id.to_string());
     assert_eq!(spec.tags[WORKFLOW_TASK_TAG], key);
-    assert_eq!(node_tag(&spec.tags), Some(WORKFLOW_RUN_TAG));
+    assert_eq!(node_tag(&spec.tags), Some(WORKFLOW_CONTROL_TAG));
     assert_eq!(
         spec.entrypoint,
         Some(vec!["/bin/sh".into(), "/uwe/task.sh".into()])
@@ -3130,6 +3130,7 @@ async fn resumes_directory_values() {
                 blake3: [7; 32],
                 etag: None,
                 hashes: Default::default(),
+                encrypted: false,
             },
         )))
     };

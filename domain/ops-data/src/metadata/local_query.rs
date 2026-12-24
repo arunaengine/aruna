@@ -22,7 +22,9 @@ use crate::metadata::entities::EntityScope;
 use crate::metadata::query_cache::{LocalScopeKind, ScopeDigest, graphs_digest, local_key};
 use crate::metadata::registry_cache::{Registry, RegistryReadOperation, cache_answer};
 use crate::metadata::span_timing::ReadTiming;
-use crate::metadata::visible_scope::{ReadScopeOperation, VisibleRecords};
+use crate::metadata::visible_scope::{
+    READ_REPEATS, ReadScopeOperation, VisibleRecords, checked_call,
+};
 
 /// The longest SPARQL text a metadata query may have.
 pub const QUERY_MAX_BYTES: usize = 64 * 1024;
@@ -35,6 +37,12 @@ fn graph_call(effect: MetadataEffect) -> IoCall {
 
 fn unexpected(answer: &MetadataEvent) -> MetadataError {
     MetadataError::Backend(format!("unexpected metadata query answer: {answer:?}"))
+}
+
+fn graph_iris(records: &[MetadataRegistryRecord]) -> Vec<String> {
+    (records.iter())
+        .map(|record| record.graph_iri.clone())
+        .collect()
 }
 
 /// Parses a read-only metadata query: SELECT or ASK, within the size limit, without SERVICE.
@@ -68,7 +76,7 @@ enum QueryStage {
     Stamp,
     Registry,
     Scope,
-    Cached(Vec<String>),
+    Cached(Vec<MetadataRegistryRecord>),
     Query,
     Store(MetadataQueryResults),
 }
@@ -84,6 +92,7 @@ pub struct LocalQueryOperation {
     sparql: String,
     stamp: [u64; 2],
     key: [u8; 32],
+    repeats: u32,
     stage: QueryStage,
     entities: Option<EntityScope>,
     timing: ReadTiming,
@@ -102,6 +111,7 @@ impl LocalQueryOperation {
             sparql,
             stamp: [0; 2],
             key: [0; 32],
+            repeats: 0,
             stage: QueryStage::Stamp,
             entities: None,
             timing: ReadTiming::default(),
@@ -127,9 +137,7 @@ impl LocalQueryOperation {
 
     // Callers whose authorization resolved to the same graphs share one cache entry.
     fn lookup(&mut self, visible: Vec<MetadataRegistryRecord>) -> Turn {
-        let graphs = (visible.into_iter())
-            .map(|record| record.graph_iri)
-            .collect::<Vec<_>>();
+        let graphs = graph_iris(&visible);
         let key = match &self.graph_iris {
             Some(requested) => {
                 if graphs.len() != requested.iter().collect::<HashSet<_>>().len() {
@@ -147,21 +155,21 @@ impl LocalQueryOperation {
             self.timing.note("authorized_graphs", graphs.len() as u64);
         }
         self.key = key.bytes();
-        self.stage = QueryStage::Cached(graphs);
-        Ok(Next::Call(graph_call(MetadataEffect::QueryCacheGet {
-            key: self.key,
-        })))
+        let cached = checked_call(MetadataEffect::QueryCacheGet { key: self.key }, &visible);
+        self.stage = QueryStage::Cached(visible);
+        Ok(Next::Call(cached))
     }
 
-    fn query(&mut self, graph_iris: Vec<String>) -> Turn {
+    fn query(&mut self, visible: &[MetadataRegistryRecord]) -> Turn {
         self.timing.note("cache", "miss");
         self.timing.restart();
         self.stage = QueryStage::Query;
-        Ok(Next::Call(graph_call(MetadataEffect::QueryScope {
-            graph_iris,
+        let query = MetadataEffect::QueryScope {
+            graph_iris: graph_iris(visible),
             exact: self.graph_iris.is_some(),
             sparql: self.sparql.clone(),
-        })))
+        };
+        Ok(Next::Call(checked_call(query, visible)))
     }
 }
 
@@ -203,7 +211,13 @@ impl Operation for LocalQueryOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Turn {
-        let turn = self.step(result);
+        let mut turn = self.step(result);
+        // A document closed while it was read, so the new list leaves it out.
+        if matches!(turn, Err(MetadataError::LocalUnavailable(_))) && self.repeats < READ_REPEATS {
+            self.repeats += 1;
+            self.stage = QueryStage::Stamp;
+            turn = self.first();
+        }
         self.settle(&turn);
         turn
     }
@@ -239,7 +253,7 @@ impl LocalQueryOperation {
                 self.timing.lap("authorization_ms");
                 self.lookup(visible)
             }
-            QueryStage::Cached(graph_iris) => match cache_answer(result)? {
+            QueryStage::Cached(visible) => match cache_answer(result)? {
                 MetadataEvent::QueryCacheEntry {
                     entry: Some(cached),
                     ..
@@ -248,7 +262,7 @@ impl LocalQueryOperation {
                     self.timing.note("cache", "hit");
                     Ok(Next::Done(results))
                 }
-                MetadataEvent::QueryCacheEntry { entry: None, .. } => self.query(graph_iris),
+                MetadataEvent::QueryCacheEntry { entry: None, .. } => self.query(&visible),
                 other => Err(unexpected(&other)),
             },
             QueryStage::Query => match self.queried(result)? {

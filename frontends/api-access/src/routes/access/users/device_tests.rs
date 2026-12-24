@@ -637,6 +637,52 @@ async fn revocation_removes_devices() {
 }
 
 #[tokio::test]
+async fn revocation_passes_cutoff() {
+    // The cutoff of a deactivation or a sign-out can lie ahead, and what a user makes after it
+    // carries its time, so revoking everything must move past both.
+    use aruna_ops_identity::auth::bearer_token::UserCutoffOperation;
+    use aruna_ops_identity::auth::revoke_token::{RevokeTokenOperation, session_cutoff};
+    use aruna_ops_identity::users::revoke_all::{RevokeAllConfig, RevokeAllOperation};
+    let fixture = setup_devices().await;
+    store_account(&fixture, fixture.owner).await;
+    let admin = || UnrestrictedAuth(auth(fixture.admin));
+    let owner = fixture.owner.to_string();
+    for active in [false, true] {
+        let request = JsonBody(AccountStatusRequest { active });
+        let status = put_status(
+            State(fixture.state.clone()),
+            admin(),
+            Path(owner.clone()),
+            request,
+        );
+        assert_eq!(status.await.unwrap(), StatusCode::NO_CONTENT);
+    }
+    let context = fixture.state.get_ctx();
+    let cutoff = || UserCutoffOperation::new(fixture.state.get_realm_id(), &fixture.owner);
+    let deactivated = drive(cutoff(), &context).await.unwrap().unwrap();
+    let auth_context = auth(fixture.admin);
+    let actor = crate::lookup::actor(&fixture.state, &auth_context);
+    let now = aruna_clock::unix_timestamp_secs() + 10;
+    let signed_out = session_cutoff(actor.clone(), fixture.owner, deactivated + 2, now);
+    let signed_out = drive(RevokeTokenOperation::new(signed_out), &context).await;
+    signed_out.unwrap();
+    let ahead = drive(cutoff().sessions(), &context).await.unwrap();
+    let config = RevokeAllConfig {
+        actor,
+        auth_context,
+        target: fixture.owner,
+        now,
+    };
+    let revoked = drive(RevokeAllOperation::new(config), &context).await;
+    assert_eq!(revoked, Ok(()));
+    let moved = drive(cutoff(), &context).await.unwrap();
+    assert!(
+        ahead > Some(deactivated) && moved > ahead,
+        "{ahead:?} {moved:?}"
+    );
+}
+
+#[tokio::test]
 async fn deviceless_secret_retired() {
     // A user who holds only an unused enrollment secret loses it on the revocation of every
     // token and on deactivation, so it enrolls no device afterwards.

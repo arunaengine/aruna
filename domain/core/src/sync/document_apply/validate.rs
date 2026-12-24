@@ -67,6 +67,37 @@ impl RowPlan for ValidateAdminPlan {
     }
 }
 
+/// Installs admin events with `plan` in the transaction that checks each of them once more, since
+/// the rights the first check read may have changed. Answers the first verdict that refuses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedPlan<P> {
+    pub checks: Vec<ValidateAdminPlan>,
+    pub plan: P,
+}
+
+impl<P: RowPlan<Error = ApplyError>> RowPlan for CheckedPlan<P> {
+    type Output = Result<P::Output, AdminEventValidation>;
+    type Error = ApplyError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Step<Planned<Self::Output>> {
+        // A snapshot from outside this transaction could hold old rights.
+        let mut cache = None;
+        for check in &self.checks {
+            let verdict = validate_admin_event(rows, check, &mut cache)?;
+            if verdict != AdminEventValidation::Accepted {
+                return Ok(Planned::output(Err(verdict)));
+            }
+        }
+        let planned = self.plan.plan(rows)?;
+        let output = Ok(planned.output);
+        Ok(Planned::changes(output, planned.deletes, planned.writes))
+    }
+
+    fn conflict_retries() -> u32 {
+        P::conflict_retries()
+    }
+}
+
 pub fn validate_realm_authority(
     rows: &mut PlanRows,
     event: &AdminDocumentEvent,
@@ -545,6 +576,9 @@ pub fn validate_admin_event(
                 return reject("admin event target is not a realm config");
             };
             let snapshot = config_snapshot(rows, cache, event_realm_id)?;
+            if installed(snapshot.state.as_ref(), event) {
+                return Ok(AdminEventValidation::Accepted);
+            }
             let authorized =
                 validate_config_authority(snapshot.config.as_ref(), event, snapshot.state.as_ref());
             if !matches!(authorized, AdminEventValidation::Accepted) {
@@ -554,6 +588,9 @@ pub fn validate_admin_event(
         }
         family => {
             let previous_state = reducer_state(rows, &event.target)?;
+            if installed(previous_state.as_ref(), event) {
+                return Ok(AdminEventValidation::Accepted);
+            }
             let authorized = match family {
                 AdminOperationFamily::RealmAuthorization => {
                     validate_realm_authority(rows, event, previous_state.as_ref())?
@@ -657,6 +694,14 @@ fn config_snapshot(
     });
     *cache = Some(snapshot.clone());
     Ok(snapshot)
+}
+
+/// Whether the event already counts here. A pass that lost its last commit reads its events again,
+/// and a later one of them may have taken the author's right.
+pub(super) fn installed(state: Option<&AdminDocumentState>, event: &AdminDocumentEvent) -> bool {
+    state.is_some_and(|state| {
+        state.target == event.target && state.applied_event_ids.contains(&event.event_id)
+    })
 }
 
 /// Whether the reducer accepts the event; a rejected reduction is malformed

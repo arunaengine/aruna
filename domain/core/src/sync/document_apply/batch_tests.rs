@@ -26,17 +26,28 @@ fn check(event: AdminDocumentEvent) -> Answer {
 }
 
 fn admin_plan(event: AdminDocumentEvent) -> Answer {
-    Ok(Next::Call(plan_call(AdminOperationPlan {
-        target: config_target(),
-        event,
-    })))
+    let checks = vec![check_plan(event.clone())];
+    let target = config_target();
+    let plan = AdminOperationPlan { target, event };
+    Ok(Next::Call(plan_call(CheckedPlan { checks, plan })))
 }
 
 fn run_plan(events: Vec<AdminDocumentEvent>) -> Answer {
-    Ok(Next::Call(plan_call(ConfigRunPlan {
-        target: config_target(),
-        events,
-    })))
+    let checks = events.iter().cloned().map(check_plan).collect();
+    let target = config_target();
+    let plan = ConfigRunPlan { target, events };
+    Ok(Next::Call(plan_call(CheckedPlan { checks, plan })))
+}
+
+/// The answer of an install whose events passed their checks once more.
+fn installed<T: std::any::Any + Send + std::fmt::Debug + PartialEq>(output: T) -> IoResult {
+    child(Ok::<T, AdminEventValidation>(output))
+}
+
+fn refused<T: std::any::Any + Send + std::fmt::Debug + PartialEq>() -> IoResult {
+    child(Err::<T, _>(AdminEventValidation::Rejected(
+        "late".to_string(),
+    )))
 }
 
 fn done(result: Answer) -> BatchOutcome {
@@ -437,7 +448,7 @@ fn coalesces_config_runs() {
     assert_eq!(batch.first(), check(one.clone()));
     assert_eq!(batch.next(accepted()), check(two.clone()));
     assert_eq!(batch.next(accepted()), run_plan(vec![one, two]));
-    let outcome = done(batch.next(child(())));
+    let outcome = done(batch.next(installed(())));
     assert_eq!(
         outcome.applied_targets,
         vec![config_target(), config_target()]
@@ -454,13 +465,13 @@ fn flushes_before_others() {
     let mut batch = operation(vec![wrapped(run.clone()), wrapped(single.clone())]);
     assert_eq!(batch.first(), check(run.clone()));
     assert_eq!(batch.next(accepted()), run_plan(vec![run]));
-    assert_eq!(batch.next(child(())), check(single.clone()));
+    assert_eq!(batch.next(installed(())), check(single.clone()));
     assert_eq!(batch.next(accepted()), admin_plan(single));
     let follow = AdminFollowUp {
         sync: true,
         retry_parked: Some(realm()),
     };
-    assert_eq!(batch.next(child(follow)), Ok(Next::Call(IoCall::Sync)));
+    assert_eq!(batch.next(installed(follow)), Ok(Next::Call(IoCall::Sync)));
     let parked = RetryParkedPlan { realm_id: realm() };
     assert_eq!(
         batch.next(IoResult::Done),
@@ -474,12 +485,14 @@ fn flags_full_parking() {
     let snapshot = snapshot_event(1, 1);
     let mut batch = operation(vec![wrapped(snapshot.clone())]);
     batch.first().unwrap();
+    let checks = vec![check_plan(snapshot.clone())];
     let plan = DistributionPlan {
         target: config_target(),
         event: snapshot,
     };
-    assert_eq!(batch.next(accepted()), Ok(Next::Call(plan_call(plan))));
-    let outcome = done(batch.next(child(Handled::Full)));
+    let install = plan_call(CheckedPlan { checks, plan });
+    assert_eq!(batch.next(accepted()), Ok(Next::Call(install)));
+    let outcome = done(batch.next(installed(Handled::Full)));
     assert!(outcome.overflowed);
     assert_eq!(outcome.applied_targets, vec![config_target()]);
 }
@@ -502,13 +515,37 @@ fn retries_deferred_admin() {
     assert_eq!(batch.next(deferred(None)), check(helps.clone()));
     assert_eq!(batch.next(accepted()), admin_plan(helps));
     assert_eq!(
-        batch.next(child(AdminFollowUp::default())),
+        batch.next(installed(AdminFollowUp::default())),
         check(waits.clone())
     );
     assert_eq!(batch.next(accepted()), admin_plan(waits));
-    let outcome = done(batch.next(child(AdminFollowUp::default())));
+    let outcome = done(batch.next(installed(AdminFollowUp::default())));
     assert_eq!(outcome.applied_targets.len(), 2);
     assert!(outcome.rejections.is_empty());
+}
+
+// The rights changed between the check and the install: the event is refused like any other, and
+// the events of a run are checked again one after the other, before the event that ended the run.
+#[test]
+fn install_checks_again() {
+    let (one, two, single) = (run_event(1), run_event(2), single_event(3));
+    let events = [&one, &two, &single].map(|event| wrapped(event.clone()));
+    let mut batch = operation(events.to_vec());
+    batch.first().unwrap();
+    batch.next(accepted()).unwrap();
+    batch.next(accepted()).unwrap();
+    assert_eq!(batch.next(refused::<()>()), check(one));
+    let no = checked(AdminEventValidation::Rejected("no".to_string()));
+    assert_eq!(batch.next(no), check(two.clone()));
+    assert_eq!(batch.next(accepted()), run_plan(vec![two]));
+    assert_eq!(batch.next(installed(())), check(single.clone()));
+    assert_eq!(batch.next(accepted()), admin_plan(single));
+    let outcome = done(batch.next(refused::<AdminFollowUp>()));
+    let reasons: Vec<_> = (outcome.rejections.iter())
+        .map(|rejection| rejection.reason.as_str())
+        .collect();
+    assert_eq!(reasons, ["no", "late"]);
+    assert_eq!(outcome.applied_targets.len(), 1);
 }
 
 #[test]

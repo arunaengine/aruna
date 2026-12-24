@@ -10,7 +10,6 @@ use aruna_core::id::NodeId;
 use aruna_core::member_read::{MemberBody, MemberMethod};
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::CONTENT_TYPE_KEY;
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::delegation::{COPY_CONTEXT_HEADER, CopyContext};
@@ -384,13 +383,11 @@ pub fn answered_metadata(body: &MemberBody) -> HashMap<String, String> {
     metadata
 }
 
-/// The placement refs a holder answered a copy source read with; `None` when unreadable.
-pub fn answered_policies(body: &MemberBody) -> Option<Vec<PlacementPolicyRef>> {
+/// What a holder answered a copy source read with for the copy to keep; `None` when unreadable.
+pub fn answered_context(body: &MemberBody) -> Option<CopyContext> {
     match body.header(COPY_CONTEXT_HEADER) {
-        Some(value) => CopyContext::decode(value)
-            .ok()
-            .map(|context| context.policies),
-        None => Some(Vec::new()),
+        Some(value) => CopyContext::decode(value).ok(),
+        None => Some(CopyContext::default()),
     }
 }
 

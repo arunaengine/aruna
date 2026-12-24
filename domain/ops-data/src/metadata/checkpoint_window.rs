@@ -31,6 +31,8 @@ pub fn due(used: (u64, u64), share: (u64, u64), first: bool) -> bool {
 pub struct CheckpointWindowOperation {
     document_id: Ulid,
     sizes: bool,
+    /// Whether the window starts at a checkpoint.
+    opened: bool,
 }
 
 impl CheckpointWindowOperation {
@@ -38,6 +40,7 @@ impl CheckpointWindowOperation {
         Self {
             document_id,
             sizes: false,
+            opened: false,
         }
     }
 
@@ -77,9 +80,13 @@ impl Operation for CheckpointWindowOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<(u64, u64)>, IoError> {
         let (values, _) = result.page()?;
         if self.sizes {
-            return Ok(Next::Done(busiest_origin(&values)?));
+            // A checkpoint alone asks for no other one, however large it is.
+            let alone = self.opened && values.len() == 1;
+            let used = busiest_origin(&values)?;
+            return Ok(Next::Done(if alone { (0, 0) } else { used }));
         }
         self.sizes = true;
+        self.opened = !values.is_empty();
         Self::storage(StorageEffect::Iter {
             key_space: EVENT_SIZE_KEYSPACE,
             prefix: Some(event_log_prefix(self.document_id)),
@@ -147,21 +154,25 @@ mod call_tests {
 
     #[test]
     fn window_after_checkpoint() {
-        // The size scan starts at the last checkpoint key and the busiest node wins per measure.
-        let checkpoint: Key = vec![1, 2, 3].into();
-        let mut operation = CheckpointWindowOperation::new(document());
-        assert_eq!(operation.first(), last_call());
-        let last = iter_result(vec![(checkpoint.clone(), Vec::<u8>::new().into())]);
-        assert_eq!(
-            operation.next(last),
-            sizes_call(Some(IterStart::At(checkpoint)))
-        );
-        let sizes = vec![
-            size_row(node(1), 10),
-            size_row(node(1), 10),
-            size_row(node(2), 50),
-        ];
-        assert_eq!(operation.next(iter_result(sizes)), Ok(Next::Done((2, 50))));
+        // The size scan starts at the last checkpoint and the busiest node wins per measure. A
+        // checkpoint alone counts for nobody.
+        for (later, used) in [(0, (0, 0)), (1, (2, 90)), (2, (2, 100))] {
+            let checkpoint: Key = vec![1, 2, 3].into();
+            let mut operation = CheckpointWindowOperation::new(document());
+            assert_eq!(operation.first(), last_call());
+            let last = iter_result(vec![(checkpoint.clone(), Vec::<u8>::new().into())]);
+            assert_eq!(
+                operation.next(last),
+                sizes_call(Some(IterStart::At(checkpoint)))
+            );
+            let mut sizes = vec![size_row(node(1), 80)];
+            sizes.extend(
+                [size_row(node(1), 10), size_row(node(2), 100)]
+                    .into_iter()
+                    .take(later),
+            );
+            assert_eq!(operation.next(iter_result(sizes)), Ok(Next::Done(used)));
+        }
     }
 
     #[test]

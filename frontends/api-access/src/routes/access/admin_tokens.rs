@@ -226,9 +226,10 @@ pub async fn revoke_group_token(
 **Behavior**
 - For a person, the S3 credentials and S3 sessions bound to this group are revoked. Their own
   bearer sessions and their access to other groups stay untouched.
-- For a service account of this group, every token it holds is ended on every node through its
-  revocation cutoff, and `all_tokens` is true. Its sessions may reach other groups, so this needs
-  WRITE on `/{realm}/admin/u/{user}` as well; a group administrator without it gets 409.
+- For a service account of this group, every token it holds and every share link it made is ended
+  on every node through its revocation cutoff, and `all_tokens` is true. Its sessions may reach
+  other groups, so this needs WRITE on `/{realm}/admin/u/{user}` as well; a group administrator
+  without it gets 409.
 - Group membership is not changed; remove the member separately.
 
 **Limits**
@@ -269,7 +270,7 @@ pub async fn revoke_member_tokens(
     path = "/access/users/{id}/tokens",
     tag = "access/tokens",
     summary = "Revoke every token of a user",
-    description = r#"Ends every bearer token, S3 credential and S3 session of a user on every node.
+    description = r#"Ends every bearer token, S3 credential, S3 session and share link of a user on every node.
 
 **Authentication**: realm bearer token without path restrictions and with WRITE on
 `/{realm}/admin/u/{user}`, which realm administrators hold. When the user owns enrolled devices,
@@ -279,6 +280,8 @@ the caller also needs WRITE on `/{realm}/admin/onboarding`, the grant of
 **Behavior**
 - The user's revocation cutoff moves to now, so every token issued up to now is refused, and it
   reaches the other nodes with the realm configuration.
+- Every share link the user made up to now is closed on every node and stays closed. Links made
+  afterwards work.
 - Every enrolled device of the user is then removed from the realm, and the enrollment secrets
   they redeemed are retired. The user must enroll each device again.
 - Every other enrollment secret of the user that the serving management node holds is retired
@@ -295,7 +298,7 @@ the caller also needs WRITE on `/{realm}/admin/onboarding`, the grant of
   buckets. The request then answers 409 after the cutoff."#,
     params(("id" = String, Path, description = "User id in the form `<ulid>@<realm>`")),
     responses(
-        (status = 204, description = "Every token issued so far is revoked and the user's devices are removed"),
+        (status = 204, description = "Every token issued so far is revoked, the user's share links are closed and the user's devices are removed"),
         (status = 400, description = "The id is not a user id", body = ErrorResponse),
         (status = 403, description = "Token is path-restricted or belongs to another realm, the target is of another realm, or the caller lacks WRITE on the user's administration path, or on the onboarding administration path when the user owns devices", body = ErrorResponse),
         (status = 409, description = "The tokens are revoked, but a device of the user is not removed because a group deletion is pending, the device publishes distributed buckets, or concurrent realm configuration changes won every rerun of the removal, or one of the user's enrollment secrets is not retired because concurrent enrollments won every rerun (retry)", body = ErrorResponse),

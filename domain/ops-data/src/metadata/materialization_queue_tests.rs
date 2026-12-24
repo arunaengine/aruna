@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::metadata::projection::ProjectEventsOperation;
 use crate::metadata::revision_read::RawViewOperation;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
@@ -118,6 +119,66 @@ async fn finish_chunk(
 ) -> Result<(), MetadataMaterializationError> {
     let build = move || CommitFinishOperation::new(chunk.clone());
     drive_retry(build, context, b"materialization-finish").await
+}
+
+// The entry of the newest change is there before an older change arrives late. Whatever the older
+// one says, everybody reads the document only once the job of the newest one stored its graph.
+#[tokio::test]
+async fn newest_event_decides() {
+    let (document_id, older_id) = (Ulid::from_parts(7, 9), Ulid::from_parts(8, 1));
+    for (entry_open, older_open, newest_open) in [
+        (false, true, true),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        let storage = MemoryStorage::open();
+        let context = DriverContext::storage_only(storage.clone());
+        let mut older = create_event(document_id, older_id, "late");
+        older.record.public = older_open;
+        let mut newest = older.clone();
+        newest.event_id = Ulid::from_parts(9, 1);
+        newest.record.last_event_id = newest.event_id;
+        newest.record.updated_at_ms = 2;
+        newest.record.public = newest_open;
+        newest.payload = batch_payload(MetadataBatchSource::RemoveDataEntity {
+            id: "./a".to_string(),
+        });
+        let entry = MetadataRegistryRecord {
+            public: entry_open,
+            ..newest.record.clone()
+        };
+        write_entries(&storage, registry_write_entries(&entry).unwrap()).await;
+        let open = async || {
+            let key = metadata_document_key(document_id).to_vec();
+            let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+            let row: MetadataRegistryRecord = postcard::from_bytes(&row.unwrap()).unwrap();
+            assert_eq!(row.last_event_id, newest.event_id);
+            row.public
+        };
+        let case = format!("{entry_open}, {older_open}, {newest_open}");
+        for event in [&older, &newest] {
+            let project = ProjectEventsOperation::new(vec![event.clone()], None);
+            assert_eq!(drive(project, &context).await, Ok(1));
+            assert!(
+                !open().await,
+                "{case}: before the graph of {}",
+                event.event_id
+            );
+            let job = read_document_job(&storage, document_id, event.event_id).await;
+            let job = job.unwrap().expect("the projection queued the build");
+            let mut stored = CompletedMaterializationJob::without_rows(
+                materialization_job_key(&job).to_vec(),
+                document_job_key(document_id, event.event_id).to_vec(),
+                Some(materialization_success_status(&job, event, None, 3)),
+            );
+            stored.public = event.record.public;
+            let chunk = vec![FinishedMaterializationJob::Completed(stored)];
+            finish_chunk(&context, chunk).await.unwrap();
+            let expected = newest_open && event.event_id == newest.event_id;
+            assert_eq!(open().await, expected, "{case}: after {}", event.event_id);
+        }
+        assert!(!materialization_jobs_exist(&storage).await.unwrap());
+    }
 }
 
 /// Steps one finish commit against `storage` and writes `racing` inside its transaction,
@@ -1570,6 +1631,7 @@ async fn finish_keeps_newer() {
             raw_state_write: None,
             validation_write: None,
             merge: false,
+            public: false,
             capture: None,
         },
     )];
@@ -1680,6 +1742,7 @@ async fn finish_not_regress() {
                 )),
                 validation_write: None,
                 merge: false,
+                public: false,
                 capture: None,
             },
         )],
@@ -1766,6 +1829,7 @@ async fn finish_stores_merge() {
         )),
         validation_write: None,
         merge: true,
+        public: false,
         capture: Some(CaptureMark {
             event_id: late_event.event_id,
             jsonld: "{}".to_string(),
@@ -1860,7 +1924,7 @@ async fn late_merges_chain() {
                 status: Some(materialization_success_status(
                     &job,
                     &late,
-                    None,
+                    plan.revision.as_ref(),
                     unix_timestamp_millis(),
                 )),
                 iri_index_writes: Vec::new(),
@@ -1868,6 +1932,7 @@ async fn late_merges_chain() {
                 raw_state_write: Some(plan.state_write),
                 validation_write: None,
                 merge: true,
+                public: false,
                 capture: None,
             },
         ));
@@ -1889,11 +1954,17 @@ async fn late_merges_chain() {
         "the second merge builds on the first"
     );
     assert_eq!(raw.winning_event_id, newer.event_id);
+    let status = Status {
+        context_digest: Some(raw.context_digest),
+        dataset_digest: raw.dataset_digest,
+        ..newer_status
+    };
     assert_eq!(
         read_materialization_status(&storage, document_id)
             .await
             .unwrap(),
-        Some(newer_status)
+        Some(status),
+        "the newer event stays with the graph the merges left"
     );
 }
 
@@ -2055,6 +2126,7 @@ async fn supersedes_prior_rows() {
             )),
             validation_write: None,
             merge: false,
+            public: false,
             capture: None,
         }
     };

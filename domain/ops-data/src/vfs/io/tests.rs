@@ -62,6 +62,38 @@ fn begun() -> VfsCommitOperation {
     operation
 }
 
+#[test]
+fn recovery_seals_refused() {
+    // For recovery the staged bytes are sealed although their writer lost its rights; a part of
+    // the published file that the stage does not hold is still read with those rights only.
+    for (missing, reads) in [(0, false), (4, true)] {
+        let mut operation = committing().with_recovery();
+        let mut found = instance();
+        let life_id = id(4);
+        found.identity = HandleIdentity::File(FileIdentity::Committed { life_id });
+        found.base_version = Some(id(2));
+        operation
+            .next(vfs(VfsEvent::Instance(Some(found))))
+            .unwrap();
+        operation.next(denied()).unwrap();
+        let row = Value::from(dirty_stage().to_bytes().unwrap());
+        let turn = operation.next(IoResult::Values(vec![Some(row)]));
+        assert!(matches!(asked(&turn), VfsEffect::BeginCheckpoint { .. }));
+        let missing_base = vec![ByteRange {
+            offset: 0,
+            length: missing,
+        }];
+        let turn = operation.next(vfs(VfsEvent::CheckpointPlan {
+            missing_base: missing_base.into_iter().filter(|_| reads).collect(),
+            logical_size: 5,
+        }));
+        match reads {
+            true => assert_eq!(operation.next(denied()), Err(VfsError::Denied)),
+            false => assert!(matches!(asked(&turn), VfsEffect::SealCheckpoint { .. })),
+        }
+    }
+}
+
 // A read from a backend the node lost names it and fails for good, so NFS hints no retry.
 #[test]
 fn missing_backend_fails() {
@@ -609,6 +641,7 @@ fn served_base() -> IoResult {
         source_policies: Vec::new(),
         served_source: None,
         reference_bound: true,
+        holder_encrypted: false,
     };
     IoResult::Child(ChildOutcome::new(Ok::<GetObjectResult, GetObjectError>(
         read,

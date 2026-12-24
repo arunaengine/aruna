@@ -30,8 +30,8 @@ pub const SYNC_PAGE_SIZE: usize = 256;
 /// converges over several passes instead of blocking one.
 pub const MAX_HASH_BATCH: usize = 256;
 
-/// Pull attempts before a still-retryable upload parks for the owner. A refusal, a failed
-/// request or a stalled pull spends one; a pull that keeps receiving bytes never does.
+/// Pull attempts before a still-retryable upload parks for the owner. A refusal or a stalled pull
+/// spends one; a pull that keeps receiving bytes never does, and one without an answer never parks.
 pub const MAX_UPLOAD_ATTEMPTS: u32 = 8;
 
 /// One local version waiting for its realm node to pull it. The row is keyed by
