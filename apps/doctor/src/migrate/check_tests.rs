@@ -625,6 +625,12 @@ fn names_open_changes() {
     let mut config: RealmConfigDocument = decode(value).unwrap();
     let change = config.placement_transitions.first_mut().unwrap();
     (change.status, change.completed) = (TransitionStatus::Active, Vec::new());
+    change.plan.buckets.truncate(2);
+    // One of the nodes that have to hand their shards over left the realm.
+    let gone = iroh::SecretKey::from_bytes(&[9; 32]).public();
+    change.plan.buckets[1].old_holders = vec![gone];
+    let shards = change.plan.buckets.iter().map(|plan| plan.bucket);
+    let shards = tell_ranges(shards.collect());
     let change = change.plan.transition_id.to_string();
     let main = open_database(&node.old.from);
     insert(
@@ -636,8 +642,22 @@ fn names_open_changes() {
     drop(main);
 
     let found = open();
-    assert_eq!((found[0].weight, found[0].number), (Weight::Lost, 1));
-    assert_eq!(found[0].first, change);
+    assert_eq!((found.len(), found[0].weight), (1, Weight::Lost));
+    assert_eq!(
+        (found[0].at.as_str(), found[0].number),
+        (change.as_str(), 2)
+    );
+    let text = &found[0].first;
+    assert!(
+        text.starts_with(&format!("shards {shards} of strategy")),
+        "{text}"
+    );
+    let gone = &gone.to_string()[..8];
+    assert!(
+        text.contains(&format!("{gone} (no node of the realm)")),
+        "{text}"
+    );
+    assert_eq!(text.matches("(no node of the realm)").count(), 1);
 }
 
 #[test]
@@ -690,4 +710,10 @@ fn names_older_rows() {
     let places: Vec<_> = found.iter().map(|found| found.at.as_str()).collect();
     assert_eq!(places, ["former", names::USER_KEYSPACE]);
     assert!(found.iter().all(|found| found.weight == Weight::Unchecked));
+}
+
+#[test]
+fn shortens_shard_lists() {
+    let numbers = [0, 1, 2, 5, 7, 8];
+    assert_eq!(tell_ranges(numbers.into_iter().collect()), "0-2 5 7-8");
 }

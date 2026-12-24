@@ -5,7 +5,8 @@
 
 use super::check_form;
 use super::compare::{
-    AUTHOR, Entry, Finding, Form, KindSum, Line, NEWEST, NodeLine, Place, ShardSum, Weight,
+    AUTHOR, Entry, Finding, Form, KindSum, Line, NEWEST, NodeLine, Place, SETTLE_PLACEMENT,
+    ShardSum, Weight, short,
 };
 use super::kinds::{Kind, kind_of};
 use super::rows::{OldNode, RowError, decode};
@@ -41,6 +42,7 @@ use aruna_core::structs::identity::user::User;
 use aruna_core::structs::persistent_id::PersistentIdMapping;
 use aruna_core::structs::placement::policy::document::PlacementPolicyDocument;
 use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::structs::placement::transition::PlacementTransition;
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobHeadKey, BlobLocationKey, BlobVersion, BlobVersionState,
     BucketInfo, CurrentVersionPointer, VersionKey,
@@ -57,7 +59,7 @@ use craqle::{Dot, VectorClock};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -122,8 +124,11 @@ fn write_result(request: CheckRequest) -> Result<(), BackupError> {
     if !findings.is_empty() {
         println!("Found on this node alone:");
     }
-    for finding in findings {
+    for finding in &findings {
         println!("- {finding}");
+    }
+    if findings.iter().any(|finding| finding.what == OPEN_CHANGES) {
+        println!("{SETTLE_PLACEMENT}");
     }
     println!(
         "{} holds the result. Put it beside the others with `compare`.",
@@ -497,10 +502,13 @@ impl Check {
         }
         let changes = self.config.placement_transitions.iter();
         let changes = changes.filter(|change| !change.is_terminal());
-        let changes: Vec<_> = changes.map(|change| change.plan.transition_id).collect();
-        for change in changes {
-            self.find(Weight::Lost, OPEN_CHANGES, "this node", &change.to_string());
-        }
+        let changes = changes.map(|change| {
+            let (shards, told) = self.tell_change(change);
+            let id = change.plan.transition_id.to_string();
+            ((OPEN_CHANGES, id), (Weight::Lost, shards, told))
+        });
+        let changes: Vec<_> = changes.collect();
+        self.findings.extend(changes);
         for token in self.config.revoked_tokens.clone() {
             // The migration lets each entry end a week later, as this release reads it.
             let ends = match self.node.form() {
@@ -512,6 +520,35 @@ impl Check {
                 .text("refused until", ends.to_string());
         }
         Ok(())
+    }
+
+    /// The number of shards that `change` still has to move, and which ones between which nodes.
+    fn tell_change(&self, change: &PlacementTransition) -> (u64, String) {
+        let open = change.plan.buckets.iter();
+        let open: Vec<_> = (open.filter(|plan| change.completion(plan.bucket).is_none())).collect();
+        let old: BTreeSet<_> = open.iter().flat_map(|plan| &plan.old_holders).collect();
+        let new: BTreeSet<_> = open.iter().flat_map(|plan| &plan.target_holders).collect();
+        let nodes = |nodes: Vec<&NodeId>| {
+            let nodes = nodes.into_iter().map(|node| {
+                let id = node.to_string();
+                let is_known = self.config.nodes.iter().any(|known| known.node_id == id);
+                let gone = if is_known {
+                    ""
+                } else {
+                    " (no node of the realm)"
+                };
+                format!("{}{gone}", short(&id))
+            });
+            nodes.collect::<Vec<_>>().join(" and ")
+        };
+        let told = format!(
+            "shards {} of strategy {}, held by {}, go to {}",
+            tell_ranges(open.iter().map(|plan| plan.bucket).collect()),
+            change.plan.strategy_id,
+            nodes(old.iter().copied().collect()),
+            nodes(new.difference(&old).copied().collect())
+        );
+        (open.len() as u64, told)
     }
 
     /// Names each administrator role whose definition the node never recorded. This release takes it
@@ -1035,7 +1072,7 @@ pub(super) const NO_DEFINITION: &str = "administrator roles without a recorded d
 /// Rows of a node without the first step, which brings them up to date.
 pub(super) const OTHER_ROWS: &str = "rows of an unknown form, which were not compared";
 /// The finding that only the old release can solve.
-pub(super) const OPEN_CHANGES: &str = "placement changes that are not finished";
+pub(super) const OPEN_CHANGES: &str = "unfinished move of shards";
 /// The findings that the option for another folder can solve.
 pub(super) const NO_FILE: &str = "stored copies without their file";
 pub(super) const NO_FOLDER: &str = "stored copies whose folder is not there, so none was checked";
@@ -1270,6 +1307,22 @@ fn decode_short<T: DeserializeOwned>(
         true => decode(&[value, &vec![0; added]].concat()).map_err(|_| error),
         false => Err(error),
     })
+}
+
+/// Shard numbers in short: `0-5 7`.
+fn tell_ranges(numbers: BTreeSet<u32>) -> String {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for number in numbers {
+        match ranges.last_mut() {
+            Some((_, last)) if *last + 1 == number => *last = number,
+            _ => ranges.push((number, number)),
+        }
+    }
+    let ranges = ranges.iter().map(|(first, last)| match first == last {
+        true => first.to_string(),
+        false => format!("{first}-{last}"),
+    });
+    ranges.collect::<Vec<_>>().join(" ")
 }
 
 /// The dots of a quad: a list as postcard writes it, or `D` and 40 bytes for each dot.
