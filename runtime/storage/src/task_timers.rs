@@ -110,7 +110,8 @@ fn timer_is_restored(effect: &TaskEffect) -> bool {
     };
     matches!(
         key,
-        TaskKey::DrainMaterializationQueue
+        TaskKey::DrainProjectionQueue
+            | TaskKey::DrainMaterializationQueue
             | TaskKey::DrainPruneQueue
             | TaskKey::DrainReplicationQueue
             | TaskKey::DrainRefreshQueue

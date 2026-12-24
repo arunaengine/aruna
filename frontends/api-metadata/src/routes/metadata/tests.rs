@@ -37,7 +37,7 @@ use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, GROUP_KEYSPACE,
-    PATHS_INDEX_KEYSPACE, S3_BUCKET_KEYSPACE, TASK_TIMER_KEYSPACE,
+    PATHS_INDEX_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataDeleteRecord,
@@ -51,7 +51,7 @@ use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendRef, BlobHeadKey, BlobVersion, BucketInfo, CurrentVersionPointer, HashIndex,
     VersionKey,
 };
-use aruna_core::task::{PersistedTaskTimer, TaskKey};
+use aruna_core::task::{TaskEvent, TaskKey};
 use aruna_ops_data::metadata::repository::write_document_lifecycle;
 use aruna_runner::driver::DriverContext;
 use aruna_storage::storage;
@@ -1066,18 +1066,22 @@ async fn tombstone_hides_listing() {
 }
 
 #[tokio::test]
-async fn drain_timer_persisted() {
+async fn drain_timer_armed() {
     let test = setup_state().await;
     let ctx = test.state.get_ctx();
+    let minute = Duration::from_secs(60);
 
-    schedule_projection_drain(ctx.as_ref(), Duration::ZERO)
+    schedule_projection_drain(ctx.as_ref(), minute)
         .await
         .expect("projection drain scheduled");
 
-    let timer = read_task_timer(ctx.as_ref(), &TaskKey::DrainProjectionQueue)
-        .await
-        .expect("projection drain timer persisted");
-    assert_eq!(timer.key, TaskKey::DrainProjectionQueue);
+    // An idle timer keeps the wake that is armed already and tells when it is due.
+    let tasks = ctx.task_handle.as_ref().expect("the test runs tasks");
+    let armed = tasks.schedule_idle_timer(TaskKey::DrainProjectionQueue, minute * 60);
+    let TaskEvent::TimerScheduled { after, .. } = armed.await else {
+        panic!("the projection drain is not armed");
+    };
+    assert!(after <= minute);
 }
 
 #[tokio::test]
@@ -3303,23 +3307,6 @@ async fn setup_closed_storage() -> Arc<ServerState> {
         )
         .await,
     )
-}
-
-async fn read_task_timer(ctx: &DriverContext, key: &TaskKey) -> Option<PersistedTaskTimer> {
-    let event = ctx
-        .storage_handle
-        .send_storage_effect(StorageEffect::Read {
-            key_space: TASK_TIMER_KEYSPACE,
-            key: postcard::to_allocvec(key).unwrap().into(),
-            txn_id: None,
-        })
-        .await;
-    match event {
-        Event::Storage(StorageEvent::ReadResult { value, .. }) => {
-            value.map(|value| postcard::from_bytes(&value).expect("timer decodes"))
-        }
-        other => panic!("unexpected task timer read event: {other:?}"),
-    }
 }
 
 /// Route-family contract tests for D016/D017: every protected metadata route

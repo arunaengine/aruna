@@ -44,9 +44,7 @@ use aruna_scheduler::TaskHandle;
 use aruna_storage::storage::memory::MemoryStorage;
 use aruna_test_harness::metadata::process_materialization_batch;
 use aruna_test_harness::projection::{drain_projection_queue, project_create_events};
-use aruna_test_harness::projection::{
-    project_logged_event, replay_event_log, schedule_projection_drain,
-};
+use aruna_test_harness::projection::{project_logged_event, replay_event_log};
 use byteview::ByteView;
 use tempfile::TempDir;
 use ulid::Ulid;
@@ -462,8 +460,8 @@ async fn queue_recovers_create() -> Result<(), Box<dyn std::error::Error>> {
         drive(ListDocumentsOperation::new(group_id), test.context.as_ref()).await?;
     assert!(before_recovery.is_empty());
 
-    schedule_projection_drain(test.context.as_ref(), Duration::ZERO).await?;
-    let task_handle = TaskHandle::new();
+    // No wake outlives a stop, so only the marker brings the document back.
+    let task_handle = (test.context.task_handle.clone()).ok_or("the context runs tasks")?;
     let shutdown = aruna_scheduler::shutdown::Shutdown::new();
     start_task_queues(
         test.context.clone(),

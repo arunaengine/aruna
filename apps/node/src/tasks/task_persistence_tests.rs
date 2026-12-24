@@ -8,6 +8,7 @@ use aruna_core::handle::Handle;
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_runner::effect_adapters::task::change_timer;
 use aruna_scheduler::InboundTaskHandler;
+use aruna_storage::storage::memory::MemoryStorage;
 use aruna_storage::storage::worker::FjallStorage;
 use aruna_storage::task_timers::{persist_task_effect, read_timer};
 use async_trait::async_trait;
@@ -863,11 +864,9 @@ async fn prune_timer_persisted() {
 }
 
 #[tokio::test]
-async fn metadata_projection_persisted() {
-    let temp_dir = tempfile::tempdir().expect("temp dir");
-    let storage =
-        FjallStorage::open(temp_dir.path().to_str().expect("utf-8 path")).expect("storage opens");
-
+async fn projection_timer_redundant() {
+    // Every create arms it, and its queue rows arm it again after a restart.
+    let storage = MemoryStorage::open();
     persist_task_effect(
         &storage,
         &TaskEffect::ResetTimer {
@@ -876,13 +875,9 @@ async fn metadata_projection_persisted() {
         },
     )
     .await
-    .expect("projection timer persists");
+    .expect("projection timer persistence is redundant");
 
-    let timer = read_timer(&storage, &TaskKey::DrainProjectionQueue)
-        .await
-        .expect("timer reads")
-        .expect("projection timer exists");
-    assert_eq!(timer.key, TaskKey::DrainProjectionQueue);
+    assert_eq!(storage.snapshot_metrics().requests_total, 0);
 }
 
 #[tokio::test]
@@ -938,11 +933,11 @@ async fn hidden_sweep_persists() {
 }
 
 #[tokio::test]
-async fn metadata_projection_handle() {
+async fn restored_timer_fires() {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let storage =
         FjallStorage::open(temp_dir.path().to_str().expect("utf-8 path")).expect("storage opens");
-    let key = TaskKey::DrainProjectionQueue;
+    let key = TaskKey::SweepHiddenBlobs;
 
     persist_task_effect(
         &storage,

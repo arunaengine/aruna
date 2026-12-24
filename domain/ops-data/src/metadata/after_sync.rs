@@ -197,45 +197,23 @@ impl Operation for AfterSyncOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aruna_core::events::{Event, StorageEvent};
-    use aruna_core::keyspaces::TASK_TIMER_KEYSPACE;
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
-    use aruna_core::task::{PersistedTaskTimer, TaskKey};
+    use aruna_core::task::{TaskEvent, TaskKey};
     use aruna_runner::driver::DriverContext;
     use aruna_scheduler::TaskHandle;
     use aruna_storage::storage::memory::MemoryStorage;
-    use aruna_test_harness::metadata::refusing;
     use ulid::Ulid;
-
-    async fn read_timer(
-        storage: &aruna_storage::storage::handle::StorageHandle,
-        key: &TaskKey,
-    ) -> Option<PersistedTaskTimer> {
-        let event = storage
-            .send_storage_effect(aruna_core::effects::StorageEffect::Read {
-                key_space: TASK_TIMER_KEYSPACE,
-                key: postcard::to_allocvec(key).unwrap().into(),
-                txn_id: None,
-            })
-            .await;
-        match event {
-            Event::Storage(StorageEvent::ReadResult { value, .. }) => {
-                value.map(|value| postcard::from_bytes(&value).expect("timer decodes"))
-            }
-            other => panic!("unexpected task timer read event: {other:?}"),
-        }
-    }
 
     #[tokio::test]
     async fn projection_failure_retries() {
-        let storage = MemoryStorage::open();
+        let tasks = TaskHandle::new();
         let context = DriverContext {
-            storage_handle: storage.clone(),
+            storage_handle: MemoryStorage::open(),
             net_handle: None,
             blob_handle: None,
             graph_handle: None,
-            task_handle: Some(TaskHandle::new()),
+            task_handle: Some(tasks.clone()),
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
@@ -253,10 +231,13 @@ mod tests {
         let after = AfterSyncOperation::new(None, result);
         let failed = aruna_runner::driver::drive(after, &context).await;
         assert!(matches!(failed, Err(AfterSyncError::Project(_))));
-        let timer = read_timer(&storage, &TaskKey::DrainProjectionQueue)
-            .await
-            .expect("projection retry timer persisted");
-        assert_eq!(timer.key, TaskKey::DrainProjectionQueue);
+        // An idle timer keeps the wake that is armed already and tells when it is due.
+        let hour = std::time::Duration::from_secs(3_600);
+        let armed = tasks.schedule_idle_timer(TaskKey::DrainProjectionQueue, hour);
+        let TaskEvent::TimerScheduled { after, .. } = armed.await else {
+            panic!("the projection retry is not armed");
+        };
+        assert!(after <= PROJECTION_RETRY_AFTER);
     }
 
     fn child<T, E>(result: Result<T, E>) -> IoResult
@@ -339,9 +320,8 @@ mod tests {
     // queue their prune jobs; the error comes after them.
     #[tokio::test]
     async fn failed_wake_prunes() {
-        let storage = MemoryStorage::open();
-        let refused = refusing(storage.clone(), TASK_TIMER_KEYSPACE);
-        let context = aruna_runner::testing::test_context(refused);
+        // Without a task handle nothing takes the wake.
+        let context = aruna_runner::testing::test_context(MemoryStorage::open());
         let (realm_id, group_id) = (RealmId::from_bytes([7u8; 32]), Ulid::from_parts(3, 1));
         let document_id = Ulid::from_parts(3, 3);
         let graph_iri = MetadataRegistryRecord::graph_iri_for(document_id);
