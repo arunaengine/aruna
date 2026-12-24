@@ -159,7 +159,7 @@ impl OwnedArtifactOperation {
         let Some(document_id) = export_spec(&record).map(|spec| spec.document_id) else {
             return Ok(Next::Done(ArtifactLookup::NotFound));
         };
-        if !record.state.is_terminal() {
+        if !record.is_settled() {
             return Ok(Next::Done(ArtifactLookup::Pending(record.state)));
         }
         let Some(JobResultPayload::ExportRoCrate(result)) = &record.result else {

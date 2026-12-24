@@ -130,7 +130,7 @@ fn ready_artifact_named() {
     ));
 }
 
-// Other jobs have no artifact, and a running export is pending.
+// Other jobs and an export that gave up have no artifact, and a running export is pending.
 #[test]
 fn unfinished_artifact_states() {
     assert!(matches!(
@@ -146,6 +146,14 @@ fn unfinished_artifact_states() {
     assert!(matches!(
         read(running, 5),
         Ok(Next::Done(ArtifactLookup::Pending(JobState::Running)))
+    ));
+    let mut exhausted = export_record(None);
+    exhausted.state = JobState::Indeterminate;
+    exhausted.locally_exhausted = true;
+    exhausted.result = None;
+    assert!(matches!(
+        read(exhausted, 5),
+        Ok(Next::Done(ArtifactLookup::NotFound))
     ));
 }
 
