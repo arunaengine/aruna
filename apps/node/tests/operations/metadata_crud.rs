@@ -566,6 +566,7 @@ async fn handed_over_hidden() -> Result<(), Box<dyn std::error::Error>> {
 
     let graph = context.graph_handle.as_ref().ok_or("a graph store")?;
     assert!(graph.contains_graph(graph_iri).await?);
+    graph.flush_search_updates().await?;
     let names = open_names(&test).await?;
     let (stranger, asked) = ((test.actor.realm_id, None), ("Crate".to_string(), 5));
     let search = LocalSearchOperation::new(stranger, (None, None), asked, None);
