@@ -258,6 +258,7 @@ pub(super) async fn get_object(
         false => S3Response::new(output),
     };
     // A member copying this version through here keeps its placement refs and encryption.
+    let encrypted = encrypted || result.holder_encrypted;
     let kept = (&result.source_policies[..], encrypted);
     if let Some(value) = forward::copy_policies(&req.extensions, kept) {
         (response.headers).insert(COPY_CONTEXT_HEADER, value);

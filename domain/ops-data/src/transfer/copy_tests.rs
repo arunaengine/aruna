@@ -235,7 +235,7 @@ fn pins_head_version() {
         source_version: None,
         step: BytesStep::Source,
     };
-    let stale_read = GetObjectResult {
+    let stale_read = |holder_encrypted| GetObjectResult {
         blob: aruna_core::stream::BackendStream::empty(),
         location: None,
         metadata: HashMap::new(),
@@ -258,10 +258,16 @@ fn pins_head_version() {
         source_policies: Vec::new(),
         served_source: None,
         reference_bound: true,
+        holder_encrypted,
     };
     assert_eq!(
-        bytes.next(child::<_, GetObjectError>(Ok(stale_read))),
+        bytes.next(child::<_, GetObjectError>(Ok(stale_read(false)))),
         Err(CopyObjectError::PreconditionFailed)
+    );
+    // An unencrypted bucket takes no bytes that another member reads from an encrypted one.
+    assert_eq!(
+        bytes.next(child::<_, GetObjectError>(Ok(stale_read(true)))),
+        Err(CopyObjectError::EncryptionDowngrade)
     );
 }
 

@@ -249,7 +249,7 @@ impl ArunaS3Service {
                 let job_id = VersionOrigin::copy_job(&user.access_key);
                 source_origin(local, (&name, &key_of), (id, job_id), distributed)
             }),
-            encrypted: self.bucket_encrypted(&name).await?,
+            encrypted: read.holder_encrypted || self.bucket_encrypted(&name).await?,
         };
         headers.extend(context_header(&context)?);
         let version = version.map(|version| version.to_string());
@@ -312,7 +312,7 @@ impl ArunaS3Service {
         let context = CopyContext {
             policies: read.source_policies.clone(),
             origin: None,
-            encrypted,
+            encrypted: encrypted || read.holder_encrypted,
         };
         headers.extend(context_header(&context)?);
         let version = version.map(|version| version.to_string());

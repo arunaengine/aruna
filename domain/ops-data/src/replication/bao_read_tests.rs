@@ -486,6 +486,7 @@ fn exact_probe_hash() {
         blake3: hash,
         etag: Some("etag-1".to_string()),
         hashes: [("md5".to_string(), vec![3u8; 16])].into_iter().collect(),
+        encrypted: false,
     }
     .to_bytes()
     .unwrap();
@@ -552,6 +553,7 @@ fn ranged_read_bounds() {
         blake3: [4u8; 32],
         etag: None,
         hashes: Default::default(),
+        encrypted: false,
     };
     let payload = accepted.to_bytes().unwrap();
     let refused = operation.next(blob(BlobEvent::MessageReceived { stream_id, payload }));
@@ -1378,6 +1380,7 @@ fn serves_exact_blob() {
             blake3: hash,
             etag: location.hashes.get(HASH_MD5).map(hex::encode),
             hashes: location.hashes.clone().into_iter().collect(),
+            encrypted: false,
         }
     );
 
@@ -1509,7 +1512,10 @@ fn unlocked_copy_leased() {
     };
     assert!(matches!(
         VersionReplicationMessage::from_bytes(payload).unwrap(),
-        VersionReplicationMessage::BaoReadAccepted { .. }
+        VersionReplicationMessage::BaoReadAccepted {
+            encrypted: true,
+            ..
+        }
     ));
     let turn = operation.next(blob(BlobEvent::MessageSent {
         stream_id: Ulid::from(9u128),

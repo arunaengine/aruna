@@ -534,6 +534,9 @@ impl Operation for CopyBytesOperation {
             }
             BytesStep::Source => {
                 let source = result.child::<GetObjectResult, GetObjectError>()??;
+                if source.holder_encrypted && !self.dest_encrypted && !self.allow_downgrade {
+                    return Err(CopyObjectError::EncryptionDowngrade);
+                }
                 let etag = source_etag(source.location.as_ref(), source.source_metadata.as_ref())
                     .or_else(|| source.info.etag.clone());
                 let modified = source_modified(

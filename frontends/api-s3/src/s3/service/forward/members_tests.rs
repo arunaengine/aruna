@@ -998,46 +998,61 @@ async fn seal_bucket(members: &Members, on: usize, bucket: &str) {
     node.service.put_bucket_encryption(enable).await.unwrap();
 }
 
-/// Copies `bucket/key` through node 0 to a key node 1 coordinates, whole and as a part, and
-/// returns whether each was refused for losing its encryption.
-async fn refused_copies(members: &Members, (bucket, key): (&str, &str)) -> [bool; 2] {
-    use s3s::dto::{CopyObjectInput, CopySource, UploadPartCopyInput};
-    let (node, user) = (&members.nodes[0], members.user_on(0));
-    let source = || CopySource::Bucket {
+/// A copy source: its bucket, key and version.
+type Source<'a> = (&'a str, &'a str, Option<&'a str>);
+
+fn copy_source((bucket, key, version): Source<'_>) -> s3s::dto::CopySource {
+    s3s::dto::CopySource::Bucket {
         bucket: bucket.into(),
         key: key.into(),
-        version_id: None,
-    };
-    let copy = CopyObjectInput::builder()
+        version_id: version.map(Into::into),
+    }
+}
+
+/// Whether a copy was refused for losing its encryption.
+fn downgrade_refused(answer: s3s::S3Result<()>) -> bool {
+    let text = "Copying from an encrypted bucket into an unencrypted bucket is not allowed.";
+    match answer {
+        Ok(()) => false,
+        Err(error) if (error.message()).is_some_and(|message| message.contains(text)) => true,
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+/// Copies `source` through node `on` into the folder `dest`, whole and as a part, and returns
+/// whether each was refused for losing its encryption.
+async fn refused_copies(
+    members: &Members,
+    (on, dest): (usize, &str),
+    source: Source<'_>,
+) -> [bool; 2] {
+    let (node, user) = (&members.nodes[on], members.user_on(on));
+    let copy = s3s::dto::CopyObjectInput::builder()
         .bucket(BUCKET.to_string())
-        .key("k/whole".to_string())
-        .copy_source(source())
+        .key(format!("{dest}/whole"))
+        .copy_source(copy_source(source))
         .build()
         .unwrap();
-    let copy = request(copy, Method::PUT, user.clone(), node.bucket().await);
+    let copy = request(copy, Method::PUT, user, node.bucket().await);
     let whole = node.service.copy_object(copy).await.map(drop);
-    let part = UploadPartCopyInput::builder()
+    let part = refused_part(members, (on, dest), source).await;
+    [downgrade_refused(whole), part]
+}
+
+/// The part of [`refused_copies`].
+async fn refused_part(members: &Members, (on, dest): (usize, &str), source: Source<'_>) -> bool {
+    let (node, user) = (&members.nodes[on], members.user_on(on));
+    let key = format!("{dest}/parts");
+    let part = s3s::dto::UploadPartCopyInput::builder()
         .bucket(BUCKET.to_string())
-        .key("k/parts".to_string())
-        .copy_source(source())
+        .key(key.clone())
+        .copy_source(copy_source(source))
         .part_number(1)
-        .upload_id(create_upload(members, 0, "k/parts").await)
+        .upload_id(create_upload(members, on, &key).await)
         .build()
         .unwrap();
     let part = request(part, Method::PUT, user, node.bucket().await);
-    let part = node.service.upload_part_copy(part).await.map(drop);
-    let text = "Copying from an encrypted bucket into an unencrypted bucket is not allowed.";
-    [whole, part].map(|answer| match answer {
-        Ok(()) => false,
-        Err(error)
-            if error
-                .message()
-                .is_some_and(|message| message.contains(text)) =>
-        {
-            true
-        }
-        Err(error) => panic!("{bucket}/{key}: {error:?}"),
-    })
+    downgrade_refused(node.service.upload_part_copy(part).await.map(drop))
 }
 
 // A source of an encrypted bucket is streamed to the coordinator of an unencrypted one neither
@@ -1060,7 +1075,7 @@ async fn refuses_encrypted_source() {
     };
     let put = request(input, Method::PUT, user, sealed.unwrap());
     node.service.put_object(put).await.unwrap();
-    let refused = refused_copies(&members, ("sealed", "src")).await;
+    let refused = refused_copies(&members, (0, "k"), ("sealed", "src", None)).await;
     assert_eq!(refused, [true; 2]);
 }
 
@@ -1075,10 +1090,40 @@ async fn reading_member_decides() {
             seal_bucket(&members, *on, BUCKET).await;
         }
         put(&members, 0, key, b"secret").await;
-        refused.push(refused_copies(&members, (BUCKET, key)).await);
+        refused.push(refused_copies(&members, (0, "k"), (BUCKET, key, None)).await);
     }
     // Streamed from the member asked, passed on from a holder, and into an encrypted bucket.
     assert_eq!(refused, [[true; 2], [true; 2], [false; 2]]);
+
+    // Node 3 has only the record of the source, whose bytes node 2 holds: it streams the copy,
+    // node 0 reads the source through it, and it writes a part of the copy itself.
+    use aruna_core::structs::storage::distribution::DataStrategy::{CopyOnUse, Stream};
+    for (strategy, sealed, passed, own) in [
+        (Stream, &[][..], [false; 2], false),
+        (Stream, &[2], [true; 2], true),
+        (CopyOnUse, &[2], [true; 2], true),
+        (Stream, &[1, 2], [false; 2], true),
+    ] {
+        let members = members(4, &["h", "p", "t"], 1).await;
+        for on in sealed {
+            seal_bucket(&members, *on, BUCKET).await;
+        }
+        let version = put(&members, 2, "q/src", b"secret").await;
+        let record = ("q/src", version.as_str());
+        members
+            .keep_record((2, 3, strategy), record, b"secret")
+            .await;
+        let source = (BUCKET, "q/src", Some(version.as_str()));
+        let streamed = refused_copies(&members, (3, "k"), source).await;
+        let relayed = refused_copies(&members, (0, "k"), source).await;
+        let written = refused_part(&members, (3, "t"), source).await;
+        let case = format!("{strategy:?} with {sealed:?} encrypted");
+        assert_eq!(
+            (streamed, relayed, written),
+            (passed, passed, own),
+            "{case}"
+        );
+    }
 }
 
 /// One merged object page through node `on`: keys, prefixes and the next token.

@@ -204,6 +204,9 @@ impl PartCopyOperation {
         evaluate_source_conditions(&self.input.conditions, etag.as_deref(), self.modified, true)
             .map_err(|_| PartCopyError::PreconditionFailed)?;
         let upload = self.upload.as_ref().ok_or(IoError::Unfinished)?;
+        if source.holder_encrypted && upload.encryption.is_none() {
+            return Err(PartCopyError::EncryptionDowngrade);
+        }
         let refs = union_refs(&upload.placement_policies, &source.source_policies)
             .map_err(UploadPartError::from)?;
         let realm_id = self.input.source_auth_context.realm_id;

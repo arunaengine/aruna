@@ -503,6 +503,7 @@ pub enum VersionReplicationMessage {
         blake3: [u8; 32],
         etag: Option<String>,
         hashes: BTreeMap<String, Vec<u8>>,
+        encrypted: bool,
     },
     /// Authorization-only probe succeeded for a `LinkAccess` target; no bytes or digest follow.
     BaoReadAuthorized,
