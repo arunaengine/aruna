@@ -12,8 +12,8 @@ use super::paths::{
     CONFIG_COMPUTE_PATH, CONFIG_DESCRIPTION_PATH, CONFIG_DISCOVERY_PATH, CONFIG_FEATURES_PATH,
     CONFIG_FEDERATION_PATH, CONFIG_POLICIES_PATH, CONFIG_PORTAL_PATH, CONFIG_QUOTA_PATH,
     CONFIG_REPLICAS_PATH, DISPLAY_NAME_PATH, GROUP_OWNER_PATH, GROUP_POLICIES_PATH,
-    METADATA_REPLICATION_PATH, REALM_ID_PATH, USER_ALIAS_PREFIX, USER_NAME_PATH, parse_group_role,
-    parse_realm_role,
+    JOB_FAMILY_PATH, METADATA_REPLICATION_PATH, REALM_ID_PATH, USER_ALIAS_PREFIX, USER_NAME_PATH,
+    parse_group_role, parse_realm_role,
 };
 use crate::admin_documents::AdminRoleDefinition;
 use crate::structs::identity::auth::Role;
@@ -25,7 +25,7 @@ use crate::user::id::UserId;
 use crate::user::profile::VISIBILITY_PREFIX;
 
 /// The settings of which a document keeps the value it had while two changes contradict.
-const KEPT_PATHS: [&str; 14] = [
+const KEPT_PATHS: [&str; 15] = [
     DISPLAY_NAME_PATH,
     REALM_ID_PATH,
     GROUP_OWNER_PATH,
@@ -40,6 +40,7 @@ const KEPT_PATHS: [&str; 14] = [
     CONFIG_PORTAL_PATH,
     CONFIG_REPLICAS_PATH,
     CONFIG_FEATURES_PATH,
+    JOB_FAMILY_PATH,
 ];
 
 impl AdminDocumentState {

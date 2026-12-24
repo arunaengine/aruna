@@ -772,6 +772,8 @@ fn placement_judged_seen() {
     let first = applied(&[&made, &removed, &again, &edited, &one, &other]);
     let second = applied(&[&made, &edited, &other, &removed, &again, &one]);
     assert_eq!(first, second);
+    // Nobody may sign this state before somebody decided between both.
+    assert!(first.undecided().is_some());
     for mut state in [applied(&[&made]), applied(&[&made, &removed, &again])] {
         let refused = state.apply(&changed);
         assert_eq!(refused, Err(AdminDocumentError::ShardCountChanged));
