@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use aruna_core::calls::{ChildOutcome, IoResult};
 use aruna_core::credential_encryption::CredentialEncryptionKey;
-use aruna_core::events::{BlobEvent, Event};
+use aruna_core::events::{BlobEvent, Event, GroupEvent, GroupResult, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::repository::link::{LinkDirection, LinkRemote, LinkStatus, RepositoryLink};
 #[cfg(test)]
@@ -22,7 +22,7 @@ use aruna_core::structs::placement::record::{FIRST_GRANTABLE_HANDLE, PlacementRe
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::{BucketId, PlacementHandle};
-use aruna_core::types::Value;
+use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
 use byteview::ByteView;
 use serde_json::Value as Json;
@@ -210,6 +210,20 @@ where
 
 pub fn event(event: Event) -> IoResult {
     IoResult::Event(Box::new(event))
+}
+
+/// The answer to one read of several prefixes: the first rows of each.
+pub fn first_rows(pages: Vec<Vec<(Key, Value)>>) -> IoResult {
+    let results = pages.into_iter().map(|values| {
+        let next_start_after = None;
+        GroupResult::Done(Box::new(Event::Storage(StorageEvent::IterResult {
+            values,
+            next_start_after,
+        })))
+    });
+    IoResult::Group(GroupEvent::Finished {
+        results: results.collect(),
+    })
 }
 
 pub fn remote(answer: Result<RemoteAnswer, RemoteFailure>) -> IoResult {
