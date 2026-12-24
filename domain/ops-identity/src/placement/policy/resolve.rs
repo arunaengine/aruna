@@ -1,19 +1,14 @@
 //! Resolves a policy ref to a verified policy: cache first, then a read, then a cache insert.
-//! A cache miss costs latency only, and a missing policy is unavailable rather than denied.
+//! A cache miss costs a read, and a missing policy is unavailable rather than denied.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::document::DocumentTarget;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::POLICY_CACHE_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::rows::values;
-use aruna_core::structs::identity::group::GroupAuthorizationDocument;
-use aruna_core::structs::identity::realm::{
-    RealmAuthorizationDocument, RealmConfigDocument, RealmId,
-};
-use aruna_core::structs::placement::policy::document::verify_policy_authority;
+use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::{PlacementPolicyRef, VerifiedPolicy};
 use aruna_core::types::{Key, Value};
 use byteview::ByteView;
@@ -50,7 +45,6 @@ pub struct ResolvedPolicy {
 #[derive(Debug, PartialEq)]
 pub struct ResolvePolicyOperation {
     config: ResolvePolicyConfig,
-    cached: Option<AuthenticPolicy>,
     pending: Option<PendingEntry>,
     stats: PolicyCacheStats,
     state: ResolveState,
@@ -66,7 +60,6 @@ struct PendingEntry {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ResolveState {
     ReadCache,
-    Revalidate,
     Resolve,
     Scan,
     Evict,
@@ -92,7 +85,6 @@ impl Operation for ResolvePolicyOperation {
                     self.start_read()
                 }
             },
-            ResolveState::Revalidate => self.accept_cached(result.values()?),
             ResolveState::Resolve => {
                 let read = result.child::<(AuthenticPolicy, PolicySource), ReadPolicyError>()?;
                 self.after_read(read)
@@ -129,7 +121,6 @@ impl ResolvePolicyOperation {
     pub fn new(config: ResolvePolicyConfig) -> Self {
         Self {
             config,
-            cached: None,
             pending: None,
             stats: PolicyCacheStats::default(),
             state: ResolveState::ReadCache,
@@ -155,12 +146,11 @@ impl ResolvePolicyOperation {
             &self.config.policy_ref,
             self.config.now_ms,
         ) {
-            CacheLookup::Hit { document, policy } => {
+            // Author and publisher were judged when this node accepted the entry.
+            CacheLookup::Hit { policy, .. } => {
                 self.stats.hits = 1;
-                self.revalidate(AuthenticPolicy {
-                    document: *document,
-                    policy: *policy,
-                })
+                self.result = Some(Ok((*policy, PolicySource::Cached)));
+                self.finish()
             }
             CacheLookup::Negative => {
                 self.stats.hits = 1;
@@ -173,76 +163,6 @@ impl ResolvePolicyOperation {
                 self.start_read()
             }
         }
-    }
-
-    /// A cached entry is re-authenticated against the realm view, plus the
-    /// owning group's roles when the rule names one.
-    fn revalidate(&mut self, authentic: AuthenticPolicy) -> ResolveTurn {
-        let owner = authentic.document.policy.owner_group_id;
-        self.cached = Some(authentic);
-        self.state = ResolveState::Revalidate;
-        let config = DocumentTarget::RealmConfig {
-            realm_id: self.config.realm_id,
-        };
-        let auth = DocumentTarget::RealmAuthorization {
-            realm_id: self.config.realm_id,
-        };
-        let mut reads = vec![
-            (config.storage_keyspace(), config.storage_key()),
-            (auth.storage_keyspace(), auth.storage_key()),
-        ];
-        if let Some(group_id) = owner {
-            let group = DocumentTarget::GroupAuthorization { group_id };
-            reads.push((group.storage_keyspace(), group.storage_key()));
-        }
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn accept_cached(&mut self, values: Vec<Option<Value>>) -> ResolveTurn {
-        let ([config_value, auth_value], group_value) = match values.as_slice() {
-            [config, auth] => ([config, auth], None),
-            [config, auth, group] => ([config, auth], Some(group)),
-            _ => {
-                return self.unexpected_event(
-                    "realm config and authorization",
-                    "a batch of another length",
-                );
-            }
-        };
-        let Some(config_value) = config_value else {
-            return self.fail(ReadPolicyError::RealmConfigMissing);
-        };
-        let Some(auth_value) = auth_value else {
-            return self.fail(ReadPolicyError::Unavailable(
-                "realm authorization document missing".to_string(),
-            ));
-        };
-        let config = match RealmConfigDocument::from_bytes(config_value) {
-            Ok(config) => config,
-            Err(error) => return self.fail(error.into()),
-        };
-        let auth = match RealmAuthorizationDocument::from_bytes(auth_value) {
-            Ok(auth) => auth,
-            Err(error) => return self.fail(error.into()),
-        };
-        let group_auth = match group_value
-            .and_then(|value| value.as_ref())
-            .map(|value| GroupAuthorizationDocument::from_bytes(value))
-            .transpose()
-        {
-            Ok(group_auth) => group_auth,
-            Err(error) => return self.fail(error.into()),
-        };
-        let Some(authentic) = self.cached.take() else {
-            return self.unexpected_event("cached policy", "nothing");
-        };
-        if let Err(error) =
-            verify_policy_authority(&authentic.document, &config, &auth, group_auth.as_ref())
-        {
-            return self.fail(error.into());
-        }
-        self.result = Some(Ok((authentic.policy, PolicySource::Cached)));
-        self.finish()
     }
 
     /// Keeps the resolved answer, then caches it. A positive entry is written
@@ -345,15 +265,6 @@ impl ResolvePolicyOperation {
         self.result = Some(Err(error));
         self.finish()
     }
-
-    fn unexpected_event(&mut self, expected: &'static str, got: &'static str) -> ResolveTurn {
-        let state = format!("{:?}", self.state);
-        self.fail(ReadPolicyError::UnexpectedEvent {
-            state,
-            expected,
-            got,
-        })
-    }
 }
 
 /// A cache access runs as its own child, so its failure only costs latency.
@@ -369,6 +280,7 @@ mod pure_tests {
     use aruna_core::errors::StorageError;
     use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
     use aruna_core::structs::placement::policy::document::PlacementPolicyDocument;
+    use aruna_core::user::id::UserId;
 
     fn node(seed: u8) -> NodeId {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
@@ -384,20 +296,6 @@ mod pure_tests {
 
     fn document(policy: &VerifiedPolicy) -> PlacementPolicyDocument {
         crate::tests::policy::signed_document(realm(), policy, 1)
-    }
-
-    fn realm_values() -> (Value, Value) {
-        let mut config = RealmConfigDocument::new(realm(), Vec::new(), 2);
-        config.seed_default_placement();
-        for seed in 1..=4u8 {
-            config.ensure_node(node(seed), RealmNodeKind::Server);
-        }
-        crate::tests::policy::realm_view(&config, crate::tests::policy::admin_user(realm()))
-    }
-
-    fn authority() -> IoResult {
-        let (config_value, auth_value) = realm_values();
-        IoResult::Values(vec![Some(config_value), Some(auth_value)])
     }
 
     fn read_result(value: Option<Value>) -> IoResult {
@@ -490,7 +388,8 @@ mod pure_tests {
 
     #[test]
     fn revalidates_warm_entry() {
-        // Cached publication bytes must still pass current realm authority.
+        // A cached rule must still pass signature, realm and digest. No realm view is read, so
+        // what its author or its publisher lost since cannot refuse it.
         let policy = policy(1, "eu-west");
         let entry = PolicyCacheEntry::verified(&document(&policy), 10);
         let mut operation = operation(policy.policy_ref());
@@ -498,16 +397,57 @@ mod pure_tests {
         let cached = read_result(Some(ByteView::from(
             entry.to_bytes().expect("entry encodes"),
         )));
-        assert!(matches!(
-            operation.next(cached),
-            Ok(Next::Call(IoCall::Read(_)))
-        ));
-        let Ok(Next::Done(resolved)) = operation.next(authority()) else {
+        let Ok(Next::Done(resolved)) = operation.next(cached) else {
             panic!("expected the cached policy");
         };
         assert_eq!(resolved.source, PolicySource::Cached);
         assert_eq!(resolved.stats.hits, 1);
         assert_eq!(resolved.policy, policy);
+    }
+
+    /// Resolves a cached rule that node 1 published for the admin user. A realm view it asks for
+    /// is the changed one, so a check of the present rights would refuse the rule.
+    fn resolved_under(config: &RealmConfigDocument, admin: UserId) -> ResolvedPolicy {
+        let policy = policy(1, "eu-west");
+        let entry = PolicyCacheEntry::verified(&document(&policy), 10);
+        let mut operation = operation(policy.policy_ref());
+        operation.first().unwrap();
+        let bytes = entry.to_bytes().expect("entry encodes");
+        let mut turn = operation.next(read_result(Some(ByteView::from(bytes))));
+        if matches!(turn, Ok(Next::Call(IoCall::Read(_)))) {
+            let (config, auth) = crate::tests::policy::realm_view(config, admin);
+            turn = operation.next(IoResult::Values(vec![Some(config), Some(auth)]));
+        }
+        match turn {
+            Ok(Next::Done(resolved)) => resolved,
+            Err(error) => panic!("the cached rule was refused: {error:?}"),
+            Ok(_) => panic!("expected the cached policy"),
+        }
+    }
+
+    fn members(seeds: std::ops::RangeInclusive<u8>) -> RealmConfigDocument {
+        let mut config = RealmConfigDocument::new(realm(), Vec::new(), 2);
+        config.seed_default_placement();
+        for seed in seeds {
+            config.ensure_node(node(seed), RealmNodeKind::Server);
+        }
+        config
+    }
+
+    #[test]
+    fn survives_author_loss() {
+        // Another user is the administrator now; the author published the rule while admin.
+        let successor = UserId::local(ulid::Ulid::from_bytes([6u8; 16]), realm());
+        let resolved = resolved_under(&members(1..=4), successor);
+        assert_eq!(resolved.source, PolicySource::Cached);
+    }
+
+    #[test]
+    fn survives_publisher_removal() {
+        // Node 1 published the rule and has left the realm since.
+        let admin = crate::tests::policy::admin_user(realm());
+        let resolved = resolved_under(&members(2..=4), admin);
+        assert_eq!(resolved.source, PolicySource::Cached);
     }
 
     #[test]

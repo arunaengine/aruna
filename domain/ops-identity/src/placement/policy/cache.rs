@@ -22,8 +22,8 @@ use thiserror::Error;
 /// denial.
 pub const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10);
 
-/// Entries the cache retains. A definition is immutable, so eviction only costs
-/// a refetch and never changes what a subject is allowed to do.
+/// Entries the cache retains. A definition is immutable, so eviction costs a
+/// refetch, which judges the author and the publisher again.
 pub const MAX_CACHE_ENTRIES: usize = 256;
 
 /// Encoded bytes the cache retains across all of its entries.
