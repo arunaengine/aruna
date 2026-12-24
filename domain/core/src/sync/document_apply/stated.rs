@@ -3,14 +3,17 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use byteview::ByteView;
+use ulid::Ulid;
 
-use super::admin::claim_rows;
+use super::admin::{claim_rows, due_buckets};
 use super::distribution::set_rows;
 use super::reads::reducer_state;
 use super::registry::Row;
 use super::{ApplyError, Step, invalid};
-use crate::admin_documents::AdminDocumentTarget;
+use crate::admin_documents::{AdminDocumentTarget, roles_narrowed};
+use crate::auth::user_cutoff_hash;
 use crate::document::DocumentTarget;
+use crate::errors::ConversionError;
 use crate::federation::Signed;
 use crate::keyspaces::{
     AUTH_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_STATE_KEYSPACE, FEDERATION_KEYSPACE,
@@ -18,11 +21,12 @@ use crate::keyspaces::{
     SUBJECT_INDEX_KEYSPACE, USER_KEYSPACE,
 };
 use crate::link::alias_claims_key;
+use crate::reducer::revocation::revoked_token_entry;
 use crate::row_plan::{PlanRows, Planned, RowPlan};
 use crate::state_event::{StateEvent, StatedDocument, verify_state};
 use crate::storage_entries::{conflict_write_entries, group_deletion_entries, reducer_state_entry};
-use crate::structs::identity::group::owner_group_key;
-use crate::structs::identity::realm::RealmId;
+use crate::structs::identity::group::{GroupAuthorizationDocument, owner_group_key};
+use crate::structs::identity::realm::{RealmAuthorizationDocument, RealmConfigDocument, RealmId};
 use crate::structs::identity::user::User;
 use crate::types::{Key, KeySpace};
 
@@ -123,6 +127,9 @@ const DECIDED_SPACES: [KeySpace; 9] = [
     OWNER_INDEX_KEYSPACE,
 ];
 
+/// The documents that say who may read a bucket.
+const READER_SPACES: [KeySpace; 3] = [REALM_CONFIG_KEYSPACE, AUTH_KEYSPACE, USER_KEYSPACE];
+
 /// Replaces all admin documents of a node by those its realm decided on, in one transaction with
 /// the other changes that belong to it.
 #[derive(Clone, Debug, PartialEq)]
@@ -140,8 +147,16 @@ impl RowPlan for DecidedPlan {
     fn plan(&self, rows: &mut PlanRows) -> Step<Planned<()>> {
         rows.start_run();
         let mut old = self.deletes.clone();
+        let mut readers = Vec::new();
         for space in DECIDED_SPACES {
             let stored = rows.scan(space, None)?;
+            if READER_SPACES.contains(&space) {
+                readers.extend(
+                    stored
+                        .iter()
+                        .map(|(key, value)| (space, key.clone(), value.clone())),
+                );
+            }
             for (_, value) in stored.iter().filter(|_| space == USER_KEYSPACE) {
                 let user = User::from_bytes(value).map_err(invalid)?;
                 let claims = user.alias_user_ids.iter().map(alias_claims_key);
@@ -166,7 +181,64 @@ impl RowPlan for DecidedPlan {
                 Err(reason) => return Err(ApplyError::Invalid(reason).into()),
             }
         }
+        let due = self.narrowed_buckets(rows, readers)?;
+        rows.stage(Vec::new(), due);
         Ok(rows.end_run())
+    }
+}
+
+impl DecidedPlan {
+    /// The due rows of encrypted buckets that lost a reader since the documents `old`. Without need
+    /// a bucket gets none: it would lock out all readers until its owner unlocks the key.
+    fn narrowed_buckets(&self, rows: &mut PlanRows, old: Vec<Row>) -> Step<Vec<Row>> {
+        let mut due = Vec::new();
+        for (space, key, old) in old {
+            let group_id = <[u8; 16]>::try_from(&key[..]).ok().map(Ulid::from_bytes);
+            // A document that leaves with its shard, or with its group, takes no reader away.
+            let Some(new) = rows.read(space, key)? else {
+                continue;
+            };
+            let now = rows.now_ms() / 1_000;
+            if (self.narrows(space, group_id, [&old, &new], now)).map_err(invalid)? {
+                due.extend(due_buckets(rows, group_id)?);
+            }
+        }
+        Ok(due)
+    }
+
+    /// Whether the `new` form of a document lets fewer users read, by the rules for single events.
+    fn narrows(
+        &self,
+        space: KeySpace,
+        group_id: Option<Ulid>,
+        [old, new]: [&[u8]; 2],
+        now: u64,
+    ) -> Result<bool, ConversionError> {
+        if space == USER_KEYSPACE {
+            let [old, new] = [User::from_bytes(old)?, User::from_bytes(new)?];
+            return Ok(!old.is_deactivated() && new.is_deactivated());
+        }
+        if space == REALM_CONFIG_KEYSPACE {
+            let old = RealmConfigDocument::from_bytes(old)?;
+            let new = RealmConfigDocument::from_bytes(new)?;
+            let states = self.events.iter().map(|signed| &signed.payload.state);
+            let mut paths = states.flat_map(|state| state.user_subject_ids.keys());
+            let is_limited = paths.any(|path| {
+                revoked_token_entry(path).is_some_and(|(hash, _, user)| {
+                    hash == user_cutoff_hash(&user)
+                        && new.user_cutoff(&user, now) > old.user_cutoff(&user, now)
+                })
+            });
+            return Ok(is_limited || old.request_policies != new.request_policies);
+        }
+        if group_id.is_some() {
+            let old = GroupAuthorizationDocument::from_bytes(old)?;
+            let new = GroupAuthorizationDocument::from_bytes(new)?;
+            return Ok(old.policies != new.policies || roles_narrowed(&old.roles, &new.roles));
+        }
+        let old = RealmAuthorizationDocument::from_bytes(old)?;
+        let new = RealmAuthorizationDocument::from_bytes(new)?;
+        Ok(roles_narrowed(&old.roles, &new.roles))
     }
 }
 

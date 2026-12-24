@@ -253,6 +253,11 @@ fn due_writes(
     if !narrowed && !event.op.narrows_reads() {
         return Ok(Vec::new());
     }
+    due_buckets(rows, group_id)
+}
+
+/// The due rows of this node's encrypted buckets of a group, or of all groups without one.
+pub(super) fn due_buckets(rows: &mut PlanRows, group_id: Option<GroupId>) -> Step<Vec<Row>> {
     let prefix = group_id.map(|group| Key::from(group.to_bytes().to_vec()));
     let indexed = rows.scan(GROUP_ENCRYPTED_KEYSPACE, prefix)?;
     let buckets = indexed_buckets(&indexed);
