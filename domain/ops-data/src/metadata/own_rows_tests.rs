@@ -331,7 +331,7 @@ async fn closed_bucket_noticed() {
 
 // Two creates of one id: the first one wins whole, and nothing of the other one is left.
 #[tokio::test]
-async fn same_id_wins_once() {
+async fn same_id_once() {
     let between = async |context: &DriverContext, create: &CreateDocumentOperation| {
         let mut other = create.fresh_copy();
         other.config.document_path = "datasets/other".to_string();
