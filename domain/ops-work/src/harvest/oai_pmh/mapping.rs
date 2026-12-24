@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value};
 
 use crate::harvest::oai_pmh::parse::{OaiRecord, parse_datestamp_ms};
@@ -164,7 +166,7 @@ pub fn jsonld_to_dc(jsonld: &str, fallback_title: &str) -> Vec<(String, String)>
     if let Ok(value) = serde_json::from_str::<Value>(jsonld)
         && let Some(entity) = main_entity(&value)
     {
-        collect_dc_elements(entity, &mut collected);
+        collect_dc_elements(entity, &linked_entities(&value), &mut collected);
     }
 
     if title_slot(&collected).is_empty() {
@@ -213,7 +215,20 @@ fn main_entity(value: &Value) -> Option<&Value> {
         .or_else(|| graph.first())
 }
 
-fn collect_dc_elements(entity: &Value, collected: &mut [(&'static str, Vec<String>)]) {
+/// The entities of a flat crate by their `@id`.
+fn linked_entities(document: &Value) -> HashMap<&str, &Value> {
+    let graph = document.get("@graph").and_then(Value::as_array);
+    let entities = graph.into_iter().flatten();
+    entities
+        .filter_map(|entity| Some((entity.get("@id")?.as_str()?, entity)))
+        .collect()
+}
+
+fn collect_dc_elements(
+    entity: &Value,
+    entities: &HashMap<&str, &Value>,
+    collected: &mut [(&'static str, Vec<String>)],
+) {
     let dcmi_present = DC_ELEMENT_ORDER
         .iter()
         .any(|element| entity.get(format!("{DC_ELEMENTS}{element}")).is_some());
@@ -232,7 +247,8 @@ fn collect_dc_elements(entity: &Value, collected: &mut [(&'static str, Vec<Strin
     for (schema_local, element) in SCHEMA_CROSSWALK {
         if let Some(value) = schema_property(entity, schema_local) {
             for extracted in extract_values(value) {
-                push_element(collected, element, extracted);
+                let name = linked_name(entities, element, &extracted);
+                push_element(collected, element, name.unwrap_or(extracted));
             }
         }
     }
@@ -241,6 +257,16 @@ fn collect_dc_elements(entity: &Value, collected: &mut [(&'static str, Vec<Strin
             push_element(collected, "type", extracted);
         }
     }
+}
+
+/// The name of a person, publisher or license that `id` links to. A license keeps its web
+/// address, which catalogues recognize.
+fn linked_name(entities: &HashMap<&str, &Value>, element: &str, id: &str) -> Option<String> {
+    let named =
+        matches!(element, "creator" | "publisher") || (element == "rights" && !id.contains("://"));
+    let entity = entities.get(id).filter(|_| named)?;
+    let names = extract_values(schema_property(entity, "name")?);
+    names.into_iter().find(|name| !name.trim().is_empty())
 }
 
 /// Look up a schema.org property by bare, prefixed, or full-IRI key form.
@@ -438,6 +464,47 @@ mod pure_tests {
         )));
         assert!(pairs.contains(&("subject".to_string(), "genomics".to_string())));
         assert!(pairs.contains(&("type".to_string(), "Dataset".to_string())));
+    }
+
+    // An export keeps people and publishers in entities of their own.
+    #[test]
+    fn linked_names_used() {
+        let jsonld = serde_json::json!({
+            "@graph": [
+                {
+                    "@id": "./",
+                    "@type": "Dataset",
+                    "name": "Flat crate",
+                    "author": [{ "@id": "#alice" }, { "@id": "https://orcid.org/0000-0002-1825-0097" }],
+                    "creator": { "@id": "#unnamed" },
+                    "publisher": { "@id": "https://ror.org/033eqas34" },
+                    "license": [{ "@id": "#terms" }, { "@id": "https://spdx.org/licenses/CC0-1.0" }],
+                    "identifier": { "@id": "https://doi.org/10.1234/five" }
+                },
+                { "@id": "#alice", "@type": "Person", "name": "Alice" },
+                { "@id": "https://orcid.org/0000-0002-1825-0097", "name": ["Bob", "Robert"] },
+                { "@id": "#unnamed", "@type": "Person", "name": { "@id": "#unnamed" } },
+                { "@id": "https://ror.org/033eqas34", "name": "University" },
+                { "@id": "#terms", "name": "Data use terms" },
+                { "@id": "https://spdx.org/licenses/CC0-1.0", "name": "CC0 1.0" },
+                { "@id": "https://doi.org/10.1234/five", "name": "DOI" }
+            ]
+        })
+        .to_string();
+
+        let pairs = jsonld_to_dc(&jsonld, "urn:fallback");
+        let of = |wanted: &str| -> Vec<&str> {
+            let named = pairs.iter().filter(|(element, _)| element == wanted);
+            named.map(|(_, value)| value.as_str()).collect()
+        };
+        assert_eq!(of("creator"), ["Alice", "Bob", "#unnamed"]);
+        assert_eq!(of("publisher"), ["University"]);
+        // Web addresses of licenses and identifiers stay, they say more than a name.
+        assert_eq!(
+            of("rights"),
+            ["Data use terms", "https://spdx.org/licenses/CC0-1.0"]
+        );
+        assert_eq!(of("identifier"), ["https://doi.org/10.1234/five"]);
     }
 
     // malformed JSON-LD still yields a title
