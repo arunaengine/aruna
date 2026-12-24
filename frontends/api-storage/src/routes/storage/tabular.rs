@@ -298,6 +298,7 @@ created.
 - The data file is stored create-only in the table; the pointer moves by compare-and-swap and a
   commit that lost to another writer is built again, up to five times.
 - A file with only a header creates an empty table; an append needs at least one row.
+- When the rows cannot be appended to a new table, the table is dropped again.
 
 **Limits**
 - The file holds at most 32 MiB; larger files are uploaded to a bucket and ingested by a job."#,

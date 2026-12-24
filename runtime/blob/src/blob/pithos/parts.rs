@@ -352,7 +352,7 @@ impl BlobHandler {
     }
 
     /// Reserves a transfer slot, then the working set of a composition over at most `content`
-    /// bytes, clipped to the node budget, before the completion loads any piece record. The
+    /// bytes, clipped to the node budget, before the completion keeps any piece record. The
     /// composition reuses that slot, so it never waits for one while it holds memory.
     pub async fn reserve_compose(&self, content: u64) -> BlobEvent {
         let slot = match Arc::clone(&self.transfer_slots).acquire_owned().await {

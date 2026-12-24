@@ -67,7 +67,8 @@ use hyper::{HeaderMap, Method, Uri, body::Bytes};
 use s3s::S3ErrorCode;
 use s3s::dto::{
     ChecksumType, DeleteMarkerReplication, DeleteMarkerReplicationStatus, Destination,
-    ReplicationConfiguration, ReplicationRule, ReplicationRuleStatus,
+    ReplicationConfiguration, ReplicationRule, ReplicationRuleAndOperator, ReplicationRuleFilter,
+    ReplicationRuleStatus, Tag,
 };
 use s3s::dto::{EncodingType, MetadataDirective};
 use std::collections::HashMap;
@@ -133,6 +134,19 @@ fn tracks_content_type() {
         fields.metadata,
         Some(HashMap::from([("user".to_string(), "value".to_string())]))
     );
+    // A type set on a reference wins over the one its source names.
+    let source = SourceMetadata {
+        content_type: Some("text/plain".to_string()),
+        ..source_metadata(1, "etag")
+    };
+    let typed = |stored| {
+        (service.build_response_fields(None, None, stored, Some(&source), None, None)).content_type
+    };
+    assert_eq!(
+        typed(Some(&metadata)).as_deref(),
+        Some("application/vnd.eln+zip")
+    );
+    assert_eq!(typed(None).as_deref(), Some("text/plain"));
 }
 
 #[test]
@@ -388,6 +402,55 @@ fn rejects_prefix_target() {
             .parse_replication_targets("source-bucket", &replication_config(target.to_string()),)
             .is_err()
     );
+}
+
+#[test]
+fn rejects_filtered_rule() {
+    // A rule always replicates its whole bucket, so one that names a part of it is refused.
+    let realm_id = RealmId([86u8; 32]);
+    let source_node = iroh::SecretKey::from_bytes(&[87u8; 32]).public();
+    let target_node = iroh::SecretKey::from_bytes(&[88u8; 32]).public();
+    let (_storage_dir, service) = parser_service(realm_id, source_node);
+    let target = ArunaArn::s3_bucket(realm_id, target_node, "target-bucket").unwrap();
+    let parse = |prefix: Option<&str>, filter: Option<ReplicationRuleFilter>| {
+        let mut configuration = replication_config(target.to_string());
+        configuration.rules[0].prefix = prefix.map(str::to_string);
+        configuration.rules[0].filter = filter;
+        service.parse_replication_targets("source-bucket", &configuration)
+    };
+    let prefixed = |prefix: &str| ReplicationRuleFilter {
+        prefix: Some(prefix.to_string()),
+        ..Default::default()
+    };
+    let tagged = ReplicationRuleFilter {
+        tag: Some(Tag {
+            key: Some("kind".to_string()),
+            value: Some("log".to_string()),
+        }),
+        ..Default::default()
+    };
+    let both = ReplicationRuleFilter {
+        and: Some(ReplicationRuleAndOperator {
+            prefix: Some("logs/".to_string()),
+            tags: None,
+        }),
+        ..Default::default()
+    };
+    for (name, prefix, filter) in [
+        ("rule prefix", Some("logs/"), None),
+        ("filter prefix", None, Some(prefixed("logs/"))),
+        ("filter tag", None, Some(tagged)),
+        ("filter and", None, Some(both)),
+    ] {
+        match parse(prefix, filter) {
+            Ok(_) => panic!("{name}: the whole bucket would be replicated"),
+            Err(error) => assert_eq!(*error.code(), S3ErrorCode::InvalidArgument, "{name}"),
+        }
+    }
+    // Clients name the whole bucket by an empty prefix or filter.
+    assert!(parse(Some(""), None).is_ok());
+    assert!(parse(None, Some(prefixed(""))).is_ok());
+    assert!(parse(None, Some(Default::default())).is_ok());
 }
 
 #[test]

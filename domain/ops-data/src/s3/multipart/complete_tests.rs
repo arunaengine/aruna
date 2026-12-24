@@ -20,7 +20,7 @@ use aruna_core::structs::storage::blob::{
     ArchiveKey, BlobLocationKey, BlobVersion, CopyOwner, VersionKey,
 };
 use aruna_core::structs::storage::multipart::{
-    BackendUpload, COMPLETION_LEASE_MS, MultipartChecksumHint,
+    BackendUpload, COMPLETION_LEASE_MS, MAX_PART_SIZE, MultipartChecksumHint,
 };
 use aruna_core::structs::storage::replication_queue::LiveObligationRecord;
 
@@ -1298,27 +1298,41 @@ fn test_share() -> WorkingShare {
 
 #[test]
 fn sealed_reserves_first() {
-    // The composition's share is reserved before any piece record loads, and composition
-    // receives that same share; a saturated budget therefore stops the completion early.
+    // The composition's share is reserved for the size of the listed parts before any piece
+    // record is kept, and composition receives that same share.
     let (mut operation, _) = sealed_operation(&[b"first"]);
     let record = operation.upload_record.clone().unwrap();
     operation.compose_share = None;
-    operation.input.completed_parts = vec![CompleteMultipartPart {
-        part_number: 1,
-        etag: None,
-        expected_checksums: Vec::new(),
-    }];
+    operation.input.completed_parts = (1..=400)
+        .map(|part_number| CompleteMultipartPart {
+            part_number,
+            etag: None,
+            expected_checksums: Vec::new(),
+        })
+        .collect();
+    let parts = (1..=401).map(|number| part_record(number, 8 << 20));
+    let mut rows = part_values(operation.input.upload_id, parts.collect());
     operation.state = CompleteUploadState::MarkUpload;
-    let turn = operation.next(marked_answer(Ok((
+    let mut turn = operation.next(marked_answer(Ok((
         record,
         MultipartChecksumType::FullObject,
     ))));
+    while matches!(turn, Ok(Next::Call(IoCall::Page { .. }))) {
+        let rest = rows.split_off(PART_PAGE.min(rows.len()));
+        let page = std::mem::replace(&mut rows, rest);
+        let next = page.last().map(|(key, _)| key.clone());
+        turn = operation.next(IoResult::Page {
+            next: next.filter(|_| !rows.is_empty()),
+            rows: page,
+        });
+    }
     assert_eq!(
         asked(&turn),
         &Effect::blob(BlobEffect::ReserveCompose {
-            content: MAX_PART_SIZE
+            content: 400 * (8 << 20)
         })
     );
+    assert!(operation.selected_parts.is_empty() && operation.upload_parts.is_empty());
     let share = test_share();
     let reserved = BlobEvent::ComposeReserved {
         share: share.clone(),

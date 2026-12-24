@@ -9,6 +9,7 @@ use crate::jobs::repository::test_support::{
 use crate::jobs::store::mutation::{Rows, run_in_memory};
 use aruna_core::events::StorageEvent;
 use aruna_core::repository::link::{LinkFailure, LinkPush, link_change_entry};
+use aruna_core::structs::execution::job::local::JobError;
 
 fn entry(due_at_ms: u64) -> LinkQueueEntry {
     LinkQueueEntry {
@@ -252,6 +253,52 @@ fn running_push_waits() {
     assert_eq!(
         operation.next(answer),
         Ok(Next::Done(Some(NOW_MS + ACTIVE_RETRY_MS)))
+    );
+}
+
+/// A push job that spent its attempts while the repository was away.
+fn exhausted_job() -> JobRecord {
+    let mut record = queued_job(job_id(4));
+    record.state = JobState::Indeterminate;
+    record.locally_exhausted = true;
+    record.last_error = Some(JobError::retryable("repository answered 503"));
+    record
+}
+
+// A push job that gave up frees its link, which shows the job's last error.
+#[test]
+fn exhausted_push_settles() {
+    let mut running = link();
+    running.active_job = Some(job_id(4));
+    let mut operation = checked_holder(&running);
+    operation.next(child::<(), LinkError>(Ok(()))).unwrap();
+    let record = child::<_, aruna_core::calls::IoError>(Ok(Some(exhausted_job())));
+    assert_eq!(
+        operation.next(record),
+        Ok(Next::Call(IoCall::child(SettleStaleOperation::new(
+            local_scope(),
+            running,
+            job_id(4),
+            Some(exhausted_job()),
+            queued(1)
+        ))))
+    );
+    let mut settle = stale(Some(exhausted_job()));
+    settle.first().unwrap();
+    let change = LinkChange::Finish {
+        job_id: job_id(4),
+        outcome: Box::new(PushOutcome::Failed(LinkFailure::Other(
+            "repository answered 503".into(),
+        ))),
+        requeue: false,
+    };
+    assert_eq!(
+        settle.next(IoResult::Values(vec![None])),
+        Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
+            local_scope(),
+            link(),
+            change
+        ))))
     );
 }
 

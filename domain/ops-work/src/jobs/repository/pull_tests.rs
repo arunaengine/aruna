@@ -7,7 +7,8 @@ use crate::jobs::repository::test_support::{
     NOW_MS, child, job_id, link, link_bytes, local_scope, owner_node,
 };
 use aruna_core::repository::ImportOptions;
-use aruna_core::structs::execution::job::input::{ImportRoCrateTarget, RoCrateLimits};
+use aruna_core::structs::execution::job::input::{ImportRoCrateTarget, JobPayload, RoCrateLimits};
+use aruna_core::structs::execution::job::local::JobError;
 
 fn pull_state(latest: Option<&str>, auto_update: bool) -> LinkPull {
     LinkPull {
@@ -105,6 +106,42 @@ fn missing_pull_fails() {
     );
     let done = child::<Option<RepositoryLink>, LinkError>(Ok(None));
     assert_eq!(operation.next(done), Ok(Next::Done(None)));
+}
+
+// A pull job that gave up frees its link, which shows the job's last error.
+#[test]
+fn exhausted_pull_fails() {
+    let mut stored = pull_link(None, false);
+    stored.active_job = Some(job_id(3));
+    let mut operation = due(stored.clone());
+    operation.first().unwrap();
+    let mut record = JobRecord::new(
+        job_id(3),
+        JobPayload::ImportRoCrate(import_spec(None)),
+        stored.created_by,
+        stored.owner_node,
+        NOW_MS,
+        NOW_MS,
+        None,
+    );
+    record.state = JobState::Indeterminate;
+    record.locally_exhausted = true;
+    record.last_error = Some(JobError::retryable("repository answered 503"));
+    let change = LinkChange::Finish {
+        job_id: job_id(3),
+        outcome: Box::new(PushOutcome::Failed(LinkFailure::Other(
+            "repository answered 503".into(),
+        ))),
+        requeue: false,
+    };
+    assert_eq!(
+        operation.next(child::<_, aruna_core::calls::IoError>(Ok(Some(record)))),
+        Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
+            local_scope(),
+            stored,
+            change
+        ))))
+    );
 }
 
 #[test]

@@ -263,6 +263,12 @@ impl ArunaS3Service {
                     outcome.key,
                     outcome.requested_version_id,
                 )),
+                Err(DeleteObjectError::PreconditionFailed) => errors.push(S3DeleteError {
+                    code: Some("PreconditionFailed".to_string()),
+                    key: Some(outcome.key),
+                    version_id: outcome.requested_version_id.map(|id| id.to_string()),
+                    message: Some("The ETag named for the object did not match.".to_string()),
+                }),
                 Err(err) => {
                     warn!(error = %err, key = %outcome.key, "DeleteObjects entry failed");
                     errors.push(internal_delete_error(
@@ -336,9 +342,8 @@ impl ArunaS3Service {
                 .map(|info| info.size as i64)
                 .or_else(|| location.map(|location| location.blob_size as i64))
                 .or_else(|| source_metadata.map(|metadata| metadata.content_length as i64)),
-            content_type: source_metadata
-                .and_then(|metadata| metadata.content_type.clone())
-                .or(content_type),
+            content_type: content_type
+                .or_else(|| source_metadata.and_then(|metadata| metadata.content_type.clone())),
             // Read information carries the backing read's exact ETag. A reference
             // source without one keeps the derived ETag its listing shows.
             e_tag: if let Some(info) = info {

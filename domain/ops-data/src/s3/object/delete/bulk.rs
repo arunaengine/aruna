@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::s3::object::delete::{
-    DeleteObjectError, DeleteObjectInput, DeleteObjectOperation, DeleteObjectResult,
+    DeleteIfMatch, DeleteObjectError, DeleteObjectInput, DeleteObjectOperation, DeleteObjectResult,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
@@ -20,6 +20,8 @@ use ulid::Ulid;
 pub struct BulkDeleteEntry {
     pub key: String,
     pub version_id: Option<Ulid>,
+    /// Deletes the entry only while its ETag satisfies this.
+    pub if_match: Option<DeleteIfMatch>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -93,6 +95,7 @@ impl BulkDeleteOperation {
         };
         let restrictions = input.restrictions.clone();
         let table = input.table;
+        let if_match = entry.if_match.clone();
         let guards = (entry.version_id.is_some()).then(|| input.guards.clone());
         let guards = guards.filter(|guards| !guards.is_empty());
         // A lost commit conflict deletes again after a backoff; nothing moves before the commit.
@@ -101,6 +104,9 @@ impl BulkDeleteOperation {
                 DeleteObjectOperation::new(delete.clone()).with_restrictions(restrictions.clone());
             if let Some(table) = table {
                 operation = operation.with_table(table);
+            }
+            if let Some(etag) = &if_match {
+                operation = operation.with_if_match(etag.clone());
             }
             match guards.clone() {
                 Some(guards) => operation.with_fence(guards, Vec::new()),
@@ -219,10 +225,12 @@ mod test {
             BulkDeleteEntry {
                 key: "first".to_string(),
                 version_id: Some(version),
+                if_match: None,
             },
             BulkDeleteEntry {
                 key: "second".to_string(),
                 version_id: None,
+                if_match: None,
             },
         ]));
         let missing = || {
@@ -254,6 +262,7 @@ mod test {
         let entry = |key: &str| BulkDeleteEntry {
             key: key.to_string(),
             version_id: Some(Ulid::from_bytes([4; 16])),
+            if_match: None,
         };
         let entries = vec![entry("gone"), entry("raced"), entry("never")];
         let mut operation = BulkDeleteOperation::new(batch(entries)).stop_on_failure();
@@ -298,14 +307,17 @@ mod test {
                     BulkDeleteEntry {
                         key: "present.txt".to_string(),
                         version_id: None,
+                        if_match: None,
                     },
                     BulkDeleteEntry {
                         key: "absent.txt".to_string(),
                         version_id: None,
+                        if_match: None,
                     },
                     BulkDeleteEntry {
                         key: "present.txt".to_string(),
                         version_id: Some(missing_version),
+                        if_match: None,
                     },
                 ],
                 group_id,
@@ -356,10 +368,12 @@ mod test {
                     BulkDeleteEntry {
                         key: "keep.txt".to_string(),
                         version_id: Some(Ulid::generate()),
+                        if_match: None,
                     },
                     BulkDeleteEntry {
                         key: "keep.txt".to_string(),
                         version_id: None,
+                        if_match: None,
                     },
                 ],
                 group_id,

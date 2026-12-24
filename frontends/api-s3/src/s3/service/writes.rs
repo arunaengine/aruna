@@ -809,9 +809,15 @@ pub(super) async fn delete_objects(
             continue;
         }
 
+        // The XML body gives `*` as a strong tag; it asks only for a live object.
+        let if_match = object.e_tag.map(|etag| match etag {
+            ETag::Strong(value) if value == "*" => DeleteIfMatch::Any,
+            etag => delete_if_match(&ETagCondition::ETag(etag)),
+        });
         entries.push(BulkDeleteEntry {
             key: object.key,
             version_id,
+            if_match,
         });
     }
     let place = (bucket.as_str(), bucket_info.as_ref());

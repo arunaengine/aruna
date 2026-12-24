@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 
 use super::namespaces::create_marker;
 use super::tables::{
-    TableRead, catalog_error, commit_error, create_at, metadata, move_pointer, no_namespace,
-    pointer, table_path,
+    TableRead, catalog_error, commit_error, create_at, drop_at, metadata, move_pointer,
+    no_namespace, pointer, table_path,
 };
 use super::{IcebergError, Warehouse, internal};
 use crate::error::ServerError;
@@ -152,18 +152,19 @@ pub(crate) async fn import(
         return Err(IcebergError::bad(message).into());
     }
     let created_namespace = !has_namespace && namespace_made(&warehouse, namespace).await?;
-    let (table_pointer, created_table) = match current {
-        Some((_, pointer)) => (pointer, false),
+    let (table_pointer, created) = match current {
+        Some((_, pointer)) => (pointer, None),
         None => {
             let schema: Value = serde_json::from_str(&schema_json).map_err(internal)?;
             let request = json!({ "name": table, "schema": schema });
-            let (created, _) = create_at(&warehouse, token, (namespace, table), &request).await?;
-            (created, true)
+            let ((head, created), _) =
+                create_at(&warehouse, token, (namespace, table), &request).await?;
+            (created, Some(head))
         }
     };
     let mut imported = Imported {
         created_namespace,
-        created_table,
+        created_table: created.is_some(),
         snapshot_id: None,
         row_count,
         bytes: 0,
@@ -177,15 +178,27 @@ pub(crate) async fn import(
     let root = table_root(namespace, table, &table_pointer.table_uuid);
     let key = format!("{root}data/00000-{}.parquet", uuid::Uuid::new_v4());
     imported.bytes = parquet_bytes.len() as u64;
-    warehouse
-        .store_file(&key, parquet_bytes, PARQUET_MEDIA)
-        .await?;
     let file = CommitFile {
         location: warehouse.location(&key),
         bytes: imported.bytes,
     };
     let names = (namespace, table, table_pointer.table_uuid.as_str());
-    let (snapshot_id, location) = append(&warehouse, token, names, file).await?;
+    let appended = async {
+        let stored = warehouse.store_file(&key, parquet_bytes, PARQUET_MEDIA);
+        stored.await?;
+        append(&warehouse, token, names, file).await
+    };
+    let (snapshot_id, location) = match appended.await {
+        Ok(appended) => appended,
+        Err(error) => {
+            // Dropped again, so the same import works later. A pointer that moved names rows, of
+            // this import or another writer, and stays; the import answers why it failed.
+            if let Some(head) = created {
+                let _ = drop_at(&warehouse, (namespace, table), (head, &table_pointer)).await;
+            }
+            return Err(error.into());
+        }
+    };
     imported.snapshot_id = Some(snapshot_id);
     imported.metadata_location = location;
     Ok(imported)

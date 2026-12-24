@@ -1376,7 +1376,7 @@ fn test_cors_config() -> CorsConfig {
     CorsConfig::new(vec![TEST_CORS_ORIGIN.to_string()])
 }
 
-async fn spawn_rest_server(
+pub(crate) async fn spawn_rest_server(
     context: Arc<DriverContext>,
     realm_id: RealmId,
     node_id: iroh::PublicKey,

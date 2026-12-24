@@ -57,6 +57,25 @@ fn supervisor(
     (QuerySupervisor::new(config, registrar.clone()), registrar)
 }
 
+/// A supervisor with the slots, memory and deadlines `limits` gives a node.
+fn node_supervisor(
+    dir: &tempfile::TempDir,
+    body: &str,
+    limits: fn(PathBuf, String, PathBuf) -> SupervisorConfig,
+) -> QuerySupervisor {
+    let endpoint = "http://127.0.0.1:9".to_string();
+    let config = limits(script(dir, body), endpoint, dir.path().join("spill"));
+    QuerySupervisor::new(config, Arc::new(Counting::default()))
+}
+
+/// Starts one worker of each class at the same moment and answers the classes refused as busy.
+async fn refused(supervisor: &QuerySupervisor, classes: &[WorkClass]) -> Vec<WorkClass> {
+    let runs = (classes.iter()).map(|class| supervisor.run(*class, grant(), task()));
+    let answers = futures::future::join_all(runs).await;
+    let busy = (classes.iter().zip(answers)).filter(|(_, answer)| *answer == Err(QueryError::Busy));
+    busy.map(|(class, _)| *class).collect()
+}
+
 fn grant() -> QueryGrant {
     let realm = RealmId::from_bytes([1; 32]);
     QueryGrant {
@@ -120,7 +139,8 @@ async fn full_slots_refuse() {
     let dir = tempfile::tempdir().unwrap();
     let (supervisor, registrar) = supervisor(&dir, "exec /bin/sleep 30", 1);
     let limits = supervisor.config.classes[&WorkClass::Interactive].clone();
-    let _held = supervisor.admit(WorkClass::Interactive, &limits).unwrap();
+    let held = supervisor.admit(WorkClass::Interactive, &limits).await;
+    let _held = held.unwrap();
 
     let refused = supervisor
         .run(WorkClass::Interactive, grant(), task())
@@ -135,4 +155,77 @@ async fn full_slots_refuse() {
         1,
         "a refused task gets no credential"
     );
+}
+
+#[tokio::test]
+async fn third_commit_waits() {
+    // Every append is checked in this class, so several writers meet its slots at once.
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = node_supervisor(&dir, "exit 101", SupervisorConfig::server);
+
+    let busy = refused(&supervisor, &[WorkClass::Maintenance; 3]).await;
+
+    assert!(busy.is_empty(), "refused as busy: {busy:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn commit_wait_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = node_supervisor(&dir, "exit 101", SupervisorConfig::server);
+    let slots = supervisor.slots[&WorkClass::Maintenance].clone();
+    let _held = slots.try_acquire_many_owned(2).unwrap();
+    let started = tokio::time::Instant::now();
+
+    let answer = (supervisor.run(WorkClass::Maintenance, grant(), task())).await;
+
+    assert_eq!(answer, Err(QueryError::Busy));
+    // A SQL query may hold its memory this long, and a commit has to outwait it.
+    assert!(started.elapsed() > supervisor.config.classes[&WorkClass::Interactive].deadline);
+}
+
+#[tokio::test]
+async fn queries_delay_commits() {
+    use WorkClass::{Catalog, Interactive, Maintenance};
+    let dir = tempfile::tempdir().unwrap();
+    let server = node_supervisor(&dir, "exit 101", SupervisorConfig::server);
+    let desktop = node_supervisor(&dir, "exit 101", SupervisorConfig::desktop);
+    let queries = [Interactive, Interactive, Interactive, Catalog, Maintenance];
+
+    let on_server = refused(&server, &queries).await;
+    let on_desktop = refused(&desktop, &[Interactive, Catalog, Maintenance]).await;
+
+    assert_eq!((on_server, on_desktop), (vec![], vec![]));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn abandoned_worker_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pid");
+    let body = format!("echo $$ > {}; exec /bin/sleep 30", file.display());
+    let supervisor = node_supervisor(&dir, &body, SupervisorConfig::server);
+    let started = async {
+        loop {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            if let Some(pid) = text.strip_suffix('\n') {
+                break PathBuf::from("/proc").join(pid);
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+
+    // The caller goes away while its worker runs.
+    let process = tokio::select! {
+        answer = supervisor.run(WorkClass::Interactive, grant(), task()) => panic!("{answer:?}"),
+        process = started => process,
+    };
+
+    let ended = async {
+        while process.exists() {
+            tokio::task::yield_now().await;
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+    let state = std::fs::read_to_string(process.join("stat"));
+    assert!(ended.is_ok(), "the worker is still there: {state:?}");
 }

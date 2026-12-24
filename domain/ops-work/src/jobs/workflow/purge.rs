@@ -764,6 +764,7 @@ impl PurgeTurnOperation {
             .map(|item| BulkDeleteEntry {
                 key: item_key(item).to_string(),
                 version_id: Some(item_version(item)),
+                if_match: None,
             })
             .collect();
         let keys: BTreeSet<&str> = entries.iter().map(|entry| entry.key.as_str()).collect();

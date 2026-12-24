@@ -535,6 +535,7 @@ impl RollbackOperation {
             .map(|entry| BulkDeleteEntry {
                 key: entry.target_key.clone(),
                 version_id: Some(entry.version_id),
+                if_match: None,
             })
             .collect();
         self.step = RollbackStep::Delete;

@@ -5,6 +5,10 @@
 
 use crate::shared;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use aruna_core::query::{QueryError, QueryGrant, QueryOutput, QueryRunner, QueryTask, WorkClass};
 use aruna_core::user::id::UserId;
 use aruna_ops_data::transfer::table_sweep::SweepTablesOperation;
 use aruna_runner::driver::drive;
@@ -17,7 +21,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use shared::{
     S3Credentials, SeedNode, TestResult, create_bearer_token, create_group_http,
-    create_s3_credentials, run_step, s3_client, spawn_complete_seed,
+    create_s3_credentials, run_step, s3_client, spawn_complete_seed, spawn_rest_server,
 };
 use ulid::Ulid;
 
@@ -123,6 +127,70 @@ async fn table_bucket_scenario() -> TestResult<()> {
         Ok(())
     }
     .await;
+    seed.shutdown().await;
+    result
+}
+
+/// Hands tasks to the node's workers but answers the first append commit as busy.
+struct BusyOnce {
+    workers: Arc<dyn QueryRunner>,
+    refused: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl QueryRunner for BusyOnce {
+    async fn run(
+        &self,
+        class: WorkClass,
+        grant: QueryGrant,
+        task: QueryTask,
+    ) -> Result<QueryOutput, QueryError> {
+        let commit = matches!(task, QueryTask::FinishCommit { .. });
+        if commit && !self.refused.swap(true, Ordering::SeqCst) {
+            return Err(QueryError::Busy);
+        }
+        self.workers.run(class, grant, task).await
+    }
+}
+
+/// An import that could not append takes its new table back, so the same request works again.
+#[tokio::test]
+async fn failed_import_undone() -> TestResult<()> {
+    let mut seed = spawn_complete_seed().await?;
+    let mut context = seed.context.as_ref().clone();
+    context.query_handle = Some(Arc::new(BusyOnce {
+        workers: context.query_handle.ok_or("the node runs no workers")?,
+        refused: AtomicBool::new(false),
+    }));
+    let (realm_id, node_id) = (seed.realm_id, seed.net.node_id());
+    let capabilities = seed.capabilities.clone();
+    let server = spawn_rest_server(Arc::new(context), realm_id, node_id, capabilities);
+    let (base_url, _, server) = server.await?;
+    seed.base_url = base_url;
+    let result = async {
+        let tenant = tenant(&seed).await?;
+        let token = tenant.token.as_str();
+        let buckets = format!("/api/v1/data/groups/{}/table-buckets", tenant.group_id);
+        let body = json!({ "name": LAKE });
+        let (status, error) = call(&seed, token, (Method::POST, &buckets), Some(body)).await?;
+        assert_eq!(status, StatusCode::CREATED, "{error}");
+        let import = format!("/data/buckets/{LAKE}/tables/lab/plates/import");
+        let table = format!("{CATALOG}/namespaces/lab/tables/plates");
+        let options = [("options", json!({ "create_namespace": true }))];
+        let file = ("plates.csv", b"plate,reading\n1,0.5\n".to_vec());
+
+        let (status, error) = upload(&seed, token, &import, file.clone(), &options).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        let (status, left) = call(&seed, token, (Method::GET, &table), None).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{left}");
+
+        let (status, imported) = upload(&seed, token, &import, file, &options).await?;
+        assert_eq!(status, StatusCode::CREATED, "{imported}");
+        assert_eq!(imported["row_count"], 1);
+        Ok(())
+    }
+    .await;
+    server.abort();
     seed.shutdown().await;
     result
 }
@@ -468,6 +536,16 @@ async fn tables_are_created(seed: &SeedNode, tenant: &Tenant) -> TestResult<Stri
     .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(loaded["metadata-location"], created["metadata-location"]);
+    // Clients ask for a branch, a tag or a metadata table of a table this way, and only a
+    // missing table lets them go on.
+    let nested = format!("{CATALOG}/namespaces/sensors%1Freadings/tables/snapshots");
+    for unknown in [nested, format!("{path}/Readings")] {
+        let (status, error) = call(seed, &tenant.token, (Method::GET, &unknown), None).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}: {error}");
+        assert_eq!(error["error"]["type"], "NoSuchTableException");
+        let (status, _) = call(seed, &tenant.token, (Method::HEAD, &unknown), None).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    }
     Ok(location)
 }
 

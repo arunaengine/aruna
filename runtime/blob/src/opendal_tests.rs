@@ -896,8 +896,13 @@ impl ListingServer {
     }
 
     fn operator(&self) -> Operator {
+        self.rooted_operator("/")
+    }
+
+    fn rooted_operator(&self, root: &str) -> Operator {
         build_service::<services::S3>(
             s3_operator_config(HashMap::from([
+                ("root".to_string(), root.to_string()),
                 ("bucket".to_string(), "bucket".to_string()),
                 ("endpoint".to_string(), self.endpoint.clone()),
                 ("region".to_string(), "us-east-1".to_string()),
@@ -979,6 +984,10 @@ async fn all_pages(operator: &Operator, path: &str, mut request: ListRequest) ->
     loop {
         let (entries, cursor) = list_operator(operator, path, &request).await.unwrap();
         pages.push(entries.into_iter().map(|entry| entry.path).collect());
+        assert!(
+            cursor.is_none() || cursor != request.cursor,
+            "the listing made no progress at {cursor:?}"
+        );
         match cursor {
             Some(cursor) => request.cursor = Some(cursor),
             None => return pages,
@@ -1134,6 +1143,47 @@ async fn list_keeps_bounds() {
     ));
 }
 
+const ROOTED_KEYS: &[&str] = &["data/", "data/.a/1", "data/.b/1", "data/.h", "data/a/1"];
+
+// OpenDAL lists the marker object of the root as `/`, which names with a leading dot sort before.
+#[tokio::test]
+async fn root_marker_pages() {
+    let server = ListingServer::bind(ROOTED_KEYS).await;
+
+    let request = list_request(3, true, true);
+    let pages = all_pages(&server.rooted_operator("data"), "", request).await;
+
+    assert_eq!(pages, [vec![".a/1", ".b/1", ".h"], vec!["a/1"]]);
+}
+
+#[tokio::test]
+async fn root_marker_bounds() {
+    let server = ListingServer::bind(ROOTED_KEYS).await;
+    let operator = server.rooted_operator("data");
+    let below = ListRequest {
+        stop: Some(".b".to_string()),
+        ..list_request(10, true, true)
+    };
+
+    assert_eq!(all_pages(&operator, "", below).await, [vec![".a/1"]]);
+    // An import looks for its split points with pages of one key.
+    let (entries, _) = list_operator(&operator, "", &list_request(1, true, true))
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, ".a/1");
+}
+
+#[tokio::test]
+async fn root_marker_browse() {
+    let server = ListingServer::bind(ROOTED_KEYS).await;
+
+    let request = list_request(10, false, false);
+    let pages = all_pages(&server.rooted_operator("data"), "", request).await;
+
+    assert_eq!(pages, [vec![".a", ".b", ".h", "a"]]);
+}
+
 #[test]
 fn resolves_one_region() {
     // Both S3 clients take the configured region, else the region variables opendal reads.
@@ -1199,4 +1249,87 @@ async fn local_key_refused() {
         refused,
         Err(StagingSourceError::InvalidListing(_))
     ));
+}
+
+/// The access of a source that answers HEAD with `head` and every other request with `other`.
+async fn refusing_access(kind: SourceConnectorKind, head: u16, other: u16) -> ResolvedSourceAccess {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move |method: http::Method| async move {
+        let status = if method == http::Method::HEAD {
+            head
+        } else {
+            other
+        };
+        let status = http::StatusCode::from_u16(status).unwrap();
+        (status, [("etag", "\"v1\"")])
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut config = HashMap::from([("endpoint".to_string(), endpoint)]);
+    if kind == SourceConnectorKind::S3 {
+        for (key, value) in [
+            ("bucket", "reads"),
+            ("region", "eu-central-1"),
+            ("access_key_id", "AKIA"),
+            ("secret_access_key", "secret"),
+        ] {
+            config.insert(key.to_string(), value.to_string());
+        }
+    }
+    ResolvedSourceAccess::OpenDal {
+        kind,
+        config,
+        path: "docs/file.txt".to_string(),
+        version: None,
+    }
+}
+
+// A refused file is told apart from a failing server, whichever request the source refuses.
+#[tokio::test]
+async fn refused_files_denied() {
+    let guard = test_guard();
+    let mut found = Vec::new();
+    for kind in [SourceConnectorKind::Http, SourceConnectorKind::S3] {
+        let access = refusing_access(kind, 403, 403).await;
+        found.push(head_staging_source(&guard, &access).await.err());
+        let expected = recorded("\"v1\"");
+        let bound = read_staging_source(&guard, &access, None, Some(&expected)).await;
+        found.push(bound.err());
+        let access = refusing_access(kind, 200, 403).await;
+        let read = read_staging_source(&guard, &access, None, None).await;
+        found.push(read.err());
+    }
+    let denied = || Some(StagingSourceError::AccessDenied);
+    assert_eq!(found, std::array::from_fn::<_, 6, _>(|_| denied()));
+}
+
+// A file that is gone for the GET after its HEAD is missing, not a broken read.
+#[tokio::test]
+async fn vanished_file_missing() {
+    for kind in [SourceConnectorKind::Http, SourceConnectorKind::S3] {
+        let access = refusing_access(kind, 200, 404).await;
+        let read = read_staging_source(&test_guard(), &access, None, None).await;
+        assert_eq!(read.err(), Some(StagingSourceError::NotFound));
+    }
+}
+
+// The import skips a folder the account may not list and goes on with the next one.
+#[tokio::test]
+async fn refused_folder_denied() {
+    let access = refusing_access(SourceConnectorKind::Webdav, 401, 401).await;
+    let request = list_request(10, false, false);
+    let listed = list_staging_source(&test_guard(), &access, &request).await;
+    assert_eq!(listed.err(), Some(StagingSourceError::AccessDenied));
+}
+
+// The node's own egress guard refuses with the same kind, but it is no answer of the source.
+#[tokio::test]
+async fn blocked_target_named() {
+    let access = refusing_access(SourceConnectorKind::Http, 200, 200).await;
+    let guard = EgressGuard::new(EgressPolicy::strict()).unwrap();
+    let headed = head_staging_source(&guard, &access).await;
+    assert!(
+        matches!(headed, Err(StagingSourceError::EgressDenied(_))),
+        "{headed:?}"
+    );
 }

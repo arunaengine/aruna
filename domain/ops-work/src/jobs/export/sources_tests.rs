@@ -42,18 +42,6 @@ fn stops_become_failures() {
     assert_eq!(stop(false, false), None);
 }
 
-// A resumed export counts the hash aliases its candidates already use.
-#[test]
-fn state_seeds_aliases() {
-    let mut entity = plain_entity("a");
-    let mut candidate = stored_candidate();
-    candidate.report_source = ExportReportSource::Hash;
-    entity.candidates = vec![candidate];
-    let state = AliasState::of(&[entity]);
-    assert_eq!((state.paths.len(), state.keys.len()), (1, 1));
-    assert!(!state.over_limit());
-}
-
 // Only groups without a loaded policy are asked for.
 #[test]
 fn policies_load_once() {
@@ -64,13 +52,39 @@ fn policies_load_once() {
     assert!(state.candidate_groups(&[]).is_empty());
 }
 
-// An unknown hash starts at its path index.
+// An unknown hash starts at its path index and goes on after a full page.
 #[test]
 fn unknown_reads_paths() {
     let mut lookup = lookup(AliasState::default());
-    let call = IoCall::child(ResolvePathsOperation::new([1; 32]));
-    assert_eq!(lookup.first(), Ok(Next::Call(call)));
+    let page = |after| {
+        Ok(Next::Call(IoCall::Page {
+            space: PATHS_INDEX_KEYSPACE,
+            prefix: HashIndex::hash_prefix(&[1; 32]).unwrap().into(),
+            after,
+            limit: MAX_HASH_ALIASES,
+        }))
+    };
+    assert_eq!(lookup.first(), page(None));
+    let next = Some(Key::from(vec![1]));
+    let rows = Vec::new();
+    assert_eq!(
+        lookup.next(IoResult::Page {
+            rows,
+            next: next.clone()
+        }),
+        page(next)
+    );
     assert_eq!(lookup.step, HashStep::Paths);
+}
+
+// Enough copies end the lookup, also when the content has more places.
+#[test]
+fn enough_copies_stop() {
+    let mut lookup = lookup(AliasState::default());
+    lookup.resolved = vec![stored_candidate(); MAX_LOCAL_CANDIDATES];
+    lookup.after = Some(Key::from(vec![1]));
+    lookup.next_alias().unwrap();
+    assert_eq!(lookup.step, HashStep::Holders);
 }
 
 // A known hash reuses its aliases and then asks for holders.

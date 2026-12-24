@@ -6,6 +6,7 @@ use crate::egress::EgressGuard;
 use crate::folder_sync::FolderSync;
 use crate::local_fs::LocalFsBuilder;
 use crate::walk::{Child, Step, Walk, walk_after, walk_page};
+use aruna_core::egress::EgressError;
 use aruna_core::errors::{BlobError, StagingSourceError};
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::source_access::{
@@ -278,6 +279,15 @@ pub(crate) async fn read_staging_source(
         true => read_metadata(stream.metadata().await.ok(), metadata),
         false => metadata,
     };
+    // A file the HEAD shows may still refuse its GET, such as an archived one, or be gone.
+    let first = stream.next().await;
+    if let Some(Err(error)) = &first
+        && let Some(error) = provider_error(error)
+        && let opendal::ErrorKind::PermissionDenied | opendal::ErrorKind::NotFound = error.kind()
+    {
+        return Err(bound_read_error(error));
+    }
+    let stream = futures::stream::iter(first).chain(stream);
 
     Ok((metadata, BackendStream::new(stream)))
 }
@@ -333,23 +343,24 @@ async fn read_bound(
     .map_err(|error| bound_read_error(&error))?;
     // The first chunk carries the provider's answer to the condition.
     let mut stream = Box::pin(stream);
-    let first = stream.try_next().await.map_err(|error| {
-        match error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<opendal::Error>())
-        {
-            Some(inner) => bound_read_error(inner),
-            None => StagingSourceError::ReadError(error.to_string()),
-        }
+    let first = (stream.try_next().await).map_err(|error| match provider_error(&error) {
+        Some(inner) => bound_read_error(inner),
+        None => StagingSourceError::ReadError(error.to_string()),
     })?;
     let stream = futures::stream::iter(first.map(Ok)).chain(stream);
     Ok((expected.clone(), BackendStream::new(stream)))
+}
+
+/// The provider's answer behind an error of a read stream.
+fn provider_error(error: &std::io::Error) -> Option<&opendal::Error> {
+    error.get_ref()?.downcast_ref()
 }
 
 fn bound_read_error(error: &opendal::Error) -> StagingSourceError {
     match error.kind() {
         opendal::ErrorKind::ConditionNotMatch => StagingSourceError::ConditionFailed,
         opendal::ErrorKind::NotFound => StagingSourceError::NotFound,
+        opendal::ErrorKind::PermissionDenied => refusal(error),
         _ => StagingSourceError::ReadError(error.to_string()),
     }
 }
@@ -464,6 +475,10 @@ async fn list_operator(
             let Some(entry) = lister.try_next().await.map_err(list_error)? else {
                 return Ok((entries, None));
             };
+            // The root's own marker object comes as `/`, which is no key and out of key order.
+            if entry.path() == "/" {
+                continue;
+            }
             consumed += 1;
             let entry_path = entry.path();
             if request
@@ -600,9 +615,9 @@ async fn list_walking(
                     true => String::new(),
                     false => format!("{directory}/"),
                 };
-                let mut lister = operator.lister(&listed).await.map_err(list_error)?;
+                let mut lister = operator.lister(&listed).await.map_err(folder_error)?;
                 let mut children = Vec::new();
-                while let Some(entry) = lister.try_next().await.map_err(list_error)? {
+                while let Some(entry) = lister.try_next().await.map_err(folder_error)? {
                     examined += 1;
                     if examined > max_examined {
                         return Err(StagingSourceError::InvalidListing(format!(
@@ -671,6 +686,15 @@ fn source_entry(
 
 fn list_error(error: opendal::Error) -> StagingSourceError {
     StagingSourceError::ListError(error.to_string())
+}
+
+/// A walked folder may be refused alone. A keyed listing covers the whole prefix, so a refusal
+/// there stays an error to retry instead of ending the import as done.
+fn folder_error(error: opendal::Error) -> StagingSourceError {
+    match error.kind() {
+        opendal::ErrorKind::PermissionDenied => refusal(&error),
+        _ => list_error(error),
+    }
 }
 
 /// Builds the guarded opendal operator for one resolved staging source.
@@ -811,14 +835,20 @@ fn staging_creation_error(error: String) -> StagingSourceError {
 }
 
 fn map_source_error(error: opendal::Error, stat: bool) -> StagingSourceError {
-    if error.kind() == opendal::ErrorKind::NotFound {
-        return StagingSourceError::NotFound;
+    match error.kind() {
+        opendal::ErrorKind::NotFound => StagingSourceError::NotFound,
+        opendal::ErrorKind::PermissionDenied => refusal(&error),
+        _ if stat => StagingSourceError::StatError(error.to_string()),
+        _ => StagingSourceError::ReadError(error.to_string()),
     }
+}
 
-    if stat {
-        StagingSourceError::StatError(error.to_string())
-    } else {
-        StagingSourceError::ReadError(error.to_string())
+/// A refused request: by the source itself, or by this node's egress guard before it was sent.
+fn refusal(error: &opendal::Error) -> StagingSourceError {
+    let cause = std::error::Error::source(error);
+    match cause.and_then(|cause| cause.downcast_ref::<EgressError>()) {
+        Some(blocked) => blocked.clone().into(),
+        None => StagingSourceError::AccessDenied,
     }
 }
 

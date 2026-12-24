@@ -12,6 +12,7 @@ use s3s::{S3, S3Request};
 use aruna_ops_data::s3::object::delete::bulk::BulkDeleteEntry;
 
 use super::reads::STALE_HEADER;
+use crate::s3::server::body::DeleteObjectsBody;
 use crate::tests::members::{BUCKET, Members, members};
 
 /// The distribution record a member holds for `binding`.
@@ -136,6 +137,32 @@ async fn head_through_holder() {
     assert_eq!(output.version_id.as_deref(), Some(version.as_str()));
 }
 
+// The AWS command line asks for the tags of a file before it copies it in parts: a version a
+// HEAD describes has none, here and through the member that holds it.
+#[tokio::test]
+async fn empty_tag_set() {
+    let members = members(3, &["h", "p"], 0).await;
+    let version = put(&members, 1, "q/far", b"held").await;
+    for on in [2, 0] {
+        let node = &members.nodes[on];
+        let tags = async |key: &str| {
+            let input = s3s::dto::GetObjectTaggingInput {
+                bucket: BUCKET.to_string(),
+                key: key.to_string(),
+                ..Default::default()
+            };
+            let get = request(input, Method::GET, members.user_on(on), node.bucket().await);
+            let answer = node.service.get_object_tagging(at(get, key, "tagging"));
+            answer.await.map(|response| response.output)
+        };
+        let output = tags("q/far").await.unwrap();
+        assert!(output.tag_set.is_empty());
+        assert_eq!(output.version_id.as_deref(), Some(version.as_str()));
+        let missing = tags("q/none").await.unwrap_err();
+        assert_eq!(missing.status_code(), Some(http::StatusCode::NOT_FOUND));
+    }
+}
+
 // A delete of a key another member coordinates sets its marker there, and a bulk delete
 // keeps local keys and exact versions here while each foreign key goes to its coordinator.
 #[tokio::test]
@@ -166,6 +193,7 @@ async fn deletes_reach_coordinators() {
     let entries = ["a/near", "k/two", "q/far", "k/pinned"].map(|key| BulkDeleteEntry {
         key: key.to_string(),
         version_id: (key == "k/pinned").then(ulid::Ulid::nil),
+        if_match: None,
     });
     let info = node.bucket().await;
     let target = (BUCKET, Some(&info));
@@ -187,6 +215,72 @@ async fn deletes_reach_coordinators() {
         let gone = get_error(&members, on, key).await;
         assert_eq!(*gone.code(), s3s::S3ErrorCode::NoSuchKey, "{key}");
     }
+}
+
+/// Bulk deletes `keys` through node 0 while each has `tag`: the keys deleted and the error codes.
+async fn delete_tagged(members: &Members, keys: &[&str], tag: &ETag) -> (Vec<String>, Vec<String>) {
+    use s3s::dto::{Delete, DeleteObjectsInput, ObjectIdentifier};
+    let node = &members.nodes[0];
+    let objects = keys.iter().map(|key| ObjectIdentifier {
+        key: key.to_string(),
+        e_tag: Some(tag.clone()),
+        ..Default::default()
+    });
+    let input = DeleteObjectsInput::builder()
+        .bucket(BUCKET.to_string())
+        .delete(Delete {
+            objects: objects.collect(),
+            quiet: None,
+        })
+        .build()
+        .unwrap();
+    let user = members.user_on(0);
+    let mut delete = request(input, Method::POST, user, node.bucket().await);
+    delete.extensions.insert(DeleteObjectsBody::default());
+    let empty = "1B2M2Y8AsgTpgAmY7PhCfg==";
+    delete.headers.insert("content-md5", empty.parse().unwrap());
+    let output = node.service.delete_objects(delete).await.unwrap().output;
+    let deleted = output.deleted.unwrap_or_default().into_iter();
+    let errors = output.errors.unwrap_or_default().into_iter();
+    (
+        deleted.filter_map(|entry| entry.key).collect(),
+        errors.filter_map(|error| error.code).collect(),
+    )
+}
+
+// A bulk delete takes a key only while the ETag named for it holds, for a key of this node and
+// for one another member coordinates.
+#[tokio::test]
+async fn bulk_checks_etag() {
+    let members = members(3, &["h", "p"], 0).await;
+    let keys = ["a/near", "k/far"];
+    let refused = ["PreconditionFailed"; 2];
+    for key in keys {
+        put(&members, 0, key, b"first").await;
+    }
+    let stale = read(&members, 0, keys[0]).await.1.e_tag.unwrap();
+    for key in keys {
+        put(&members, 0, key, b"second").await;
+    }
+    let (deleted, errors) = delete_tagged(&members, &keys, &stale).await;
+    assert!(deleted.is_empty(), "changed keys were deleted: {deleted:?}");
+    assert_eq!(errors, refused);
+    for key in keys {
+        assert_eq!(read(&members, 0, key).await.0, b"second", "{key}");
+    }
+
+    let current = read(&members, 0, keys[0]).await.1.e_tag.unwrap();
+    let mut deleted = delete_tagged(&members, &keys, &current).await.0;
+    deleted.sort();
+    assert_eq!(deleted, keys);
+
+    // `*` in the body asks only that the key has a live version.
+    let any = ETag::Strong("*".to_string());
+    assert_eq!(delete_tagged(&members, &keys, &any).await.1, refused);
+    for key in keys {
+        put(&members, 0, key, b"third").await;
+    }
+    assert_eq!(delete_tagged(&members, &keys, &any).await.0.len(), 2);
 }
 
 // An unreachable coordinator fails the write at once with the degraded-range hint, and a
@@ -221,6 +315,7 @@ async fn unreachable_coordinator_fails() {
     let entries = vec![BulkDeleteEntry {
         key: "k/lost".to_string(),
         version_id: None,
+        if_match: None,
     }];
     let info = node.bucket().await;
     let target = (BUCKET, Some(&info));
@@ -266,6 +361,7 @@ async fn put_if_absent() {
     let entries = vec![BulkDeleteEntry {
         key: "k/forwarded".to_string(),
         version_id: None,
+        if_match: None,
     }];
     let info = members.nodes[0].bucket().await;
     let target = (BUCKET, Some(&info));
@@ -839,7 +935,9 @@ async fn part_copy_paths() {
         copy.headers
             .insert("x-amz-copy-source", header.parse().unwrap());
         let output = node.service.upload_part_copy(copy).await.unwrap().output;
-        assert!(output.copy_part_result.is_some(), "{source}");
+        // The completion of an upload with a composite SHA256 has to name each part's checksum.
+        let part = output.copy_part_result.expect("a part result");
+        assert!(part.checksum_sha256.is_some(), "{source}");
     }
     assert_eq!(
         listed(&members, 0, key, &upload_id).await,
@@ -1660,6 +1758,15 @@ async fn copies_answer_stale() {
         let answer = node.service.head_object(head).await.unwrap();
         assert_eq!(answer.output.content_length, Some(3));
         assert_eq!(answer.headers.get(STALE_HEADER).unwrap(), stale.as_str());
+        let input = s3s::dto::GetObjectTaggingInput {
+            bucket: BUCKET.to_string(),
+            key: "k/1".to_string(),
+            ..Default::default()
+        };
+        let tags = request(input, Method::GET, members.user_on(on), node.bucket().await);
+        let answer = node.service.get_object_tagging(at(tags, "k/1", "tagging"));
+        let mark = answer.await.unwrap().headers.remove(STALE_HEADER);
+        assert_eq!(mark.expect("the tags are marked"), stale.as_str());
 
         let error = get_error(&members, on, "k/none").await;
         assert_eq!(*error.code(), s3s::S3ErrorCode::NoSuchKey);

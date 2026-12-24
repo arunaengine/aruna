@@ -12,11 +12,12 @@ use aruna_core::query::{
     ColumnStats, FileCompression, FileFormat, FileReport, InputFile, InputTable, QueryError,
     QueryOutput, QueryTask, ResultTarget, RowGroupInfo,
 };
-use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::ipc::convert::fb_to_schema;
 use datafusion::arrow::ipc::reader::{StreamReader, read_footer_length};
 use datafusion::arrow::ipc::root_as_footer;
 use datafusion::common::DataFusionError;
+use datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::FairSpillPool;
@@ -211,7 +212,13 @@ impl<'a> Worker<'a> {
             return crate::import::sheets_frame(&self.context, sheets);
         }
         let format = (first.format, first.compression, true);
-        read_files(&self.context, urls, format).await
+        read_files(
+            &self.context,
+            urls,
+            format,
+            (DEFAULT_SCHEMA_INFER_MAX_RECORD, &[], |names| names),
+        )
+        .await
     }
 
     async fn register(&self, table: &InputTable) -> Result<(), QueryError> {
@@ -340,12 +347,16 @@ impl<'a> Worker<'a> {
     }
 }
 
-/// The rows of the files at `urls`, all of one text or columnar format; a CSV or TSV file's
-/// first line names its columns when `has_header`. XLSX is read by `crate::xlsx`.
+/// The names a caller knows the columns of a file by, from those in its header.
+type Naming = fn(Vec<String>) -> Vec<String>;
+
+/// The rows of the files at `urls`, all of one format but XLSX. The first `sample` records of
+/// the first file give a text format its types; CSV and TSV columns in `text` stay text.
 pub(crate) async fn read_files(
     context: &SessionContext,
     urls: Vec<String>,
     (format, compression, has_header): (FileFormat, FileCompression, bool),
+    (sample, text, naming): (usize, &[String], Naming),
 ) -> Result<DataFrame, QueryError> {
     let compression = match compression {
         FileCompression::None => FileCompressionType::UNCOMPRESSED,
@@ -366,12 +377,17 @@ pub(crate) async fn read_files(
             let options = CsvReadOptions::new()
                 .delimiter(delimiter)
                 .has_header(has_header)
+                .schema_infer_max_records(sample)
                 .file_extension("");
             let options = options.file_compression_type(compression);
-            context.read_csv(urls, options).await
+            let found = context.read_csv(urls.clone(), options.clone()).await;
+            let schema = text_schema(found.map_err(failed)?.schema().as_arrow(), text, naming);
+            context.read_csv(urls, options.schema(&schema)).await
         }
         FileFormat::JsonLines => {
-            let options = JsonReadOptions::default().file_extension("");
+            let options = JsonReadOptions::default()
+                .schema_infer_max_records(sample)
+                .file_extension("");
             let options = options.file_compression_type(compression);
             context.read_json(urls, options).await
         }
@@ -390,6 +406,21 @@ pub(crate) async fn read_files(
         FileFormat::Xlsx => return Err(refused("an XLSX file is read as a workbook")),
     };
     frame.map_err(failed)
+}
+
+/// `found` with the `text` columns, named by `naming`, as text, and also every one without a value
+/// in the sample: the null type reads each row as empty, whatever it holds.
+fn text_schema(found: &Schema, text: &[String], naming: Naming) -> Schema {
+    let names = found.fields().iter().map(|field| field.name().clone());
+    let names = naming(names.collect());
+    let fields = found.fields().iter().zip(names).map(|(field, name)| {
+        let field = field.as_ref().clone();
+        match field.data_type().is_null() || text.contains(&name) {
+            true => field.with_data_type(DataType::Utf8),
+            false => field,
+        }
+    });
+    Schema::new(fields.collect::<Vec<_>>())
 }
 
 /// The schema of the Arrow IPC file or stream at `url`: DataFusion assumes eight bytes after

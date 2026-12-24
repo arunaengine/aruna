@@ -334,6 +334,33 @@ fn stop_leaves_page() {
     assert_eq!(checkpoint, page.checkpoint);
 }
 
+// An outage replays the page, but not once a file of it failed: that file can already be in a
+// linked folder, and a replay would add a second one.
+#[test]
+fn failed_file_stays() {
+    let outage = || child_answer(Err::<u64, _>(ItemFailure::System("reset".to_string())));
+    let mut page = snapshot(vec![file(true), file(true)]);
+    page.first().unwrap();
+    page.next(bucket_answer()).unwrap();
+    page.next(stops(false)).unwrap();
+    let retried = page.next(outage());
+    assert_eq!(retried, Err(PageFailure::Retry("reset".to_string())));
+
+    let mut page = snapshot(vec![file(true), file(true)]);
+    page.first().unwrap();
+    page.next(bucket_answer()).unwrap();
+    let refused = child_answer(Err::<u64, _>(ItemFailure::Stage("unconfirmed".to_string())));
+    for answer in [refused, outage()] {
+        page.next(stops(false)).unwrap();
+        page.next(answer).unwrap();
+        page.next(child_answer(Ok::<bool, ItemFailure>(false)))
+            .unwrap();
+        page.next(job_event(JobEvent::Reported)).unwrap();
+    }
+    assert_eq!(page.next.items_failed, 2);
+    assert_eq!(page.step, SnapshotStep::Commit);
+}
+
 // A copied file counts with its size, shows in the progress, and the page then commits.
 #[test]
 fn copied_file_counts() {

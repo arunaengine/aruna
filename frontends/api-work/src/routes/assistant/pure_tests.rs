@@ -10,15 +10,15 @@ use aruna_core::user::id::UserId;
 
 #[test]
 fn server_rejects_private() {
-    assert!(validate_url_mode("http://127.0.0.1:11434", false).is_err());
-    assert!(validate_url_mode("https://localhost", false).is_err());
-    assert!(validate_url_mode("https://service.local", false).is_err());
+    assert!(validate_url_mode("http://127.0.0.1:11434", Some(&EgressPolicy::strict())).is_err());
+    assert!(validate_url_mode("https://localhost", Some(&EgressPolicy::strict())).is_err());
+    assert!(validate_url_mode("https://service.local", Some(&EgressPolicy::strict())).is_err());
 }
 
 #[test]
 fn device_accepts_private() {
     assert_eq!(
-        validate_url_mode("http://127.0.0.1:11434", true).unwrap(),
+        validate_url_mode("http://127.0.0.1:11434", None).unwrap(),
         "http://127.0.0.1:11434"
     );
 }
@@ -126,13 +126,13 @@ fn kind_parsing() {
 
 #[test]
 fn url_rejects_credentials() {
-    assert!(validate_url_mode("http://user:pass@host", true).is_err());
-    assert!(validate_url_mode("http://host/?q=1", true).is_err());
-    assert!(validate_url_mode("http://host/#frag", true).is_err());
-    assert!(validate_url_mode("ftp://host", true).is_err());
+    assert!(validate_url_mode("http://user:pass@host", None).is_err());
+    assert!(validate_url_mode("http://host/?q=1", None).is_err());
+    assert!(validate_url_mode("http://host/#frag", None).is_err());
+    assert!(validate_url_mode("ftp://host", None).is_err());
     // A server node accepts a public https domain and trims the slash.
     assert_eq!(
-        validate_url_mode("https://api.example.com/", false).unwrap(),
+        validate_url_mode("https://api.example.com/", Some(&EgressPolicy::strict())).unwrap(),
         "https://api.example.com"
     );
 }

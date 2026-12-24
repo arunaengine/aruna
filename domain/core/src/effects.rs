@@ -455,7 +455,7 @@ pub enum BlobEffect {
         range: Option<Range<u64>>,
     },
     /// Reserves the working set of composing at most `content` bytes, before the piece records
-    /// are loaded. Answers `ComposeReserved`.
+    /// are kept. Answers `ComposeReserved`.
     ReserveCompose {
         content: u64,
     },

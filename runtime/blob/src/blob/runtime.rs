@@ -688,6 +688,7 @@ impl BlobHandler {
                 super::unlock::UNLOCKED_BUCKETS,
             ))),
             pithos_budget: Arc::new(Semaphore::new(super::pithos::budget_permits())),
+            pithos_reads: Arc::new(Semaphore::new(super::pithos::budget_permits() / 2)),
             spool_dir: spool_dir.map(Arc::new),
             spool_files: Arc::new(Semaphore::new(super::local_spool::SPOOL_FILES)),
             spool_budget: Arc::new(Semaphore::new(SPOOL_BUDGET_MIB)),

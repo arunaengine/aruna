@@ -252,7 +252,6 @@ impl ExportRunOperation {
 
     fn resumed(&mut self, stored: Option<ExportCheckpoint>) -> Turn {
         self.checkpoint = stored.unwrap_or_default();
-        self.aliases = AliasState::of(&self.checkpoint.entities);
         if self.checkpoint.entities.is_empty() {
             return self.turn();
         }
@@ -271,10 +270,6 @@ impl ExportRunOperation {
         }
         if stops.shutdown {
             return ended(JobRunOutcome::Interrupted);
-        }
-        if self.aliases.over_limit() {
-            let limit = ExportFailure::Retryable("export alias limit exceeded".to_string());
-            return self.fail(limit);
         }
         let pending = self.aliases.candidate_groups(&self.checkpoint.entities);
         if pending.is_empty() {

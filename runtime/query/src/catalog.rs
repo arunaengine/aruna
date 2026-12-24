@@ -11,7 +11,8 @@ use aruna_core::query::{IcebergInput, QueryError, QueryOutput};
 use datafusion::catalog::TableProvider;
 use iceberg::io::FileIOBuilder;
 use iceberg::spec::{
-    FormatVersion, Schema, SortOrder, TableMetadata, TableMetadataBuilder, UnboundPartitionSpec,
+    FormatVersion, Schema, SortOrder, TableMetadata, TableMetadataBuilder, TableProperties,
+    UnboundPartitionSpec,
 };
 use iceberg::table::Table;
 use iceberg::{MetadataLocation, TableCreation, TableRequirement, TableUpdate};
@@ -85,7 +86,12 @@ pub(crate) fn create_table(
     location: &str,
     table_uuid: &str,
 ) -> Result<QueryOutput, QueryError> {
-    let request: CreateRequest = serde_json::from_str(request).map_err(invalid)?;
+    let mut request: CreateRequest = serde_json::from_str(request).map_err(invalid)?;
+    // Clients name the version they want in this property; it is never stored as one.
+    let version = (request.properties).remove(TableProperties::PROPERTY_FORMAT_VERSION);
+    if version.is_some_and(|version| version != "2") {
+        return Err(invalid("tables are created in format version 2 only"));
+    }
     let uuid = Uuid::parse_str(table_uuid).map_err(invalid)?;
     let creation = TableCreation::builder()
         .name(request.name)
@@ -198,6 +204,7 @@ pub async fn table_files(
         false => chosen.into_iter().collect(),
     };
     let mut files = std::collections::BTreeSet::from([input.metadata_location.clone()]);
+    let mut seen = std::collections::HashSet::new();
     for snapshot in &snapshots {
         files.insert(snapshot.manifest_list().to_string());
         let list = table
@@ -206,6 +213,10 @@ pub async fn table_files(
             .await
             .map_err(read_error)?;
         for manifest in list.entries() {
+            // An append keeps the manifests before it, so later snapshots list the same ones.
+            if !seen.insert(manifest.manifest_path.clone()) {
+                continue;
+            }
             files.insert(manifest.manifest_path.clone());
             let read = table
                 .manifest_reader()
@@ -285,6 +296,32 @@ mod tests {
             "0198a5b2-7c1e-7000-8000-000000000001"
         );
         assert_eq!(metadata.location(), LOCATION);
+    }
+
+    #[test]
+    fn takes_format_version() {
+        let create = |version: &str| {
+            let request = serde_json::json!({
+                "name": "events",
+                "schema": { "type": "struct", "schema-id": 0, "fields": [
+                    { "id": 1, "name": "id", "required": true, "type": "long" }
+                ]},
+                "properties": { "format-version": version, "owner": "lab" }
+            });
+            let uuid = "0198a5b2-7c1e-7000-8000-000000000001";
+            create_table(&request.to_string(), LOCATION, uuid)
+        };
+        let QueryOutput::Metadata { json, .. } = create("2").unwrap() else {
+            panic!("expected table metadata");
+        };
+        let metadata: TableMetadata = serde_json::from_str(&json).unwrap();
+        assert_eq!(metadata.format_version(), FormatVersion::V2);
+        let stored = HashMap::from([("owner".to_string(), "lab".to_string())]);
+        assert_eq!(metadata.properties(), &stored);
+        assert!(matches!(
+            create("3"),
+            Err(QueryError::Refused(reason)) if reason.contains("format version 2")
+        ));
     }
 
     #[tokio::test]

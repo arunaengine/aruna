@@ -736,6 +736,13 @@ fn pins_transport_docs() {
                     | "/git/{repository}/{service}"
                     | "/shares/visit/uploads"
                     | "/data/vfs/smb/tunnel"
+                    | "/data/buckets/{bucket}/tables/import/preview"
+                    | "/data/buckets/{bucket}/tables/{namespace}/{table}/import"
+                    | "/data/buckets/{bucket}/tables/{namespace}/{table}/collect"
+                    | "/data/buckets/{bucket}/tables/{namespace}/{table}/releases"
+                    | "/data/buckets/{bucket}/tables/{namespace}/{table}/ingest"
+                    | "/data/buckets/{bucket}/tables/{namespace}/{table}/compact"
+                    | "/data/sql/jobs"
             ) {
                 assert!(responses["408"]["content"].is_null());
             } else {

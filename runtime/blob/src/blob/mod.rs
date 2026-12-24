@@ -113,6 +113,8 @@ pub struct BlobHandler {
     unlocks: Arc<StdMutex<unlock::UnlockRegistry>>,
     /// Pithos working set in MiB permits, shared by archive opens, encoders and compositions.
     pithos_budget: Arc<Semaphore>,
+    /// The half of that budget open reads may hold, so the write a copy waits for finds room.
+    pithos_reads: Arc<Semaphore>,
     /// Writable disk directory of unnamed spool files; without one, spools fail.
     spool_dir: Option<Arc<std::path::PathBuf>>,
     /// Open spool files, each held until its read stream ends.
