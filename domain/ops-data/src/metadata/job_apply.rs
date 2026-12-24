@@ -30,10 +30,10 @@ use aruna_core::errors::ConversionError;
 use aruna_core::git::{CaptureMark, GitNode};
 use aruna_core::keyspaces::{MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE};
 use aruna_core::metadata::{
-    ApplyRoCrateRequest, MaterializationState, MaterializationStatusRecord, MetadataCrateRequest,
-    MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
-    MetadataMaterializationRecord, MetadataRawRevision, MetadataRequestDurability,
-    ProfileValidationStatus, deterministic_materialization_actor,
+    ApplyRoCrateRequest, IriIndexRecord, MaterializationState, MaterializationStatusRecord,
+    MetadataCrateRequest, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
+    MetadataEventRecord, MetadataMaterializationRecord, MetadataRawRevision,
+    MetadataRequestDurability, ProfileValidationStatus, deterministic_materialization_actor,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
@@ -252,12 +252,11 @@ impl StagedJob {
         now_ms: u64,
     ) -> Option<StagedGraph> {
         let (event, record) = (&self.event, &self.event.record);
-        let links = project_links(&record.graph_iri, event.event_id, &references);
-        let (revision, state_write, validation_write) = match &self.raw {
+        let (revision, state_write, validation_write, newest) = match &self.raw {
             StagedRaw::Known {
                 revision,
                 state_write,
-            } => (revision.clone(), state_write.clone(), None),
+            } => (revision.clone(), state_write.clone(), None, event.event_id),
             StagedRaw::Merge(cache) => {
                 let render = render.clone()?;
                 let mut assess = ProfileAssessOperation::render(
@@ -281,9 +280,12 @@ impl StagedJob {
                 };
                 stamp_verdict(&mut status, event, &plan);
                 let validation = profile_validation_entry(&status).ok()?;
-                (plan.revision, plan.state_write, Some(validation))
+                let newest = plan.state.last_event_id;
+                (plan.revision, plan.state_write, Some(validation), newest)
             }
         };
+        let links = project_links(&record.graph_iri, newest, &references);
+        let references = project_iri_references(record.document_id, newest, references);
         // A Git snapshot takes the displayed revision, or else the graph as it is now.
         let displayed = (revision.as_ref()).filter(|_| self.captures);
         let displayed = displayed.map(|revision| CaptureMark {
@@ -346,7 +348,7 @@ pub(super) struct StagedGraph {
     state_write: Option<Row>,
     validation_write: Option<Row>,
     capture: Option<CaptureMark>,
-    references: Vec<(String, String, String)>,
+    references: Vec<IriIndexRecord>,
     pub(super) links: BTreeMap<DataLink, LinkPosting>,
     /// The posting keys of the graph before, whose rows the new ones replace.
     pub(super) old_links: Vec<Vec<u8>>,
@@ -363,8 +365,7 @@ impl StagedGraph {
         let (document_id, event_id) = (job.job.document_id, job.job.event_id);
         let links = link_rows(document_id, &self.links, self.old_links);
         let mut rows = links.map_err(MetadataIriError::from)?;
-        let references = project_iri_references(document_id, event_id, self.references);
-        let references = iri_rows(document_id, &references, self.old_references)?;
+        let references = iri_rows(document_id, &self.references, self.old_references)?;
         rows.writes.extend(references.writes);
         rows.deletes.extend(references.deletes);
         let status =
@@ -434,6 +435,8 @@ pub(super) struct MaterializedCreateEvent {
     pub(super) raw_revision: Option<MetadataRawRevision>,
     pub(super) raw_state_write: Option<(&'static str, ByteView, ByteView)>,
     pub(super) validation_write: Option<(&'static str, ByteView, ByteView)>,
+    /// The newest event the graph holds, which a late merge is not.
+    pub(super) newest: Ulid,
 }
 
 impl Operation for MaterializationJobOperation {
@@ -497,7 +500,8 @@ impl Operation for MaterializationJobOperation {
                         warn!(document_id = %document_id, %error, "Metadata checkpoint failed")
                     }
                 }
-                let document = (document_id, event.event_id, event.record.graph_iri.clone());
+                let graph_iri = event.record.graph_iri.clone();
+                let document = (document_id, materialized.newest, graph_iri);
                 self.stage = JobStage::Project(materialized);
                 Ok(Next::Call(IoCall::child(ProjectRowsOperation::new(
                     document,
@@ -804,6 +808,7 @@ impl MaterializationJobOperation {
                         raw_revision: plan.revision,
                         raw_state_write: plan.state_write,
                         validation_write: Some(validation_write),
+                        newest: plan.state.last_event_id,
                     },
                 )
             }
@@ -829,6 +834,7 @@ impl MaterializationJobOperation {
                             raw_revision: plan.revision,
                             raw_state_write: plan.state_write,
                             validation_write: None,
+                            newest: event.event_id,
                         },
                     )
                 }

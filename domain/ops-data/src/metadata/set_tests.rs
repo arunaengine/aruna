@@ -10,18 +10,20 @@ use std::task::Poll;
 use aruna_core::document::DocumentReconcileResult;
 use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
-    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, LINK_CHANGE_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    PRUNE_JOB_KEYSPACE,
+    DATA_LINK_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, LINK_CHANGE_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE,
 };
 use aruna_core::metadata::api::{ExportMetadataResult, RoCrateExportView};
 use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataBatch, MetadataBatchSource, MetadataDot, MetadataQuadOp,
-    MetadataQueryResults,
+    MetadataQueryResults, MetadataSearchHit,
 };
 use aruna_core::storage_entries::{
     create_event_key, create_projection_entries, graph_lifecycle_entry, metadata_document_key,
 };
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::data::identity::content_id;
+use aruna_core::structs::storage::data::link::LinkPosting;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::task::{PersistedTaskTimer, TaskKey};
 use aruna_rdf_graph::{GraphHandle, GraphOptions};
@@ -42,10 +44,13 @@ use crate::metadata::api::export_types::ExportMetadataRequest;
 use crate::metadata::deletion_guard::PruneGraphsOperation;
 use crate::metadata::local_query::LocalQueryOperation;
 use crate::metadata::projection::ProjectEventsOperation;
+use crate::metadata::text_search::LocalSearchOperation;
 use crate::tests::metadata_api::rename_payload;
 
 /// Longer than every retry of a failed job.
 const LATER_MS: u64 = 24 * 60 * 60 * 1000;
+/// The realm of the documents.
+const REALM: RealmId = RealmId([7; 32]);
 
 /// The keyspace and the key of a row.
 type RowKey = (&'static str, Vec<u8>);
@@ -148,6 +153,21 @@ impl Node {
         export_rocrate_jsonld(&self.context, graph_iri).await.ok()
     }
 
+    /// Lets everybody read the public documents.
+    async fn open(&self) {
+        let scope = (REALM, Ulid::from_parts(7, 1), node(9));
+        seed_open_access(&self.context, scope, "/denied", None, Vec::new()).await;
+    }
+
+    /// What everybody finds by the mention of a thing.
+    async fn found(&self, turn: u64) -> Vec<MetadataSearchHit> {
+        let reference = ("http://schema.org/mentions".to_string(), thing(turn));
+        let words = (String::new(), 10);
+        let search = LocalSearchOperation::new((REALM, None), (None, None), words, Some(reference));
+        let hits = drive(search, &self.context).await;
+        hits.expect("the search answers")
+    }
+
     async fn left(&self, documents: &[Ulid]) -> Left {
         let mut graphs = BTreeMap::new();
         for document_id in documents {
@@ -213,6 +233,13 @@ impl Pass {
         };
         let ahead_ms = LATER_MS;
         Self { batch, ahead_ms }
+    }
+
+    /// Changes the graphs ahead of their rows.
+    fn ahead() -> Self {
+        let mut pass = Self::new(true);
+        pass.batch.mode.stages = false;
+        pass
     }
 
     /// Works off one set after another, so that every run makes the same calls.
@@ -286,6 +313,11 @@ fn crate_payload(document_id: Ulid, name: &str) -> MetadataEventPayload {
     }
 }
 
+/// Something that a document mentions, whose address is a reference and a data link at once.
+fn thing(turn: u64) -> String {
+    content_id([turn as u8; 32])
+}
+
 /// A merge that lets the root of a document mention one thing more.
 fn mention(document_id: Ulid, turn: u64) -> MetadataEventPayload {
     let graph_iri = MetadataRegistryRecord::graph_iri_for(document_id);
@@ -295,7 +327,7 @@ fn mention(document_id: Ulid, turn: u64) -> MetadataEventPayload {
             ops: vec![MetadataQuadOp::Add {
                 subject: format!("<{graph_iri}>"),
                 predicate: "<http://schema.org/mentions>".to_string(),
-                object: format!("<https://example.org/{turn}>"),
+                object: format!("<{}>", thing(turn)),
                 dot: MetadataDot { actor, counter },
             }],
             graph_iri,
@@ -392,19 +424,13 @@ async fn sets_match_single() {
         ahead.follow_up(&changes).await;
         set.materialize(true).await;
         single.materialize(false).await;
-        ahead
-            .work_off(|| {
-                let mut pass = Pass::new(true);
-                pass.batch.mode.stages = false;
-                pass
-            })
-            .await;
+        ahead.work_off(Pass::ahead).await;
         let (set, single) = (set.left(&documents).await, single.left(&documents).await);
         set.assert_same(&single, &format!("seed {seed}, one by one"));
         let ahead = ahead.left(&documents).await;
         set.assert_same(&ahead, &format!("seed {seed}, graphs ahead"));
         deleted += set.graphs.values().filter(|graph| graph.is_none()).count();
-        let mentions = |graph: &&String| graph.contains("https://example.org/");
+        let mentions = |graph: &&String| (1..=30).any(|turn| graph.contains(&thing(turn)));
         merged += set.graphs.values().flatten().filter(mentions).count();
         failed += (set.rows.iter())
             .filter(|((space, _), _)| *space == MATERIALIZATION_STATUS_KEYSPACE)
@@ -645,12 +671,7 @@ fn revisions(readers: &[bool]) -> Vec<Change> {
 /// A node with a readable realm where the first revision is there and the others are known.
 async fn revised_node(changes: &[Change]) -> (Node, RealmId) {
     let node = Node::new();
-    let Change::Event(event) = &changes[0] else {
-        panic!("a revision is an event");
-    };
-    let record = &event.record;
-    let scope = (record.realm_id, record.group_id, super::tests::node(9));
-    seed_open_access(&node.context, scope, "/denied", None, Vec::new()).await;
+    node.open().await;
     for change in changes {
         let change = std::slice::from_ref(change);
         node.receive(change).await;
@@ -659,7 +680,7 @@ async fn revised_node(changes: &[Change]) -> (Node, RealmId) {
             node.materialize(true).await;
         }
     }
-    (node, record.realm_id)
+    (node, REALM)
 }
 
 // The readers of a revision come with its graph: a private one is never shown because the next
@@ -977,6 +998,43 @@ async fn leftover_graph_replaced() {
     let documents = documents_of(&changes);
     let (left, healthy) = (node.left(&documents).await, healthy.left(&documents).await);
     left.assert_same(&healthy, "with a leftover graph");
+}
+
+/// A node where the second of three changes of document 1 comes after the graph with the third was
+/// built. Each of the two is a merge that mentions one thing.
+async fn late_node(pass: fn() -> Pass) -> Node {
+    let mut changes = revisions(&[true; 3]);
+    for (turn, change) in (1..).zip(&mut changes).skip(1) {
+        if let Change::Event(event) = change {
+            event.payload = mention(document(1), turn);
+        }
+    }
+    changes.swap(1, 2);
+    let (node, _) = revised_node(&changes[..1]).await;
+    for change in changes[1..].chunks(1) {
+        node.receive(change).await;
+        assert!(node.follow_up(change).await);
+        node.work_off(pass).await;
+    }
+    node
+}
+
+// A merge that comes late stores its references and links under the event that the registry row
+// names, so that readers find what each merge mentions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_merge_lookup() {
+    for pass in [|| Pass::new(true), Pass::ahead] {
+        let node = late_node(pass).await;
+        let found = [node.found(2).await.len(), node.found(3).await.len()];
+        assert_eq!(found, [1, 1]);
+        let newest = Ulid::from_parts(1_003, 1);
+        assert_eq!(status_event(&node, document(1)), newest);
+        let links: Vec<Ulid> = (MemoryStorage::rows(&node.storage).into_iter())
+            .filter(|((space, _), _)| *space == DATA_LINK_KEYSPACE)
+            .map(|(_, posting)| LinkPosting::from_bytes(&posting).unwrap().cursor)
+            .collect();
+        assert_eq!(links, [newest; 2]);
+    }
 }
 
 // The logged event of the document in the middle does not decode: the set finishes the other

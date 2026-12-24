@@ -32,7 +32,7 @@ pub struct RawEventPlan {
     pub revision: Option<MetadataRawRevision>,
     /// The row of a merged state; until the first merge the create itself tells the state.
     pub state_write: Option<(&'static str, ByteView, ByteView)>,
-    state: RawRevisionState,
+    pub(super) state: RawRevisionState,
 }
 
 impl RawStateCache {
