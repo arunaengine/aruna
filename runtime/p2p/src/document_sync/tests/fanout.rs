@@ -263,6 +263,32 @@ async fn whole_rounds_unsaved() {
     service.shutdown().await;
 }
 
+// A topic that this node does not have yet turns its peers too, or each retry would ask the same
+// ones. Its first turn after the genesis came replaces that cursor.
+#[tokio::test]
+async fn missing_topic_turns() {
+    let service = runs_on(test_storage().1, FjallPersistPolicy::Buffer).await;
+    let limit = u8::try_from(OUTBOUND_PEER_LIMIT).expect("a small limit");
+    let nodes = (1..=limit + 1).map(node);
+    service.refresh_peer_candidates(nodes).expect("peers known");
+    let topic_id = shard_topic(0);
+    let select = || service.sync_peer_selection(&[], &topic_id);
+    let first = select().expect("peers selected");
+    let moved = service.advance_cursor(topic_id, first.turn());
+    moved.expect("the cursor moves");
+    let second = select().expect("peers selected");
+    assert_ne!(first.peers, second.peers);
+
+    create_shards(&service, 1);
+    let genesis = service.topic_genesis(topic_id).expect("genesis reads");
+    let genesis = genesis.expect("the topic stands");
+    let moved = service.advance_cursor(topic_id, second.turn());
+    moved.expect("the cursor moves");
+    let round = current_cursor(&service.fanout_cursors, topic_id, genesis);
+    assert_eq!(round.expect("cursor reads"), second.round + 1);
+    service.shutdown().await;
+}
+
 #[test]
 fn sync_topics_grouped() {
     let topics = [topic(1), topic(2), topic(3)];
