@@ -12,6 +12,7 @@ use super::admin::AdminOperationPlan;
 use super::fixtures::realm;
 use super::plan_tests::{Stored, run};
 use super::validate::{CheckedPlan, ValidateAdminPlan};
+use super::waiting::RefusedPlan;
 use crate::admin_documents::{
     AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
     AdminRoleDefinition,
@@ -286,8 +287,10 @@ impl World {
             event_id: Ulid::from_parts(minted + 1, self.sent.len() as u128),
             target: self.admin_target(),
             origin_node_id: node_id,
-            origin_seq: observed.sequence_for(&node_id) + 1,
+            origin_seq: observed.sequence_for(node_id) + 1,
             observed,
+            // The realm of these tests never changes, so its documents have no state to name.
+            known_clocks: Some(Default::default()),
             actor: Actor {
                 node_id,
                 user_id: match author {
@@ -307,24 +310,35 @@ impl World {
         let event = self.sent[index].event.clone();
         let placement = placement(&self.target);
         let topic_id = self.target.sync_topic_id(realm(), &placement);
-        let peer = irokle::PeerId::from_bytes(*event.origin_node_id.as_bytes());
         let origin = (0..NODES).find(|node| secret(*node).public() == event.origin_node_id);
         let signature = secret(origin.unwrap()).sign(&event.signing_bytes(&placement).unwrap());
         let check = ValidateAdminPlan {
             topic_id,
-            actor_id: irokle::actor_id_for(topic_id, peer),
             target: self.target.clone(),
             event: event.clone(),
             realm_id: realm(),
             placement,
             signature,
+            ahead: Default::default(),
             cache: None,
         };
         let target = self.target.clone();
+        let refusal = RefusedPlan {
+            events: vec![event.clone()],
+            evidence: Vec::new(),
+        };
         let plan = AdminOperationPlan { target, event };
         let checks = vec![check];
-        let ran = run(CheckedPlan { checks, plan }, &self.nodes[node].0);
+        let checked = CheckedPlan {
+            checks,
+            waited: Vec::new(),
+            plan,
+        };
+        let mut ran = run(checked, &self.nodes[node].0);
         let accepted = ran.output.unwrap().is_ok();
+        if !accepted {
+            ran.writes = run(refusal, &self.nodes[node].0).writes;
+        }
         if !lost {
             let (rows, seen) = &mut self.nodes[node];
             for row in ran.deletes {

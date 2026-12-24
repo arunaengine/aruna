@@ -93,6 +93,7 @@ pub struct AccountStatusOperation {
     administrator: Option<bool>,
     /// The group owning a service account target, whose administrators may read its audit row.
     owner_group: Option<GroupId>,
+    check: Option<CheckPermissionsConfig>,
     guard: Option<aruna_core::plugin_installs::InstallGuard>,
     /// Marks a deactivation as the plugin install's own, not an administrator's.
     by_install: bool,
@@ -174,6 +175,7 @@ impl AccountStatusOperation {
             config,
             administrator: None,
             owner_group: None,
+            check: None,
             guard: None,
             by_install: false,
             now_ms: 0,
@@ -243,11 +245,13 @@ impl AccountStatusOperation {
             Some(group_id) => format!("/{realm_id}/g/{group_id}/admin"),
             None => format!("/{realm_id}/admin/config"),
         };
-        let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
+        let check = CheckPermissionsConfig {
             auth_context: self.config.auth_context.clone(),
             path,
             required_permission: Permission::WRITE,
-        });
+        };
+        self.check = Some(check.clone());
+        let check = CheckPermissionsOperation::new(check);
         let child = boxed_suboperation(check, |allowed| {
             Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed })
         });
@@ -316,6 +320,7 @@ impl AccountStatusOperation {
             alias: None,
             subject: None,
         })
+        .checked(self.check.clone())
         .audited(self.audit_record())
         .guarded(self.guard);
         let child = boxed_suboperation(update, |result| {

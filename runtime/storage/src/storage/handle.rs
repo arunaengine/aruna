@@ -115,6 +115,8 @@ pub struct StorageHandle {
     pub(super) vault_key: Arc<OnceLock<NodeVaultKey>>,
     pub(super) realm_keys: Arc<OnceLock<RealmKeys>>,
     pub(super) database: Arc<OnceLock<OpenDatabase>>,
+    /// Read from the database as it opened; a restore from a backup writes a new one.
+    pub(super) author_series: u32,
     /// The key indexes of distributed bucket ranges, on a node that keeps them.
     pub(super) range_indexes: Arc<OnceLock<Arc<RangeIndexes>>>,
     /// Compiled request policy sets by content, shared by every clone of the handle.
@@ -206,6 +208,7 @@ impl StorageHandle {
                 vault_key: Arc::new(OnceLock::new()),
                 realm_keys: Arc::new(OnceLock::new()),
                 database: Arc::new(OnceLock::new()),
+                author_series: 0,
                 range_indexes: Arc::new(OnceLock::new()),
                 policies: Arc::new(PolicyPrograms::default()),
                 cache: None,
@@ -217,6 +220,11 @@ impl StorageHandle {
             },
             StorageReceivers { foreground, bulk },
         )
+    }
+
+    /// The series in which this node numbers its events, 0 when it was never restored.
+    pub fn author_series(&self) -> u32 {
+        self.author_series
     }
 
     /// Installs the range key indexes on first call; later calls get the installed ones.
@@ -387,7 +395,11 @@ impl StorageHandle {
             pending.remove(&txn_id);
             return true;
         }
-        if pending.get(&txn_id).is_none() {
+        // A withdrawn commit ends its transaction once the storage thread reaches it.
+        if pending
+            .get(&txn_id)
+            .is_none_or(|entry| commit_unknown && matches!(entry.kind, CleanupKind::Abort))
+        {
             return true;
         }
         if commit_unknown
@@ -917,6 +929,11 @@ impl StorageHandle {
                     error = %error,
                     "Timed out waiting for storage response"
                 );
+                // Its caller cleans up from here on, so a commit that still waits must not run.
+                if cleanup.is_some_and(|(txn_id, _)| self.withdraw_commit(txn_id)) {
+                    let error = StorageError::RolledBack(Box::new(StorageError::Timeout));
+                    return self.observe_storage_event(StorageEvent::Error { error });
+                }
                 let event = StorageEvent::Error {
                     error: StorageError::Timeout,
                 };
@@ -977,6 +994,18 @@ impl StorageHandle {
         drop(pending);
         if enqueue {
             self.send_abort(txn_id, reason);
+        }
+    }
+
+    /// Ends a transaction whose commit still waits in the queue; false once the storage thread took
+    /// the commit, whose outcome only the thread knows.
+    pub(super) fn withdraw_commit(&self, txn_id: Ulid) -> bool {
+        match self.transaction_cleanup.lock().get_mut(&txn_id) {
+            Some(entry) if entry.queued && matches!(entry.kind, CleanupKind::CommitQueued) => {
+                entry.kind = CleanupKind::Abort;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1291,7 +1320,11 @@ pub(super) fn observe_cleanup(
         return false;
     };
     let mut pending = pending.lock();
-    if let Some(entry) = pending.get_mut(&txn_id) {
+    // After the time limit the effect still waits, a commit with the last writes of its caller.
+    let error = StorageError::Timeout;
+    if *event != (StorageEvent::Error { error })
+        && let Some(entry) = pending.get_mut(&txn_id)
+    {
         entry.queued = false;
     }
     if pending

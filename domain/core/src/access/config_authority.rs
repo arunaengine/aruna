@@ -2,8 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::admin_checks::{origin_may_publish, revocation_origin_known};
-use crate::admin_documents::{AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget};
+use crate::admin_checks::revocation_origin_known;
+use crate::admin_documents::{
+    AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::id::NodeId;
 use crate::reducer::AdminDocumentState;
@@ -17,15 +19,34 @@ use crate::structs::placement::record::{
 #[derive(Debug, PartialEq, Eq)]
 pub enum AdminEventValidation {
     Accepted,
+    /// The event is not one its origin made for this document, so it says nothing about that node.
+    Invalid(String),
+    /// The origin made the event, but it counts on no node.
     Rejected(String),
+    /// The event names events that this node has not taken in yet.
+    Waiting,
     Deferred {
         dependency: Option<DocumentSyncDependency>,
         reason: String,
     },
 }
 
-/// Whether the origin of a realm config event may make it now: transition reports from planned
-/// participants, revocations of known origins, a merge coordinator handoff, band pools and handle
+/// The kind `node_id` had in the realm for an author who had seen the `known` events of its
+/// config. A config without a state, which no event made, answers for itself.
+pub fn known_node_kind(
+    config: Option<&RealmConfigDocument>,
+    state: Option<&AdminDocumentState>,
+    node_id: &NodeId,
+    known: &AdminDocumentClock,
+) -> Option<RealmNodeKind> {
+    match state {
+        Some(state) => state.kind_known(node_id, config, known),
+        None => config?.node_kind(node_id).cloned(),
+    }
+}
+
+/// Whether the origin of a realm config event had the right to it by its own clock: reports from
+/// planned participants, revocations of known origins, a merge coordinator handoff, pools and
 /// grants in their lineage, and otherwise management nodes or the bootstrap of the first one.
 pub fn validate_config_authority(
     current_config: Option<&RealmConfigDocument>,
@@ -141,8 +162,11 @@ pub fn validate_config_authority(
             );
         }
     }
+    let origin = &event.origin_node_id;
+    let kind = known_node_kind(current_config, previous_state, origin, &event.observed);
+    let management = matches!(kind, Some(RealmNodeKind::Management));
     if let Some(config) = current_config {
-        let server_binding = match (config.node_kind(&event.origin_node_id), &event.op) {
+        let server_binding = match (&kind, &event.op) {
             (
                 Some(RealmNodeKind::Server),
                 AdminDocumentOperation::PlacementBindingAppended { binding },
@@ -165,14 +189,13 @@ pub fn validate_config_authority(
             AdminDocumentOperation::TransitionProofSubmitted { proof, .. }
                 if proof.holder == event.origin_node_id
         );
-        if matches!(
-            config.node_kind(&event.origin_node_id),
-            Some(RealmNodeKind::Management)
-        ) && matches!(
-            &event.op,
-            AdminDocumentOperation::PlacementBindingAppended { binding }
-                if !binding.has_valid_provenance(&config.handle_range_directory())
-        ) {
+        if management
+            && matches!(
+                &event.op,
+                AdminDocumentOperation::PlacementBindingAppended { binding }
+                    if !binding.has_valid_provenance(&config.handle_range_directory())
+            )
+        {
             // The granting range event may still be in flight in the same batch
             // (onboarding writes grant + JobControl binding back to back).
             return AdminEventValidation::Deferred {
@@ -180,21 +203,16 @@ pub fn validate_config_authority(
                 reason: "placement binding provenance is not yet valid".to_string(),
             };
         }
-        return if matches!(
-            config.node_kind(&event.origin_node_id),
-            Some(RealmNodeKind::Management)
-        ) || server_binding
-            || (self_report && origin_may_publish(config, &event.origin_node_id))
-        {
+        let reports = self_report && kind.as_ref().is_some_and(RealmNodeKind::is_sync_eligible);
+        return if management || server_binding || reports {
             AdminEventValidation::Accepted
         } else {
-            AdminEventValidation::Rejected(
-                "event origin is not a current management node".to_string(),
-            )
+            AdminEventValidation::Rejected("event origin was no management node".to_string())
         };
     }
 
-    let bootstrap = previous_state.is_none()
+    // A state without any counted event only holds the clock of refused ones.
+    let bootstrap = previous_state.is_none_or(|state| state.applied_event_ids.is_empty())
         && matches!(
             &event.op,
             AdminDocumentOperation::ConfigNodeEnsured {
@@ -202,13 +220,7 @@ pub fn validate_config_authority(
                 kind: RealmNodeKind::Management,
             } if *node_id == event.origin_node_id
         );
-    let continuing_bootstrap = previous_state.is_some_and(|state| {
-        state
-            .materialized_config_nodes()
-            .get(&event.origin_node_id)
-            .is_some_and(|kind| matches!(kind, RealmNodeKind::Management))
-    });
-    if bootstrap || continuing_bootstrap {
+    if bootstrap || management {
         AdminEventValidation::Accepted
     } else {
         AdminEventValidation::Deferred {

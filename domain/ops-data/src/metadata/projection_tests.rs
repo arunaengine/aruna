@@ -11,6 +11,7 @@ use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload, MetadataLi
 use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW};
 use aruna_core::storage_entries::{
     commit_message_entry, create_event_entry, pending_projection_key, registry_index_entries,
+    shard_revision_read, shard_revision_value,
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::persistent_id::PersistentIdRevision;
@@ -1678,7 +1679,8 @@ fn timer_needs_marker() {
 #[tokio::test]
 async fn owned_recovery_waits() {
     use aruna_core::document::{
-        AppliedStep, AppliedSync, DocumentReconcileResult, applied_sync_entry, order_entry_key,
+        AppliedStep, AppliedSync, DocumentReconcileResult, applied_sync_entry, order_counter_key,
+        order_entry_key,
     };
     use aruna_core::keyspaces::{APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE};
 
@@ -1711,6 +1713,11 @@ async fn owned_recovery_waits() {
                 APPLIED_ORDER_KEYSPACE,
                 entry.clone(),
                 ByteView::from(batch.id.to_bytes().to_vec()),
+            ),
+            (
+                APPLIED_ORDER_KEYSPACE,
+                order_counter_key(document_id),
+                ByteView::from(1u64.to_be_bytes().to_vec()),
             ),
         ],
     )
@@ -1753,4 +1760,91 @@ async fn owned_recovery_waits() {
     }
     let result = drain_projection_queue(&context).await.expect("drain runs");
     assert_eq!(result.projected, 1);
+}
+
+// The create has a pending mint. An update reaches the outbox before that mint retries.
+#[tokio::test]
+async fn mint_preserves_update() {
+    let storage = MemoryStorage::open();
+    let context = test_context(storage.clone());
+    let event = create_event();
+    let live = realm_config(event.record.realm_id, &[node(1), node(2), node(3)]);
+    let create = stamped(event, &live);
+    let local = Some(create.node_id);
+    let mut holderless = live.clone();
+    holderless.nodes.clear();
+    store_realm_config(&storage, &holderless).await;
+    project_create_event(&context, create.clone(), local)
+        .await
+        .unwrap();
+    let document = create.record.document_id;
+    let marker = pending_projection_key(document, create.event_id);
+    assert!(pending_marker_exists(&storage, marker.to_vec()).await);
+
+    store_realm_config(&storage, &live).await;
+    let mut update = create.clone();
+    update.event_id = Ulid::from_parts(create.event_id.timestamp_ms() + 1, 7);
+    update.record.last_event_id = update.event_id;
+    update.record.updated_at_ms += 1;
+    update.occurred_at_ms += 1;
+    update.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+        jsonld: "{}".to_string(),
+    });
+    project_create_event(&context, update.clone(), local)
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows(&storage).await[0].outbox_id, update.event_id);
+    project_create_event(&context, create, local).await.unwrap();
+    assert_eq!(outbox_rows(&storage).await.len(), 2);
+    assert!(!pending_marker_exists(&storage, marker.to_vec()).await);
+    let key = metadata_document_key(document).to_vec();
+    let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key)
+        .await
+        .unwrap();
+    let stored: MetadataRegistryRecord = decode(&row).unwrap();
+    assert_eq!(stored.updated_at_ms, update.record.updated_at_ms);
+    // The manifest of the shard names the update as well, as on every other holder.
+    let target = DocumentTarget::MetadataDocumentLifecycle {
+        document_id: document,
+    };
+    let (space, key) = shard_revision_read(&target, &update.record.placement);
+    let row = read_value(&storage, space, key.to_vec()).await.unwrap();
+    let revision = shard_revision_value(space, &row).unwrap();
+    assert_eq!(revision.event_id, update.event_id);
+}
+
+// Two holders change a document at the same time, and the older change arrives last. It names
+// other holders, but the entry stays that of the newer change, as on a node that saw them in order.
+#[tokio::test]
+async fn older_change_stays() {
+    let storage = MemoryStorage::open();
+    let context = test_context(storage.clone());
+    let create = create_event();
+    store_realm_config(&storage, &realm_config(create.record.realm_id, &[node(1)])).await;
+    let change = |age: u64, holder: u8| {
+        let mut change = create.clone();
+        change.event_id = Ulid::from_parts(create.event_id.timestamp_ms() + age, 7);
+        change.record.last_event_id = change.event_id;
+        change.record.updated_at_ms += age;
+        change.occurred_at_ms += age;
+        change.record.holder_node_ids = vec![node(holder)];
+        change.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+            jsonld: "{}".to_string(),
+        });
+        change
+    };
+    let (older, newer) = (change(1, 3), change(2, 2));
+    for event in [create.clone(), newer.clone(), older.clone()] {
+        project_create_event(&context, event, None).await.unwrap();
+    }
+    let again = project_create_events(&context, vec![older], None).await;
+    assert_eq!(
+        again.unwrap(),
+        0,
+        "a change that came again is not planned again"
+    );
+    let key = metadata_document_key(create.record.document_id).to_vec();
+    let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+    let stored: MetadataRegistryRecord = decode(&row.unwrap()).unwrap();
+    assert_eq!(stored.last_event_id, newer.event_id);
 }

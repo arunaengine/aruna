@@ -66,10 +66,10 @@ pub fn assign_roles(
     for role_id in role_ids {
         if scope.needs_seed(state, *role_id) {
             let operation = scope.role_added(*role_id);
-            admin_events.push(state.apply_operation(actor, operation, ids.mint(now_ms))?);
+            admin_events.push(state.apply_operation(actor, operation, ids.mint_event(now_ms))?);
         }
         let operation = scope.user_assigned(*role_id, user_id);
-        admin_events.push(state.apply_operation(actor, operation, ids.mint(now_ms))?);
+        admin_events.push(state.apply_operation(actor, operation, ids.mint_event(now_ms))?);
     }
     Ok(admin_events)
 }
@@ -84,10 +84,10 @@ pub fn create_role(
     now_ms: u64,
 ) -> Result<Vec<AdminDocumentEvent>, AdminDocumentError> {
     let operation = scope.role_created(AdminRoleDefinition::from(role));
-    let mut admin_events = vec![state.apply_operation(actor, operation, ids.mint(now_ms))?];
+    let mut admin_events = vec![state.apply_operation(actor, operation, ids.mint_event(now_ms))?];
     for user_id in crate::sorted_user_ids(&role.assigned_users) {
         let operation = scope.user_assigned(role.role_id, user_id);
-        admin_events.push(state.apply_operation(actor, operation, ids.mint(now_ms))?);
+        admin_events.push(state.apply_operation(actor, operation, ids.mint_event(now_ms))?);
     }
     Ok(admin_events)
 }

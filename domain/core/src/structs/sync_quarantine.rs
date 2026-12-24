@@ -212,12 +212,16 @@ pub enum SyncQuarantineEvidence {
 
 impl SyncQuarantineEvidence {
     pub fn from_event(event: &DocumentEvent) -> Self {
+        let bytes = postcard::to_allocvec(event).unwrap_or_default();
+        let Some((family, origin_node_id)) = event_source(event) else {
+            return Self::raw(bytes);
+        };
         Self::Event {
             event_id: event.event_id(),
-            family: event_family(event),
+            family,
             target: event.target().clone(),
-            origin_node_id: event_origin(event),
-            bytes: postcard::to_allocvec(event).unwrap_or_default(),
+            origin_node_id,
+            bytes,
         }
     }
 
@@ -392,20 +396,19 @@ pub fn quarantine_row_entry(
     ))
 }
 
-fn event_family(event: &DocumentEvent) -> SyncQuarantineFamily {
+/// The family of an event and the node that made it; none for one the realm itself signed.
+fn event_source(event: &DocumentEvent) -> Option<(SyncQuarantineFamily, NodeId)> {
     match event {
-        DocumentEvent::Upsert { .. } => SyncQuarantineFamily::Upsert,
-        DocumentEvent::Delete { .. } => SyncQuarantineFamily::Delete,
-        DocumentEvent::AdminOperation { .. } => SyncQuarantineFamily::AdminOperation,
-    }
-}
-
-fn event_origin(event: &DocumentEvent) -> NodeId {
-    match event {
-        DocumentEvent::Upsert { change, .. } | DocumentEvent::Delete { change, .. } => {
-            change.current.actor
+        DocumentEvent::Upsert { change, .. } => {
+            Some((SyncQuarantineFamily::Upsert, change.current.actor))
         }
-        DocumentEvent::AdminOperation { event, .. } => event.origin_node_id,
+        DocumentEvent::Delete { change, .. } => {
+            Some((SyncQuarantineFamily::Delete, change.current.actor))
+        }
+        DocumentEvent::AdminOperation { event, .. } => {
+            Some((SyncQuarantineFamily::AdminOperation, event.origin_node_id))
+        }
+        DocumentEvent::AdminState { .. } => None,
     }
 }
 
@@ -445,6 +448,7 @@ mod tests {
             origin_node_id: node(),
             origin_seq: 1,
             observed: AdminDocumentClock::default(),
+            known_clocks: None,
             actor: Actor {
                 node_id: node(),
                 user_id: UserId::local(Ulid::from_bytes([6; 16]), realm_id),

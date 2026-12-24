@@ -111,7 +111,9 @@ fn change_of(record: &DocumentOutboxRecord) -> DocumentChange {
         DocumentOutboxEvent::Upsert { change, .. } | DocumentOutboxEvent::Delete { change } => {
             *change
         }
-        DocumentOutboxEvent::AdminOperation { .. } => panic!("an admin event was announced"),
+        DocumentOutboxEvent::AdminOperation { .. } | DocumentOutboxEvent::AdminState { .. } => {
+            panic!("an admin event was announced")
+        }
     }
 }
 
@@ -256,7 +258,9 @@ fn received(record: &DocumentOutboxRecord) -> DocumentEvent {
             target,
             change,
         },
-        DocumentOutboxEvent::AdminOperation { .. } => panic!("an admin event was announced"),
+        DocumentOutboxEvent::AdminOperation { .. } | DocumentOutboxEvent::AdminState { .. } => {
+            panic!("an admin event was announced")
+        }
     }
 }
 

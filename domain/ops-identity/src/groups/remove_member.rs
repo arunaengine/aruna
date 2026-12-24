@@ -331,7 +331,7 @@ impl MemberRemoval {
                 self.input.actor.node_id,
                 document_target.clone(),
                 Vec::new(),
-                DocumentOutboxEvent::admin(event.clone()),
+                DocumentOutboxEvent::known_admin(event.clone(), &self.write.known_clocks),
                 placement,
                 false,
             )
@@ -450,7 +450,7 @@ fn apply_reducer_updates(
             let event = state.apply_operation(
                 actor,
                 AdminDocumentOperation::GroupRoleAdded { role_id: *role_id },
-                ids.mint(now_ms),
+                ids.mint_event(now_ms),
             )?;
             admin_events.push(event);
         }
@@ -460,7 +460,7 @@ fn apply_reducer_updates(
                 role_id: *role_id,
                 user_id,
             },
-            ids.mint(now_ms),
+            ids.mint_event(now_ms),
         )?;
         admin_events.push(event);
     }

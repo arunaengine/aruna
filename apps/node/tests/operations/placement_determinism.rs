@@ -15,7 +15,7 @@ use aruna_core::node::state::ReadInfoOperation;
 use aruna_core::placement::resolve_shard_holders;
 use aruna_core::placement::resolver::{build_view, resolve_holders};
 use aruna_core::reducer::AdminDocumentState;
-use aruna_core::storage_entries::create_event_key;
+use aruna_core::storage_entries::{create_event_key, reducer_state_entry};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{
@@ -36,6 +36,7 @@ use aruna_ops_identity::sync::replicate_documents::{
 use aruna_ops_work::node::info::flows::SeedInfoOperation;
 use aruna_runner::driver::node_facts;
 use aruna_runner::driver::{drive, drive_retry};
+use aruna_runner::testing::write_entries;
 use ulid::Ulid;
 
 use crate::convergence;
@@ -527,6 +528,9 @@ async fn seed_config_topic(
         },
         ulid::Ulid::generate(),
     )?;
+    // The sender has the event in its own state, as the outbox writes both at once.
+    let state = reducer_state_entry(&reducer_state)?;
+    write_entries(&nodes[1].context.storage_handle, vec![state]).await;
 
     match nodes[1]
         .net

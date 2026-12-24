@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use aruna_core::errors::ConversionError;
+use aruna_core::node::state::{author_series_row, decode_series};
 use commonstorage::{Database, DatabaseKind, OpenOptions};
 
 use crate::compaction::Compactor;
@@ -90,6 +92,7 @@ impl FjallStorage {
         let db = Database::open(kind, path, OpenOptions::new().cache_bytes(cache_bytes))?;
 
         let (mut sender, receivers) = StorageHandle::new();
+        sender.author_series = read_series(&db)?;
         sender.cache = Some(Arc::new(HotCache::default()));
         sender.staged = Some(Arc::default());
         let database = db.clone();
@@ -181,6 +184,15 @@ impl FjallStorage {
             cache: CacheWriter::new(handle.cache.clone()),
         }
     }
+}
+
+fn read_series(db: &Database) -> Result<u32, StorageLibError> {
+    let (space, key) = author_series_row();
+    let row = match db.existing_keyspace(space)? {
+        Some(rows) => rows.get(&key)?,
+        None => None,
+    };
+    Ok(decode_series(row.as_deref()).map_err(ConversionError::from)?)
 }
 
 /// The database of the callers that name none, which are tests: `ARUNA_DATABASE` or the default.

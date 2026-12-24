@@ -730,6 +730,54 @@ fn rejects_family_mutation() {
     assert_eq!(state, stored);
 }
 
+// Every node judges a strategy and the job family by what the author had seen, not by what it holds
+// itself when the event comes.
+#[test]
+fn placement_judged_seen() {
+    let strategy_id = Ulid::from_bytes([4; 16]);
+    let strategy = |name: &str, shard_count| PlacementStrategy {
+        name: name.to_string(),
+        shard_count,
+        ..placement_strategy(strategy_id, Some(3))
+    };
+    let upsert = |name, shard_count| AdminDocumentOperation::PlacementStrategyUpserted {
+        strategy: strategy(name, shard_count),
+    };
+    let family = |seed| AdminDocumentOperation::JobFamilySet {
+        strategy_id: Ulid::from_bytes([seed; 16]),
+    };
+    let seen = |number| AdminDocumentClock::default().with_observed(node(1), number);
+    let event = |id, origin, number, observed, op| {
+        realm_config_event(id, node(origin), number, observed, op)
+    };
+    let gone = AdminDocumentOperation::PlacementStrategyRemoved { strategy_id };
+    // Beside the edit of the second node the first one makes the strategy anew with other shards.
+    let made = event(1, 1, 1, seen(0), upsert("old", 4));
+    let removed = event(2, 1, 2, seen(1), gone);
+    let again = event(3, 1, 3, seen(2), upsert("new", 8));
+    let edited = event(4, 2, 1, seen(1), upsert("edited", 4));
+    let changed = event(5, 2, 1, seen(1), upsert("changed", 8));
+    let (one, other) = (
+        event(6, 1, 4, seen(3), family(1)),
+        event(7, 2, 2, seen(1), family(2)),
+    );
+
+    let applied = |events: &[&AdminDocumentEvent]| {
+        let mut state = realm_config_state();
+        for event in events {
+            assert_eq!(state.apply(event), Ok(AdminApplyStatus::Applied));
+        }
+        state
+    };
+    let first = applied(&[&made, &removed, &again, &edited, &one, &other]);
+    let second = applied(&[&made, &edited, &other, &removed, &again, &one]);
+    assert_eq!(first, second);
+    for mut state in [applied(&[&made]), applied(&[&made, &removed, &again])] {
+        let refused = state.apply(&changed);
+        assert_eq!(refused, Err(AdminDocumentError::ShardCountChanged));
+    }
+}
+
 #[test]
 fn concurrent_realm_independent() {
     let strategy_id = Ulid::from_bytes([4; 16]);

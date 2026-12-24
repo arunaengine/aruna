@@ -32,14 +32,44 @@ fn admin_plan(event: AdminDocumentEvent) -> Answer {
     let checks = vec![check_plan(event.clone())];
     let target = config_target();
     let plan = AdminOperationPlan { target, event };
-    Ok(Next::Call(plan_call(CheckedPlan { checks, plan })))
+    Ok(Next::Call(plan_call(CheckedPlan {
+        checks,
+        waited: Vec::new(),
+        plan,
+    })))
+}
+
+/// The checks of events that apply together: each sees the ones before it.
+fn run_checks(events: &[AdminDocumentEvent]) -> Vec<ValidateAdminPlan> {
+    let mut ahead = AdminDocumentClock::default();
+    let checks = events.iter().map(|event| {
+        let mut check = check_plan(event.clone());
+        check.ahead = ahead.clone();
+        ahead.advance(event.origin_node_id, event.origin_seq);
+        check
+    });
+    checks.collect()
+}
+
+/// The refusal of `event`, whose evidence is stored here only when it waited.
+fn refusal(event: AdminDocumentEvent, waited: Option<&str>) -> Answer {
+    let evidence =
+        waited.map(|reason| SyncRejection::new(identity(), wrapped(event.clone()), reason));
+    Ok(Next::Call(plan_call(RefusedPlan {
+        events: vec![event],
+        evidence: evidence.into_iter().collect(),
+    })))
 }
 
 fn run_plan(events: Vec<AdminDocumentEvent>) -> Answer {
-    let checks = events.iter().cloned().map(check_plan).collect();
+    let checks = run_checks(&events);
     let target = config_target();
     let plan = ConfigRunPlan { target, events };
-    Ok(Next::Call(plan_call(CheckedPlan { checks, plan })))
+    Ok(Next::Call(plan_call(CheckedPlan {
+        checks,
+        waited: Vec::new(),
+        plan,
+    })))
 }
 
 /// The answer of an install whose events passed their checks once more.
@@ -517,7 +547,8 @@ fn coalesces_config_runs() {
     let (one, two) = (run_event(1), run_event(2));
     let mut batch = operation(vec![wrapped(one.clone()), wrapped(two.clone())]);
     assert_eq!(batch.first(), check(one.clone()));
-    assert_eq!(batch.next(accepted()), check(two.clone()));
+    let second = run_checks(&[one.clone(), two.clone()]).remove(1);
+    assert_eq!(batch.next(accepted()), Ok(Next::Call(plan_call(second))));
     assert_eq!(batch.next(accepted()), run_plan(vec![one, two]));
     let outcome = done(batch.next(installed(())));
     assert_eq!(
@@ -561,7 +592,11 @@ fn flags_full_parking() {
         target: config_target(),
         event: snapshot,
     };
-    let install = plan_call(CheckedPlan { checks, plan });
+    let install = plan_call(CheckedPlan {
+        checks,
+        waited: Vec::new(),
+        plan,
+    });
     assert_eq!(batch.next(accepted()), Ok(Next::Call(install)));
     let outcome = done(batch.next(installed(Handled::Full)));
     assert!(outcome.overflowed);
@@ -573,9 +608,84 @@ fn records_rejected_admin() {
     let mut batch = operation(vec![wrapped(single_event(1))]);
     batch.first().unwrap();
     let refused = checked(AdminEventValidation::Rejected("no".to_string()));
-    let outcome = done(batch.next(refused));
+    assert_eq!(batch.next(refused), refusal(single_event(1), None));
+    let outcome = done(batch.next(child(true)));
     assert_eq!(outcome.rejections[0].reason, "no");
-    assert!(outcome.applied_targets.is_empty());
+    assert!(outcome.applied_targets.is_empty() && outcome.took_in);
+
+    // An event that is not one of its origin says nothing about that node's clock.
+    let mut batch = operation(vec![wrapped(single_event(1))]);
+    batch.first().unwrap();
+    let foreign = checked(AdminEventValidation::Invalid("forged".to_string()));
+    let outcome = done(batch.next(foreign));
+    assert_eq!(outcome.rejections[0].reason, "forged");
+    assert!(!outcome.took_in);
+}
+
+// A refusal moves the clock of the config, so the checked events of the run are installed first.
+#[test]
+fn run_precedes_refusal() {
+    let (one, two) = (run_event(1), run_event(2));
+    let events = [&one, &two].map(|event| wrapped(event.clone()));
+    let mut batch = operation(events.to_vec());
+    batch.first().unwrap();
+    batch.next(accepted()).unwrap();
+    let no = || checked(AdminEventValidation::Rejected("no".to_string()));
+    assert_eq!(batch.next(no()), run_plan(vec![one]));
+    assert_eq!(batch.next(installed(())), check(two.clone()));
+    assert_eq!(batch.next(no()), refusal(two, None));
+    assert_eq!(done(batch.next(child(true))).rejections.len(), 1);
+}
+
+// An event that names what is not here gets its own row, and the topic goes on without it. From
+// that row it leaves with its install, or with its refusal, but not while it waits on.
+#[test]
+fn waiting_leaves_decided() {
+    let waiting = || checked(AdminEventValidation::Waiting);
+    let event = single_event(1);
+    let mut batch = operation(vec![wrapped(event.clone())]);
+    batch.first().unwrap();
+    let keep = plan_call(WaitPlan {
+        event: event.clone(),
+        waiting: WaitingEvent {
+            identity: identity(),
+            event: wrapped(event.clone()),
+            since_ms: 0,
+        },
+    });
+    assert_eq!(batch.next(waiting()), Ok(Next::Call(keep)));
+    assert_eq!(done(batch.next(child(()))), BatchOutcome::default());
+
+    let released = || {
+        let mut batch = operation(vec![wrapped(single_event(1))]).releasing();
+        batch.first().unwrap();
+        batch
+    };
+    assert_eq!(done(released().next(waiting())), BatchOutcome::default());
+    let mut batch = released();
+    let install = plan_call(CheckedPlan {
+        checks: vec![check_plan(event.clone())],
+        waited: vec![waiting_key(&event)],
+        plan: AdminOperationPlan {
+            target: config_target(),
+            event: event.clone(),
+        },
+    });
+    assert_eq!(batch.next(accepted()), Ok(Next::Call(install)));
+    let mut batch = released();
+    let no = checked(AdminEventValidation::Rejected("no".to_string()));
+    assert_eq!(batch.next(no), refusal(event, Some("no")));
+    let outcome = done(batch.next(child(true)));
+    assert!(outcome.rejections.is_empty() && outcome.took_in);
+}
+
+// An admin event counts whoever brings it: its origin may have left the shard since it made it.
+#[test]
+fn admin_needs_origin() {
+    let mut event = batch_event(wrapped(single_event(1)));
+    event.publisher_allowed = false;
+    let mut batch = ApplyBatchOperation::new(config_topic(), realm(), vec![event], Vec::new());
+    assert_eq!(batch.first(), check(single_event(1)));
 }
 
 #[test]
@@ -605,13 +715,18 @@ fn install_checks_again() {
     batch.first().unwrap();
     batch.next(accepted()).unwrap();
     batch.next(accepted()).unwrap();
-    assert_eq!(batch.next(refused::<()>()), check(one));
+    assert_eq!(batch.next(refused::<()>()), check(one.clone()));
     let no = checked(AdminEventValidation::Rejected("no".to_string()));
-    assert_eq!(batch.next(no), check(two.clone()));
+    assert_eq!(batch.next(no), refusal(one, None));
+    assert_eq!(batch.next(child(true)), check(two.clone()));
     assert_eq!(batch.next(accepted()), run_plan(vec![two]));
     assert_eq!(batch.next(installed(())), check(single.clone()));
-    assert_eq!(batch.next(accepted()), admin_plan(single));
-    let outcome = done(batch.next(refused::<AdminFollowUp>()));
+    assert_eq!(batch.next(accepted()), admin_plan(single.clone()));
+    assert_eq!(
+        batch.next(refused::<AdminFollowUp>()),
+        refusal(single, None)
+    );
+    let outcome = done(batch.next(child(true)));
     let reasons: Vec<_> = (outcome.rejections.iter())
         .map(|rejection| rejection.reason.as_str())
         .collect();
@@ -627,8 +742,9 @@ fn settles_unresolved_admin() {
     batch.first().unwrap();
     assert_eq!(batch.next(deferred(Some(dependency))), check(local.clone()));
     assert_eq!(batch.next(deferred(None)), check(crossing));
-    assert_eq!(batch.next(deferred(Some(dependency))), check(local));
-    let outcome = done(batch.next(deferred(None)));
+    assert_eq!(batch.next(deferred(Some(dependency))), check(local.clone()));
+    assert_eq!(batch.next(deferred(None)), refusal(local, None));
+    let outcome = done(batch.next(child(true)));
     assert_eq!(outcome.cross_topic, BTreeSet::from([dependency]));
     assert_eq!(outcome.rejections.len(), 1);
     assert_eq!(outcome.rejections[0].reason, "waiting");

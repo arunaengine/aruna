@@ -22,12 +22,14 @@ type Turn = Result<Next<Owned>, IoError>;
 
 #[derive(Debug, PartialEq)]
 enum OwnedStage {
+    Counters,
     Entries,
     Batches,
 }
 
 /// Reads the queued batches of each document from its order entries, then the create events
-/// those batches carry. A batch whose row is gone owns nothing.
+/// those batches carry. A batch whose row is gone owns nothing. The commit of each entry also
+/// writes the document's counter, which stays, so only a document with one has entries.
 #[derive(Debug, PartialEq)]
 pub struct OwnedEventsOperation {
     /// The documents with entries still to read, each with the last entry read of it.
@@ -44,7 +46,7 @@ impl OwnedEventsOperation {
                 .map(|document_id| (document_id, order_counter_key(document_id)))
                 .collect(),
             batches: BTreeSet::new(),
-            stage: OwnedStage::Entries,
+            stage: OwnedStage::Counters,
         }
     }
 
@@ -82,11 +84,24 @@ impl Operation for OwnedEventsOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Turn {
-        self.read_entries()
+        if self.documents.is_empty() {
+            return Ok(Next::Done(Owned::new()));
+        }
+        let counters = self.documents.iter();
+        let counters = counters.map(|(_, counter)| (APPLIED_ORDER_KEYSPACE, counter.clone()));
+        Ok(Next::Call(IoCall::Read(counters.collect())))
     }
 
     fn next(&mut self, result: IoResult) -> Turn {
         match self.stage {
+            OwnedStage::Counters => {
+                let mut counted = result
+                    .values()?
+                    .into_iter()
+                    .map(|counter| counter.is_some());
+                self.documents.retain(|_| counted.next().unwrap_or(true));
+                self.read_entries()
+            }
             OwnedStage::Entries => {
                 let read = std::mem::take(&mut self.documents).into_iter();
                 for ((document_id, _), (rows, next)) in read.zip(result.pages()?) {
@@ -138,12 +153,14 @@ mod tests {
         }
     }
 
-    // The events of a document's queued batches are owned; a batch whose row is gone owns none.
+    // The events of a document's queued batches are owned; a batch whose row is gone owns none. One
+    // read of the counters tells which documents ever had a batch, and only their entries are read.
     #[test]
     fn queued_batches_own() {
         let queued = batch(Ulid::from_parts(5, 1), Ulid::from_parts(10, 1));
         let document_id = queued.result.metadata_create_events[0].record.document_id;
-        let mut owned = OwnedEventsOperation::new([document_id, document_id]);
+        let other = Ulid::from_parts(document_id.timestamp_ms() + 1, 0);
+        let mut owned = OwnedEventsOperation::new([other, document_id, document_id]);
         let counter = order_counter_key(document_id);
         let page = |after: Key| {
             let asked = (
@@ -154,7 +171,13 @@ mod tests {
             );
             Ok(Next::Call(IoCall::pages([asked])))
         };
-        assert_eq!(owned.first(), page(counter.clone()));
+        let counters = [counter.clone(), order_counter_key(other)];
+        let counters = counters.map(|key| (APPLIED_ORDER_KEYSPACE, key));
+        let read = Ok(Next::Call(IoCall::Read(counters.to_vec())));
+        assert_eq!(owned.first(), read);
+        let counted = Value::from(2u64.to_be_bytes().to_vec());
+        let entries_read = owned.next(IoResult::Values(vec![Some(counted), None]));
+        assert_eq!(entries_read, page(counter.clone()));
         let gone = Ulid::from_parts(6, 1);
         let rows = [(0, queued.id), (1, gone)].map(|(sequence, id)| {
             let entry = order_entry_key(document_id, sequence);
@@ -178,5 +201,13 @@ mod tests {
         let read = IoResult::Values(vec![Some(stored), None]);
         let expected = Owned::from([(document_id, Ulid::from_parts(10, 1))]);
         assert_eq!(owned.next(read), Ok(Next::Done(expected)));
+
+        // Without any counter no entry is read at all.
+        let mut free = OwnedEventsOperation::new([document_id, other]);
+        free.first().unwrap();
+        let done = free.next(IoResult::Values(vec![None, None]));
+        assert_eq!(done, Ok(Next::Done(Owned::new())));
+        let mut empty = OwnedEventsOperation::new([]);
+        assert_eq!(empty.first(), Ok(Next::Done(Owned::new())));
     }
 }

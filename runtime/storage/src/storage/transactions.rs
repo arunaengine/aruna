@@ -419,19 +419,26 @@ pub(super) fn abort_blocked(cleanup: &Mutex<BTreeMap<Ulid, CleanupEntry>>, txn_i
     })
 }
 
-/// The answer a commit gets from its cleanup state alone, if any; an open entry turns queued.
-/// `open` tells whether the transaction is still open, which an unknown commit retries.
+/// The answer a commit gets from its cleanup state alone. Without one the storage thread has taken
+/// the commit. `open` tells whether the transaction is still open, which an unknown commit retries.
 pub(super) fn commit_gate(
     cleanup: &Mutex<BTreeMap<Ulid, CleanupEntry>>,
     txn_id: Ulid,
     open: bool,
 ) -> Option<StorageEvent> {
     let mut pending = cleanup.lock();
-    let entry = pending.get_mut(&txn_id)?;
+    let Some(entry) = pending.get_mut(&txn_id) else {
+        let error = StorageError::TransactionNotFound;
+        return Some(StorageEvent::Error { error });
+    };
     let error = match entry.kind {
         CleanupKind::Abort | CleanupKind::Aborted => StorageError::TransactionConflict,
         CleanupKind::CommitUnknown if !open => StorageError::CommitFailed,
-        CleanupKind::CommitQueued | CleanupKind::CommitUnknown => return None,
+        CleanupKind::CommitQueued | CleanupKind::CommitUnknown => {
+            // Taken, so its caller cannot withdraw it any more.
+            entry.queued = false;
+            return None;
+        }
         CleanupKind::Open => {
             entry.kind = CleanupKind::CommitQueued;
             return None;

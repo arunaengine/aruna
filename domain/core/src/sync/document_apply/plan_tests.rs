@@ -23,6 +23,7 @@ use super::registry::{
     DocumentLifecyclePlan, GraphLifecyclePlan, PidMappingPlan, PolicyDocumentPlan, Row,
 };
 use super::{ApplyError, PlacementOutcome};
+use crate::admin_documents::{AdminDocumentOperation, AdminDocumentTarget, KnownClocks};
 use crate::calls::{IoCall, IoResult, Next};
 use crate::config_authority::AdminEventValidation;
 use crate::deferred_topics::DocumentSyncDependency;
@@ -31,7 +32,7 @@ use crate::document::{
     DocumentReconcileResult, DocumentSyncRevision, DocumentTarget, order_counter_key,
     order_entry_key,
 };
-use crate::effects::{Effect, StorageEffect};
+use crate::effects::{Effect, IterStart, StorageEffect};
 use crate::events::{Event, StorageEvent};
 use crate::keyspaces::{
     APPLIED_OPS_KEYSPACE, APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE,
@@ -51,7 +52,7 @@ use crate::structs::execution::job::identity::JobId;
 use crate::structs::identity::group_delete::{
     GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
 };
-use crate::structs::identity::realm::RealmConfigDocument;
+use crate::structs::identity::realm::{RealmConfigDocument, RealmId};
 use crate::structs::persistent_id::{
     PersistentIdMapping, PersistentIdRevision, persistent_id_change, persistent_id_key,
     persistent_id_target,
@@ -100,16 +101,24 @@ fn scan_answer(effect: Effect, stored: &Stored) -> IoResult {
     let Effect::Storage(StorageEffect::Iter {
         key_space,
         prefix,
+        start,
         limit,
         ..
     }) = effect
     else {
         panic!("a plan asked for other I/O: {effect:?}");
     };
+    let after = |key: &Key| match &start {
+        Some(IterStart::After(start)) => key > start,
+        Some(IterStart::At(start)) => key >= start,
+        None => true,
+        Some(other) => panic!("a plan scans forward, not from {other:?}"),
+    };
     let values = stored
         .iter()
         .filter(|((space, key), _)| {
             *space == key_space
+                && after(key)
                 && prefix
                     .as_ref()
                     .is_none_or(|prefix| key.starts_with(prefix.as_ref()))
@@ -1259,7 +1268,7 @@ fn check_refuses_topic() {
     let mut plan = check_plan(single_event(1));
     plan.topic_id = irokle::TopicId::from_bytes([9; 32]);
     let (validation, _) = run(plan, &nothing()).output();
-    assert!(matches!(validation, AdminEventValidation::Rejected(_)));
+    assert!(matches!(validation, AdminEventValidation::Invalid(_)));
 }
 
 #[test]
@@ -1269,7 +1278,41 @@ fn check_refuses_signature() {
     let (validation, _) = run(plan, &nothing()).output();
     assert_eq!(
         validation,
-        AdminEventValidation::Rejected("admin event is not signed by its origin node".to_string())
+        AdminEventValidation::Invalid("admin event is not signed by its origin node".to_string())
+    );
+}
+
+// A change of a group names its realm and what it is judged by, or it counts nowhere.
+#[test]
+fn check_needs_clocks() {
+    let group_id = Ulid::from_parts(5, 5);
+    let target = DocumentTarget::GroupAuthorization { group_id };
+    let verdict = |known_clocks: Option<KnownClocks>, realm_id: RealmId| {
+        let mut event = single_event(1);
+        event.target = AdminDocumentTarget::Group { group_id };
+        event.op = AdminDocumentOperation::DisplayNameSet {
+            display_name: "group".to_string(),
+        };
+        event.known_clocks = known_clocks;
+        (event.actor.realm_id, event.actor.user_id) = (realm_id, UserId::nil(realm_id));
+        let mut plan = check_plan(event);
+        plan.target = target.clone();
+        plan.placement.shard = 1;
+        plan.placement.strategy_id = Ulid::from_parts(4, 4);
+        plan.topic_id = target.sync_topic_id(realm(), &plan.placement);
+        let bytes = plan.event.signing_bytes(&plan.placement).unwrap();
+        plan.signature = iroh::SecretKey::from_bytes(&[2; 32]).sign(&bytes);
+        run(plan, &nothing()).output().0
+    };
+    let named = Some(KnownClocks::default());
+    let unnamed = "admin event does not name what its target is judged by".to_string();
+    let unnamed = AdminEventValidation::Rejected(unnamed);
+    assert_eq!(verdict(None, realm()), unnamed);
+    assert_ne!(verdict(named.clone(), realm()), unnamed);
+    let elsewhere = "admin event belongs to another realm".to_string();
+    assert_eq!(
+        verdict(named, RealmId::from_bytes([9; 32])),
+        AdminEventValidation::Invalid(elsewhere)
     );
 }
 
@@ -1309,4 +1352,87 @@ fn reads_missing_documents() {
         relay_allowed(&mut rows, config_topic(), actor(), realm()),
         Ok(false)
     );
+}
+
+// A restart after a grant and its cursor must still refresh the holder's watch digest.
+#[test]
+fn grant_keeps_refresh() {
+    use crate::admin_documents::{
+        AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
+    };
+    use crate::keyspaces::WATCH_INTEREST_KEYSPACE;
+    use crate::structs::execution::notification_watch::interest_dirty_key;
+    use crate::structs::identity::auth::Permission;
+    use crate::structs::identity::group::GroupAuthorizationDocument;
+
+    let group_id = group_id();
+    let owner = UserId::local(Ulid::from_parts(6, 1), realm());
+    let user_id = UserId::local(Ulid::from_parts(6, 2), realm());
+    let target = DocumentTarget::GroupAuthorization { group_id };
+    let role_id = Ulid::from_parts(7, 7);
+    let role = AdminRoleDefinition {
+        role_id,
+        name: "reader".to_string(),
+        permissions: BTreeMap::from([(format!("/{}/g/{group_id}/**", realm()), Permission::READ)]),
+    };
+    let changes = [
+        AdminDocumentOperation::GroupCreated {
+            realm_id: realm(),
+            display_name: "group".to_string(),
+            owner,
+        },
+        AdminDocumentOperation::GroupRoleCreated { role },
+        AdminDocumentOperation::GroupAssignmentAdded { role_id, user_id },
+    ];
+    let mut stored = nothing();
+    for (seq, op) in (1..).zip(changes) {
+        let mut event = single_event(seq);
+        event.target = AdminDocumentTarget::Group { group_id };
+        event.actor.user_id = owner;
+        event.observed.advance(event.origin_node_id, seq - 1);
+        event.op = op;
+        let plan = AdminOperationPlan {
+            target: target.clone(),
+            event,
+        };
+        let node = FollowUpNode {
+            from: AppliedStep::Metadata,
+            ..followup_node()
+        };
+        let identity = SyncQuarantineIdentity {
+            actor_seq: seq,
+            ..identity()
+        };
+        let grant = run(
+            QueuedApply {
+                plan,
+                node,
+                identity,
+            },
+            &stored,
+        );
+        grant.output.unwrap();
+        for row in grant.deletes {
+            stored.remove(&row);
+        }
+        for (space, key, value) in grant.writes {
+            stored.insert((space, key), value);
+        }
+        if seq < 3 {
+            stored.retain(|(space, _), _| {
+                ![APPLIED_SYNC_KEYSPACE, WATCH_INTEREST_KEYSPACE].contains(space)
+            });
+        }
+    }
+    let bytes = &stored[&(target.storage_keyspace(), target.storage_key())];
+    let group = GroupAuthorizationDocument::from_bytes(bytes).unwrap();
+    assert!(group.roles[&role_id].assigned_users.contains(&user_id));
+    let marker = (
+        WATCH_INTEREST_KEYSPACE,
+        Key::from(interest_dirty_key(realm())),
+    );
+    let queued = stored
+        .keys()
+        .any(|(space, _)| *space == APPLIED_SYNC_KEYSPACE);
+    assert!(stored.contains_key(&marker) || queued);
 }

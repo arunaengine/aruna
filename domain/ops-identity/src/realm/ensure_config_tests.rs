@@ -388,6 +388,7 @@ fn repeated_ensure_quiet() {
             origin_node_id: actor.node_id,
             origin_seq: 1,
             observed: AdminDocumentClock::default(),
+            known_clocks: None,
             actor: actor.clone(),
             op: AdminDocumentOperation::ConfigNodeEnsured {
                 node_id: actor.node_id,
@@ -408,6 +409,7 @@ fn repeated_ensure_quiet() {
             origin_node_id: actor.node_id,
             origin_seq: 2,
             observed: AdminDocumentClock::default(),
+            known_clocks: None,
             actor: actor.clone(),
             op: AdminDocumentOperation::HandleRangeGranted { range },
         })
@@ -602,6 +604,7 @@ fn overlay_clears_default() {
                 origin_node_id: actor.node_id,
                 origin_seq: 1,
                 observed: AdminDocumentClock::default(),
+                known_clocks: None,
                 actor: actor.clone(),
                 op: AdminDocumentOperation::ConfigStrategySet { strategy_id },
             })

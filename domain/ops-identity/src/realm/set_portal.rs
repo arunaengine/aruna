@@ -275,8 +275,9 @@ impl PortalWrite {
         }
         let mut admin_events = Vec::new();
         for operation in operations {
-            let id = self.write.ids.mint(self.write.now_ms);
-            admin_events.push(reducer_state.apply_operation(&self.config.actor, operation, id)?);
+            let minted = self.write.ids.mint_event(self.write.now_ms);
+            let event = reducer_state.apply_operation(&self.config.actor, operation, minted)?;
+            admin_events.push(event);
         }
         // Materialized reducer state keeps local and replicated conflict outcomes equal.
         apply_reducer_portal(&mut document, &reducer_state);

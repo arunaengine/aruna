@@ -80,7 +80,8 @@ fn step_to_fence(
 ) -> Result<Next<(Group, GroupAuthorizationDocument)>, CreateGroupError> {
     let config = activated_config(actor);
     write.first().unwrap();
-    let stored = IoResult::Values(vec![Some(config.to_bytes(actor).unwrap().into())]);
+    let config = Some(config.to_bytes(actor).unwrap().into());
+    let stored = IoResult::Values(vec![config, None, None]);
     assert!(matches!(
         write.next(stored),
         Ok(Next::Call(IoCall::Write(_)))
@@ -236,7 +237,7 @@ fn seeds_reducer_outbox() {
     for (index, event) in events.iter().enumerate() {
         assert_eq!(event.target, target);
         assert_eq!(event.origin_seq, index as u64 + 1);
-        assert_eq!(event.observed.sequence_for(&actor.node_id), index as u64);
+        assert_eq!(event.observed.sequence_for(actor.node_id), index as u64);
     }
     assert!(matches!(
         &events.last().unwrap().op,
@@ -262,7 +263,7 @@ fn schedule_finishes() {
     let realm_id = RealmId::from_bytes([5; 32]);
     let mut write = GroupCreate::new(config(actor(realm_id, 6, 7)));
     write.first().unwrap();
-    write.next(IoResult::Values(vec![None])).unwrap();
+    write.next(IoResult::Values(vec![None; 3])).unwrap();
     let Ok(Next::Then { output, calls }) = write.next(IoResult::Done) else {
         panic!("expected the group with the drain wake");
     };
@@ -434,7 +435,7 @@ fn zero_cap_rejects() {
         owner_cap: Some(0),
     });
     assert!(matches!(create.first(), Ok(Next::Call(IoCall::Read(_)))));
-    let result = create.next(IoResult::Values(vec![None]));
+    let result = create.next(IoResult::Values(vec![None; 3]));
     assert!(matches!(
         result,
         Err(CreateGroupError::GroupLimitReached { limit: 0 })

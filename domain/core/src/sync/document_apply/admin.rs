@@ -369,7 +369,23 @@ pub fn user_batch(
     if deactivating {
         writes.extend(due_writes(rows, event, true, None)?);
     }
-    for subject_id in &subject_ids {
+    let aliases: Vec<_> = changed_alias.into_iter().collect();
+    let (dropped, claims) = claim_rows(rows, &user, &subject_ids, &aliases)?;
+    deletes.extend(dropped);
+    writes.extend(claims);
+    Ok(Some((deletes, writes)))
+}
+
+/// The claims of `user` to these login subjects and linked logins, as the stored `user` holds them.
+pub(super) fn claim_rows(
+    rows: &mut PlanRows,
+    user: &User,
+    subject_ids: &[String],
+    aliases: &[UserId],
+) -> Step<(Deletes, Vec<Row>)> {
+    let user_id = user.user_id;
+    let (mut deletes, mut writes) = (Vec::new(), Vec::new());
+    for subject_id in subject_ids {
         let subject_key = subject_index_key(subject_id);
         let claims = rows.read(SUBJECT_CLAIMS_KEYSPACE, subject_key.clone())?;
         let mut claims = match claims {
@@ -388,7 +404,7 @@ pub fn user_batch(
             for other in claims.clone() {
                 if other != user_id
                     && let Some(record) = read_user(rows, other)?
-                    && merge_root(rows, &record, &user)? == Some(user_id)
+                    && merge_root(rows, &record, user)? == Some(user_id)
                 {
                     claims.remove(&other);
                 }
@@ -397,7 +413,7 @@ pub fn user_batch(
             // A merged account hands the subject to the current root of its merges, so the
             // subject never lacks an owner while the root's own addition is on its way. Until
             // that root is known and lists the account, the account's claim stays.
-            match merge_root(rows, &user, &user)? {
+            match merge_root(rows, user, user)? {
                 Some(primary) => {
                     claims.remove(&user_id);
                     claims.insert(primary);
@@ -425,13 +441,13 @@ pub fn user_batch(
         }
     }
     // Claims of the linked login; more than one claim leaves it unusable until resolved.
-    if let Some(alias) = changed_alias {
-        let key = ByteView::from(crate::link::alias_claims_key(&alias));
+    for alias in aliases {
+        let key = ByteView::from(crate::link::alias_claims_key(alias));
         let mut claims = match rows.read(FEDERATION_KEYSPACE, key.clone())? {
             Some(bytes) => postcard::from_bytes::<BTreeSet<UserId>>(&bytes).map_err(invalid)?,
             None => BTreeSet::new(),
         };
-        if user.alias_user_ids.contains(&alias) {
+        if user.alias_user_ids.contains(alias) {
             claims.insert(user_id);
         } else {
             claims.remove(&user_id);
@@ -443,7 +459,7 @@ pub fn user_batch(
             writes.push((FEDERATION_KEYSPACE, key, value.into()));
         }
     }
-    Ok(Some((deletes, writes)))
+    Ok((deletes, writes))
 }
 
 fn group_entries(

@@ -1483,7 +1483,7 @@ async fn window_refills_slots() {
     // The opening window has no members; the group run above holds them.
     assert_eq!(operation.start().len(), 1);
     let end = run_window(
-        &mut ParentRun(&mut operation, None),
+        &mut ParentRun(&mut operation, None, 0),
         &mut run,
         &mut Vec::new(),
         GroupEnd::Expired,

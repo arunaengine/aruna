@@ -1,26 +1,33 @@
-//! Answers who held which role when an author made a change, and who stays as the last
-//! administrator. Replaced versions of roles and assignments are kept for that.
+//! Answers who held which role and which node was a member when an author made a change, and who
+//! stays as the last administrator. Replaced versions of all three are kept for that.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
+use ulid::Ulid;
 
 use super::paths::{
+    CONFIG_NODE_PREFIX, GROUP_OWNER_PATH, JOB_FAMILY_PATH, config_node_path, decode_node_kind,
     event_observes_dot, group_role_path, group_user_path, parse_group_assignment, parse_group_role,
     parse_realm_assignment, parse_realm_role, realm_role_path, realm_user_path,
     role_definition_value,
 };
+use super::placement::PLACEMENT_STRATEGY_PREFIX;
 use super::{AdminAttributeVersion, AdminDocumentState};
 use crate::admin_documents::{
     AdminDocumentClock, AdminDocumentDot, AdminDocumentEvent, AdminDocumentOperation,
     AdminDocumentTarget, AdminRoleDefinition,
 };
+use crate::id::NodeId;
 use crate::id_mint::named_id;
+use crate::join_request::{JoinRequest, request_path};
 use crate::structs::identity::auth::Role;
 use crate::structs::identity::group::GroupAuthorizationDocument;
-use crate::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
+use crate::structs::identity::realm::{
+    RealmAuthorizationDocument, RealmConfigDocument, RealmId, RealmNodeKind,
+};
 use crate::types::RoleId;
 use crate::user::id::UserId;
 
@@ -51,6 +58,80 @@ impl AdminDocumentState {
             })
         });
         held.collect()
+    }
+
+    /// The kind `node_id` had for an author who had seen the `known` events of this realm config,
+    /// `None` when it was no member. `stored` gives what this state never recorded.
+    pub fn kind_known(
+        &self,
+        node_id: &NodeId,
+        stored: Option<&RealmConfigDocument>,
+        known: &AdminDocumentClock,
+    ) -> Option<RealmNodeKind> {
+        let path = config_node_path(node_id);
+        if self.versions(&path).is_empty() {
+            return stored?.node_kind(node_id).cloned();
+        }
+        decode_node_kind(&self.value_known(&path, Some(known))??)
+    }
+
+    /// Whether an author who had seen the `known` events had heard of `node_id` at all, also of its
+    /// removal; `None` when this state never recorded the node.
+    pub fn node_seen(&self, node_id: &NodeId, known: &AdminDocumentClock) -> Option<bool> {
+        let versions = self.versions(&config_node_path(node_id));
+        let seen = |version: &RightsVersion| known.observes(&version.dot);
+        (!versions.is_empty()).then(|| versions.iter().any(seen))
+    }
+
+    /// The owner of this group for an author whose clock was `known`, `None` when they had not
+    /// seen its creation. `stored` is the owner of a group this state never recorded.
+    pub fn owner_known(
+        &self,
+        stored: Option<UserId>,
+        known: &AdminDocumentClock,
+    ) -> Option<UserId> {
+        if self.versions(GROUP_OWNER_PATH).is_empty() {
+            return stored;
+        }
+        let owner = self.value_known(GROUP_OWNER_PATH, Some(known))??;
+        UserId::from_string(&owner).ok()
+    }
+
+    /// The membership request `request_id` as an author whose clock was `known` had seen it.
+    pub fn request_known(
+        &self,
+        request_id: Ulid,
+        known: &AdminDocumentClock,
+    ) -> Option<JoinRequest> {
+        let request = self.value_known(&request_path(request_id), Some(known))??;
+        serde_json::from_str(&request).ok()
+    }
+
+    /// The value of `path` as the author of `event` had seen it, with their own events before.
+    pub(super) fn value_seen(&self, event: &AdminDocumentEvent, path: &str) -> Option<String> {
+        let mut known = event.observed.clone();
+        known.advance(event.origin_node_id, event.origin_seq.saturating_sub(1));
+        self.value_known(path, Some(&known))?
+    }
+
+    /// The events of this realm config that added, changed or removed a node. Replaced ones are
+    /// named too: a clock with a gap would let the version before the gap count again.
+    pub fn node_clock(&self) -> AdminDocumentClock {
+        let nodes = |path: &str| {
+            let path = path.strip_prefix(REPLACED_PREFIX).unwrap_or(path);
+            path.starts_with(CONFIG_NODE_PREFIX)
+        };
+        let live = (self.user_subject_ids.iter()).filter(|(path, _)| nodes(path));
+        let equal = (self.equivalent_value_dots.iter()).filter(|(path, _)| nodes(path));
+        let conflicts = (self.conflicts.iter()).filter(|(path, _)| nodes(path));
+        let dots = (live.map(|(_, version)| version.dot))
+            .chain(equal.flat_map(|(_, dots)| dots.iter().copied()))
+            .chain(conflicts.flat_map(|(_, conflict)| conflict.values.iter().map(|v| v.dot)));
+        let mut clock = AdminDocumentClock::default();
+        for dot in dots {
+            clock.advance(dot.origin_node_id, dot.origin_seq);
+        }
+        clock
     }
 
     /// Whether an author whose clock was `known` had seen somebody hold an administrator role.
@@ -136,10 +217,18 @@ impl AdminDocumentState {
             .map(|(user, _)| *user)
     }
 
-    /// Keeps the versions of a role or an assignment that `event` replaces at `path`, before it
-    /// does. Events that did not know of each other can replace the same version.
+    /// Keeps the versions of a role, an assignment, a node or a placement strategy that `event`
+    /// replaces at `path`, before it does. Events that did not know of each other can replace the
+    /// same version.
     pub(super) fn keep_replaced(&mut self, event: &AdminDocumentEvent, path: &str, removal: bool) {
-        if !path.starts_with("group.roles.") && !path.starts_with("realm.roles.") {
+        let kept = [
+            "group.roles.",
+            "realm.roles.",
+            CONFIG_NODE_PREFIX,
+            PLACEMENT_STRATEGY_PREFIX,
+            JOB_FAMILY_PATH,
+        ];
+        if !kept.iter().any(|prefix| path.starts_with(prefix)) {
             return;
         }
         for mut version in self.versions(path) {

@@ -381,7 +381,7 @@ async fn failed_run_singly() {
     }
 }
 
-// A publish larger than one run keeps the order of each topic over its runs and events.
+// A part larger than one run keeps the order of each topic over its runs and events.
 #[tokio::test]
 async fn long_publish_splits() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -392,19 +392,103 @@ async fn long_publish_splits() {
     )
     .await;
     create_shards(&service, 3);
-    let documents: Vec<_> = (1..=800)
+    let documents: Vec<_> = (1..=2_400)
         .flat_map(|number| [2, 0, 1].map(|shard| upsert(shard, number)))
         .collect();
     let before = syncs(&service);
     published(&service, &documents).await;
-    assert_eq!(syncs(&service) - before, 2);
+    // Two runs of each topic, whose commits may share their disk syncs.
+    assert!((2..=6).contains(&(syncs(&service) - before)));
     for shard in 0..3 {
-        assert_eq!(numbers(&service, shard), (1..=800).collect::<Vec<u64>>());
+        assert_eq!(numbers(&service, shard), (1..=2_400).collect::<Vec<u64>>());
         let own = actor_id_for(shard_topic(shard), service.node().peer_id());
         let clock = service.node().storage().actor_clock(&shard_topic(shard));
-        // The genesis, a full signed event and the rest of the first run, and the second run.
-        assert_eq!(clock.expect("clock reads").get(&own), 4);
+        // The genesis, four full signed events of the first run, and the second run.
+        assert_eq!(clock.expect("clock reads").get(&own), 6);
     }
+    service.shutdown().await;
+}
+
+// The parts of a publish run side by side and share no publish lock, so each topic holds its events
+// in the order of the documents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parts_keep_order() {
+    // More topics than there are publish locks.
+    const SHARDS: u32 = 96;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let policy = FjallPersistPolicy::Buffer;
+    let service = open_runs(DatabaseKind::default(), policy, dir.path()).await;
+    create_shards(&service, SHARDS);
+    let documents: Vec<_> = (1..=12)
+        .flat_map(|number| (0..SHARDS).map(move |shard| upsert(shard, number)))
+        .collect();
+    let parts = service.publish_parts(documents.clone(), (Vec::new(), Vec::new()));
+    assert_eq!(parts.len(), 4);
+    let mut owners = BTreeMap::new();
+    for (part, documents) in parts.iter().enumerate() {
+        assert!(documents.is_sorted_by_key(|document| document.index));
+        for document in documents {
+            let DocumentSyncPublish::Upsert { target, change, .. } = &document.document else {
+                panic!("the tests publish upserts");
+            };
+            let lock = service.lock_place(target.sync_topic_id(realm(), &change.placement));
+            let owner = *owners.entry(lock).or_insert(part);
+            assert_eq!(owner, part, "two parts wait for one lock");
+        }
+    }
+    published(&service, &documents).await;
+    for shard in 0..SHARDS {
+        assert_eq!(numbers(&service, shard), (1..=12).collect::<Vec<u64>>());
+    }
+    service.shutdown().await;
+}
+
+// An origin keeps its order over all of its topics, so a publish that holds its events stays whole:
+// where the first one must retry, the later ones wait on every topic and the others go out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_batch_whole() {
+    const SHARDS: u32 = 72;
+    const ADMIN: u32 = 8;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let policy = FjallPersistPolicy::Buffer;
+    let service = open_runs(DatabaseKind::default(), policy, dir.path()).await;
+    create_shards(&service, SHARDS);
+    let user_id = UserId::local(Ulid::from_parts(91, 1), realm());
+    let admin = |shard: u32| {
+        let (target, placement) = shard_target(shard);
+        let name = format!("name-{shard}");
+        let event = test_admin_event(
+            Ulid::from_parts(1, u128::from(shard)),
+            AdminDocumentTarget::User { user_id },
+            &test_actor(2, user_id, realm()),
+            u64::from(shard) + 1,
+            AdminDocumentOperation::UserNameSet { name },
+        );
+        DocumentSyncPublish::AdminOperation {
+            target,
+            origin_signature: Some(sign_as_origin(&event, &placement)),
+            event: Box::new(event),
+            placement,
+            allow_genesis: true,
+        }
+    };
+    let plain = (1..=8).flat_map(|number| (ADMIN..SHARDS).map(move |shard| upsert(shard, number)));
+    let documents: Vec<_> = (0..ADMIN).map(admin).chain(plain).collect();
+    let (count, waiting) = (documents.len(), ADMIN as usize);
+    let moved = vec![Some([0; 32])];
+    let event = service
+        .publish_expecting(documents, Vec::new(), moved, Vec::new())
+        .await;
+    let DocumentNetEvent::DocumentsPartiallyPublished {
+        published_indices,
+        retry_indices,
+        ..
+    } = event
+    else {
+        panic!("only the events of the origin retry: {event:?}");
+    };
+    assert_eq!(retry_indices, (0..waiting).collect::<Vec<_>>());
+    assert_eq!(published_indices, (waiting..count).collect::<Vec<_>>());
     service.shutdown().await;
 }
 

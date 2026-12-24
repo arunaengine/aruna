@@ -6,7 +6,9 @@
 use aruna_core::id_mint::IdMint;
 use std::collections::HashSet;
 
-use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget, roles_narrowed};
+use aruna_core::admin_documents::{
+    AdminDocumentOperation, AdminDocumentTarget, KnownClocks, roles_narrowed,
+};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
@@ -29,6 +31,7 @@ use crate::admin_roles::RoleScope;
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
 use crate::auth::checked_write::CheckedWrite;
 use crate::auth::epoch_due::DueMarks;
+use crate::auth::known_clocks::{clock_reads, known_clocks};
 use crate::realm::mutate_placement::is_management;
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
@@ -219,18 +222,21 @@ impl Operation for SetAdminWrite {
         let realm_id = self.config.actor.realm_id;
         let config = DocumentTarget::RealmConfig { realm_id };
         let target = AdminDocumentTarget::Realm { realm_id };
+        let [nodes, _] = clock_reads(realm_id);
         Ok(Next::Call(IoCall::Read(vec![
             (config.storage_keyspace(), config.storage_key()),
             (AUTH_KEYSPACE, (*realm_id.as_bytes()).into()),
             (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
+            nodes,
         ])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<HashSet<UserId>>, SetAdminError> {
         match self.stage {
             Stage::Read => {
-                let [config, auth, reducer] = aruna_core::rows::values::<3>(result)?;
-                self.emit_write(config.as_ref(), auth.as_ref(), reducer.as_ref())
+                let [config, auth, reducer, nodes] = aruna_core::rows::values::<4>(result)?;
+                let known = known_clocks(nodes, None)?;
+                self.emit_write(config.as_ref(), auth.as_ref(), reducer.as_ref(), &known)
             }
             Stage::Write if !self.deletes.is_empty() => {
                 result.done()?;
@@ -271,6 +277,7 @@ impl SetAdminWrite {
         config_value: Option<&Value>,
         auth_value: Option<&Value>,
         state_value: Option<&Value>,
+        known: &KnownClocks,
     ) -> Result<Next<HashSet<UserId>>, SetAdminError> {
         let actor = &self.config.actor;
         let (Some(config_value), Some(auth_value)) = (config_value, auth_value) else {
@@ -308,7 +315,7 @@ impl SetAdminWrite {
             admin_events.push(reducer_state.apply_operation(
                 actor,
                 AdminDocumentOperation::RealmRoleAdded { role_id },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
         let user_id = self.config.user_id;
@@ -320,7 +327,7 @@ impl SetAdminWrite {
         admin_events.push(reducer_state.apply_operation(
             actor,
             change,
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?);
 
         let roles_before = auth_doc.roles.clone();
@@ -368,7 +375,7 @@ impl SetAdminWrite {
                 actor.node_id,
                 document_target.clone(),
                 Vec::new(),
-                DocumentOutboxEvent::admin(admin_event),
+                DocumentOutboxEvent::known_admin(admin_event, known),
                 placement,
                 false,
             );

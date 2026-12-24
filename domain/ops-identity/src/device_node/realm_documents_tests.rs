@@ -172,12 +172,17 @@ fn ignores_forged_origins() {
     assert!(
         !trim_clock(&inflated, &origins)
             .origins
-            .contains_key(&node(7))
+            .contains_key(&node(7).into())
     );
 
     // A copy is stored under the trimmed clock, so nothing forged is kept.
     let accepted = answer(&[1, 2], &[(1, 4), (7, u64::MAX)]);
     assert_eq!(accepted.clock, clock(&[(1, 4)]));
+
+    // A node restored from a backup counts on in another series, which the marker keeps.
+    let restored = clock(&[(1, 4), (1, (7 << 32) | 2)]);
+    assert_eq!(trim_clock(&restored, &origins), restored);
+    assert!(!covers(&clock(&[(1, 4)]), &restored, &origins));
 }
 
 // One refusal round proves nothing, two report removal, and a working fetch clears it.

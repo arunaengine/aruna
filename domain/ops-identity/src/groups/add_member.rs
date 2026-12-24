@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::admin_documents::AdminDocumentTarget;
+use aruna_core::admin_documents::{AdminDocumentTarget, KnownClocks};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::effects::Effect;
@@ -319,8 +319,8 @@ impl Operation for MemberAddition {
     fn next(&mut self, result: IoResult) -> Result<Next<AddedMember>, AddUserError> {
         match self.stage {
             Stage::Read => {
-                let [auth_doc, reducer, realm_config] = aruna_core::rows::values::<3>(result)?;
-                self.emit_auth_write(auth_doc, reducer, realm_config)
+                let (documents, known) = super::member_rows(result)?;
+                self.emit_auth_write(documents, &known)
             }
             Stage::Write if !self.deletes.is_empty() => {
                 result.done()?;
@@ -371,9 +371,8 @@ impl MemberAddition {
 
     fn emit_auth_write(
         &mut self,
-        auth_doc: Option<ByteView>,
-        reducer_state_value: Option<ByteView>,
-        realm_config_value: Option<ByteView>,
+        [auth_doc, reducer_state_value, realm_config_value]: [Option<ByteView>; 3],
+        known: &KnownClocks,
     ) -> Result<Next<AddedMember>, AddUserError> {
         let mut auth_doc = super::parse_auth_record(auth_doc)?.ok_or(AddUserError::DocNotFound)?;
         let role_ids = sorted_role_ids(&self.input.role_ids);
@@ -470,7 +469,7 @@ impl MemberAddition {
                 self.input.actor.node_id,
                 document_target.clone(),
                 Vec::new(),
-                DocumentOutboxEvent::admin(event.clone()),
+                DocumentOutboxEvent::known_admin(event.clone(), known),
                 placement,
                 false,
             )

@@ -109,7 +109,8 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         | names::SYNC_BASE_KEYSPACE
         | names::SYNC_UPLOAD_KEYSPACE
         | names::SYNC_LOG_KEYSPACE
-        | names::SYNC_ORIGIN_KEYSPACE => Kind::Absent,
+        | names::SYNC_ORIGIN_KEYSPACE
+        | names::ADMIN_WAITING_KEYSPACE => Kind::Absent,
         names::DOCUMENT_INDEX_KEYSPACE
         | names::IRI_INDEX_KEYSPACE
         | names::DATA_LINK_KEYSPACE

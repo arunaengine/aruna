@@ -10,6 +10,7 @@ use super::admin::{AdminFollowUp, AdminOperationPlan, ConfigRunPlan};
 use super::distribution::{DistributionPlan, Handled};
 use super::events::{ApplyEventPlan, ApplyOutcome};
 use super::registry::Row;
+use super::stated::StatePlan;
 use super::{ApplyError, Step, invalid};
 use crate::document::{
     AppliedStep, AppliedSync, DocumentReconcileResult, DocumentTarget, applied_sync_entry,
@@ -19,6 +20,7 @@ use crate::id::NodeId;
 use crate::keyspaces::APPLIED_ORDER_KEYSPACE;
 use crate::operation::TransactionMode;
 use crate::row_plan::{PlanRows, Planned, RowPlan};
+use crate::structs::execution::notification_watch::dirty_marker_write;
 use crate::structs::identity::realm::RealmId;
 use crate::structs::sync_quarantine::SyncQuarantineIdentity;
 
@@ -47,9 +49,23 @@ impl<P> QueuedApply<P> {
     }
 
     /// An admin change counts as applied once it changed rows; a duplicate changes none.
-    fn queue_target<T>(&self, planned: Planned<T>, target: &DocumentTarget) -> Step<Planned<T>> {
+    fn queue_target<T>(
+        &self,
+        mut planned: Planned<T>,
+        target: &DocumentTarget,
+    ) -> Step<Planned<T>> {
         if planned.writes.is_empty() && planned.deletes.is_empty() {
             return Ok(planned);
+        }
+        // Rights decide which watches count here. The marker of this commit outlasts a stop
+        // before the pass asks for the new digest.
+        if let DocumentTarget::GroupAuthorization { .. }
+        | DocumentTarget::RealmAuthorization { .. }
+        | DocumentTarget::RealmConfig { .. } = target
+        {
+            let generation = followup_id(&[self.identity]);
+            let marker = dirty_marker_write(self.node.realm_id, generation);
+            planned.writes.push(marker);
         }
         let result = DocumentReconcileResult {
             targets: vec![target.clone()],
@@ -123,6 +139,20 @@ impl RowPlan for QueuedApply<DistributionPlan> {
 
     fn conflict_retries() -> u32 {
         DistributionPlan::conflict_retries()
+    }
+}
+
+impl RowPlan for QueuedApply<StatePlan> {
+    type Output = Result<bool, String>;
+    type Error = ApplyError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Step<Planned<Self::Output>> {
+        let planned = self.plan.plan(rows)?;
+        self.queue_target(planned, &self.plan.target)
+    }
+
+    fn conflict_retries() -> u32 {
+        StatePlan::conflict_retries()
     }
 }
 

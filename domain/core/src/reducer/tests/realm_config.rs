@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::id_mint::NewEvent;
 
 #[test]
 fn realm_config_deterministically() {
@@ -1209,6 +1210,135 @@ fn node_history_kept() {
     assert!(!open(&before), "a clock before the addition");
     assert!(open(&member) && !open(&gap) && open(&again));
     assert!(again.covers(&member) && !member.covers(&again));
+}
+
+/// The clock and the event after each change of a node's kind; `None` removes the node.
+fn node_changes(
+    changes: &[(u8, u8, Option<RealmNodeKind>)],
+) -> (AdminDocumentState, Vec<AdminDocumentClock>) {
+    let mut state = realm_config_state();
+    let change = |(origin, changed, kind): &(u8, u8, Option<RealmNodeKind>)| {
+        let node_id = node(*changed);
+        let op = match kind.clone() {
+            Some(kind) => AdminDocumentOperation::ConfigNodeEnsured { node_id, kind },
+            None => AdminDocumentOperation::ConfigNodeRemoved {
+                node_id,
+                cutoffs: Vec::new(),
+            },
+        };
+        let changed = state.apply_operation(&actor(node(*origin)), op, Ulid::generate());
+        changed.unwrap();
+        state.clock.clone()
+    };
+    let clocks = changes.iter().map(change).collect();
+    (state, clocks)
+}
+
+// A config event counts by the kind its origin had for its own clock: a removed manager's event
+// from before the removal still does, one that saw the removal does not.
+#[test]
+fn kinds_follow_clocks() {
+    use crate::config_authority::{AdminEventValidation, validate_config_authority};
+    use RealmNodeKind::{Management, Server};
+    let (mut state, clocks) = node_changes(&[
+        (1, 1, Some(Management)),
+        (1, 5, Some(Server)),
+        (1, 5, Some(Management)),
+        (1, 5, None),
+        (1, 5, Some(Server)),
+    ]);
+    let kinds = [None, Some(Server), Some(Management), None, Some(Server)];
+    let config = RealmConfigDocument::default_for_realm(realm_id(), Vec::new());
+    for (clock, kind) in clocks.iter().zip(&kinds) {
+        assert_eq!(state.kind_known(&node(5), None, clock), *kind);
+        // Its removal does not undo that somebody had heard of the node.
+        let heard = Some(*clock != clocks[0]);
+        assert_eq!(state.node_seen(&node(5), clock), heard);
+        let op = AdminDocumentOperation::ConfigDescriptionSet {
+            description: "by node 5".to_string(),
+        };
+        let event = realm_config_event(9, node(5), 1, clock.clone(), op);
+        let verdict = validate_config_authority(Some(&config), &event, Some(&state));
+        let counts = verdict == AdminEventValidation::Accepted;
+        assert_eq!(counts, *kind == Some(Management), "{verdict:?}");
+    }
+
+    // Changes of two origins that did not know of each other leave no member.
+    let op = AdminDocumentOperation::ConfigNodeEnsured {
+        node_id: node(5),
+        kind: Management,
+    };
+    let beside = realm_config_event(8, node(2), 1, clocks[3].clone(), op);
+    state.apply(&beside).unwrap();
+    assert_eq!(state.kind_known(&node(5), None, &state.clock), None);
+    assert_eq!(state.kind_known(&node(5), None, &clocks[4]), Some(Server));
+}
+
+// A refused event moves only the clock, so the first node can still found the realm.
+#[test]
+fn refusal_keeps_founding() {
+    use crate::config_authority::{AdminEventValidation, validate_config_authority};
+    let mut state = realm_config_state();
+    state.clock.advance(node(9), 1);
+    let op = AdminDocumentOperation::ConfigNodeEnsured {
+        node_id: node(1),
+        kind: RealmNodeKind::Management,
+    };
+    let event = realm_config_event(1, node(1), 1, AdminDocumentClock::default(), op);
+    let verdict = validate_config_authority(None, &event, Some(&state));
+    assert_eq!(verdict, AdminEventValidation::Accepted);
+}
+
+// A restored node takes another one out without knowing that this one came back since. Its number
+// is higher only because the series is another one, so it closes no stretch it had not seen.
+#[test]
+fn restored_removal_closes() {
+    let join = [
+        (1, 1, Some(RealmNodeKind::Management)),
+        (1, 5, Some(RealmNodeKind::Server)),
+    ];
+    let (mut backup, _) = node_changes(&join);
+    let back = [(1, 5, None), (1, 5, Some(RealmNodeKind::Server))];
+    let (mut state, _) = node_changes(&[&join[..], &back].concat());
+    let removal = AdminDocumentOperation::ConfigNodeRemoved {
+        node_id: node(5),
+        cutoffs: Vec::new(),
+    };
+    let minted = NewEvent {
+        id: Ulid::generate(),
+        series: 7,
+    };
+    let removal = backup.apply_operation(&actor(node(1)), removal, minted);
+    state.apply(&removal.unwrap()).unwrap();
+    let intervals = state.node_intervals().into_iter();
+    let mut removals: Vec<(u64, usize)> = intervals
+        .filter(|interval| interval.node_id == node(5))
+        .map(|interval| (interval.added.origin_seq, interval.removed.len()))
+        .collect();
+    removals.sort();
+    assert_eq!(removals, [(2, 2), (4, 0)]);
+}
+
+// The clock of the node changes names replaced ones too. Without them the first kind of node 5
+// would count again, since the later change of node 1 covers it and its successor would be missing.
+#[test]
+fn node_clock_closed() {
+    use RealmNodeKind::{Management, Server};
+    let (mut state, clocks) = node_changes(&[
+        (1, 5, Some(Server)),
+        (2, 5, Some(Management)),
+        (3, 5, None),
+        (1, 6, Some(Server)),
+    ]);
+    let nodes = clocks[3].clone();
+    let description = AdminDocumentOperation::ConfigDescriptionSet {
+        description: "names no node".to_string(),
+    };
+    let other = state.apply_operation(&actor(node(4)), description, Ulid::generate());
+    other.unwrap();
+    assert_eq!(state.node_clock(), nodes);
+    assert_ne!(state.clock, nodes);
+    assert_eq!(state.kind_known(&node(5), None, &nodes), None);
 }
 
 #[test]

@@ -20,9 +20,9 @@ use ulid::Ulid;
 use super::due_scan::ScannedJobs;
 use super::job_apply::StagedJob;
 use super::{
-    CommitFinishOperation, FinishedMaterializationJob, JobGroupOperation, JobMode,
-    MaterializationGroupOutcome, MaterializationTurn, MetadataMaterializationError, Opened,
-    elapsed, finished_document_id,
+    CommitFinishOperation, CommitOutcome, FinishedMaterializationJob, JobGroupOperation, JobMode,
+    MaterializationGroupOutcome, MaterializationTurn, MetadataMaterializationError, elapsed,
+    finished_document_id,
 };
 use crate::metadata::checkpoint::{CheckpointError, CheckpointOperation};
 use crate::metadata::deletion_guard::metadata_call;
@@ -37,6 +37,8 @@ pub(super) struct SetOutcome {
     pub(super) rest: Vec<ScannedJobs>,
     /// Documents with a due job that this set could not go on with.
     pub(super) stuck: Vec<Ulid>,
+    /// Whether a commit wrote changes for the link drain, or may have done so.
+    pub(super) marked: bool,
     pub(super) error: Option<MetadataMaterializationError>,
 }
 
@@ -238,10 +240,11 @@ impl JobSetOperation {
         self.outcome.finish_elapsed =
             (self.outcome.finish_elapsed).saturating_add(elapsed(self.commit_ms, self.now_ms));
         let mut part = Arc::unwrap_or_clone(std::mem::take(&mut self.committing));
-        let committed = result.child::<Opened, MetadataMaterializationError>();
+        let committed = result.child::<CommitOutcome, MetadataMaterializationError>();
         let committed = committed.map_err(MetadataMaterializationError::from);
         match committed.and_then(|committed| committed) {
-            Ok(records) => {
+            Ok(CommitOutcome { opened, marked }) => {
+                self.outcome.marked |= marked;
                 let rest = part
                     .documents()
                     .filter_map(|document| self.rest.remove(&document));
@@ -251,13 +254,13 @@ impl JobSetOperation {
                     .iter()
                     .filter_map(|job| job.checkpoint(&self.node));
                 self.checkpoints.extend(checkpoints);
-                if records.is_empty() {
+                if opened.is_empty() {
                     return self.commit();
                 }
                 self.stage = SetStage::Cache;
                 let generation = None;
                 return Ok(Next::Call(metadata_call(MetadataEffect::CacheRecords {
-                    records,
+                    records: opened,
                     generation,
                 })));
             }
@@ -278,6 +281,7 @@ impl JobSetOperation {
             // Its jobs are still due, so the next scan finds them.
             Err(MetadataMaterializationError::Storage(StorageError::TransactionConflict)) => {}
             Err(error) => {
+                self.outcome.marked = true;
                 self.outcome.stuck.extend(part.documents());
                 self.outcome.error.get_or_insert(error);
             }

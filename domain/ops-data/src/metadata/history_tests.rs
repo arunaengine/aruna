@@ -391,7 +391,8 @@ impl Holder {
                     target,
                     change,
                 }),
-                DocumentOutboxEvent::AdminOperation { .. } => {}
+                DocumentOutboxEvent::AdminOperation { .. }
+                | DocumentOutboxEvent::AdminState { .. } => {}
             }
         }
         for message in messages.iter_mut() {

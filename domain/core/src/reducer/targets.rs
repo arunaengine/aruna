@@ -862,7 +862,7 @@ impl AdminDocumentState {
                     .filter(|(removed_node, dot, observed)| {
                         *removed_node == node_id
                             && (observed.observes(&added)
-                                || (dot.origin_node_id == added.origin_node_id
+                                || (dot.origin() == added.origin()
                                     && dot.origin_seq > added.origin_seq))
                     })
                     .map(|(_, dot, _)| *dot)

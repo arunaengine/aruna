@@ -2,57 +2,94 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::distribution::validate_distribution_authority;
-use super::reads::{
-    group_authorization, realm_authorization, realm_config, reducer_state, relay_allowed,
-};
+use super::reads::{group_authorization, realm_authorization, reducer_state, shared_config};
 use super::{ApplyError, Step, invalid};
 use crate::admin_checks::{
     AdminOperationFamily, family_matches_targets, foreign_actor_allowed, has_write_permission,
-    origin_may_publish, revocation_origin_full, service_owner, validate_event_scope,
-    validate_shape,
+    revocation_origin_full, service_owner, validate_event_scope, validate_shape,
 };
 use crate::admin_documents::{
-    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
+    AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+    AdminRoleDefinition, EventOrigin, KnownClocks,
 };
-use crate::config_authority::{AdminEventValidation, validate_config_authority};
+use crate::config_authority::{AdminEventValidation, known_node_kind, validate_config_authority};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::DocumentTarget;
-use crate::keyspaces::GROUP_KEYSPACE;
+use crate::keyspaces::{ADMIN_WAITING_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE};
 use crate::operation::TransactionMode;
 use crate::reducer::AdminDocumentState;
 use crate::row_plan::{PlanRows, Planned, RowPlan};
+use crate::storage_entries::reducer_state_key;
 use crate::structs::identity::auth::Role;
-use crate::structs::identity::group::{Group, GroupAuthorizationDocument};
+use crate::structs::identity::group::Group;
 use crate::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use crate::structs::identity::user::User;
 use crate::structs::placement::record::PlacementRef;
-use crate::sync_checks::published_by;
-use crate::types::RoleId;
+use crate::types::{GroupId, Key, RoleId};
 use crate::user::validation::{MERGED_INTO_ATTRIBUTE, MERGED_PREFIX};
 
-/// The realm config and its reducer state, read once for a batch of admin events. Decoding both
-/// per event would be quadratic, and a buffered run applies nothing.
-#[derive(Debug, PartialEq)]
+/// The realm config, its reducer state and that of the realm roles, read once for a batch of admin
+/// events. Decoding them per event would be quadratic, and a buffered run applies nothing.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ConfigSnapshot {
     realm_id: RealmId,
-    config: Option<RealmConfigDocument>,
-    state: Option<AdminDocumentState>,
+    config: Option<Arc<RealmConfigDocument>>,
+    state: Option<Arc<AdminDocumentState>>,
+    /// Read only for the changes that name their clock.
+    rights: Option<RightsSnapshot>,
+}
+
+/// The stored realm roles and their reducer state.
+#[derive(Clone, Debug, PartialEq)]
+struct RightsSnapshot {
+    roles: Arc<HashMap<RoleId, Role>>,
+    state: Option<Arc<AdminDocumentState>>,
+}
+
+impl ConfigSnapshot {
+    /// Whether every event `known` names of the realm config and the realm roles was taken in.
+    fn covers(&self, known: &KnownClocks) -> bool {
+        let rights = (self.rights.as_ref()).and_then(|rights| rights.state.as_deref());
+        covered(self.state.as_deref(), &known.nodes) && covered(rights, &known.rights)
+    }
+
+    /// The kind the origin of `event` had in what its author knew.
+    fn origin_kind(
+        &self,
+        event: &AdminDocumentEvent,
+        known: &KnownClocks,
+    ) -> Option<RealmNodeKind> {
+        let (config, state) = (self.config.as_deref(), self.state.as_deref());
+        known_node_kind(config, state, &event.origin_node_id, &known.nodes)
+    }
+
+    /// The realm roles the author of `event` held in what they knew.
+    fn author_roles(&self, event: &AdminDocumentEvent, known: &KnownClocks) -> Vec<Role> {
+        let Some(RightsSnapshot { roles, state }) = &self.rights else {
+            return Vec::new();
+        };
+        let realm_id = self.realm_id;
+        let first = AdminDocumentState::new(AdminDocumentTarget::Realm { realm_id });
+        let state = state.as_deref().unwrap_or(&first);
+        state.roles_known(event.actor.user_id, roles, &known.rights)
+    }
 }
 
 /// Decides one replicated admin event; the snapshot serves the next event of the batch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValidateAdminPlan {
     pub topic_id: irokle::TopicId,
-    pub actor_id: irokle::ActorId,
     pub target: DocumentTarget,
     pub event: AdminDocumentEvent,
     pub realm_id: RealmId,
     pub placement: PlacementRef,
     pub signature: iroh::Signature,
+    /// The checked events of the same document that apply together with this one.
+    pub ahead: AdminDocumentClock,
     pub cache: Option<Arc<ConfigSnapshot>>,
 }
 
@@ -76,6 +113,8 @@ impl RowPlan for ValidateAdminPlan {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckedPlan<P> {
     pub checks: Vec<ValidateAdminPlan>,
+    /// The rows in which these events waited; they go with the install.
+    pub waited: Vec<Key>,
     pub plan: P,
 }
 
@@ -84,15 +123,18 @@ impl<P: RowPlan<Error = ApplyError>> RowPlan for CheckedPlan<P> {
     type Error = ApplyError;
 
     fn plan(&self, rows: &mut PlanRows) -> Step<Planned<Self::Output>> {
-        // A snapshot from outside this transaction could hold old rights.
-        let mut cache = None;
+        // Events of the config bring no snapshot, since it could be older than this transaction. All
+        // others are judged by the clocks they name, for which an older one that covers them is good.
+        let mut cache = self.checks.first().and_then(|check| check.cache.clone());
         for check in &self.checks {
             let verdict = validate_admin_event(rows, check, &mut cache)?;
             if verdict != AdminEventValidation::Accepted {
                 return Ok(Planned::output(Err(verdict)));
             }
         }
-        let planned = self.plan.plan(rows)?;
+        let mut planned = self.plan.plan(rows)?;
+        let waited = self.waited.iter().cloned();
+        (planned.deletes).extend(waited.map(|key| (ADMIN_WAITING_KEYSPACE, key)));
         let output = Ok(planned.output);
         Ok(Planned::changes(output, planned.deletes, planned.writes))
     }
@@ -108,59 +150,27 @@ pub fn validate_realm_authority(
     rows: &mut PlanRows,
     event: &AdminDocumentEvent,
     previous_state: Option<&AdminDocumentState>,
+    realm: &ConfigSnapshot,
 ) -> Step<AdminEventValidation> {
     let AdminDocumentTarget::Realm { realm_id } = event.target else {
         return Ok(AdminEventValidation::Rejected(
             "admin event target is not a realm authorization document".to_string(),
         ));
     };
-    let current_config = realm_config(rows, realm_id)?;
-    if let Some(config) = current_config.as_ref() {
-        if config.realm_id != realm_id {
-            return Ok(AdminEventValidation::Rejected(
-                "stored realm config has the wrong realm".to_string(),
-            ));
-        }
-        if !matches!(
-            config.node_kind(&event.origin_node_id),
-            Some(RealmNodeKind::Management)
-        ) {
-            return Ok(AdminEventValidation::Rejected(
-                "event origin is not a current management node".to_string(),
-            ));
-        }
-        let stored = realm_authorization(rows, realm_id)?.map(|auth| auth.roles);
-        let stored = stored.unwrap_or_default();
-        let first = AdminDocumentState::new(event.target.clone());
-        let state = previous_state.unwrap_or(&first);
-        return Ok(match realm_author_allowed(state, &stored, event) {
-            true => AdminEventValidation::Accepted,
-            false => AdminEventValidation::Rejected(
-                "actor lacked realm administrator authority".to_string(),
-            ),
-        });
+    let known = event.known_clocks.clone().unwrap_or_default();
+    if realm.origin_kind(event, &known) != Some(RealmNodeKind::Management) {
+        return Ok(AdminEventValidation::Rejected(
+            "event origin was no management node".to_string(),
+        ));
     }
-
-    let current_auth = realm_authorization(rows, realm_id)?;
-    let bootstrap = previous_state.is_none()
-        && current_auth.is_none()
-        && event.actor.user_id.is_nil_in(realm_id)
-        && matches!(
-            &event.op,
-            AdminDocumentOperation::RealmRoleCreated { role }
-                if !role.role_id.is_nil()
-                    && role.name == "realm_admin"
-                    && role.permissions == BTreeMap::from([(
-                        format!("/{realm_id}/admin/**"),
-                        crate::structs::identity::auth::Permission::WRITE,
-                    )])
-        );
-    Ok(if bootstrap {
-        AdminEventValidation::Accepted
-    } else {
-        AdminEventValidation::Deferred {
-            dependency: Some(DocumentSyncDependency::RealmConfig(realm_id)),
-            reason: "current realm config is unavailable".to_string(),
+    let stored = realm_authorization(rows, realm_id)?.map(|auth| auth.roles);
+    let stored = stored.unwrap_or_default();
+    let first = AdminDocumentState::new(event.target.clone());
+    let state = previous_state.unwrap_or(&first);
+    Ok(match realm_author_allowed(state, &stored, event) {
+        true => AdminEventValidation::Accepted,
+        false => {
+            AdminEventValidation::Rejected("actor lacked realm administrator authority".to_string())
         }
     })
 }
@@ -212,10 +222,13 @@ fn realm_author_allowed(
     handed || has_write_permission(author, &path, roles.iter())
 }
 
+/// Decides a change of a user by what its author had seen of the realm, and of the group that owns
+/// a service account.
 pub fn validate_user_authority(
     rows: &mut PlanRows,
     event: &AdminDocumentEvent,
     previous_state: Option<&AdminDocumentState>,
+    realm: &ConfigSnapshot,
 ) -> Step<AdminEventValidation> {
     let AdminDocumentTarget::User { user_id } = event.target else {
         return Ok(AdminEventValidation::Rejected(
@@ -223,42 +236,14 @@ pub fn validate_user_authority(
         ));
     };
     let realm_id = user_id.realm_id;
-    let Some(config) = realm_config(rows, realm_id)? else {
-        return Ok(AdminEventValidation::Deferred {
-            dependency: Some(DocumentSyncDependency::RealmConfig(realm_id)),
-            reason: "current realm config is unavailable".to_string(),
-        });
-    };
-    if config.realm_id != realm_id {
+    let known = event.known_clocks.clone().unwrap_or_default();
+    let kind = realm.origin_kind(event, &known);
+    let Some(origin_kind) = kind.filter(RealmNodeKind::is_sync_eligible) else {
         return Ok(AdminEventValidation::Rejected(
-            "stored realm config has the wrong realm".to_string(),
-        ));
-    }
-    let Some(origin_kind) = config
-        .node_kind(&event.origin_node_id)
-        .filter(|kind| kind.is_sync_eligible())
-    else {
-        return Ok(AdminEventValidation::Rejected(
-            "user admin event origin is not a publisher-capable realm node".to_string(),
+            "user admin event origin was no publisher-capable realm node".to_string(),
         ));
     };
-
-    let current_user = rows
-        .read(
-            DocumentTarget::User { user_id }.storage_keyspace(),
-            DocumentTarget::User { user_id }.storage_key(),
-        )?
-        .map(|bytes| User::from_bytes(&bytes))
-        .transpose()
-        .map_err(invalid)?;
-    if current_user
-        .as_ref()
-        .is_some_and(|user| user.user_id != user_id)
-    {
-        return Ok(AdminEventValidation::Rejected(
-            "stored user identity does not match the event".to_string(),
-        ));
-    }
+    let management = origin_kind == RealmNodeKind::Management;
 
     // Merge pointers move logins between accounts, so only a management node's merge sets them,
     // never a self-service or other attribute change.
@@ -269,82 +254,84 @@ pub fn validate_user_authority(
         }
         _ => false,
     };
-    if merge_key && !matches!(origin_kind, RealmNodeKind::Management) {
+    if merge_key && !management {
         return Ok(AdminEventValidation::Rejected(
             "merge attributes come only from a management node's merge".to_string(),
         ));
     }
-    let self_service = event.actor.user_id == user_id;
+    if event.actor.user_id == user_id {
+        return Ok(AdminEventValidation::Accepted);
+    }
     // Only the account owner links a login; the owner or a realm administrator unlinks it.
     let alias = matches!(
         event.op,
         AdminDocumentOperation::UserAliasAdded { .. }
             | AdminDocumentOperation::UserAliasRemoved { .. }
     );
-    let management_bootstrap = !alias
+    let alone = |origin: &EventOrigin| *origin == event.origin();
+    let bootstrap = !alias
         && event.actor.user_id.is_nil_in(realm_id)
-        && matches!(origin_kind, RealmNodeKind::Management)
+        && management
         && event.origin_seq <= 2
-        && previous_state.is_none_or(|state| {
-            state
-                .clock
-                .origins
-                .keys()
-                .all(|origin| *origin == event.origin_node_id)
-        });
-    let realm_admin = if self_service
-        || management_bootstrap
-        || matches!(event.op, AdminDocumentOperation::UserAliasAdded { .. })
-    {
-        false
-    } else {
-        let Some(auth) = realm_authorization(rows, realm_id)? else {
-            return Ok(AdminEventValidation::Deferred {
-                dependency: Some(DocumentSyncDependency::RealmAuthorization(realm_id)),
-                reason: "realm authorization state is unavailable".to_string(),
-            });
-        };
-        if auth.realm_id != realm_id {
-            return Ok(AdminEventValidation::Rejected(
-                "stored realm authorization has the wrong realm".to_string(),
-            ));
-        }
-        has_write_permission(
-            event.actor.user_id,
-            &format!("/{realm_id}/admin/u/{user_id}"),
-            auth.roles.values(),
-        )
-    };
-    let group_admin = if self_service || management_bootstrap || realm_admin || alias {
-        false
-    } else if let Some(group_id) = service_owner(event, previous_state, current_user.as_ref()) {
-        let Some(auth) = group_authorization(rows, group_id)? else {
-            return Ok(AdminEventValidation::Deferred {
-                dependency: Some(DocumentSyncDependency::GroupAuthorization(group_id)),
-                reason: "group authorization state is unavailable".to_string(),
-            });
-        };
-        has_write_permission(
-            event.actor.user_id,
-            &format!("/{realm_id}/g/{group_id}/admin"),
-            auth.roles.values(),
-        )
-    } else {
-        false
-    };
-    if !self_service && !management_bootstrap && !realm_admin && !group_admin {
-        return Ok(AdminEventValidation::Rejected(
-            "actor lacks current user write authority".to_string(),
-        ));
+        && event.observed.origins.keys().all(alone);
+    if bootstrap {
+        return Ok(AdminEventValidation::Accepted);
     }
-
-    Ok(AdminEventValidation::Accepted)
+    if !matches!(event.op, AdminDocumentOperation::UserAliasAdded { .. }) {
+        let path = format!("/{realm_id}/admin/u/{user_id}");
+        let roles = realm.author_roles(event, &known);
+        if has_write_permission(event.actor.user_id, &path, roles.iter()) {
+            return Ok(AdminEventValidation::Accepted);
+        }
+    }
+    if !alias {
+        let target = DocumentTarget::User { user_id };
+        let current_user = rows
+            .read(target.storage_keyspace(), target.storage_key())?
+            .map(|bytes| User::from_bytes(&bytes))
+            .transpose()
+            .map_err(invalid)?;
+        if let Some(group_id) = service_owner(event, previous_state, current_user.as_ref()) {
+            return group_manager_allowed(rows, event, (realm_id, group_id), &known);
+        }
+    }
+    Ok(AdminEventValidation::Rejected(
+        "actor lacked user write authority".to_string(),
+    ))
 }
 
+/// Whether the author administered the group of a service account in what they had seen of it. Only
+/// this verdict needs the group, so only here an event waits for it.
+fn group_manager_allowed(
+    rows: &mut PlanRows,
+    event: &AdminDocumentEvent,
+    (realm_id, group_id): (RealmId, GroupId),
+    known: &KnownClocks,
+) -> Step<AdminEventValidation> {
+    let named = known.group.as_ref().filter(|(named, _)| *named == group_id);
+    let clock = named.map(|(_, clock)| clock.clone()).unwrap_or_default();
+    let target = AdminDocumentTarget::Group { group_id };
+    let state = reducer_state(rows, &target)?;
+    if !covered(state.as_ref(), &clock) {
+        return Ok(AdminEventValidation::Waiting);
+    }
+    let stored = group_authorization(rows, group_id)?.map(|auth| auth.roles);
+    let state = state.unwrap_or_else(|| AdminDocumentState::new(target));
+    let author = event.actor.user_id;
+    let roles = state.roles_known(author, &stored.unwrap_or_default(), &clock);
+    let path = format!("/{realm_id}/g/{group_id}/admin");
+    Ok(match has_write_permission(author, &path, roles.iter()) {
+        true => AdminEventValidation::Accepted,
+        false => AdminEventValidation::Rejected("actor lacked user write authority".to_string()),
+    })
+}
+
+/// Decides a change of a group by what its author had seen of the group and of the realm.
 pub fn validate_group_authority(
     rows: &mut PlanRows,
     event: &AdminDocumentEvent,
     previous_state: Option<&AdminDocumentState>,
+    realm: &ConfigSnapshot,
 ) -> Step<AdminEventValidation> {
     let AdminDocumentTarget::Group { group_id } = event.target else {
         return Ok(AdminEventValidation::Rejected(
@@ -352,17 +339,13 @@ pub fn validate_group_authority(
         ));
     };
     let realm_id = event.actor.realm_id;
-    let Some(config) = realm_config(rows, realm_id)? else {
-        return Ok(AdminEventValidation::Deferred {
-            dependency: Some(DocumentSyncDependency::RealmConfig(realm_id)),
-            reason: "current realm config is unavailable".to_string(),
-        });
-    };
-    if config.realm_id != realm_id || !origin_may_publish(&config, &event.origin_node_id) {
+    let known = event.known_clocks.clone().unwrap_or_default();
+    let kind = realm.origin_kind(event, &known);
+    let Some(origin_kind) = kind.filter(RealmNodeKind::is_sync_eligible) else {
         return Ok(AdminEventValidation::Rejected(
-            "group admin event origin is not a publisher-capable realm node".to_string(),
+            "group admin event origin was no publisher-capable realm node".to_string(),
         ));
-    }
+    };
 
     if previous_state.is_some_and(AdminDocumentState::group_deleted) {
         return Ok(AdminEventValidation::Accepted);
@@ -396,20 +379,23 @@ pub fn validate_group_authority(
         });
     }
 
-    let Some(group) = group else {
-        return Ok(AdminEventValidation::Deferred {
-            dependency: None,
-            reason: "group does not exist".to_string(),
-        });
-    };
-    if group.group_id != group_id || group.realm_id != realm_id || group.owner.realm_id != realm_id
+    if (group.as_ref())
+        .is_some_and(|group| group.group_id != group_id || group.realm_id != realm_id)
     {
         return Ok(AdminEventValidation::Rejected(
             "stored group identity does not match the event".to_string(),
         ));
     }
+    let first = AdminDocumentState::new(event.target.clone());
+    let state = previous_state.unwrap_or(&first);
+    let stored_owner = group.map(|group| group.owner);
+    let Some(owner) = state.owner_known(stored_owner, &event.observed) else {
+        return Ok(AdminEventValidation::Rejected(
+            "the author had not seen the group".to_string(),
+        ));
+    };
     if let AdminDocumentOperation::GroupDeleted { certificate } = &event.op
-        && certificate.plan.owner != group.owner
+        && certificate.plan.owner != owner
     {
         return Ok(AdminEventValidation::Rejected(
             "deletion owner does not match the group".into(),
@@ -428,7 +414,9 @@ pub fn validate_group_authority(
             .map(|value| GroupDeleteRecord::from_bytes(&value))
             .transpose()
             .map_err(invalid)?;
-        if certificate.plan.matches_config(&config)
+        // The list of nodes must fit the config of this moment, not the one its author knew.
+        let config = shared_config(rows, realm_id)?;
+        if config.is_some_and(|config| certificate.plan.matches_config(&config))
             || prepared.is_some_and(|record| {
                 record.plan == certificate.plan && record.phase == GroupDeletePhase::Preparing
             })
@@ -446,9 +434,9 @@ pub fn validate_group_authority(
                 "requester does not match actor or group".into(),
             ));
         }
-        if let Some(existing) = previous_state
+        if let Some(existing) = state
+            .join_requests()
             .into_iter()
-            .flat_map(|state| state.join_requests())
             .find(|entry| entry.request.request_id == request.request_id)
             && existing.request != *request
         {
@@ -459,44 +447,25 @@ pub fn validate_group_authority(
         return Ok(AdminEventValidation::Accepted);
     }
     if let AdminDocumentOperation::GroupJoinDecided { decision } = &event.op {
-        let Some(previous) = previous_state else {
-            return Ok(AdminEventValidation::Deferred {
-                dependency: None,
-                reason: "membership request is unavailable".into(),
-            });
+        let request = state.request_known(decision.request_id, &event.observed);
+        let Some(request) = request else {
+            return Ok(AdminEventValidation::Rejected(
+                "the author had not seen the membership request".into(),
+            ));
         };
-        let Some(request) = previous
-            .join_requests()
-            .into_iter()
-            .find(|entry| entry.request.request_id == decision.request_id)
-        else {
-            return Ok(AdminEventValidation::Deferred {
-                dependency: None,
-                reason: "membership request is unavailable".into(),
-            });
-        };
-        if request.request.user_id != decision.user_id {
+        if request.user_id != decision.user_id {
             return Ok(AdminEventValidation::Rejected(
                 "decision requester does not match the request".into(),
             ));
         }
-        if !previous.applied_event_ids.contains(&event.event_id) {
-            let path = crate::join_request::decision_path(decision.request_id);
-            let observed = previous
-                .user_subject_ids
-                .get(&path)
-                .is_some_and(|version| event.observed.observes(&version.dot))
-                || previous.conflicts.get(&path).is_some_and(|conflict| {
-                    conflict
-                        .values
-                        .iter()
-                        .any(|value| event.observed.observes(&value.dot))
-                });
-            if observed {
-                return Ok(AdminEventValidation::Rejected(
-                    "membership request was already decided".into(),
-                ));
-            }
+        let path = crate::join_request::decision_path(decision.request_id);
+        let conflict = state.conflicts.get(&path).into_iter();
+        let versions = conflict.flat_map(|conflict| conflict.values.iter().map(|value| value.dot));
+        let mut versions = versions.chain(state.user_subject_ids.get(&path).map(|live| live.dot));
+        if versions.any(|dot| event.observed.observes(&dot)) {
+            return Ok(AdminEventValidation::Rejected(
+                "membership request was already decided".into(),
+            ));
         }
         if decision.kind == crate::join_request::JoinDecisionKind::Withdrawn {
             return Ok(if decision.user_id == event.actor.user_id {
@@ -506,7 +475,7 @@ pub fn validate_group_authority(
             });
         }
     }
-    if group.owner == event.actor.user_id {
+    if owner == event.actor.user_id {
         return Ok(AdminEventValidation::Accepted);
     }
     if matches!(
@@ -517,45 +486,15 @@ pub fn validate_group_authority(
         return Ok(AdminEventValidation::Accepted);
     }
 
-    let realm_auth = realm_authorization(rows, realm_id)?;
-    let group_auth = rows
-        .read(
-            DocumentTarget::GroupAuthorization { group_id }.storage_keyspace(),
-            DocumentTarget::GroupAuthorization { group_id }.storage_key(),
-        )?
-        .map(|bytes| GroupAuthorizationDocument::from_bytes(&bytes))
-        .transpose()
-        .map_err(invalid)?;
-    let Some(group_auth) = group_auth else {
-        return Ok(AdminEventValidation::Rejected(
-            "group authorization state is unavailable".to_string(),
-        ));
-    };
-    let Some(realm_auth) = realm_auth else {
-        return Ok(AdminEventValidation::Deferred {
-            dependency: Some(DocumentSyncDependency::RealmAuthorization(realm_id)),
-            reason: "realm authorization state is unavailable".to_string(),
-        });
-    };
-    if realm_auth.realm_id != realm_id || group_auth.group_id != group_id {
-        return Ok(AdminEventValidation::Rejected(
-            "stored authorization identity does not match the group".to_string(),
-        ));
-    }
-    // The group's own roles count as the author had seen them, so every node gives one verdict.
-    let first = AdminDocumentState::new(event.target.clone());
-    let author_roles = previous_state.unwrap_or(&first).roles_known(
-        event.actor.user_id,
-        &group_auth.roles,
-        &event.observed,
-    );
+    // Both kinds of roles count as the author had seen them, so every node gives one verdict.
+    let stored = group_authorization(rows, group_id)?.map(|auth| auth.roles);
+    let stored = stored.unwrap_or_default();
+    let author_roles = state.roles_known(event.actor.user_id, &stored, &event.observed);
+    let realm_roles = realm.author_roles(event, &known);
     // An account merge hands each role of the merged account to the surviving account; only a
     // management node merges, after both accounts proved a fresh login.
     if let AdminDocumentOperation::GroupAssignmentAdded { role_id, .. } = &event.op
-        && matches!(
-            config.node_kind(&event.origin_node_id),
-            Some(RealmNodeKind::Management)
-        )
+        && origin_kind == RealmNodeKind::Management
         && author_roles.iter().any(|role| role.role_id == *role_id)
     {
         return Ok(AdminEventValidation::Accepted);
@@ -591,7 +530,7 @@ pub fn validate_group_authority(
         has_write_permission(
             event.actor.user_id,
             path,
-            realm_auth.roles.values().chain(&author_roles),
+            realm_roles.iter().chain(&author_roles),
         )
     });
     Ok(if allowed {
@@ -610,9 +549,10 @@ pub fn validate_admin_event(
     cache: &mut Option<Arc<ConfigSnapshot>>,
 ) -> Step<AdminEventValidation> {
     let reject = |reason: &str| Ok(AdminEventValidation::Rejected(reason.to_string()));
+    let invalid = |reason: &str| Ok(AdminEventValidation::Invalid(reason.to_string()));
     let (target, event) = (&plan.target, &plan.event);
 
-    let admission = validate_admin_envelope(rows, plan)?;
+    let admission = validate_admin_envelope(plan);
     if !matches!(admission, AdminEventValidation::Accepted) {
         return Ok(admission);
     }
@@ -620,13 +560,25 @@ pub fn validate_admin_event(
     let family = AdminOperationFamily::of(&event.op);
 
     if !family_matches_targets(family, target, &event.target) {
-        return reject("operation, sync target, and admin event target do not match");
+        return invalid("operation, sync target, and admin event target do not match");
     }
     if let Err(reason) = validate_event_scope(event) {
-        return reject(&reason);
+        return invalid(&reason);
+    }
+    if event.actor.realm_id != plan.realm_id {
+        return invalid("admin event belongs to another realm");
     }
 
-    if let Err(reason) = validate_shape(family, event, rows.now_ms() / 1_000) {
+    let mut shape = validate_shape(family, event, rows.now_ms() / 1_000);
+    if event.known_clocks.is_some() != event.target.names_clocks() {
+        shape = Err("admin event does not name what its target is judged by".to_string());
+    }
+    if let Err(reason) = shape {
+        // The clock must not pass events that are not here yet.
+        let state = reducer_state(rows, &event.target)?;
+        if family != AdminOperationFamily::Distribution && !observed_here(state.as_ref(), plan) {
+            return Ok(AdminEventValidation::Waiting);
+        }
         return reject(&reason);
     }
 
@@ -639,30 +591,51 @@ pub fn validate_admin_event(
                 return reject("admin event target is not a realm config");
             };
             let snapshot = config_snapshot(rows, cache, event_realm_id)?;
-            if installed(snapshot.state.as_ref(), event) {
+            let state = snapshot.state.as_deref();
+            if installed(state, event) {
                 return Ok(AdminEventValidation::Accepted);
             }
-            let authorized =
-                validate_config_authority(snapshot.config.as_ref(), event, snapshot.state.as_ref());
+            if !observed_here(state, plan) {
+                return Ok(AdminEventValidation::Waiting);
+            }
+            let authorized = validate_config_authority(snapshot.config.as_deref(), event, state);
             if !matches!(authorized, AdminEventValidation::Accepted) {
                 return Ok(authorized);
             }
-            snapshot.state.clone()
+            state.cloned()
         }
         family => {
+            // All rows come in one read, so the states are decoded in one replay.
+            rows.want(target.storage_keyspace(), target.storage_key());
+            if let AdminDocumentTarget::Group { group_id } = event.target {
+                rows.want(GROUP_KEYSPACE, group_id.to_bytes().to_vec());
+            }
+            if cache.is_none() && family != AdminOperationFamily::Distribution {
+                want_realm(rows, plan.realm_id);
+            }
             let previous_state = reducer_state(rows, &event.target)?;
             if installed(previous_state.as_ref(), event) {
                 return Ok(AdminEventValidation::Accepted);
             }
-            let authorized = match family {
-                AdminOperationFamily::RealmAuthorization => {
-                    validate_realm_authority(rows, event, previous_state.as_ref())?
+            let state = previous_state.as_ref();
+            // Distribution snapshots have rules of their own for a publisher not known yet.
+            let authorized = if family == AdminOperationFamily::Distribution {
+                validate_distribution_authority(rows, event)?
+            } else {
+                let known = event.known_clocks.clone().unwrap_or_default();
+                let realm = realm_snapshot(rows, cache, plan.realm_id, &known)?;
+                if !observed_here(state, plan) || !realm.covers(&known) {
+                    return Ok(AdminEventValidation::Waiting);
                 }
-                AdminOperationFamily::Group => {
-                    validate_group_authority(rows, event, previous_state.as_ref())?
+                match family {
+                    AdminOperationFamily::RealmAuthorization => {
+                        validate_realm_authority(rows, event, state, &realm)?
+                    }
+                    AdminOperationFamily::Group => {
+                        validate_group_authority(rows, event, state, &realm)?
+                    }
+                    _ => validate_user_authority(rows, event, state, &realm)?,
                 }
-                AdminOperationFamily::Distribution => validate_distribution_authority(rows, event)?,
-                _ => validate_user_authority(rows, event, previous_state.as_ref())?,
             };
             if !matches!(authorized, AdminEventValidation::Accepted) {
                 return Ok(authorized);
@@ -688,13 +661,10 @@ pub fn validate_admin_event(
     accept_reducer_event(previous_state, event)
 }
 
-/// Shared admission prerequisites for every replicated admin event: the topic
-/// binding, origin signature, relay permission, actor pairing, and observed
-/// clock. `Accepted` means the event may reach its family decision.
-fn validate_admin_envelope(
-    rows: &mut PlanRows,
-    plan: &ValidateAdminPlan,
-) -> Step<AdminEventValidation> {
+/// Shared admission prerequisites for every replicated admin event: the topic binding, origin
+/// signature, actor pairing, and observed clock, but not who brought it. `Accepted` means the event
+/// is one of its origin and may reach its family decision.
+fn validate_admin_envelope(plan: &ValidateAdminPlan) -> AdminEventValidation {
     let ValidateAdminPlan {
         target,
         event,
@@ -702,9 +672,8 @@ fn validate_admin_envelope(
         signature: origin_signature,
         ..
     } = plan;
-    let (topic_id, authenticated_actor_id) = (plan.topic_id, plan.actor_id);
-    let realm_id = plan.realm_id;
-    let reject = |reason: &str| Ok(AdminEventValidation::Rejected(reason.to_string()));
+    let (topic_id, realm_id) = (plan.topic_id, plan.realm_id);
+    let reject = |reason: &str| AdminEventValidation::Invalid(reason.to_string());
 
     if target.sync_topic_id(realm_id, placement) != topic_id {
         return reject("document sync target does not belong to the reconciled topic");
@@ -715,12 +684,6 @@ fn validate_admin_envelope(
     if !event.origin_signed(placement, origin_signature) {
         return reject("admin event is not signed by its origin node");
     }
-    // A relay hop must itself be a realm node allowed administrative traffic;
-    // before config materializes only the origin may publish.
-    let self_published = published_by(topic_id, authenticated_actor_id, &event.origin_node_id);
-    if !self_published && !relay_allowed(rows, topic_id, authenticated_actor_id, realm_id)? {
-        return reject("relayed admin event publisher is not a realm relay node");
-    }
     if event.actor.user_id.realm_id != event.actor.realm_id
         && !foreign_actor_allowed(event, realm_id)
     {
@@ -729,15 +692,11 @@ fn validate_admin_envelope(
     if event.event_id.is_nil() || event.origin_seq == 0 {
         return reject("event id and origin sequence must be non-zero");
     }
-    if event
-        .observed
-        .sequence_for(&event.origin_node_id)
-        .checked_add(1)
-        != Some(event.origin_seq)
-    {
+    let next = (event.observed).next_number(&event.origin_node_id, event.series());
+    if next != Some(event.origin_seq) {
         return reject("event origin sequence does not follow its observed clock");
     }
-    Ok(AdminEventValidation::Accepted)
+    AdminEventValidation::Accepted
 }
 
 fn config_snapshot(
@@ -748,15 +707,79 @@ fn config_snapshot(
     if let Some(snapshot) = cache.as_ref().filter(|cached| cached.realm_id == realm_id) {
         return Ok(snapshot.clone());
     }
-    let config = realm_config(rows, realm_id)?;
+    let config = shared_config(rows, realm_id)?;
     let state = reducer_state(rows, &AdminDocumentTarget::RealmConfig { realm_id })?;
     let snapshot = Arc::new(ConfigSnapshot {
         realm_id,
         config,
-        state,
+        state: state.map(Arc::new),
+        rights: None,
     });
     *cache = Some(snapshot.clone());
     Ok(snapshot)
+}
+
+/// The snapshot with the state of the realm roles. One that covers what an event names is good for
+/// its verdict even when it is old; else it is read again.
+pub fn realm_snapshot(
+    rows: &mut PlanRows,
+    cache: &mut Option<Arc<ConfigSnapshot>>,
+    realm_id: RealmId,
+    known: &KnownClocks,
+) -> Step<Arc<ConfigSnapshot>> {
+    if let Some(snapshot) = cache.as_ref().filter(|cached| cached.realm_id == realm_id)
+        && snapshot.rights.is_some()
+        && snapshot.covers(known)
+    {
+        return Ok(snapshot.clone());
+    }
+    want_realm(rows, realm_id);
+    let config = config_snapshot(rows, &mut None, realm_id)?;
+    let stored = realm_authorization(rows, realm_id)?.map(|stored| stored.roles);
+    let state = reducer_state(rows, &AdminDocumentTarget::Realm { realm_id })?;
+    let rights = RightsSnapshot {
+        roles: Arc::new(stored.unwrap_or_default()),
+        state: state.map(Arc::new),
+    };
+    let snapshot = Arc::new(ConfigSnapshot {
+        rights: Some(rights),
+        ..(*config).clone()
+    });
+    *cache = Some(snapshot.clone());
+    Ok(snapshot)
+}
+
+/// Asks for the rows of a [`realm_snapshot`].
+fn want_realm(rows: &mut PlanRows, realm_id: RealmId) {
+    let config = DocumentTarget::RealmConfig { realm_id };
+    let rights = DocumentTarget::RealmAuthorization { realm_id };
+    for target in [config, rights] {
+        rows.want(target.storage_keyspace(), target.storage_key());
+    }
+    let config = AdminDocumentTarget::RealmConfig { realm_id };
+    let rights = AdminDocumentTarget::Realm { realm_id };
+    for target in [config, rights] {
+        rows.want(DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target));
+    }
+}
+
+/// Whether this node took in every event the event names of its own document, counted or refused.
+/// The checked ones that apply together with it are here too.
+fn observed_here(state: Option<&AdminDocumentState>, plan: &ValidateAdminPlan) -> bool {
+    let missing = (plan.event.observed.origins.iter())
+        .filter(|(origin, number)| plan.ahead.sequence_for(**origin) < **number)
+        .map(|(origin, number)| (*origin, *number));
+    let missing = AdminDocumentClock {
+        origins: missing.collect(),
+    };
+    covered(state, &missing)
+}
+
+fn covered(state: Option<&AdminDocumentState>, clock: &AdminDocumentClock) -> bool {
+    match state {
+        Some(state) => state.clock.covers(clock),
+        None => clock.origins.is_empty(),
+    }
 }
 
 /// Whether the event already counts here. A pass that lost its last commit reads its events again,

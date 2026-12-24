@@ -54,7 +54,7 @@ pub const REVOKED_TOKENS_PATH: &str = "realm_config.revoked_tokens";
 
 pub(super) fn event_observes_dot(event: &AdminDocumentEvent, dot: &AdminDocumentDot) -> bool {
     event.observed.observes(dot)
-        || (event.origin_node_id == dot.origin_node_id && event.origin_seq > dot.origin_seq)
+        || (event.origin() == dot.origin() && event.origin_seq > dot.origin_seq)
 }
 
 /// The places in the state of a document that `op` sets.
@@ -306,8 +306,10 @@ pub fn realm_user_path(role_id: &RoleId, user_id: &UserId) -> String {
     format!("realm.roles.{role_id}.assigned_users.{user_id}")
 }
 
+pub const CONFIG_NODE_PREFIX: &str = "realm_config.nodes.";
+
 pub fn config_node_path(node_id: &NodeId) -> String {
-    format!("realm_config.nodes.{node_id}")
+    format!("{CONFIG_NODE_PREFIX}{node_id}")
 }
 
 pub fn publisher_cutoffs_path(node_id: &NodeId) -> String {
@@ -510,7 +512,7 @@ pub(super) fn realm_assignment_role(path: &str) -> Option<RoleId> {
 }
 
 pub fn parse_config_node(path: &str) -> Option<NodeId> {
-    let node_id = path.strip_prefix("realm_config.nodes.")?;
+    let node_id = path.strip_prefix(CONFIG_NODE_PREFIX)?;
     NodeId::from_str(node_id).ok()
 }
 

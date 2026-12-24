@@ -338,6 +338,7 @@ mod tests {
             origin_node_id: secret.public(),
             origin_seq: 1,
             observed: Default::default(),
+            known_clocks: Some(Default::default()),
             actor: Actor {
                 node_id: secret.public(),
                 user_id,

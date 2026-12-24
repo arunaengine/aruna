@@ -17,6 +17,29 @@ pub fn run_entropy(process: u32, slot: u32) -> u128 {
     (u128::from(process) << (SLOT_BITS + COUNTER_BITS)) | (u128::from(slot) << COUNTER_BITS)
 }
 
+/// Bits of a run's entropy below the series of the node; no id takes any of the bits above.
+const SERIES_BITS: u32 = 96;
+
+/// `entropy` with the series in which this node numbers its events.
+pub fn with_series(entropy: u128, series: u32) -> u128 {
+    entropy | (u128::from(series) << SERIES_BITS)
+}
+
+/// The id of a new admin event and the series of its number, both handed to the run that makes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NewEvent {
+    pub id: Ulid,
+    pub series: u32,
+}
+
+/// An event of a node that was never restored. In tests alone, so no operation forgets the series.
+#[cfg(any(test, feature = "test-hooks"))]
+impl From<Ulid> for NewEvent {
+    fn from(id: Ulid) -> Self {
+        Self { id, series: 0 }
+    }
+}
+
 /// The ids one operation run mints: the time part from the runner's stamp, the random part from
 /// its entropy. Each id is greater than the one before, so two ids of one run never collide, and
 /// the counter never runs into the slot bits of another run.
@@ -45,6 +68,14 @@ impl IdMint {
         };
         self.last = Some(id);
         id
+    }
+
+    /// The id of a new admin event, with the series of its number.
+    pub fn mint_event(&mut self, now_ms: u64) -> NewEvent {
+        NewEvent {
+            id: self.mint(now_ms),
+            series: (self.entropy >> SERIES_BITS) as u32,
+        }
     }
 
     /// One past `last` in its millisecond, or the run's first id of the next millisecond once the

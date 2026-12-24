@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::document::DocumentOutboxRecord;
+use aruna_core::document_apply::waiting::WaitingEvent;
 use aruna_core::effects::{IterStart, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
-    DEAD_LETTER_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, REFRESH_JOB_KEYSPACE,
-    REPLICATION_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    ADMIN_WAITING_KEYSPACE, DEAD_LETTER_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
+    REFRESH_JOB_KEYSPACE, REPLICATION_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_p2p::NetHandle;
 use byteview::ByteView;
@@ -58,6 +59,8 @@ pub struct QueueLagSample {
     /// Pairs of a peer and a topic where the peer has not confirmed events of this node, which
     /// left the outbox when they were published.
     pub document_sync_delivery: Result<QueueLagSnapshot, String>,
+    /// Changes of rights, groups and users that name an event this node has not taken in.
+    pub admin_waiting_events: Result<QueueLagSnapshot, String>,
 }
 
 /// Tracks active queues so tracing includes one final sample after each drain.
@@ -93,6 +96,7 @@ impl QueueLagReporter {
         let materialization_dead_letters =
             probe_with_timeout(probe_queue_depth(storage, DEAD_LETTER_KEYSPACE, false)).await;
         let document_sync_delivery = probe_with_timeout(probe_delivery(net)).await;
+        let admin_waiting_events = probe_with_timeout(probe_waiting_events(storage)).await;
         let sample = QueueLagSample {
             document_sync_outbox,
             metadata_materialization,
@@ -100,6 +104,7 @@ impl QueueLagReporter {
             blob_replication,
             reference_metadata_refresh,
             document_sync_delivery,
+            admin_waiting_events,
         };
         self.outbox_active = report_outbox_lag(&sample.document_sync_outbox, self.outbox_active);
         self.materialization_active = report_materialization_lag(
@@ -306,6 +311,29 @@ pub async fn probe_materialization_lag(
             .unwrap_or(0),
         due,
     })
+}
+
+/// Probe the admin events that wait for others, with the age of the one that waits longest.
+async fn probe_waiting_events(storage: &StorageHandle) -> Result<QueueLagSnapshot, String> {
+    let mut snapshot = QueueLagSnapshot::default();
+    let mut oldest_ms: Option<u64> = None;
+    let mut start_after: Option<ByteView> = None;
+    for page in 0..SCAN_PAGE_LIMIT {
+        let limit = first_page_limit(page, false);
+        let (rows, next) =
+            iter_page(storage, ADMIN_WAITING_KEYSPACE, start_after.take(), limit).await?;
+        snapshot.depth += rows.len();
+        for (_, value) in &rows {
+            let row = WaitingEvent::from_bytes(value).map_err(|error| error.to_string())?;
+            oldest_ms = Some(oldest_ms.map_or(row.since_ms, |oldest| oldest.min(row.since_ms)));
+        }
+        if !advance(&mut start_after, next, page, &mut snapshot.depth_capped) {
+            break;
+        }
+    }
+    let now_ms = unix_timestamp_millis();
+    snapshot.oldest_age_ms = oldest_ms.map_or(0, |since| now_ms.saturating_sub(since));
+    Ok(snapshot)
 }
 
 /// Probe the depth of a keyspace-backed queue without record-age semantics.
@@ -524,6 +552,62 @@ mod tests {
         write_key(&storage, SYNC_OUTBOX_KEYSPACE, known).await;
         let snapshot = probe_outbox_lag(&storage, false).await.unwrap();
         assert_eq!(snapshot.depth, 2);
+    }
+
+    // The age of the waiting events is that of the one that came first, whatever its key.
+    #[tokio::test]
+    async fn probe_waiting_age() {
+        use aruna_core::document::{
+            DocumentChange, DocumentChangeKind, DocumentEvent, DocumentSyncRevision, DocumentTarget,
+        };
+        use aruna_core::structs::identity::realm::RealmId;
+        use aruna_core::structs::placement::record::PlacementRef;
+        use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
+
+        let storage = MemoryStorage::open();
+        let empty = probe_waiting_events(&storage).await.unwrap();
+        assert_eq!(empty, QueueLagSnapshot::default());
+
+        let realm_id = RealmId::from_bytes([1; 32]);
+        let event_id = Ulid::from_parts(1, 1);
+        let change = DocumentChange {
+            base: None,
+            current: DocumentSyncRevision {
+                generation: 1,
+                event_id,
+                actor: iroh::SecretKey::from_bytes(&[2; 32]).public(),
+                updated_at_ms: 1,
+            },
+            kind: DocumentChangeKind::Delete,
+            placement: PlacementRef::NIL,
+        };
+        let now_ms = unix_timestamp_millis();
+        for (key, since_ms) in [(1u8, now_ms), (2, now_ms - 5_000)] {
+            let waiting = WaitingEvent {
+                identity: SyncQuarantineIdentity {
+                    topic: irokle::TopicId::from_bytes([3; 32]),
+                    actor: irokle::ActorId::from_bytes([4; 32]),
+                    actor_seq: 1,
+                    position: 0,
+                },
+                event: DocumentEvent::Delete {
+                    event_id,
+                    target: DocumentTarget::RealmConfig { realm_id },
+                    change,
+                },
+                since_ms,
+            };
+            let write = StorageEffect::Write {
+                key_space: ADMIN_WAITING_KEYSPACE,
+                key: ByteView::from(vec![key]),
+                value: ByteView::from(waiting.to_bytes().unwrap()),
+                txn_id: None,
+            };
+            storage.send_storage_effect(write).await;
+        }
+        let snapshot = probe_waiting_events(&storage).await.unwrap();
+        assert_eq!(snapshot.depth, 2);
+        assert!(snapshot.oldest_age_ms >= 5_000, "{snapshot:?}");
     }
 
     #[tokio::test]

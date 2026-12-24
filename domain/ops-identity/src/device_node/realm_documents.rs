@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::str::FromStr;
 use std::time::Duration;
 
-use aruna_core::admin_documents::AdminDocumentClock;
+use aruna_core::admin_documents::{AdminDocumentClock, EventOrigin};
 use aruna_core::alpn::{ADMISSION_CLOSE, MEMBERSHIP_CLOSE};
 use aruna_core::auth::revocation_live;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -1121,8 +1121,8 @@ fn covers(
     installed
         .origins
         .iter()
-        .filter(|(origin, _)| origins.contains(*origin))
-        .all(|(origin, seq)| offered.sequence_for(origin) >= *seq)
+        .filter(|(origin, _)| named(origin, origins))
+        .all(|(origin, seq)| offered.sequence_for(*origin) >= *seq)
 }
 
 /// The same clock without the origins the realm does not name.
@@ -1131,10 +1131,14 @@ fn trim_clock(clock: &AdminDocumentClock, origins: &BTreeSet<NodeId>) -> AdminDo
         origins: clock
             .origins
             .iter()
-            .filter(|(origin, _)| origins.contains(*origin))
+            .filter(|(origin, _)| named(origin, origins))
             .map(|(origin, seq)| (*origin, *seq))
             .collect(),
     }
+}
+
+fn named(origin: &EventOrigin, origins: &BTreeSet<NodeId>) -> bool {
+    origins.iter().any(|node_id| origin.belongs_to(node_id))
 }
 
 /// The nodes that may author the realm's documents, as one configuration names
