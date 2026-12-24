@@ -198,6 +198,7 @@ pub async fn table_files(
         false => chosen.into_iter().collect(),
     };
     let mut files = std::collections::BTreeSet::from([input.metadata_location.clone()]);
+    let mut seen = std::collections::HashSet::new();
     for snapshot in &snapshots {
         files.insert(snapshot.manifest_list().to_string());
         let list = table
@@ -206,6 +207,10 @@ pub async fn table_files(
             .await
             .map_err(read_error)?;
         for manifest in list.entries() {
+            // An append keeps the manifests before it, so later snapshots list the same ones.
+            if !seen.insert(manifest.manifest_path.clone()) {
+                continue;
+            }
             files.insert(manifest.manifest_path.clone());
             let read = table
                 .manifest_reader()
