@@ -332,11 +332,6 @@ pub(super) fn build_object_response(
         "{base_url}/api/v1/ga4gh/drs/v1/objects/{}",
         encode_component(&resolved.requested_id)
     );
-    let hash = resolved
-        .canonical_w3id
-        .strip_prefix(DATA_PREFIX)
-        .unwrap_or_default();
-    let name = format!("content-{}", &hash[..hash.len().min(12)]);
     let checksums = resolved
         .hashes
         .iter()
@@ -376,7 +371,7 @@ pub(super) fn build_object_response(
     DrsObjectResponse {
         id: resolved.requested_id.clone(),
         self_uri,
-        name,
+        name: object_name(resolved),
         description: None,
         size: Some(resolved.size),
         checksums,
@@ -388,5 +383,22 @@ pub(super) fn build_object_response(
         access_methods,
         contents: None,
         is_part_of: None,
+    }
+}
+
+/// A file name of the characters DRS allows: the start of a content hash, or the end of the key,
+/// because the ids of all versions of a realm start the same.
+fn object_name(resolved: &ResolvedObject) -> String {
+    let id = resolved.canonical_w3id.strip_prefix(DATA_PREFIX);
+    let id = id.unwrap_or_default();
+    if !id.contains(['/', ':']) {
+        return format!("content-{}", &id[..id.len().min(12)]);
+    }
+    match resolved.key.rsplit('/').next().unwrap_or_default() {
+        "" | "." | ".." => format!("content-{}", resolved.version_id),
+        file => file.replace(
+            |ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '_' | '-'),
+            "_",
+        ),
     }
 }

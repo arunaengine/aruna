@@ -545,6 +545,40 @@ fn content_response_aliases() {
     );
 }
 
+#[test]
+fn names_versioned_objects() {
+    // All version ids of a realm start the same, so the end of the key names the object.
+    let version_id = Ulid::from_bytes([5u8; 16]);
+    let unnamed = format!("content-{version_id}");
+    for (key, name) in [
+        ("runs/a.csv", "a.csv"),
+        ("runs/b 1.csv", "b_1.csv"),
+        ("runs/", unnamed.as_str()),
+        ("runs/..", unnamed.as_str()),
+    ] {
+        let arn = VersionedObjectArn::new(test_realm_id(), test_node_id(), "data", key, version_id);
+        let arn = arn.unwrap();
+        let resolved = ResolvedObject {
+            bucket: "data".to_string(),
+            key: key.to_string(),
+            group_id: Ulid::from_bytes([4u8; 16]),
+            version_id,
+            canonical_w3id: arn.to_w3id(),
+            requested_id: arn.to_string(),
+            size: 42,
+            hashes: Default::default(),
+            source_metadata: None,
+            location: None,
+            origin: None,
+            holders: Vec::new(),
+            pinned: None,
+            answered_by: None,
+        };
+        let response = build_object_response("https://drs.example.test", &resolved);
+        assert_eq!(response.name, name, "{key}");
+    }
+}
+
 #[tokio::test]
 async fn routed_uses_origin() {
     use aruna_core::keyspaces::NODE_INFO_KEYSPACE;
