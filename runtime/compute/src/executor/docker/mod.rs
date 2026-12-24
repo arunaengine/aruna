@@ -205,6 +205,12 @@ impl DockerBackend {
         ))
     }
 
+    fn keep_container(&self, status: &AttemptStatus) -> bool {
+        self.config.keep_failed
+            && status.is_terminal()
+            && !matches!(status.phase, AttemptPhase::Exited { code: 0 })
+    }
+
     async fn ensure_image(
         &self,
         image: &str,
@@ -1097,6 +1103,7 @@ impl ExecutorBackend for DockerBackend {
                     "cannot tombstone a live attempt".to_string(),
                 ));
             }
+            Ok(status) if self.keep_container(&status) => {}
             Ok(_) => match self.force_remove(&context.attempt).await? {
                 RemoveOutcome::Removed | RemoveOutcome::Gone => {}
                 RemoveOutcome::Foreign => {
@@ -1121,7 +1128,12 @@ impl ExecutorBackend for DockerBackend {
         let attempt = &context.attempt;
         attempt.validate().map_err(BackendError::InvalidSpec)?;
         if self.config.keep_failed {
-            return Ok(());
+            match self.status_attempt(attempt).await {
+                Ok(status) if self.keep_container(&status) => return Ok(()),
+                Ok(_) => {}
+                Err(BackendError::NotFound(_)) => return Ok(()),
+                Err(error) => return Err(error),
+            }
         }
         match self.force_remove(attempt).await? {
             RemoveOutcome::Removed | RemoveOutcome::Gone => Ok(()),

@@ -1182,3 +1182,110 @@ fn passes_vault_env() {
     let env = body.env.unwrap();
     assert!(env.iter().any(|item| item == "WEBIN_PASSWORD=canary-5e1f"));
 }
+
+async fn keep_daemon(
+    listener: tokio::net::TcpListener,
+    exit_code: i64,
+    removed: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    while let Ok((mut stream, _)) = listener.accept().await {
+        let removed = Arc::clone(&removed);
+        tokio::spawn(async move {
+            loop {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buf[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if request.starts_with(b"DELETE ") {
+                    removed.store(true, Ordering::SeqCst);
+                    let head = b"HTTP/1.1 204 No Content\r\n\r\n";
+                    if stream.write_all(head).await.is_err() || stream.flush().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                let (status, body) = if removed.load(Ordering::SeqCst) {
+                    (
+                        "404 Not Found",
+                        serde_json::to_vec(&serde_json::json!({"message": "gone"})).unwrap(),
+                    )
+                } else {
+                    let inspect = ContainerInspectResponse {
+                        id: Some("abc".to_string()),
+                        config: Some(bollard::models::ContainerConfig {
+                            labels: Some(fence().attempt.labels().into_iter().collect()),
+                            ..Default::default()
+                        }),
+                        state: Some(bollard::models::ContainerState {
+                            status: Some(ContainerStateStatusEnum::EXITED),
+                            exit_code: Some(exit_code),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    ("200 OK", serde_json::to_vec(&inspect).unwrap())
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                if stream.write_all(head.as_bytes()).await.is_err()
+                    || stream.write_all(&body).await.is_err()
+                    || stream.flush().await.is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+#[tokio::test]
+async fn keeps_failed_container() {
+    // Cleanup and tombstone keep a failed container when keep_failed is set and remove a clean one.
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for (exit_code, kept) in [(1, true), (0, false)] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let removed = Arc::new(AtomicBool::new(false));
+        let daemon = tokio::spawn(keep_daemon(listener, exit_code, Arc::clone(&removed)));
+        let docker = Docker::connect_with_http(
+            &format!("http://127.0.0.1:{port}"),
+            3600,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
+        let backend = DockerBackend::from_parts(
+            docker,
+            DockerConfig {
+                state_root: root.path().to_path_buf(),
+                keep_failed: true,
+                ..DockerConfig::default()
+            },
+        )
+        .unwrap();
+
+        backend.cleanup(&fence()).await.unwrap();
+        backend
+            .tombstone(&fence(), &TombstoneSpec { terminal_ref: None })
+            .await
+            .unwrap();
+
+        assert_eq!(!removed.load(Ordering::SeqCst), kept, "exit code {exit_code}");
+        assert_eq!(backend.inspect(&fence().attempt).await.is_ok(), kept);
+        daemon.abort();
+    }
+}
