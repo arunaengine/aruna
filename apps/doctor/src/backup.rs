@@ -11,10 +11,12 @@ use crate::repair::floor_repair::clock_floor;
 use crate::repair::node_layout::{refuse_newer, stored_layout};
 use crate::repair::node_state;
 use crate::storage::{STAGING_PREFIX, ensure_target_path, path_taken};
+use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::keyspaces::{
     CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, METADATA_ACTOR_KEYSPACE, NFS_STATE_KEYSPACE,
-    NODE_INFO_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_SPACE_PREFIX,
+    NODE_INFO_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    SYNC_SPACE_PREFIX,
 };
 use aruna_core::metadata::MetadataActor;
 use aruna_core::node::state::author_series_row;
@@ -326,11 +328,24 @@ fn raise_floor(main: &Database) -> Result<(), BackupError> {
 }
 
 /// Raises the number of this node's info document, since peers may hold a later one. Without its
-/// drain the document differs from the one of the fenced start, which therefore publishes it.
+/// drain the document differs from the one of the fenced start, which therefore publishes it. An
+/// info that still waits in the outbox could offer compute, so it goes.
 fn raise_announcement(main: &Database) -> Result<(), BackupError> {
     let state = node_state(main).map_err(std::io::Error::other)?;
     let Some(state) = state else { return Ok(()) };
     let node_id = iroh::SecretKey::from_bytes(&state.net_secret_key).public();
+    let target = DocumentTarget::NodeInfo {
+        realm_id: state.realm_id,
+        node_id,
+    };
+    let outbox = main.keyspace(SYNC_OUTBOX_KEYSPACE, KeyspaceOptions::default())?;
+    for entry in main.snapshot().iter(&outbox) {
+        let (key, row) = entry.into_inner()?;
+        let record = postcard::from_bytes::<DocumentOutboxRecord>(&row);
+        if record.is_ok_and(|record| record.target == target) {
+            outbox.remove(key)?;
+        }
+    }
     let rows = main.keyspace(NODE_INFO_KEYSPACE, KeyspaceOptions::default())?;
     let stored = rows.get(node_info_key(node_id))?;
     if let Some(mut own) = stored.and_then(|row| NodeInfoDocument::from_bytes(&row).ok()) {
@@ -670,7 +685,6 @@ mod tests {
         assert_eq!(restored_floor("kept"), u64::MAX - 1);
     }
 
-    // Peers may hold later numbers of this node than its backup, so it counts in a new series.
     /// What a start of the node writes about itself, and what its first heartbeat then publishes.
     async fn start_info(context: &DriverContext, node_id: NodeId, realm_id: RealmId) {
         let (api, s3) = (None, None);
@@ -681,16 +695,26 @@ mod tests {
         drive(refresh, context).await.unwrap();
     }
 
-    /// The node info that `main` published last.
-    fn published_info(main: &Database) -> NodeInfoDocument {
+    /// The node info documents that wait in the outbox of `main`, the newest one last.
+    fn queued_infos(main: &Database) -> Vec<NodeInfoDocument> {
         let outbox = main.keyspace(SYNC_OUTBOX_KEYSPACE, KeyspaceOptions::default());
-        let last = main.snapshot().iter(outbox.unwrap()).last().unwrap();
-        let record: DocumentOutboxRecord = postcard::from_bytes(&last.value().unwrap()).unwrap();
-        match record.event {
-            DocumentOutboxEvent::Upsert { bytes, .. } => NodeInfoDocument::from_bytes(&bytes),
-            event => panic!("not a node info document: {event:?}"),
-        }
-        .unwrap()
+        let rows = main.snapshot().iter(outbox.unwrap());
+        let mut infos: Vec<_> = rows
+            .filter_map(|row| {
+                let record = postcard::from_bytes::<DocumentOutboxRecord>(&row.value().unwrap());
+                let record = record.unwrap();
+                match record.event {
+                    DocumentOutboxEvent::Upsert { bytes, .. }
+                        if matches!(record.target, DocumentTarget::NodeInfo { .. }) =>
+                    {
+                        Some(NodeInfoDocument::from_bytes(&bytes).unwrap())
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        infos.sort_by_key(|info| info.epoch.publisher_generation);
+        infos
     }
 
     // Peers may hold a later announcement than the backup and send jobs here until a newer one.
@@ -732,10 +756,19 @@ mod tests {
                 start_info(&context, node_id, realm_id).await;
             }
             let main = context.storage_handle.database().unwrap();
-            let mut peer = published_info(&main);
+            let mut peer = queued_infos(&main).pop().unwrap();
             assert_eq!(peer.epoch.publisher_generation, 2);
             assert_eq!(peer.compute_draining, draining);
             peer.epoch.publisher_generation = 3;
+            // What waits for another document stays in the outbox.
+            let outbox = main.keyspace(SYNC_OUTBOX_KEYSPACE, KeyspaceOptions::default());
+            let outbox = outbox.unwrap();
+            let queued = main.snapshot().iter(&outbox).next().unwrap();
+            let mut other: DocumentOutboxRecord =
+                postcard::from_bytes(&queued.value().unwrap()).unwrap();
+            other.target = DocumentTarget::WatchInterest { realm_id, node_id };
+            let other = postcard::to_allocvec(&other).unwrap();
+            outbox.insert("other", other).unwrap();
 
             let file = dir.path().join("node.backup");
             std::fs::write(&file, backup_bytes(&root, &Source { main })).unwrap();
@@ -747,9 +780,13 @@ mod tests {
                 let fence = RaiseFenceOperation::new(node_id, realm_id);
                 drive(fence, &context).await.unwrap();
                 start_info(&context, node_id, realm_id).await;
-                let published = published_info(&context.storage_handle.database().unwrap());
+                let main = context.storage_handle.database().unwrap();
+                assert!(read_value(&main, SYNC_OUTBOX_KEYSPACE, "other").is_some());
+                let mut queued = queued_infos(&main);
+                let takes_jobs = queued.iter().any(|info| !info.compute_draining);
+                assert!(!takes_jobs, "{name}, draining {draining}: an old one waits");
+                let published = queued.pop().unwrap();
                 assert!(published.supersedes(&last), "{name}, draining {draining}");
-                assert!(published.compute_draining);
                 assert_eq!(published.demand.epoch, published.epoch);
                 assert_eq!(published.reservation.epoch, published.epoch);
                 last = published;
@@ -757,6 +794,7 @@ mod tests {
         }
     }
 
+    // Peers may hold later numbers of this node than its backup, so it counts in a new series.
     #[test]
     fn restore_starts_series() {
         let dir = tempfile::tempdir().unwrap();
