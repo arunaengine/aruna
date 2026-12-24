@@ -11,7 +11,7 @@ use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE};
 use aruna_core::structs::execution::workflow::{
-    StoredWorkflowLanguage, ToolCuration, WorkflowVisibility,
+    StoredFile, StoredWorkflowLanguage, ToolCuration, ToolRecord, WorkflowVisibility,
 };
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
@@ -31,7 +31,7 @@ use ulid::Ulid;
 
 use super::import::{
     AddVersionOperation, COMPOSED_ENTRY, CreateWorkflowOperation, GitInput, NewWorkflow,
-    ObjectsInput, SourceInput, step_places,
+    ObjectsInput, SourceInput, catalog_tools, step_places,
 };
 use super::inspect::{
     Draft, Facet, FacetValue, InspectOperation, ValidateDraftOperation, ValidateValuesOperation,
@@ -1074,6 +1074,86 @@ async fn packed_tools_kept() {
     let address = &tool.definition["source"]["address"];
     assert_eq!(address, "reverse/1/packed.cwl#reverse");
     assert_eq!(tool.record.files[0].path, "reverse/1/packed.cwl");
+}
+
+// A tool keeps the files it runs with: what its file names, what those name, and the config beside
+// a Nextflow script. Other files of the source stay out.
+#[tokio::test]
+async fn tool_companions_kept() {
+    let fixture = fixture().await;
+    let file = |path: &str, content: &str| SourceFile {
+        path: path.into(),
+        content: content.as_bytes().to_vec(),
+        executable: false,
+    };
+    let files = vec![
+        file(
+            "rules/Snakefile",
+            "rule plot:\n    script: \"../scripts/plot.py\"",
+        ),
+        file("rules/main.nf", "include { twice } from './lib'"),
+        file("rules/lib.nf", "def twice(x) { x * 2 }"),
+        file("rules/nextflow.config", "process.container = 'debian'"),
+        file("scripts/plot.py", "from colors import red"),
+        file("scripts/colors.py", "red = 1"),
+        file("README.md", "Plots."),
+    ];
+    let snakemake = ["rules/Snakefile", "scripts/plot.py", "scripts/colors.py"];
+    let nextflow = ["rules/main.nf", "rules/nextflow.config", "rules/lib.nf"];
+    for (language, kept) in [
+        (StoredWorkflowLanguage::Snakemake, &snakemake[..]),
+        (StoredWorkflowLanguage::Nextflow, &nextflow[..]),
+    ] {
+        let source = ExtractSource::Files {
+            files: files.clone(),
+            entrypoint: kept[0].into(),
+            language,
+        };
+        let extract = ExtractToolsOperation::new(&fixture.alice, fixture.group_a, source, false);
+        let shown = drive(extract, &fixture.context).await.unwrap();
+        let stored = shown.tools[0].record.files.iter();
+        let stored: Vec<_> = stored.map(|file| file.path.as_str()).collect();
+        let expected: Vec<_> = kept
+            .iter()
+            .map(|path| format!("reverse/1/{path}"))
+            .collect();
+        assert_eq!(stored, expected);
+    }
+}
+
+// A request to lower a workflow holds the files of the tools it names only, each in the versions
+// that the workflow may use, however many tools the group has.
+#[tokio::test]
+async fn unused_files_omitted() {
+    let fixture = fixture().await;
+    let tool = fixture.tool(&fixture.alice, fixture.group_a).await.unwrap();
+    let version = |version: &str| ToolRecord {
+        version: version.into(),
+        files: vec![StoredFile {
+            path: format!("reverse/{version}/reverse.yaml"),
+            ..tool.record.files[0].clone()
+        }],
+        ..tool.record.clone()
+    };
+    // The newest one has no files and may be broken, so uwe can fall back to the one before.
+    let newest = ToolRecord {
+        files: Vec::new(),
+        ..version("1.0")
+    };
+    let tools = [version("0.7"), version("0.8"), version("0.9"), newest];
+    for (text, expected) in [
+        ("tool: reverse", &["0.9"][..]),
+        ("tool: reverse\n    version: \"0.7\"", &["0.7", "0.9"]),
+        ("tool: shout", &[]),
+    ] {
+        let (definitions, sent) = catalog_tools(&tools, text).unwrap();
+        assert_eq!(definitions.len(), 4);
+        let sent: Vec<_> = sent.files.iter().map(|file| file.path.as_str()).collect();
+        let expected = expected
+            .iter()
+            .map(|version| format!("reverse/{version}/reverse.yaml"));
+        assert_eq!(sent, expected.collect::<Vec<_>>(), "{text}");
+    }
 }
 
 #[tokio::test]
