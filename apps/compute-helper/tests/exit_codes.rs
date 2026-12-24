@@ -6,7 +6,11 @@ use std::path::Path;
 use std::process::Command;
 
 fn fetch_code(workspace: &Path, path: &str) -> Option<i32> {
-    let mut helper = Command::new(env!("CARGO_BIN_EXE_aruna-compute-helper"));
+    // Read at run time: a shell around the compiler drops a variable with a hyphen in its name.
+    let names =
+        ["NEXTEST_BIN_EXE", "CARGO_BIN_EXE"].map(|kind| format!("{kind}_aruna-compute-helper"));
+    let path_of_helper = names.iter().find_map(std::env::var_os);
+    let mut helper = Command::new(path_of_helper.expect("the path of the helper"));
     helper.arg("fetch").arg("--workspace").arg(workspace);
     helper.args(["--path", path, "--offset", "0", "--length", "4"]);
     helper.output().expect("run the helper").status.code()
