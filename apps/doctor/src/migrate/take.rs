@@ -168,4 +168,4 @@ fn held_events(cut: &RealmCut, node: &NodeStates) -> Result<Vec<Signed<StateEven
 
 #[cfg(test)]
 #[path = "take_tests.rs"]
-mod tests;
+pub(super) mod tests;

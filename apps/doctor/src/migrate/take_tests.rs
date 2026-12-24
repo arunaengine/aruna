@@ -96,7 +96,10 @@ async fn nodes_agree_afterwards() {
 
 /// Lets the second and the third node replace the first save of a vault with another one, and that
 /// with the deletion by its user. Without `stores` they keep only the marks of both.
-fn replace_saves(folders: &[OldFolder; 3], stores: bool) -> [VaultRevision; 3] {
+pub(in crate::migrate) fn replace_saves(
+    folders: &[OldFolder; 3],
+    stores: bool,
+) -> [VaultRevision; 3] {
     let rows = node_rows(&folders[0].from);
     let first = rows
         .iter()
@@ -221,6 +224,25 @@ fn marks_need_proof() {
         );
         assert_eq!(before - marks(), 2);
     }
+}
+
+// An announcement proves nothing once its node has lost the later save itself.
+#[test]
+fn proof_needs_head() {
+    let folders = [1, 2, 3].map(|number| OldFolder::new(named_kind(), number));
+    let [first, second, deletion] = replace_saves(&folders, true);
+    let folder = &folders[1];
+    folder.run(false).unwrap();
+    let database = open_database(&folder.to);
+    let proven = || {
+        let node = NodeStates::read(&database).unwrap();
+        [&first, &second].map(|save| node.replaced_saves.contains(&save.target()))
+    };
+    assert_eq!(proven(), [true; 2]);
+    let saves = database.keyspace(VAULT_REVISION_KEYSPACE, KeyspaceOptions::default());
+    let key = deletion.target().storage_key();
+    saves.unwrap().remove(key).unwrap();
+    assert_eq!(proven(), [false; 2]);
 }
 
 // One node missed that a save of a vault was replaced and that its user then deleted the vault. The

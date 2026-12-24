@@ -15,6 +15,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
     REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE, USER_KEYSPACE, VAULT_RETIRED_KEYSPACE,
+    VAULT_REVISION_KEYSPACE,
 };
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::reducer_state_key;
@@ -204,16 +205,19 @@ pub(super) fn read_checked<T: DeserializeOwned>(
     decode(value).map_err(|error| broken(&error.to_string()))
 }
 
-/// The saves of vaults that were replaced on this node, if it announces a valid later save or the
-/// deletion of the same vault. Otherwise the replaced save may be the last one that anybody has.
+/// The saves of vaults that were replaced on this node, if it has and announces a valid later save or
+/// the deletion of the same vault. Otherwise the replaced save may be the last one that anybody has.
 fn replaced_saves(node: &Database, realm_id: RealmId) -> Result<Vec<DocumentTarget>, BackupError> {
     let (read, mut latest) = (node.snapshot(), BTreeMap::new());
+    let saves = node.existing_keyspace(VAULT_REVISION_KEYSPACE)?;
     let outbox = node.existing_keyspace(SYNC_OUTBOX_KEYSPACE)?;
     for row in outbox.iter().flat_map(|rows| read.iter(rows)) {
         let (_, value) = row.into_inner()?;
         let record: DocumentOutboxRecord = decode(&value).map_err(unreadable)?;
         if let DocumentOutboxEvent::Upsert { bytes, change } = &record.event
             && let Ok(Some(save)) = check_vault_record(&record.target, bytes, change, realm_id)
+            && let Some(saves) = &saves
+            && read.get(saves, record.target.storage_key())?.as_deref() == Some(&bytes[..])
         {
             let last = latest.entry(save.user_id).or_insert(save.revision_id);
             *last = save.revision_id.max(*last);
