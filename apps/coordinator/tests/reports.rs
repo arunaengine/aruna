@@ -5,6 +5,7 @@
 
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage, WorkflowSource};
 use aruna_workflow_contract::{ContractError, CoordinatorMode, PreflightKind, PreflightResult};
+use serde_json::Value;
 
 use crate::host::{FakeHost, MockNode, TaskMode};
 use crate::lifecycle::{finished_run, log_pages, snakemake_start};
@@ -159,6 +160,80 @@ async fn reports_recorded_runs() {
     };
     assert!(comparison_json.is_some_and(|comparison| comparison.is_object()));
 
+    host.shutdown().await.expect("a clean end");
+}
+
+/// The records in the log pages, as the coordinator wrote them.
+fn records(pages: &mut [RunLogPage]) -> impl Iterator<Item = &mut Value> {
+    let entries = pages.iter_mut().flat_map(|page| &mut page.entries);
+    entries.map(|entry| match entry {
+        RunLogEntry::Begin { run_start_json } => run_start_json,
+        RunLogEntry::Change { change_json, .. } => change_json,
+    })
+}
+
+// A run from before logs held times lies before the run that resumed it, also in a later replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn untimed_runs_first() {
+    let (mut first, second) = recorded_runs().await;
+    records(&mut first).for_each(|record| drop(record["time"].take()));
+    let lineage: Vec<RunLogPage> = first.into_iter().chain(second).collect();
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Report, "run-second").await;
+    let mut started = Vec::new();
+    for run_id in ["run-first", "run-second"] {
+        let kind = PreflightKind::ComputeChanges {
+            run_id: run_id.into(),
+            log_pages: lineage.clone(),
+        };
+        let changes = host.preflight(kind).await;
+        let Ok(PreflightResult::ComputeChanges { changes_json }) = changes else {
+            panic!("{changes:?}");
+        };
+        started.push(changes_json["run"]["started"].as_i64().expect("a start"));
+    }
+    assert!(started[0] < started[1], "{started:?}");
+    host.shutdown().await.expect("a clean end");
+}
+
+// A report dates a run by the times in its log, however much later it reads the log. For a log
+// from before it held times there is no time report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_keeps_times() {
+    let run = finished_run(
+        "run-timed",
+        snakemake_start(),
+        MockNode::new(TaskMode::Succeed),
+    )
+    .await;
+    let mut pages = log_pages(&run);
+    let (mut started, mut ended) = (0, 0);
+    for record in records(&mut pages) {
+        let time = record["time"].as_i64().expect("a time") - 3_600_000;
+        record["time"] = time.into();
+        match record["change"].as_str() {
+            None => started = time,
+            Some("ended") => ended = time,
+            Some(_) => {}
+        }
+    }
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Report, "run-timed").await;
+    let mut report = async |log_pages: &[RunLogPage]| {
+        let kind = PreflightKind::ComputeTime {
+            run_id: "run-timed".into(),
+            log_pages: log_pages.to_vec(),
+        };
+        match host.preflight(kind).await {
+            Ok(PreflightResult::ComputeTime { time_json }) => time_json,
+            other => panic!("{other:?}"),
+        }
+    };
+    let time = report(&pages).await.expect("a time report");
+    assert_eq!(
+        (&time["started"], &time["ended"]),
+        (&started.into(), &ended.into())
+    );
+    records(&mut pages).for_each(|record| drop(record["time"].take()));
+    assert_eq!(report(&pages).await, None);
     host.shutdown().await.expect("a clean end");
 }
 
