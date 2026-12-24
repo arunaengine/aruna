@@ -313,11 +313,436 @@ impl Check {
         Ok(())
     }
 
+    fn read_row(
+        &mut self,
+        name: &str,
+        kind: Kind,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), RowError> {
+        match name {
+            names::REALM_CONFIG_KEYSPACE => return self.add_settings(),
+            names::AUTH_KEYSPACE => match <[u8; 16]>::try_from(key) {
+                Ok(group) => {
+                    let rights: GroupAuthorizationDocument = decode(value)?;
+                    let group_id = Ulid::from_bytes(group);
+                    self.find_administrators(
+                        AdminDocumentTarget::Group { group_id },
+                        &rights.roles,
+                    )?;
+                    let held = self.group(group);
+                    held.count("rights", key, &encoded(&rights)?);
+                }
+                Err(_) => {
+                    let rights: RealmAuthorizationDocument = decode(value)?;
+                    let realm_id = rights.realm_id;
+                    self.find_administrators(
+                        AdminDocumentTarget::Realm { realm_id },
+                        &rights.roles,
+                    )?;
+                    let held = self.entry("realm rights", "all", Place::Everywhere);
+                    held.count("content", key, &encoded(&rights)?);
+                }
+            },
+            names::GROUP_KEYSPACE => {
+                let group = encoded(&decode::<Group>(value)?)?;
+                self.group(id_bytes(key)?).count("record", key, &group);
+            }
+            names::OWNER_INDEX_KEYSPACE => {
+                let group = *key.last_chunk().ok_or_else(too_short)?;
+                self.group(group).count("owner", key, value);
+            }
+            // The value names the user, whom a login finds by it.
+            names::SUBJECT_INDEX_KEYSPACE => {
+                let user_id = UserId::from_storage_key(value)?;
+                self.user(user_id).count("logins", key, value);
+            }
+            names::USER_KEYSPACE => {
+                let user = encoded(&decode::<User>(value)?)?;
+                let user_id = UserId::from_storage_key(key)?;
+                self.user(user_id).count("record", key, &user);
+            }
+            names::VAULT_REVISION_KEYSPACE | names::USER_KEY_KEYSPACE => {
+                let (user_id, revision_id) = parse_watch_key(key)?;
+                let place = self.place(&DocumentTarget::VaultRevision {
+                    realm_id: self.config.realm_id,
+                    user_id,
+                    revision_id,
+                });
+                let fact = match name {
+                    names::USER_KEY_KEYSPACE => "public keys",
+                    _ => "saves",
+                };
+                let held = self.entry("vault", &user_id.to_string(), place);
+                held.count(fact, key, value);
+            }
+            names::DISTRIBUTION_KEYSPACE => {
+                let id = Ulid::from_bytes(id_bytes(key)?).to_string();
+                let held = self.entry("distributed bucket", &id, Place::Everywhere);
+                held.count("content", key, value);
+            }
+            names::WATCH_SUBSCRIPTIONS_KEYSPACE => {
+                let (_, watch) = parse_watch_key(key)?;
+                let held = self.entry("watch", &watch.to_string(), Place::Everywhere);
+                held.count("content", key, value);
+            }
+            names::PLACEMENT_POLICY_KEYSPACE => {
+                let policy = encoded(&PlacementPolicyDocument::from_bytes(value)?)?;
+                let policy_id = Ulid::from_bytes(id_bytes(key)?);
+                let place = self.place(&DocumentTarget::PlacementPolicy { policy_id });
+                let held = self.entry("placement policy", &policy_id.to_string(), place);
+                held.count("content", key, &policy);
+            }
+            names::SHARD_MANIFEST_KEYSPACE => return self.add_revision(key, decode(value)?),
+            names::SYNC_REVISION_KEYSPACE => {
+                self.add_watcher(key, value)?;
+                self.add_other(name, kind, key, value);
+            }
+            names::METADATA_INDEX_KEYSPACE
+            | names::EVENT_LOG_KEYSPACE
+            | names::DOCUMENT_LIFECYCLE_KEYSPACE
+            | names::RAW_REVISION_KEYSPACE
+            | names::ID_MAPPING_KEYSPACE
+            | names::REPOSITORY_LINK_KEYSPACE
+            | names::GIT_RECORD_KEYSPACE
+            | names::GIT_PACK_KEYSPACE => return self.read_document(name, key, value),
+            names::DOCUMENT_INDEX_KEYSPACE
+            | names::GROUP_UPDATED_KEYSPACE
+            | names::RECENT_INDEX_KEYSPACE
+            | names::PATH_CLAIM_KEYSPACE => {
+                let held = self.document(*key.last_chunk().ok_or_else(too_short)?);
+                held.listed = held.listed.saturating_add(1);
+            }
+            names::DOCUMENT_JOB_KEYSPACE | names::PENDING_PROJECTION_KEYSPACE => {
+                self.document(*key.first_chunk().ok_or_else(too_short)?)
+                    .is_open = true;
+                self.add_other(name, kind, key, value);
+            }
+            names::DOCUMENT_IRI_KEYSPACE => {
+                let links = match self.node.form() {
+                    Form::Old => 1,
+                    Form::New => value.len() as u64 / 64,
+                };
+                self.document(*key.first_chunk().ok_or_else(too_short)?)
+                    .links += links;
+            }
+            names::NODE_STATE_KEYSPACE if key == MIGRATION_ROW => {
+                let what = "steps that the realm still has to take together";
+                let step = String::from_utf8_lossy(value);
+                self.find(Weight::Left, what, "this node", &step);
+            }
+            names::S3_BUCKET_KEYSPACE => {
+                let bucket: BucketInfo = decode(value)?;
+                let name = String::from_utf8_lossy(key);
+                let held = self.entry("bucket", &name, Place::Node);
+                held.count_own("record", key, &encoded(&bucket)?);
+            }
+            names::BLOB_LOCATIONS_KEYSPACE | names::PENDING_LOCATION_KEYSPACE => {
+                return self.add_copy(key, &decode(value)?);
+            }
+            names::BLOB_VERSIONS_KEYSPACE => return self.add_version(key, &decode(value)?),
+            names::BLOB_HEAD_KEYSPACE => return self.add_head(key, &decode(value)?),
+            names::CRAQLE_GRAPHS_KEYSPACE => return self.add_graph(key, value),
+            names::CRAQLE_QUADS_KEYSPACE => {
+                let (graph, quad) = key.split_first_chunk().ok_or_else(too_short)?;
+                self.add_quad(graph, quad, read_dots(value)?)?;
+            }
+            names::CRAQLE_ROWS_KEYSPACE => {
+                let graph = GraphRow::decode(value).map_err(RowError::unreadable)?;
+                let id = id_bytes(key)?;
+                if let Some(meta) = &graph.meta {
+                    self.add_clock(&id, &meta.clock)?;
+                }
+                for (quad, dots) in graph.quads {
+                    self.add_quad(&id, quad.map(u128::to_be_bytes).as_flattened(), dots)?;
+                }
+            }
+            _ => self.add_other(name, kind, key, value),
+        }
+        Ok(())
+    }
+
+    /// Adds each part of the settings and each revoked token.
+    fn add_settings(&mut self) -> Result<(), RowError> {
+        let settings = serde_json::to_value(&self.config).map_err(RowError::unreadable)?;
+        let held = self.entry("realm settings", "all", Place::Everywhere);
+        for (part, value) in settings.as_object().into_iter().flatten() {
+            // Every node moves the floor on its own, and the tokens follow.
+            if part.starts_with("revo") {
+                continue;
+            }
+            let part: Cow<'static, str> = Cow::Owned(part.replace('_', " "));
+            // The order of a list means nothing here.
+            let values = value
+                .as_array()
+                .map_or(std::slice::from_ref(value), Vec::as_slice);
+            for value in values {
+                held.add_row(part.clone(), false, b"", value.to_string().as_bytes());
+            }
+        }
+        let changes = self.config.placement_transitions.iter();
+        let changes = changes.filter(|change| !change.is_terminal());
+        let changes: Vec<_> = changes.map(|change| change.plan.transition_id).collect();
+        for change in changes {
+            self.find(Weight::Lost, OPEN_CHANGES, "this node", &change.to_string());
+        }
+        for token in self.config.revoked_tokens.clone() {
+            // The migration lets each entry end a week later, as this release reads it.
+            let ends = match self.node.form() {
+                Form::Old => token.expires_at.saturating_add(LASTING_GRANT_SECS),
+                Form::New => token.expires_at,
+            };
+            let id = token.token_hash.get(..16).unwrap_or(&token.token_hash);
+            self.entry("revoked token", id, Place::Everywhere)
+                .text("refused until", ends.to_string());
+        }
+        Ok(())
+    }
+
+    /// Names each administrator role whose definition the node never recorded. This release takes it
+    /// for no administrator role, so nobody could change the administrators any more.
+    fn find_administrators(
+        &mut self,
+        target: AdminDocumentTarget,
+        roles: &HashMap<RoleId, Role>,
+    ) -> Result<(), RowError> {
+        let (of, name) = match &target {
+            AdminDocumentTarget::Group { group_id } => (format!("group {group_id}"), "admin"),
+            _ => ("the realm".to_string(), "realm_admin"),
+        };
+        let state = reducer_state_key(&target);
+        let state = self.node.get(names::DOCUMENT_STATE_KEYSPACE, &state)?;
+        let state = state.map(|state| decode::<AdminDocumentState>(&state));
+        let state = state.transpose()?;
+        // `decide` records the definitions, so only a migrated node may not lack one.
+        let weight = match self.node.form() {
+            Form::Old => Weight::Left,
+            Form::New => Weight::Lost,
+        };
+        let roles: BTreeMap<_, _> = roles.iter().filter(|(_, role)| role.name == name).collect();
+        for role_id in roles.into_keys() {
+            if (state.as_ref()).is_some_and(|state| state.administrator_role(*role_id, None)) {
+                continue;
+            }
+            let found = self
+                .findings
+                .entry((NO_DEFINITION, "this node".to_string()));
+            let (_, number, roles) = found.or_insert_with(|| (weight, 0, String::new()));
+            *number += 1;
+            // There are few of them, so each one is named.
+            let comma = if roles.is_empty() { "" } else { ", " };
+            roles.push_str(&format!("{comma}role {role_id} ({name}) of {of}"));
+        }
+        Ok(())
+    }
+
+    /// Reads a row that belongs to one metadata document.
+    fn read_document(&mut self, name: &str, key: &[u8], value: &[u8]) -> Result<(), RowError> {
+        let document = match name {
+            names::METADATA_INDEX_KEYSPACE => key.last_chunk(),
+            _ => key.first_chunk(),
+        };
+        let document = *document.ok_or_else(too_short)?;
+        let (fact, row) = match name {
+            names::METADATA_INDEX_KEYSPACE => {
+                let mut record: MetadataRegistryRecord = decode(value)?;
+                if key != metadata_registry_key(record.group_id, record.document_id).as_ref() {
+                    return Err(RowError::unreadable("its key names another document"));
+                }
+                self.check_lists(&record, value)?;
+                // Every node derives the holders from the settings.
+                record.holder_node_ids.clear();
+                ("record", encoded(&record)?)
+            }
+            names::EVENT_LOG_KEYSPACE => {
+                let (revision, content) = read_event(self.node.form(), key, value)?;
+                let held = self.document(document);
+                held.count("events", &revision.1.to_bytes(), &content);
+                held.newest = held.newest.max(Some(revision));
+                return Ok(());
+            }
+            // In the old node every other row repeats an event.
+            names::DOCUMENT_LIFECYCLE_KEYSPACE if value.first() != Some(&1) => {
+                return match self.node.form() {
+                    Form::Old => Ok(()),
+                    Form::New => Err(RowError::unreadable("only a delete may be here")),
+                };
+            }
+            names::DOCUMENT_LIFECYCLE_KEYSPACE => {
+                let delete: MetadataDeleteRecord = decode(value.get(1..).unwrap_or_default())?;
+                ("delete", encoded(&delete)?)
+            }
+            names::RAW_REVISION_KEYSPACE => {
+                let (_, _, shown, _) = decode::<ShownState>(value)?;
+                let shown = shown.map(|shown| (shown.winning_event_id, shown.jsonld));
+                ("shown text", encoded(&shown)?)
+            }
+            names::ID_MAPPING_KEYSPACE => {
+                let mapping: PersistentIdMapping = decode(value)?;
+                let place = self.document_place(document);
+                let id = Ulid::from_bytes(document).to_string();
+                let held = self.entry("persistent id", &id, place);
+                held.text("state", format!("{:?}", mapping.status).to_lowercase());
+                held.count("content", key, &encoded(&mapping)?);
+                return Ok(());
+            }
+            names::REPOSITORY_LINK_KEYSPACE => {
+                let link: RepositoryLink = decode(value)?;
+                let place = self.document_place(document);
+                let id = format!("{}/{}", link.document_id, link.link_id);
+                let held = self.entry("repository link", &id, place);
+                held.count("content", key, &encoded(&link)?);
+                return Ok(());
+            }
+            names::GIT_RECORD_KEYSPACE => ("Git records", encoded(&decode::<GitRecord>(value)?)?),
+            _ => ("Git packs", value.to_vec()),
+        };
+        self.document(document).count(fact, key, &row);
+        Ok(())
+    }
+
+    /// Finds the lists of documents that do not name `record`, whose stored form is `value`.
+    fn check_lists(
+        &mut self,
+        record: &MetadataRegistryRecord,
+        value: &[u8],
+    ) -> Result<(), RowError> {
+        let by_document = metadata_document_key(record.document_id);
+        let mut rows = vec![(names::DOCUMENT_INDEX_KEYSPACE, by_document, value.into())];
+        if self.node.form() == Form::New {
+            rows.extend(registry_index_entries(record));
+        }
+        for (space, key, value) in rows {
+            if self.node.get(space, &key)?.as_deref() != Some(&*value) {
+                let what = "documents that a list of documents lacks";
+                self.find(Weight::Lost, what, space, &record.document_id.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the newest revision of a document, which the holders of its shard compare.
+    fn add_revision(&mut self, key: &[u8], row: ShardManifestEntry) -> Result<(), RowError> {
+        let (strategy, rest) = key.split_first_chunk().ok_or_else(too_short)?;
+        let shard = rest.get(8..).and_then(|shard| shard.first_chunk());
+        let placement = PlacementRef {
+            strategy_id: Ulid::from_bytes(*strategy),
+            shard: u32::from_be_bytes(*shard.ok_or_else(too_short)?),
+        };
+        let ShardManifestEntry { target, revision } = row;
+        if key != shard_manifest_key(&placement, &target).as_ref() {
+            return Err(RowError::unreadable("its key names another document"));
+        }
+        if let DocumentTarget::VaultRevision { .. } = &target {
+            // The entry of a save that a later one replaced goes with the migration.
+            let save = target.storage_key();
+            let is_gone = self
+                .node
+                .get(names::VAULT_REVISION_KEYSPACE, &save)?
+                .is_none();
+            if is_gone && (self.node.get(names::VAULT_RETIRED_KEYSPACE, &save)?).is_some() {
+                return Ok(());
+            }
+        }
+        let place = Place::Shard(placement);
+        let (kind, id) = match &target {
+            DocumentTarget::MetadataDocumentLifecycle { document_id } => {
+                let held = self.document(document_id.to_bytes());
+                held.place = place;
+                held.text(NEWEST, revision.event_id.to_string());
+                return Ok(());
+            }
+            DocumentTarget::PersistentIdMapping { document_id } => {
+                ("persistent id", document_id.to_string())
+            }
+            DocumentTarget::RepositoryLink {
+                document_id,
+                link_id,
+            } => ("repository link", format!("{document_id}/{link_id}")),
+            DocumentTarget::PlacementPolicy { policy_id } => {
+                ("placement policy", policy_id.to_string())
+            }
+            other => {
+                let (kind, id) = match other {
+                    DocumentTarget::VaultRevision { user_id, .. }
+                    | DocumentTarget::UserKey { user_id, .. } => ("vault", user_id.to_string()),
+                    DocumentTarget::MetadataRegistry { document_id, .. }
+                    | DocumentTarget::MetadataCreateEvent { document_id, .. }
+                    | DocumentTarget::GitRecord { document_id, .. }
+                    | DocumentTarget::GitPack { document_id, .. } => {
+                        ("document", document_id.to_string())
+                    }
+                    _ => ("other revision", hex::encode(target.storage_key())),
+                };
+                let held = self.entry(kind, &id, place);
+                held.count("revisions", key, &encoded(&revision)?);
+                return Ok(());
+            }
+        };
+        let held = self.entry(kind, &id, place);
+        held.place = place;
+        held.write_author(&revision);
+        Ok(())
+    }
+
+    /// Adds the author of a watch, which no shard governs.
+    fn add_watcher(&mut self, key: &[u8], value: &[u8]) -> Result<(), RowError> {
+        let key = key.strip_prefix(names::WATCH_SUBSCRIPTIONS_KEYSPACE.as_bytes());
+        if let Some(key) = key.and_then(|key| key.strip_prefix(&[0])) {
+            let change: DocumentChange = decode(value)?;
+            let (_, watch) = parse_watch_key(key)?;
+            let held = self.entry("watch", &watch.to_string(), Place::Everywhere);
+            held.write_author(&change.current);
+        }
+        Ok(())
+    }
+
+    fn find(&mut self, weight: Weight, what: &'static str, at: &str, first: &str) {
+        let found = self.findings.entry((what, at.to_string()));
+        found.or_insert_with(|| (weight, 0, first.to_string())).1 += 1;
+    }
+
     fn entry(&mut self, kind: &'static str, id: &str, place: Place) -> &mut Held {
         let entry = self.entries.entry((kind, id.to_string()));
         entry.or_insert_with(|| Held::new(place))
     }
 
+    fn group(&mut self, group: [u8; 16]) -> &mut Held {
+        let group_id = Ulid::from_bytes(group);
+        let place = self.place(&DocumentTarget::Group { group_id });
+        self.entry("group", &group_id.to_string(), place)
+    }
+
+    fn user(&mut self, user_id: UserId) -> &mut Held {
+        let place = self.place(&DocumentTarget::User { user_id });
+        self.entry("user", &user_id.to_string(), place)
+    }
+
+    fn document(&mut self, document: [u8; 16]) -> &mut Held {
+        let place = self.document_place(document);
+        let document_id = Ulid::from_bytes(document);
+        let id = document_id.to_string();
+        let graphs = &mut self.graphs;
+        let entry = self.entries.entry(("document", id.clone()));
+        entry.or_insert_with(|| {
+            let graph = MetadataRegistryRecord::graph_iri_for(document_id);
+            graphs.insert(graph_key(&graph), id);
+            Held::new(place)
+        })
+    }
+
+    fn document_place(&self, document: [u8; 16]) -> Place {
+        let shard = document_shard(&self.config, Ulid::from_bytes(document));
+        shard.map_or(Place::Node, Place::Shard)
+    }
+
+    fn place(&self, target: &DocumentTarget) -> Place {
+        let context = PlacementResolutionContext::default();
+        match target_placement_ref(&self.config, target, context) {
+            PlacementRef::NIL => Place::Everywhere,
+            placement => Place::Shard(placement),
+        }
+    }
 }
 
 /// The databases of a stopped node, open only for reads and locked meanwhile.
@@ -390,6 +815,10 @@ impl StoppedNode {
     }
 }
 
+/// The row behind the text a document shows: the event it began with, the last event, the text and
+/// whether the graph has made it.
+type ShownState = (Option<(u64, Ulid)>, Ulid, Option<MetadataRawRevision>, bool);
+
 /// What the node holds of one group, document, bucket and so on.
 struct Held {
     place: Place,
@@ -422,6 +851,10 @@ impl Held {
         }
     }
 
+    fn has(&self, fact: &str) -> bool {
+        self.facts.iter().any(|(name, ..)| *name == fact)
+    }
+
     /// Adds one row to a fact that is the same on every node with the entry.
     fn count(&mut self, name: &'static str, key: &[u8], value: &[u8]) {
         self.add_row(Cow::Borrowed(name), false, key, value);
@@ -448,6 +881,16 @@ impl Held {
             Some(Fact::Number(number)) => *number += more,
             _ => self.facts.push((name.into(), true, Fact::Number(more))),
         }
+    }
+
+    fn text(&mut self, name: &'static str, text: String) {
+        self.facts.push((name.into(), false, Fact::Text(text)));
+    }
+
+    /// Tells which node wrote the newest revision, since only that one can announce it.
+    fn write_author(&mut self, revision: &DocumentSyncRevision) {
+        self.text(NEWEST, revision.event_id.to_string());
+        self.text(AUTHOR, revision.actor.to_string());
     }
 
     fn fact(&mut self, name: &str) -> Option<&mut Fact> {
@@ -480,6 +923,40 @@ impl Held {
     }
 }
 
+/// The time and id of an event and its content, which is the same for both forms: the new one gives
+/// the kinds of events other numbers.
+fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<((u64, Ulid), Vec<u8>), RowError> {
+    type Head = (Ulid, MetadataRegistryRecord, UserId, NodeId);
+    let (head, rest) = postcard::take_from_bytes::<Head>(value)?;
+    let (number, payload) = rest.split_first().ok_or_else(too_short)?;
+    let (event_id, document_id) = (head.0, head.1.document_id);
+    let revision = (head.1.updated_at_ms, event_id);
+    let kind = match (form, number) {
+        (_, 0) => "scaffold",
+        (_, 1) => "RO-Crate",
+        (Form::Old, 5) | (Form::New, 2) => "change",
+        // The migration makes a checkpoint of an edit from before release 3.0.0-alpha.134.
+        (Form::Old, 2..=4 | 6) | (Form::New, 3) => "checkpoint",
+        _ => {
+            let error = format!("no event has the kind {number}");
+            return Err(RowError::Unreadable(error));
+        }
+    };
+    let expected = match form == Form::New && *number < 2 {
+        true => create_event_key(document_id),
+        false => document_event_key(document_id, event_id),
+    };
+    if key != expected.as_ref() {
+        return Err(RowError::unreadable("its key names another event"));
+    }
+    let mut content = encoded(&(head, kind))?;
+    // The state in a checkpoint is compared as the graph itself.
+    if kind != "checkpoint" {
+        content.extend_from_slice(payload);
+    }
+    Ok((revision, content))
+}
+
 /// The value as this release writes it, which orders each map.
 fn encoded(value: &impl Serialize) -> Result<Vec<u8>, RowError> {
     Ok(postcard::to_allocvec(value)?)
@@ -498,6 +975,11 @@ fn short_hash<const BYTES: usize>(hasher: &Hasher) -> [u8; BYTES] {
     let mut hash = [0; BYTES];
     hasher.finalize_xof().fill(&mut hash);
     hash
+}
+
+fn id_bytes(key: &[u8]) -> Result<[u8; 16], RowError> {
+    let id = key.try_into();
+    id.map_err(|_| RowError::unreadable("its key is no id"))
 }
 
 fn too_short() -> RowError {
