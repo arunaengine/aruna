@@ -30,6 +30,8 @@ use crate::executor::staging::StagePlan;
 
 /// Exit code of the helper's `fetch` for an output that is missing or no regular file.
 const MISSING_OUTPUT: &str = "3";
+/// Exit code of the helper's `list` for a folder over one of the limits of a listing.
+const LISTING_LIMIT: &str = "4";
 
 impl KubernetesBackend {
     pub(super) async fn stage_archive(
@@ -516,20 +518,23 @@ async fn join_exec(mut attached: kube::api::AttachedProcess) -> Result<(), Backe
     exec_result(status)
 }
 
-/// `NotFound` stands for an output the fetch helper did not find, any other failure for the exec.
+/// `NotFound` stands for an output the fetch helper did not find, `InvalidSpec` for a folder the
+/// list helper found too large, any other failure for the exec.
 pub(super) fn exec_result(status: Status) -> Result<(), BackendError> {
     if status.status.as_deref() == Some("Success") {
         return Ok(());
     }
     let mut causes = (status.details.iter()).flat_map(|details| details.causes.iter().flatten());
-    let missing = causes.any(|cause| {
-        cause.reason.as_deref() == Some("ExitCode")
-            && cause.message.as_deref() == Some(MISSING_OUTPUT)
-    });
+    let code = causes.find(|cause| cause.reason.as_deref() == Some("ExitCode"));
+    let code = code.and_then(|cause| cause.message.as_deref());
     let message =
         (status.message.or(status.reason)).unwrap_or_else(|| "Kubernetes exec failed".to_string());
-    Err(match missing {
-        true => BackendError::NotFound(message),
-        false => BackendError::Api(message),
+    Err(match code {
+        Some(MISSING_OUTPUT) => BackendError::NotFound(message),
+        Some(LISTING_LIMIT) => BackendError::InvalidSpec(format!(
+            "the output folder holds more than {MAX_OUTPUT_MATCHES} files or {} MiB of file names",
+            MAX_LISTING_BYTES >> 20
+        )),
+        _ => BackendError::Api(message),
     })
 }

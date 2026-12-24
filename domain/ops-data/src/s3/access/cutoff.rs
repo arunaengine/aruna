@@ -1,4 +1,5 @@
-//! Deletes this node's S3 credentials issued before a live cutoff of their owner.
+//! Deletes this node's S3 credentials, and revokes its share links, made before a live cutoff
+//! of their owner.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -6,17 +7,18 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::DocumentTarget;
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::USER_ACCESS_KEYSPACE;
+use aruna_core::keyspaces::{SHARE_LINK_KEYSPACE, USER_ACCESS_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::UserAccess;
+use aruna_core::structs::storage::share::ShareLink;
 use thiserror::Error;
 use ulid::Ulid;
 
 use super::revoke::{RevokeUserError, RevokeUserOperation};
 
-/// Credentials read per storage page.
+/// Credentials or links read per storage page.
 const PAGE: usize = 256;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,10 +55,12 @@ enum SweepState {
     ReadConfig,
     Scan,
     Revoke,
+    ScanLinks,
+    CloseLinks,
 }
 
-/// Reads the realm's cutoffs, then pages through the credentials and revokes, one at a time,
-/// each this node issued before its owner's live cutoff. The output counts the revoked ones.
+/// Revokes, one at a time, each credential this node issued before its owner's live cutoff, then
+/// closes such share links, a page at a time. The output counts the revoked credentials.
 #[derive(Debug, PartialEq)]
 pub struct CutoffSweepOperation {
     config: CutoffSweepConfig,
@@ -64,6 +68,7 @@ pub struct CutoffSweepOperation {
     cutoffs: Option<RealmConfigDocument>,
     pending: Vec<String>,
     pages: PrefixPages,
+    links: PrefixPages,
     revoked: usize,
 }
 
@@ -75,6 +80,7 @@ impl CutoffSweepOperation {
             cutoffs: None,
             pending: Vec::new(),
             pages: PrefixPages::new(USER_ACCESS_KEYSPACE, Vec::new(), PAGE),
+            links: PrefixPages::new(SHARE_LINK_KEYSPACE, Vec::new(), PAGE),
             revoked: 0,
         }
     }
@@ -114,10 +120,44 @@ impl CutoffSweepOperation {
             return Next::Call(IoCall::child(revoke));
         }
         if self.pages.done() {
-            return Next::Done(self.revoked);
+            return self.next_links();
         }
         self.state = SweepState::Scan;
         Next::Call(self.pages.call())
+    }
+
+    fn next_links(&mut self) -> Next<usize> {
+        if self.links.done() {
+            return Next::Done(self.revoked);
+        }
+        self.state = SweepState::ScanLinks;
+        Next::Call(self.links.call())
+    }
+
+    /// The links are stored as revoked, so they stay closed after the cutoff aged out.
+    fn handle_links(&mut self, result: IoResult) -> Result<Next<usize>, CutoffSweepError> {
+        let now = self.config.now;
+        let mut writes = Vec::new();
+        for (key, value) in self.links.take(result)? {
+            // A link in an older form opens nowhere and must not keep the others open.
+            let Ok(link) = ShareLink::from_bytes(&value) else {
+                continue;
+            };
+            let cutoff = (self.cutoffs.as_ref())
+                .and_then(|config| config.user_cutoff(&link.created_by, now));
+            if link.active(now) && link.cut_off(cutoff) {
+                let ended = ShareLink {
+                    revoked_at: Some(now),
+                    ..link
+                };
+                writes.push((SHARE_LINK_KEYSPACE, key, ended.to_bytes()?.into()));
+            }
+        }
+        if writes.is_empty() {
+            return Ok(self.next_links());
+        }
+        self.state = SweepState::CloseLinks;
+        Ok(Next::Call(IoCall::Write(writes)))
     }
 
     /// A credential deleted since the page was read is already gone, which is what the sweep
@@ -149,6 +189,11 @@ impl Operation for CutoffSweepOperation {
             SweepState::ReadConfig => self.handle_config(result),
             SweepState::Scan => self.handle_page(result),
             SweepState::Revoke => self.handle_revoked(result),
+            SweepState::ScanLinks => self.handle_links(result),
+            SweepState::CloseLinks => {
+                result.done()?;
+                Ok(self.next_links())
+            }
         }
     }
 }

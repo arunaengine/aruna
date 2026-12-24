@@ -754,8 +754,8 @@ fn full_queue(reason: &str) -> ExpandError {
     ExpandError::Unavailable(reason.to_string())
 }
 
-/// An inbox upsert that failed on storage or a full transient inbox passes on a later delivery;
-/// a record that does not encode or decode never does.
+/// An inbox upsert that failed on storage passes on a later delivery; a record that does not
+/// encode or decode never does.
 fn upsert_error(error: InboxError) -> ExpandError {
     match error {
         InboxError::Conflict => ExpandError::Conflict,
