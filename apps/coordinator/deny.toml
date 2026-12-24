@@ -7,6 +7,11 @@ all-features = true
 
 [advisories]
 yanked = "deny"
+ignore = [
+    # Timing of rsa 0.9 (transitive, storage logins of Azure and Google): the coordinator only
+    # signs with it, never decrypts, and nobody outside can measure how long a signature takes.
+    "RUSTSEC-2023-0071",
+]
 
 [licenses]
 confidence-threshold = 0.8
