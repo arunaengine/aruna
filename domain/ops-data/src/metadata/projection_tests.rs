@@ -11,6 +11,7 @@ use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload, MetadataLi
 use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW};
 use aruna_core::storage_entries::{
     commit_message_entry, create_event_entry, pending_projection_key, registry_index_entries,
+    shard_revision_read, shard_revision_value,
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::persistent_id::PersistentIdRevision;
@@ -1796,6 +1797,14 @@ async fn mint_preserves_update() {
         .unwrap();
     let stored: MetadataRegistryRecord = decode(&row).unwrap();
     assert_eq!(stored.updated_at_ms, update.record.updated_at_ms);
+    // The manifest of the shard names the update as well, as on every other holder.
+    let target = DocumentTarget::MetadataDocumentLifecycle {
+        document_id: document,
+    };
+    let (space, key) = shard_revision_read(&target, &update.record.placement);
+    let row = read_value(&storage, space, key.to_vec()).await.unwrap();
+    let revision = shard_revision_value(space, &row).unwrap();
+    assert_eq!(revision.event_id, update.event_id);
 }
 
 // Two holders change a document at the same time, and the older change arrives last. It names
