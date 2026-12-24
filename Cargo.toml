@@ -279,7 +279,7 @@ pithos_lib = { git = "https://github.com/arunaengine/pithos", rev = "96b079f5792
 postcard = { version = "1.2.0", features = ["alloc"] }
 prometheus-client = "0.26.0"
 proptest = "1.12.0"
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 rand = "0.10.5"
 rand_core = { version = "0.10.1", default-features = false }
 rc4 = "0.2.0"
