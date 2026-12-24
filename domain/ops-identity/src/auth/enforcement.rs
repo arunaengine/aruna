@@ -22,8 +22,6 @@ use std::sync::Arc;
 use tracing::warn;
 use ulid::Ulid;
 
-const POLICY_BULK_LIMIT: usize = 1024;
-
 /// The policy sets of one load, the realm's first, then the group's when a group is named.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PolicySets(Vec<Vec<RequestPolicy>>);
@@ -248,7 +246,7 @@ pub type PolicyEvaluators = HashMap<(RealmId, GroupId), PolicyEvaluator>;
 /// Any missing or unreadable scope fails the whole load closed.
 #[derive(Debug, PartialEq)]
 pub struct PolicyBulkOperation {
-    plan: Result<BulkPlan, PolicyEnforcementError>,
+    plan: BulkPlan,
     compiling: bool,
 }
 
@@ -260,16 +258,12 @@ impl PolicyBulkOperation {
         }
     }
 
-    fn plan(&self) -> Result<&BulkPlan, PolicyEnforcementError> {
-        self.plan.as_ref().map_err(Clone::clone)
-    }
-
     /// Each realm's policy set in plan order, then each group's.
     fn policy_sets(
         &self,
         values: Vec<Option<Value>>,
     ) -> Result<PolicySets, PolicyEnforcementError> {
-        let plan = self.plan()?;
+        let plan = &self.plan;
         let mut values = values.into_iter();
         let mut sets = Vec::with_capacity(plan.realms.len() + plan.scopes.len());
         for _ in &plan.realms {
@@ -289,7 +283,7 @@ impl PolicyBulkOperation {
     }
 
     fn evaluators(&self, result: IoResult) -> Result<PolicyEvaluators, PolicyEnforcementError> {
-        let plan = self.plan()?;
+        let plan = &self.plan;
         let mut sets = compiled_sets(result)?.into_iter();
         let mut realms = HashMap::with_capacity(plan.realms.len());
         for realm_id in &plan.realms {
@@ -319,7 +313,7 @@ impl Operation for PolicyBulkOperation {
     }
 
     fn first(&mut self) -> Result<Next<PolicyEvaluators>, PolicyEnforcementError> {
-        let plan = self.plan()?;
+        let plan = &self.plan;
         let realms = (plan.realms.iter()).flat_map(|realm_id| policy_reads(*realm_id, None));
         let groups = (plan.scopes.iter()).flat_map(|(_, group_id)| group_reads(*group_id));
         Ok(Next::Call(IoCall::Read(realms.chain(groups).collect())))
@@ -329,7 +323,7 @@ impl Operation for PolicyBulkOperation {
         if self.compiling {
             return self.evaluators(result).map(Next::Done);
         }
-        if self.plan()?.scopes.is_empty() {
+        if self.plan.scopes.is_empty() {
             return Ok(Next::Done(HashMap::new()));
         }
         let sets = self.policy_sets(result.values()?)?;
@@ -361,20 +355,13 @@ struct BulkPlan {
     realms: Vec<RealmId>,
 }
 
-fn bulk_plan(
-    groups: impl IntoIterator<Item = (RealmId, GroupId)>,
-) -> Result<BulkPlan, PolicyEnforcementError> {
+fn bulk_plan(groups: impl IntoIterator<Item = (RealmId, GroupId)>) -> BulkPlan {
     let mut scopes = Vec::new();
     let mut realms = Vec::new();
     let mut seen_scopes = HashSet::new();
     let mut seen_realms = HashSet::new();
 
-    for (index, scope) in groups.into_iter().enumerate() {
-        if index >= POLICY_BULK_LIMIT {
-            return Err(PolicyEnforcementError::Unavailable(
-                "bulk policy candidate limit exceeded".to_string(),
-            ));
-        }
+    for scope in groups {
         if seen_scopes.insert(scope) {
             if seen_realms.insert(scope.0) {
                 realms.push(scope.0);
@@ -382,7 +369,7 @@ fn bulk_plan(
             scopes.push(scope);
         }
     }
-    Ok(BulkPlan { scopes, realms })
+    BulkPlan { scopes, realms }
 }
 
 /// Missing realm policy state denies: the realm's policies cannot be shown to
@@ -534,7 +521,7 @@ mod tests {
         let group_id = Ulid::from_bytes([7u8; 16]);
         let first = RealmId([1u8; 32]);
         let second = RealmId([2u8; 32]);
-        let plan = bulk_plan([(first, group_id), (first, group_id), (second, group_id)]).unwrap();
+        let plan = bulk_plan([(first, group_id), (first, group_id), (second, group_id)]);
 
         assert_eq!(plan.scopes, vec![(first, group_id), (second, group_id)]);
         assert_eq!(plan.realms, vec![first, second]);
@@ -545,24 +532,10 @@ mod tests {
         let realm_id = RealmId([3u8; 32]);
         let groups =
             (0..100).map(|index| (realm_id, Ulid::from_bytes((index as u128).to_be_bytes())));
-        let plan = bulk_plan(groups).unwrap();
+        let plan = bulk_plan(groups);
 
         assert_eq!(plan.scopes.len(), 100);
         assert_eq!(plan.realms.len(), 1);
-    }
-
-    #[test]
-    fn rejects_bulk_bound() {
-        let realm_id = RealmId([4u8; 32]);
-        let groups = (0..=POLICY_BULK_LIMIT)
-            .map(|index| (realm_id, Ulid::from_bytes((index as u128).to_be_bytes())));
-        let result = bulk_plan(groups);
-
-        assert!(matches!(
-            result,
-            Err(PolicyEnforcementError::Unavailable(message))
-                if message == "bulk policy candidate limit exceeded"
-        ));
     }
 
     #[test]

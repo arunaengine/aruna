@@ -162,13 +162,15 @@ async fn foreign_lifecycle_rejected() {
 }
 
 /// Stores `documents` listed documents, `deleted` deletion marks and `pending` creates that wait
-/// for their projection, all of one group.
-async fn seed_realm(test: &MetadataTest, [documents, deleted, pending]: [usize; 3]) {
-    let group_id = Ulid::generate();
-    seed_policy_docs(test, group_id).await;
+/// for their projection, spread over `groups` groups.
+async fn seed_realm(test: &MetadataTest, [documents, deleted, pending, groups]: [usize; 4]) {
+    let groups: Vec<_> = (0..groups).map(|_| Ulid::generate()).collect();
+    for group_id in &groups {
+        seed_policy_docs(test, *group_id).await;
+    }
     let record = |index: usize| {
         let document_id = Ulid::from_parts(1_700_000_000_000 + index as u64, index as u128);
-        public_record(group_id, document_id)
+        public_record(groups[index % groups.len()], document_id)
     };
     let mut entries = Vec::new();
     for index in 0..documents {
@@ -176,9 +178,9 @@ async fn seed_realm(test: &MetadataTest, [documents, deleted, pending]: [usize; 
     }
     for index in documents..documents + deleted {
         let gone = record(index);
-        let (realm_id, document_id) = (gone.realm_id, gone.document_id);
+        let (realm_id, group_id) = (gone.realm_id, gone.group_id);
         let mark =
-            GraphLifecycleRecord::deleted(gone.graph_iri, realm_id, group_id, document_id, 2);
+            GraphLifecycleRecord::deleted(gone.graph_iri, realm_id, group_id, gone.document_id, 2);
         entries.push(graph_lifecycle_entry(&mark).expect("lifecycle entry"));
     }
     write_entries(&test.context.storage_handle, entries).await;
@@ -187,13 +189,18 @@ async fn seed_realm(test: &MetadataTest, [documents, deleted, pending]: [usize; 
     }
 }
 
-// A realm may hold more documents, deletion marks or waiting creates than one read takes. Search,
-// query and listing still answer.
+// A realm may hold more documents, deletion marks, waiting creates or groups than one read takes.
+// Search, query and listing still answer.
 #[tokio::test]
 async fn large_realm_answers() {
     let many = REGISTRY_CANDIDATE_LIMIT + 1;
     let mut failed = Vec::new();
-    for amounts in [[many, 0, 0], [1, many, 0], [1, 0, many]] {
+    for amounts in [
+        [many, 0, 0, 1],
+        [1, many, 0, 1],
+        [1, 0, many, 1],
+        [many, 0, 0, many],
+    ] {
         let test = metadata_test();
         seed_realm(&test, amounts).await;
         let caller = (TEST_REALM_ID, None);
