@@ -1408,6 +1408,52 @@ async fn skewed_queue_keeps() {
     assert!(pending_marker_exists(&storage, marker_key.to_vec()).await);
 }
 
+// A full page of events whose clock was ahead waits, but not the event behind them.
+#[tokio::test]
+async fn skewed_page_passes() {
+    let storage = MemoryStorage::open();
+    let context = test_context(storage.clone());
+    let now_ms = aruna_core::time::unix_timestamp_millis();
+    let event = |age: u64, number: usize, updated_at_ms: u64| {
+        let mut event = skew_event(updated_at_ms, now_ms);
+        event.record.document_id = Ulid::from_parts(age, number as u128);
+        event.record.graph_iri = MetadataRegistryRecord::graph_iri_for(event.record.document_id);
+        event
+    };
+    let ahead = now_ms + DEFAULT_SKEW_MS + 60_000;
+    let mut events: Vec<_> = (0..PROJECTION_PAGE_SIZE)
+        .map(|number| event(1, number, ahead))
+        .collect();
+    let behind = event(2, 0, now_ms);
+    events.push(behind.clone());
+    let marker = |event: &MetadataEventRecord| {
+        pending_projection_key(event.record.document_id, event.event_id)
+    };
+    let mut rows = Vec::new();
+    for event in &events {
+        rows.push(create_event_entry(event).unwrap());
+        rows.push((
+            PENDING_PROJECTION_KEYSPACE,
+            marker(event),
+            ByteView::default(),
+        ));
+    }
+    write_entries(&storage, rows).await;
+
+    let error = drain_projection_queue(&context).await.unwrap_err();
+    assert!(matches!(
+        error,
+        MetadataProjectionError::ClockSkewDeferred {
+            deferred: PROJECTION_PAGE_SIZE
+        }
+    ));
+    assert!(pending_marker_exists(&storage, marker(&events[0]).to_vec()).await);
+    assert!(!pending_marker_exists(&storage, marker(&behind).to_vec()).await);
+    let key = metadata_document_key(behind.record.document_id).to_vec();
+    let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+    assert!(row.is_some());
+}
+
 #[test]
 fn skew_guard_accepts() {
     let now_ms = 1_000_000;
