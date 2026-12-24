@@ -11,7 +11,7 @@ use rmcp::model::CallToolResult;
 use rmcp::{schemars, tool, tool_router};
 use serde::{Deserialize, Serialize};
 
-use super::{JsonPayload, McpServer, request_auth, server_error};
+use super::{JsonPayload, McpServer, server_error};
 use crate::auth::{RealmAuth, UnrestrictedAuth};
 use crate::error::{JsonBody, ServerError};
 use crate::routes::execution::automations::{events, lifecycle, records, run_wire, runs, wire};
@@ -126,6 +126,28 @@ fn payload<T: Serialize>(value: T) -> Result<Json<JsonPayload>, CallToolResult> 
     Ok(Json(JsonPayload(value)))
 }
 
+async fn automation_state(
+    server: &McpServer,
+    parts: &http::request::Parts,
+    tool_name: &str,
+    input: RevisionInput,
+    pause: bool,
+) -> Result<Json<JsonPayload>, CallToolResult> {
+    let auth = server
+        .checked(parts, tool_name, &input, Permission::WRITE)
+        .await?;
+    let (state, auth) = (server.handler_state(), UnrestrictedAuth(auth));
+    let path = Path(input.automation_id);
+    let body = JsonBody(wire::RevisionBody {
+        expected_revision: input.expected_revision,
+    });
+    let changed = match pause {
+        true => lifecycle::pause_automation(state, auth, path, body).await,
+        false => lifecycle::resume_automation(state, auth, path, body).await,
+    };
+    payload(changed.map_err(server_error)?.0)
+}
+
 pub fn toolset() -> rmcp::handler::server::router::tool::ToolRouter<McpServer> {
     McpServer::automation_router()
 }
@@ -141,7 +163,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<CreateInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "automation_create", &input, Permission::WRITE)
+            .await?;
         let spec: wire::SpecBody =
             serde_json::from_value(input.spec.0).map_err(super::bad_request)?;
         let req = wire::CreateAutoRequest {
@@ -170,7 +194,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<UpdateInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "automation_update", &input, Permission::WRITE)
+            .await?;
         let spec = input
             .spec
             .map(|p| serde_json::from_value(p.0))
@@ -203,7 +229,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<AutoIdInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "automation_get", &input, Permission::READ)
+            .await?;
         let axum::Json(auto) = records::get_automation(
             State(self.state.clone()),
             RealmAuth(auth),
@@ -223,7 +251,9 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<CheckInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(&parts, "automation_check", &input, Permission::READ)
+            .await?;
         let req = wire::CheckRequest {
             sample_values: input.sample_values.map(|v| v.0),
         };
@@ -247,7 +277,14 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<RevisionInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
+        let auth = self
+            .checked(
+                &parts,
+                "automation_request_approval",
+                &input,
+                Permission::WRITE,
+            )
+            .await?;
         let req = wire::RevisionBody {
             expected_revision: input.expected_revision,
         };
@@ -271,19 +308,7 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<RevisionInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
-        let req = wire::RevisionBody {
-            expected_revision: input.expected_revision,
-        };
-        let axum::Json(auto) = lifecycle::pause_automation(
-            State(self.state.clone()),
-            UnrestrictedAuth(auth),
-            Path(input.automation_id),
-            JsonBody(req),
-        )
-        .await
-        .map_err(server_error)?;
-        payload(auto)
+        automation_state(self, &parts, "automation_pause", input, true).await
     }
 
     #[tool(
@@ -325,21 +350,7 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<RevisionInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = self
-            .checked(&parts, "automation_resume", &input, Permission::WRITE)
-            .await?;
-        let req = wire::RevisionBody {
-            expected_revision: input.expected_revision,
-        };
-        let axum::Json(auto) = lifecycle::resume_automation(
-            State(self.state.clone()),
-            UnrestrictedAuth(auth),
-            Path(input.automation_id),
-            JsonBody(req),
-        )
-        .await
-        .map_err(server_error)?;
-        payload(auto)
+        automation_state(self, &parts, "automation_resume", input, false).await
     }
 
     #[tool(
