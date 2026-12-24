@@ -403,17 +403,20 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
     };
     take(&mut task.task_key, &old.task_key);
     take(&mut task.name, &old.name);
-    task.started_at_ms = task.started_at_ms.or(old.started_at_ms);
-    task.finished_at_ms = task.finished_at_ms.or(old.finished_at_ms);
-    task.exit_code = task.exit_code.or(old.exit_code);
     task.node_id = task.node_id.or(old.node_id);
     task.index = task.index.or(old.index);
     task.mode = task.mode.take().or_else(|| old.mode.clone());
     task.cache_key = task.cache_key.take().or_else(|| old.cache_key.clone());
     task.deterministic = task.deterministic.or(old.deterministic);
-    task.error = task.error.take().or_else(|| old.error.clone());
+    if task.inputs.is_empty() {
+        task.inputs.clone_from(&old.inputs);
+    }
     if task.attempt == old.attempt {
-        // A retry takes no child of an earlier attempt along, or its task would adopt that child.
+        // A retry keeps no outcome, output, log or child of an earlier attempt.
+        task.started_at_ms = task.started_at_ms.or(old.started_at_ms);
+        task.finished_at_ms = task.finished_at_ms.or(old.finished_at_ms);
+        task.exit_code = task.exit_code.or(old.exit_code);
+        task.error = task.error.take().or_else(|| old.error.clone());
         task.child_job_id = task.child_job_id.or(old.child_job_id);
         if task.command.is_empty() {
             task.command.clone_from(&old.command);
@@ -433,28 +436,22 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
                     .or_else(|| old.image_digest.clone());
             }
         }
+        if task.outputs.is_empty() {
+            task.outputs.clone_from(&old.outputs);
+        }
+        for (new, old) in [
+            (&mut task.stdout_tail, &old.stdout_tail),
+            (&mut task.stderr_tail, &old.stderr_tail),
+        ] {
+            if new.is_empty() {
+                new.clone_from(old);
+            }
+        }
     } else if let Some(image) = task.image.as_deref() {
         task.image_digest = task
             .image_digest
             .take()
             .or_else(|| tasks::image_digest(image));
-    }
-    let lists = [
-        (&mut task.inputs, &old.inputs),
-        (&mut task.outputs, &old.outputs),
-    ];
-    for (new, old) in lists {
-        if new.is_empty() {
-            new.clone_from(old);
-        }
-    }
-    for (new, old) in [
-        (&mut task.stdout_tail, &old.stdout_tail),
-        (&mut task.stderr_tail, &old.stderr_tail),
-    ] {
-        if new.is_empty() {
-            new.clone_from(old);
-        }
     }
 }
 

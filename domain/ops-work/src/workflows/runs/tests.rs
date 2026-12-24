@@ -4213,16 +4213,29 @@ fn preserves_task_command() {
     );
     assert_eq!(updated.image_digest, None);
 
-    // A retry (newer attempt) must not inherit the previous attempt's command, image, or digest.
+    // A retry (newer attempt) must not inherit the prior attempt's outcome, logs, or image.
+    let mut failed = stored.clone();
+    failed.state = RunState::Failed;
+    failed.started_at_ms = Some(10);
+    failed.finished_at_ms = Some(20);
+    failed.exit_code = Some(1);
+    failed.error = Some("exit status 1".into());
+    let output = aruna_core::structs::execution::workflow_run::RunFile {
+        name: "partial.txt".into(),
+        ..Default::default()
+    };
+    failed.outputs.push(output);
+    failed.stdout_tail = b"old out".to_vec();
+    failed.stderr_tail = b"old err".to_vec();
     let mut retry = changed_task(&run, RunState::Queued);
-    retry.task_id = stored.task_id;
-    retry.attempt = stored.attempt + 1;
+    retry.task_id = failed.task_id;
+    retry.attempt = failed.attempt + 1;
     let mut merge = ChangeRunOperation::new(run.run_id, vec![RunChange::Task(Box::new(retry))]);
     assert!(matches!(merge.first(), Ok(Next::Call(IoCall::Read(_)))));
     let Next::Call(IoCall::Write(retry_writes)) = merge
         .next(IoResult::Values(vec![
             Some(run.to_bytes().unwrap().into()),
-            Some(stored.to_bytes().unwrap().into()),
+            Some(failed.to_bytes().unwrap().into()),
         ]))
         .unwrap()
     else {
@@ -4236,6 +4249,13 @@ fn preserves_task_command() {
     assert!(retried.command.is_empty());
     assert_eq!(retried.image, None);
     assert_eq!(retried.image_digest, None);
+    assert_eq!(retried.started_at_ms, None);
+    assert_eq!(retried.finished_at_ms, None);
+    assert_eq!(retried.exit_code, None);
+    assert_eq!(retried.error, None);
+    assert!(retried.outputs.is_empty());
+    assert!(retried.stdout_tail.is_empty());
+    assert!(retried.stderr_tail.is_empty());
 }
 
 // A run keeps only the id and kind of its starter's session; a start without one keeps none.
