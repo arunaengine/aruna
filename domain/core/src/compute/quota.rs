@@ -13,10 +13,11 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 use ulid::Ulid;
 
-/// Groups one demand snapshot reports.
-pub const MAX_DEMAND_GROUPS: usize = 32;
-/// Request families one demand snapshot reports across all its groups. The
-/// bound keeps one advertisement far below the 64 KiB realm message size.
+/// Groups one demand snapshot reports. With the families below, the largest snapshot still
+/// fits one heartbeat of [`crate::heartbeat::MAX_HEARTBEAT_BYTES`].
+pub const MAX_DEMAND_GROUPS: usize = 256;
+/// Request families one demand snapshot names across all its groups. The
+/// bound keeps one advertisement below the 64 KiB realm message size.
 pub const MAX_DEMAND_FAMILIES: usize = 128;
 /// Unresolved executions one departure report names.
 pub const MAX_UNRESOLVED_EXECUTIONS: usize = 256;
@@ -57,6 +58,14 @@ impl ResourceTotals {
         self.ram_bytes = self.ram_bytes.saturating_add(resources.ram_bytes);
         self.disk_bytes = self.disk_bytes.saturating_add(resources.disk_bytes);
     }
+
+    /// Adds the totals of other requests, saturating alike.
+    fn merge(&mut self, other: &Self) {
+        self.count = self.count.saturating_add(other.count);
+        self.cpu_cores = self.cpu_cores.saturating_add(other.cpu_cores);
+        self.ram_bytes = self.ram_bytes.saturating_add(other.ram_bytes);
+        self.disk_bytes = self.disk_bytes.saturating_add(other.disk_bytes);
+    }
 }
 
 /// One nonterminal admitted request family. The identity is what lets replicas
@@ -79,10 +88,9 @@ impl DemandFamily {
 pub struct DemandGroup {
     pub group_id: GroupId,
     pub families: Vec<DemandFamily>,
-    /// This group holds more nonterminal families than the snapshot names, so
-    /// the merged view understates it instead of guessing. It is set per group:
-    /// a busy group never marks a quiet one.
-    pub truncated: bool,
+    /// The nonterminal families past the ones the snapshot names, summed up. Without
+    /// their identity a view counts one once per holder, which never understates it.
+    pub rest: ResourceTotals,
 }
 
 /// Bounded logical admission demand this node observes. Separate from
@@ -93,7 +101,7 @@ pub struct ComputeDemandSnapshot {
     pub epoch: AdvertisementEpoch,
     pub groups: Vec<DemandGroup>,
     /// Whole groups this snapshot could not name. A group it does name is
-    /// complete unless that group carries its own truncation.
+    /// complete, with the families it does not name in the group's `rest`.
     pub truncated: bool,
 }
 
@@ -175,13 +183,14 @@ pub struct ComputeDepartureReport {
 }
 
 /// Merged nonterminal demand of one group across every observed snapshot. A family counts once
-/// at its largest report, since publishers may see different parts of one workflow run; a
-/// truncated snapshot contributes what it reports and is reported as an understated view.
+/// at its largest report, since publishers may see different parts of one workflow run, and the
+/// families a snapshot only sums up are added. The flag tells that a snapshot may hide the group.
 pub fn merge_demand<'a>(
     snapshots: impl IntoIterator<Item = &'a ComputeDemandSnapshot>,
     group_id: &GroupId,
 ) -> (ResourceTotals, bool) {
     let mut seen: BTreeMap<([u8; 32], [u8; 32]), EffectiveResources> = BTreeMap::new();
+    let mut totals = ResourceTotals::default();
     let mut truncated = false;
     for snapshot in snapshots {
         let Some(group) = snapshot.group(group_id) else {
@@ -189,14 +198,13 @@ pub fn merge_demand<'a>(
             truncated |= snapshot.truncated;
             continue;
         };
-        truncated |= group.truncated;
+        totals.merge(&group.rest);
         for family in &group.families {
             let identity = (family.submission_id.0, family.request_digest);
             let kept = seen.entry(identity).or_insert(family.resources);
             *kept = larger(kept, &family.resources);
         }
     }
-    let mut totals = ResourceTotals::default();
     for resources in seen.values() {
         totals.add(resources);
     }
@@ -215,8 +223,9 @@ fn larger(first: &EffectiveResources, second: &EffectiveResources) -> EffectiveR
     }
 }
 
-/// Bounds a snapshot to `MAX_DEMAND_GROUPS` groups and `MAX_DEMAND_FAMILIES` families.
-/// Round-robin allocation protects quiet groups; the result identifies groups omitted entirely.
+/// Bounds a snapshot to `MAX_DEMAND_GROUPS` groups and `MAX_DEMAND_FAMILIES` named families, and
+/// sums up the others per group. Round-robin allocation protects quiet groups; the result
+/// identifies groups omitted entirely.
 pub fn bound_demand(groups: &mut Vec<DemandGroup>) -> bool {
     let dropped = groups.len() > MAX_DEMAND_GROUPS;
     groups.truncate(MAX_DEMAND_GROUPS);
@@ -225,8 +234,9 @@ pub fn bound_demand(groups: &mut Vec<DemandGroup>) -> bool {
         .iter_mut()
         .zip(fair_shares(&counts, MAX_DEMAND_FAMILIES))
     {
-        group.truncated |= group.families.len() > share;
-        group.families.truncate(share);
+        for family in group.families.drain(share..) {
+            group.rest.add(&family.resources);
+        }
     }
     dropped
 }
@@ -496,7 +506,7 @@ mod tests {
             groups: vec![DemandGroup {
                 group_id,
                 families,
-                truncated: false,
+                rest: ResourceTotals::default(),
             }],
         }
     }
@@ -539,11 +549,28 @@ mod tests {
     }
 
     #[test]
+    fn merge_adds_rest() {
+        // Families a snapshot only sums up count too, once for each holder that sums them up.
+        let group_id = Ulid::from_bytes([1; 16]);
+        let mut held = snapshot(group_id, vec![family(1, 2)]);
+        held.groups[0].rest = ResourceTotals {
+            count: 3,
+            cpu_cores: 6,
+            ram_bytes: 3_072,
+            disk_bytes: 0,
+        };
+
+        let (totals, truncated) = merge_demand([&held, &held], &group_id);
+
+        assert_eq!((totals.count, totals.cpu_cores), (7, 14));
+        assert_eq!(totals.ram_bytes, 7 * 1_024);
+        assert!(!truncated);
+    }
+
+    #[test]
     fn merge_reports_truncation() {
         let group_id = Ulid::from_bytes([1; 16]);
         let mut snapshot = snapshot(group_id, vec![family(1, 2)]);
-        snapshot.groups[0].truncated = true;
-        assert!(merge_demand([&snapshot], &group_id).1);
         snapshot.groups.clear();
         snapshot.truncated = true;
         assert!(merge_demand([&snapshot], &group_id).1);
@@ -561,18 +588,21 @@ mod tests {
                 DemandGroup {
                     group_id: busy,
                     families: vec![family(1, 2)],
-                    truncated: true,
+                    rest: ResourceTotals {
+                        count: 5,
+                        ..Default::default()
+                    },
                 },
                 DemandGroup {
                     group_id: quiet,
                     families: vec![family(2, 2)],
-                    truncated: false,
+                    rest: ResourceTotals::default(),
                 },
             ],
         };
 
-        assert!(merge_demand([&published], &busy).1);
-        assert!(!merge_demand([&published], &quiet).1);
+        assert_eq!(merge_demand([&published], &busy).0.count, 6);
+        assert_eq!(merge_demand([&published], &quiet).0.count, 1);
 
         // Dropped groups only understate a group the snapshot never names.
         published.truncated = true;
@@ -582,8 +612,8 @@ mod tests {
 
     #[test]
     fn shares_family_budget() {
-        // A group that overflows the shared budget is flagged alone, and the
-        // quiet group keeps the family it reported.
+        // A group that overflows the shared budget sums up its other families alone,
+        // and the quiet group keeps the family it reported.
         let mut groups = vec![
             DemandGroup {
                 group_id: Ulid::from_bytes([1; 16]),
@@ -594,19 +624,19 @@ mod tests {
                         resources: resources(1, 0),
                     })
                     .collect(),
-                truncated: false,
+                rest: ResourceTotals::default(),
             },
             DemandGroup {
                 group_id: Ulid::from_bytes([2; 16]),
                 families: vec![family(3, 1)],
-                truncated: false,
+                rest: ResourceTotals::default(),
             },
         ];
 
         assert!(!bound_demand(&mut groups));
 
-        assert!(groups[0].truncated);
-        assert!(!groups[1].truncated);
+        assert_eq!((groups[0].rest.count, groups[0].rest.cpu_cores), (2, 2));
+        assert_eq!(groups[1].rest.count, 0);
         assert_eq!(groups[1].families.len(), 1);
         assert_eq!(
             groups
@@ -623,7 +653,7 @@ mod tests {
             .map(|index| DemandGroup {
                 group_id: Ulid::from_bytes([index as u8; 16]),
                 families: Vec::new(),
-                truncated: false,
+                rest: ResourceTotals::default(),
             })
             .collect();
 
@@ -749,12 +779,12 @@ mod tests {
                 DemandGroup {
                     group_id: Ulid::from_bytes([2; 16]),
                     families: Vec::new(),
-                    truncated: false,
+                    rest: ResourceTotals::default(),
                 },
                 DemandGroup {
                     group_id,
                     families: Vec::new(),
-                    truncated: false,
+                    rest: ResourceTotals::default(),
                 },
             ],
         };

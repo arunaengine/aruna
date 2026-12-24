@@ -353,6 +353,36 @@ fn mounts_plan_files() {
     assert!(plan.rejected.is_empty(), "{:?}", plan.rejected);
 }
 
+#[test]
+fn slurm_needs_digest() {
+    // Slurm refuses an image without a digest, so a plan never sends such a job there.
+    let family = Family::new([4u8; 32]);
+    let mut spec = family.spec();
+    let slurm = ("slurm".to_string(), "slurm".to_string());
+    let mut capability = ExecutorCapability::new(slurm.0, slurm.1, docker(node(1)).subject)
+        .expect("subject is valid");
+    capability.file_staging = true;
+    let candidate = TargetCandidate {
+        node_id: node(1),
+        node_kind: RealmNodeKind::Server,
+        active: true,
+        compute_draining: false,
+        group_allowed: true,
+        capability,
+        load_permille: Some(100),
+    };
+    for (image, taken) in [
+        ("ubuntu:24.04".to_string(), false),
+        (format!("ubuntu@sha256:{}", "0".repeat(64)), true),
+    ] {
+        spec.payload.image = image;
+        let targets = std::slice::from_ref(&candidate);
+        let plan = plan_execution(&round_request(&spec), targets, &family.config.compute)
+            .expect("request is well formed");
+        assert_eq!(plan.selected.is_some(), taken, "{}", spec.payload.image);
+    }
+}
+
 /// Answers every call of one round: no member advertises, no copy is registered, no
 /// policy resolves and no policy row exists.
 fn quiet_round(operation: &mut BuildPlanOperation) -> (usize, ExecutionPlan) {
