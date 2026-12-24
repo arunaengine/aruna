@@ -656,6 +656,19 @@ fn delayed_snapshot_skipped() {
                     let marked = returned.writes.iter().any(|(_, key, _)| **key == *dirty);
                     assert_eq!(marked, publishes, "{target:?}");
                     returned.output.unwrap();
+                    if !publishes {
+                        continue;
+                    }
+                    // Built again, but not announced yet: the same event a second time leaves
+                    // another marker, as the first one goes with that announcement.
+                    let mut rebuilt = returned.writes.into_iter().fold(local, with_row);
+                    rebuilt.insert(row.clone(), new.clone().into());
+                    let again = run(replay.clone(), &rebuilt);
+                    again.output.unwrap();
+                    let after = again.writes.into_iter().fold(rebuilt.clone(), with_row);
+                    let marker = (row.0, dirty.clone().into());
+                    assert_eq!(after[&row].as_ref(), old.as_slice(), "{target:?}");
+                    assert_ne!(after[&marker], rebuilt[&marker], "{target:?}");
                 }
             }
             let ran = run(plan, &stored);

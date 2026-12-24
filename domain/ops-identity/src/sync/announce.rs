@@ -170,6 +170,7 @@ impl WriteAnnounceOperation {
     ) -> Result<Next<bool>, AnnounceTopicError> {
         let bytes = bytes.to_vec();
         let mut change = self.document_upsert_change(&self.document, &bytes)?;
+        let mut outbox_id = self.derived_id(b"outbox", &bytes);
         let mut rows = Vec::new();
         if let DocumentTarget::NodeUsage { .. } | DocumentTarget::WatchInterest { .. } =
             self.document
@@ -178,12 +179,14 @@ impl WriteAnnounceOperation {
             let last = last.and_then(|row| postcard::from_bytes::<DocumentChange>(&row).ok());
             let next = last.map_or(0, |last| last.current.generation.saturating_add(1));
             change.current.generation = change.current.generation.max(next);
+            // The time may stand still, and the publisher takes an id it knows for done.
+            outbox_id = self.derived_id(&change.current.generation.to_be_bytes(), &bytes);
             rows.push(sync_revision_entry(&self.document, &change)?);
         }
         // Announce only ever emits Upsert here, so the record mirrors the
         // change's placement; the admin fallback is unused.
         let record = new_identified_record(
-            self.derived_id(b"outbox", &bytes),
+            outbox_id,
             self.local_node_id,
             self.document.clone(),
             self.peers.clone(),
@@ -735,6 +738,29 @@ mod pure_tests {
             let expected = announced.0.clone();
             assert_eq!(stored_after(&peer, announced).await, expected);
         }
+    }
+
+    // The publisher takes an outbox id it knows for done, so the same content announced again under
+    // a clock that stands still needs another one.
+    #[test]
+    fn repeated_digest_advances() {
+        let (mut last, mut ids) = (None, Vec::new());
+        for path in ["/same/**", "/other/**", "/same/**"] {
+            let (target, placement) = (interest_target(), PlacementRef::NIL);
+            let mut operation = announce(target, local_node_id(), Vec::new(), placement, false);
+            operation.stamp(2_000);
+            operation.first().unwrap();
+            let read = IoResult::Values(vec![Some(digest(path).into()), last]);
+            let Ok(Next::Call(IoCall::Write(rows))) = operation.next(read) else {
+                panic!("the announcement writes its rows");
+            };
+            let row = |space| rows.iter().find(|row| row.0 == space).unwrap().2.clone();
+            last = Some(row(SYNC_REVISION_KEYSPACE));
+            let record: DocumentOutboxRecord =
+                postcard::from_bytes(&row(SYNC_OUTBOX_KEYSPACE)).unwrap();
+            ids.push(record.outbox_id);
+        }
+        assert_ne!(ids[0], ids[2]);
     }
 
     // A document that changes while it is announced goes out as it is now, never as it was with

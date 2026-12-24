@@ -816,15 +816,24 @@ async fn returned_digest_recovers() {
         user_id: owner,
         realm_id,
     };
-    let key = realm_id.as_bytes().to_vec().into();
-    let row = config.to_bytes(&actor).unwrap().into();
-    let rows = vec![(aruna_core::keyspaces::REALM_CONFIG_KEYSPACE, key, row)];
-    write_entries(&restored.storage_handle, rows).await;
+    let install = async |config: &RealmConfigDocument| {
+        let key = realm_id.as_bytes().to_vec().into();
+        let row = config.to_bytes(&actor).unwrap().into();
+        let rows = vec![(aruna_core::keyspaces::REALM_CONFIG_KEYSPACE, key, row)];
+        write_entries(&restored.storage_handle, rows).await;
+    };
+    // Without a place for the digest nothing is announced, and the marker keeps asking for it.
+    let mut waiting = config.clone();
+    waiting.candidate_maps.push(config.freeze_map(1));
+    install(&waiting).await;
     let group_id = Ulid::from_parts(7, 7);
     install_authorization(&restored, realm_id, node_id, group_id, owner, &[]).await;
     let prefix = metadata_prefix(group_id, "a");
     let watch = create_local_watch(&restored.storage_handle, owner, prefix, mask(), 1);
     watch.await.expect("the watch is stored");
+    assert!(publish_watch_interest(&restored, node_id).await.is_err());
+    assert_eq!(dirty_count(&restored).await, 1);
+    install(&config).await;
     assert!(publish_watch_interest(&restored, node_id).await.unwrap());
     let wanted = read_digest(&restored, realm_id, node_id).await.unwrap();
     assert_eq!(wanted.entries.len(), 1);
