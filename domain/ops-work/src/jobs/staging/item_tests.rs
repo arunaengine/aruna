@@ -6,8 +6,10 @@ use super::*;
 use crate::jobs::staging::pure_tests::{child_answer, test_bucket, test_run};
 use aruna_core::bucket_read::GetBucketError;
 use aruna_core::errors::{StagingSourceError, StorageError};
-use aruna_core::structs::storage::blob::ensure_confined_path;
+use aruna_core::structs::storage::blob::{BackendLocation, BackendRef, ensure_confined_path};
 use aruna_core::structs::storage::distribution::route::RouteError;
+use aruna_core::structs::storage::format::StoredFormat;
+use aruna_core::user::id::UserId;
 use aruna_ops_data::distribution::guard::GuardError;
 
 fn paths() -> (String, String) {
@@ -154,6 +156,28 @@ fn copy_failures_map() {
     };
     let source = |error: StagingSourceError| Copy::Read(error.into());
     let reset = || "connection reset".to_string();
+    let unconfirmed = |backend| {
+        let location = BackendLocation {
+            backend,
+            storage_class: None,
+            root: "/tmp".to_string(),
+            storage_bucket: String::new(),
+            backend_path: "folder/data".to_string(),
+            ulid: ulid::Ulid::from_bytes([7; 16]),
+            format: StoredFormat::default(),
+            created_by: UserId::default(),
+            created_at: SystemTime::UNIX_EPOCH,
+            staging: false,
+            partial: false,
+            blob_size: 4,
+            hashes: Default::default(),
+        };
+        let message = reset();
+        Copy::Write(PutObjectError::BlobWriteFailed(BlobError::WriteCleanup {
+            location,
+            message,
+        }))
+    };
     let passing = [
         source(StagingSourceError::StatError(reset())),
         Copy::Storage(StorageError::Timeout),
@@ -162,8 +186,12 @@ fn copy_failures_map() {
         Copy::Write(PutObjectError::BlobWriteFailed(BlobError::WriteError(
             reset(),
         ))),
+        unconfirmed(BackendRef::node_default()),
     ];
     let lasting = [
+        // These can leave the file in a linked folder, where a retry would add a second one.
+        unconfirmed(BackendRef::Group(ulid::Ulid::from_bytes([8; 16]))),
+        Copy::Write(PutObjectError::UsageRebuilding),
         source(StagingSourceError::AccessDenied),
         source(StagingSourceError::NotFound),
         Copy::Write(PutObjectError::QuotaExceeded { limit: 1, usage: 2 }),
@@ -175,8 +203,8 @@ fn copy_failures_map() {
             ensure_confined_path("Icon\r".as_ref()).unwrap_err().into(),
         )),
     ];
-    assert_eq!(passing.map(&retried), [true; 5]);
-    assert_eq!(lasting.map(&retried), [false; 7]);
+    assert_eq!(passing.map(&retried), [true; 6]);
+    assert_eq!(lasting.map(&retried), [false; 9]);
 }
 
 #[test]

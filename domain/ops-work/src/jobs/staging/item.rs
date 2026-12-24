@@ -439,6 +439,13 @@ fn write_failure(message: String, lasting: bool) -> ItemFailure {
 /// not fit, or its range moved to another coordinator.
 fn lasting_write(error: PutObjectError) -> bool {
     match error {
+        // The file can already be in a linked folder, where a retry would add a second one.
+        PutObjectError::BlobWriteFailed(BlobError::WriteCleanup { location, .. })
+            if location.is_external() =>
+        {
+            true
+        }
+        PutObjectError::UsageRebuilding => true,
         PutObjectError::IncompleteBody
         | PutObjectError::ChecksumMismatch(_)
         | PutObjectError::MissingExpectedChecksum(_)
