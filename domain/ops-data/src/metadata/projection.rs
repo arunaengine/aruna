@@ -828,11 +828,17 @@ impl ProjectEventsOperation {
             })
             .flatten();
         let audit = audit_record(&event, message.as_deref());
+        // An older event may still owe its outbox row or its job, but the newer entry stays.
+        let newer = (current.registry.take()).filter(|stored| {
+            (stored.updated_at_ms, stored.last_event_id)
+                > (event.record.updated_at_ms, event.event_id)
+        });
+        let record = newer.unwrap_or_else(|| event.record.clone());
         if current.needs_materialization {
             let status = MaterializationStatusRecord::pending(&event, self.now_ms);
             let job = MetadataMaterializationRecord::new(&event, self.now_ms);
             self.writes.extend(create_materialization_entries(
-                &event.record,
+                &record,
                 &audit,
                 event.event_id,
                 outbox.as_ref(),
@@ -843,7 +849,7 @@ impl ProjectEventsOperation {
             self.status_cache.insert(document_id, Some(status));
         } else {
             self.writes.extend(create_outbox_entries(
-                &event.record,
+                &record,
                 &audit,
                 event.event_id,
                 outbox.as_ref(),
@@ -865,8 +871,8 @@ impl ProjectEventsOperation {
             )?);
         }
         self.registry_cache
-            .insert(document_id, Some(event.record.clone()));
-        self.projected_records.push(event.record);
+            .insert(document_id, Some(record.clone()));
+        self.projected_records.push(record);
         self.projected = self.projected.saturating_add(1);
         Ok(Flow::EventDone)
     }

@@ -7,15 +7,19 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTa
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::handle::Handle;
-use aruna_core::metadata::{MetadataEventPayload, MetadataLifecycleRecord};
+use aruna_core::keyspaces::DOCUMENT_INDEX_KEYSPACE;
+use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload, MetadataLifecycleRecord};
 use aruna_core::placement::registry_placement;
-use aruna_core::storage_entries::{create_event_entry, pending_projection_key};
+use aruna_core::storage_entries::{
+    create_event_entry, metadata_document_key, pending_projection_key,
+};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{PlacementRef, PlacementStrategy};
 use aruna_core::task::TaskKey;
+use aruna_core::testing::batch_payload;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::write_entries;
+use aruna_runner::testing::{read_value, write_entries};
 use aruna_scheduler::{InboundTaskHandler, TaskHandle};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -1551,4 +1555,35 @@ async fn owned_recovery_waits() {
     }
     let result = drain_projection_queue(&context).await.expect("drain runs");
     assert_eq!(result.projected, 1);
+}
+
+// Two holders change a document at the same time, and the older change arrives last with other
+// holders. The document that the newer change made private stays private.
+#[tokio::test]
+async fn private_row_stays() {
+    let storage = MemoryStorage::open();
+    let context = DriverContext::storage_only(storage.clone());
+    let create = create_event();
+    let change = |age: u64, holder: u8, public: bool| {
+        let mut change = create.clone();
+        change.event_id = Ulid::from_parts(create.event_id.timestamp_ms() + age, 7);
+        change.record.last_event_id = change.event_id;
+        change.record.updated_at_ms += age;
+        change.occurred_at_ms += age;
+        change.record.holder_node_ids = vec![node(holder)];
+        change.record.public = public;
+        change.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+            jsonld: "{}".to_string(),
+        });
+        change
+    };
+    let (older, newer) = (change(1, 3, true), change(2, 2, false));
+    for event in [create.clone(), newer.clone(), older] {
+        project_create_event(&context, event, None).await.unwrap();
+    }
+    let key = metadata_document_key(create.record.document_id).to_vec();
+    let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+    let stored: MetadataRegistryRecord = postcard::from_bytes(&row.unwrap()).unwrap();
+    assert!(!stored.public);
+    assert_eq!(stored.last_event_id, newer.event_id);
 }
