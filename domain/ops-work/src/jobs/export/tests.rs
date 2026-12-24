@@ -896,9 +896,11 @@ fn replaces_own_report() {
     assert_eq!(graph[0]["subjectOf"], report);
     // Any other entity under the reserved id is still refused, also a changed report.
     let (mut other, mut changed) = (graph[4].clone(), graph[4].clone());
+    let mut described = graph[4].clone();
+    described["about"]["identifier"] = json!("dataset-42");
     other["about"] = json!([{"@id": "./"}, {"@id": "https://example.org/other"}]);
     changed["author"] = json!("Ada");
-    for entity in [report, other, changed] {
+    for entity in [report, other, changed, described] {
         let mut foreign = crate_document(std::slice::from_ref(&entity));
         assert!(add_report(&mut foreign).is_err(), "{entity}");
     }

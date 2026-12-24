@@ -692,7 +692,9 @@ fn own_report(entity: &JsonValue, keywords: &JsonLdKeywords, root_id: &str) -> b
                 key if keywords.is_id(key) => value == "#aruna-export-report",
                 key if keywords.expands_to(key, &name) => value == REPORT_NAME,
                 key if keywords.expands_to(key, &about) => {
-                    !value.is_array() && reference_id(value, keywords) == Some(root_id)
+                    !value.is_array()
+                        && value.as_object().is_none_or(|about| about.len() == 1)
+                        && reference_id(value, keywords) == Some(root_id)
                 }
                 _ => false,
             })
