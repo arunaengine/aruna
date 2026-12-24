@@ -1310,3 +1310,86 @@ fn reads_missing_documents() {
         Ok(false)
     );
 }
+
+// A restart after a grant and its cursor must still refresh the holder's watch digest.
+#[test]
+fn grant_keeps_refresh() {
+    use crate::admin_documents::{
+        AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
+    };
+    use crate::keyspaces::WATCH_INTEREST_KEYSPACE;
+    use crate::structs::execution::notification_watch::interest_dirty_key;
+    use crate::structs::identity::auth::Permission;
+    use crate::structs::identity::group::GroupAuthorizationDocument;
+
+    let group_id = group_id();
+    let owner = UserId::local(Ulid::from_parts(6, 1), realm());
+    let user_id = UserId::local(Ulid::from_parts(6, 2), realm());
+    let target = DocumentTarget::GroupAuthorization { group_id };
+    let role_id = Ulid::from_parts(7, 7);
+    let role = AdminRoleDefinition {
+        role_id,
+        name: "reader".to_string(),
+        permissions: BTreeMap::from([(format!("/{}/g/{group_id}/**", realm()), Permission::READ)]),
+    };
+    let changes = [
+        AdminDocumentOperation::GroupCreated {
+            realm_id: realm(),
+            display_name: "group".to_string(),
+            owner,
+        },
+        AdminDocumentOperation::GroupRoleCreated { role },
+        AdminDocumentOperation::GroupAssignmentAdded { role_id, user_id },
+    ];
+    let mut stored = nothing();
+    for (seq, op) in (1..).zip(changes) {
+        let mut event = single_event(seq);
+        event.target = AdminDocumentTarget::Group { group_id };
+        event.actor.user_id = owner;
+        event.observed.advance(event.origin_node_id, seq - 1);
+        event.op = op;
+        let plan = AdminOperationPlan {
+            target: target.clone(),
+            event,
+        };
+        let node = FollowUpNode {
+            from: AppliedStep::Metadata,
+            ..followup_node()
+        };
+        let identity = SyncQuarantineIdentity {
+            actor_seq: seq,
+            ..identity()
+        };
+        let grant = run(
+            QueuedApply {
+                plan,
+                node,
+                identity,
+            },
+            &stored,
+        );
+        grant.output.unwrap();
+        for row in grant.deletes {
+            stored.remove(&row);
+        }
+        for (space, key, value) in grant.writes {
+            stored.insert((space, key), value);
+        }
+        if seq < 3 {
+            stored.retain(|(space, _), _| {
+                ![APPLIED_SYNC_KEYSPACE, WATCH_INTEREST_KEYSPACE].contains(space)
+            });
+        }
+    }
+    let bytes = &stored[&(target.storage_keyspace(), target.storage_key())];
+    let group = GroupAuthorizationDocument::from_bytes(bytes).unwrap();
+    assert!(group.roles[&role_id].assigned_users.contains(&user_id));
+    let marker = (
+        WATCH_INTEREST_KEYSPACE,
+        Key::from(interest_dirty_key(realm())),
+    );
+    let queued = stored
+        .keys()
+        .any(|(space, _)| *space == APPLIED_SYNC_KEYSPACE);
+    assert!(stored.contains_key(&marker) || queued);
+}
