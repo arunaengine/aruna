@@ -4932,6 +4932,12 @@ async fn copying_storage(copied: Option<String>) -> (String, Arc<std::sync::Mute
                     reserved = None;
                     ("204 No Content", String::new())
                 }
+                (Some(("GET", target)), _) if target.contains("uploads") => (
+                    "200 OK",
+                    "<ListMultipartUploadsResult><Upload><Key>raw/7_a.bin</Key>\
+                     <UploadId>u1</UploadId></Upload></ListMultipartUploadsResult>"
+                        .to_string(),
+                ),
                 _ => ("500 Internal Server Error", String::new()),
             };
             let response = format!(
@@ -5039,6 +5045,30 @@ async fn retries_transient_copies() {
     );
     let read = |line: &String| line.starts_with("GET") || line.contains("7_a.bin");
     assert!(!seen.iter().any(read), "{seen:?}");
+}
+
+// The object cannot be deleted for now. The upload that its writer left open is aborted all the
+// same, since nothing ends it later.
+#[tokio::test]
+async fn refused_delete_aborts() {
+    let context = setup_two_backends().await;
+    let (endpoint, seen) = copying_storage(None).await;
+    let (handler, _, source, _) = copy_source(&context, &endpoint);
+    let location = BackendLocation {
+        storage_bucket: "lab".to_string(),
+        format: StoredFormat::default(),
+        ..source
+    };
+    let (operator, deletes) = failing_cleanup::operator_with_deletes();
+    let path = location.backend_path.as_str();
+    let cleaned = handler
+        .clean_partial(None, true, Some(&operator), Some(path), Some(&location))
+        .await;
+    assert!(matches!(cleaned, Err(BlobError::DeleteError(_))));
+    assert_eq!(deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let seen = seen.lock().unwrap().clone();
+    let aborted = |line: &String| line.starts_with("DELETE") && line.contains("uploadId=u1");
+    assert!(seen.iter().any(aborted), "{seen:?}");
 }
 
 #[tokio::test]

@@ -523,13 +523,15 @@ impl BlobHandler {
         }
         match (operator, storage_path) {
             (Some(operator), Some(path)) => {
-                self.delete_path(operator, path).await?;
-                match location {
+                let deleted = self.delete_path(operator, path).await;
+                // Nothing else ends its uploads, also when the object has to stay for now.
+                let aborted = match location {
                     Some(location) if abandoned => {
                         Box::pin(self.abort_uploads(location, path)).await
                     }
                     _ => Ok(()),
-                }
+                };
+                deleted.and(aborted)
             }
             _ => Ok(()),
         }
@@ -1293,10 +1295,8 @@ impl BlobHandler {
                     return BlobEvent::Error(err);
                 }
                 let cleanup = if abandoned {
-                    match self.delete_path(&operator, &storage_path).await {
-                        Ok(()) => Box::pin(self.abort_uploads(&location, &storage_path)).await,
-                        Err(error) => Err(error),
-                    }
+                    let deleted = self.delete_path(&operator, &storage_path).await;
+                    deleted.and(Box::pin(self.abort_uploads(&location, &storage_path)).await)
                 } else {
                     abort_partial_writer(&mut writer, self.io_timeout()).await
                 };
@@ -1939,9 +1939,6 @@ impl BlobHandler {
         if location.is_external() {
             return BlobEvent::DeleteFinished;
         }
-        if let Err(error) = self.check_rows() {
-            return BlobEvent::Error(error);
-        }
         let operator = match self.operator_from_location(&location) {
             Ok(op) => op,
             Err(err) => return BlobEvent::Error(err),
@@ -1969,6 +1966,9 @@ impl BlobHandler {
                     "timed out checking blob before deletion".to_string(),
                 ));
             }
+        }
+        if let Err(error) = self.check_rows() {
+            return BlobEvent::Error(error);
         }
         match timeout(self.io_timeout(), operator.delete(&storage_path)).await {
             Ok(Ok(())) => {}
