@@ -507,9 +507,12 @@ async fn reconcile(
             let mut entry = entry.clone();
             // A client may have made the replaced file executable.
             if linked
-                && command(directory, &["ls-tree", main, "--", path])
-                    .await?
-                    .starts_with(b"100755")
+                && command(
+                    directory,
+                    &["ls-tree", main, "--", &format!(":(literal){path}")],
+                )
+                .await?
+                .starts_with(b"100755")
             {
                 entry.0 = "100755".into();
             }

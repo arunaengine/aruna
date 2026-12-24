@@ -358,6 +358,7 @@ async fn follows_replaced_files() {
 }
 
 // A linked LICENSE is a file like any other here, and a file a client made executable stays so.
+#[cfg(unix)]
 #[tokio::test]
 async fn replaces_linked_license() {
     use std::os::unix::fs::PermissionsExt;
