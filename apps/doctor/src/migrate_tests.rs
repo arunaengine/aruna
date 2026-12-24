@@ -51,6 +51,7 @@ impl OldFolder {
             to: (!dry_run).then(|| self.to.clone()),
             craqle_path: None,
             sync_path: None,
+            open_shards: None,
             dry_run,
         };
         migrate(&request, |_| Ok(u64::MAX))

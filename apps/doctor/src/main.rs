@@ -227,6 +227,7 @@ async fn run_command() -> Result<(), CliError> {
             to,
             craqle_path,
             sync_path,
+            open_shards,
             dry_run,
         } => {
             migrate_node(MigrateRequest {
@@ -234,6 +235,7 @@ async fn run_command() -> Result<(), CliError> {
                 to,
                 craqle_path,
                 sync_path,
+                open_shards,
                 dry_run,
             })
             .await?

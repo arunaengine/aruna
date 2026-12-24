@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::compare::OpenShards;
 use crate::repair::node_layout::open_stopped;
 use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, SYNC_SPACE_PREFIX};
@@ -20,6 +21,8 @@ use std::path::Path;
 pub(super) struct Run<'a> {
     pub(super) old: &'a OldNode,
     pub(super) new: NewRows,
+    /// The shards whose holders differ. Without a list nobody compared, and each one counts as open.
+    pub(super) open_shards: Option<&'a OpenShards>,
     pub(super) counts: Vec<RowCount>,
     /// What the operator has to know, though the run goes on.
     pub(super) notes: Vec<String>,
@@ -32,6 +35,7 @@ impl<'a> Run<'a> {
         Self {
             old,
             new,
+            open_shards: None,
             counts: Vec::new(),
             notes: Vec::new(),
             problems: Vec::new(),

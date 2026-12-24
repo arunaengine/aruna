@@ -184,6 +184,10 @@ pub enum Commands {
         /// `<from>/document-sync`.
         #[arg(long)]
         sync_path: Option<PathBuf>,
+        /// List of the shards whose holders differ, which `compare` writes. Without it this node
+        /// announces its documents in every shard as if the holders differed.
+        #[arg(long)]
+        open_shards: Option<PathBuf>,
         /// Read everything, write nothing and name each row that cannot be migrated.
         #[arg(long)]
         dry_run: bool,

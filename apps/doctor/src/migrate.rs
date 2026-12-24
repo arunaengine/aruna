@@ -8,11 +8,13 @@ use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
 use crate::merge::{free_space, refused};
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
+use crate::repair::node_state;
 use crate::storage::{STAGING_PREFIX, ensure_target_path};
 use aruna_core::keyspaces::GRAPH_SPACE_PREFIX;
 use commonstorage::backup::BackupError;
 use commonstorage::staging::Staging;
 use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
+use compare::{OpenShards, read_shards};
 use kinds::{Entry, Kind, graph_entry, kind_of, node_entry};
 use rows::{Fate, NewRows, OldNode, RowCount, Run, Written, count_written};
 use serde::Serialize;
@@ -44,6 +46,8 @@ pub struct MigrateRequest {
     pub craqle_path: Option<PathBuf>,
     /// Document sync database; defaults to `<from>/document-sync`.
     pub sync_path: Option<PathBuf>,
+    /// The list that `compare` wrote of the shards whose holders differ.
+    pub open_shards: Option<PathBuf>,
     pub dry_run: bool,
 }
 
@@ -114,6 +118,10 @@ fn migrate(
     let main = open_stopped(from, OpenOptions::new().read_only(true))?;
     check_form(&main, from)?;
     let node = hex::encode(node_id(&main)?);
+    let open_shards = match (&request.open_shards, node_state(&main)?) {
+        (Some(path), Some(state)) => Some(read_shards(path, &state.realm_id)?),
+        _ => None,
+    };
     let kind = main.kind();
     let old = OldNode::open(main, &sync, &craqle.join("store"))?;
     let mut problems = Vec::new();
@@ -135,7 +143,7 @@ fn migrate(
         problems,
     };
     let Some(to) = target else {
-        output.take_rows(&old, NewRows::counted())?;
+        output.take_rows(&old, NewRows::counted(), open_shards.as_ref())?;
         return Ok(output);
     };
     if !output.problems.is_empty() {
@@ -152,7 +160,7 @@ fn migrate(
     let database = create_target(folder, kind)?;
     // Rows may hold numbers of the database they come from. The first new row keeps this one.
     database.raise_sequence(old.sequence()?)?;
-    output.take_rows(&old, NewRows::stored(database))?;
+    output.take_rows(&old, NewRows::stored(database), open_shards.as_ref())?;
     if !output.problems.is_empty() {
         return Ok(output);
     }
@@ -176,8 +184,14 @@ fn migrate(
 
 impl MigrateOutput {
     /// Gives every row of `old` its place in `new`, which is synced and closed afterwards.
-    fn take_rows(&mut self, old: &OldNode, new: NewRows) -> Result<(), BackupError> {
+    fn take_rows(
+        &mut self,
+        old: &OldNode,
+        new: NewRows,
+        open_shards: Option<&OpenShards>,
+    ) -> Result<(), BackupError> {
         let mut run = Run::new(old, new);
+        run.open_shards = open_shards;
         move_rows(&mut run)?;
         self.problems.append(&mut run.problems);
         let unreadable = run.counts.iter().filter_map(RowCount::problem);
