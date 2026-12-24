@@ -882,7 +882,9 @@ async fn act_on_entry(
         ));
     }
     let context = state.get_ctx();
-    let before = drive(read_entry(folder_id, &path), &context).await;
+    let before = drive(read_entry(folder_id, &path), &context)
+        .await
+        .map_err(ServerError::from)?;
     let action = apply_action(
         context.node_and_realm(),
         ApplyActionInput {
@@ -903,14 +905,16 @@ async fn act_on_entry(
     }
     // A removal drops the entry's row with the file, so its answer builds on the row before it.
     let base = match record.trashed_to {
-        Some(_) => before.map(|base| SyncBase {
+        Some(_) => SyncBase {
             entry: EntryState::LocalDeleted,
             local: None,
-            ..base
-        }),
-        None => drive(read_entry(folder_id, &path), &context).await,
+            ..before
+        },
+        None => drive(read_entry(folder_id, &path), &context)
+            .await
+            .map_err(ServerError::from)?,
     };
-    Ok(Json(entry_view(path, base.map_err(ServerError::from)?)))
+    Ok(Json(entry_view(path, base)))
 }
 
 #[utoipa::path(

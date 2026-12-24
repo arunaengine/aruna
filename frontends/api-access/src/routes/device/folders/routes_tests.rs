@@ -24,6 +24,7 @@ use aruna_ops_data::device::sync::repository::{action_entry, base_entry, folder_
 use aruna_runner::driver::DriverContext;
 use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_scheduler::TaskHandle;
+use aruna_storage::storage::faults::Fault;
 use aruna_storage::storage::memory::MemoryStorage;
 use axum::http::StatusCode;
 use ed25519_dalek::SigningKey;
@@ -876,16 +877,23 @@ async fn answers_removed_entry() {
     };
     seed_row(&fixture.state, base_entry(id, "notes.txt", &base).unwrap()).await;
 
-    let removed = act_on_entry(
-        State(fixture.state.clone()),
-        OwnerAuth(owner_auth(&fixture)),
-        Path((id.to_string(), "notes.txt".to_string())),
-        JsonBody(EntryActionRequest {
-            action: EntryAction::RemoveLocal,
-            expected: None,
-        }),
-    )
-    .await;
+    let remove = || {
+        act_on_entry(
+            State(fixture.state.clone()),
+            OwnerAuth(owner_auth(&fixture)),
+            Path((id.to_string(), "notes.txt".to_string())),
+            JsonBody(EntryActionRequest {
+                action: EntryAction::RemoveLocal,
+                expected: None,
+            }),
+        )
+    };
+    // An entry that cannot be read has no answer, so its file is not touched.
+    let context = fixture.state.get_ctx();
+    MemoryStorage::watch(&context.storage_handle, Some((0, Fault::Refuse)));
+    assert!(remove().await.is_err());
+    assert!(root.path().join("notes.txt").exists());
+    let removed = remove().await;
     assert!(!root.path().join("notes.txt").exists());
     let trashed = root.path().join(".aruna/trash/notes.txt");
     assert_eq!(std::fs::read(trashed).unwrap(), b"mine");
