@@ -204,7 +204,14 @@ pub fn dataset_files(
             let place = match (&identity.exact, &identity.location, version, identity.hash) {
                 (exact, path, version, _) if own.hash.is_some() => {
                     let version = version.or(exact.as_ref().map(|exact| exact.version));
-                    FilePlace::Hash(own.hash?, path.clone(), version)
+                    let here = exact.as_ref().filter(|exact| {
+                        exact.realm_id == realm_id && served(exact.node_id, &exact.bucket)
+                    });
+                    let named = here.map(|exact| ObjectLocation {
+                        bucket: exact.bucket.clone(),
+                        key: exact.key.clone(),
+                    });
+                    FilePlace::Hash(own.hash?, path.clone().or(named), version)
                 }
                 (Some(exact), ..) => (exact.realm_id == realm_id
                     && served(exact.node_id, &exact.bucket))

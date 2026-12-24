@@ -1089,7 +1089,7 @@ async fn copies_skip_unreadable() {
 }
 
 // A part added after the link was made opens no other place in a bucket of another group, though
-// the link's creator may read it, nor the key where a file named by its content alone was found.
+// the link's creator may read it, nor the key where a file was found by its content or version.
 #[tokio::test]
 async fn later_parts_closed() {
     use super::dataset::{DatasetTicketRequest, dataset_ticket};
@@ -1110,8 +1110,15 @@ async fn later_parts_closed() {
     let key = copy.to_bytes().unwrap();
     crate::tests::distributed::write(&test.state, PATHS_INDEX_KEYSPACE, key, Vec::new()).await;
     let content = content_id(hash);
-    let parts = [(folder.as_str(), "Dataset"), (content.as_str(), "File")];
-    let document_id = crate::tests::datasets::describe_parts(&test, "/shared", false, &parts).await;
+    // The file was renamed since: its version is at a key now that the dataset does not name.
+    let old = VersionedObjectArn::new(realm, node, "partner", "old.txt", first).unwrap();
+    let parts = vec![
+        serde_json::json!({"@id": folder, "@type": "Dataset"}),
+        serde_json::json!({"@id": content, "@type": "File", "contentUrl": old.to_w3id()}),
+    ];
+    let owner = (&test.state, &test.auth, test.group_id);
+    let describe = crate::tests::datasets::describe_entities(owner, "/shared", false, parts);
+    let document_id = describe.await;
     let visit = dataset_visit(&test, document_id).await;
     let mut named = [folder.clone(), content.clone()];
     named.sort();

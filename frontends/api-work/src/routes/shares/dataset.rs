@@ -285,11 +285,11 @@ pub(crate) async fn note_places(state: &ServerState, link: &mut ShareLink) -> Se
         let (bucket, key) = (part.bucket, part.key);
         let info = bucket_info(state, &bucket).await;
         if info.is_ok_and(|info| info.group_id != link.group_id) {
-            // The key of a copy that only the hash led to is no place the dataset names.
-            if let FilePlace::Hash(hash, path, version) = &part.file.place {
+            // The key of a copy that the hash or version led to is no place the dataset names.
+            if let FilePlace::Hash(hash, path, _) = &part.file.place {
                 contents.push(*hash);
                 let named = |path: &ObjectLocation| path.bucket == bucket && path.key == key;
-                if !path.as_ref().is_some_and(named) && *version != part.version_id {
+                if !path.as_ref().is_some_and(named) {
                     continue;
                 }
             }
