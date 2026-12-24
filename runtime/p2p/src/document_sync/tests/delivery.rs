@@ -54,6 +54,24 @@ async fn open_service(
     (service.expect("document sync service opens"), storage)
 }
 
+/// Waits until the resync loop is through with the new topic of `shard`, which it brings to `peer`.
+/// An event written later is then not already queued with it.
+async fn settled(service: &DocumentSyncService, shard: u32, peer: NodeId) {
+    let peer = node_to_peer(&peer);
+    let ends = async {
+        loop {
+            let statuses = service.node().sync_status(shard_topic(shard));
+            let mut statuses = statuses.expect("the status reads").into_iter();
+            if statuses.any(|status| status.peer_id == peer && status.successful_attempts > 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(60), ends).await;
+    ended.expect("the resync loop brings the new topic");
+}
+
 /// Waits until the topic of `shard` holds `number` at `peer`, which nobody writes again.
 async fn brought(peer: &DocumentSyncService, shard: u32, number: u64) {
     let arrives = async {
@@ -141,19 +159,15 @@ async fn silent_peer_noted() {
     let (peer, _peer_storage) = open_service(96, &lookup, nodes[0], longer).await;
     let accepting = peer.net.spawn_accept_loop().expect("the loop starts");
     create_shards(&service, 1);
-    let deliver = async || {
-        let topics = vec![shard_topic(0)];
-        service.deliver_documents(topics, vec![nodes[1]]).await
-    };
-    let synced = deliver().await;
-    assert!(matches!(synced, DocumentNetEvent::DocumentsSynced { .. }));
+    settled(&service, 0, nodes[1]).await;
 
     let accepting = accepting.expect("the first loop of the peer");
     accepting.abort();
     accepting.await.expect_err("the peer stops answering");
     publish(&service, vec![upsert(0, 1)]).await;
     tokio::time::pause();
-    let failed = deliver().await;
+    let topics = vec![shard_topic(0)];
+    let failed = service.deliver_documents(topics, vec![nodes[1]]).await;
     tokio::time::resume();
     assert!(matches!(failed, DocumentNetEvent::Error { .. }));
     assert!(numbers(&peer, 0).is_empty(), "the peer was silent");
@@ -178,16 +192,12 @@ async fn failed_batch_noted() {
     let order: BTreeMap<_, _> = (0..shards)
         .map(|shard| (shard_topic(shard), shard))
         .collect();
-    let deliver = async |peers: Vec<NodeId>| {
-        let topics = order.keys().copied().collect();
-        service.deliver_documents(topics, peers).await
-    };
-    let synced = deliver(vec![good]).await;
-    assert!(matches!(synced, DocumentNetEvent::DocumentsSynced { .. }));
-
     let last = *order.values().last().expect("the second batch");
+    settled(&service, last, good).await;
+
     publish(&service, vec![upsert(last, 1)]).await;
-    let failed = deliver(vec![good, missing]).await;
+    let topics = order.into_keys().collect();
+    let failed = service.deliver_documents(topics, vec![good, missing]).await;
     assert!(matches!(failed, DocumentNetEvent::Error { .. }));
     brought(&peer, last, 1).await;
     for service in [service, peer] {
