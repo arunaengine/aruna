@@ -446,6 +446,21 @@ async fn refuses_large_snapshots() {
         .expect("generate runs")
         .expect_err("one path too many");
     assert!(error.contains("at most 10000 files"), "{error}");
+
+    // The files a client added to a branch count as well.
+    let (live, linked) = stored();
+    let mut source = snapshot(live.to_string());
+    source.objects = vec![linked];
+    let refs = Refs::from([("refs/heads/main".to_string(), aruna.clone())]);
+    let main = crate::arc::generate(path, source.clone(), &refs)
+        .await
+        .expect("generate runs");
+    let draft = crate::arc::edit(path, &aruna, source, "Edit".into())
+        .await
+        .expect("edit runs");
+    let full = "a Git repository holds at most 10000 files, but this dataset needs 10001";
+    let refused = Some(full.to_string());
+    assert_eq!([main.err(), draft.err()], [refused.clone(), refused]);
 }
 
 #[tokio::test]

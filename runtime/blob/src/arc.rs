@@ -99,9 +99,13 @@ pub async fn generate(
         Ok(converted) => converted,
         Err(error) => return Ok(Err(error)),
     };
-    snapshot_commit(directory, &source, refs, (files, pointers))
-        .await
-        .map(Ok)
+    let (aruna, main) = snapshot_commit(directory, &source, refs, (files, pointers)).await?;
+    let Some(main) = main else {
+        return Ok(Ok((aruna, None)));
+    };
+    Ok(pushable(directory, main)
+        .await?
+        .map(|main| (aruna, Some(main))))
 }
 
 /// Commits `files` on `aruna` and, when main must follow, merges them into main.
@@ -162,14 +166,14 @@ pub async fn edit(
         Ok(converted) => converted,
         Err(error) => return Ok(Err(error)),
     };
-    Ok(Ok(
-        match reconcile(directory, head, None, &files, &pointers).await? {
-            Some(tree) => {
-                commit_tree(directory, &tree, &[head], message, source.occurred_at_ms).await?
-            }
-            None => head.to_string(),
-        },
-    ))
+    match reconcile(directory, head, None, &files, &pointers).await? {
+        Some(tree) => {
+            let commit =
+                commit_tree(directory, &tree, &[head], message, source.occurred_at_ms).await?;
+            pushable(directory, commit).await
+        }
+        None => Ok(Ok(head.to_string())),
+    }
 }
 
 /// Commits `files` on top of `head`: each path gets its bytes as a regular file, `None` removes
@@ -669,11 +673,8 @@ async fn snapshot_files(
 ) -> std::io::Result<Result<(Files, Pointers), String>> {
     let (_, jsonld, objects) = source;
     // Every layout adds at least two metadata files to the linked ones.
-    let paths = objects.len() + 2;
-    if paths > MAX_PATHS {
-        return Ok(Err(format!(
-            "a Git repository holds at most {MAX_PATHS} files, but this dataset needs {paths}"
-        )));
+    if let Err(error) = within_limit(objects.len() + 2) {
+        return Ok(Err(error));
     }
     let value: Value = serde_json::from_str(jsonld)?;
     if metadata_layout(&value) == Layout::RoCrate {
@@ -690,6 +691,22 @@ async fn snapshot_files(
         }
         (converted, _) => converted,
     })
+}
+
+/// The new commit, or an `Err` value when it has too many files, those of clients included.
+async fn pushable(directory: &Path, commit: String) -> std::io::Result<Result<String, String>> {
+    let listing = command(directory, &["ls-tree", "-r", "-z", "--name-only", &commit]).await?;
+    let paths = listing.iter().filter(|byte| **byte == 0).count();
+    Ok(within_limit(paths).map(|()| commit))
+}
+
+fn within_limit(paths: usize) -> Result<(), String> {
+    if paths > MAX_PATHS {
+        return Err(format!(
+            "a Git repository holds at most {MAX_PATHS} files, but this dataset needs {paths}"
+        ));
+    }
+    Ok(())
 }
 
 /// The author's message, or the default one, followed by the revision `trailer`.
