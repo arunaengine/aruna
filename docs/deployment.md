@@ -1106,8 +1106,6 @@ they refuse a folder without a node database, such as an empty one, and write no
 `heartbeat repair-floor` refuses it too; it replaces an unreadable heartbeat floor row, which stops
 the node's heartbeats, with a value from the wall clock that is safe when the host clock is about
 right.
-`topic purge` also refuses while the topic holds changes of users, groups or the realm that the
-node has not sent yet, and names their events. Start the node and let it send them first.
 
 #### Rolling back
 

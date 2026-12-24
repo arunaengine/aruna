@@ -241,35 +241,49 @@ async fn founding_names_clocks() {
 }
 
 /// The changes that need no right somebody could take away: they found something new, or a user
-/// changes their own account.
-const UNCHECKED: [&str; 5] = [
-    "groups/create_group.rs",
-    "realm/claim_admin.rs",
-    "realm/create_realm.rs",
-    "users/merge/stage.rs",
-    "users/oidc_user.rs",
+/// changes their own account, as with the sign-in that `api-access` attaches.
+const UNCHECKED: [&str; 6] = [
+    "domain/ops-identity/src/groups/create_group.rs",
+    "domain/ops-identity/src/realm/claim_admin.rs",
+    "domain/ops-identity/src/realm/create_realm.rs",
+    "domain/ops-identity/src/users/merge/stage.rs",
+    "domain/ops-identity/src/users/oidc_user.rs",
+    "frontends/api-access/src/routes/access/users/merge.rs",
 ];
 
-// Nothing shows on the node itself when an operation checks its right outside of its write, so a
-// source that makes such an event has to use the checked write.
+// Nothing shows on the node itself when an operation checks its right outside of its write. So a
+// source that makes such an event has to use the checked write, and one that changes an account for
+// the system has to hand its check over.
 #[test]
 fn every_change_checked() {
-    let domain = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let unchecked = UNCHECKED.map(|name| domain.join("ops-identity/src").join(name));
-    let (mut folders, mut makers) = (vec![domain.to_path_buf()], 0);
+    let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = own.ancestors().nth(2).unwrap();
+    let unchecked = UNCHECKED.map(|name| root.join(name));
+    let mut folders = ["domain", "frontends", "apps"]
+        .map(|name| root.join(name))
+        .to_vec();
+    let (mut makers, mut callers) = (0, 0);
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
             if path.is_dir() {
                 folders.push(path);
-            } else if path.extension().is_some_and(|kind| kind == "rs") {
+            } else if name.ends_with(".rs")
+                && !name.ends_with("_tests.rs")
+                && !unchecked.contains(&path)
+            {
                 let source = std::fs::read_to_string(&path).unwrap();
-                if source.contains("::known_admin(") && !unchecked.contains(&path) {
+                if source.contains("::known_admin(") {
                     assert!(source.contains("CheckedWrite::new("), "{path:?}");
                     makers += 1;
+                }
+                if source.contains("UpdateUserOperation::new(") && source.contains("system: true") {
+                    assert!(source.contains(".checked("), "{path:?}");
+                    callers += 1;
                 }
             }
         }
     }
-    assert!(makers >= 12, "the sources are found");
+    assert!(makers >= 12 && callers >= 2, "the sources are found");
 }
