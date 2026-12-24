@@ -798,7 +798,8 @@ for.
 
 **Behavior**
 - `replace_local` writes the remote version over the local file, but only while the file still
-  carries exactly the bytes `expected` names.
+  carries exactly the bytes `expected` names. The version is the `remote_version` of `expected`,
+  else the one the entry waits on. Without either the answer is 412.
 - `keep_local` publishes the local bytes as the next realm version and clears the pending state;
   in a `download_only` folder it only clears the pending state.
 - `remove_local` moves the file into the folder's `.aruna/trash/` directory; nothing is ever
