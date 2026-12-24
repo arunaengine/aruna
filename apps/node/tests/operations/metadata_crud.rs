@@ -496,6 +496,27 @@ async fn readers_follow_content() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// The list of documents in memory may be older than the change that closed one of them. A query
+// then does not show the crate that came with that change.
+#[tokio::test]
+async fn closed_crate_hidden() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let record = built_document(&test, "datasets/closed").await?;
+    seed_group(&test, record.group_id).await?;
+    replace_crate(&test, &record, (true, "Crate 1")).await?;
+    process_materialization_batch(test.context.as_ref()).await?;
+    assert_eq!(open_names(&test).await?, ["\"Crate 1\""]);
+
+    replace_crate(&test, &record, (false, "Crate 2")).await?;
+    process_materialization_batch(test.context.as_ref()).await?;
+    let names = open_names(&test).await?;
+    assert!(
+        names.is_empty(),
+        "read after the document closed: {names:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn create_reduces_effects() -> Result<(), Box<dyn std::error::Error>> {
     let test = build_offline_context().await?;

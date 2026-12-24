@@ -512,7 +512,8 @@ struct ReadGraphOperation {
     auth: Option<AuthContext>,
     record: Option<Document>,
     snapshot: Option<GraphReplicaSnapshot>,
-    scaffold: Option<String>,
+    /// The displayed text, its digest and its findings.
+    shown: Option<(String, Option<[u8; 32]>, u32)>,
 }
 
 /// What the pending call of reading a graph answers.
@@ -610,10 +611,8 @@ impl Operation for ReadGraphOperation {
                 if current.last_event_id != self.record()?.last_event_id {
                     return Err(SyncRefusal::Unavailable);
                 }
-                let jsonld = self.scaffold.take().ok_or(IoError::Unfinished)?;
-                let digest =
-                    (craqle::canonicalize_jsonld(&jsonld).ok()).map(|canonical| canonical.digest);
-                self.finish(jsonld, digest, 0)
+                let (jsonld, digest, findings) = self.shown.take().ok_or(IoError::Unfinished)?;
+                self.finish(jsonld, digest, findings)
             }
         }
     }
@@ -631,7 +630,7 @@ impl ReadGraphOperation {
             auth: None,
             record: None,
             snapshot: None,
-            scaffold: None,
+            shown: None,
         }
     }
 
@@ -669,7 +668,8 @@ impl ReadGraphOperation {
         };
         let revision = raw.revision;
         let findings = revision.merged.map_or(0, |merged| merged.findings);
-        self.finish(revision.jsonld, revision.dataset_digest, findings)
+        self.shown = Some((revision.jsonld, revision.dataset_digest, findings));
+        self.live_call(GraphStep::Current)
     }
 
     /// Anything that may have moved between the snapshot and the render is refused, so the
@@ -685,7 +685,8 @@ impl ReadGraphOperation {
         if version != graph_version(&snapshot.clock) {
             return Err(SyncRefusal::Unavailable);
         }
-        self.scaffold = Some(jsonld);
+        let digest = (craqle::canonicalize_jsonld(&jsonld).ok()).map(|canonical| canonical.digest);
+        self.shown = Some((jsonld, digest, 0));
         self.live_call(GraphStep::Current)
     }
 }
