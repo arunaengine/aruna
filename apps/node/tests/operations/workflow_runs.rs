@@ -86,6 +86,8 @@ impl WorkflowHost for ScriptedHost {
                             kind: NodeKind::Step,
                             tool: None,
                             version: None,
+                            file: None,
+                            line: None,
                         }],
                         edges: Vec::new(),
                     },

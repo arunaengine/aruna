@@ -23,6 +23,7 @@ use crate::distribution::guard::GuardError;
 use crate::distribution::routing::{
     bound_view, read_coordinator, route_read, route_upload, route_write,
 };
+use crate::s3::object::delete::DeleteIfMatch;
 use crate::s3::object::delete::bulk::BulkDeleteEntry;
 use crate::s3::object::member::read::{
     Header, MemberCallOperation, MemberFailure, MemberPayload, MemberRefusal, MemberRequest,
@@ -178,13 +179,19 @@ impl Operation for ForwardDeletesOperation {
                 match result.child::<Option<MemberTarget>, GuardError>()? {
                     Ok(None) => self.done.local.push(entry),
                     Ok(Some(target)) => {
+                        let if_match = entry.if_match.map(|etag| match etag {
+                            DeleteIfMatch::Any => "*".to_string(),
+                            DeleteIfMatch::Strong(value) => format!("\"{value}\""),
+                            DeleteIfMatch::Weak => "W/\"\"".to_string(),
+                        });
+                        let headers = if_match.map(|etag| ("if-match".to_string(), etag));
                         let request = MemberRequest {
                             method: MemberMethod::Delete,
                             operation: "DeleteObject",
                             bucket: self.bucket.clone(),
                             key: entry.key.clone(),
                             query: None,
-                            headers: Vec::new(),
+                            headers: headers.into_iter().collect(),
                             body: MemberPayload::Empty,
                         };
                         let caller = self.caller.clone();
@@ -443,6 +450,7 @@ mod tests {
         BulkDeleteEntry {
             key: key.to_string(),
             version_id,
+            if_match: None,
         }
     }
 

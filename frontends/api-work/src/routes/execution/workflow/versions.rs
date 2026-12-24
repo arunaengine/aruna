@@ -370,6 +370,8 @@ pub async fn get_schema(
 **Behavior**
 - A composed workflow gives its whole graph; another workflow gives the steps a simulated run
   with default values reaches, so `complete` is false.
+- A step names the `file` of the version that holds it, and its `line` there, where the check knew
+  them; both are left out otherwise.
 - The graph is stored with the version; a version without one is inspected once and stored."#,
     params(
         ("workflow_id" = String, Path, description = "Workflow id, as a 26-character ULID"),
@@ -378,7 +380,8 @@ pub async fn get_schema(
     responses(
         (status = 200, description = "The graph", body = WorkflowGraphBody, example = json!({
             "nodes": [{"id": "input:text", "kind": "input", "label": "text"},
-                {"id": "first", "kind": "step", "label": "first", "tool": "reverse", "version": "1"}],
+                {"id": "first", "kind": "step", "label": "first", "tool": "reverse", "version": "1",
+                    "file": "workflow.uwe.yaml", "line": 9}],
             "edges": [{"from": {"node": "input:text", "port": "text"}, "to": {"node": "first", "port": "text"}}],
             "complete": true
         })),

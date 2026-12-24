@@ -12,6 +12,7 @@ use s3s::{S3, S3Request};
 use aruna_ops_data::s3::object::delete::bulk::BulkDeleteEntry;
 
 use super::reads::STALE_HEADER;
+use crate::s3::server::body::DeleteObjectsBody;
 use crate::tests::members::{BUCKET, Members, members};
 
 /// The distribution record a member holds for `binding`.
@@ -166,6 +167,7 @@ async fn deletes_reach_coordinators() {
     let entries = ["a/near", "k/two", "q/far", "k/pinned"].map(|key| BulkDeleteEntry {
         key: key.to_string(),
         version_id: (key == "k/pinned").then(ulid::Ulid::nil),
+        if_match: None,
     });
     let info = node.bucket().await;
     let target = (BUCKET, Some(&info));
@@ -187,6 +189,72 @@ async fn deletes_reach_coordinators() {
         let gone = get_error(&members, on, key).await;
         assert_eq!(*gone.code(), s3s::S3ErrorCode::NoSuchKey, "{key}");
     }
+}
+
+/// Bulk deletes `keys` through node 0 while each has `tag`: the keys deleted and the error codes.
+async fn delete_tagged(members: &Members, keys: &[&str], tag: &ETag) -> (Vec<String>, Vec<String>) {
+    use s3s::dto::{Delete, DeleteObjectsInput, ObjectIdentifier};
+    let node = &members.nodes[0];
+    let objects = keys.iter().map(|key| ObjectIdentifier {
+        key: key.to_string(),
+        e_tag: Some(tag.clone()),
+        ..Default::default()
+    });
+    let input = DeleteObjectsInput::builder()
+        .bucket(BUCKET.to_string())
+        .delete(Delete {
+            objects: objects.collect(),
+            quiet: None,
+        })
+        .build()
+        .unwrap();
+    let user = members.user_on(0);
+    let mut delete = request(input, Method::POST, user, node.bucket().await);
+    delete.extensions.insert(DeleteObjectsBody::default());
+    let empty = "1B2M2Y8AsgTpgAmY7PhCfg==";
+    delete.headers.insert("content-md5", empty.parse().unwrap());
+    let output = node.service.delete_objects(delete).await.unwrap().output;
+    let deleted = output.deleted.unwrap_or_default().into_iter();
+    let errors = output.errors.unwrap_or_default().into_iter();
+    (
+        deleted.filter_map(|entry| entry.key).collect(),
+        errors.filter_map(|error| error.code).collect(),
+    )
+}
+
+// A bulk delete takes a key only while the ETag named for it holds, for a key of this node and
+// for one another member coordinates.
+#[tokio::test]
+async fn bulk_checks_etag() {
+    let members = members(3, &["h", "p"], 0).await;
+    let keys = ["a/near", "k/far"];
+    let refused = ["PreconditionFailed"; 2];
+    for key in keys {
+        put(&members, 0, key, b"first").await;
+    }
+    let stale = read(&members, 0, keys[0]).await.1.e_tag.unwrap();
+    for key in keys {
+        put(&members, 0, key, b"second").await;
+    }
+    let (deleted, errors) = delete_tagged(&members, &keys, &stale).await;
+    assert!(deleted.is_empty(), "changed keys were deleted: {deleted:?}");
+    assert_eq!(errors, refused);
+    for key in keys {
+        assert_eq!(read(&members, 0, key).await.0, b"second", "{key}");
+    }
+
+    let current = read(&members, 0, keys[0]).await.1.e_tag.unwrap();
+    let mut deleted = delete_tagged(&members, &keys, &current).await.0;
+    deleted.sort();
+    assert_eq!(deleted, keys);
+
+    // `*` in the body asks only that the key has a live version.
+    let any = ETag::Strong("*".to_string());
+    assert_eq!(delete_tagged(&members, &keys, &any).await.1, refused);
+    for key in keys {
+        put(&members, 0, key, b"third").await;
+    }
+    assert_eq!(delete_tagged(&members, &keys, &any).await.0.len(), 2);
 }
 
 // An unreachable coordinator fails the write at once with the degraded-range hint, and a
@@ -221,6 +289,7 @@ async fn unreachable_coordinator_fails() {
     let entries = vec![BulkDeleteEntry {
         key: "k/lost".to_string(),
         version_id: None,
+        if_match: None,
     }];
     let info = node.bucket().await;
     let target = (BUCKET, Some(&info));
@@ -266,6 +335,7 @@ async fn put_if_absent() {
     let entries = vec![BulkDeleteEntry {
         key: "k/forwarded".to_string(),
         version_id: None,
+        if_match: None,
     }];
     let info = members.nodes[0].bucket().await;
     let target = (BUCKET, Some(&info));
