@@ -54,6 +54,7 @@ use aruna_ops_data::metadata::iri_index::ReferenceLookupOperation;
 use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
 use aruna_ops_data::metadata::local_query::LocalQueryOperation;
 use aruna_ops_data::metadata::materialization_queue::RequeueParkedOperation;
+use aruna_ops_data::metadata::profile::validation::ValidationStatusOperation;
 use aruna_ops_data::metadata::registry_cache::RegistryReadOperation;
 use aruna_ops_data::metadata::text_search::LocalSearchOperation;
 use aruna_ops_data::metadata::update_document::{
@@ -482,6 +483,40 @@ async fn late_references_found() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(naming(&test, "license", license).await?, 1, "as before");
     assert_eq!(naming(&test, "isBasedOn", kept).await?, 1, "merged late");
     assert_eq!(naming(&test, "isBasedOn", gone).await?, 0, "taken back");
+    Ok(())
+}
+
+// The verdict on a document counts for the crate with the change that was merged late. It covers a
+// later private change as well, so an entry from before that one does not show it.
+#[tokio::test]
+async fn late_verdict_counts() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/late-verdict").await?;
+    let mut other = SecondNode::join(context, &record).await;
+    let late = other.change(based_file("late.txt", "https://example.org/late"));
+    let late = late.await;
+
+    let open = replace_crate(&test, &record, (true, "Crate 1")).await?;
+    process_materialization_batch(context).await?;
+    let private = replace_crate(&test, &record, (false, "Crate 2")).await?;
+    process_materialization_batch(context).await?;
+    let stale = async |record: &MetadataRegistryRecord| {
+        let verdict = ValidationStatusOperation::new(record.clone());
+        drive(verdict, context)
+            .await
+            .map(|verdict| verdict.stale_reason)
+    };
+    assert_eq!(stale(&private).await?, None);
+
+    deliver_changes(context, vec![late]).await;
+    assert_eq!(
+        stale(&private).await?,
+        None,
+        "the verdict of the merged crate"
+    );
+    let changed = Some("dataset_revision_changed".to_string());
+    assert_eq!(stale(&open).await?, changed, "a verdict of a later change");
     Ok(())
 }
 

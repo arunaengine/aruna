@@ -616,6 +616,7 @@ fn plan_rows(
                         ready = Some(status.document_id);
                         let rows = (job.iri_index_writes, job.link_deletes);
                         index_rows.insert(status.document_id, rows);
+                        plan.writes.extend(job.validation_write);
                         plan.writes.push(raw_state_write);
                         plan.writes.push(materialization_status_entry(&status)?);
                         planned.insert(status.document_id, status);

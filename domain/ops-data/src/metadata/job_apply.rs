@@ -482,7 +482,7 @@ impl MaterializationJobOperation {
                 let plan = result.child::<RawEventPlan, RawReadError>()??;
                 plan.cache(&mut self.cache);
                 let newest = plan.state.last_event_id;
-                status.dataset_revision = event.event_id;
+                status.dataset_revision = newest;
                 status.dataset_digest =
                     (plan.revision.as_ref()).and_then(|revision| revision.dataset_digest);
                 let validation_write = profile_validation_entry(&status)?;
