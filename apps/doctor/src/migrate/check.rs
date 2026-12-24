@@ -1293,3 +1293,7 @@ fn id_bytes(key: &[u8]) -> Result<[u8; 16], RowError> {
 fn too_short() -> RowError {
     RowError::unreadable("it is too short")
 }
+
+#[cfg(test)]
+#[path = "check_tests.rs"]
+mod tests;
