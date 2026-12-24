@@ -8,26 +8,31 @@ use std::sync::Arc;
 use aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::storage::blob::BlobCleanupWork;
-use aruna_core::structs::storage::vfs::{BucketScope, HandleKind, NfsMountTarget};
+use aruna_core::structs::storage::vfs::{
+    BucketScope, FileIdentity, HandleIdentity, HandleKind, NfsMountTarget, StageBase,
+};
 use aruna_core::vfs_effects::{ShareMode, VfsEffect, VfsEvent, VfsProtocol};
+use aruna_nfs::NfsBackend;
 use aruna_ops_data::s3::object::put::{PreparePutInput, PreparePutOperation, PutObjectConfig};
 use aruna_ops_data::vfs::io::{OpenInput, OpenResult};
 use aruna_ops_data::vfs::mutate::RenameInput;
+use aruna_ops_data::vfs::publish::PublishInput;
 use aruna_ops_data::vfs::{
-    BucketScopeOperation, VfsAccessContext, VfsError, VfsOpenOperation, VfsRenameOperation,
-    stage_scope,
+    BucketScopeOperation, InstanceTarget, LookupInstanceOperation, VfsAccessContext, VfsError,
+    VfsOpenOperation, VfsPublishOperation, VfsRenameOperation, stage_scope,
 };
 use aruna_runner::driver::{chunked_body, drive, node_routing};
 use aruna_runner::testing::scan_prefix;
 use aruna_smb::{ArunaSmbBackend, Disposition, ObjectKind, OpenRequest, Scope, SmbBackend};
-use aruna_smb::{WriteMode, WriteRequest};
+use aruna_smb::{BackendError, WriteMode, WriteRequest};
 use futures_util::FutureExt;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use ulid::Ulid;
 
+use super::shared_mounts::{checkpoints, kept_stages, nfs_writer, smb_edit};
 use super::smb_client::WRITER;
-use super::{BUCKET, Mounts};
+use super::{BUCKET, HostKey, Mounts, drop_publishing};
 use crate::shared::{TestResult, WAIT_CAP, wait_until};
 
 /// A mounted bucket, a write whose bytes wait until the test lets them go, and another person
@@ -38,7 +43,7 @@ struct SlowCopy<'a> {
     other: (ArunaSmbBackend, Scope),
     /// Gets a permit once the write asks for its first bytes.
     asked: Arc<Semaphore>,
-    /// A permit lets the bytes go.
+    /// A permit lets the bytes of one write go.
     gate: Arc<Semaphore>,
 }
 
@@ -116,7 +121,9 @@ impl<'a> SlowCopy<'a> {
             let (asked, gate) = (asked.clone(), gate.clone());
             async move {
                 asked.add_permits(1);
-                let _open = gate.acquire().await;
+                if let Ok(open) = gate.acquire().await {
+                    open.forget();
+                }
                 Ok(Some(bytes::Bytes::from_static(data)))
             }
         });
@@ -142,6 +149,57 @@ impl<'a> SlowCopy<'a> {
         };
         let put = self.put("after.bin", data).await?;
         Ok(VfsRenameOperation::new(input).with_destination_put(put))
+    }
+
+    /// The save of `key` with the edits it holds now, which give the file `data`; the group may
+    /// hold `ceiling` bytes.
+    async fn save(
+        &self,
+        key: &str,
+        data: &'static [u8],
+        ceiling: Option<u64>,
+    ) -> TestResult<VfsPublishOperation> {
+        let target = InstanceTarget::Key(key.to_string());
+        let lookup = LookupInstanceOperation::new(self.scope.clone(), target);
+        let found = drive(lookup, &self.mounts.seed.context).await?;
+        let found = found.ok_or("nobody holds the file open")?;
+        let base = match (found.identity, found.base_version) {
+            (HandleIdentity::File(FileIdentity::Unpublished { token, predecessor }), _) => {
+                StageBase::Unpublished { token, predecessor }
+            }
+            (HandleIdentity::File(FileIdentity::Committed { life_id }), Some(version_id)) => {
+                StageBase::Committed {
+                    version_id,
+                    life_id,
+                }
+            }
+            other => return Err(format!("no file to save: {other:?}").into()),
+        };
+        let input = PublishInput {
+            context: self.access()?,
+            instance_id: found.instance_id,
+            key: key.to_string(),
+            handle_id: found.handle_id,
+            base,
+            replaces: false,
+            stage: None,
+            logical_size: found.logical_size,
+            attempt_id: Ulid::generate(),
+            updates: Vec::new(),
+            expected_edit: Some(found.edit_generation),
+            require_writerless: false,
+        };
+        let mut put = self.put(key, data).await?;
+        put.quota_ceiling = ceiling.or(put.quota_ceiling);
+        Ok(VfsPublishOperation::new(input, put))
+    }
+
+    /// Creates `key` over SMB with `data`, which nobody has saved yet.
+    async fn create(&self, key: &str, data: &'static [u8]) -> TestResult<u64> {
+        let (smb, scope) = &self.other;
+        let created = self.smb_open(key, Disposition::Create).await?;
+        smb.write(scope, created, overwrite(data)).await?;
+        Ok(created)
     }
 
     /// Runs `change` until it asks for its first bytes.
@@ -200,14 +258,7 @@ impl<'a> SlowCopy<'a> {
         let (smb, scope) = &self.other;
         self.mounts.put("other.txt", b"there before").await?;
         let opened = self.smb_open("other.txt", Disposition::Open).await?;
-        let created = self.smb_open("created.txt", Disposition::Create).await?;
-        let write = WriteRequest {
-            offset: Some(0),
-            data: b"made meanwhile"[..].into(),
-            mode: WriteMode::Overwrite,
-            through: false,
-        };
-        smb.write(scope, created, write).await?;
+        let created = self.create("created.txt", b"made meanwhile").await?;
         smb.close(scope, created).await?;
         smb.rename(scope, opened, "moved.txt", false).await?;
         smb.close(scope, opened).await?;
@@ -241,6 +292,16 @@ impl<'a> SlowCopy<'a> {
         attempts == (VfsEvent::Attempts { ids: Vec::new() })
             && !self.unowned().await
             && self.unlocked().await
+    }
+}
+
+/// An SMB write of `data` at the start of a file.
+fn overwrite(data: &'static [u8]) -> WriteRequest {
+    WriteRequest {
+        offset: Some(0),
+        data: data.into(),
+        mode: WriteMode::Overwrite,
+        through: false,
     }
 }
 
@@ -336,6 +397,216 @@ async fn dropped_steps(mounts: &Mounts) -> TestResult<()> {
     }
     wait_until("the dropped rename ends", WAIT_CAP, || async {
         mounts.exists("after.bin").await && slow.settled().await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn save_frees_bucket() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = save_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// While the bytes of a large file are saved, the bucket and the file itself stay usable; only a
+/// new name or a removal of that file waits until it is saved.
+async fn save_steps(mounts: &Mounts) -> TestResult<()> {
+    let slow = SlowCopy::new(mounts).await?;
+    let (smb, scope) = &slow.other;
+    let data = b"bytes of a slow save";
+    slow.create("saved.bin", data).await?;
+    let save = slow.save("saved.bin", data, None).await?;
+    let saving = slow.begin(save).await?;
+    let meanwhile = async {
+        slow.work().await?;
+        let opened = slow.smb_open("saved.bin", Disposition::Open).await?;
+        let renamed = smb.rename(scope, opened, "taken.bin", false).await;
+        Ok::<_, Box<dyn std::error::Error>>((opened, renamed))
+    };
+    let meanwhile = meanwhile.await;
+    slow.gate.add_permits(1);
+    saving.await??;
+    let (opened, renamed) = meanwhile?;
+    assert_eq!(renamed, Err(BackendError::Sharing));
+    assert_eq!(mounts.get("saved.bin").await?, data);
+    smb.rename(scope, opened, "taken.bin", false).await?;
+    assert_eq!(mounts.get("taken.bin").await?, data);
+    assert!(slow.settled().await, "the save leaves nothing behind");
+    Ok(())
+}
+
+#[tokio::test]
+async fn second_save_follows() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = second_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// Two people save the same file at the same time: the edits of the first are saved once, and
+/// what the second writes meanwhile is saved after them.
+async fn second_steps(mounts: &Mounts) -> TestResult<()> {
+    let slow = SlowCopy::new(mounts).await?;
+    let (smb, scope) = &slow.other;
+    mounts.put("shared.txt", b"first version").await?;
+    smb_edit(smb, scope, "shared.txt", (0, b"EDIT!")).await?;
+    let second = slow.smb_open("shared.txt", Disposition::Open).await?;
+    for (later, versions) in [(None, 2), (Some(&b"NEWER"[..]), 4)] {
+        let data = match later {
+            None => b"EDIT! version",
+            Some(_) => {
+                smb.write(scope, second, overwrite(b"AGAIN")).await?;
+                b"AGAIN version"
+            }
+        };
+        let save = slow.save("shared.txt", data, None).await?;
+        let saving = slow.begin(save).await?;
+        let second_save = async {
+            if let Some(later) = later {
+                smb.write(scope, second, overwrite(later)).await?;
+            }
+            smb.flush(scope, second).await
+        };
+        let first_save = async {
+            slow.gate.add_permits(1);
+            saving.await
+        };
+        let (second_save, first_save) = tokio::join!(second_save, first_save);
+        (second_save?, first_save??);
+        let listed = mounts.s3.list_object_versions().bucket(BUCKET);
+        let listed = listed.prefix("shared.txt").send().await?;
+        assert_eq!(listed.versions().len(), versions);
+    }
+    assert_eq!(mounts.get("shared.txt").await?, b"NEWER version");
+    assert!(slow.settled().await, "the saves leave nothing behind");
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_save_retained() -> TestResult<()> {
+    for (nfs, deleted) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mounts = Mounts::start(false, None).await?;
+        let result = changed_steps(&mounts, nfs, deleted).await;
+        mounts.shutdown().await;
+        result.map_err(|error| format!("NFS {nfs}, deleted {deleted}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// A file that S3 replaces or deletes while a close copies its edit: the close reports the
+/// refused edit, recovery keeps it and S3 keeps its own change.
+async fn changed_steps(mounts: &Mounts, nfs: bool, deleted: bool) -> TestResult<()> {
+    let slow = SlowCopy::new(mounts).await?;
+    let (smb, scope) = &slow.other;
+    let context = mounts.seed.context.clone();
+    let vfs = context.vfs_handle.as_ref().ok_or("no file servers")?;
+    mounts.put("shared.txt", b"first version").await?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let mut writer = None;
+    let mut edit = None;
+    match nfs {
+        true => writer = Some(nfs_writer(mounts, context.clone(), &mount, Some(b"EDIT!")).await?),
+        false => edit = Some(smb_edit(smb, scope, "shared.txt", (0, b"EDIT!")).await?),
+    }
+    // The close copies its bytes without the lock of the bucket, which this test holds.
+    let bucket = slow.scope.clone();
+    let permit = vfs.execute(VfsEffect::AcquirePermit { scope: bucket });
+    let VfsEvent::PermitAcquired { permit_id } = permit.await else {
+        return Err("the lock of the bucket is not free".into());
+    };
+    let closing = async {
+        match (&writer, edit) {
+            (Some((backend, caller, object, owner)), _) => {
+                backend.close(caller, *object, owner).await.is_err()
+            }
+            (None, Some(handle)) => smb.close(scope, handle).await.is_err(),
+            (None, None) => false,
+        }
+    };
+    let changing = async {
+        let copying = wait_until("the close copies its bytes", WAIT_CAP, || async {
+            let scope = slow.scope.clone();
+            let attempts = vfs.execute(VfsEffect::ActiveAttempts { scope }).await;
+            matches!(attempts, VfsEvent::Attempts { ids } if !ids.is_empty())
+        });
+        let copying = copying.await;
+        let changed = match deleted {
+            true => mounts.delete("shared.txt").await,
+            false => mounts.put("shared.txt", b"NEWER version").await,
+        };
+        vfs.execute(VfsEffect::ReleasePermit { permit_id }).await;
+        copying.and(changed)
+    };
+    let (refused, changed) = tokio::join!(closing, changing);
+    changed?;
+    assert!(refused, "the close reports the refused edit");
+    wait_until("recovery keeps the edit", WAIT_CAP, || async {
+        let kept = kept_stages(mounts).await;
+        kept.is_ok_and(|kept| kept == ["shared.txt: lost_life"])
+    })
+    .await?;
+    let files = checkpoints(mounts.seed.vfs_stage.as_ref().ok_or("no stage folder")?)?;
+    let (path, _) = files.first().ok_or("the edit left no checkpoint")?;
+    assert_eq!(std::fs::read(path)?, b"EDIT! version");
+    match deleted {
+        true => assert!(mounts.missing("shared.txt").await),
+        false => assert_eq!(mounts.get("shared.txt").await?, b"NEWER version"),
+    }
+    assert!(
+        slow.settled().await,
+        "the refused save leaves nothing behind"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_save_cleans() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = refused_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// A save that a full group or lost rights refuse after its bytes were copied leaves nothing.
+async fn refused_steps(mounts: &Mounts) -> TestResult<()> {
+    let slow = SlowCopy::new(mounts).await?;
+    let data = b"bytes nobody may save";
+    slow.create("refused.bin", data).await?;
+    let save = slow.save("refused.bin", data, Some(1)).await?;
+    let saving = slow.begin(save).await?;
+    slow.gate.add_permits(1);
+    assert_eq!(saving.await?, Err(VfsError::QuotaExceeded));
+    assert!(mounts.missing("refused.bin").await, "nothing is published");
+    assert!(slow.settled().await, "a full group leaves nothing behind");
+
+    let save = slow.save("refused.bin", data, None).await?;
+    let saving = slow.begin(save).await?;
+    mounts.revoke_key().await?;
+    slow.gate.add_permits(1);
+    assert_eq!(saving.await?, Err(VfsError::Denied));
+    assert!(slow.settled().await, "lost rights leave nothing behind");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_save_ends() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = dropped_save_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// A client that goes away while its save copies the file still gets the file saved.
+async fn dropped_save_steps(mounts: &Mounts) -> TestResult<()> {
+    let slow = SlowCopy::new(mounts).await?;
+    let (smb, scope) = &slow.other;
+    mounts.put("shared.txt", b"first version").await?;
+    let edit = smb_edit(smb, scope, "shared.txt", (0, b"EDIT!")).await?;
+    drop_publishing(&mounts.seed.context, smb.flush(scope, edit)).await?;
+    wait_until("the dropped save ends", WAIT_CAP, || async {
+        let saved = mounts.get("shared.txt").await;
+        saved.is_ok_and(|saved| saved == b"EDIT! version") && slow.settled().await
     })
     .await
 }

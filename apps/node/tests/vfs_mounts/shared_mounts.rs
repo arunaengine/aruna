@@ -387,7 +387,7 @@ async fn cold_start_recovery() -> TestResult<()> {
 }
 
 /// The checkpoint files `chk-<stage>-<generation>.bin` in `stage_dir` and their stage ids.
-fn checkpoints(stage_dir: &Path) -> TestResult<Vec<(PathBuf, Ulid)>> {
+pub(super) fn checkpoints(stage_dir: &Path) -> TestResult<Vec<(PathBuf, Ulid)>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(stage_dir)? {
         let path = entry?.path();
@@ -563,7 +563,7 @@ async fn replaced_base_frees() -> TestResult<()> {
 }
 
 /// The name and reason of every stage recovery keeps for the test bucket.
-async fn kept_stages(mounts: &Mounts) -> TestResult<Vec<String>> {
+pub(super) async fn kept_stages(mounts: &Mounts) -> TestResult<Vec<String>> {
     let route = format!(
         "{}/api/v1/data/buckets/{BUCKET}/nfs/stages?access_key={}",
         mounts.seed.base_url, mounts.keys.access_key_id
@@ -655,7 +655,7 @@ async fn stopped_steps(mounts: &Mounts) -> TestResult<()> {
 }
 
 /// Opens `name` over SMB, writes `data` at its offset and leaves the file open.
-async fn smb_edit(
+pub(super) async fn smb_edit(
     smb: &ArunaSmbBackend,
     scope: &Scope,
     name: &str,
@@ -793,7 +793,7 @@ async fn revoked_open_retains() -> TestResult<()> {
 }
 
 /// The NFS backend, its caller and the open `shared.txt` of a writer, which saves `data`.
-async fn nfs_writer(
+pub(super) async fn nfs_writer(
     mounts: &Mounts,
     context: Arc<DriverContext>,
     mount: &MountView,
