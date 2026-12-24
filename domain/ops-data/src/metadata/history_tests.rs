@@ -29,7 +29,7 @@ use aruna_core::metadata::{
     EventSize, MetadataEffect, MetadataError, MetadataEvent, MetadataEventRecord,
     MetadataLifecycleRecord, ProfileValidationState,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW, SourceEvent};
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::storage_entries::{iri_reference_key, shard_revision_read, shard_revision_value};
@@ -144,6 +144,10 @@ impl<O: Operation> Later<O> {
 impl<O: Operation> Operation for Later<O> {
     type Output = O::Output;
     type Error = O::Error;
+
+    fn transaction(&self) -> TransactionMode {
+        self.0.transaction()
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.0.stamp(now_ms + LATER_MS);
