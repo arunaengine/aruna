@@ -45,8 +45,8 @@ pub struct ChangeAutomationOperation {
     change: AutomationChange,
     local: NodeId,
     disabled_features: BTreeSet<Feature>,
-    /// The spec whose written buckets are checked: a new one, or the one to approve.
-    checked: Option<Spec>,
+    /// The check of the buckets that a new spec, or the one to approve, writes.
+    checked: Option<RefuseTablesOperation>,
     step: Step,
 }
 
@@ -101,7 +101,9 @@ impl ChangeAutomationOperation {
     }
 
     fn after_config(&mut self, auto: Automation) -> Next<Automation> {
-        self.checked = self.changed_spec(&auto).cloned();
+        let owner = (auto.group_id, self.local);
+        self.checked =
+            (self.changed_spec(&auto)).and_then(|spec| RefuseTablesOperation::new(spec, owner));
         if self.change.edits_workflow_link() {
             let path = workflow_permission_path(self.auth.realm_id, auto.group_id);
             self.step = Step::AuthWorkflow(Box::new(auto));
@@ -122,12 +124,7 @@ impl ChangeAutomationOperation {
     /// Refuses a spec that writes a table bucket or has its results on another node, once the
     /// caller is authorized.
     fn check_tables(&mut self) -> Next<Automation> {
-        match self
-            .checked
-            .take()
-            .as_ref()
-            .and_then(RefuseTablesOperation::new)
-        {
+        match self.checked.take() {
             Some(check) => {
                 self.step = Step::Tables;
                 Next::Call(IoCall::child(check))

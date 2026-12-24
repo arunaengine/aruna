@@ -6,19 +6,22 @@
 use std::collections::VecDeque;
 
 use aruna_core::automation::record::{Spec, StageKind};
-use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::table_bucket::TableBucket;
+use aruna_core::types::GroupId;
 use aruna_ops_data::s3::bucket::table::{ReadTableError, ReadTableOperation};
 
 use super::AutomationError;
+use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation};
 
 /// Reads the table registration of every bucket a spec writes, one per turn. A results bucket is
-/// looked up first, as a run starts on the automation's node and only writes to buckets there.
+/// checked first as a run's start does: this node holds it for the automation's group.
 #[derive(Debug, PartialEq)]
 pub struct RefuseTablesOperation {
+    owner: (GroupId, NodeId),
     buckets: VecDeque<String>,
     results: Vec<String>,
     current: Option<String>,
@@ -26,8 +29,9 @@ pub struct RefuseTablesOperation {
 }
 
 impl RefuseTablesOperation {
-    /// The check of `spec`'s written buckets; `None` when its stages write none.
-    pub fn new(spec: &Spec) -> Option<Self> {
+    /// The check of the buckets that `spec` writes for the group and on the node of `owner`;
+    /// `None` when its stages write none.
+    pub fn new(spec: &Spec, owner: (GroupId, NodeId)) -> Option<Self> {
         let mut buckets = VecDeque::new();
         for bucket in spec.written_buckets() {
             if !buckets.iter().any(|known| known == bucket) {
@@ -39,6 +43,7 @@ impl RefuseTablesOperation {
             _ => None,
         });
         (!buckets.is_empty()).then_some(Self {
+            owner,
             buckets,
             results: results.collect(),
             current: None,
@@ -53,7 +58,10 @@ impl RefuseTablesOperation {
             Some(bucket) if self.held => {
                 Next::Call(IoCall::child(ReadTableOperation::new(bucket.clone())))
             }
-            Some(bucket) => Next::Call(IoCall::child(GetBucketOperation::new(bucket.clone()))),
+            Some(bucket) => {
+                let check = OutputAccessOperation::new(None, self.owner, bucket);
+                Next::Call(IoCall::child(check))
+            }
             None => Next::Done(()),
         })
     }
@@ -72,15 +80,15 @@ impl Operation for RefuseTablesOperation {
         let bucket =
             bucket.ok_or_else(|| AutomationError::Storage("a table check ran twice".into()))?;
         if !self.held {
-            return match result.child::<BucketInfo, GetBucketError>()? {
+            return match result.child::<BucketInfo, OutputAccessError>()? {
                 Ok(_) => {
                     self.held = true;
                     self.current = Some(bucket.clone());
                     Ok(Next::Call(IoCall::child(ReadTableOperation::new(bucket))))
                 }
-                Err(GetBucketError::NotFound) => Err(AutomationError::Invalid(format!(
-                    "the results bucket {bucket} is not on this node; choose a bucket of this \
-                     node, or save the automation on the node that holds {bucket}"
+                Err(OutputAccessError::NotFound(_)) => Err(AutomationError::Invalid(format!(
+                    "the group has no bucket {bucket} on this node for the results; choose one of \
+                     this node, or save the automation on the node that holds {bucket}"
                 ))),
                 Err(error) => Err(AutomationError::Storage(error.to_string())),
             };
@@ -106,6 +114,11 @@ mod tests {
 
     use super::*;
 
+    fn owner() -> (GroupId, NodeId) {
+        let node = iroh::SecretKey::from_bytes(&[5; 32]).public();
+        (ulid::Ulid::from_bytes([6; 16]), node)
+    }
+
     fn answer(row: Option<TableBucket>) -> IoResult {
         IoResult::Child(ChildOutcome::new(Ok::<_, ReadTableError>(row)))
     }
@@ -114,7 +127,7 @@ mod tests {
     fn table_writes_refused() {
         // Each written bucket is read once; a plain one passes, a table bucket refuses.
         let mut spec = Spec::default();
-        assert_eq!(RefuseTablesOperation::new(&spec), None);
+        assert_eq!(RefuseTablesOperation::new(&spec, owner()), None);
         for bucket in ["plain", "lake", "plain"] {
             let kind = StageKind::Copy {
                 from_stage: "run".to_string(),
@@ -130,7 +143,7 @@ mod tests {
                 kind,
             });
         }
-        let mut check = RefuseTablesOperation::new(&spec).unwrap();
+        let mut check = RefuseTablesOperation::new(&spec, owner()).unwrap();
         let read = |bucket: &str| IoCall::child(ReadTableOperation::new(bucket));
         assert_eq!(check.first(), Ok(Next::Call(read("plain"))));
         assert_eq!(check.next(answer(None)), Ok(Next::Call(read("lake"))));
@@ -150,7 +163,7 @@ mod tests {
 
     #[test]
     fn foreign_results_refused() {
-        // Every start would fail on a results bucket that another node holds.
+        // Every start would fail on a results bucket that another node or group holds.
         let kind = StageKind::Run {
             workflow_id: ulid::Ulid::nil(),
             version: 1,
@@ -169,10 +182,10 @@ mod tests {
             when: When::default(),
             kind,
         });
-        let mut check = RefuseTablesOperation::new(&spec).unwrap();
-        let read = GetBucketOperation::new("runs-3".to_string());
-        assert_eq!(check.first(), Ok(Next::Call(IoCall::child(read))));
-        let missing = Err::<BucketInfo, _>(GetBucketError::NotFound);
+        let mut check = RefuseTablesOperation::new(&spec, owner()).unwrap();
+        let access = OutputAccessOperation::new(None, owner(), "runs-3");
+        assert_eq!(check.first(), Ok(Next::Call(IoCall::child(access))));
+        let missing = Err::<BucketInfo, _>(OutputAccessError::NotFound("runs-3".to_string()));
         let refused = check.next(IoResult::Child(ChildOutcome::new(missing)));
         assert!(
             matches!(&refused, Err(AutomationError::Invalid(reason)) if reason.contains("runs-3")),

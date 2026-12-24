@@ -830,7 +830,8 @@ fn table_writes_checked() {
             realm,
         ))))
     };
-    let check = || IoCall::child(RefuseTablesOperation::new(&lake_spec()).unwrap());
+    let check =
+        || IoCall::child(RefuseTablesOperation::new(&lake_spec(), (group_id, node)).unwrap());
     let refused = || IoResult::Child(ChildOutcome::new(Err::<(), _>(lake_refused())));
     let bundle = SaveBundle {
         group_id,
