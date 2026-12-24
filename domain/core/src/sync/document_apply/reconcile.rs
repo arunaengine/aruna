@@ -252,9 +252,11 @@ impl Operation for ReconcileTopicsOperation {
 type PassNext = Result<Next<DocumentReconcileResult>, ApplyError>;
 
 impl ReconcileTopicsOperation {
+    /// A pass over no topics releases the waiting events that are ready by now.
     pub fn new(realm_id: RealmId, topics: Vec<irokle::TopicId>) -> Self {
         Self {
             realm_id,
+            took_in: topics.is_empty(),
             topics,
             reload_peers: false,
             bounded: false,
@@ -266,7 +268,6 @@ impl ReconcileTopicsOperation {
             cursor_writes: Vec::new(),
             rejections: Vec::new(),
             saved_deferred: Vec::new(),
-            took_in: false,
             ready: ReadyEvents::default(),
             followups: None,
             stage: Stage::Planning,
