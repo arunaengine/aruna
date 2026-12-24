@@ -176,6 +176,7 @@ fn migrate(
             "the new database differs from what was written; nothing was published".to_string(),
         ));
     }
+    output.notes.push(graphs::compare_graphs(&old, &new)?);
     drop(new);
     staging.publish()?;
     output.to = Some(to.display().to_string());
