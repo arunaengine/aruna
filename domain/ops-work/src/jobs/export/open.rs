@@ -215,6 +215,7 @@ impl OpenCandidateOperation {
                         hashes,
                     }
                 } else {
+                    let encrypted = held.is_some();
                     let blob = match held {
                         Some(lease) => blob.keep(lease),
                         None => blob,
@@ -226,6 +227,7 @@ impl OpenCandidateOperation {
                         etag: None,
                         hashes,
                         policies: Vec::new(),
+                        encrypted,
                     }
                 })))
             }

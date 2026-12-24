@@ -135,6 +135,7 @@ pub(in super::super) async fn write_archive(
                     etag: None,
                     hashes: HashMap::new(),
                     policies: Vec::new(),
+                    encrypted: false,
                 });
                 IoResult::Child(ChildOutcome::new(Ok::<_, ExportFailure>(opened)))
             }

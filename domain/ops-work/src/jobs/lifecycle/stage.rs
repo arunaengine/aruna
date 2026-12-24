@@ -333,6 +333,7 @@ mod tests {
             etag: None,
             hashes: Default::default(),
             policies: Vec::new(),
+            encrypted: false,
         }));
         assert!(matches!(
             staged.next(answer),

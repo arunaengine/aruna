@@ -3141,6 +3141,7 @@ async fn resumes_directory_values() {
                 etag: None,
                 hashes: Default::default(),
                 policies: Vec::new(),
+                encrypted: false,
             },
         )))
     };

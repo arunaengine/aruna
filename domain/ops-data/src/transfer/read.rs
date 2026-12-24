@@ -1234,6 +1234,7 @@ fn routed_result(
         source_policies: read.source_policies,
         served_source: None,
         reference_bound: true,
+        holder_encrypted: false,
     }
 }
 
@@ -1518,6 +1519,7 @@ mod tests {
             etag: None,
             hashes: HashMap::new(),
             policies: Vec::new(),
+            encrypted: false,
         }));
 
         assert!(matches!(

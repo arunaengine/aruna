@@ -16,6 +16,7 @@ use aruna_core::keyspaces::{
     SUBJECT_INDEX_KEYSPACE, SYNC_REVISION_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::reducer::overlay::hold_account_status;
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, reducer_state_key, stale_conflict_deletes,
@@ -495,8 +496,6 @@ impl UserWrite {
             .alias
             .map(|change| apply_alias(&mut user, change, claims_value.as_deref()))
             .transpose()?;
-        // An active user turning inactive ends READ; a repeat leaves the status unchanged.
-        self.deactivating = !was_deactivated && user.is_deactivated();
         let admin_target = AdminDocumentTarget::User {
             user_id: user.user_id,
         };
@@ -518,6 +517,9 @@ impl UserWrite {
             .unwrap_or_else(|| AdminDocumentState::new(admin_target));
         let mut admin_events =
             apply_reducer_updates(&mut reducer_state, &self.input, &mut self.ids, self.now_ms)?;
+        hold_account_status(&mut user, &reducer_state);
+        // An active user turning inactive ends READ; a repeat leaves the status unchanged.
+        self.deactivating = !was_deactivated && user.is_deactivated();
         let subject_claims = match self.input.subject.as_ref() {
             Some(_) if !self.input.system => return Err(UpdateUserError::Unauthorized),
             Some(subject) => {

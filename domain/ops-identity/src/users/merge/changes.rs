@@ -11,6 +11,7 @@ use aruna_core::errors::ConversionError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{FEDERATION_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE};
 use aruna_core::link::alias_claims_key;
+use aruna_core::reducer::overlay::hold_account_status;
 use aruna_core::storage_entries::{subject_index_key, subject_index_value, sync_revision_entry};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::identity::user::User;
@@ -242,9 +243,17 @@ impl MergeUsersOperation {
         let actor = self.acting(user.user_id);
         let user_id = user.user_id;
         let mut change = Change::new(state.as_ref(), AdminDocumentTarget::User { user_id })?;
+        // An account that may be switched off takes over nothing and hands over nothing.
+        if (user_id == self.survivor_id() || user_id == self.merged_id())
+            && change.state.contradicted_status().is_some()
+        {
+            return Err(MergeError::Inactive);
+        }
         for op in ops {
             change.apply(&actor, op, self.ids.mint(self.now_ms))?;
         }
+        let mut user = user.clone();
+        hold_account_status(&mut user, &change.state);
         let document = DocumentTarget::User { user_id };
         let placement = self.placement(config, &document);
         let previous = revision

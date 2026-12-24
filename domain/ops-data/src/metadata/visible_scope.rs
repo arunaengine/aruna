@@ -7,11 +7,12 @@ use std::collections::HashSet;
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::Effect;
-use aruna_core::keyspaces::GRAPH_LIFECYCLE_KEYSPACE;
+use aruna_core::keyspaces::{DOCUMENT_INDEX_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE};
 use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataEffect, MetadataError, MetadataEvent, REGISTRY_CANDIDATE_LIMIT,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, boxed_suboperation};
+use aruna_core::storage_entries::metadata_document_key;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -20,6 +21,7 @@ use tracing::{debug_span, field};
 
 use crate::metadata::api::MetadataApiError;
 use crate::metadata::api::access::{ReadAccess, ReadAccessOperation};
+use crate::metadata::deletion_guard::{answer, metadata_call};
 use crate::metadata::registry_cache::cache_answer;
 use crate::metadata::span_timing::ReadTiming;
 
@@ -247,6 +249,72 @@ impl Operation for ReadScopeOperation {
                 }))
             }
         }
+    }
+}
+
+/// How often a read of many documents starts again after one of them closed.
+pub(super) const READ_REPEATS: u32 = 4;
+
+/// One read of the graphs of `records`, which the caller may read. It is refused as unavailable if
+/// one of them was open to everybody and no longer is, since it may show what came after that.
+pub fn checked_call(effect: MetadataEffect, records: &[MetadataRegistryRecord]) -> IoCall {
+    let open = records.iter().filter(|record| record.public);
+    let read = CheckedReadOperation {
+        effect: Some(effect),
+        open: open
+            .map(|record| metadata_document_key(record.document_id))
+            .collect(),
+        read: None,
+        closed: false,
+    };
+    IoCall::from(Effect::SubOperation(boxed_suboperation(read, answer)))
+}
+
+#[derive(Debug, PartialEq)]
+struct CheckedReadOperation {
+    effect: Option<MetadataEffect>,
+    open: Vec<Key>,
+    read: Option<MetadataEvent>,
+    closed: bool,
+}
+
+impl Operation for CheckedReadOperation {
+    type Output = MetadataEvent;
+    type Error = MetadataError;
+
+    fn first(&mut self) -> Turn<MetadataEvent> {
+        let effect = (self.effect.take())
+            .ok_or_else(|| MetadataError::Backend("the checked read already ran".to_string()))?;
+        Ok(Next::Call(metadata_call(effect)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<MetadataEvent> {
+        if self.closed {
+            let message = "a document of the read closed meanwhile; try again";
+            return Err(MetadataError::LocalUnavailable(message.to_string()));
+        }
+        let Some(read) = self.read.take() else {
+            self.read = Some(cache_answer(result)?);
+            let rows = std::mem::take(&mut self.open).into_iter();
+            let rows = rows.map(|key| (DOCUMENT_INDEX_KEYSPACE, key)).collect();
+            return Ok(Next::Call(IoCall::Read(rows)));
+        };
+        let mut records = Vec::new();
+        for row in result.values()?.into_iter().flatten() {
+            let record: MetadataRegistryRecord = postcard::from_bytes(&row)
+                .map_err(|error| MetadataError::Backend(error.to_string()))?;
+            records.extend((!record.public).then_some(record));
+        }
+        if records.is_empty() {
+            return Ok(Next::Done(read));
+        }
+        // The cache may still list them as open, and the next read must not.
+        self.closed = true;
+        let generation = None;
+        Ok(Next::Call(metadata_call(MetadataEffect::CacheRecords {
+            records,
+            generation,
+        })))
     }
 }
 

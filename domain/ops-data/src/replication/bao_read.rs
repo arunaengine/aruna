@@ -86,6 +86,7 @@ pub enum BaoReadOutput {
         hashes: HashMap<String, Vec<u8>>,
         /// The placement policies that the holder named for the version.
         policies: Vec<PlacementPolicyRef>,
+        encrypted: bool,
     },
 }
 
@@ -153,6 +154,7 @@ pub struct BaoReadOperation {
     accepted_blake3: Option<[u8; 32]>,
     accepted_etag: Option<String>,
     accepted_hashes: HashMap<String, Vec<u8>>,
+    accepted_encrypted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -210,6 +212,7 @@ impl Operation for BaoReadOperation {
                     hashes: std::mem::take(&mut self.accepted_hashes),
                     // The holder serves only a request that names them all.
                     policies: std::mem::take(&mut self.request.known_refs),
+                    encrypted: self.accepted_encrypted,
                 }))
             }
             (BaoReadState::CloseMetadata, BlobEvent::ConnectionClosed { .. }) => {
@@ -242,6 +245,7 @@ impl BaoReadOperation {
             accepted_blake3: None,
             accepted_etag: None,
             accepted_hashes: HashMap::new(),
+            accepted_encrypted: false,
         }
     }
 
@@ -274,7 +278,11 @@ impl BaoReadOperation {
                 blake3,
                 etag,
                 hashes,
-            } if !is_link => (size, blake3, etag, hashes),
+                encrypted,
+            } if !is_link => {
+                self.accepted_encrypted = encrypted;
+                (size, blake3, etag, hashes)
+            }
             VersionReplicationMessage::BaoReadRefused(reason) => {
                 return Err(BaoReadError::Refused(reason));
             }
@@ -884,6 +892,7 @@ impl IncomingBaoOperation {
             blake3,
             etag: location.hashes.get(HASH_MD5).map(hex::encode),
             hashes: location.hashes.clone().into_iter().collect(),
+            encrypted: self.lease.is_some(),
         })
         .to_bytes()
         {
@@ -1343,6 +1352,7 @@ impl IncomingBaoOperation {
             blake3,
             etag: self.source_fingerprint.clone(),
             hashes: Default::default(),
+            encrypted: self.lease.is_some(),
         })
         .to_bytes()
         {

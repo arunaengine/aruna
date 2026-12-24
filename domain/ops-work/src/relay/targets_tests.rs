@@ -63,10 +63,12 @@ fn peers_skip_self() {
 fn peers_beat_installed() {
     let mut peers = PeerTargetsOperation::new(realm(), node(1));
     peers.first().unwrap();
-    let known = nodes(&[(2, "http://two")], &[1, 2]);
+    let known = nodes(&[(2, "http://two")], &[1, 2, 3]);
     assert!(matches!(peers.next(found(known)), Ok(Next::Call(_))));
     let answer = peers.next(installed(&["http://installed"]));
-    assert_eq!(answer, Ok(Next::Done(vec!["http://two".to_string()])));
+    // Node 3 has no address, but the realm names it.
+    let targets = (vec!["http://two".to_string()], 2);
+    assert_eq!(answer, Ok(Next::Done(targets)));
 }
 
 #[test]

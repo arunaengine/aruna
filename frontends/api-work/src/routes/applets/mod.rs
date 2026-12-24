@@ -64,6 +64,7 @@ pub(crate) fn applet_error(error: AppletError) -> ServerError {
             "applet_limited",
             reason,
         ),
+        AppletError::TooLarge(reason) => ServerError::PayloadTooLarge(reason),
         AppletError::Elsewhere(node) => ServerError::Conflict(format!(
             "the applet is hosted on node {node}; send changes there"
         )),

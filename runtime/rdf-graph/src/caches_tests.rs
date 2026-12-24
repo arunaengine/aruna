@@ -177,6 +177,55 @@ fn stale_cache_callback() {
     assert!(fresh(&cache).is_some_and(|records| records.is_empty()));
 }
 
+// A change of another document moves the generation. The document that became private meanwhile
+// must still lose its readers in the cache, and an equally old row must not bring them back.
+#[test]
+fn late_row_counts() {
+    let open = record("datasets/late");
+    let cache = filled(vec![open.clone()]);
+    let generation = cache.current_generation();
+    cache.upsert_at(&[record("datasets/other")], None);
+    let closed = MetadataRegistryRecord {
+        public: !open.public,
+        updated_at_ms: open.updated_at_ms + 1,
+        ..open.clone()
+    };
+    cache.upsert_at(std::slice::from_ref(&closed), Some(generation));
+    let cached = || {
+        let records = fresh(&cache).expect("cache entry");
+        let record = (records.iter()).find(|record| record.document_id == open.document_id);
+        record.expect("the document").public
+    };
+    assert_eq!(cached(), closed.public);
+    let held = MetadataRegistryRecord {
+        public: open.public,
+        ..closed.clone()
+    };
+    cache.upsert_at(&[held], Some(generation));
+    assert_eq!(cached(), closed.public);
+}
+
+// The commit that opened a document may reach the cache after a later change closed it again.
+#[test]
+fn older_row_waits() {
+    let held = record("datasets/reopened");
+    let opened = MetadataRegistryRecord {
+        public: !held.public,
+        ..held.clone()
+    };
+    let later = MetadataRegistryRecord {
+        updated_at_ms: held.updated_at_ms + 1,
+        ..held.clone()
+    };
+    let cache = filled(vec![held]);
+    let cached = || fresh(&cache).expect("cache entry")[0].clone();
+    cache.upsert_at(std::slice::from_ref(&opened), None);
+    assert_eq!(cached(), opened, "the same change with its graph");
+    cache.upsert_at(std::slice::from_ref(&later), None);
+    cache.upsert_at(&[opened], None);
+    assert_eq!(cached(), later);
+}
+
 #[test]
 fn remove_drop_records() {
     let by_document = record("datasets/a");
