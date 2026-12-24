@@ -12,6 +12,7 @@ use crate::error::ServerError;
 use crate::lookup::actor;
 use aruna_core::metadata::api::{CreateDocumentPayload, RoCrateExportView, UpdateDocumentMutation};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::storage::data::identity::ObjectLocation;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_ops_data::metadata::api::document_query::DocumentQueryOperation;
 use aruna_ops_data::metadata::api::export_types::ExportMetadataRequest;
@@ -29,6 +30,7 @@ use aruna_ops_data::metadata::forward::routed::write::RouteDeleteOperation;
 use aruna_ops_data::metadata::profile::validation::ProfileAssessOperation;
 use aruna_ops_identity::auth::request_authorization::AuthorizeDocumentOperation;
 use aruna_runner::driver::drive;
+use percent_encoding::percent_decode_str;
 use rmcp::Json;
 use rmcp::handler::server::tool::Extension;
 use rmcp::model::CallToolResult;
@@ -1175,20 +1177,18 @@ fn resource_id(value: &Value) -> Option<&str> {
         .or_else(|| value.as_object()?.get("@id")?.as_str())
 }
 
+/// The object an address names: `s3://` holds the raw key, a web address the encoded one.
 fn artifact_location(value: &str) -> Option<(String, String)> {
-    let url = url::Url::parse(value).ok()?;
-    if url.scheme() == "s3" {
-        let bucket = url.host_str()?.to_string();
-        let key = url.path().trim_start_matches('/').to_string();
-        return (!key.is_empty()).then_some((bucket, key));
+    if let Some(location) = ObjectLocation::parse(value) {
+        return Some((location.bucket, location.key));
     }
+    let url = url::Url::parse(value).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-    let mut segments = url.path_segments()?;
-    let bucket = segments.next()?.to_string();
-    let key = segments.collect::<Vec<_>>().join("/");
-    (!bucket.is_empty() && !key.is_empty()).then_some((bucket, key))
+    let path = percent_decode_str(url.path()).decode_utf8().ok()?;
+    let (bucket, key) = path.strip_prefix('/')?.split_once('/')?;
+    (!bucket.is_empty() && !key.is_empty()).then(|| (bucket.to_string(), key.to_string()))
 }
 
 #[cfg(test)]
