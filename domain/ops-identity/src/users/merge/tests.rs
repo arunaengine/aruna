@@ -583,7 +583,6 @@ fn repeat_cuts_off() {
     assert_eq!(outcome.subjects, 0);
 }
 
-/// Drives a full merge: B holds a subject, a group role, a device and a secondary of its own.
 // Changes of the status of one of the accounts contradict, although it is stored as active. The
 // merge is refused in its transaction, as for an account that is switched off.
 #[test]
@@ -624,6 +623,7 @@ fn contradicted_account_refused() {
     }
 }
 
+/// Drives a full merge: B holds a subject, a group role, a device and a secondary of its own.
 #[test]
 fn merge_moves_everything() {
     let (a, b, c) = (id(1), id(2), id(3));
