@@ -198,4 +198,16 @@ fn check_answers_waiting() {
     ));
     assert_ne!(verdict(0, true, &rows(2)), AdminEventValidation::Waiting);
     assert_ne!(verdict(2, true, &rows(1)), AdminEventValidation::Waiting);
+    // A malformed event is refused only then too, or the clock would pass the missing one.
+    event.known_clocks = Some(KnownClocks::default());
+    let verdict = |rows: &Stored| {
+        let mut check = check_plan(event.clone());
+        check.signature = secret.sign(&event.signing_bytes(&PlacementRef::NIL).unwrap());
+        run(check, rows).output.unwrap().0
+    };
+    assert_eq!(verdict(&rows(1)), AdminEventValidation::Waiting);
+    assert!(matches!(
+        verdict(&rows(2)),
+        AdminEventValidation::Rejected(_)
+    ));
 }

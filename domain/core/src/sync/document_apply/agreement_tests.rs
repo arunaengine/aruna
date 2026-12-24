@@ -57,6 +57,8 @@ struct Lie {
     ahead: Option<(usize, usize, bool)>,
     /// Gives the number a second time, to an event that names one that never comes.
     twice: bool,
+    /// Names the known clocks where none belong, or none where they do.
+    malformed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -95,11 +97,13 @@ fn lie() -> impl Strategy<Value = Lie> {
     let clock = || (0..SUBJECTS.len(), 0..NODES);
     let less = prop::option::weighted(0.6, (clock(), 1..6u64));
     let ahead = prop::option::weighted(0.3, (clock(), any::<bool>()));
-    (0..HONEST, less, ahead, prop::bool::weighted(0.3)).prop_map(|(view, less, ahead, twice)| Lie {
+    let odd = (prop::bool::weighted(0.3), prop::bool::weighted(0.2));
+    (0..HONEST, less, ahead, odd).prop_map(|(view, less, ahead, (twice, malformed))| Lie {
         view,
         less: less.map(|((clock, origin), by)| (clock, origin, by)),
         ahead: ahead.map(|((clock, origin), never)| (clock, origin, never)),
         twice,
+        malformed,
     })
 }
 
@@ -360,6 +364,9 @@ impl World {
         let founds = own.sequence_for(&public(0)) == 0;
         if founds && change == Change::Node(DISHONEST, Some(true)) {
             return;
+        }
+        if lie.malformed {
+            known = known.is_none().then(KnownClocks::default);
         }
         let op = operation(change);
         let event = self.event(

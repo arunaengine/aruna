@@ -1287,7 +1287,7 @@ fn check_refuses_signature() {
 fn check_needs_clocks() {
     let group_id = Ulid::from_parts(5, 5);
     let target = DocumentTarget::GroupAuthorization { group_id };
-    let refusal = |known_clocks: Option<KnownClocks>, realm_id: RealmId| {
+    let verdict = |known_clocks: Option<KnownClocks>, realm_id: RealmId| {
         let mut event = single_event(1);
         event.target = AdminDocumentTarget::Group { group_id };
         event.op = AdminDocumentOperation::DisplayNameSet {
@@ -1302,17 +1302,18 @@ fn check_needs_clocks() {
         plan.topic_id = target.sync_topic_id(realm(), &plan.placement);
         let bytes = plan.event.signing_bytes(&plan.placement).unwrap();
         plan.signature = iroh::SecretKey::from_bytes(&[2; 32]).sign(&bytes);
-        match run(plan, &nothing()).output().0 {
-            AdminEventValidation::Rejected(reason) => reason,
-            other => panic!("not refused: {other:?}"),
-        }
+        run(plan, &nothing()).output().0
     };
     let named = Some(KnownClocks::default());
-    let unnamed = "admin event does not name what its target is judged by";
-    assert_eq!(refusal(None, realm()), unnamed);
-    assert_ne!(refusal(named.clone(), realm()), unnamed);
-    let elsewhere = refusal(named, RealmId::from_bytes([9; 32]));
-    assert_eq!(elsewhere, "admin event belongs to another realm");
+    let unnamed = "admin event does not name what its target is judged by".to_string();
+    let unnamed = AdminEventValidation::Rejected(unnamed);
+    assert_eq!(verdict(None, realm()), unnamed);
+    assert_ne!(verdict(named.clone(), realm()), unnamed);
+    let elsewhere = "admin event belongs to another realm".to_string();
+    assert_eq!(
+        verdict(named, RealmId::from_bytes([9; 32])),
+        AdminEventValidation::Invalid(elsewhere)
+    );
 }
 
 #[test]
