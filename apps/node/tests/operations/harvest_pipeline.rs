@@ -15,8 +15,11 @@ use aruna_core::egress::EgressPolicy;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::jobs::{JobRunOutcome, ProgressReporter};
-use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE};
+use aruna_core::keyspaces::{
+    AUTH_KEYSPACE, GROUP_KEYSPACE, PENDING_PROJECTION_KEYSPACE, REALM_CONFIG_KEYSPACE,
+};
 use aruna_core::metadata::AuthToken;
+use aruna_core::storage_entries::{pending_projection_key, registry_delete_entries};
 use aruna_core::structs::execution::harvest::{
     HarvestJobSpec, HarvestProvenance, HarvestRecordState, HarvestSelector, HarvestSource,
     RepositoryConnector, RepositoryConnectorKind,
@@ -476,6 +479,32 @@ async fn record_present(fixture: &Fixture, document_id: Ulid) -> Result<bool, Bo
     )
 }
 
+/// Puts a created document back to where one waits whose event came from another node: logged and
+/// marked for the projection, but not in the registry yet.
+async fn await_projection(fixture: &Fixture, document_id: Ulid) -> Result<(), BoxError> {
+    let record = drive(DocumentRecordOperation::new(document_id), &fixture.context)
+        .await
+        .map_err(|error| format!("{error:?}"))?
+        .ok_or("the created document is missing")?;
+    let marker = pending_projection_key(document_id, record.last_event_id);
+    let storage = &fixture.context.storage_handle;
+    write_value(
+        storage,
+        PENDING_PROJECTION_KEYSPACE,
+        marker.to_vec(),
+        Vec::new(),
+    )
+    .await?;
+    let delete = StorageEffect::BatchDelete {
+        deletes: registry_delete_entries(&record),
+        txn_id: None,
+    };
+    match storage.send_storage_effect(delete).await {
+        Event::Storage(StorageEvent::BatchDeleteResult { .. }) => Ok(()),
+        other => Err(format!("unexpected registry delete result: {other:?}").into()),
+    }
+}
+
 /// Withdraw the document the way an owner would, straight through the metadata
 /// delete path, leaving the harvest provenance behind untouched.
 async fn delete_document(fixture: &Fixture, document_id: Ulid) -> Result<(), BoxError> {
@@ -901,13 +930,14 @@ async fn deletion_awaits_confirmation() -> Result<(), BoxError> {
         ),
     );
 
-    // Create and deliberately leave the registry projection behind.
+    // Create and put the document back to where its registry projection is still to come.
     assert_eq!(counts(&run(&fixture, &source).await), (1, 0, 0, 0));
     let created = provenance(&fixture, source.group_id, ALPHA)
         .await?
         .ok_or("alpha provenance missing")?;
     let alpha_id = created.meta_resource_id;
     assert_eq!(created.state, HarvestRecordState::Live);
+    await_projection(&fixture, alpha_id).await?;
     assert!(
         !record_present(&fixture, alpha_id).await?,
         "the local registry projection must still lag the create"
@@ -1028,8 +1058,9 @@ async fn deleted_document_revives() -> Result<(), BoxError> {
         .ok_or("alpha provenance missing")?;
     let alpha_id = created.meta_resource_id;
 
-    // The create is not projected here yet, so an update in that window waits
-    // instead of mistaking the lag for a deletion.
+    // While the create is not projected here yet, an update waits instead of mistaking the lag
+    // for a deletion.
+    await_projection(&fixture, alpha_id).await?;
     assert!(!record_present(&fixture, alpha_id).await?);
     provider.script(
         "start",

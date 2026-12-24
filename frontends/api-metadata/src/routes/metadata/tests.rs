@@ -122,7 +122,9 @@ async fn public_routes_work() {
     )
     .await
     .unwrap();
-    assert!(listed.documents.is_empty());
+    // The node that accepts a create lists the document at once; a read waits for its graph.
+    assert_eq!(listed.documents.len(), 1);
+    assert_eq!(listed.documents[0].document_id, document_id);
 
     let fetched = get_metadata_document(
         State(test.state.clone()),
@@ -131,7 +133,7 @@ async fn public_routes_work() {
         Path(document_id.clone()),
     )
     .await;
-    assert!(matches!(fetched, Err(ServerError::NotFound)));
+    assert!(matches!(fetched, Err(ServerError::ServiceUnavailable)));
 
     drain_metadata_background(test.state.as_ref()).await;
     let (_, Json(listed)) = list_metadata_documents(
