@@ -30,6 +30,8 @@ const RESIDENT_HEADROOM: u64 = 256 * MIB;
 const STDERR_TAIL: usize = 8 * 1024;
 /// How long a worker that answered may take to exit before it is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// How long table work waits for a slot and memory: longer than the SQL that holds them may run.
+const ADMIT_WAIT: Duration = Duration::from_secs(60);
 
 /// Slots, deadline and DataFusion pool of one work class.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,17 +138,22 @@ impl QuerySupervisor {
         }
     }
 
-    /// The slot and the memory a task of `class` holds while its worker runs.
-    fn admit(
+    /// The slot and the memory a task of `class` holds while its worker runs. SQL is refused at
+    /// once when its slots are taken; table work waits, so writers of a table take turns.
+    async fn admit(
         &self,
         class: WorkClass,
         limits: &ClassLimits,
     ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), QueryError> {
-        let slots = self.slots.get(&class).ok_or(QueryError::Busy)?;
-        let slot = slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| QueryError::Busy)?;
+        let slots = self.slots.get(&class).ok_or(QueryError::Busy)?.clone();
+        let slot = match class {
+            WorkClass::Interactive => slots.try_acquire_owned().ok(),
+            WorkClass::Catalog | WorkClass::Maintenance => {
+                let slot = tokio::time::timeout(ADMIT_WAIT, slots.acquire_owned()).await;
+                slot.ok().and_then(Result::ok)
+            }
+        };
+        let slot = slot.ok_or(QueryError::Busy)?;
         let mib = (limits.memory_bytes + self.config.headroom_bytes).div_ceil(MIB);
         let mib = u32::try_from(mib).map_err(|_| QueryError::Busy)?;
         let memory = self.budget.clone().try_acquire_many_owned(mib);
@@ -164,7 +171,7 @@ impl QueryRunner for QuerySupervisor {
     ) -> Result<QueryOutput, QueryError> {
         let limits = self.config.classes.get(&class).cloned();
         let limits = limits.ok_or(QueryError::Busy)?;
-        let _permits = self.admit(class, &limits)?;
+        let _permits = self.admit(class, &limits).await?;
         let unavailable = |error: std::io::Error| QueryError::Unavailable(error.to_string());
         std::fs::create_dir_all(&self.config.spill_root).map_err(unavailable)?;
         let mut spill = tempfile::Builder::new();
