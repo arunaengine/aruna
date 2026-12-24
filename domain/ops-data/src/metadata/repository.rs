@@ -508,7 +508,7 @@ mod pure_tests {
             (SYNC_OUTBOX_KEYSPACE, outbox_key(&delete)),
         ];
 
-        assert_eq!(writes.len(), 5);
+        assert_eq!(writes.len(), 6);
         assert_eq!(keys(&writes), expected);
         for (key_space, _, _) in &writes {
             assert_ne!(*key_space, SYNC_REVISION_KEYSPACE);
