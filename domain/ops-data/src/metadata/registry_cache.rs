@@ -46,10 +46,6 @@ fn unexpected(answer: &MetadataEvent) -> MetadataError {
     MetadataError::Backend(format!("unexpected metadata cache answer: {answer:?}"))
 }
 
-fn limit_exceeded() -> MetadataError {
-    MetadataError::Backend("metadata candidate limit exceeded".to_string())
-}
-
 #[derive(Debug, PartialEq)]
 enum FillStage {
     Snapshot,
@@ -77,20 +73,16 @@ impl RegistryFillOperation {
 
     fn registry_page(&mut self, after: Option<Key>) -> Turn<Registry> {
         self.stage = Some(FillStage::Registry);
-        let limit = (REGISTRY_CANDIDATE_LIMIT.saturating_sub(self.records.len())).saturating_add(1);
         Ok(Next::Call(IoCall::Page {
             space: METADATA_INDEX_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
-            limit,
+            limit: REGISTRY_CANDIDATE_LIMIT,
         }))
     }
 
     fn registry_read(&mut self, rows: Vec<(Key, Value)>, next: Option<Key>) -> Turn<Registry> {
         self.pages += 1;
-        if self.records.len().saturating_add(rows.len()) > REGISTRY_CANDIDATE_LIMIT {
-            return Err(limit_exceeded());
-        }
         for (_, value) in rows {
             let record =
                 postcard::from_bytes::<MetadataRegistryRecord>(&value).map_err(|error| {

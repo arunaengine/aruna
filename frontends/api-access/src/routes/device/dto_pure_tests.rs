@@ -65,6 +65,35 @@ fn conflict_reports_copy() {
     );
 }
 
+// Once the device's own edit is confirmed, it is the remote side of the base. The portal sends the
+// version it is shown back, so it is shown none but the one the owner decides about.
+#[test]
+fn hides_own_version() {
+    let (own, decided) = (Ulid::from_bytes([4; 16]), Ulid::from_bytes([3; 16]));
+    let shown = |entry, version_id| {
+        let side = EntrySide {
+            size: 5,
+            modified_at_ms: None,
+            fingerprint: None,
+            blake3: None,
+            version_id: Some(version_id),
+        };
+        let base = SyncBase {
+            remote: Some(side),
+            ..base_with(entry)
+        };
+        let remote = entry_view("notes.txt".to_string(), base).remote;
+        remote.and_then(|side| side.version_id)
+    };
+    let conflict = EntryState::Conflict {
+        remote_version: decided,
+        conflicted_copy: "notes (conflict).txt".to_string(),
+    };
+    assert_eq!(shown(conflict.clone(), own), None);
+    assert_eq!(shown(conflict, decided), Some(decided.to_string()));
+    assert_eq!(shown(EntryState::InSync, own), Some(own.to_string()));
+}
+
 #[test]
 fn folder_error_message() {
     let node = iroh::PublicKey::from_bytes(

@@ -20,6 +20,7 @@ use aruna_core::metadata::{
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::structs::synced_folder::SyncRefusal;
 use aruna_core::structured_id::StructuredId;
 use aruna_core::user::id::UserId;
 use aruna_p2p::streams::BiStream;
@@ -29,6 +30,7 @@ use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::explore::{Scenario, assert_sound};
 use aruna_runner::testing::{seed_access, send_metadata_effect, test_context};
 use aruna_storage::storage::handle::StorageHandle;
+use aruna_storage::storage::memory::MemoryStorage;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use ulid::Ulid;
 
@@ -41,7 +43,7 @@ use crate::device::sync_status::read_publish_entries;
 use crate::metadata::api::export_types::ExportMetadataRequest;
 use crate::metadata::create_document::mint_local_document;
 use crate::metadata::forward::routed::export::DeviceExportOperation;
-use crate::tests::loopback::{Later, own_net};
+use crate::tests::loopback::{Later, OnePeer, own_net};
 
 /// Longer than any wait between two attempts to publish an edit.
 const RETRY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -309,4 +311,37 @@ async fn publishing_survives_faults() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_edit_survives() {
     assert_sound(&DeviceEdit::new(false).await).await;
+}
+
+// Ten tries without an answer leave the edit waiting, and it goes out by itself once the realm is
+// back. An edit the holder keeps refusing is parked for the owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_edit_returns() {
+    let answer = |result| Some(MetadataTransportMessage::ForwardedApplyBatch { result });
+    let refusal = answer(Err(SyncRefusal::Unavailable));
+    for (failure, parks) in [(None, false), (refusal, true)] {
+        let device = DeviceEdit::new(false).await;
+        let peer = Arc::new(OnePeer(Mutex::new(failure)));
+        device.net.set_inbound_handler(peer.clone());
+        let files = tempfile::tempdir().unwrap();
+        let context = device.context(MemoryStorage::open(), files.path()).await;
+        device.seed(&context).await;
+        device.act(&context).await.unwrap();
+        let publish = async |pass| {
+            let drain = drain_publish_queue(context.node_and_realm());
+            drive(Later(drain, pass * RETRY_MS), &context)
+                .await
+                .unwrap();
+            let entries = drive(read_publish_entries(), &context).await.unwrap();
+            entries[0].state.clone()
+        };
+        let mut state = publish(1).await;
+        for pass in 2..=10 {
+            state = publish(pass).await;
+        }
+        assert_eq!(matches!(state, PublishState::Failed { .. }), parks);
+        *peer.0.lock().unwrap() = answer(Ok(Box::new(record())));
+        let published = matches!(publish(11).await, PublishState::Published { .. });
+        assert_eq!(published, !parks);
+    }
 }

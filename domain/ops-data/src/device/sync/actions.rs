@@ -59,8 +59,6 @@ pub struct ApplyActionInput {
 pub enum ActionError {
     #[error("no such entry in this folder")]
     NotFound,
-    #[error("the entry names no remote version to replace it with")]
-    NoRemoteVersion,
     #[error("replacing an entry needs the hashes the owner was shown")]
     ExpectedMissing,
     #[error("the remote version could not be read")]
@@ -409,16 +407,29 @@ impl EntryActionOperation {
     /// Asks for the remote version the owner chose to replace the local bytes with.
     fn replace(&mut self, base: SyncBase) -> EntryTurn {
         let expected = (self.input.expected.as_ref()).ok_or(ActionError::ExpectedMissing)?;
-        let version = (expected.remote_version)
-            .or_else(|| pending_version(&base.entry))
-            .or_else(|| base.synced.as_ref().map(|synced| synced.remote_version_id))
-            .ok_or(ActionError::NoRemoteVersion)?;
+        let named = (expected.remote_version).or_else(|| pending_version(&base.entry));
+        // The conflict is settled, or the owner kept their bytes, which may not be published yet.
+        let Some(version) = named else {
+            return self.refuse();
+        };
         let realm_id = self.realm_id.ok_or(ActionError::RemoteUnavailable)?;
         let fetch = FetchRemoteOperation::new(realm_id, &self.folder, &self.relative, version);
         self.base = Some(base);
         self.version = Some(version);
         self.step = EntryStep::Fetch;
         Ok(Next::Call(IoCall::child(fetch)))
+    }
+
+    /// Audits an action that found nothing left to do for the owner.
+    fn refuse(&mut self) -> EntryTurn {
+        let record = SyncActionRecord {
+            outcome: ActionOutcome::Stale,
+            ..self.take_record()?
+        };
+        let row = action_entry(&record).map_err(|_| ActionError::Unavailable)?;
+        self.record = Some(record);
+        self.step = EntryStep::Settled;
+        Ok(Next::Call(write_call(vec![row])))
     }
 
     /// Writes the fetched bytes under a guard built from the hashes the owner was shown.
@@ -550,7 +561,7 @@ fn observed_expected(base: &SyncBase) -> Option<ExpectedEntry> {
 }
 
 /// The remote version a pending entry was reported against.
-fn pending_version(entry: &EntryState) -> Option<Ulid> {
+pub fn pending_version(entry: &EntryState) -> Option<Ulid> {
     match entry {
         EntryState::Conflict { remote_version, .. }
         | EntryState::PendingReplace { remote_version, .. }
