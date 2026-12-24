@@ -340,17 +340,7 @@ async fn local_parts(
             } => (bucket.clone(), key.clone(), *version_id, false),
             FilePlace::Prefix { bucket, prefix } => (bucket.clone(), prefix.clone(), None, true),
             FilePlace::Hash(hash) => {
-                let indexed = drive(ResolvePathsOperation::new(*hash), &state.get_ctx())
-                    .await
-                    .unwrap_or_default();
-                let local = (indexed.into_iter())
-                    .find(|index| index.realm_id == realm && index.node_id == node)
-                    .map(|index| (index.bucket, index.key, index.version_id));
-                let found = match local {
-                    Some(found) => Some(found),
-                    None => member_content(state, link, *hash).await,
-                };
-                let Some((bucket, key, version_id)) = found else {
+                let Some((bucket, key, version_id)) = held_content(state, link, *hash).await else {
                     continue;
                 };
                 (bucket, key, Some(version_id), false)
@@ -459,6 +449,25 @@ async fn member_sets(state: &ServerState, named: NamedSets) -> Vec<MemberSet> {
         }
     }
     sets
+}
+
+/// The first copy of `hash` that the link's creator may read: in a bucket of this node, else in
+/// a set this node is a member of.
+async fn held_content(
+    state: &ServerState,
+    link: &ShareLink,
+    hash: [u8; 32],
+) -> Option<(String, String, Ulid)> {
+    let copies = drive(ResolvePathsOperation::new(hash), &state.get_ctx())
+        .await
+        .unwrap_or_default();
+    for copy in copies {
+        let here = copy.realm_id == state.get_realm_id() && copy.node_id == state.get_node_id();
+        if here && reads_object(state, link, &copy.bucket, &copy.key).await {
+            return Some((copy.bucket, copy.key, copy.version_id));
+        }
+    }
+    member_content(state, link, hash).await
 }
 
 /// The first version of `hash` in a set this node is a bound member of that the link's

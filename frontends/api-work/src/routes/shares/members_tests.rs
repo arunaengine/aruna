@@ -993,3 +993,97 @@ async fn content_skips_unreadable() {
     assert_eq!(bytes.as_ref(), b"remote");
     server.abort();
 }
+
+/// A read link to the dataset `document_id` as the test's user, and an open visit of it.
+async fn dataset_visit(
+    test: &crate::tests::metadata_state::TestState,
+    document_id: Ulid,
+) -> HeaderMap {
+    let request = CreateShareRequest {
+        target: ShareTargetBody::Dataset {
+            dataset_id: document_id.to_string(),
+        },
+        mode: ShareModeBody::Read,
+        label: String::new(),
+        expires_at: None,
+        password: None,
+    };
+    let state = State(test.state.clone());
+    let auth = UnrestrictedAuth(test.auth.clone());
+    let (_, Json(link)) = create_share(state, auth, JsonBody(request)).await.unwrap();
+    let open = Some(Json(OpenShareRequest::default()));
+    let headers = share_headers(&link.token);
+    let opened = open_share(State(test.state.clone()), peer(), headers, open).await;
+    share_headers(&opened.unwrap().0.visit_token)
+}
+
+/// The entity ids the visit lists, sorted.
+async fn listed_parts(
+    test: &crate::tests::metadata_state::TestState,
+    visit: &HeaderMap,
+) -> Vec<String> {
+    let state = State(test.state.clone());
+    let Json(dataset) = super::dataset::read_dataset(state, visit.clone())
+        .await
+        .unwrap();
+    let ids = dataset.files.into_iter().map(|file| file.entity_id);
+    let mut ids: Vec<_> = ids.collect();
+    ids.sort();
+    ids
+}
+
+/// An ordinary bucket of a group `owner` alone belongs to.
+async fn group_bucket(
+    test: &crate::tests::metadata_state::TestState,
+    (group_id, owner): (Ulid, aruna_core::user::id::UserId),
+    bucket: &str,
+) {
+    use crate::tests::distributed::{bucket_info, write};
+    use aruna_core::structs::identity::auth::Actor;
+    let (context, realm) = (test.state.get_ctx(), test.auth.realm_id);
+    let actor = Actor {
+        node_id: test.state.get_node_id(),
+        user_id: owner,
+        realm_id: realm,
+    };
+    crate::tests::routes::seed_group_docs(&context, realm, &actor, group_id, bucket, owner).await;
+    let info = bucket_info(group_id, None).to_bytes().unwrap();
+    let space = aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
+    write(&test.state, space, bucket.as_bytes().to_vec(), info).await;
+}
+
+// Of identical files in ordinary buckets the first one the link's creator may read is served,
+// though an unreadable one sorts before it.
+#[tokio::test]
+async fn copies_skip_unreadable() {
+    use super::dataset::{DatasetTicketRequest, dataset_ticket};
+    use aruna_core::keyspaces::PATHS_INDEX_KEYSPACE;
+    use aruna_core::structs::storage::blob::HashIndex;
+    use aruna_core::structs::storage::data::identity::content_id;
+    let test = crate::tests::metadata_state::setup_state().await;
+    let (realm, node) = (test.auth.realm_id, test.state.get_node_id());
+    let stranger = aruna_core::user::id::UserId::local(Ulid::from_bytes([98; 16]), realm);
+    let hash = [9; 32];
+    for (seed, owner, bucket) in [(41, stranger, "closed"), (42, test.auth.user_id, "open")] {
+        let group = Ulid::from_bytes([seed; 16]);
+        group_bucket(&test, (group, owner), bucket).await;
+        let version = Ulid::from_bytes([7; 16]);
+        let copy = HashIndex::new(hash, version, realm, group, node, bucket, "a.txt");
+        let key = copy.to_bytes().unwrap();
+        crate::tests::distributed::write(&test.state, PATHS_INDEX_KEYSPACE, key, Vec::new()).await;
+    }
+    let content = content_id(hash);
+    let parts = [(content.as_str(), "File")];
+    let describe = crate::tests::datasets::describe_parts(&test, "/shared", false, &parts);
+    let visit = dataset_visit(&test, describe.await).await;
+    assert_eq!(
+        listed_parts(&test, &visit).await,
+        std::slice::from_ref(&content)
+    );
+    let request = JsonBody(DatasetTicketRequest {
+        entity_id: content,
+        name: None,
+    });
+    let ticket = dataset_ticket(State(test.state.clone()), visit, request).await;
+    assert!(ticket.is_ok(), "{ticket:?}");
+}
