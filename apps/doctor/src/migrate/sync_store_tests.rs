@@ -6,6 +6,7 @@
 use super::{Change, DOCUMENT_EVENTS, FANOUT, GRAPH_EVENTS, RECORDS, SCHEMA, shown_time};
 use crate::bundle::tests::insert;
 use crate::copy::tests::NodeRows;
+use crate::migrate::admin_events::{OpenCause, OpenChange};
 use crate::migrate::tests::{OldFolder, Stepped};
 use crate::repair::topic_rows::cursor_key;
 use crate::tests::fixtures::{built_kinds, named_kind, open_database};
@@ -37,8 +38,8 @@ fn read_kind<T: DeserializeOwned>(
         .collect()
 }
 
-/// The first event that another node published to a topic of documents, with what it changed.
-fn foreign_event(old: &OldFolder) -> (Op, Change) {
+/// The first event of another node that changed such a `subject`, with what it changed.
+fn foreign_event(old: &OldFolder, subject: &str) -> (Op, Change) {
     let own = *old.open().node.as_bytes();
     let ops = read_kind::<Op>(&records(old), b"o", 33);
     let found = ops.into_iter().find_map(|(_, op)| {
@@ -46,7 +47,7 @@ fn foreign_event(old: &OldFolder) -> (Op, Change) {
         let is_document = matches!(&body.payload, TopicPayload::Event(event)
             if event.type_id == DOCUMENT_EVENTS);
         let change = Change::of_payload(&body.topic_id, body.author, &body.payload);
-        let change = change.filter(|change| change.subject.starts_with("the document"));
+        let change = change.filter(|change| change.subject.starts_with(subject));
         (is_document && *body.author.as_bytes() != own).then_some((op.clone(), change?))
     });
     found.unwrap()
@@ -86,12 +87,18 @@ fn leaves_old_history() {
                 if name == RECORDS {
                     assert_eq!(numbers(&stepped), expected, "{}", stepped.notes[0]);
                     let mut named = 0;
-                    for note in &stepped.notes[1..] {
+                    let found = stepped.notes[1..].iter();
+                    for note in found.filter(|note| !note.starts_with("changes of rights")) {
                         assert!(note.starts_with("confirmed by no other node: "), "{note}");
                         let (_, count) = note.rsplit_once(": ").unwrap();
                         named += count.split(',').next().unwrap().parse::<u64>().unwrap();
                     }
                     assert_eq!(named, expected[5]);
+                    // All of them are changes of rights on this node, and none on the others.
+                    let open = if number == 5 { 256 } else { 0 };
+                    assert_eq!(stepped.open_changes.len(), open);
+                    let is_unsent = |change: &OpenChange| change.cause == OpenCause::Unsent;
+                    assert!(stepped.open_changes.iter().all(is_unsent));
                 }
             }
         }
@@ -101,7 +108,7 @@ fn leaves_old_history() {
 #[test]
 fn names_unapplied_changes() {
     let old = OldFolder::new(named_kind(), 1);
-    let (op, change) = foreign_event(&old);
+    let (op, change) = foreign_event(&old, "the document");
     let body = &op.signed.body;
     let main = open_database(&old.from);
     let cursors = main.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceOptions::default());
@@ -138,6 +145,26 @@ fn names_unapplied_changes() {
 }
 
 #[test]
+fn opens_unapplied_rights() {
+    let old = OldFolder::new(named_kind(), 1);
+    let main = open_database(&old.from);
+    let cursors = main.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceOptions::default());
+    cursors.unwrap().clear().unwrap();
+    drop(main);
+
+    let stepped = old.step(RECORDS);
+    // The number of such changes by other nodes, counted from the packed rows.
+    assert_eq!(stepped.open_changes.len(), 904);
+    let is_unapplied = |change: &OpenChange| change.cause == OpenCause::Unapplied;
+    assert!(stepped.open_changes.iter().all(is_unapplied));
+    let told = stepped
+        .notes
+        .iter()
+        .find(|note| note.starts_with("changes of rights"));
+    assert!(told.unwrap().ends_with("nobody has to repeat them: 904"));
+}
+
+#[test]
 fn names_unapplied_graphs() {
     let old = OldFolder::new(named_kind(), 1);
     let sync = records(&old);
@@ -170,7 +197,7 @@ fn names_unapplied_graphs() {
 #[test]
 fn names_kept_back() {
     let old = OldFolder::new(named_kind(), 1);
-    let (op, change) = foreign_event(&old);
+    let (op, change) = foreign_event(&old, "the group");
     let (id, body) = (op.id, op.signed.body.clone());
     let sync = records(&old);
     let waiting = [b"pp", &id.as_bytes()[..]].concat();
@@ -218,6 +245,9 @@ fn names_kept_back() {
             stepped.notes
         );
     }
+    let event = change.rights.unwrap();
+    let causes = [OpenCause::Unapplied, OpenCause::Unsent];
+    assert_eq!(stepped.open_changes, causes.map(|cause| event.open(cause)));
 }
 
 #[test]
@@ -264,20 +294,37 @@ fn names_refused_changes() {
         "this node refused at 2026-",
         "the group ",
         "Z: ",
-        "does not exist",
+        "does not exist. The decision over the realm checks it",
     ] {
         assert!(note.contains(part), "{part}: {note}");
     }
+    let [open] = &stepped.open_changes[..] else {
+        panic!("{:?}", stepped.open_changes);
+    };
+    let reason = "group does not exist".to_string();
+    assert_eq!(
+        open.cause,
+        OpenCause::Refused {
+            reason,
+            seen: false
+        }
+    );
+    assert!(note.contains(&open.node_id.to_string()), "{note}");
     assert_eq!(old.step(QUARANTINE_USAGE_KEYSPACE).rows, NodeRows::new());
 
     let main = open_database(&old.from);
     let rows = main.keyspace(SYNC_QUARANTINE_KEYSPACE, KeyspaceOptions::default());
-    let (_, value) = rows.unwrap().iter().next().unwrap().into_inner().unwrap();
+    let (key, value) = rows.unwrap().iter().next().unwrap().into_inner().unwrap();
+    // The evidence ends with the event, whose signature is cut here with its length kept.
+    let mut cut = value.to_vec();
+    let end = cut.len();
+    cut[end - 70..].fill(0xff);
+    insert(&main, SYNC_QUARANTINE_KEYSPACE, &key, &cut);
     insert(&main, SYNC_QUARANTINE_KEYSPACE, &[1; 72], &value);
     insert(&main, SYNC_QUARANTINE_KEYSPACE, &[2; 72], b"later form");
     drop(main);
     let unreadable = old.step(SYNC_QUARANTINE_KEYSPACE).unreadable;
-    assert!(unreadable[0].starts_with("2 rows of the keyspace sync_quarantine"));
+    assert!(unreadable[0].starts_with("3 rows of the keyspace sync_quarantine"));
 }
 
 #[test]

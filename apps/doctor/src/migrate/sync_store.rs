@@ -3,15 +3,16 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::admin_events::{OldAdminEvent, OldDocumentEvent, OpenCause};
 use super::rows::{Fate, OldNode, RowError, Run, decode};
 use crate::repair::cursor_repair::decode_cursor;
 use crate::repair::topic_rows::cursor_key;
-use aruna_core::document::{DocumentEvent, DocumentTarget};
+use aruna_core::document::DocumentTarget;
 use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, CRAQLE_GRAPHS_KEYSPACE, SYNC_QUARANTINE_KEYSPACE,
 };
-use aruna_core::structs::sync_quarantine::SyncQuarantineEvidence;
+use aruna_core::structs::sync_quarantine::{SyncQuarantineEvidence, SyncQuarantineFamily};
 use chrono::{DateTime, SecondsFormat, Utc};
 use commonstorage::backup::BackupError;
 use craqle::CraqleGraphEvent;
@@ -51,33 +52,34 @@ pub(super) fn leave_history(run: &mut Run<'_>, name: &str) -> Result<(), BackupE
     })?;
     if name == RECORDS {
         let gaps = history.find_gaps(run.old)?;
-        run.notes.extend(history.notes(gaps));
+        history.tell(gaps, run);
     }
     Ok(())
 }
 
-/// Names each change that this node refused, since the new history does not hold it.
+/// Names each change that this node refused, since the new history does not hold it. One of rights
+/// also goes to the decision over the realm.
 pub(super) fn report_refused(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
-    let mut notes = Vec::new();
+    let (mut notes, mut open) = (Vec::new(), Vec::new());
     run.each_row(name, |_, key, value| {
         if name == SYNC_QUARANTINE_KEYSPACE {
             let refusal: Refusal = decode(value)?;
             let (topic, actor, actor_seq) = refusal.identity;
-            if key
-                != [
-                    topic.as_bytes(),
-                    actor.as_bytes(),
-                    &actor_seq.to_be_bytes()[..],
-                ]
-                .concat()
-            {
+            let seq = actor_seq.to_be_bytes();
+            if key != [topic.as_bytes(), actor.as_bytes(), &seq[..]].concat() {
                 return Err(RowError::unreadable("the key names another change"));
             }
-            notes.push(refusal.to_string());
+            let change = refusal.change()?;
+            notes.push(refusal.note(&change));
+            if let Some(event) = change.rights {
+                let (reason, seen) = (refusal.reason, refusal.acknowledged);
+                open.push(event.open(OpenCause::Refused { reason, seen }));
+            }
         }
         Ok(Fate::Dropped)
     })?;
     run.notes.extend(notes);
+    run.open_changes.extend(open);
     Ok(())
 }
 
@@ -91,37 +93,49 @@ struct Refusal {
     evidence: SyncQuarantineEvidence,
 }
 
-impl std::fmt::Display for Refusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let change = match &self.evidence {
-            SyncQuarantineEvidence::Event {
-                target,
-                origin_node_id,
-                bytes,
-                ..
-            } => match postcard::from_bytes::<DocumentEvent>(bytes) {
-                Ok(event) => Change::of_event(&event),
-                Err(_) => Change {
-                    subject: subject(target),
-                    author: origin_node_id.to_string(),
-                    at_ms: None,
-                },
-            },
-            SyncQuarantineEvidence::Raw { .. } => {
-                let (topic, actor, _) = &self.identity;
-                Change::unreadable(topic, actor.to_string())
-            }
+impl Refusal {
+    /// What was refused. The run stops at a change of rights that nobody can read, since the
+    /// decision over the realm would miss it.
+    fn change(&self) -> Result<Change, RowError> {
+        let (topic, actor, _) = &self.identity;
+        let SyncQuarantineEvidence::Event {
+            family,
+            target,
+            origin_node_id,
+            bytes,
+            ..
+        } = &self.evidence
+        else {
+            return Ok(Change::unreadable(topic, actor.to_string()));
         };
-        write!(
-            f,
-            "this node refused at {} a change of {change}: {}",
-            shown_time(Some(self.quarantined_at_ms)),
-            self.reason
-        )?;
-        match self.acknowledged {
-            true => write!(f, " (an administrator has seen it)"),
-            false => Ok(()),
+        match decode(bytes) {
+            Ok(event) => Ok(Change::of_event(event)),
+            Err(error) if *family == SyncQuarantineFamily::AdminOperation => Err(error),
+            Err(_) => Ok(Change {
+                subject: subject(target),
+                author: origin_node_id.to_string(),
+                at_ms: None,
+                rights: None,
+            }),
         }
+    }
+
+    fn note(&self, change: &Change) -> String {
+        let (at, reason) = (shown_time(Some(self.quarantined_at_ms)), &self.reason);
+        let Change {
+            subject, author, ..
+        } = change;
+        let made = shown_time(change.at_ms);
+        let mut note = format!(
+            "this node refused at {at} a change of {subject} by {author} at {made}: {reason}"
+        );
+        if self.acknowledged {
+            note.push_str(". An administrator has seen it");
+        }
+        if change.rights.is_some() {
+            note.push_str(". The decision over the realm checks it");
+        }
+        note
     }
 }
 
@@ -235,8 +249,9 @@ impl History {
         Ok(gaps)
     }
 
-    fn notes(self, gaps: Gaps) -> Vec<String> {
-        let mut notes = vec![format!(
+    /// Names every gap for the operator, and hands those of rights to the decision over the realm.
+    fn tell(self, gaps: Gaps, run: &mut Run<'_>) {
+        run.notes.push(format!(
             "the old document sync database stays in the old folder, since every document begins a \
              new history. It holds {} events in {} topics. Received and never applied here: {}. \
              Waiting for an earlier change: {}. Put out of their topic and not sent again: {}. \
@@ -247,16 +262,37 @@ impl History {
             self.waiting.count(),
             self.replaced.count(),
             gaps.unconfirmed.count(),
-        )];
-        for (kind, changes) in [
-            ("never applied here", gaps.unapplied),
-            ("waits for an earlier change", self.waiting),
-            ("put out of its topic and not sent again", self.replaced),
-            ("confirmed by no other node", gaps.unconfirmed),
+        ));
+        let open_before = run.open_changes.len();
+        for (kind, cause, changes) in [
+            ("never applied here", OpenCause::Unapplied, gaps.unapplied),
+            (
+                "waits for an earlier change",
+                OpenCause::Unapplied,
+                self.waiting,
+            ),
+            (
+                "put out of its topic and not sent again",
+                OpenCause::Unsent,
+                self.replaced,
+            ),
+            (
+                "confirmed by no other node",
+                OpenCause::Unsent,
+                gaps.unconfirmed,
+            ),
         ] {
-            notes.extend(changes.lines(kind));
+            run.notes.extend(changes.lines(kind));
+            let open = changes.rights.iter().map(|event| event.open(cause.clone()));
+            run.open_changes.extend(open);
         }
+        let rights = run.open_changes.len() - open_before;
         for (what, count) in [
+            (
+                "changes of rights, groups, users and settings among these, which the decision \
+                 over the realm checks, so nobody has to repeat them",
+                rights as u64,
+            ),
             (
                 "events in topics that only this node holds",
                 gaps.lone_events,
@@ -272,10 +308,9 @@ impl History {
             ),
         ] {
             if count > 0 {
-                notes.push(format!("{what}: {count}"));
+                run.notes.push(format!("{what}: {count}"));
             }
         }
-        notes
     }
 }
 
@@ -341,11 +376,13 @@ impl Topic<'_> {
 }
 
 /// One change of a document or graph.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug)]
 struct Change {
     subject: String,
     author: String,
     at_ms: Option<u64>,
+    /// The change itself, if it is one of rights, groups, users or settings.
+    rights: Option<Box<OldAdminEvent>>,
 }
 
 impl Change {
@@ -356,8 +393,8 @@ impl Change {
         };
         let change = match event.type_id.as_str() {
             DOCUMENT_EVENTS => {
-                let event = decode::<DocumentEvent>(&event.payload).ok();
-                event.map(|event| Self::of_event(&event))
+                let event = decode::<OldDocumentEvent>(&event.payload).ok();
+                event.map(Self::of_event)
             }
             _ => {
                 let event = decode::<CraqleGraphEvent>(&event.payload).ok();
@@ -365,25 +402,30 @@ impl Change {
                     subject: format!("the graph {}", event.graph()),
                     author: author.to_string(),
                     at_ms: None,
+                    rights: None,
                 })
             }
         };
         Some(change.unwrap_or_else(|| Self::unreadable(topic, author.to_string())))
     }
 
-    fn of_event(event: &DocumentEvent) -> Self {
-        let (author, at_ms) = match event {
-            DocumentEvent::Upsert { change, .. } | DocumentEvent::Delete { change, .. } => {
-                (change.current.actor, change.current.updated_at_ms)
+    fn of_event(event: OldDocumentEvent) -> Self {
+        let (target, author, at_ms, rights) = match event {
+            OldDocumentEvent::Upsert { target, change, .. }
+            | OldDocumentEvent::Delete { target, change, .. } => {
+                let revision = change.current;
+                (target, revision.actor, revision.updated_at_ms, None)
             }
-            DocumentEvent::AdminOperation { event, .. } => {
-                (event.origin_node_id, event.event_id.timestamp_ms())
+            OldDocumentEvent::AdminOperation { target, event, .. } => {
+                let at_ms = event.event_id.timestamp_ms();
+                (target, event.origin_node_id, at_ms, Some(event))
             }
         };
         Self {
-            subject: subject(event.target()),
+            subject: subject(&target),
             author: author.to_string(),
             at_ms: Some(at_ms),
+            rights,
         }
     }
 
@@ -392,42 +434,41 @@ impl Change {
             subject: format!("something unreadable in the topic {topic}"),
             author,
             at_ms: None,
+            rights: None,
         }
     }
 }
 
-impl std::fmt::Display for Change {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (subject, author) = (&self.subject, &self.author);
-        write!(f, "{subject} by {author} at {}", shown_time(self.at_ms))
-    }
-}
-
-/// Changes by their document and author, with their number and the time of the last one.
+/// Changes of one kind.
 #[derive(Default)]
-struct Changes(BTreeMap<(String, String), (u64, Option<u64>)>);
+struct Changes {
+    /// Their number and the time of the last one, by document and author.
+    counts: BTreeMap<(String, String), (u64, Option<u64>)>,
+    rights: Vec<OldAdminEvent>,
+}
 
 impl Changes {
     fn count(&self) -> u64 {
-        self.0.values().map(|(count, _)| count).sum()
+        self.counts.values().map(|(count, _)| count).sum()
     }
 
-    fn lines(self, kind: &str) -> impl Iterator<Item = String> {
-        self.0
-            .into_iter()
-            .map(move |((subject, author), (count, last))| {
-                let last = shown_time(last);
-                format!("{kind}: {subject}, changes by {author}: {count}, the last one at {last}")
-            })
+    fn lines(&self, kind: &str) -> impl Iterator<Item = String> {
+        let counts = self.counts.iter();
+        counts.map(move |((subject, author), (count, last))| {
+            let last = shown_time(*last);
+            format!("{kind}: {subject}, changes by {author}: {count}, the last one at {last}")
+        })
     }
 }
 
 impl Extend<Change> for Changes {
     fn extend<T: IntoIterator<Item = Change>>(&mut self, changes: T) {
         for change in changes {
-            let (count, last) = self.0.entry((change.subject, change.author)).or_default();
+            let key = (change.subject, change.author);
+            let (count, last) = self.counts.entry(key).or_default();
             *count += 1;
             *last = change.at_ms.max(*last);
+            self.rights.extend(change.rights.map(|event| *event));
         }
     }
 }
