@@ -187,8 +187,8 @@ pub(crate) fn client_ip(gateway: &Gateway, request: &Request) -> Option<IpAddr> 
         return Some(peer);
     }
     let mut lines = request.headers().get_all("x-forwarded-for").iter();
-    let hops = lines.next_back()?.to_str().unwrap_or_default();
-    let last = hops.rsplit(',').next()?;
+    let hops = (lines.next_back()).and_then(|line| line.to_str().ok());
+    let last = hops.unwrap_or_default().rsplit(',').next()?;
     last.trim().parse().ok().or(Some(peer))
 }
 
@@ -255,6 +255,7 @@ mod tests {
             (vec![b"198.51.100.1", b"203.0.113.9"], visitor),
             (vec![b"198.51.100.1", b"unknown"], own),
             (vec![b"\xff, 203.0.113.9"], own),
+            (vec![], own),
         ] {
             let mut request = Request::new(Body::empty());
             request.extensions_mut().insert(ConnectInfo(proxy));
