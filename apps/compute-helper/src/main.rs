@@ -12,6 +12,9 @@ const MAX_LISTED_FILES: u64 = 100_000;
 /// Mirrors the listing bound the caller reads with, so an oversized listing
 /// fails here instead of being cut short in transit.
 const MAX_LISTING_BYTES: u64 = 16 * 1024 * 1024;
+/// Exit code of a fetch whose output is missing or no regular file. The caller knows it and
+/// then fails the job instead of trying again.
+const MISSING_OUTPUT: i32 = 3;
 
 fn main() {
     if let Err(error) = run() {
@@ -49,8 +52,15 @@ fn fetch_command(arguments: &[std::ffi::OsString]) -> Result<(), String> {
     let path = required_value(arguments, "--path")?;
     let offset = required_number(arguments, "--offset")?;
     let length = required_number(arguments, "--length")?;
-    fetch_range(&workspace, &path, offset, length, io::stdout().lock())
-        .map_err(|error| format!("fetch failed: {error}"))
+    let fetched = fetch_range(&workspace, &path, offset, length, io::stdout().lock());
+    if let Err(error) = &fetched
+        && (error.kind() == io::ErrorKind::NotFound
+            || error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()))
+    {
+        eprintln!("fetch failed: {error}");
+        std::process::exit(MISSING_OUTPUT);
+    }
+    fetched.map_err(|error| format!("fetch failed: {error}"))
 }
 
 fn list_command(arguments: &[std::ffi::OsString]) -> Result<(), String> {
@@ -140,10 +150,12 @@ fn fetch_range(
     mut writer: impl Write,
 ) -> io::Result<()> {
     let relative = safe_absolute(path)?;
-    let root = workspace.canonicalize()?;
+    // `NotFound` is kept for the output: a lost workspace says nothing about it.
+    let root = workspace.canonicalize().map_err(io::Error::other)?;
     let source = root.join(&relative).canonicalize()?;
     if !source.starts_with(&root) || !source.symlink_metadata()?.file_type().is_file() {
-        return Err(io::Error::other("output is not a regular workspace file"));
+        let message = "output is not a regular workspace file";
+        return Err(io::Error::new(io::ErrorKind::NotFound, message));
     }
     let mut file = File::open(source)?;
     writer.write_all(&file.metadata()?.len().to_be_bytes())?;
