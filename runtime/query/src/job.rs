@@ -11,6 +11,7 @@ use aruna_core::query::{FileCompression, FileFormat, QueryError};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::TableProvider;
+use datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
 use datafusion::parquet::arrow::AsyncArrowWriter;
 use datafusion::parquet::arrow::async_writer::ParquetObjectWriter;
 use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -293,7 +294,8 @@ impl Staged<'_> {
                     FileFormat::Xlsx => crate::import::sheets_frame(self.context, sheets)?,
                     format => {
                         let read = (*format, *compression, true);
-                        crate::execute::read_files(self.context, urls, read).await?
+                        let sample = DEFAULT_SCHEMA_INFER_MAX_RECORD;
+                        crate::execute::read_files(self.context, urls, read, sample).await?
                     }
                 };
                 frame.into_view()

@@ -165,7 +165,8 @@ async fn load(context: &SessionContext, upload: Upload<'_>) -> Result<Loaded, Qu
         QueryError::Failed(reason) => refused(format!("the file could not be read: {reason}")),
         error => error,
     };
-    let frame = crate::execute::read_files(context, vec![url], format).await;
+    // The upload is small and in memory, so its types come from every record of it.
+    let frame = crate::execute::read_files(context, vec![url], format, usize::MAX).await;
     let frame = frame.map_err(unreadable)?;
     // A file with a header and no rows yields no batch; its columns stay in the frame's schema.
     let header = frame.schema().inner().clone();
@@ -379,6 +380,17 @@ fn fit(rows: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, QueryError
                 )));
             }
         };
+        // The cast cuts fractions off without an error, so the integers must give the floats back.
+        if let Some(read) = rows.column_by_name(name)
+            && read.data_type().is_floating()
+            && column.data_type().is_integer()
+            && &cast_with_options(&column, read.data_type(), &options).map_err(failed)? != read
+        {
+            return Err(refused(format!(
+                "column {name} holds fractions and cannot be read as {}",
+                field.data_type()
+            )));
+        }
         columns.push(column);
     }
     RecordBatch::try_new(target.clone(), columns).map_err(|error| refused(error.to_string()))
@@ -554,6 +566,66 @@ mod tests {
                 matches!(refused, Err(QueryError::Refused(_))),
                 "{refused:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_late_values() {
+        // The first value of a sparse column may stand far below the rows a query samples.
+        let mut csv = "id,note\n".to_string();
+        let mut json = String::new();
+        for id in 1..=1500 {
+            let late = id > 1200;
+            csv += &format!("{id},{}\n", if late { "late" } else { "" });
+            json += if late {
+                r#"{"id":1,"note":"late"}"#
+            } else {
+                r#"{"id":1}"#
+            };
+            json += "\n";
+        }
+        let mut filled = Vec::new();
+        for (data, format) in [(csv, FileFormat::Csv), (json, FileFormat::JsonLines)] {
+            let task = convert_task(data.as_bytes(), format, None);
+            let output = run(&SessionContext::new(), &task).await.unwrap();
+            let (_, batches, rows) = converted(output);
+            assert_eq!(rows, 1500);
+            let notes = batches.iter().filter_map(|b| b.column_by_name("note"));
+            filled.push(notes.map(|n| n.len() - n.null_count()).sum::<usize>());
+        }
+        assert_eq!(filled, [300, 300]);
+    }
+
+    #[tokio::test]
+    async fn types_whole_upload() {
+        // A type the first rows suggest holds only when every later row agrees.
+        for (late, expected) in [("1.5", "double"), ("n/a", "string")] {
+            let mut data = "id,depth\n".to_string();
+            for id in 1..=1500 {
+                data += &format!("{id},{}\n", if id > 1200 { late } else { "7" });
+            }
+            let task = convert_task(data.as_bytes(), FileFormat::Csv, None);
+            let output = run(&SessionContext::new(), &task).await.unwrap();
+            let (schema, _, rows) = converted(output);
+            assert_eq!(rows, 1500);
+            let schema: iceberg::spec::Schema = serde_json::from_str(&schema).unwrap();
+            let depth = schema.field_by_name("depth").unwrap();
+            assert_eq!(depth.field_type.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_cut_fractions() {
+        // Late fractions make the whole column a float, which an integer column cannot hold.
+        let target = serde_json::json!({ "type": "struct", "schema-id": 0, "fields": [
+            { "id": 1, "name": "id", "required": false, "type": "long" }
+        ]});
+        for (late, fits) in [("2.0", true), ("1.5", false)] {
+            let data = format!("id\n{}{late}\n", "7\n".repeat(1200));
+            let target = Some(target.to_string());
+            let task = convert_task(data.as_bytes(), FileFormat::Csv, target);
+            let output = run(&SessionContext::new(), &task).await;
+            assert_eq!(output.is_ok(), fits, "{late}");
         }
     }
 
