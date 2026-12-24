@@ -1,0 +1,363 @@
+//! Answers who held which role when an author made a change, and who stays as the last
+//! administrator. Replaced versions of roles and assignments are kept for that.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use std::collections::{BTreeSet, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+use super::paths::{
+    event_observes_dot, group_role_path, group_user_path, parse_group_assignment, parse_group_role,
+    parse_realm_assignment, parse_realm_role, realm_role_path, realm_user_path,
+    role_definition_value,
+};
+use super::{AdminAttributeVersion, AdminDocumentState};
+use crate::admin_documents::{
+    AdminDocumentClock, AdminDocumentDot, AdminDocumentEvent, AdminDocumentOperation,
+    AdminDocumentTarget, AdminRoleDefinition,
+};
+use crate::id_mint::named_id;
+use crate::structs::identity::auth::Role;
+use crate::structs::identity::group::GroupAuthorizationDocument;
+use crate::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
+use crate::types::RoleId;
+use crate::user::id::UserId;
+
+/// Replaced versions of a path lie below `replaced/<path>/`, by the id of the event that wrote them.
+const REPLACED_PREFIX: &str = "replaced/";
+
+/// What an author had seen of the document; without a clock, everything the state holds.
+type Known<'a> = Option<&'a AdminDocumentClock>;
+
+impl AdminDocumentState {
+    /// The roles `user` held for an author whose clock was `known`, with the definitions of that
+    /// moment. `stored` gives what this state never recorded.
+    pub fn roles_known(
+        &self,
+        user: UserId,
+        stored: &HashMap<RoleId, Role>,
+        known: &AdminDocumentClock,
+    ) -> Vec<Role> {
+        let mut role_ids = self.recorded_roles();
+        role_ids.extend(stored.keys());
+        let held = role_ids.into_iter().filter_map(|role_id| {
+            let stored = stored.get(&role_id);
+            let holds = self.holds_role(role_id, user, stored, Some(known));
+            let role = holds.then(|| self.definition_known(role_id, stored, Some(known)))??;
+            Some(Role {
+                assigned_users: [user].into(),
+                ..role
+            })
+        });
+        held.collect()
+    }
+
+    /// Whether an author whose clock was `known` had seen somebody hold an administrator role.
+    /// Once that is so it stays so, since the last administrator always stays.
+    pub fn administered(&self, stored: &HashMap<RoleId, Role>, known: &AdminDocumentClock) -> bool {
+        let mut role_ids = self.recorded_roles();
+        role_ids.extend(stored.keys());
+        role_ids.into_iter().any(|role_id| {
+            let users = stored.get(&role_id).into_iter();
+            let users = users.flat_map(|role| role.assigned_users.iter().copied());
+            let paths = self.assignment_paths(role_id).into_iter();
+            self.administrator_role(role_id, Some(known))
+                && (users.chain(paths.map(|(_, user)| user)))
+                    .any(|user| self.holds_role(role_id, user, stored.get(&role_id), Some(known)))
+        })
+    }
+
+    /// Whether `role_id` is an administrator role of this group or realm: the one it began with,
+    /// or one that a definition seen by `known` names so.
+    pub fn administrator_role(&self, role_id: RoleId, known: Known) -> bool {
+        let Some((name, first)) = self.first_administrator() else {
+            return false;
+        };
+        role_id == first
+            || (self.versions(&self.role_path(role_id)).iter()).any(|version| {
+                seen(known, &version.dot)
+                    && version.definition().is_some_and(|role| role.name == name)
+            })
+    }
+
+    /// Whether the event removes an administrator role or changes its definition. Without that
+    /// role nobody could manage the group or realm, so no such event counts.
+    pub(super) fn redefines_administrator(&self, event: &AdminDocumentEvent) -> bool {
+        let (role_id, value) = match &event.op {
+            AdminDocumentOperation::GroupRoleRemoved { role_id } => (*role_id, None),
+            AdminDocumentOperation::GroupRoleCreated { role }
+            | AdminDocumentOperation::RealmRoleCreated { role } => {
+                (role.role_id, Some(role_definition_value(role)))
+            }
+            _ => return false,
+        };
+        let known = Some(&event.observed);
+        if !self.administrator_role(role_id, known) {
+            return false;
+        }
+        match self.initial_definition(role_id, event.actor.realm_id) {
+            Some(initial) => value != Some(role_definition_value(&initial)),
+            None => (self.value_known(&self.role_path(role_id), known))
+                .is_some_and(|current| current != value),
+        }
+    }
+
+    /// Who stays in an administrator role that lost all its users: of the removals no other one
+    /// had seen, the user of the one with the greatest event id. Every node answers the same.
+    pub(super) fn last_administrator(&self, role_id: RoleId, known: Known) -> Option<UserId> {
+        if !self.administrator_role(role_id, known) {
+            return None;
+        }
+        let paths = self.assignment_paths(role_id);
+        let assigned = |path: &str| matches!(self.value_known(path, known), Some(Some(_)));
+        if paths.iter().any(|(path, _)| assigned(path)) {
+            return None;
+        }
+        let removals: Vec<(UserId, Replacement)> = (paths.iter())
+            .flat_map(|(path, user)| {
+                let removals = self.removals(path, known).into_iter();
+                removals.map(|removal| (*user, removal))
+            })
+            .collect();
+        let latest = |dot: &AdminDocumentDot| {
+            !(removals.iter()).any(|(_, other)| other.observed.observes(dot))
+        };
+        (removals.iter())
+            .filter(|(_, removal)| latest(&removal.dot))
+            .max_by_key(|(_, removal)| removal.dot)
+            .map(|(user, _)| *user)
+    }
+
+    /// Keeps the versions of a role or an assignment that `event` replaces at `path`, before it
+    /// does. Events that did not know of each other can replace the same version.
+    pub(super) fn keep_replaced(&mut self, event: &AdminDocumentEvent, path: &str, removal: bool) {
+        if !path.starts_with("group.roles.") && !path.starts_with("realm.roles.") {
+            return;
+        }
+        for mut version in self.versions(path) {
+            let replaced = event_observes_dot(event, &version.dot)
+                && !(version.replaced_by.iter()).any(|other| event_observes_dot(event, &other.dot));
+            if !replaced {
+                continue;
+            }
+            version.replaced_by.push(Replacement {
+                dot: event.dot(),
+                observed: event.observed.clone(),
+                removal,
+            });
+            version
+                .replaced_by
+                .sort_by_key(|replacement| replacement.dot);
+            let key = format!("{REPLACED_PREFIX}{path}/{}", version.dot.event_id);
+            let kept = AdminAttributeVersion {
+                value: serde_json::to_string(&version).ok(),
+                dot: version.dot,
+            };
+            self.user_subject_ids.insert(key, kept);
+        }
+    }
+
+    /// Whether this state recorded anything about `user` in the role.
+    pub(super) fn records_user(&self, role_id: RoleId, user: UserId) -> bool {
+        !self.versions(&self.user_path(role_id, user)).is_empty()
+    }
+
+    fn holds_role(
+        &self,
+        role_id: RoleId,
+        user: UserId,
+        stored: Option<&Role>,
+        known: Known,
+    ) -> bool {
+        if !self.records_user(role_id, user) {
+            return stored.is_some_and(|role| role.assigned_users.contains(&user));
+        }
+        let path = self.user_path(role_id, user);
+        matches!(self.value_known(&path, known), Some(Some(_)))
+            || self.last_administrator(role_id, known) == Some(user)
+    }
+
+    /// The definition of a role as `known` had seen it; a role that was only added takes it from
+    /// the stored document.
+    fn definition_known(
+        &self,
+        role_id: RoleId,
+        stored: Option<&Role>,
+        known: Known,
+    ) -> Option<Role> {
+        let path = self.role_path(role_id);
+        if self.versions(&path).is_empty() {
+            return stored.cloned();
+        }
+        let value = self.value_known(&path, known)??;
+        match serde_json::from_str::<AdminRoleDefinition>(&value) {
+            Ok(role) => Some(Role {
+                role_id,
+                name: role.name,
+                permissions: role.permissions.into_iter().collect(),
+                assigned_users: Default::default(),
+            }),
+            Err(_) => stored.cloned(),
+        }
+    }
+
+    /// The value of `path` as `known` had seen it: `None` when it had seen none, and no value
+    /// after a removal or while versions contradict each other.
+    fn value_known(&self, path: &str, known: Known) -> Option<Option<String>> {
+        let mut values = (self.versions(path).into_iter())
+            .filter(|version| version.counts(known))
+            .map(|version| version.value);
+        let first = values.next()?;
+        Some(first.filter(|first| values.all(|value| value.as_ref() == Some(first))))
+    }
+
+    /// The removals that took this assignment from a user who had it, as `known` had seen them,
+    /// and those that contradict an assignment.
+    fn removals(&self, path: &str, known: Known) -> Vec<Replacement> {
+        let versions = self.versions(path);
+        let assigned = |version: &&RightsVersion| version.value.is_some();
+        let contradicted = (versions.iter().filter(assigned)).any(|version| version.counts(known));
+        let beside = (versions.iter())
+            .filter(|version| contradicted && !assigned(version) && version.counts(known))
+            .map(|version| Replacement {
+                dot: version.dot,
+                observed: AdminDocumentClock::default(),
+                removal: true,
+            });
+        let taken = (versions.iter().filter(assigned))
+            .filter(|version| seen(known, &version.dot))
+            .flat_map(|version| &version.replaced_by)
+            .filter(|replacement| replacement.removal && seen(known, &replacement.dot))
+            .cloned();
+        taken.chain(beside).collect()
+    }
+
+    /// Every version of `path` this state holds, live ones without a replacement.
+    fn versions(&self, path: &str) -> Vec<RightsVersion> {
+        let live = |value: &Option<String>, dot: &AdminDocumentDot| RightsVersion {
+            value: value.clone(),
+            dot: *dot,
+            replaced_by: Vec::new(),
+        };
+        let mut versions = Vec::new();
+        if let Some(current) = self.user_subject_ids.get(path) {
+            versions.push(live(&current.value, &current.dot));
+            let equal = self.equivalent_value_dots.get(path).into_iter().flatten();
+            versions.extend(equal.map(|dot| live(&current.value, dot)));
+        }
+        let conflict = self.conflicts.get(path).into_iter();
+        let conflicting = conflict.flat_map(|conflict| &conflict.values);
+        versions.extend(conflicting.map(|value| live(&value.value, &value.dot)));
+        let prefix = format!("{REPLACED_PREFIX}{path}/");
+        let replaced = (self.user_subject_ids.range(prefix.clone()..))
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .filter_map(|(_, kept)| serde_json::from_str(kept.value.as_deref()?).ok());
+        versions.extend(replaced);
+        versions
+    }
+
+    /// Every role this state recorded, also removed and contradicted ones.
+    fn recorded_roles(&self) -> BTreeSet<RoleId> {
+        let paths = self.user_subject_ids.keys().chain(self.conflicts.keys());
+        paths
+            .filter_map(|path| parse_group_role(path).or_else(|| parse_realm_role(path)))
+            .collect()
+    }
+
+    /// Every user this state recorded in the role, also removed ones, with the path.
+    fn assignment_paths(&self, role_id: RoleId) -> Vec<(String, UserId)> {
+        let prefix = format!("{}.assigned_users.", self.role_path(role_id));
+        let below = |path: &&String| path.starts_with(&prefix);
+        let live = self.user_subject_ids.range(prefix.clone()..);
+        let conflicts = self.conflicts.range(prefix.clone()..);
+        let paths = (live.map(|(path, _)| path).take_while(below))
+            .chain(conflicts.map(|(path, _)| path).take_while(below));
+        paths
+            .filter_map(|path| {
+                let assignment = parse_group_assignment(path);
+                let (_, user) = assignment.or_else(|| parse_realm_assignment(path))?;
+                Some((path.clone(), user))
+            })
+            .collect()
+    }
+
+    /// The name and the id of the administrator role this group or realm begins with.
+    fn first_administrator(&self) -> Option<(&'static str, RoleId)> {
+        match &self.target {
+            AdminDocumentTarget::Group { group_id } => {
+                Some(("admin", named_id(&group_id.to_bytes(), "admin")))
+            }
+            AdminDocumentTarget::Realm { realm_id } => {
+                Some(("realm_admin", named_id(realm_id.as_bytes(), "realm_admin")))
+            }
+            _ => None,
+        }
+    }
+
+    /// The definition `role_id` begins with, when it is the first administrator role.
+    fn initial_definition(
+        &self,
+        role_id: RoleId,
+        realm_id: RealmId,
+    ) -> Option<AdminRoleDefinition> {
+        let roles = match &self.target {
+            AdminDocumentTarget::Group { group_id } => {
+                let owner = UserId::nil(realm_id);
+                GroupAuthorizationDocument::default_group_doc(owner, realm_id, *group_id).roles
+            }
+            AdminDocumentTarget::Realm { realm_id } => {
+                RealmAuthorizationDocument::default_realm_doc(*realm_id).roles
+            }
+            _ => return None,
+        };
+        let (_, first) = self.first_administrator()?;
+        let role = roles.get(&role_id).filter(|_| role_id == first)?;
+        Some(AdminRoleDefinition::from(role))
+    }
+
+    fn role_path(&self, role_id: RoleId) -> String {
+        match &self.target {
+            AdminDocumentTarget::Realm { .. } => realm_role_path(&role_id),
+            _ => group_role_path(&role_id),
+        }
+    }
+
+    fn user_path(&self, role_id: RoleId, user: UserId) -> String {
+        match &self.target {
+            AdminDocumentTarget::Realm { .. } => realm_user_path(&role_id, &user),
+            _ => group_user_path(&role_id, &user),
+        }
+    }
+}
+
+/// One version of a role or an assignment. The events that replaced it did not know of each other.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RightsVersion {
+    value: Option<String>,
+    dot: AdminDocumentDot,
+    replaced_by: Vec<Replacement>,
+}
+
+impl RightsVersion {
+    /// Whether `known` had seen this version and none of the events that replaced it.
+    fn counts(&self, known: Known) -> bool {
+        seen(known, &self.dot) && !(self.replaced_by.iter()).any(|other| seen(known, &other.dot))
+    }
+
+    fn definition(&self) -> Option<AdminRoleDefinition> {
+        serde_json::from_str(self.value.as_deref()?).ok()
+    }
+}
+
+/// An event that replaced a version, with what its author had seen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Replacement {
+    dot: AdminDocumentDot,
+    observed: AdminDocumentClock,
+    removal: bool,
+}
+
+fn seen(known: Known, dot: &AdminDocumentDot) -> bool {
+    known.is_none_or(|clock| clock.observes(dot))
+}
