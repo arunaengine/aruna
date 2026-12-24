@@ -13,6 +13,7 @@ use aruna_core::id::NodeId;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
+use std::collections::BTreeSet;
 use thiserror::Error;
 use ulid::Ulid;
 
@@ -106,6 +107,8 @@ pub struct OfferDirectoryResult {
     /// Every file the walk saw, with the version that now names it. A synced
     /// folder reconciles against exactly these observations.
     pub observed: Vec<ObservedFile>,
+    /// Paths below the root whose drive is away, so files missing there are not deleted.
+    pub away: BTreeSet<String>,
 }
 
 /// One file as the sweep observed it.
