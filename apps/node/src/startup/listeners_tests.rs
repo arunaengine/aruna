@@ -336,6 +336,89 @@ async fn https_failure_releases() {
     drop(occupied);
 }
 
+// The operator's `[egress] deny` list also holds for the provider address a user registers.
+#[tokio::test]
+async fn assistant_obeys_deny() {
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::realm::RealmConfigDocument;
+    use aruna_ops_identity::auth::create_token::{CreateTokenConfig, mint_token};
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().to_str().expect("utf8 path");
+    let backends = format!("{root}/backends.toml");
+    let file = format!(
+        "[backend.main]\ntype = \"filesystem\"\nroot = \"{root}/blobs\"\n\
+         multipart_bucket = \"parts\"\ndefault = true\n[egress]\ndeny = [\"9.9.9.0/24\"]\n"
+    );
+    std::fs::write(&backends, file).expect("backends file");
+    let rest = free_port();
+    let map = [
+        ("DATABASE_DIR", format!("{root}/store")),
+        ("BLOB_BACKENDS_PATH", backends),
+        ("SOCKET_ADDRESS", rest.to_string()),
+        ("S3_HOST", "127.0.0.1".to_string()),
+        ("S3_ADDRESS", free_port().to_string()),
+        ("P2P_SOCKET_ADDRESS", "127.0.0.1:0".to_string()),
+        ("PORTAL_MODE", "disabled".to_string()),
+        ("ARUNA_FJALL_PERSIST_MODE", "buffer".to_string()),
+    ]
+    .map(|(key, value)| (key.to_string(), value));
+    let map = std::collections::BTreeMap::from(map);
+    let settings = aruna_config::settings::read_settings_from(&map).expect("settings parse");
+    let settings = crate::startup::resources::resolve_settings(settings).await;
+    let (config, storage) = settings.expect("settings resolve");
+    let realm_id = config.realm_id;
+    let user_id = aruna_core::user::id::UserId::local(ulid::Ulid::from_bytes([5; 16]), realm_id);
+    let actor = Actor {
+        node_id: config.node_id,
+        user_id,
+        realm_id,
+    };
+    let realm = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    let write = aruna_core::effects::StorageEffect::Write {
+        key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
+        key: realm_id.as_bytes().to_vec().into(),
+        value: realm.to_bytes(&actor).expect("realm config").into(),
+        txn_id: None,
+    };
+    storage.send_storage_effect(write).await;
+    let token = CreateTokenConfig {
+        time: aruna_clock::unix_timestamp_secs(),
+        expiry: None,
+        user_id,
+        realm_id,
+        node_capabilities: config.node_capabilities.clone(),
+        session: None,
+        restrictions: None,
+    };
+    let token = mint_token(&token, ulid::Ulid::from_bytes([6; 16])).expect("token");
+    let shutdown = aruna_scheduler::shutdown::Shutdown::new();
+    let bindings = bind(
+        &config,
+        &VfsSettings::default(),
+        (None, None),
+        std::sync::Arc::new(aruna_runner::driver::DriverContext::storage_only(storage)),
+        aruna_runner::jobs::runtime::JobsRuntime::new_paused(),
+        std::sync::Arc::new(aruna_core::metrics::NodeMetrics::new()),
+        &shutdown,
+    )
+    .await
+    .expect("the listeners bind");
+
+    let url = format!("http://{rest}/api/v1/system/assistant/providers");
+    let mut statuses = Vec::new();
+    for host in ["8.8.8.8", "9.9.9.9"] {
+        let provider = serde_json::json!({
+            "kind": "openai_compatible", "label": "own", "base_url": format!("https://{host}")
+        });
+        let request = reqwest::Client::new().post(&url).bearer_auth(&token);
+        let answer = request.json(&provider).send().await.expect("an answer");
+        statuses.push(answer.status().as_u16());
+    }
+    shutdown.trigger();
+    let _ = bindings.rest_handle.await;
+    assert_eq!(statuses, [201, 400], "only the denied address is refused");
+}
+
 #[tokio::test]
 async fn absent_session_unbound() {
     let started = bind_session_s3(

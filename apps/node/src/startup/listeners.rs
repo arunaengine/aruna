@@ -12,6 +12,7 @@ use aruna_api::s3::server::{S3Server, S3ServerHandle, S3Settings};
 use aruna_api::server::state::ServerState;
 use aruna_api::server::{Server, ServerConfig};
 use aruna_core::device_wipe::DeviceWipe;
+use aruna_core::egress::EgressPolicy;
 use aruna_core::listener::{HostRoute, S3ServerTimeouts};
 use aruna_core::metrics::NodeMetrics;
 use aruna_core::structs::identity::auth::NodeCapabilities;
@@ -396,6 +397,9 @@ impl StartedListeners {
             shared_limits.clone(),
         ))
         .with_extra_roots(config.extra_roots.clone())
+        .with_egress_policy(
+            EgressPolicy::strict().with_deny(config.blob_backends.extra_deny.clone()),
+        )
         .with_shutdown_token(shutdown.token());
         if let Some(wipe) = device_wipe.clone() {
             state = state.with_device_wipe(wipe);
