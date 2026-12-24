@@ -29,6 +29,7 @@ use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::group_delete::{GroupDeletePhase, GroupDeleteRecord};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::structs::identity::user::User;
 use aruna_core::structs::synced_folder::SyncRefusal;
 use aruna_core::types::{Key, KeySpace, Value};
 use aruna_core::user::id::UserId;
@@ -395,6 +396,11 @@ impl FetchDocumentsOperation {
         // The documents are those of the owner the fetched configuration names.
         let kind = node_kind(&accepted.config, plan.node_id);
         plan.owner = kind.and_then(|kind| kind.owner()).unwrap_or(plan.owner);
+        // A merge between a realm node's two reads leaves the old owner's profile in the answer.
+        let profile = accepted.documents.owner.as_deref().map(User::from_bytes);
+        if matches!(profile, Some(Ok(user)) if user.user_id != plan.owner) {
+            return self.finish(false, refused);
+        }
         self.step = FetchStep::Install;
         let install = InstallDocumentsOperation::new(plan, accepted, 0);
         Ok(Next::Call(IoCall::child(install)))
