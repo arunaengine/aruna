@@ -989,6 +989,21 @@ fn later_event_replans() {
     assert_eq!(refused, Err(IoError::Conflict.into()));
 }
 
+// The time of a change is that of its event, so that the changes of two holders are in the same
+// order by time and by event. It never falls below the time of the change before.
+#[test]
+fn time_follows_event() {
+    let mut record = record(&actor());
+    for (before_ms, expected_ms) in [(1, fixed_ms()), (fixed_ms() + 1_000, fixed_ms() + 1_000)] {
+        record.updated_at_ms = before_ms;
+        let mut commit = commit(&record, upsert());
+        commit.stamp(fixed_ms() + 500);
+        let rows = written(commit_rows(&mut commit, &record, None));
+        let event = update_event(&rows, is_data_upsert);
+        assert_eq!(event.record.updated_at_ms, expected_ms);
+    }
+}
+
 fn fixed_ms() -> u64 {
     1_700_000_000_000
 }
