@@ -96,6 +96,8 @@ pub struct PublishUsageOperation {
     observed: Vec<(Key, Value)>,
     scope: UsageScope,
     published: PublishedUsage,
+    /// How many of the published documents were handed to replication, in order.
+    handed: usize,
     step: PublishStep,
     now_ms: u64,
     ids: IdMint,
@@ -109,6 +111,7 @@ enum PublishStep {
     Read,
     Write,
     Replicate,
+    Skip,
     Summary,
     Clear,
     /// The retry signal runs; the run then fails with this error.
@@ -188,10 +191,15 @@ impl Operation for PublishUsageOperation {
             }
             PublishStep::Replicate => match result.child::<(), ReplicateDocumentsError>()? {
                 Ok(()) => self.after_replication(),
+                Err(ReplicateDocumentsError::Refused { left, error }) => self.skip(left, error),
                 Err(error) => {
                     self.retry(format!("node usage snapshot replication failed: {error}"))
                 }
             },
+            PublishStep::Skip => {
+                result.child::<(), IoError>()??;
+                self.replicate()
+            }
             PublishStep::Summary => match result.child::<Vec<RealmUsage>, RealmUsageError>()? {
                 Ok(_) => self.clear(),
                 Err(error) => self.retry(error.to_string()),
@@ -234,6 +242,7 @@ impl PublishUsageOperation {
             observed: Vec::new(),
             scope: UsageScope::default(),
             published: PublishedUsage::default(),
+            handed: 0,
             step: PublishStep::Markers,
             now_ms: 0,
             ids: IdMint::default(),
@@ -263,18 +272,35 @@ impl PublishUsageOperation {
     }
 
     fn replicate(&mut self) -> PublishTurn {
+        let mut documents = self.published.targets(self.realm_id, self.node_id);
         self.step = PublishStep::Replicate;
         let replicate = ReplicateDocumentsOperation::new(ReplicateDocumentsConfig {
             realm_id: self.realm_id,
             local_node_id: self.node_id,
             excluded_peers: Vec::new(),
-            documents: self.published.targets(self.realm_id, self.node_id),
+            documents: documents.split_off(self.handed),
             // Steady-state publishers must not mint the shared node-usage
             // genesis; bootstrap/placement-origin paths do that authoritatively.
             allow_genesis: false,
         })
         .strict();
         Ok(Next::Call(IoCall::child(replicate)))
+    }
+
+    /// Marks the refused document for a later run and goes on with the `left` ones behind it, so
+    /// one bucket without a place neither holds up the others nor sends them again.
+    fn skip(&mut self, left: usize, error: String) -> PublishTurn {
+        let targets = self.published.targets(self.realm_id, self.node_id);
+        self.handed = targets.len() - left;
+        let Some(DocumentTarget::NodeUsage { group_id, .. }) = targets.get(self.handed - 1) else {
+            return self.retry(error);
+        };
+        warn!(?group_id, %error, "A usage snapshot was not announced and waits for another try");
+        let key = group_id.map_or(DIRTY_GLOBAL_KEY.to_vec(), dirty_group_key);
+        let generation = Value::from(self.retry_generation.to_bytes().to_vec());
+        let marker = vec![(NODE_STATS_KEYSPACE, Key::from(key), generation)];
+        self.step = PublishStep::Skip;
+        Ok(Next::Call(IoCall::child(RetrySignalOperation::new(marker))))
     }
 
     fn after_replication(&mut self) -> PublishTurn {

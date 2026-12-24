@@ -9,19 +9,24 @@ use crate::s3::summary_refresh::RefreshUsageOperation;
 use crate::s3::usage_rebuild::{RebuildStatsError, RebuildStatsOperation, RebuildStatsState};
 use crate::usage_publish::{ClearMarkersOperation, PublishUsageOperation, PublishedUsage};
 use aruna_core::calls::ChildOutcome;
+use aruna_core::document::DocumentOutboxRecord;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::keyspaces::{
-    BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, S3_BUCKET_KEYSPACE,
-    UPLOAD_KEYSPACE,
+    BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    S3_BUCKET_KEYSPACE, SYNC_OUTBOX_KEYSPACE, UPLOAD_KEYSPACE,
 };
 use aruna_core::operation_check::sample_events;
+use aruna_core::placement::plan_target_placement;
 use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::execution::source_connector::SourceConnectorKind;
 use aruna_core::structs::execution::staging::{
     PortableSourceDescriptor, StagingStrategy, VersionSourceBinding,
 };
 use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::realm::RealmNodeKind;
+use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::structs::placement::transition::PlacementActivation;
 use aruna_core::structs::storage::blob::{
     BackendRef, BlobHeadKey, BucketInfo, CurrentVersionPointer,
 };
@@ -38,7 +43,8 @@ use aruna_core::structs::storage::usage::{
 };
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::memory_context;
+use aruna_runner::testing::{memory_context, scan_prefix};
+use aruna_storage::storage::memory::MemoryStorage;
 use std::time::SystemTime;
 use ulid::Ulid;
 
@@ -1653,32 +1659,72 @@ async fn failure_preserves_markers() {
     );
 }
 
-// A snapshot without a place to go to is not announced, so its marker keeps asking for it.
+// A group whose bucket has no place neither holds up the others nor sends them out again, and it
+// goes out itself as soon as the bucket has one.
 #[tokio::test]
-async fn unplaced_keeps_marker() {
-    let ctx = memory_context();
-    let (node_id, realm_id, group_id) = (node(1), RealmId([9; 32]), Ulid::from_bytes([5; 16]));
-    write_counters(&ctx, usage_group_key(group_id), logical(7)).await;
-    write_node_stat(&ctx, dirty_group_key(group_id), vec![1]).await;
+async fn refused_group_waits() {
+    let ctx = DriverContext::storage_and_tasks(MemoryStorage::open());
+    let (node_id, realm_id) = (node(1), RealmId([9; 32]));
+    let target = |group_id| DocumentTarget::NodeUsage {
+        realm_id,
+        node_id,
+        group_id: Some(group_id),
+    };
     let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
     config.seed_default_placement();
-    // A candidate map that no bucket uses yet.
+    config.ensure_node(node_id, RealmNodeKind::Server);
+    // Three groups in the order of their ids, each in a bucket of its own.
+    let mut groups: Vec<(Ulid, PlacementRef)> = Vec::new();
+    for group_id in (1..=u8::MAX).map(|seed| Ulid::from_bytes([seed; 16])) {
+        let plan = plan_target_placement(&config, &target(group_id), Default::default());
+        let placement = plan.unwrap().unwrap().placement;
+        if groups.len() < 3 && groups.iter().all(|(_, used)| *used != placement) {
+            groups.push((group_id, placement));
+            write_counters(&ctx, usage_group_key(group_id), logical(7)).await;
+            write_node_stat(&ctx, dirty_group_key(group_id), vec![1]).await;
+        }
+    }
     config.candidate_maps.push(config.freeze_map(1));
-    let actor = Actor {
-        node_id,
-        user_id: UserId::nil(realm_id),
-        realm_id,
-    };
-    let (key, row) = (
-        realm_id.as_bytes().to_vec(),
-        config.to_bytes(&actor).unwrap(),
-    );
-    write_stat(&ctx, aruna_core::keyspaces::REALM_CONFIG_KEYSPACE, key, row).await;
+    let [first, refused, last] = [0, 1, 2].map(|index| groups[index].0);
 
-    let published = publish_usage_snapshots(&ctx, node_id, realm_id, false).await;
-    assert!(published.is_err(), "announced nothing: {published:?}");
-    let marker = read_node_stat(&ctx, dirty_group_key(group_id)).await;
-    assert_eq!(marker, Some(vec![1]));
+    for (placed, published, announced) in [
+        (vec![0, 2], vec![first, refused, last], vec![first, last]),
+        (vec![], vec![refused], vec![first, last]),
+        (vec![1], vec![refused], vec![first, refused, last]),
+    ] {
+        for index in placed {
+            config.placement_activations.push(PlacementActivation {
+                strategy_id: groups[index].1.strategy_id,
+                shard: groups[index].1.shard,
+                activation_epoch: 1,
+                candidate_map_epoch: 1,
+                transition_id: None,
+            });
+        }
+        let actor = Actor {
+            node_id,
+            user_id: UserId::nil(realm_id),
+            realm_id,
+        };
+        let key = realm_id.as_bytes().to_vec();
+        let row = config.to_bytes(&actor).unwrap();
+        write_stat(&ctx, REALM_CONFIG_KEYSPACE, key, row).await;
+
+        let run = publish_usage_snapshots(&ctx, node_id, realm_id, false).await;
+        assert_eq!(run.unwrap().groups, published);
+        let rows = scan_prefix(&ctx.storage_handle, SYNC_OUTBOX_KEYSPACE, b"").await;
+        let targets = (rows.iter()).map(|(_, row)| {
+            let record: DocumentOutboxRecord = postcard::from_bytes(row).unwrap();
+            record.target
+        });
+        let targets: HashSet<_> = targets.collect();
+        assert_eq!(targets, announced.iter().copied().map(target).collect());
+        assert_eq!(rows.len(), announced.len());
+        for (group_id, _) in &groups {
+            let marker = read_node_stat(&ctx, dirty_group_key(*group_id)).await;
+            assert_eq!(marker.is_some(), !announced.contains(group_id));
+        }
+    }
 }
 
 #[tokio::test]
