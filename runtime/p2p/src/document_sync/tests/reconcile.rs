@@ -795,7 +795,7 @@ async fn malformed_targets_rejected() {
         )
         .await
         .expect("storage succeeds"),
-        AdminEventValidation::Rejected(_)
+        AdminEventValidation::Invalid(_)
     ));
 
     let malformed = test_admin_event(
@@ -898,11 +898,12 @@ async fn rejection_advances_cursor() {
             entry: placement_entry(node(91)),
         },
     );
-    let mut reducer_invalid_event = test_admin_event(
+    // Numbers count per document, so the event of the other realm takes none here.
+    let reducer_invalid_event = test_admin_event(
         Ulid::from_parts(1_633, 1),
         AdminDocumentTarget::RealmConfig { realm_id },
         &local_actor,
-        2,
+        1,
         AdminDocumentOperation::PlacementStrategyUpserted {
             strategy: PlacementStrategy {
                 strategy_id: Ulid::from_parts(1_633, 2),
@@ -914,19 +915,16 @@ async fn rejection_advances_cursor() {
             },
         },
     );
-    reducer_invalid_event
-        .observed
-        .advance(local_actor.node_id, 1);
     let mut valid_event = test_admin_event(
         Ulid::from_parts(1_634, 1),
         AdminDocumentTarget::RealmConfig { realm_id },
         &local_actor,
-        3,
+        2,
         AdminDocumentOperation::NodePlacementSet {
             entry: placement_entry(local_actor.node_id),
         },
     );
-    valid_event.observed.advance(local_actor.node_id, 2);
+    valid_event.observed.advance(local_actor.node_id, 1);
     // Non-placement admin operations use the same publisher binding and must
     // not retain the old generic bypass.
     let unrelated_event = test_admin_event(
