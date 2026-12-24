@@ -328,7 +328,11 @@ impl ForwardUploadOperation {
 
     /// Spends one attempt and backs off, parking the row once the attempts are spent.
     fn retry(&mut self, reason: String) -> Forwarding {
-        let attempts = self.upload.attempts().saturating_add(1);
+        // Without an answer of the realm the file is not at fault: it waits longer each time, but
+        // is never parked.
+        let unanswered = self.walk.as_ref().is_some_and(PullWalk::unanswered);
+        let limit = MAX_UPLOAD_ATTEMPTS - u32::from(unanswered);
+        let attempts = self.upload.attempts().saturating_add(1).min(limit);
         let next = match exhausted(attempts, MAX_UPLOAD_ATTEMPTS) {
             true => UploadState::Failed {
                 reason,
@@ -700,28 +704,30 @@ fn settled_base(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
+    use aruna_core::metadata::protocol::MetadataTransportMessage;
     use aruna_core::structs::synced_folder::{FolderMode, RemoteBinding};
     use aruna_core::user::id::UserId;
     use ulid::Ulid;
 
     use super::{
         Effect, EntryState, ForwardOutcome, ForwardUploadOperation, IoCall, IoResult, Next,
-        Operation, SettleUploadOperation, StoreUploadOperation, SyncPullAck, SyncUpload,
-        SyncedBytes, UploadState, base_entry, drain_sync_outbox, folder_scope,
+        Operation, SettleUploadOperation, StoreUploadOperation, SyncPullAck, SyncRefusal,
+        SyncUpload, SyncedBytes, UploadState, base_entry, drain_sync_outbox, folder_scope,
     };
     use crate::device::publish_queue::DrainOutcome;
     use crate::device::sync::remove::RemoveEntryOperation;
     use crate::device::sync::repository::requeued;
     use crate::device::sync::repository::{base_key, upload_entry};
     use crate::tests::device::{context, read_value, store_folder, write_rows};
+    use crate::tests::loopback::{Later, OnePeer, own_net};
     use aruna_core::events::{Event, LocalFileEvent};
     use aruna_core::keyspaces::{SYNC_BASE_KEYSPACE, SYNC_UPLOAD_KEYSPACE};
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::synced_folder::{
         ActionKind, ActionOutcome, ActionScope, FolderState, Observed, RemoteHead, SyncAction,
-        SyncActionRecord, SyncBase, SyncedFolder, WriteGuard, decide,
+        SyncActionRecord, SyncBase, SyncPullStatus, SyncedFolder, WriteGuard, decide,
     };
     use aruna_runner::driver::{DriverContext, drive};
 
@@ -938,6 +944,45 @@ mod tests {
             );
             let attempts = stored(&context, entry).await.attempts();
             assert_eq!(attempts, entry.attempts() + 1);
+        }
+    }
+
+    // Ten tries without an answer leave the upload waiting, and it goes out by itself once the realm
+    // is back. An upload the realm keeps refusing is parked for the owner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_upload_returns() {
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let answer = |status| Some(MetadataTransportMessage::ForwardedSyncPull { status });
+        let refusal = answer(SyncPullStatus::Refused(SyncRefusal::Unavailable));
+        for (failure, parks) in [(None, false), (refusal, true)] {
+            let net = own_net([1; 32], RealmId::from_bytes([1; 32])).await;
+            let peer = Arc::new(OnePeer(Mutex::new(failure)));
+            net.set_inbound_handler(peer.clone());
+            let (_tempdir, context) = context().await;
+            let context = Arc::new(DriverContext {
+                net_handle: Some(net),
+                ..context
+            });
+            let folder = folder(Ulid::generate());
+            store_folder(&context, &folder).await.unwrap();
+            let entry = upload(folder.folder_id);
+            store(&context, &entry).await;
+            for day in 1..=10 {
+                let drain = drain_sync_outbox(context.node_and_realm());
+                drive(Later(drain, day * DAY_MS), &context).await.unwrap();
+            }
+            let state = stored(&context, &entry).await.state;
+            assert_eq!(matches!(state, UploadState::Failed { .. }), parks);
+
+            *peer.0.lock().unwrap() = answer(SyncPullStatus::Done(SyncPullAck {
+                version_id: Ulid::generate(),
+                already_applied: false,
+            }));
+            let drain = drain_sync_outbox(context.node_and_realm());
+            drive(Later(drain, 11 * DAY_MS), &context).await.unwrap();
+            let key = base_key(entry.folder_id, &entry.relative);
+            let row = read_value(&context, SYNC_UPLOAD_KEYSPACE, key, None).await;
+            assert_eq!(row.is_some(), parks, "a published upload leaves the queue");
         }
     }
 

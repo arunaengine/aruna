@@ -995,6 +995,17 @@ pub enum PeerRequestError {
     TimedOut,
 }
 
+impl PeerRequestError {
+    /// Whether the peer gave no answer, as without a connection. A frame this node cannot send is
+    /// the fault of the request itself.
+    pub fn is_unreachable(&self) -> bool {
+        !matches!(
+            self,
+            Self::NotSent(crate::metadata::MetadataError::InvalidInput(_))
+        )
+    }
+}
+
 /// Reply to a [`crate::effects::NetEffect::PolicySign`]. The adapter signs only
 /// a claim naming this node, so no operation can mint foreign provenance.
 #[derive(Debug, PartialEq)]
