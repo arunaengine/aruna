@@ -20,7 +20,8 @@ use aruna_core::structs::storage::backend_import::{
     BackendImport, ImportedObject, claim_key, names_version, object_key, version_key,
 };
 use aruna_core::structs::storage::blob::{
-    ArchiveKey, BackendLocation, BackendRef, BlobLocationKey, BlobVersion, HashIndex, VersionKey,
+    ArchiveKey, BackendLocation, BackendRef, BlobLocationKey, BlobVersion, HashIndex,
+    ResolvedBackend, VersionKey,
 };
 use aruna_core::structs::storage::cleanup::ReclaimCandidateKey;
 use aruna_core::structs::storage::overflow::count_key;
@@ -55,6 +56,8 @@ pub struct ReleaseFile {
     pub version: String,
     /// Whether this node has blob storage to delete the file with.
     pub has_blob: bool,
+    /// Whether a purge planned the release.
+    pub purged: bool,
 }
 
 impl ReleaseFile {
@@ -448,7 +451,7 @@ impl Operation for ForgetDeletedOperation {
                 let named = matches!(row, Some(Ok(row)) if row.version_id == version_id);
                 match observed.filter(|_| named && !shared) {
                     Some(observed) => {
-                        let drop = DropRowOperation::new(&self.file, observed.to_vec(), counted);
+                        let drop = SettleRowOperation::new(&self.file, observed.to_vec(), counted);
                         self.step = ForgetStep::Dropped;
                         Ok(Next::Call(IoCall::child(drop)))
                     }
@@ -685,7 +688,7 @@ impl ReleaseClaimedOperation {
     fn drop_row(&mut self) -> Turn<Released> {
         match self.observed.take().filter(|_| !self.shared) {
             Some(observed) => {
-                let drop = DropRowOperation::new(&self.file, observed.to_vec(), self.counted);
+                let drop = SettleRowOperation::new(&self.file, observed.to_vec(), self.counted);
                 self.call(ClaimedStep::Dropped, IoCall::child(drop))
             }
             None => self.clear_claim(),
@@ -970,6 +973,57 @@ impl PinnedOperation {
             }
             None => Ok(Next::Done(Some(self.shared))),
         }
+    }
+}
+
+/// Drops the row of a deleted file. A purged one keeps it unless the provider shows its path
+/// empty: an import would take another backend version left there for a new file.
+#[derive(Debug, PartialEq)]
+struct SettleRowOperation {
+    stat: Option<BlobEffect>,
+    drop: Option<DropRowOperation>,
+}
+
+impl Operation for SettleRowOperation {
+    type Output = bool;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<bool> {
+        match self.stat.take() {
+            Some(stat) => Ok(Next::Call(Effect::blob(stat).into())),
+            None => self.drop_row(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<bool> {
+        if self.drop.is_none() {
+            return Ok(Next::Done(result.child::<bool, MigrationError>()??));
+        }
+        match result.event()?.into_blob() {
+            Ok(BlobEvent::ExternalStat { location: None, .. }) => self.drop_row(),
+            _ => Ok(Next::Done(true)),
+        }
+    }
+}
+
+impl SettleRowOperation {
+    fn new(file: &ReleaseFile, observed: Vec<u8>, counted: bool) -> Self {
+        // Without backend versions the delete leaves nothing at the path.
+        let looks = file.purged && !file.version.is_empty();
+        Self {
+            stat: looks.then(|| BlobEffect::StatExternal {
+                resolved: ResolvedBackend::new(file.location.backend.clone(), None),
+                path: file.location.backend_path.clone(),
+                created_by: file.location.created_by,
+            }),
+            drop: Some(DropRowOperation::new(file, observed, counted)),
+        }
+    }
+
+    fn drop_row(&mut self) -> Turn<bool> {
+        let drop = self.drop.take();
+        let drop = drop.ok_or_else(|| MigrationError::Failed("no row to drop".to_string()))?;
+        Ok(Next::Call(IoCall::child(drop)))
     }
 }
 

@@ -30,6 +30,7 @@ async fn release_renamed(
         version_id,
         version,
         has_blob: context.blob_handle.is_some(),
+        purged: false,
     };
     drive(ReleaseRenamedOperation::new(file), context)
         .await
@@ -90,6 +91,7 @@ fn file() -> ReleaseFile {
         version_id: VERSION,
         version: "v1".to_string(),
         has_blob: true,
+        purged: false,
     }
 }
 
@@ -130,6 +132,7 @@ fn unnamed_unversioned_stays() {
         version_id: Ulid::from_parts(9, 9),
         version: String::new(),
         has_blob: true,
+        purged: false,
     };
     let mut release = ReleaseRenamedOperation::new(file);
     assert_eq!(release.first(), Ok(Next::Done(true)));
@@ -149,6 +152,43 @@ fn changed_row_kept() {
     drop.first().unwrap();
     let answer = IoResult::Values(vec![Some(Value::from(vec![3]))]);
     assert_eq!(drop.next(answer), Ok(Next::Done(true)));
+}
+
+#[test]
+fn purged_row_kept() {
+    // An import would take another backend version left at the path of a purged file for a new
+    // file, so the row goes only once the provider shows the path empty.
+    let purged = ReleaseFile {
+        purged: true,
+        ..file()
+    };
+    let stat = |location: Option<BackendLocation>| BlobEvent::ExternalStat {
+        version: location.is_some().then(|| "v0".to_string()),
+        etag: None,
+        location,
+    };
+    let failed = BlobEvent::Error(BlobError::ReadError("timed out".to_string()));
+    for (event, dropped) in [
+        (stat(Some(old())), false),
+        (failed, false),
+        (stat(None), true),
+    ] {
+        let mut settle = SettleRowOperation::new(&purged, vec![2], true);
+        let look = Effect::blob(BlobEffect::StatExternal {
+            resolved: ResolvedBackend::new(old().backend, None),
+            path: old().backend_path,
+            created_by: old().created_by,
+        });
+        assert_eq!(settle.first(), Ok(Next::Call(look.into())));
+        let turn = settle.next(IoResult::Event(Box::new(Event::blob(event))));
+        match dropped {
+            true => assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_))))),
+            false => assert_eq!(turn, Ok(Next::Done(true))),
+        }
+    }
+    // The row of a renamed file goes without a look at its path.
+    let mut settle = SettleRowOperation::new(&file(), vec![2], true);
+    assert!(matches!(settle.first(), Ok(Next::Call(IoCall::Child(_)))));
 }
 
 fn setup() -> (TempDir, DriverContext) {
