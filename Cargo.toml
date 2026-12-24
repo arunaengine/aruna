@@ -296,7 +296,7 @@ rmcp = { version = "3.14.0", default-features = false, features = [
     "transport-streamable-http-server",
 ] }
 rust_xlsxwriter = "0.107.0"
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks", "vtab"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "hooks", "vtab"] }
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 rustls = { version = "0.23.49", features = ["ring"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["std"] }
