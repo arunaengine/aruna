@@ -280,15 +280,17 @@ impl DeleteDocumentOperation {
     /// Every row the delete writes, with the deletes kept for the next call.
     fn write_all(&mut self) -> DeleteTurn {
         let record = self.record()?.clone();
-        // The tombstone, the prune job, the audit row and the persistent id share one time.
+        // The tombstone, the prune job, the audit row and the persistent id share one time. Only on
+        // a clock behind the last change the tombstone and its event come right after that.
         let deleted_at_ms = self.now_ms;
-        let event_id = self.ids.mint(self.now_ms);
+        let tombstone_ms = deleted_at_ms.max(record.updated_at_ms.saturating_add(1));
+        let event_id = self.ids.mint(tombstone_ms);
         let tombstone = GraphLifecycleRecord::deleted(
             record.graph_iri.clone(),
             record.realm_id,
             record.group_id,
             record.document_id,
-            deleted_at_ms,
+            tombstone_ms,
         );
         let lifecycle = MetadataLifecycleRecord::Delete {
             event: MetadataDeleteRecord {

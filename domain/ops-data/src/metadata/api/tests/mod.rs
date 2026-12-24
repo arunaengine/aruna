@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::list::{GroupRecordsOperation, ListVisibleOperation, PendingRecordsOperation};
-use super::list_types::check_policy_limit;
+use super::list_types::{check_policy_limit, merge_pending_records};
 use super::*;
 use crate::metadata::local_query::QUERY_MAX_BYTES;
 use aruna_runner::driver::DriverContext;
