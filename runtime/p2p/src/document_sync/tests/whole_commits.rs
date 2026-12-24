@@ -140,6 +140,12 @@ fn stopped_child() {
                 armed.store(true, Ordering::SeqCst);
                 publish_rows(&service, &documents()).await;
             }
+            "parts" => {
+                create_shards(&service, PART_SHARDS);
+                store_rows(&real, &split_documents()).await;
+                armed.store(true, Ordering::SeqCst);
+                publish_rows(&service, &split_documents()).await;
+            }
             "apply" => {
                 receive_documents(&service, &real).await;
                 armed.store(true, Ordering::SeqCst);
@@ -162,6 +168,26 @@ fn stopped_child() {
 
 fn documents() -> Vec<DocumentSyncPublish> {
     vec![upsert(0, 1), upsert(1, 1), upsert(0, 2)]
+}
+
+/// Topics whose documents a publish splits into two parts, and the events of each.
+const PART_SHARDS: u32 = 4;
+const PART_EVENTS: u64 = 66;
+
+fn split_documents() -> Vec<DocumentSyncPublish> {
+    (1..=PART_EVENTS)
+        .flat_map(|number| (0..PART_SHARDS).map(move |shard| upsert(shard, number)))
+        .collect()
+}
+
+/// The documents of each part of a publish of [`split_documents`].
+fn split_places(service: &DocumentSyncService) -> [Vec<usize>; 2] {
+    let parts = service.publish_parts(split_documents(), (Vec::new(), Vec::new()));
+    let places = parts
+        .iter()
+        .map(|part| part.iter().map(|one| one.index).collect());
+    let places: Vec<Vec<usize>> = places.collect();
+    places.try_into().expect("the publish has two parts")
 }
 
 /// The outbox row of `document`: here only its key and content matter.
@@ -242,6 +268,192 @@ async fn stopped_publish_whole() {
         published
     })
     .await;
+}
+
+// A process may also stop while the parts of a publish commit side by side. Each topic then has all
+// its events with its cursor and without their rows, or nothing but the rows.
+#[tokio::test]
+async fn stopped_parts_whole() {
+    stop_everywhere("parts", async |storage, service| {
+        let documents = split_documents();
+        let all: Vec<u64> = (1..=PART_EVENTS).collect();
+        let mut published = Vec::new();
+        for shard in 0..PART_SHARDS {
+            let held = numbers(&service, shard);
+            assert!(held.is_empty() || held == all, "{held:?}");
+            let own: Vec<_> = (all.iter()).map(|number| upsert(shard, *number)).collect();
+            let left = if held.is_empty() { own.len() } else { 0 };
+            assert_eq!(rows_left(&storage, &own).await, left, "shard {shard}");
+            let covers = cursor_covers(&service, shard_topic(shard)).await;
+            assert_eq!(covers, !held.is_empty(), "the cursor of shard {shard}");
+            published.push(covers);
+        }
+
+        let event = publish_rows(&service, &documents).await;
+        let complete = matches!(event, DocumentNetEvent::DocumentsPublished { .. });
+        assert!(complete, "the next drain publishes: {event:?}");
+        for shard in 0..PART_SHARDS {
+            assert_eq!(numbers(&service, shard), all);
+        }
+        assert_eq!(rows_left(&storage, &documents).await, 0);
+        published.iter().all(|published| *published)
+    })
+    .await;
+}
+
+/// How the commits of one part end while the test disturbs them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PartFailure {
+    /// Nothing was applied, and the publish knows it or not.
+    Refused,
+    Lost,
+    /// It was applied, but nobody hears of it.
+    Unheard,
+}
+
+/// Ends each commit that takes one of the outbox `rows` as `failure` says, while `armed`.
+fn failing_part(
+    real: &StorageHandle,
+    failure: PartFailure,
+    (armed, rows): (Arc<AtomicBool>, BTreeSet<Vec<u8>>),
+) -> StorageHandle {
+    let broken = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+    proxied(real, move |real, effect| {
+        let abort = match &effect {
+            StorageEffect::BatchRead {
+                reads,
+                txn_id: Some(txn_id),
+            } if reads.iter().any(|(_, key)| rows.contains(&key[..])) => {
+                broken.lock().unwrap().insert(*txn_id);
+                None
+            }
+            StorageEffect::CommitTransaction { txn_id } => {
+                let broken = broken.lock().unwrap().contains(txn_id);
+                (broken && armed.load(Ordering::SeqCst)).then_some(*txn_id)
+            }
+            _ => None,
+        };
+        async move {
+            let Some(txn_id) = abort else {
+                return real.send_storage_effect(effect).await;
+            };
+            let ending = match failure {
+                PartFailure::Unheard => effect,
+                _ => StorageEffect::AbortTransaction { txn_id },
+            };
+            real.send_storage_effect(ending).await;
+            let error = match failure {
+                PartFailure::Refused => StorageError::QueueFull,
+                _ => StorageError::Timeout,
+            };
+            Event::Storage(StorageEvent::Error { error })
+        }
+    })
+}
+
+// The parts of a publish end apart: one whose commit fails, or whose outcome nobody knows, retries
+// with its topics alone, and what did not happen keeps its rows. The next publish appends it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_part_stays() {
+    use PartFailure::{Lost, Refused, Unheard};
+    let documents = split_documents();
+    for kind in DatabaseKind::DURABLE.iter().copied() {
+        for failure in [Refused, Lost, Unheard] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let real = storage_on(kind, POLICY, dir.path());
+            let armed = Arc::new(AtomicBool::new(false));
+            // The first document tells which part fails; a service of its own names the others.
+            let [failing, others] = split_places(&runs_on(test_storage().1, POLICY).await);
+            let own = |places: &[usize]| -> Vec<_> {
+                places
+                    .iter()
+                    .map(|place| documents[*place].clone())
+                    .collect()
+            };
+            let (broken, good) = (own(&failing), own(&others));
+            let rows = broken
+                .iter()
+                .map(|document| outbox_row(document).0.to_vec());
+            let proxy = failing_part(&real, failure, (armed.clone(), rows.collect()));
+            let service = runs_on(proxy.clone(), POLICY).await;
+            create_shards(&service, PART_SHARDS);
+            store_rows(&real, &documents).await;
+
+            armed.store(true, Ordering::SeqCst);
+            let event = publish_rows(&service, &documents).await;
+            let DocumentNetEvent::DocumentsPartiallyPublished {
+                published_indices,
+                retry_indices,
+                settled,
+                ..
+            } = event
+            else {
+                panic!("{kind} {failure:?}: one part publishes: {event:?}");
+            };
+            assert_eq!(
+                (published_indices, retry_indices),
+                (others.clone(), failing)
+            );
+            assert_eq!(settled, others);
+            assert_eq!(rows_left(&real, &good).await, 0);
+            let left = if failure == Unheard { 0 } else { broken.len() };
+            assert_eq!(rows_left(&real, &broken).await, left, "{kind} {failure:?}");
+
+            armed.store(false, Ordering::SeqCst);
+            let event = publish_rows(&service, &broken).await;
+            let complete = matches!(event, DocumentNetEvent::DocumentsPublished { .. });
+            assert!(complete, "{kind} {failure:?}: {event:?}");
+            assert_eq!(rows_left(&real, &documents).await, 0);
+            for shard in 0..PART_SHARDS {
+                let all: Vec<u64> = (1..=PART_EVENTS).collect();
+                assert_eq!(numbers(&service, shard), all, "{kind} {failure:?}");
+            }
+            proxy.leave_origin();
+            drop(proxy);
+            assert_stored(service, real, PART_SHARDS, (kind, dir.path())).await;
+        }
+    }
+}
+
+// The parts of a publish change no common row, so none of their commits meets a conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parts_never_conflict() {
+    const ROUNDS: u64 = 20;
+    const SHARDS: u32 = 64;
+    for kind in DatabaseKind::DURABLE.iter().copied() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let real = storage_on(kind, POLICY, dir.path());
+        let (commits, lost) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let seen = (commits.clone(), lost.clone());
+        let proxy = proxied(&real, move |real, effect| {
+            let commit = matches!(effect, StorageEffect::CommitTransaction { .. });
+            commits.fetch_add(usize::from(commit), Ordering::SeqCst);
+            let lost = lost.clone();
+            async move {
+                let event = real.send_storage_effect(effect).await;
+                let failed = matches!(event, Event::Storage(StorageEvent::Error { .. }));
+                lost.fetch_add(usize::from(failed), Ordering::SeqCst);
+                event
+            }
+        });
+        let service = runs_on(proxy.clone(), POLICY).await;
+        create_shards(&service, SHARDS);
+        for round in 0..ROUNDS {
+            let numbers = 8 * round + 1..=8 * round + 8;
+            let documents: Vec<_> = numbers
+                .flat_map(|number| (0..SHARDS).map(move |shard| upsert(shard, number)))
+                .collect();
+            store_rows(&real, &documents).await;
+            let event = publish_rows(&service, &documents).await;
+            let complete = matches!(event, DocumentNetEvent::DocumentsPublished { .. });
+            assert!(complete, "{event:?}");
+        }
+        let (commits, lost) = (seen.0.load(Ordering::SeqCst), seen.1.load(Ordering::SeqCst));
+        assert_eq!((commits, lost), (4 * ROUNDS as usize, 0), "{kind}");
+        proxy.leave_origin();
+        drop(proxy);
+        assert_stored(service, real, SHARDS, (kind, dir.path())).await;
+    }
 }
 
 /// A metadata document with its create event and its mapping event, on the topic of its shard.

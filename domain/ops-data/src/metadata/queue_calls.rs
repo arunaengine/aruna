@@ -16,12 +16,13 @@ use super::job_apply::{
 use super::parked_requeue::{RequeueJobOperation, RequeueParkedOperation};
 use super::tests::create_event;
 use super::{
-    CommitFinishOperation, CompletedMaterializationJob, FinishedMaterializationJob, GroupJobs,
-    GroupJobsOperation, JobGroupOperation, JobMode, JobSetOperation, MATERIALIZATION_PAGE_SIZE,
-    MaterializationBatchOperation, MaterializationGroupOutcome, MaterializationTurn, Member,
-    MetadataDrainResult, MetadataMaterializationError, NextTimerOperation, Opened,
-    ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, SetOutcome, SetPart, ask_store, event_policy,
-    finished_document_id, graph_call, lifecycle_read, record_read, sidecar_read, status_read,
+    CommitFinishOperation, CommitOutcome, CompletedMaterializationJob, FinishedMaterializationJob,
+    GroupJobs, GroupJobsOperation, JobGroupOperation, JobMode, JobSetOperation,
+    MATERIALIZATION_PAGE_SIZE, MaterializationBatchOperation, MaterializationGroupOutcome,
+    MaterializationTurn, Member, MetadataDrainResult, MetadataMaterializationError,
+    NextTimerOperation, ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, SetOutcome, SetPart,
+    ask_store, event_policy, finished_document_id, graph_call, lifecycle_read, record_read,
+    sidecar_read, status_read,
 };
 use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::raw_events::RawRevisionState;
@@ -33,7 +34,7 @@ use aruna_core::git::{CaptureMark, GitAnswer, GitNode, schedule_capture_drain};
 use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE, IRI_INDEX_KEYSPACE,
     MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE, RAW_REVISION_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, RAW_REVISION_KEYSPACE, REPOSITORY_LINK_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord,
@@ -481,7 +482,10 @@ fn commit_writes_first() {
         commit.next(IoResult::Done),
         Ok(Next::Call(IoCall::Delete(_)))
     ));
-    assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(Vec::new())));
+    assert_eq!(
+        commit.next(IoResult::Done),
+        Ok(Next::Done(CommitOutcome::default()))
+    );
     let conflict = Error::from(IoError::Conflict);
     assert!(CommitFinishOperation::is_conflict(&conflict));
 }
@@ -605,7 +609,8 @@ fn finish_readies_mark() {
     let mut commit =
         CommitFinishOperation::new(vec![FinishedMaterializationJob::Completed(stored)]);
     commit.first().unwrap();
-    let written = commit.next(IoResult::Values(vec![None, None]));
+    let asked = commit.next(IoResult::Values(vec![None, None]));
+    let written = linked(&mut commit, asked, false);
     let Ok(Next::Call(IoCall::Write(writes))) = written else {
         panic!("expected the finish writes, got {written:?}");
     };
@@ -629,21 +634,51 @@ fn finish_readies_mark() {
     assert!(deletes.contains(&hold()));
 }
 
-// The new status and the change row for the link queue are one write.
+/// Answers a finish that asks whether the node has any repository link.
+fn linked(
+    commit: &mut CommitFinishOperation,
+    asked: MaterializationTurn<CommitOutcome>,
+    any: bool,
+) -> MaterializationTurn<CommitOutcome> {
+    let page = IoCall::Page {
+        space: REPOSITORY_LINK_KEYSPACE,
+        prefix: Key::from(Vec::new()),
+        after: None,
+        limit: 1,
+    };
+    assert_eq!(asked, Ok(Next::Call(page)));
+    let row = (Key::from(vec![1; 32]), Value::from(vec![1]));
+    let rows = any.then_some(row).into_iter().collect();
+    commit.next(IoResult::Page { rows, next: None })
+}
+
+// The new status and the change row for the link queue are one write. A node without any link
+// writes no change row and says so.
 #[test]
 fn link_learns_change() {
-    let mut done = CompletedMaterializationJob::without_rows(job_key(), sidecar_key(), None);
-    done.status = Some(materialization_success_status(&job(1), &event(), None, 50));
-    let mut commit = CommitFinishOperation::new(vec![FinishedMaterializationJob::Completed(done)]);
-    commit.stamp(7);
-    commit.first().unwrap();
-    let written = commit.next(IoResult::Values(vec![None]));
-    let Ok(Next::Call(IoCall::Write(writes))) = written else {
-        panic!("expected the finish writes, got {written:?}");
-    };
-    assert!(writes.contains(&link_change_entry(ids().0, 7)));
-    let status = |(space, _, _): &(&'static str, _, _)| *space == MATERIALIZATION_STATUS_KEYSPACE;
-    assert!(writes.iter().any(status));
+    for any in [true, false] {
+        let mut done = CompletedMaterializationJob::without_rows(job_key(), sidecar_key(), None);
+        done.status = Some(materialization_success_status(&job(1), &event(), None, 50));
+        let mut commit =
+            CommitFinishOperation::new(vec![FinishedMaterializationJob::Completed(done)]);
+        commit.stamp(7);
+        commit.first().unwrap();
+        let asked = commit.next(IoResult::Values(vec![None]));
+        let written = linked(&mut commit, asked, any);
+        let Ok(Next::Call(IoCall::Write(writes))) = written else {
+            panic!("expected the finish writes, got {written:?}");
+        };
+        assert_eq!(writes.contains(&link_change_entry(ids().0, 7)), any);
+        let status =
+            |(space, _, _): &(&'static str, _, _)| *space == MATERIALIZATION_STATUS_KEYSPACE;
+        assert!(writes.iter().any(status));
+        commit.next(IoResult::Done).unwrap();
+        let marked = CommitOutcome {
+            marked: any,
+            ..CommitOutcome::default()
+        };
+        assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(marked)));
+    }
 }
 
 fn hold() -> (&'static str, Key) {
@@ -714,7 +749,8 @@ fn finish_orders_captures() {
     let mut commit = CommitFinishOperation::new(vec![newer, late]);
     commit.first().unwrap();
     let counted = Value::from(5u64.to_be_bytes().to_vec());
-    let written = commit.next(IoResult::Values(vec![None, Some(counted)]));
+    let asked = commit.next(IoResult::Values(vec![None, Some(counted)]));
+    let written = linked(&mut commit, asked, false);
     let Ok(Next::Call(IoCall::Write(writes))) = written else {
         panic!("expected the finish writes, got {written:?}");
     };
@@ -733,9 +769,8 @@ fn create_stores_none() {
         let mut commit = CommitFinishOperation::new(jobs);
         commit.first().unwrap();
         let counted = counted.map(|next| Value::from(next.to_be_bytes().to_vec()));
-        let Ok(Next::Call(IoCall::Write(writes))) =
-            commit.next(IoResult::Values(vec![None, counted]))
-        else {
+        let asked = commit.next(IoResult::Values(vec![None, counted]));
+        let Ok(Next::Call(IoCall::Write(writes))) = linked(&mut commit, asked, false) else {
             panic!("expected the finish writes");
         };
         let ours = [MATERIALIZATION_CAPTURE_KEYSPACE, CAPTURE_SEQUENCE_KEYSPACE];
@@ -833,6 +868,7 @@ where
 fn done_set() -> SetOutcome {
     SetOutcome {
         processed: 1,
+        marked: true,
         ..SetOutcome::default()
     }
 }
@@ -974,6 +1010,22 @@ fn batch_arms_drains() {
     assert_eq!(result.next_due_after, None);
 }
 
+// Sets that left nothing for the link drain do not wake it, only the one for the captures.
+#[test]
+fn unmarked_skips_links() {
+    let (mut batch, _) = draining(2, vec![(job_key(), job(1))]);
+    let outcome = SetOutcome {
+        marked: false,
+        ..done_set()
+    };
+    batch.next(member(0, outcome)).unwrap();
+    let captures = batch.next(IoResult::Group(GroupEvent::Closed));
+    let capture_drain = IoCall::from(schedule_capture_drain());
+    same_call(captures, Ok(Next::Call(capture_drain)));
+    let result = drain_result(batch.next(scheduled(TaskKey::DrainCaptures)));
+    assert_eq!(result.processed, 1);
+}
+
 #[test]
 fn batch_reports_failure() {
     let (mut batch, _) = draining(2, vec![(job_key(), job(1))]);
@@ -1043,7 +1095,7 @@ fn part_of(set: &JobSetOperation) -> (Vec<u64>, Vec<u64>) {
 }
 
 fn failed_commit(error: Error) -> IoResult {
-    child(Err::<Opened, _>(error))
+    child(Err::<CommitOutcome, _>(error))
 }
 
 // A failure that drops all graphs of a set is pinned on the document it names, or found by
@@ -1063,9 +1115,11 @@ fn refused_set_splits() {
     assert_eq!(part_of(&set), (vec![1, 2, 4], vec![]));
     set.next(failed_commit(refused(None))).unwrap();
     assert_eq!(part_of(&set), (vec![1], vec![]));
-    set.next(child(Ok::<Opened, Error>(Vec::new()))).unwrap();
+    set.next(child(Ok::<_, Error>(CommitOutcome::default())))
+        .unwrap();
     assert_eq!(part_of(&set), (vec![2, 4], vec![]));
-    set.next(child(Ok::<Opened, Error>(Vec::new()))).unwrap();
+    set.next(child(Ok::<_, Error>(CommitOutcome::default())))
+        .unwrap();
     assert_eq!(part_of(&set), (vec![3], vec![]));
     set.next(failed_commit(refused(Some(blamed)))).unwrap();
     assert_eq!(part_of(&set), (vec![], vec![3]));
@@ -1073,7 +1127,7 @@ fn refused_set_splits() {
         set.committing.finished[..],
         [FinishedMaterializationJob::Rescheduled { .. }]
     ));
-    let Ok(Next::Done(outcome)) = set.next(child(Ok::<Opened, Error>(Vec::new()))) else {
+    let Ok(Next::Done(outcome)) = set.next(child(Ok::<_, Error>(CommitOutcome::default()))) else {
         panic!("the set ends");
     };
     assert_eq!((outcome.processed, outcome.error), (4, None));
@@ -1105,7 +1159,7 @@ fn set_leaves_documents() {
     let alone = Error::DocumentsAlone(vec![document(4)]);
     set.next(failed_commit(alone)).unwrap();
     assert_eq!(part_of(&set), (vec![1, 3], vec![]));
-    let alone = set.next(child(Ok::<Opened, Error>(Vec::new())));
+    let alone = set.next(child(Ok::<_, Error>(CommitOutcome::default())));
     let Ok(Next::Call(IoCall::Group(alone))) = alone else {
         panic!("the document runs again alone, not {alone:?}");
     };
@@ -1119,6 +1173,8 @@ fn set_leaves_documents() {
     };
     assert_eq!(outcome.stuck, [document(1), document(2)]);
     assert_eq!(outcome.error, Some(failure()));
+    // Nobody knows whether that commit left changes, so the link drain looks.
+    assert!(outcome.marked);
 }
 
 // The commit of a set starts with its graphs. A refused one fails with the rows of the others,
@@ -1189,6 +1245,7 @@ fn staged_commit_guards() {
             assert_eq!(turn, Err(Error::DocumentsMoved(vec![documents[0]])));
             continue;
         }
+        let turn = linked(&mut commit, turn, false);
         let Ok(Next::Call(IoCall::Write(writes))) = turn else {
             panic!("expected the finish writes, got {turn:?}");
         };

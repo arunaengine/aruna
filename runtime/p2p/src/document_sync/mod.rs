@@ -294,7 +294,8 @@ struct PublishEventsOutcome {
     /// Positions whose outbox row went with the commit of the event.
     settled: Vec<usize>,
     retry_indices: Vec<usize>,
-    retry_error: Option<String>,
+    /// The first error with the position of its document.
+    retry_error: Option<(usize, String)>,
     /// The lineage root each published event was found or appended on, by document position.
     lineages: BTreeMap<usize, [u8; 32]>,
 }
@@ -313,6 +314,13 @@ struct PeerSelection {
     peers: BTreeSet<PeerId>,
     truncated: bool,
     round: u64,
+}
+
+impl PeerSelection {
+    /// The round to move on from, `None` where every peer was taken and none waits for its turn.
+    fn turn(&self) -> Option<u64> {
+        self.truncated.then_some(self.round)
+    }
 }
 
 #[derive(Clone, Debug)]
