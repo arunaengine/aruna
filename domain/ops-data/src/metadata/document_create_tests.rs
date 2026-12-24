@@ -32,7 +32,7 @@ use aruna_runner::driver::{DriverContext, drive};
 
 type Rows = Vec<(&'static str, Key, Value)>;
 
-fn actor(realm_id: RealmId, key_byte: u8) -> Actor {
+pub(super) fn actor(realm_id: RealmId, key_byte: u8) -> Actor {
     Actor {
         node_id: iroh::SecretKey::from_bytes(&[key_byte; 32]).public(),
         user_id: aruna_core::user::id::UserId::local(Ulid::generate(), realm_id),
@@ -42,7 +42,7 @@ fn actor(realm_id: RealmId, key_byte: u8) -> Actor {
 
 // Four servers at replica one: no node holds every bucket, and the holder
 // accepting this low-level create is also its PID authority.
-fn realm_config(actor: &Actor) -> RealmConfigDocument {
+pub(super) fn realm_config(actor: &Actor) -> RealmConfigDocument {
     let mut config = RealmConfigDocument::default_for_realm(actor.realm_id, Vec::new());
     config.seed_default_placement();
     config.strategies[0].replica_count = Some(1);
@@ -310,12 +310,18 @@ fn commit_writes_create() {
     let (mut commit, rows) = create_rows(config, &actor, &realm_config);
     assert_eq!(commit.transaction(), TransactionMode::Write);
     let event = assert_create_rows(&rows, document_id, &actor);
+    let output = CreateDocumentResult {
+        record: event.record,
+        event_id: event.event_id,
+    };
+    // The rows of the document are left to the projection, so it is woken, not the outbox.
+    let calls = vec![
+        IoCall::Effect(Box::new(schedule_projection(Duration::ZERO))),
+        IoCall::Effect(Box::new(schedule_materialization())),
+    ];
     assert_eq!(
         commit.next(IoResult::Done),
-        Ok(Next::Done(CreateDocumentResult {
-            record: event.record,
-            event_id: event.event_id,
-        }))
+        Ok(Next::Then { output, calls })
     );
 }
 
@@ -330,7 +336,7 @@ fn replica_requests_mint() {
     moved
         .nodes
         .retain(|node| node.node_id != actor.node_id.to_string());
-    let rows = commit.pid_entries(&moved, &event).unwrap();
+    let (_, rows) = commit.pid_entries(&moved, &event).unwrap();
     let job = JobRecord::from_bytes(&row(&rows, JOB_KEYSPACE).2).expect("PID job decodes");
     assert!(matches!(
         job.payload,
@@ -412,13 +418,14 @@ fn create_conflict_fence() {
         let acceptance = postcard::to_allocvec(event).unwrap();
         commit.next(IoResult::Values(vec![Some(acceptance.into()), None, None]))
     };
-    assert_eq!(
-        accepted(&winner),
-        Ok(Next::Done(CreateDocumentResult {
-            record: winner.record.clone(),
-            event_id: winner.event_id,
-        }))
-    );
+    let Ok(Next::Then { output, .. }) = accepted(&winner) else {
+        panic!("expected the accepted create");
+    };
+    let expected = CreateDocumentResult {
+        record: winner.record.clone(),
+        event_id: winner.event_id,
+    };
+    assert_eq!(output, expected);
     assert_eq!(
         accepted(&mismatched),
         Err(CreateDocumentError::DocumentAlreadyExists)
@@ -553,7 +560,10 @@ fn stamped_bucket_held() {
     let (actor, realm_config, config) = held_create(21, "datasets/fast-create");
     let document_id = config.document_id;
     let (mut commit, _) = create_rows(config, &actor, &realm_config);
-    let Ok(Next::Done(created)) = commit.next(IoResult::Done) else {
+    let Ok(Next::Then {
+        output: created, ..
+    }) = commit.next(IoResult::Done)
+    else {
         panic!("expected the created document");
     };
     let placement = created.record.placement;
