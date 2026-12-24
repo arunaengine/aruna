@@ -203,6 +203,17 @@ fn promotion_fits_relay() {
 }
 
 #[test]
+fn session_asks_all() {
+    // One management node holds the row, and a recent failure may have moved it to the end.
+    let targets = ["http://a", "http://b", "http://c", "http://d"];
+    let ended = "/access/sessions/{session_id}";
+    let mut relay = call(MemberMethod::Delete, ended, &targets);
+    sent(relay.first());
+    let asked = [(); 3].map(|()| sent(relay.next(reply_of(404))).url);
+    assert!(asked[2].starts_with("http://d/"), "{asked:?}");
+}
+
+#[test]
 fn stream_keeps_headers() {
     let answer = body(
         200,
