@@ -254,10 +254,10 @@ that needs no realm-configuration permission.
 **Behavior**
 - Both the id and the `digest` of the definition are required, because an id alone could be answered
   with other bytes.
-- The document is read from this node when it holds a replica and otherwise fetched from the holders
-  the policy id resolves to. It is only returned after the signature of its original publication
-  verified, a fetched one also against this node's replicated realm view, so a relay cannot present
-  itself as the author."#,
+- The document is read from this node when it holds a replica or accepted the rule before, and
+  otherwise fetched from the holders the policy id resolves to. It is only returned after the
+  signature of its original publication verified, a fetched one also against this node's replicated
+  realm view, so a relay cannot present itself as the author."#,
     params(
         ("policy_id" = String, Path, description = "ULID of the policy"),
         ("digest" = String, Query, description = "Lowercase hex of the 32-byte definition digest")

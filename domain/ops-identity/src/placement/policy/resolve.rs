@@ -723,4 +723,17 @@ mod tests {
         let answer = drive(serve, &node.context).await.expect("an answer");
         assert_eq!(answer, Ok(None), "only a holder answers other nodes");
     }
+
+    #[tokio::test]
+    async fn read_answers_accepted() {
+        // The read behind the GET route knows every rule the gate admits uploads under.
+        let node = Restarted::new(0).await;
+        let read = ReadPolicyOperation::new(ReadPolicyConfig {
+            realm_id: node.config.realm_id,
+            policy_ref: node.policy_ref,
+            local_node_id: node.local,
+        });
+        let source = drive(read, &node.context).await.map(|(_, source)| source);
+        assert_eq!(source, Ok(PolicySource::Cached));
+    }
 }
