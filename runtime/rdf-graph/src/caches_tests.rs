@@ -205,6 +205,27 @@ fn late_row_counts() {
     assert_eq!(cached(), closed.public);
 }
 
+// The commit that opened a document may reach the cache after a later change closed it again.
+#[test]
+fn older_row_waits() {
+    let held = record("datasets/reopened");
+    let opened = MetadataRegistryRecord {
+        public: !held.public,
+        ..held.clone()
+    };
+    let later = MetadataRegistryRecord {
+        updated_at_ms: held.updated_at_ms + 1,
+        ..held.clone()
+    };
+    let cache = filled(vec![held]);
+    let cached = || fresh(&cache).expect("cache entry")[0].clone();
+    cache.upsert_at(std::slice::from_ref(&opened), None);
+    assert_eq!(cached(), opened, "the same change with its graph");
+    cache.upsert_at(std::slice::from_ref(&later), None);
+    cache.upsert_at(&[opened], None);
+    assert_eq!(cached(), later);
+}
+
 #[test]
 fn remove_drop_records() {
     let by_document = record("datasets/a");

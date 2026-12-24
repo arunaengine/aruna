@@ -237,9 +237,9 @@ impl VisibilityCache {
         }
     }
 
-    /// Keeps the cached registry usable under writes. Once anything changed since
-    /// `expected_generation`, only a newer row of a cached document counts, since a missing one
-    /// may be deleted.
+    /// Keeps the cached registry usable under writes; an older row never replaces a newer one. Once
+    /// anything changed since `expected_generation`, only a newer row of a cached document counts,
+    /// since a missing one may be deleted.
     pub(crate) fn upsert_at(
         &self,
         updates: &[MetadataRegistryRecord],
@@ -257,7 +257,10 @@ impl VisibilityCache {
         };
         let counts = |update: &&MetadataRegistryRecord| {
             let cached = entry.records.get(&update.document_id);
-            !late || cached.is_some_and(|cached| cached.freshness() < update.freshness())
+            cached.map_or(!late, |cached| match late {
+                true => cached.freshness() < update.freshness(),
+                false => cached.freshness() <= update.freshness(),
+            })
         };
         let updates: Vec<_> = updates.iter().filter(counts).collect();
         let new_records = (updates.iter())
