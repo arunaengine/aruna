@@ -27,7 +27,8 @@ use crate::node::info::write::PUBLISH_OWED_KEY;
 use aruna_core::compute::quota::ComputeDemandSnapshot;
 use aruna_core::compute::quota::ComputeReservationSnapshot;
 use aruna_core::compute::quota::{
-    DemandFamily, DemandGroup, JobReservationRecord, MAX_DEMAND_FAMILIES, QuotaDenied,
+    DemandFamily, DemandGroup, JobReservationRecord, MAX_DEMAND_FAMILIES, MAX_DEMAND_GROUPS,
+    QuotaDenied,
 };
 use aruna_core::document::DocumentTarget;
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
@@ -1266,6 +1267,26 @@ async fn counts_unnamed_jobs() {
         let denied = quota_denial(ctx, group, open, fresh).await.expect("full");
         assert_eq!((denied.observed, denied.limit), (open as u64, open as u64));
     }
+}
+
+#[tokio::test]
+async fn admits_idle_group() {
+    // Open jobs of many other groups never refuse the first job of a group that has none.
+    let ctx = test_ctx();
+    let realm_id = RealmId::from_bytes([14u8; 32]);
+    let idle = Ulid::from_parts(9_999, 0);
+    let mut fresh = BTreeMap::new();
+    for index in 0..=MAX_DEMAND_GROUPS.max(40) {
+        if index == 40 {
+            fresh = published_demand(&ctx).await;
+        }
+        let (family, group) = (indexed_family(index), Ulid::from_parts(index as u64 + 1, 0));
+        write_family(&ctx, realm_id, family, group, LogicalJobState::Queued).await;
+    }
+
+    let local = quota_denial(&ctx, idle, 4, &BTreeMap::new()).await;
+    let peer = quota_denial(&test_ctx(), idle, 4, &fresh).await;
+    assert_eq!((local, peer), (None, None));
 }
 
 #[tokio::test]

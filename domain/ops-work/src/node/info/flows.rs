@@ -726,7 +726,7 @@ impl Operation for GroupDemandOperation {
             let members = (config_answer(result)?.sync_eligible_nodes())
                 .map_err(|error| InfoFlowError::Step(error.to_string()))?;
             self.members = Some(members);
-            let demand = DemandSnapshotOperation::new(AdvertisementEpoch::default());
+            let demand = DemandSnapshotOperation::of_group(self.group_id);
             return Ok(Next::Call(IoCall::child(demand)));
         };
         let local = child_answer::<ComputeDemandSnapshot, DemandError>(result)?;

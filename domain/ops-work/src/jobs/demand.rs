@@ -7,8 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::quota::{
-    ComputeDemandSnapshot, DemandFamily, DemandGroup, MAX_DEMAND_GROUPS, ResourceTotals,
-    bound_demand,
+    ComputeDemandSnapshot, DemandFamily, DemandGroup, ResourceTotals, bound_demand,
 };
 use aruna_core::heartbeat::HeldHeartbeat;
 use aruna_core::id::NodeId;
@@ -49,8 +48,9 @@ pub enum DemandError {
 #[derive(Debug, PartialEq)]
 pub struct DemandSnapshotOperation {
     epoch: AdvertisementEpoch,
+    /// The one group to look at; `None` takes every group.
+    only: Option<GroupId>,
     collected: BTreeMap<GroupId, BTreeMap<FamilyKey, DemandFamily>>,
-    unnamed: bool,
     /// Projection rows of the current page still to judge, and the page's last key.
     rows: VecDeque<(Key, Value)>,
     after: Option<Key>,
@@ -135,14 +135,22 @@ impl DemandSnapshotOperation {
     pub fn new(epoch: AdvertisementEpoch) -> Self {
         Self {
             epoch,
+            only: None,
             collected: BTreeMap::new(),
-            unnamed: false,
             rows: VecDeque::new(),
             after: None,
             full: false,
             family: None,
             state: DemandState::Page,
             now_ms: 0,
+        }
+    }
+
+    /// The demand of `group_id` alone, which no number of other groups can crowd out.
+    pub fn of_group(group_id: GroupId) -> Self {
+        Self {
+            only: Some(group_id),
+            ..Self::new(AdvertisementEpoch::default())
         }
     }
 
@@ -203,6 +211,9 @@ impl DemandSnapshotOperation {
         let Some(family) = self.family.take() else {
             return;
         };
+        if self.only.is_some_and(|only| only != group_id) {
+            return;
+        }
         let demand = match run {
             Some(run) => run_family(run, resources),
             None => DemandFamily {
@@ -211,11 +222,6 @@ impl DemandSnapshotOperation {
                 resources,
             },
         };
-        let full = self.collected.len() >= MAX_DEMAND_GROUPS;
-        if full && !self.collected.contains_key(&group_id) {
-            self.unnamed = true;
-            return;
-        }
         let families = self.collected.entry(group_id).or_default();
         (families.entry((demand.submission_id.0, demand.request_digest)))
             .and_modify(|kept| kept.resources = combined(&kept.resources, &resources))
@@ -231,7 +237,7 @@ impl DemandSnapshotOperation {
                 rest: ResourceTotals::default(),
             })
             .collect();
-        let truncated = bound_demand(&mut groups) || self.unnamed;
+        let truncated = bound_demand(&mut groups);
         ComputeDemandSnapshot {
             epoch: self.epoch,
             groups,

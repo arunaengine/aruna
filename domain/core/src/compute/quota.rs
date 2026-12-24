@@ -13,10 +13,11 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 use ulid::Ulid;
 
-/// Groups one demand snapshot reports.
-pub const MAX_DEMAND_GROUPS: usize = 32;
+/// Groups one demand snapshot reports. With the families below, the largest snapshot still
+/// fits one heartbeat of [`crate::heartbeat::MAX_HEARTBEAT_BYTES`].
+pub const MAX_DEMAND_GROUPS: usize = 256;
 /// Request families one demand snapshot names across all its groups. The
-/// bound keeps one advertisement far below the 64 KiB realm message size.
+/// bound keeps one advertisement below the 64 KiB realm message size.
 pub const MAX_DEMAND_FAMILIES: usize = 128;
 /// Unresolved executions one departure report names.
 pub const MAX_UNRESOLVED_EXECUTIONS: usize = 256;

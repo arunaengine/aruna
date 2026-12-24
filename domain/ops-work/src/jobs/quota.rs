@@ -17,7 +17,6 @@ use aruna_core::rows::values;
 use aruna_core::structs::execution::job::family::EffectiveResources;
 use aruna_core::structs::execution::job::record_rows::from_bytes;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
-use aruna_core::structs::storage::node_info::AdvertisementEpoch;
 use aruna_core::types::{GroupId, Key};
 use thiserror::Error;
 use tracing::{info, warn};
@@ -125,7 +124,7 @@ impl Operation for QuotaCheckOperation {
             QuotaStep::Before => {
                 self.before = read_revision(result)?;
                 self.step = QuotaStep::Demand;
-                let snapshot = DemandSnapshotOperation::new(AdvertisementEpoch::default());
+                let snapshot = DemandSnapshotOperation::of_group(self.group_id);
                 Ok(Next::Call(IoCall::child(snapshot)))
             }
             QuotaStep::Demand => {
