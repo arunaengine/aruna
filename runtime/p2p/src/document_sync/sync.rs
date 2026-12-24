@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::commit::recheck_topics;
 use super::cursor::{
     PeerTopicProbe, advance_cursor, classify_probe_responses, current_cursor, finish_batch_sync,
     peer_endpoint_addr, remove_cursor, summary_is_empty,
@@ -19,6 +20,7 @@ use aruna_core::id::{NodeId, short_display_id};
 use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
 use aruna_core::telemetry::duration_ms;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -354,16 +356,31 @@ impl DocumentSyncService {
         .await
     }
 
-    /// Syncs the topics with their peers. A `push` only brings the peers what this node wrote.
+    /// Syncs the topics with their peers. A `push` only brings the peers what this node wrote. No
+    /// outbox row may be left for it, so what did not reach a peer is noted for the resync.
     pub(in crate::document_sync) async fn sync_topics(
         &self,
         topic_ids: Vec<::irokle::TopicId>,
         peers: &[NodeId],
         push: bool,
     ) -> Result<()> {
-        if topic_ids.is_empty() {
-            return Ok(());
+        let synced = self.sync_groups(&topic_ids, peers, push).await;
+        if !matches!(synced, Ok(true)) {
+            let net = Arc::clone(&self.net);
+            let recheck = move || recheck_topics(&net, topic_ids.into_iter().collect());
+            tokio::task::spawn_blocking(recheck).await.ok();
         }
+        synced.map(drop)
+    }
+
+    /// Whether the topics synced with every peer and not only with as many as one round takes.
+    async fn sync_groups(
+        &self,
+        topic_ids: &[::irokle::TopicId],
+        peers: &[NodeId],
+        push: bool,
+    ) -> Result<bool> {
+        let mut whole = true;
         type SyncGroups =
             BTreeMap<BTreeSet<PeerId>, (PeerSelection, Vec<(::irokle::TopicId, Option<u64>)>)>;
         for chunk in topic_ids.chunks(BATCH_TOPIC_LIMIT) {
@@ -385,6 +402,7 @@ impl DocumentSyncService {
                 };
                 self.log_peer_selection(*topic_id, &selection);
                 self.allow_sync_peers(&selection.peers)?;
+                whole &= !selection.truncated;
                 let topic_ids = topics
                     .iter()
                     .map(|(topic_id, _)| *topic_id)
@@ -396,7 +414,7 @@ impl DocumentSyncService {
                 result?;
             }
         }
-        Ok(())
+        Ok(whole)
     }
 
     /// The topics of `topic_ids` in which this node has an own event that it has not applied. A

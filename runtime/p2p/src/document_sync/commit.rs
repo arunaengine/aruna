@@ -295,7 +295,10 @@ impl CommitPart for SyncPart {
 }
 
 /// Lets the resync loop bring what `topics` hold to their peers.
-fn recheck_topics(net: &IrohNet<DatabaseStorage>, topics: BTreeSet<TopicId>) {
+pub(in crate::document_sync) fn recheck_topics(
+    net: &IrohNet<DatabaseStorage>,
+    topics: BTreeSet<TopicId>,
+) {
     for topic_id in topics {
         if let Err(error) = net.schedule_topic_recheck(topic_id) {
             warn!(%topic_id, %error, "The peers of a topic wait for the next sweep");
