@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::bundle::check_target_path;
 use crate::cli::RawFormat;
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
@@ -37,6 +38,8 @@ pub async fn export_raw(request: RawExport) -> Result<(), CliError> {
 fn write_export(request: &RawExport) -> Result<Vec<KeyspaceRows>, ExplorerError> {
     let target = &request.target_path;
     ensure_target_path(target)?;
+    check_target_path(&[&request.database_path], target)
+        .map_err(|error| ExplorerError::Refused(error.to_string()))?;
     let options = OpenOptions::new().read_only(true);
     let database = open_stopped(&request.database_path, options)?;
     let names: Vec<_> = request.keyspaces.iter().map(String::as_str).collect();
@@ -88,6 +91,17 @@ mod tests {
             let found = std::fs::metadata(folder.path().join(name)).unwrap();
             assert_eq!(found.permissions().mode() & 0o777, 0o600, "{name}");
         }
+    }
+
+    // A file `database.sqlite` beside the files of Fjall would hide that database from every tool.
+    #[test]
+    fn keeps_source_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = stopped_node(dir.path()).database_dir;
+        let to = from.join("export.sqlite");
+        let refused = write_export(&request(&from, &to, RawFormat::Sqlite)).unwrap_err();
+        assert!(refused.to_string().contains("lies inside"), "{refused}");
+        assert!(!to.exists());
     }
 
     #[test]

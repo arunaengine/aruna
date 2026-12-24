@@ -3,17 +3,19 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::announce::tests::nodes::{
-    admit, hand_over, meet, stored_config, wait_until, write_rows,
+    admit, check_folder, hand_over, meet, stored_config, wait_until, write_rows,
 };
+use super::super::compare::Comparison;
 use super::super::decide::realm_key;
 use super::super::decide::tests::{decided, decided_by};
 use super::super::export::tests::states_of;
 use super::super::rows::decode;
 use super::super::tests::OldFolder;
 use super::*;
+use crate::bundle::tests::insert;
 use crate::copy::tests::{NodeRows, node_rows};
 use crate::merge::peer_tests::Peer;
-use crate::tests::fixtures::named_kind;
+use crate::tests::fixtures::{named_kind, open_database};
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::document::DocumentTarget;
 use aruna_core::keyspaces::{
@@ -32,8 +34,10 @@ use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId, RealmNodeKind,
 };
 use aruna_core::structs::identity::user::User;
+use aruna_core::structs::identity::user::vault::{VaultRevision, head_rows};
 use aruna_ops_identity::groups::deletion::coordinator::InstallOnboardingOperation;
 use aruna_ops_identity::onboarding::issue_ticket::{IssueSyncInput, IssueSyncOperation};
+use commonstorage::KeyspaceOptions;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeSet;
 use tokio::runtime::Runtime;
@@ -88,6 +92,270 @@ async fn nodes_agree_afterwards() {
         });
         assert_eq!(differ.collect::<Vec<_>>(), Vec::<String>::new());
     }
+}
+
+/// The first save of a vault on the first node, with the key of the node that signed it.
+fn first_save(folders: &[OldFolder; 3]) -> (iroh::SecretKey, VaultRevision) {
+    let rows = node_rows(&folders[0].from);
+    let first = rows
+        .iter()
+        .find(|((space, _), _)| space == VAULT_REVISION_KEYSPACE);
+    let first: VaultRevision = decode(first.unwrap().1).unwrap();
+    let mut keys = folders.iter().map(|folder| {
+        let state = (NODE_STATE_KEYSPACE.to_string(), NODE_STATE_KEY.to_vec());
+        let state: PersistedNodeState = decode(&node_rows(&folder.from)[&state]).unwrap();
+        iroh::SecretKey::from_bytes(&state.net_secret_key)
+    });
+    let author = keys.find(|key| key.public() == first.node_id);
+    (author.unwrap(), first)
+}
+
+/// The save with `payload` that replaces `save`, or without one the deletion by its user.
+fn next_save(key: &iroh::SecretKey, save: &VaultRevision, payload: Option<&str>) -> VaultRevision {
+    let mut next = VaultRevision {
+        revision_id: save.revision_id.increment().unwrap(),
+        predecessors: vec![save.revision_id],
+        payload: payload.map(String::from),
+        signature: None,
+        ..save.clone()
+    };
+    next.signature = Some(key.sign(&next.signing_bytes().unwrap()));
+    next
+}
+
+/// Gives an old node these saves one after the other, or only the marks of what they replace.
+fn store_saves(folder: &OldFolder, saves: [&VaultRevision; 2], stores: bool) {
+    let database = open_database(&folder.from);
+    for save in saves {
+        let (writes, deletes) = head_rows(save, &save.to_bytes().unwrap()).unwrap();
+        for (space, key, value) in &writes {
+            if stores || *space == VAULT_RETIRED_KEYSPACE {
+                insert(&database, space, key, value);
+            }
+        }
+        for (space, key) in deletes {
+            let rows = database.keyspace(space, KeyspaceOptions::default());
+            rows.unwrap().remove(key).unwrap();
+        }
+    }
+}
+
+/// Lets the second and the third node replace the first save of a vault with another one, and that
+/// with the deletion by its user. Without `stores` they keep only the marks of both.
+pub(in crate::migrate) fn replace_saves(
+    folders: &[OldFolder; 3],
+    stores: bool,
+) -> [VaultRevision; 3] {
+    let (key, first) = first_save(folders);
+    let second = next_save(&key, &first, first.payload.as_deref());
+    let deletion = next_save(&key, &second, None);
+    for folder in &folders[1..] {
+        store_saves(folder, [&second, &deletion], stores);
+    }
+    [first, second, deletion]
+}
+
+/// The saves of the vault of `save` that a node still has.
+fn heads(rows: &NodeRows, save: &VaultRevision) -> Vec<Ulid> {
+    let saves = rows
+        .iter()
+        .filter(|((space, _), _)| space == VAULT_REVISION_KEYSPACE);
+    let saves = saves.map(|(_, value)| decode::<VaultRevision>(value).unwrap());
+    let of_user = saves.filter(|other| other.user_id == save.user_id);
+    of_user.map(|save| save.revision_id).collect()
+}
+
+/// The saves of vaults that a node lists or announces, by their keys.
+fn told_saves(rows: &NodeRows) -> Vec<Vec<u8>> {
+    let told = rows
+        .iter()
+        .filter_map(|((space, _), value)| match &space[..] {
+            SHARD_MANIFEST_KEYSPACE => Some(decode::<ShardManifestEntry>(value).unwrap().target),
+            SYNC_OUTBOX_KEYSPACE => Some(decode::<DocumentOutboxRecord>(value).unwrap().target),
+            _ => None,
+        });
+    let told = told.filter(|target| matches!(target, DocumentTarget::VaultRevision { .. }));
+    told.map(|target| target.storage_key().to_vec()).collect()
+}
+
+// The other nodes lost the later save and only remember that it replaced the first one. So the first
+// one may be the last that anybody has, and it stays.
+#[tokio::test]
+async fn last_save_stays() {
+    let folders = [1, 2, 3].map(|number| OldFolder::new(named_kind(), number));
+    let [first, ..] = replace_saves(&folders, false);
+    let (nodes, cut) = decided_by(folders.map(|folder| {
+        assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
+        states_of(folder)
+    }));
+    let database_path = nodes[0].0.to.clone();
+    take(&TakeRequest { database_path, cut }).await.unwrap();
+    let rows = node_rows(&nodes[0].0.to);
+    assert_eq!(heads(&rows, &first), [first.revision_id]);
+    let key = first.target().storage_key().to_vec();
+    let told = told_saves(&rows).into_iter().filter(|told| *told == key);
+    assert_eq!(told.count(), 2, "it is listed and announced");
+}
+
+// A mark needs a valid later save that its own node announces. The first save proves nothing.
+#[test]
+fn marks_need_proof() {
+    let folders = [1, 2, 3].map(|number| OldFolder::new(named_kind(), number));
+    let [first, _, deletion] = replace_saves(&folders, true);
+    let folder = &folders[1];
+    folder.run(false).unwrap();
+    let marks = || {
+        let node = NodeStates::read(&open_database(&folder.to)).unwrap();
+        node.replaced_saves.len()
+    };
+    let before = marks();
+    let rows = node_rows(&folder.to);
+    let mut announced = rows
+        .iter()
+        .filter(|((space, _), _)| space == SYNC_OUTBOX_KEYSPACE);
+    let found = announced.find_map(|((_, key), value)| {
+        let record: DocumentOutboxRecord = decode(value).unwrap();
+        (record.target == deletion.target()).then_some((key, record))
+    });
+    let (key, mut record) = found.unwrap();
+    let unsigned = VaultRevision {
+        signature: None,
+        ..deletion
+    };
+    for save in [unsigned, first] {
+        let bytes = save.to_bytes().unwrap();
+        record.target = save.target();
+        record.event = DocumentOutboxEvent::Upsert {
+            bytes: bytes.clone(),
+            change: save.sync_change(),
+        };
+        let value = postcard::to_allocvec(&record).unwrap();
+        // The store agrees with the announcement, so only the save itself can be at fault.
+        let stored = save.target().storage_key();
+        for (space, key, value) in [
+            (SYNC_OUTBOX_KEYSPACE, &key[..], &value),
+            (VAULT_REVISION_KEYSPACE, &stored[..], &bytes),
+        ] {
+            insert(&open_database(&folder.to), space, key, value);
+        }
+        assert_eq!(before - marks(), 2);
+    }
+}
+
+// The user deleted another save on another device, which proves nothing about the first one. If the
+// save after the first one is lost, the node is damaged, and nobody can decide with it.
+#[test]
+fn proof_needs_head() {
+    let folders = [1, 2, 3].map(|number| OldFolder::new(named_kind(), number));
+    let (key, first) = first_save(&folders);
+    let second = next_save(&key, &first, Some("live"));
+    let separate = VaultRevision {
+        revision_id: second.revision_id.increment().unwrap(),
+        predecessors: Vec::new(),
+        ..first.clone()
+    };
+    let folder = &folders[1];
+    let deletion = next_save(&key, &separate, None);
+    store_saves(folder, [&second, &deletion], true);
+    folder.run(false).unwrap();
+    let database = open_database(&folder.to);
+    let proven = NodeStates::read(&database).unwrap().replaced_saves;
+    assert!(proven.contains(&first.target()) && !proven.contains(&second.target()));
+
+    let saves = database.keyspace(VAULT_REVISION_KEYSPACE, KeyspaceOptions::default());
+    let (saves, key) = (saves.unwrap(), second.target().storage_key());
+    let other = first.to_bytes().unwrap();
+    for damage in [None, Some(other)] {
+        match damage {
+            None => saves.remove(key.clone()).unwrap(),
+            Some(other) => saves.insert(key.clone(), other).unwrap(),
+        }
+        let error = NodeStates::read(&database).unwrap_err().to_string();
+        assert!(error.contains(&second.revision_id.to_string()), "{error}");
+        assert!(error.contains(&second.user_id.to_string()), "{error}");
+    }
+}
+
+// A healthy node may still have wanted to tell of saves that were replaced since. The migration
+// tells only of what the node has.
+#[test]
+fn stale_announcements_go() {
+    let folders = [1, 2, 3].map(|number| OldFolder::new(named_kind(), number));
+    let [first, second, _] = replace_saves(&folders, true);
+    let rows = node_rows(&folders[0].from);
+    let mut waiting = rows.iter().filter_map(|((space, _), value)| {
+        let is_outbox = space == SYNC_OUTBOX_KEYSPACE;
+        is_outbox.then(|| decode::<DocumentOutboxRecord>(value).unwrap())
+    });
+    let mut record = waiting.next().unwrap();
+    let folder = &folders[1];
+    for save in [&first, &second] {
+        record.target = save.target();
+        record.event = DocumentOutboxEvent::Upsert {
+            bytes: save.to_bytes().unwrap(),
+            change: save.sync_change(),
+        };
+        let value = postcard::to_allocvec(&record).unwrap();
+        let (database, key) = (open_database(&folder.from), save.revision_id.to_bytes());
+        insert(&database, SYNC_OUTBOX_KEYSPACE, &key, &value);
+    }
+    assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
+    let proven = NodeStates::read(&open_database(&folder.to)).unwrap();
+    for save in [first, second] {
+        assert!(proven.replaced_saves.contains(&save.target()));
+    }
+}
+
+// One node missed that a save of a vault was replaced and that its user then deleted the vault. The
+// deletion names only the later save, so nothing else would tell the node that its save is gone.
+#[tokio::test]
+async fn deleted_saves_stay() {
+    let folders = [1, 2, 3].map(|number| OldFolder::new(named_kind(), number));
+    let [first, second, deletion] = replace_saves(&folders, true);
+    let (nodes, cut) = decided_by(folders.map(|folder| {
+        assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
+        states_of(folder)
+    }));
+    let held = heads(&node_rows(&nodes[0].0.to), &first);
+    assert_eq!(held, [first.revision_id]);
+    for (number, (folder, _)) in (1..).zip(&nodes) {
+        let request = TakeRequest {
+            database_path: folder.to.clone(),
+            cut: cut.clone(),
+        };
+        take(&request).await.unwrap();
+        let rows = node_rows(&folder.to);
+        // The first node learns of the deletion from the announcements of the others.
+        let expected: &[Ulid] = match number {
+            1 => &[],
+            _ => &[deletion.revision_id],
+        };
+        assert_eq!(heads(&rows, &first), expected, "node {number}");
+        let gone = [&first, &second].map(|save| save.target().storage_key().to_vec());
+        // The first node marks only the save that it had, and never knew of the second one.
+        for (at, key) in gone.iter().enumerate() {
+            let marker = (VAULT_RETIRED_KEYSPACE.to_string(), key.clone());
+            let is_marked = number > 1 || at == 0;
+            assert_eq!(rows.contains_key(&marker), is_marked, "node {number}");
+        }
+        let mut told = told_saves(&rows).into_iter();
+        assert!(told.all(|key| !gone.contains(&key)), "node {number}");
+    }
+    let folders = nodes
+        .iter()
+        .flat_map(|(folder, _)| [&folder.from, &folder.to]);
+    let files: Vec<_> = folders.map(|folder| check_folder(folder)).collect();
+    let mut found = Comparison::read(&files).unwrap();
+    found.expected.retain(|text| text.starts_with("vault "));
+    let expected = format!(
+        "vault {}: changed on new by the decision of the realm",
+        first.user_id
+    );
+    assert_eq!(found.expected, [expected]);
+    found
+        .differences
+        .retain(|text| text.contains(" on new: ") || text.contains("is new on"));
+    assert_eq!(found.differences, Vec::<String>::new());
 }
 
 #[tokio::test]

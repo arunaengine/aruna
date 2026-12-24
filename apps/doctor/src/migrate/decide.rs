@@ -61,6 +61,8 @@ pub(super) struct RealmCut {
     /// The nodes that had a part in it, each with the sum of the states it held.
     pub(super) nodes: Vec<(NodeId, [u8; 32])>,
     pub(super) events: Vec<Signed<StateEvent>>,
+    /// The saves of vaults that nobody needs any more, as a holder of their shard proves.
+    pub(super) replaced_saves: Vec<DocumentTarget>,
 }
 
 impl RealmCut {
@@ -123,9 +125,29 @@ fn decide(request: &DecideRequest) -> Result<usize, BackupError> {
         realm_id: nodes[0].realm_id,
         nodes: members,
         events,
+        replaced_saves: proven_saves(&nodes, &decision.states)?,
     };
     cut.write(&request.output)?;
     Ok(cut.events.len())
+}
+
+/// The replaced saves of vaults. Only a node that holds their shard by the decided `states` can
+/// publish the later save, so the word of another one counts for nothing.
+fn proven_saves(
+    nodes: &[NodeStates],
+    states: &[AdminDocumentState],
+) -> Result<Vec<DocumentTarget>, BackupError> {
+    let config = states.iter().find_map(whole_config);
+    let config = config.ok_or_else(|| refused("the decision holds no settings".to_string()))?;
+    let mut proven = Vec::new();
+    for node in nodes {
+        for save in &node.replaced_saves {
+            if holds(&config, save, node.node_id)? {
+                proven.push(save.clone());
+            }
+        }
+    }
+    Ok(proven)
 }
 
 /// The key of the realm and the id of the node that holds it.
@@ -286,14 +308,9 @@ fn complete(
         return Ok(());
     };
     // This release would read a hidden compute page as a realm without runs.
-    let hidden = config.portal_features.get("compute") == Some(&false);
-    if hidden && !config.features.contains_key(&Feature::Runs) {
+    if hides_compute(&config) && !config.features.contains_key(&Feature::Runs) {
         let mut features = config.features;
-        let on = FeatureMode::Scoped {
-            default: true,
-            groups: BTreeMap::new(),
-        };
-        features.insert(Feature::Runs, on);
+        features.insert(Feature::Runs, KEPT_RUNS);
         let actor = Actor {
             node_id: decider,
             user_id: UserId::nil(config.realm_id),
@@ -309,6 +326,16 @@ fn complete(
         );
     }
     Ok(())
+}
+
+/// The policy that keeps the runs of a realm whose portal hides the compute page.
+pub(super) const KEPT_RUNS: FeatureMode = FeatureMode::Scoped {
+    default: true,
+    groups: BTreeMap::new(),
+};
+
+pub(super) fn hides_compute(config: &RealmConfigDocument) -> bool {
+    config.portal_features.get("compute") == Some(&false)
 }
 
 fn new_event() -> NewEvent {

@@ -220,6 +220,7 @@ fn holding(seed: u8, states: Vec<AdminDocumentState>) -> NodeStates {
         states,
         roles: Vec::new(),
         open_changes: Vec::new(),
+        replaced_saves: Vec::new(),
     }
 }
 
@@ -359,6 +360,25 @@ fn tells_leaving_documents() {
     let unheld = nodes(placed_settings(None, vec![nowhere]));
     let error = Decision::new(&unheld, node(1)).err().unwrap().to_string();
     assert!(error.contains("is on no node afterwards"), "{error}");
+}
+
+// A node outside the shard cannot publish the later save, so its mark counts for nothing.
+#[test]
+fn holders_prove_saves() {
+    let config = placed_settings(Some(1), Vec::new());
+    let save = DocumentTarget::VaultRevision {
+        realm_id: REALM,
+        user_id: user(1),
+        revision_id: Ulid::nil(),
+    };
+    let proven = |seed: usize| {
+        let mut nodes = [1, 2].map(|seed| holding(seed, vec![config.clone()]));
+        nodes[seed].replaced_saves.push(save.clone());
+        proven_saves(&nodes, &nodes[0].states).unwrap()
+    };
+    let mut found = [proven(0), proven(1)];
+    found.sort_by_key(Vec::len);
+    assert_eq!(found, [Vec::new(), vec![save.clone()]]);
 }
 
 // Two nodes each removed another administrator, and the old release kept no trace of whom.

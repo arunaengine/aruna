@@ -60,6 +60,9 @@ mod storage;
 mod tests;
 mod tokens;
 
+/// Exit status of a comparison that found nothing but could not compare everything. Clap ends with 2.
+const NOT_COMPARED_EXIT: u8 = 3;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run_command().await {
@@ -68,7 +71,10 @@ async fn main() -> ExitCode {
             // The last words of a command line tool, so standard error and not tracing: the
             // operator reads the message and its causes instead of the Debug form.
             eprintln!("{}", error_text(&error));
-            ExitCode::FAILURE
+            match error {
+                CliError::NotCompared => ExitCode::from(NOT_COMPARED_EXIT),
+                _ => ExitCode::FAILURE,
+            }
         }
     }
 }

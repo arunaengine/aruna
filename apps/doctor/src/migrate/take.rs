@@ -5,24 +5,32 @@
 use super::decide::{RealmCut, whole_config};
 use super::export::NodeStates;
 use super::join::holds;
+use super::rows::decode;
 use crate::error::CliError;
 use crate::merge::refused;
 use crate::repair::node_layout::open_stopped;
-use aruna_core::document::DocumentOutboxEvent;
+use aruna_core::document::{
+    DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget, ShardManifestEntry,
+};
 use aruna_core::document_apply::stated::DecidedPlan;
 use aruna_core::federation::Signed;
-use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+use aruna_core::keyspaces::{
+    NODE_STATE_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, VAULT_RETIRED_KEYSPACE,
+    VAULT_REVISION_KEYSPACE,
+};
 use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::state_event::StateEvent;
 use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
+use aruna_core::structs::identity::user::vault::VaultRevision;
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::types::Key;
+use aruna_core::types::{Key, KeySpace, Value};
 use aruna_ops_identity::sync::outbox::record::{new_identified_record, outbox_write_entry};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::worker::FjallStorage;
-use commonstorage::OpenOptions;
 use commonstorage::backup::BackupError;
+use commonstorage::{Database, OpenOptions, Readable};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use ulid::Ulid;
 
@@ -51,6 +59,8 @@ async fn take(request: &TakeRequest) -> Result<usize, BackupError> {
     let folder = &request.database_path;
     let database = open_stopped(folder, OpenOptions::new().read_only(true))?;
     let node = NodeStates::read(&database)?;
+    let mut deletes = replaced_rows(&database, &cut.replaced_saves)?;
+    deletes.push((NODE_STATE_KEYSPACE, Key::from(MIGRATION_ROW)));
     let kind = database.kind();
     drop(database);
     if node.realm_id != cut.realm_id {
@@ -85,9 +95,15 @@ async fn take(request: &TakeRequest) -> Result<usize, BackupError> {
         );
         outbox_write_entry(&record).map_err(|error| std::io::Error::other(error).into())
     });
+    let mut writes = writes.collect::<Result<Vec<_>, BackupError>>()?;
+    let saves = deletes
+        .iter()
+        .filter(|(space, _)| *space == VAULT_REVISION_KEYSPACE);
+    let marks = saves.map(|(_, save)| (VAULT_RETIRED_KEYSPACE, save.clone(), Value::from(&[][..])));
+    writes.extend(marks);
     let plan = DecidedPlan {
-        writes: writes.collect::<Result<_, BackupError>>()?,
-        deletes: vec![(NODE_STATE_KEYSPACE, Key::from(MIGRATION_ROW))],
+        writes,
+        deletes,
         realm_id: cut.realm_id,
         events: events.clone(),
     };
@@ -101,6 +117,39 @@ async fn take(request: &TakeRequest) -> Result<usize, BackupError> {
     storage.close().await;
     written.map_err(|error| refused(format!("nothing was written: {error}")))?;
     Ok(events.len())
+}
+
+/// The rows of the replaced `saves` that this node still has, with their announcements. It missed
+/// the next save, and would bring back what the user deleted since.
+fn replaced_rows(
+    node: &Database,
+    saves: &[DocumentTarget],
+) -> Result<Vec<(KeySpace, Key)>, BackupError> {
+    let saves: HashSet<_> = saves.iter().collect();
+    let mut found = Vec::new();
+    for space in [
+        VAULT_REVISION_KEYSPACE,
+        SHARD_MANIFEST_KEYSPACE,
+        SYNC_OUTBOX_KEYSPACE,
+    ] {
+        let Some(rows) = node.existing_keyspace(space)? else {
+            continue;
+        };
+        for row in node.snapshot().iter(&rows) {
+            let (key, value) = row.into_inner()?;
+            let target = match space {
+                VAULT_REVISION_KEYSPACE => decode::<VaultRevision>(&value).map(|row| row.target()),
+                SHARD_MANIFEST_KEYSPACE => {
+                    decode::<ShardManifestEntry>(&value).map(|row| row.target)
+                }
+                _ => decode::<DocumentOutboxRecord>(&value).map(|row| row.target),
+            };
+            if saves.contains(&target.map_err(std::io::Error::other)?) {
+                found.push((space, Key::from(&key[..])));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The decided documents that this node keeps: those of the whole realm and of its own shards.
@@ -119,4 +168,4 @@ fn held_events(cut: &RealmCut, node: &NodeStates) -> Result<Vec<Signed<StateEven
 
 #[cfg(test)]
 #[path = "take_tests.rs"]
-mod tests;
+pub(super) mod tests;

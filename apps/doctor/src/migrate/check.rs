@@ -5,15 +5,16 @@
 
 use super::check_form;
 use super::compare::{
-    AUTHOR, Entry, Finding, Form, KindSum, Line, NEWEST, NodeLine, Place, SETTLE_PLACEMENT,
-    ShardSum, Weight, short,
+    AUTHOR, Entry, FLOOR, Finding, Form, GRAPH_STATE, KindSum, Line, NEWEST, NodeLine, Place,
+    REPLACED, RUNS, SETTLE_PLACEMENT, ShardSum, Weight, short,
 };
+use super::decide::{KEPT_RUNS, hides_compute};
 use super::kinds::{Kind, kind_of};
 use super::rows::{OldNode, RowError, decode};
 use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
 use crate::merge::refused;
-use crate::repair::cursor_repair::{GraphRow, graph_clock, graph_meta};
+use crate::repair::cursor_repair::{GraphMeta, GraphRow, graph_clock, graph_meta};
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::auth::LASTING_GRANT_SECS;
@@ -35,8 +36,10 @@ use aruna_core::storage_entries::{
 };
 use aruna_core::structs::execution::notification_watch::parse_watch_key;
 use aruna_core::structs::identity::auth::Role;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
+use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmConfigDocument};
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::persistent_id::PersistentIdMapping;
@@ -49,13 +52,14 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::format::StoredLayout;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::structs::storage::usage::DIRTY_PREFIX;
 use aruna_core::types::RoleId;
 use aruna_core::user::id::UserId;
 use blake3::Hasher;
 use byteview::ByteView;
 use commonstorage::backup::BackupError;
 use commonstorage::{Database, OpenOptions, Readable, Snapshot};
-use craqle::{Dot, VectorClock};
+use craqle::{Dot, GraphReplicaSnapshot, VectorClock};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;
@@ -123,7 +127,10 @@ fn write_result(request: CheckRequest) -> Result<(), BackupError> {
         let output = output.display();
         return Err(refused(format!("{output} exists already; name a new file")));
     }
-    check_target_path(&[&request.database_path], &output)?;
+    let others = [&request.craqle_path, &request.sync_path, &request.files_at];
+    let others = others.into_iter().flatten().map(PathBuf::as_path);
+    let folders: Vec<_> = others.chain([request.database_path.as_path()]).collect();
+    check_target_path(&folders, &output)?;
     let check = Check::read(request)?;
     let findings = check.findings();
     let file = File::create_new(&output)?;
@@ -155,8 +162,8 @@ pub(super) struct Check {
     holders: BTreeMap<String, ShardSet>,
     held: ShardSet,
     entries: BTreeMap<(&'static str, String), Held>,
-    /// What is wrong and where, with the number of cases and the first of them.
-    findings: BTreeMap<(&'static str, String), (Weight, u64, String)>,
+    /// What is wrong and where.
+    findings: BTreeMap<(&'static str, String), Finding>,
     /// The documents by the id the graph store gives their graph.
     graphs: HashMap<[u8; 16], String>,
     /// The short names of the stored copies in order, and of those whose file is not as it should be.
@@ -207,14 +214,21 @@ impl Check {
             node: node.to_string(),
             form: self.node.form(),
             untouched: self.node.is_untouched(),
+            waits: (self.node.get(names::NODE_STATE_KEYSPACE, MIGRATION_ROW)?).is_some(),
             realm_nodes: others.map(|other| other.node_id.clone()).collect(),
             holders: self.holders,
         }))?;
         let (mut kinds, mut shards) = (BTreeMap::new(), BTreeMap::new());
-        for ((kind, id), held) in self.entries {
+        for ((kind, id), mut held) in self.entries {
             // Only rows that are left over name such a document, which the findings tell.
             if kind == "document" && held.facts.is_empty() {
                 continue;
+            }
+            // Whoever became a holder of a deleted document later got only its deletion.
+            if held.has("delete") && !held.has("record") {
+                let facts = held.facts.iter_mut();
+                let facts = facts.filter(|(name, ..)| !["delete", NEWEST].contains(&&**name));
+                facts.for_each(|(_, is_own, _)| *is_own = true);
             }
             let entry = held.into_entry(kind, id);
             KindSum::add(&mut kinds, &entry);
@@ -233,25 +247,19 @@ impl Check {
     }
 
     fn findings(&self) -> Vec<Finding> {
-        let findings = self.findings.iter();
-        let findings = findings.map(|((what, at), (weight, number, first))| Finding {
-            weight: *weight,
-            what: what.to_string(),
-            at: at.clone(),
-            number: *number,
-            first: first.clone(),
-        });
-        findings.collect()
+        self.findings.values().cloned().collect()
     }
 
     fn open(request: CheckRequest) -> Result<Self, BackupError> {
         let node = StoppedNode::open(&request)?;
-        let config = node
-            .rows(names::REALM_CONFIG_KEYSPACE)?
-            .next()
-            .transpose()?;
-        let Some((_, config)) = config else {
-            return Err(refused("the node holds no settings of a realm".to_string()));
+        let state = node.get(names::NODE_STATE_KEYSPACE, names::NODE_STATE_KEY)?;
+        let state = state.map(|state| decode::<PersistedNodeState>(&state));
+        let state = state.transpose().map_err(std::io::Error::other)?;
+        let config = state.map(|state| node.get(names::REALM_CONFIG_KEYSPACE, &state.realm_id.0));
+        let Some(config) = config.transpose()?.flatten() else {
+            return Err(refused(
+                "the node holds no settings of its realm".to_string(),
+            ));
         };
         let config: RealmConfigDocument =
             decode_short(&config, 6, node.is_untouched()).map_err(|error| {
@@ -319,8 +327,8 @@ impl Check {
             }
         }
         if let Some(first) = first.as_ref().filter(|_| self.node.is_untouched()) {
-            let found = (Weight::Unchecked, unreadable, first.clone());
-            self.findings.insert((OTHER_ROWS, name.to_string()), found);
+            let found = self.find(Weight::Unchecked, OTHER_ROWS, name, first);
+            found.number = unreadable;
         } else if let Some(first) = first {
             self.problems.push(format!(
                 "{unreadable} rows of the keyspace {name} have an unknown form, the first one is \
@@ -346,6 +354,9 @@ impl Check {
         value: &[u8],
     ) -> Result<(), RowError> {
         match name {
+            names::REALM_CONFIG_KEYSPACE if key != self.config.realm_id.0 => {
+                return Err(RowError::unreadable("it is not of the realm of this node"));
+            }
             names::REALM_CONFIG_KEYSPACE => return self.add_settings(),
             names::AUTH_KEYSPACE => match <[u8; 16]>::try_from(key) {
                 Ok(group) => {
@@ -383,23 +394,32 @@ impl Check {
                 self.user(user_id).count("logins", key, value);
             }
             names::USER_KEYSPACE => {
-                let user = encoded(&decode::<User>(value)?)?;
+                let mut user: User = decode(value)?;
+                // Their order means nothing, and the decision of the realm sorts them.
+                user.subject_ids.sort();
                 let user_id = UserId::from_storage_key(key)?;
-                self.user(user_id).count("record", key, &user);
+                self.user(user_id).count("record", key, &encoded(&user)?);
             }
-            names::VAULT_REVISION_KEYSPACE | names::USER_KEY_KEYSPACE => {
+            names::VAULT_REVISION_KEYSPACE
+            | names::USER_KEY_KEYSPACE
+            | names::VAULT_RETIRED_KEYSPACE => {
                 let (user_id, revision_id) = parse_watch_key(key)?;
                 let place = self.place(&DocumentTarget::VaultRevision {
                     realm_id: self.config.realm_id,
                     user_id,
                     revision_id,
                 });
-                let fact = match name {
-                    names::USER_KEY_KEYSPACE => "public keys",
-                    _ => "saves",
-                };
                 let held = self.entry("vault", &user_id.to_string(), place);
-                held.count(fact, key, value);
+                let save = format!("save {revision_id}");
+                match name {
+                    names::USER_KEY_KEYSPACE => held.count("public keys", key, value),
+                    // Another holder may never have had the replaced save.
+                    names::VAULT_RETIRED_KEYSPACE => {
+                        let mark = format!("{REPLACED}{save}").into();
+                        held.facts.push((mark, true, Fact::Number(1)));
+                    }
+                    _ => held.add_row(save.into(), false, key, value),
+                }
             }
             names::DISTRIBUTION_KEYSPACE => {
                 let id = Ulid::from_bytes(id_bytes(key)?).to_string();
@@ -452,9 +472,8 @@ impl Check {
                     .links += links;
             }
             names::NODE_STATE_KEYSPACE if key == MIGRATION_ROW => {
-                let what = "steps that the realm still has to take together";
                 let step = String::from_utf8_lossy(value);
-                self.find(Weight::Left, what, "this node", &step);
+                self.find(Weight::Left, NOT_READY, "this node", &step);
             }
             names::S3_BUCKET_KEYSPACE => {
                 let bucket: BucketInfo = decode(value)?;
@@ -479,6 +498,7 @@ impl Check {
                 let graph = GraphRow::decode(value).map_err(RowError::unreadable)?;
                 let id = id_bytes(key)?;
                 if let Some(meta) = &graph.meta {
+                    self.add_rights(&id, meta)?;
                     self.add_clock(&id, &meta.clock)?;
                 }
                 for (quad, dots) in graph.quads {
@@ -492,8 +512,15 @@ impl Check {
 
     /// Adds each part of the settings and each revoked token.
     fn add_settings(&mut self) -> Result<(), RowError> {
-        let settings = serde_json::to_value(&self.config).map_err(RowError::unreadable)?;
+        let mut settings = lasting(&self.config);
         let held = self.entry("realm settings", "all", Place::Everywhere);
+        held.number(FLOOR, settings.revocation_floor);
+        // `decide` adds this one policy, so it is a fact of its own.
+        if hides_compute(&settings) && settings.features.get(&Feature::Runs) == Some(&KEPT_RUNS) {
+            settings.features.remove(&Feature::Runs);
+            held.count(RUNS, b"", b"");
+        }
+        let settings = serde_json::to_value(settings).map_err(RowError::unreadable)?;
         for (part, value) in settings.as_object().into_iter().flatten() {
             // Every node moves the floor on its own, and the tokens follow.
             if part.starts_with("revo") {
@@ -510,13 +537,11 @@ impl Check {
         }
         let changes = self.config.placement_transitions.iter();
         let changes = changes.filter(|change| !change.is_terminal());
-        let changes = changes.map(|change| {
-            let (shards, told) = self.tell_change(change);
-            let id = change.plan.transition_id.to_string();
-            ((OPEN_CHANGES, id), (Weight::Lost, shards, told))
-        });
-        let changes: Vec<_> = changes.collect();
-        self.findings.extend(changes);
+        let changes = changes.map(|change| (change.plan.transition_id, self.tell_change(change)));
+        for (id, (shards, told)) in changes.collect::<Vec<_>>() {
+            let found = self.find(Weight::Lost, OPEN_CHANGES, &id.to_string(), &told);
+            found.number = shards;
+        }
         for token in self.config.revoked_tokens.clone() {
             // The migration lets each entry end a week later, as this release reads it.
             let ends = match self.node.form() {
@@ -524,8 +549,9 @@ impl Check {
                 Form::New => token.expires_at,
             };
             let id = token.token_hash.get(..16).unwrap_or(&token.token_hash);
-            self.entry("revoked token", id, Place::Everywhere)
-                .text("refused until", ends.to_string());
+            let held = self.entry("revoked token", id, Place::Everywhere);
+            held.text("refused until", ends.to_string());
+            held.count("token", token.token_hash.as_bytes(), b"");
         }
         Ok(())
     }
@@ -584,11 +610,7 @@ impl Check {
             if (state.as_ref()).is_some_and(|state| state.administrator_role(*role_id, None)) {
                 continue;
             }
-            let found = self
-                .findings
-                .entry((NO_DEFINITION, "this node".to_string()));
-            let (_, number, roles) = found.or_insert_with(|| (weight, 0, String::new()));
-            *number += 1;
+            let roles = &mut self.find(weight, NO_DEFINITION, "this node", "").first;
             // There are few of them, so each one is named.
             let comma = if roles.is_empty() { "" } else { ", " };
             roles.push_str(&format!("{comma}role {role_id} ({name}) of {of}"));
@@ -615,9 +637,13 @@ impl Check {
                 ("record", encoded(&record)?)
             }
             names::EVENT_LOG_KEYSPACE => {
-                let (revision, content) = read_event(self.node.form(), key, value)?;
+                let (revision, content, state) = read_event(self.node.form(), key, value)?;
                 let held = self.document(document);
                 held.count("events", &revision.1.to_bytes(), &content);
+                if let Some(state) = state {
+                    let name = format!("{GRAPH_STATE}{}", revision.1);
+                    held.add_row(name.into(), false, b"", &state);
+                }
                 held.newest = held.newest.max(Some(revision));
                 return Ok(());
             }
@@ -634,6 +660,8 @@ impl Check {
             }
             names::RAW_REVISION_KEYSPACE => {
                 let (_, _, shown, _) = decode::<ShownState>(value)?;
+                // It also holds the last edit of the owner while a profile refuses that one.
+                self.document(document).count_own("kept text", key, value);
                 let shown = shown.map(|shown| (shown.winning_event_id, shown.jsonld));
                 ("shown text", encoded(&shown)?)
             }
@@ -735,8 +763,14 @@ impl Check {
                     }
                     _ => ("other revision", hex::encode(target.storage_key())),
                 };
+                let fact = match other {
+                    DocumentTarget::VaultRevision { revision_id, .. } => {
+                        format!("save {revision_id}").into()
+                    }
+                    _ => "revisions".into(),
+                };
                 let held = self.entry(kind, &id, place);
-                held.count("revisions", key, &encoded(&revision)?);
+                held.add_row(fact, false, key, &encoded(&revision)?);
                 return Ok(());
             }
         };
@@ -779,13 +813,14 @@ impl Check {
         let folder = self.folders.entry(root.clone());
         if !*folder.or_insert_with(|| root.is_dir()) {
             let at = root.display().to_string();
-            self.find(Weight::Unchecked, NO_FOLDER, &storage, &at);
+            self.find_case(Weight::Unchecked, (NO_FOLDER, &storage), (&at, key));
             return Ok(());
         }
         let file = root.join(location.get_storage_path().map_err(RowError::unreadable)?);
         if let Some(fault) = self.file_fault(&file, location)? {
             self.lost_copies.push(copy);
-            self.find(Weight::Lost, fault, &storage, &file.display().to_string());
+            let file = file.display().to_string();
+            self.find_case(Weight::Lost, (fault, &storage), (&file, key));
         }
         Ok(())
     }
@@ -874,21 +909,31 @@ impl Check {
         let clock = match kind {
             b'K' => graph_clock(value).map_err(RowError::unreadable)?,
             b'M' => {
+                let meta = graph_meta(value).map_err(RowError::unreadable)?;
+                self.add_rights(&graph, &meta)?;
                 let clock = [&b"K"[..], &graph].concat();
                 if (self.node.get(names::CRAQLE_GRAPHS_KEYSPACE, &clock)?).is_some() {
                     return Ok(());
                 }
-                graph_meta(value).map_err(RowError::unreadable)?.clock
+                meta.clock
             }
             _ => return Ok(()),
         };
         self.add_clock(&graph, &clock)
     }
 
+    /// Adds who may read a graph, which only its row of metadata tells.
+    fn add_rights(&mut self, graph: &[u8; 16], meta: &GraphMeta) -> Result<(), RowError> {
+        let rights = encoded(&meta.policy)?;
+        if let Some(held) = self.graph(graph) {
+            held.count("graph rights", b"", &rights);
+        }
+        Ok(())
+    }
+
     fn add_clock(&mut self, graph: &[u8; 16], clock: &VectorClock) -> Result<(), RowError> {
-        // An actor without a change only tells which node made the graph.
         let mut clock = clock.clone();
-        clock.0.retain(|_, counter| *counter > 0);
+        drop_idle(&mut clock);
         let clock = encoded(&clock)?;
         if let Some(held) = self.graph(graph) {
             held.count("graph clock", b"", &clock);
@@ -922,6 +967,10 @@ impl Check {
 
     /// Counts a row that no other question is about.
     fn add_other(&mut self, name: &str, kind: Kind, key: &[u8], value: &[u8]) {
+        if self.node.form() == Form::New && names::RETIRED_KEYSPACES.contains(&name) {
+            let what = "rows with which this release does not start";
+            self.find(Weight::Lost, what, name, &hex::encode(key));
+        }
         let id = match name {
             name if name.starts_with(names::GRAPH_SPACE_PREFIX) => "graph store",
             name if name.starts_with(names::SYNC_SPACE_PREFIX) => "document sync",
@@ -930,6 +979,11 @@ impl Check {
         // The other rows only mark a root as checked.
         let is_root = name == names::SOURCE_ROOT_KEYSPACE && key.len() == ROOT_KEY_BYTES;
         match kind {
+            // A mark that the node still has to count something anew.
+            Kind::Keep if name == names::NODE_STATS_KEYSPACE && key.starts_with(DIRTY_PREFIX) => {
+                let held = self.entry(CHANGED_KEYSPACE, "marks in usage_node_stats", Place::Node);
+                held.number("rows", 1);
+            }
             Kind::Keep if !MORE_ROWS.contains(&name) => {
                 let held = self.entry("keyspace", id, Place::Node);
                 held.count_own("rows", key, value);
@@ -1026,9 +1080,29 @@ impl Check {
         }
     }
 
-    fn find(&mut self, weight: Weight, what: &'static str, at: &str, first: &str) {
+    fn find(&mut self, weight: Weight, what: &'static str, at: &str, first: &str) -> &mut Finding {
+        self.find_case(weight, (what, at), (first, first.as_bytes()))
+    }
+
+    /// Adds a case with an `id` that stays, although `first` may tell it in other words later.
+    fn find_case(
+        &mut self,
+        weight: Weight,
+        (what, at): (&'static str, &str),
+        (first, id): (&str, &[u8]),
+    ) -> &mut Finding {
         let found = self.findings.entry((what, at.to_string()));
-        found.or_insert_with(|| (weight, 0, first.to_string())).1 += 1;
+        let found = found.or_insert_with(|| Finding {
+            weight,
+            what: what.to_string(),
+            at: at.to_string(),
+            number: 0,
+            first: first.to_string(),
+            cases: 0,
+        });
+        found.number += 1;
+        found.cases = found.cases.wrapping_add(short_name(id));
+        found
     }
 
     fn entry(&mut self, kind: &'static str, id: &str, place: Place) -> &mut Held {
@@ -1076,6 +1150,9 @@ impl Check {
 
 /// The finding that names each case, and that no migrated node may have.
 pub(super) const NO_DEFINITION: &str = "administrator roles without a recorded definition";
+/// The state of every node between `migrate` and the decision of its realm.
+pub(super) const NOT_READY: &str = "not ready to start, since the realm has not decided yet \
+                                    (`realm export`, `realm decide` and `realm take`)";
 /// Rows of a node without the first step, which brings them up to date.
 pub(super) const OTHER_ROWS: &str = "rows of an unknown form, which were not compared";
 /// The finding that only the old release can solve.
@@ -1269,9 +1346,12 @@ impl Held {
     }
 }
 
-/// The time and id of an event and its content, which is the same for both forms: the new one gives
-/// the kinds of events other numbers.
-fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<((u64, Ulid), Vec<u8>), RowError> {
+/// The time and id of an event, its content and the state in it.
+type ReadEvent = ((u64, Ulid), Vec<u8>, Option<Vec<u8>>);
+
+/// The content of an event is the same for both forms: the new one gives the kinds of events other
+/// numbers. Only the new one has a state for an edit from before release 3.0.0-alpha.134.
+fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<ReadEvent, RowError> {
     type Head = (Ulid, MetadataRegistryRecord, UserId, NodeId);
     let (head, rest) = postcard::take_from_bytes::<Head>(value)?;
     let (number, payload) = rest.split_first().ok_or_else(too_short)?;
@@ -1296,11 +1376,16 @@ fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<((u64, Ulid), Vec<
         return Err(RowError::unreadable("its key names another event"));
     }
     let mut content = encoded(&(head, kind))?;
-    // The state in a checkpoint is compared as the graph itself.
-    if kind != "checkpoint" {
-        content.extend_from_slice(payload);
-    }
-    Ok((revision, content))
+    let state = match (kind, form, number) {
+        ("checkpoint", Form::New, _) | (_, Form::Old, 6) => Some(read_state(payload)?),
+        // The old node has the graph itself to compare.
+        ("checkpoint", Form::Old, _) => None,
+        _ => {
+            content.extend_from_slice(payload);
+            None
+        }
+    };
+    Ok((revision, content, state))
 }
 
 /// Reads a row that the first step of the migration makes longer by `added` empty fields, if that
@@ -1314,6 +1399,24 @@ fn decode_short<T: DeserializeOwned>(
         true => decode(&[value, &vec![0; added]].concat()).map_err(|_| error),
         false => Err(error),
     })
+}
+
+/// The settings without the ended moves of shards and the maps that only those name, since each node
+/// clears both away by itself.
+fn lasting(config: &RealmConfigDocument) -> RealmConfigDocument {
+    let mut config = config.clone();
+    config
+        .placement_transitions
+        .retain(|change| !change.is_terminal());
+    let targets = config.placement_transitions.iter();
+    let targets = targets.map(|change| change.plan.target_map_epoch);
+    let active = config.placement_activations.iter();
+    let active = active.map(|activation| activation.candidate_map_epoch);
+    let used: BTreeSet<_> = (targets.chain(active).chain(config.newest_map_epoch())).collect();
+    config
+        .candidate_maps
+        .retain(|map| used.contains(&map.epoch));
+    config
 }
 
 /// Shard numbers in short: `0-5 7`.
@@ -1330,6 +1433,21 @@ fn tell_ranges(numbers: BTreeSet<u32>) -> String {
         false => format!("{first}-{last}"),
     });
     ranges.collect::<Vec<_>>().join(" ")
+}
+
+/// An actor without a change only tells which node made the graph.
+fn drop_idle(clock: &mut VectorClock) {
+    clock.0.retain(|_, counter| *counter > 0);
+}
+
+/// The state of a graph in the `payload` of a checkpoint, as every equal holder makes it of an edit
+/// from before release 3.0.0-alpha.134, and the time of the edit.
+fn read_state(payload: &[u8]) -> Result<Vec<u8>, RowError> {
+    let mut state: (Option<GraphReplicaSnapshot>, u64) = decode(payload)?;
+    if let Some(state) = &mut state.0 {
+        drop_idle(&mut state.clock);
+    }
+    encoded(&state)
 }
 
 /// The dots of a quad: a list as postcard writes it, or `D` and 40 bytes for each dot.
