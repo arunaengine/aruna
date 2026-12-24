@@ -390,6 +390,33 @@ fn reports_failed_child() {
     );
 }
 
+/// Stores a control file of the sample task as its child job would.
+async fn store_control(
+    context: &aruna_runner::driver::DriverContext,
+    run: &WorkflowRunRecord,
+    (name, text): (&str, &str),
+) {
+    let (bucket, folder) = attempt_folder(run, "run-7-1").expect("an output bucket");
+    let target = Target {
+        bucket,
+        key: format!("{folder}control/{name}"),
+        version: None,
+        owned: true,
+        node: None,
+    };
+    let write = WriteObjectOperation::new(
+        (run.clone(), run.node_id),
+        NodeRouting::default(),
+        target,
+        WriteBody::Bytes(text.into()),
+    );
+    let answer = aruna_runner::driver::drive(write, context).await;
+    assert!(
+        matches!(answer, Ok(HostRpcResult::UploadAck { .. })),
+        "{answer:?}"
+    );
+}
+
 // The code of an accepted end reaches the coordinator from the stored control files, without the
 // other numbers beside it, and the result is not kept, as a reuse would answer with 0.
 #[tokio::test]
@@ -400,34 +427,16 @@ async fn passes_accepted_code() {
     let dir = tempfile::tempdir().expect("a folder");
     let context = aruna_runner::testing::with_blob(&runs.fixture.context, dir.path()).await;
     let run = runs.started().await;
-    let (bucket, folder) = attempt_folder(&run, "run-7-1").expect("an output bucket");
-    let folder = format!("{folder}control/");
     let usage = "vmem 4096\nmemory_peak 2048\nexit_code 1\n";
-    for (name, text) in [
+    for file in [
         ("exit", "0\n"),
         ("manifest", "file out.txt\n"),
         ("usage", usage),
     ] {
-        let target = Target {
-            bucket: bucket.clone(),
-            key: format!("{folder}{name}"),
-            version: None,
-            owned: true,
-            node: None,
-        };
-        let write = WriteObjectOperation::new(
-            (run.clone(), run.node_id),
-            NodeRouting::default(),
-            target,
-            WriteBody::Bytes(text.into()),
-        );
-        let answer = drive(write, &context).await.expect("an answer");
-        assert!(
-            matches!(answer, HostRpcResult::UploadAck { .. }),
-            "{answer:?}"
-        );
+        store_control(&context, &run, file).await;
     }
-    let read = ControlFilesOperation::new(&run, bucket, folder);
+    let (bucket, folder) = attempt_folder(&run, "run-7-1").expect("an output bucket");
+    let read = ControlFilesOperation::new(&run, bucket, format!("{folder}control/"));
     let files = drive(read, &context).await.expect("the control files");
 
     let ran = projection(&Family::new([1; 32]), run.node_id, Vec::new());
@@ -443,6 +452,27 @@ async fn passes_accepted_code() {
         (Some(0), Some(1))
     );
     assert_eq!((finished.outputs.len(), finished.usage), (1, None));
+}
+
+// Only a usage file that is not there says that the task ended with 0: one that cannot be read
+// fails the read, so that no result is kept without its code.
+#[tokio::test]
+async fn unread_usage_fails() {
+    use aruna_runner::driver::drive;
+
+    let runs = runs().await;
+    let dir = tempfile::tempdir().expect("a folder");
+    let context = aruna_runner::testing::with_blob(&runs.fixture.context, dir.path()).await;
+    let run = runs.started().await;
+    let (bucket, folder) = attempt_folder(&run, "run-7-1").expect("an output bucket");
+    let folder = format!("{folder}control/");
+    let read = || ControlFilesOperation::new(&run, bucket.clone(), folder.clone());
+    let absent = drive(read(), &context).await;
+    assert_eq!(absent, Ok(BTreeMap::new()));
+    store_control(&context, &run, ("usage", "exit_code 1\n")).await;
+    std::fs::remove_dir_all(dir.path()).expect("removes the stored bytes");
+    let unread = drive(read(), &context).await;
+    assert!(unread.is_err(), "{unread:?}");
 }
 
 // A task with secrets gives back its usage file, and nothing fails where the wrapper wrote none:

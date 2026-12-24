@@ -68,6 +68,14 @@ impl ControlFilesOperation {
         }
     }
 
+    /// Goes on without a file that was not read, except the one that tells an accepted code from 0.
+    fn skip(&mut self, name: &str) -> Result<Next<BTreeMap<String, Vec<u8>>>, CatalogError> {
+        match name {
+            "usage" => Err(CatalogError::Storage("the usage file was not read".into())),
+            _ => self.get_next(),
+        }
+    }
+
     fn get_next(&mut self) -> Result<Next<BTreeMap<String, Vec<u8>>>, CatalogError> {
         let Some(name) = self.pending.pop() else {
             return Ok(Next::Done(std::mem::take(&mut self.files)));
@@ -128,7 +136,7 @@ impl Operation for ControlFilesOperation {
                 ) => self.get_next(),
                 Err(error) => {
                     warn!(%error, run = %self.run_id, file = name, "a control file was not read");
-                    self.get_next()
+                    self.skip(name)
                 }
             },
             ControlStep::Collect(name, _) => {
@@ -136,7 +144,7 @@ impl Operation for ControlFilesOperation {
                     Event::Job(JobEvent::CollectedUpTo(Ok(Some(bytes)))) => {
                         self.files.insert(name.to_owned(), bytes);
                     }
-                    Event::Job(JobEvent::CollectedUpTo(_)) => {}
+                    Event::Job(JobEvent::CollectedUpTo(_)) => return self.skip(name),
                     _ => return Err(crate::workflows::unexpected("JobEvent::CollectedUpTo")),
                 }
                 self.get_next()
