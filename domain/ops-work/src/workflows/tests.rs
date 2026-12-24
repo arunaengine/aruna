@@ -1036,6 +1036,50 @@ async fn packed_tools_kept() {
     assert_eq!(tool.record.files[0].path, "reverse/1/packed.cwl");
 }
 
+// A tool keeps the files it runs with: what its file names, what those name, and the config beside
+// a Nextflow script. Other files of the source stay out.
+#[tokio::test]
+async fn tool_companions_kept() {
+    let fixture = fixture().await;
+    let file = |path: &str, content: &str| SourceFile {
+        path: path.into(),
+        content: content.as_bytes().to_vec(),
+        executable: false,
+    };
+    let files = vec![
+        file(
+            "rules/Snakefile",
+            "rule plot:\n    script: \"../scripts/plot.py\"",
+        ),
+        file("rules/main.nf", "process PLOT { }"),
+        file("rules/nextflow.config", "process.container = 'debian'"),
+        file("scripts/plot.py", "from colors import red  # colors.py"),
+        file("scripts/colors.py", "red = 1"),
+        file("README.md", "Plots."),
+    ];
+    let snakemake = ["rules/Snakefile", "scripts/plot.py", "scripts/colors.py"];
+    let nextflow = ["rules/main.nf", "rules/nextflow.config"];
+    for (language, kept) in [
+        (StoredWorkflowLanguage::Snakemake, &snakemake[..]),
+        (StoredWorkflowLanguage::Nextflow, &nextflow[..]),
+    ] {
+        let source = ExtractSource::Files {
+            files: files.clone(),
+            entrypoint: kept[0].into(),
+            language,
+        };
+        let extract = ExtractToolsOperation::new(&fixture.alice, fixture.group_a, source, false);
+        let shown = drive(extract, &fixture.context).await.unwrap();
+        let stored = shown.tools[0].record.files.iter();
+        let stored: Vec<_> = stored.map(|file| file.path.as_str()).collect();
+        let expected: Vec<_> = kept
+            .iter()
+            .map(|path| format!("reverse/1/{path}"))
+            .collect();
+        assert_eq!(stored, expected);
+    }
+}
+
 #[tokio::test]
 async fn extracts_tools() {
     let fixture = fixture().await;

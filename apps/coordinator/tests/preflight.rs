@@ -302,9 +302,26 @@ const SHOUT_RULE: &str = r#"rule shout:
         "tr a-z A-Z < {input.text} > {output.shouted}"
 "#;
 
-/// Lowers a workflow with two steps of the tool in `file` and plays it with the wir and `beside`.
-async fn plays_beside(host: &mut FakeHost, file: (&str, &str), beside: &[(&str, &str)]) -> bool {
-    let catalog_tools = tool_cards(host, &[file], file.0).await;
+/// A rule that runs a script of its own beside it.
+const SCRIPT_RULE: &str = r#"rule shout:
+    input:
+        text="text.txt"
+    output:
+        shouted="shouted.txt"
+    container:
+        "docker://debian:stable-slim"
+    script:
+        "scripts/shout.py"
+"#;
+
+/// Lowers a workflow with two steps of the tool in the first of `files` and plays it with the wir
+/// and `beside`. Answers the scripts that lowering made, or nothing when it does not play.
+async fn plays_beside(
+    host: &mut FakeHost,
+    files: &[(&str, &str)],
+    beside: &[(&str, &str)],
+) -> Option<String> {
+    let catalog_tools = tool_cards(host, files, files[0].0).await;
     let (id, version) = (&catalog_tools[0]["id"], &catalog_tools[0]["version"]);
     let uwe_yaml = format!(
         "uwe_version: \"1\"\nname: loud\ninputs:\n  text:\n    type: file\nsteps:\n  first:\n    \
@@ -315,7 +332,7 @@ async fn plays_beside(host: &mut FakeHost, file: (&str, &str), beside: &[(&str, 
         .preflight(PreflightKind::LowerComposed {
             uwe_yaml,
             catalog_tools,
-            tool_files: source(&[file]),
+            tool_files: source(files),
         })
         .await;
     let Ok(PreflightResult::LowerComposed(lowering)) = result else {
@@ -325,6 +342,8 @@ async fn plays_beside(host: &mut FakeHost, file: (&str, &str), beside: &[(&str, 
     let mut files = vec![("workflow.wir.json", wir.as_str())];
     files.extend(beside);
     let mut source = source(&files);
+    let scripts = lowering.files.iter().map(|file| file.content.as_slice());
+    let scripts = String::from_utf8(scripts.collect::<Vec<_>>().concat()).expect("text");
     source.files.extend(lowering.files);
     let result = host
         .preflight(PreflightKind::DryRun {
@@ -336,9 +355,10 @@ async fn plays_beside(host: &mut FakeHost, file: (&str, &str), beside: &[(&str, 
         })
         .await;
     let Ok(PreflightResult::DryRun { diagnostics, .. }) = result else {
-        return false;
+        return None;
     };
-    !(diagnostics.iter()).any(|diagnostic| diagnostic.severity == Severity::Error)
+    let failed = (diagnostics.iter()).any(|diagnostic| diagnostic.severity == Severity::Error);
+    (!failed).then_some(scripts)
 }
 
 // The wir of a composed workflow names the file of a tool by its relative path, so the node sends
@@ -347,8 +367,8 @@ async fn plays_beside(host: &mut FakeHost, file: (&str, &str), beside: &[(&str, 
 async fn lowered_reads_tools() {
     let (mut host, _) = FakeHost::greeted(CoordinatorMode::Preflight, "pre-files").await;
     let file = ("shout/1/shout.cwl", SHOUT_CWL);
-    assert!(!plays_beside(&mut host, file, &[]).await);
-    assert!(plays_beside(&mut host, file, &[file]).await);
+    assert!(plays_beside(&mut host, &[file], &[]).await.is_none());
+    assert!(plays_beside(&mut host, &[file], &[file]).await.is_some());
     host.shutdown().await.expect("a clean end");
 }
 
@@ -357,13 +377,20 @@ async fn lowered_reads_tools() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lowered_brings_wrappers() {
     let (mut host, _) = FakeHost::greeted(CoordinatorMode::Preflight, "pre-wrap").await;
-    let tools = [
-        ("reverse/1/reverse.yaml", REVERSE_TOOL),
-        ("shout/1/main.nf", SHOUT_NF),
-        ("shout/2/Snakefile", SHOUT_RULE),
+    let script = ("shout/3/scripts/shout.py", "print('SHOUT')");
+    let tools: [(&[_], &str); 4] = [
+        (&[("reverse/1/reverse.yaml", REVERSE_TOOL)], "reverse"),
+        (&[("shout/1/main.nf", SHOUT_NF)], "../shout/1/main.nf"),
+        (&[("shout/2/Snakefile", SHOUT_RULE)], "rule shout"),
+        (
+            &[("shout/3/Snakefile", SCRIPT_RULE), script],
+            "../shout/3/scripts/shout.py",
+        ),
     ];
-    for file in tools {
-        assert!(plays_beside(&mut host, file, &[file]).await, "{}", file.0);
+    for (files, named) in tools {
+        let scripts = plays_beside(&mut host, files, files).await;
+        let scripts = scripts.unwrap_or_else(|| panic!("{} does not play", files[0].0));
+        assert!(scripts.contains(named), "{scripts}");
     }
     host.shutdown().await.expect("a clean end");
 }
