@@ -4,12 +4,12 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use aruna::inbound::{IncomingFixture, initialize_incoming_fixture};
+use crate::merge::peer_tests::{CAP, Peer};
+use crate::migrate::check::{Check, CheckRequest};
+use crate::migrate::compare::Comparison;
 use aruna::tasks::incoming::outbox::drive_sync_drain;
-use aruna::tasks::incoming::restore::start_task_queues;
 use aruna_clock::testing::poll_until;
 use aruna_core::keyspaces::RAW_REVISION_KEYSPACE;
-use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::placement::transition::{TransitionRequest, plan_transition};
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::placement::record::NodePlacementEntry;
@@ -21,126 +21,14 @@ use aruna_ops_identity::realm::mutate_placement::{MutatePlacementConfig, RealmPl
 use aruna_ops_identity::shard::restore::RestoreTopicsOperation;
 use aruna_ops_identity::shard::verify::VerifyHeldOperation;
 use aruna_ops_identity::sync::reconcile::SyncTopicsOperation;
-use aruna_p2p::NetHandle;
-use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_runner::driver::drive_retry;
-use aruna_runner::jobs::runtime::JobsRuntime;
-use aruna_scheduler::TaskHandle;
-use aruna_scheduler::shutdown::Shutdown;
-use aruna_storage::storage::worker::FjallStorage;
-use aruna_test_harness::metadata::open_graphs;
 use commonstorage::backup::RowWriter;
 use commonstorage::{DatabaseKind, OpenOptions};
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
 use tokio::runtime::Runtime;
 
-/// A hang cap, never a speed bound.
-const CAP: Duration = Duration::from_secs(300);
-
-/// A node on its own runtime, so that a stop ends everything that holds its database.
-struct Node {
-    runtime: Runtime,
-    context: Arc<DriverContext>,
-    net: NetHandle,
-    incoming: IncomingFixture,
-    queues: Shutdown,
-}
-
-impl Node {
-    fn start(root: &Path, kind: DatabaseKind, secret: &iroh::SecretKey, realm: RealmId) -> Self {
-        let runtime = Runtime::new().unwrap();
-        let (context, net, incoming, queues) = runtime.block_on(async {
-            let (path, policy) = (root.to_str().unwrap(), FjallPersistPolicy::Buffer);
-            let storage = FjallStorage::open_database(kind, path, policy, CACHE_BYTES, SLOW_CALL);
-            let storage = storage.unwrap();
-            let settings = NetConfig {
-                bind_addr: "127.0.0.1:0".parse().unwrap(),
-                secret_key: Some(secret.clone()),
-                realm_id: realm,
-                discovery_method: DiscoveryMethod::None,
-                relay_method: RelayMethod::None,
-                ..NetConfig::default()
-            };
-            let net = NetHandle::new(settings, storage.clone()).await.unwrap();
-            let tasks = TaskHandle::new();
-            let graphs = open_graphs(&root.join("craqle"), &net, &storage);
-            let context = Arc::new(DriverContext {
-                net_handle: Some(net.clone()),
-                graph_handle: Some(graphs),
-                task_handle: Some(tasks.clone()),
-                ..DriverContext::storage_only(storage)
-            });
-            let incoming = initialize_incoming_fixture(context.clone()).unwrap();
-            let queues = Shutdown::new();
-            start_task_queues(context.clone(), tasks, JobsRuntime::new(), &queues).await;
-            (context, net, incoming, queues)
-        });
-        Self {
-            runtime,
-            context,
-            net,
-            incoming,
-            queues,
-        }
-    }
-
-    fn rows(&self) -> NodeRows {
-        let mut rows = NodeRows::new();
-        self.runtime.block_on(async {
-            for space in KEYSPACE_CATALOG {
-                for (key, value) in scan_prefix(&self.context.storage_handle, space, b"").await {
-                    rows.insert((space.to_string(), key.to_vec()), value.to_vec());
-                }
-            }
-        });
-        rows
-    }
-
-    /// Waits until the outbox is empty and every other node confirmed all events of this one.
-    fn wait_delivered(&self) {
-        let mut seen = String::new();
-        let delivered = self.runtime.block_on(poll_until(CAP, async || {
-            let storage = &self.context.storage_handle;
-            let open = scan_prefix(storage, SYNC_OUTBOX_KEYSPACE, b"").await.len();
-            let lag = self.net.delivery_lag(1).await;
-            seen = format!("{open} rows, {lag:?}");
-            (open == 0 && lag.is_ok_and(|lag| lag.owed == 0)).then_some(())
-        }));
-        assert!(delivered.is_some(), "still open: {seen}");
-    }
-
-    /// Stops the node and waits until its database may be opened again.
-    fn stop(self, root: &Path, kind: DatabaseKind) {
-        let Self {
-            runtime,
-            context,
-            net,
-            incoming,
-            queues,
-        } = self;
-        runtime.block_on(async {
-            assert!(incoming.stop(CAP).await);
-            context.task_handle.as_ref().unwrap().shutdown(CAP).await;
-            assert!(queues.drain(CAP).await);
-            net.shutdown().await;
-            let graphs = context.graph_handle.as_ref().unwrap();
-            graphs.flush_persistence().await.unwrap();
-            graphs.close().await.unwrap();
-            context.storage_handle.sync_all().await.unwrap();
-        });
-        drop((incoming, context, net));
-        runtime.shutdown_timeout(CAP);
-        let released = Runtime::new().unwrap().block_on(poll_until(CAP, async || {
-            Database::open(kind, root, OpenOptions::new()).ok()
-        }));
-        assert!(released.is_some(), "the stopped node keeps its database");
-    }
-}
-
 /// Makes the nodes known to each other and restores the topics they share, as a start does.
-fn meet(nodes: &[Node], realm: RealmId) {
+fn meet(nodes: &[Peer], realm: RealmId) {
     for node in nodes {
         node.runtime.block_on(async {
             for peer in nodes {
@@ -198,7 +86,7 @@ fn wait_until(mut check: impl FnMut() -> Option<String>) {
 }
 
 /// Waits until all `nodes` hold the same documents.
-fn wait_agreed(nodes: &[Node]) {
+fn wait_agreed(nodes: &[Peer]) {
     wait_until(|| {
         let found: Vec<_> = nodes.iter().map(|node| documents(&node.rows())).collect();
         let agree = found.windows(2).all(|pair| pair[0] == pair[1]);
@@ -217,7 +105,7 @@ fn stored_config(rows: &NodeRows, realm: RealmId) -> RealmConfigDocument {
 /// Enters `joining` as a server and starts the change that makes it a holder of every shard with
 /// documents, as an administrator does on the management node `node`. Answers the strategy of the
 /// shards and the number of the new map.
-fn admit(node: &Node, joining: NodeId, realm: RealmId) -> (Ulid, u64) {
+fn admit(node: &Peer, joining: NodeId, realm: RealmId) -> (Ulid, u64) {
     let rows = node.rows();
     let (listed, _) = rows_of(&rows, SHARD_MANIFEST_KEYSPACE).next().unwrap();
     let strategy_id = listed_placement(listed).unwrap().strategy_id;
@@ -284,7 +172,7 @@ fn admit(node: &Node, joining: NodeId, realm: RealmId) -> (Ulid, u64) {
 
 /// Runs rounds of the placement work of every node until each one has all shards of `strategy_id`
 /// on the map `epoch`: the new holder proved each of them.
-fn hand_over(nodes: &[Node], realm: RealmId, (strategy_id, epoch): (Ulid, u64)) {
+fn hand_over(nodes: &[Peer], realm: RealmId, (strategy_id, epoch): (Ulid, u64)) {
     let settings = DocumentTarget::RealmConfig { realm_id: realm };
     let settings = settings.sync_topic_id(realm, &PlacementRef::NIL);
     let peers: Vec<_> = nodes.iter().map(|node| node.net.node_id()).collect();
@@ -333,19 +221,19 @@ fn joined_node_proves() {
         let root = dir.path().join(format!("node-{number}"));
         write_rows(&root, kind, &rows);
         let secret = iroh::SecretKey::from_bytes(&state.net_secret_key);
-        nodes.push(Node::start(&root, kind, &secret, state.realm_id));
+        nodes.push(Peer::open(&root, kind, secret.clone(), state.realm_id));
         roots.push(root);
         realm = Some(state.realm_id);
     }
     let realm = realm.unwrap();
     meet(&nodes, realm);
-    nodes.iter().for_each(Node::wait_delivered);
+    nodes.iter().for_each(Peer::wait_delivered);
     wait_agreed(&nodes);
 
     let secret = iroh::SecretKey::from_bytes(&[9; 32]);
     let config = stored_config(&nodes[0].rows(), realm);
     let is_management =
-        |node: &&Node| config.node_kind(&node.net.node_id()) == Some(&RealmNodeKind::Management);
+        |node: &&Peer| config.node_kind(&node.net.node_id()) == Some(&RealmNodeKind::Management);
     let management = nodes.iter().find(is_management).unwrap();
     let change = admit(management, secret.public(), realm);
     // The rights and settings, which the enrollment brings a new node.
@@ -353,12 +241,12 @@ fn joined_node_proves() {
     rights.retain(|(space, _), _| is_enrolled(space));
     let root = dir.path().join("node-3");
     write_rows(&root, kind, &rights);
-    nodes.push(Node::start(&root, kind, &secret, realm));
+    nodes.push(Peer::open(&root, kind, secret.clone(), realm));
     roots.push(root);
     meet(&nodes, realm);
     hand_over(&nodes, realm, change);
     wait_agreed(&nodes);
-    nodes.iter().for_each(Node::wait_delivered);
+    nodes.iter().for_each(Peer::wait_delivered);
     let joined = nodes.last().unwrap();
     wait_until(|| {
         let verify = VerifyHeldOperation::new(joined.net.node_id(), realm);
@@ -370,6 +258,23 @@ fn joined_node_proves() {
     for (node, root) in nodes.into_iter().zip(&roots) {
         node.stop(root, kind);
     }
+}
+
+/// The documents whose text `compare` finds to differ between two migrated folders.
+fn differing_texts(folders: [&Path; 2]) -> Vec<String> {
+    let files = folders.map(|folder| {
+        let request = CheckRequest {
+            database_path: folder.to_path_buf(),
+            ..CheckRequest::default()
+        };
+        let path = folder.with_extension("json");
+        let file = std::fs::File::create(&path).unwrap();
+        Check::read(request).unwrap().write(file).unwrap();
+        path
+    });
+    let mut found = Comparison::read(&files).unwrap().differences;
+    found.retain(|text| text.contains("another content of shown text"));
+    found
 }
 
 // The old release left a late edit out of a text of the second node. Once migrated and started, that
@@ -384,13 +289,18 @@ fn started_node_renews() {
     let (texts, rows) = (merged_texts(&node_rows(&first.to)), node_rows(&second.to));
     assert_eq!(texts.len(), 2);
     assert_ne!(merged_texts(&rows), texts);
+    assert_eq!(differing_texts([&first.to, &second.to]).len(), 1);
     let state = &rows[&(NODE_STATE_KEYSPACE.to_string(), NODE_STATE_KEY.to_vec())];
     let state: PersistedNodeState = decode(state).unwrap();
     let secret = iroh::SecretKey::from_bytes(&state.net_secret_key);
-    let node = Node::start(&second.to, kind, &secret, state.realm_id);
+    let node = Peer::open(&second.to, kind, secret.clone(), state.realm_id);
     wait_until(|| {
         let shown = merged_texts(&node.rows());
         (shown != texts).then(|| format!("{shown:?}"))
     });
     node.stop(&second.to, kind);
+    assert_eq!(
+        differing_texts([&first.to, &second.to]),
+        Vec::<String>::new()
+    );
 }

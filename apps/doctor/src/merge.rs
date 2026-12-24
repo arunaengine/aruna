@@ -596,7 +596,7 @@ fn step(_name: &'static str) {
 
 #[cfg(test)]
 #[path = "peer_tests.rs"]
-mod peer_tests;
+pub(crate) mod peer_tests;
 #[cfg(test)]
 #[path = "merge_tests.rs"]
 pub(crate) mod tests;
