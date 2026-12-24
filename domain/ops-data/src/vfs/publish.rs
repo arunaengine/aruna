@@ -1021,7 +1021,8 @@ impl VfsCloseOperation {
                 CloseOutcome::Closed
             }
         };
-        let Some(stage) = self.input.stage.clone() else {
+        // Only a writer hands a stage on; an open that read leaves it to the writers that stay.
+        let Some(stage) = self.input.stage.clone().filter(|_| !self.reader) else {
             return Ok(Next::Done(keep_outcome()));
         };
         if stage.owner.access_key != self.input.context.access_key {

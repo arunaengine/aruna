@@ -467,27 +467,51 @@ async fn recovery_steps(mounts: &Mounts) -> TestResult<()> {
 #[tokio::test]
 async fn reader_keeps_stage() -> TestResult<()> {
     let mounts = Mounts::start(false, Some(loopback_tls())).await?;
-    let result = reader_steps(&mounts).await;
+    let result = reader_steps(&mounts, false, &[false, false, true]).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn reader_leaves_writer() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = reader_steps(&mounts, true, &[false]).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn revoked_leaves_writer() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = reader_steps(&mounts, true, &[true]).await;
     mounts.shutdown().await;
     result
 }
 
 /// After a restart a file still holds a writer's acknowledged, unpublished bytes. Reading it
-/// through a read-only mount leaves them in the folder, also when the mount is revoked.
-async fn reader_steps(mounts: &Mounts) -> TestResult<()> {
+/// through a read-only mount leaves them in the folder, also when an SMB user is `editing` the
+/// file. Each of the `closes` says whether the mount is revoked before it.
+async fn reader_steps(mounts: &Mounts, editing: bool, closes: &[bool]) -> TestResult<()> {
     let address = mounts.nfs.ok_or("no NFS listener")?;
     let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
     let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
     let mut writer = nfs_client::plain(address).await?;
     let root = writer.export_root(&mount.mount_id).await?;
-    let staged = b"acknowledged before the restart".to_vec();
+    let mut staged = b"acknowledged before the restart".to_vec();
     let (stateid, file) = writer.open(&root, "draft.bin", CREATOR).await?;
     writer.write(&file, &stateid, &staged, FILE_SYNC).await?;
     let (context, report) = cold_start(mounts, &stage_dir).await?;
     assert_eq!(report.restored, 1, "{report:?}");
 
     let (host, mount) = mounts.bind_ro_host(&HostKey::generate()?).await?;
-    let (backend, caller) = mounts.nfs_caller(Arc::new(context), &mount).await?;
+    let context = Arc::new(context);
+    let (backend, caller) = mounts.nfs_caller(context.clone(), &mount).await?;
+    let (smb, scope) = mounts.smb_caller(context).await?;
+    let mut edit = None;
+    if editing {
+        edit = Some(smb_edit(&smb, &scope, "draft.bin", (0, b"ACK")).await?);
+        staged[..3].copy_from_slice(b"ACK");
+    }
     let root = ObjectRef {
         mount_id: caller.export.mount_id,
         object_id: caller.export.root,
@@ -506,7 +530,7 @@ async fn reader_steps(mounts: &Mounts) -> TestResult<()> {
         lock_owner: None,
     };
     let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
-    for revoked in [false, false, true] {
+    for revoked in closes.iter().copied() {
         let found = backend.lookup(&caller, root, "draft.bin").await;
         let object = found.map_err(failed)?;
         let opened = backend.open(&caller, object, &request).await;
@@ -517,9 +541,13 @@ async fn reader_steps(mounts: &Mounts) -> TestResult<()> {
             mounts.revoke_host(&host.host_id).await?;
         }
         assert_eq!(backend.close(&caller, object, &owner).await, Ok(()));
+        let kept = kept_stages(mounts).await?;
+        assert!(kept.is_empty(), "the bytes left the folder: {kept:?}");
     }
-    let kept = kept_stages(mounts).await?;
-    assert!(kept.is_empty(), "the bytes left the folder: {kept:?}");
+    if let Some(handle) = edit {
+        smb.close(&scope, handle).await?;
+        assert_eq!(mounts.get("draft.bin").await?, staged);
+    }
     Ok(())
 }
 
