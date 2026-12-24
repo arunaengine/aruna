@@ -1615,6 +1615,84 @@ fn timer_needs_marker() {
     );
 }
 
+// A node starts although its log holds an event stamped too far ahead. The events behind it are
+// projected, and its marker stays for the drain.
+#[tokio::test]
+async fn replay_passes_skewed() {
+    let storage = MemoryStorage::open();
+    let now_ms = aruna_core::time::unix_timestamp_millis();
+    let [skewed, normal] = [(1, DEFAULT_SKEW_MS + 60_000), (2, 0)].map(|(number, ahead_ms)| {
+        let mut event = skew_event(now_ms + ahead_ms, now_ms);
+        let document_id = Ulid::from_parts(number, 1);
+        event.record.document_id = document_id;
+        event.record.graph_iri = MetadataRegistryRecord::graph_iri_for(document_id);
+        event
+    });
+    let entries = [&skewed, &normal].map(|event| create_event_entry(event).unwrap());
+    write_entries(&storage, entries.to_vec()).await;
+    let context = aruna_runner::testing::test_context(storage.clone());
+
+    let replayed = drive(ReplayPageOperation::new(None, None), &context).await;
+    assert_eq!(replayed, Ok((0, None)));
+    let read = |event: &MetadataEventRecord| {
+        drive(
+            DocumentRecordOperation::new(event.record.document_id),
+            &context,
+        )
+    };
+    assert_eq!(read(&skewed).await, Ok(None));
+    assert_eq!(read(&normal).await, Ok(Some(normal.record.clone())));
+    let marker = pending_projection_key(skewed.record.document_id, skewed.event_id);
+    assert!(pending_marker_exists(&storage, marker.to_vec()).await);
+}
+
+// Events stamped too far ahead fill a page of the queue. The documents behind them are projected
+// all the same, and the drain comes back later for the markers that stay.
+#[test]
+fn drain_passes_skewed() {
+    let mut drain = DrainProjectionOperation::new(None);
+    drain.first().unwrap();
+    let marker = |number: u64| {
+        let id = Ulid::from_parts(number, 1);
+        (pending_projection_key(id, id), Value::from(Vec::new()))
+    };
+    let count = PROJECTION_PAGE_SIZE as u64;
+    let rows: Vec<_> = (1..=count).map(marker).collect();
+    let after = rows.last().unwrap().0.clone();
+    let next = Some(after.clone());
+    drain.next(IoResult::Page { rows, next }).unwrap();
+    let owned = || child(Ok::<_, IoError>(Owned::new()));
+    drain.next(owned()).unwrap();
+    let deferred = PROJECTION_PAGE_SIZE;
+    let skewed = || MetadataProjectionError::ClockSkewDeferred { deferred };
+    let turn = drain.next(child::<LoggedProjection, _>(Err(skewed())));
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Page { after: Some(key), .. })) if key == after
+    ));
+
+    let rows = vec![marker(count + 1)];
+    drain.next(IoResult::Page { rows, next: None }).unwrap();
+    drain.next(owned()).unwrap();
+    let logged = LoggedProjection {
+        projected: 1,
+        existing: 1,
+    };
+    let ended = drain.next(child(Ok::<_, MetadataProjectionError>(logged)));
+    assert_eq!(ended, Err(skewed()));
+}
+
+// The next page is not lost with it.
+#[test]
+fn skewed_page_ends() {
+    let mut replay = ReplayPageOperation::new(None, None);
+    replay.next = Some(ByteView::from(vec![7]));
+    replay.projecting = true;
+    let deferred = Err(MetadataProjectionError::ClockSkewDeferred { deferred: 1 });
+    let ended = replay.next(child::<usize, _>(deferred));
+    assert_eq!(ended, Ok(Next::Done((0, Some(ByteView::from(vec![7]))))));
+}
+
 // A pending marker and the event log both hold a create event that a queued applied batch still
 // owns. The marker drain and the log replay leave it to the applied drain, which projects the
 // document's batches in acceptance order; once the batch is gone the drain projects it.

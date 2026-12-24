@@ -8,6 +8,7 @@ use aruna_core::document::{
     DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget,
 };
 use aruna_core::events::StorageEvent;
+use aruna_core::id_mint::run_entropy;
 use aruna_core::keyspaces::{
     COMMIT_MESSAGE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
     DOCUMENT_LIFECYCLE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
@@ -971,7 +972,7 @@ fn reuses_node_actor() {
         document_id: record.document_id,
         actor: [5u8; 32],
         counter: 41,
-        last_event_id: Ulid::from_parts(u64::MAX >> 16, 7),
+        last_event_id: Ulid::from_parts((u64::MAX >> 16) - 1, 7),
         rejected: Vec::new(),
     };
     operation.first().unwrap();
@@ -990,6 +991,182 @@ fn reuses_node_actor() {
     let next = operation.actor.clone().expect("actor advanced");
     assert_eq!(next.last_event_id, operation.event_id);
     assert_eq!(next.counter, 42);
+}
+
+// Two holders whose clocks are behind the document change it at once. Each change is an event of
+// its own, so that no log keeps only one of them.
+#[test]
+fn holders_keep_changes() {
+    let holders = [7u8, 8].map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public());
+    let mut record = record(&actor());
+    let newest = Ulid::from_parts(fixed_ms() + 1_000, ENTROPY);
+    (record.establishing_event_id, record.last_event_id) = (newest, newest);
+    record.holder_node_ids.extend(holders);
+    sort_node_ids(&mut record.holder_node_ids);
+    let [one, other] = [(1, holders[0]), (2, holders[1])].map(|(process, node_id)| {
+        let writer = Actor { node_id, ..actor() };
+        let mut operation = UpdateDocumentOperation::new(config(writer, &record, upsert()));
+        operation.stamp(fixed_ms());
+        operation.seed(run_entropy(process, 1));
+        operation.first().unwrap();
+        operation
+            .next(IoResult::Values(vec![encoded(&record)]))
+            .unwrap();
+        operation.next(IoResult::Values(vec![None, None])).unwrap();
+        operation.planned_batch = Some(batch(&record));
+        let mut commit = operation.commit_operation().unwrap();
+        let rows = written(commit_rows(&mut commit, &record, None));
+        update_event(&rows, is_data_upsert).event_id
+    });
+    assert!(one > newest && other > newest);
+    assert_ne!(one, other, "the logs keep one of the changes");
+}
+
+// An id cannot follow the last millisecond that ids can name.
+#[test]
+fn refuses_last_time() {
+    let mut record = record(&actor());
+    record.last_event_id = Ulid::from_parts(u64::MAX >> 16, 1);
+    let mut operation = UpdateDocumentOperation::new(config(actor(), &record, upsert()));
+    let refused = to_plan(&mut operation, &record);
+    assert_eq!(refused, Err(UpdateDocumentError::RawLimit));
+}
+
+// A change that a device made and a checkpoint come after the last event too, also with a clock
+// behind it, so that the next change can name them as its base.
+#[test]
+fn device_revision_advances() {
+    let mut record = record(&actor());
+    record.last_event_id = Ulid::from_parts(fixed_ms() + 1_000, ENTROPY);
+    let device = UpdateDocumentMutation::ApplyBatch {
+        batch: Box::new(batch(&record)),
+        authored: batch_source(&upsert()).expect("a batch source"),
+    };
+    for mutation in [device, UpdateDocumentMutation::Checkpoint] {
+        let mut operation = UpdateDocumentOperation::new(config(actor(), &record, mutation));
+        to_plan(&mut operation, &record).unwrap();
+        assert!(operation.event_id > record.last_event_id);
+    }
+}
+
+// An event that came since the change was planned is the newest of the log, so the change is
+// planned again after it.
+#[test]
+fn later_event_replans() {
+    let record = record(&actor());
+    let later = MetadataEventRecord {
+        event_id: Ulid::from_parts(fixed_ms() + 1, 1),
+        node_id: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
+        ..create_event(&record)
+    };
+    let sizes = [create_event(&record), later].map(|event| {
+        let entries = aruna_core::storage_entries::logged_event_entries(&event).unwrap();
+        (entries[1].1.clone(), entries[1].2.clone())
+    });
+    let mut commit = commit(&record, upsert());
+    to_sidecars(&mut commit, &record).unwrap();
+    commit
+        .next(IoResult::Values(sidecars(&record, first_budget(&record))))
+        .unwrap();
+    let refused = commit.next(page(sizes.to_vec(), None));
+    assert_eq!(refused, Err(IoError::Conflict.into()));
+}
+
+// The time of a change is that of its event, so that the changes of two holders are in the same
+// order by time and by event. It never falls below the time of the change before.
+#[test]
+fn time_follows_event() {
+    let mut record = record(&actor());
+    for (before_ms, expected_ms) in [(1, fixed_ms()), (fixed_ms() + 1_000, fixed_ms() + 1_000)] {
+        record.updated_at_ms = before_ms;
+        let mut commit = commit(&record, upsert());
+        commit.stamp(fixed_ms() + 500);
+        let rows = written(commit_rows(&mut commit, &record, None));
+        let event = update_event(&rows, is_data_upsert);
+        assert_eq!(event.record.updated_at_ms, expected_ms);
+    }
+}
+
+// A received change is in the log while its registry row is still missing, and the clock here is
+// behind it. A change that lost to it comes after it at the next try.
+#[test]
+fn retry_follows_log() {
+    let record = record(&actor());
+    let logged = Ulid::from_parts(fixed_ms() + 1_000, 1);
+    for mutation in [upsert(), UpdateDocumentMutation::Checkpoint] {
+        let lost = UpdateDocumentOperation::new(config(actor(), &record, mutation));
+        let mut retry = lost.fresh_copy();
+        assert_eq!(retry.on_conflict(1), AfterConflict::Rerun);
+        retry.stamp(fixed_ms());
+        retry.seed(ENTROPY);
+        let last = StorageEffect::Last {
+            key_space: EVENT_LOG_KEYSPACE,
+            prefix: Some(event_log_prefix(record.document_id)),
+            txn_id: None,
+        };
+        let read = IoCall::Effect(Box::new(Effect::Storage(last)));
+        assert_eq!(retry.first(), Ok(Next::Call(read)));
+        let row = (event_log_key(record.document_id, logged), Vec::new().into());
+        let read = retry.next(page(vec![row], None));
+        assert!(matches!(read, Ok(Next::Call(IoCall::Read(_)))));
+        retry
+            .next(IoResult::Values(vec![encoded(&record), None]))
+            .unwrap();
+        retry.next(IoResult::Values(vec![None, None])).unwrap();
+        assert!(retry.event_id > logged);
+    }
+}
+
+// A holder with a clock ahead closed the document, and that event waits here for its projection.
+// The edit of a device must neither open the document again nor take the time of the event.
+#[tokio::test]
+async fn retry_keeps_private() {
+    use crate::metadata::projection::store_clock_skew;
+    use aruna_core::storage_entries as entries;
+    use aruna_runner::driver::{drive, drive_retry};
+    use aruna_runner::testing::{test_context, write_entries};
+    use aruna_storage::storage::memory::MemoryStorage;
+
+    let mut stored = record(&actor());
+    stored.public = true;
+    let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    stored.holder_node_ids.push(peer);
+    sort_node_ids(&mut stored.holder_node_ids);
+    let create = create_event(&stored);
+    let ahead_ms = 1u64 << 42;
+    let mut closing = create.clone();
+    closing.node_id = peer;
+    closing.event_id = Ulid::from_parts(ahead_ms, 1);
+    closing.record.last_event_id = closing.event_id;
+    (closing.record.updated_at_ms, closing.occurred_at_ms) = (ahead_ms, ahead_ms);
+    closing.record.public = false;
+    closing.payload = MetadataEventPayload::ApplyBatch {
+        batch: batch(&stored),
+        authored: batch_source(&upsert()).unwrap(),
+    };
+    let mut rows = entries::registry_write_entries(&stored).unwrap();
+    rows.push(entries::create_acceptance_entry(&create).unwrap());
+    rows.extend(entries::logged_event_entries(&create).unwrap());
+    rows.extend(entries::create_projection_entries(&closing).unwrap());
+
+    let mut edit = batch(&stored);
+    edit.actor = [8; 32];
+    let mutation = UpdateDocumentMutation::ApplyBatch {
+        batch: Box::new(edit),
+        authored: batch_source(&upsert()).unwrap(),
+    };
+    let mut input = config(actor(), &stored, mutation);
+    input.public = None;
+    for skew_ms in [u64::MAX, 0] {
+        let storage = MemoryStorage::open();
+        write_entries(&storage, rows.clone()).await;
+        let context = test_context(storage);
+        drive(store_clock_skew(skew_ms), &context).await.unwrap();
+        let build = || UpdateDocumentOperation::new(input.clone());
+        let edited = drive_retry(build, &context, b"private").await;
+        let expected = closing.event_id;
+        assert_eq!(edited, Err(UpdateDocumentError::GraphPending { expected }));
+    }
 }
 
 fn fixed_ms() -> u64 {
