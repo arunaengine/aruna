@@ -878,6 +878,7 @@ async fn early_holder_waits() {
             true => restored_node(91, &nodes[1..]).await.0,
             false => packed_node(91, &nodes[1..]).await.0,
         };
+        assert_eq!(early.node().author_series(), 7 * u32::from(restored));
         let (service, storage) = packed_node(92, &nodes[..1]).await;
         let peers = vec![nodes[0]];
         service.ensure_sync_topics(&[topic], peers).unwrap();
