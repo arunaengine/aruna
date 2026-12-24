@@ -24,8 +24,8 @@ use super::nfs_client::{self, CREATOR, FILE_SYNC, NfsClient, READER, Share, UNST
 use super::smb_client::{DELETE, FILE_CREATE, FILE_OPEN, NOT_DIRECTORY, READ_ATTRIBUTES};
 use super::smb_client::{READ_DATA, SmbClient, WRITER};
 use super::{BUCKET, HostKey, Mounts, answered, drop_publishing, loopback_tls, server_tls};
+use crate::shared::{S3Credentials, create_s3_credentials, revoke_s3_credentials, s3_client};
 use crate::shared::{TestResult, WAIT_CAP, wait_until};
-use crate::shared::{create_s3_credentials, revoke_s3_credentials};
 
 #[tokio::test]
 async fn cross_protocol_mount() -> TestResult<()> {
@@ -564,9 +564,14 @@ async fn replaced_base_frees() -> TestResult<()> {
 
 /// The name and reason of every stage recovery keeps for the test bucket.
 async fn kept_stages(mounts: &Mounts) -> TestResult<Vec<String>> {
+    kept_for(mounts, &mounts.keys).await
+}
+
+/// [`kept_stages`] as the holder of `keys` lists them.
+async fn kept_for(mounts: &Mounts, keys: &S3Credentials) -> TestResult<Vec<String>> {
     let route = format!(
         "{}/api/v1/data/buckets/{BUCKET}/nfs/stages?access_key={}",
-        mounts.seed.base_url, mounts.keys.access_key_id
+        mounts.seed.base_url, keys.access_key_id
     );
     let request = reqwest::Client::new().get(route).bearer_auth(&mounts.token);
     let kept: StagePage = answered(request, StatusCode::OK).await?.json().await?;
@@ -779,7 +784,23 @@ async fn old_reader_steps(mounts: &Mounts) -> TestResult<()> {
 #[tokio::test]
 async fn revoked_writer_retains() -> TestResult<()> {
     let mounts = Mounts::start(false, None).await?;
-    let result = revoked_writer_steps(&mounts, Some(b"saved")).await;
+    let result = revoked_writer_steps(&mounts, Some(b"saved"), (true, false)).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn revoked_key_retains() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = revoked_writer_steps(&mounts, Some(b"saved"), (false, true)).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn revoked_both_retains() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = revoked_writer_steps(&mounts, Some(b"saved"), (true, true)).await;
     mounts.shutdown().await;
     result
 }
@@ -787,7 +808,7 @@ async fn revoked_writer_retains() -> TestResult<()> {
 #[tokio::test]
 async fn revoked_open_retains() -> TestResult<()> {
     let mounts = Mounts::start(false, None).await?;
-    let result = revoked_writer_steps(&mounts, None).await;
+    let result = revoked_writer_steps(&mounts, None, (true, false)).await;
     mounts.shutdown().await;
     result
 }
@@ -829,21 +850,58 @@ async fn nfs_writer(
     Ok((nfs, caller, object, owner))
 }
 
+/// The SMB backend and share scope of a user with a credential of its own, and that credential.
+async fn other_user(
+    mounts: &Mounts,
+    context: Arc<DriverContext>,
+) -> TestResult<(ArunaSmbBackend, Scope, S3Credentials)> {
+    let (route, token) = (&mounts.seed.base_url, &mounts.token);
+    let (smb, mut scope) = mounts.smb_caller(context).await?;
+    let keys = create_s3_credentials(route, token, &mounts.group_id).await?;
+    scope.credential.access_key = keys.access_key_id.clone();
+    smb.connect_tree(&scope.credential, &scope.share).await?;
+    Ok((smb, scope, keys))
+}
+
 /// An SMB user saves into a file that an NFS writer holds open, with `data` of its own or none.
-/// When the host of the writer is revoked, recovery keeps the file with what the user saved.
-async fn revoked_writer_steps(mounts: &Mounts, data: Option<&'static [u8]>) -> TestResult<()> {
+/// When the `host` of the writer, its access `key` or both are revoked, recovery keeps the file
+/// with what the user saved, and the writer neither reads nor publishes anything any more.
+async fn revoked_writer_steps(
+    mounts: &Mounts,
+    data: Option<&'static [u8]>,
+    (host, key): (bool, bool),
+) -> TestResult<()> {
     let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
     mounts.put("shared.txt", b"first version").await?;
-    let (host, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let (enrolled, mount) = mounts.bind_host(&HostKey::generate()?).await?;
     let context = mounts.seed.context.clone();
     let (nfs, caller, object, owner) = nfs_writer(mounts, context.clone(), &mount, data).await?;
-    let (smb, scope) = mounts.smb_caller(context).await?;
+    let (smb, scope, keys) = other_user(mounts, context).await?;
     let handle = smb_edit(&smb, &scope, "shared.txt", (6, b"EDIT")).await?;
     smb.close(&scope, handle).await?;
 
-    mounts.revoke_host(&host.host_id).await?;
-    assert_eq!(nfs.close(&caller, object, &owner).await, Ok(()));
-    assert_eq!(kept_stages(mounts).await?, ["shared.txt: lost_life"]);
+    if key {
+        mounts.revoke_key().await?;
+        let state = IoState::Open {
+            owner: owner.clone(),
+            lock_owner: None,
+        };
+        let read = nfs.read(&caller, object, &state, 0, 64).await;
+        assert!(read.is_err(), "the revoked writer reads nothing");
+        let saved = nfs.commit(&caller, object, 0, 0).await;
+        assert!(saved.is_err(), "the revoked writer saves nothing");
+    }
+    if host {
+        mounts.revoke_host(&enrolled.host_id).await?;
+    }
+    // A writer whose mount still stands learns that the name did not get its bytes.
+    let ended = if host { Ok(()) } else { Err(NfsStat4::Io) };
+    assert_eq!(nfs.close(&caller, object, &owner).await, ended);
+    assert_eq!(kept_for(mounts, &keys).await?, ["shared.txt: lost_life"]);
+    let s3 = s3_client(mounts.seed.s3.as_ref().ok_or("the seed runs no S3")?, &keys);
+    let object = s3.get_object().bucket(BUCKET).key("shared.txt").send();
+    let published = object.await?.body.collect().await?.into_bytes();
+    assert_eq!(published, b"first version"[..], "nothing is published");
     let files = checkpoints(&stage_dir)?;
     let (path, _) = files.first().ok_or("the edit left no checkpoint")?;
     let mut expected = b"first EDITion".to_vec();
@@ -890,10 +948,7 @@ async fn queued_steps(
     let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
     let context = mounts.seed.context.clone();
     let mut writer = nfs_writer(mounts, context.clone(), &mount, data).await?;
-    let (smb, mut scope) = mounts.smb_caller(context).await?;
-    let keys = create_s3_credentials(route, token, &mounts.group_id).await?;
-    scope.credential.access_key = keys.access_key_id.clone();
-    smb.connect_tree(&scope.credential, &scope.share).await?;
+    let (smb, scope, keys) = other_user(mounts, context).await?;
     let edit: &[u8] = if data.is_some() { b"" } else { b"EDIT!" };
     let handle = smb_edit(&smb, &scope, "shared.txt", (0, edit)).await?;
     smb.set_disposition(&scope, handle, true).await?;
