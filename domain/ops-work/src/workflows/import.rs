@@ -340,14 +340,23 @@ pub fn lowering_report(lowering: &ComposedLowering) -> CheckReport {
     }
 }
 
-/// The tools of a group's catalog as the coordinator takes them: definitions, and the files
-/// their sources name, below each tool's own folder.
-pub fn catalog_tools(tools: &[ToolRecord]) -> Result<(Vec<Value>, WorkflowSource), CatalogError> {
+/// The tools of a group's catalog as the coordinator takes them: definitions, and the files of
+/// the tools that the composed `text` names, below each tool's own folder.
+pub fn catalog_tools(
+    tools: &[ToolRecord],
+    text: &str,
+) -> Result<(Vec<Value>, WorkflowSource), CatalogError> {
     let mut definitions = Vec::with_capacity(tools.len());
     let mut files = Vec::new();
-    for tool in tools {
+    for (index, tool) in tools.iter().enumerate() {
         definitions.push(super::from_text(&tool.definition)?);
-        files.extend(tool.files.iter().map(StoredFile::contract));
+        // The files of all tools of a group may not fit into one request. A step without a version
+        // takes the last one, as uwe does.
+        let mut later = tools[index + 1..].iter();
+        let last = later.all(|other| other.files.is_empty() || other.tool_id != tool.tool_id);
+        if text.contains(&tool.tool_id) && (last || text.contains(&tool.version)) {
+            files.extend(tool.files.iter().map(StoredFile::contract));
+        }
     }
     Ok((definitions, WorkflowSource { files }))
 }
@@ -422,10 +431,11 @@ impl Operation for PrepareVersionOperation {
                     .into_iter()
                     .map(|(_, tool)| tool)
                     .collect();
-                let (catalog_tools, tool_files) = catalog_tools(&tools)?;
+                let uwe_yaml = self.prepared.uwe_yaml.clone().unwrap_or_default();
+                let (catalog_tools, tool_files) = catalog_tools(&tools, &uwe_yaml)?;
                 self.stage = PrepareStage::Lower;
                 Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
-                    uwe_yaml: self.prepared.uwe_yaml.clone().unwrap_or_default(),
+                    uwe_yaml,
                     catalog_tools,
                     tool_files,
                 })?))
