@@ -608,6 +608,11 @@ impl ValidationStatusOperation {
                 "validation_status_missing",
             )));
         };
+        // A later change may be for fewer readers than this record.
+        if status.dataset_revision > self.record.last_event_id {
+            let stale = stale_status(self.record.document_id, "dataset_revision_changed");
+            return Ok(Next::Done(stale));
+        }
         let has_digest = status.dataset_digest.is_some();
         let current = status.dataset_revision == self.record.last_event_id;
         self.status = Some(status);
@@ -687,9 +692,9 @@ impl Operation for RevalidateOperation {
     type Error = MetadataError;
 
     fn first(&mut self) -> StatusTurn {
-        Ok(Next::Call(IoCall::child(RawViewOperation::revision(
-            self.record.document_id,
-        ))))
+        let view = RawViewOperation::revision(self.record.document_id);
+        let view = view.until(self.record.last_event_id);
+        Ok(Next::Call(IoCall::child(view)))
     }
 
     fn next(&mut self, result: IoResult) -> StatusTurn {

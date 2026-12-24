@@ -412,6 +412,7 @@ fn opened_row_waits() {
     let stored = with_row(stored, row);
     let mut opened = create.record.record.clone();
     opened.updated_at_ms += 10;
+    opened.last_event_id = opened.last_event_id.increment().unwrap();
     let written = |stored: &Stored| {
         let plan = RegistryUpsertPlan {
             record: opened.clone(),

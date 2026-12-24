@@ -11,8 +11,8 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::api::MetadataRawView;
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataEventRecord,
-    MetadataLifecycleRecord, MetadataRawRevision, resolve_raw_revision,
+    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataError,
+    MetadataEventRecord, MetadataLifecycleRecord, MetadataRawRevision, resolve_raw_revision,
 };
 use aruna_core::operation::Operation;
 use aruna_core::storage_entries::{
@@ -97,6 +97,12 @@ impl RawViewOperation {
         Self::new(document_id, None, false)
     }
 
+    /// Replays no event after `event_id`.
+    pub fn until(mut self, event_id: Ulid) -> Self {
+        self.until = Some(event_id);
+        self
+    }
+
     /// Whether the replay found no event at all: this node holds no copy of the document.
     pub fn log_empty(&self) -> bool {
         self.log_empty
@@ -164,6 +170,13 @@ impl RawViewOperation {
             Next::Done(events) | Next::Then { output: events, .. } => {
                 self.events = None;
                 self.log_empty = events.is_empty();
+                // A row can come before its event, and an earlier text may be for fewer readers.
+                if let (Some(until), Some(last)) = (self.until, events.last())
+                    && last.event_id != until
+                {
+                    let message = "the newest change of the document is not here yet";
+                    return Err(MetadataError::LocalUnavailable(message.to_string()).into());
+                }
                 let revision = resolve_raw_revision(&events)?;
                 self.done(revision)
             }
