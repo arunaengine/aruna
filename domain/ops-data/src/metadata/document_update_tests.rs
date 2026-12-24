@@ -818,6 +818,35 @@ fn checks_expected_revision() {
     ));
 }
 
+// An entry can arrive before its event. A change with an older base conflicts with it, and one
+// that names no base is planned again behind it.
+#[test]
+fn newer_row_conflicts() {
+    let old = record(&actor());
+    let mut row = old.clone();
+    (row.last_event_id, row.updated_at_ms) =
+        (Ulid::from_parts(fixed_ms() + 1_000, 1), fixed_ms() + 1_000);
+    let (expected, current) = (old.last_event_id, row.last_event_id);
+    for (base, refused) in [
+        (
+            Some(expected),
+            UpdateDocumentError::RevisionConflict { expected, current },
+        ),
+        (None, IoError::Conflict.into()),
+    ] {
+        let mut write = commit(&old, replace(&old, "Edit"));
+        write.config.expected_revision = base;
+        to_sidecars(&mut write, &row).unwrap();
+        let sidecars = sidecars(&old, first_budget(&old));
+        write.next(IoResult::Values(sidecars)).unwrap();
+        assert_eq!(write.next(sizes(&old)), Err(refused));
+    }
+    let edit = replace(&row, "Edit");
+    let mut again = UpdateDocumentOperation::new(config(actor(), &row, edit));
+    to_plan(&mut again, &row).unwrap();
+    assert!(again.event_id > current);
+}
+
 #[test]
 fn rebuilds_missing_budget() {
     let record = record(&actor());
