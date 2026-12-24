@@ -737,6 +737,8 @@ async fn chunks_large_replicas() {
                     kind: NodeKind::Step,
                     tool: Some("bigtool".into()),
                     version: Some("1.0".into()),
+                    file: None,
+                    line: None,
                 },
                 aruna_workflow_contract::preflight::GraphNode {
                     id: "s2".into(),
@@ -744,6 +746,8 @@ async fn chunks_large_replicas() {
                     kind: NodeKind::Step,
                     tool: Some("unpinned".into()),
                     version: None,
+                    file: None,
+                    line: None,
                 },
             ],
             edges: Vec::new(),

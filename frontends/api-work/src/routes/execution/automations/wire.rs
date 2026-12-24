@@ -453,6 +453,8 @@ pub fn graph_body(graph: &AutoGraph) -> WorkflowGraphBody {
                 label: n.label.clone(),
                 tool: n.tool.clone(),
                 version: n.version.clone(),
+                file: None,
+                line: None,
             })
             .collect(),
         edges: graph

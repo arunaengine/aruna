@@ -169,6 +169,8 @@ fn preflight_results() -> Vec<PreflightResult> {
             kind: NodeKind::Step,
             tool: Some("upper".into()),
             version: Some("1.0".into()),
+            file: None,
+            line: None,
         }],
         edges: vec![GraphEdge {
             from: "input:text".into(),

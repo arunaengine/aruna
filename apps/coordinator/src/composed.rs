@@ -132,13 +132,13 @@ pub fn lower_composed(text: &str, catalog: &[Value], folder: &Path) -> ComposedL
             .diagnostics
             .push(warning(message, DiagnosticPointer::default()));
     }
-    lowering.graph = graph_of(&workflow);
+    lowering.graph = placed_graph(&workflow, text);
     if let Err(message) = workflow.resolve(&mut library, None) {
         let pointer = pointer_of(text, &message);
         lowering.diagnostics.push(error(message, pointer));
         return lowering;
     }
-    lowering.graph = graph_of(&workflow);
+    lowering.graph = placed_graph(&workflow, text);
     let tools = workflow.used_tools(&library);
     let report = tool_definition::graph::check(&workflow.graph_with(&tools), &tools);
     lowering.check_json = serde_json::to_value(&report).ok();
@@ -426,7 +426,18 @@ fn node(id: &str, label: &str, kind: NodeKind) -> GraphNode {
         kind,
         tool: None,
         version: None,
+        file: None,
+        line: None,
     }
+}
+
+/// The step graph with the line of each step in the composed text.
+fn placed_graph(workflow: &ComposedWorkflow, text: &str) -> WorkflowGraph {
+    let mut graph = graph_of(workflow);
+    for step in (graph.nodes.iter_mut()).filter(|node| node.kind == NodeKind::Step) {
+        step.line = step_line(text, &step.id, None);
+    }
+    graph
 }
 
 /// The line of a step in the `steps` mapping, or of one of its keys, counting from 1.
