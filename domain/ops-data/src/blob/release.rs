@@ -20,7 +20,8 @@ use aruna_core::structs::storage::backend_import::{
     BackendImport, ImportedObject, claim_key, names_version, object_key, version_key,
 };
 use aruna_core::structs::storage::blob::{
-    ArchiveKey, BackendLocation, BackendRef, BlobLocationKey, BlobVersion, HashIndex, VersionKey,
+    ArchiveKey, BackendLocation, BackendRef, BlobLocationKey, BlobVersion, HashIndex,
+    ResolvedBackend, VersionKey,
 };
 use aruna_core::structs::storage::cleanup::ReclaimCandidateKey;
 use aruna_core::structs::storage::overflow::count_key;
@@ -55,6 +56,8 @@ pub struct ReleaseFile {
     pub version: String,
     /// Whether this node has blob storage to delete the file with.
     pub has_blob: bool,
+    /// Whether a purge planned the release.
+    pub purged: bool,
 }
 
 impl ReleaseFile {
@@ -186,8 +189,11 @@ impl ReleaseRenamedOperation {
         let claim = self.claim()?.clone();
         // A completed tombstone is never written over or cleared: those bytes are gone.
         match value.as_deref() {
-            // An unversioned tombstone lasts only until the row of the deleted file is gone.
-            Some(value) if value == TOMBSTONE && self.file.version.is_empty() => {
+            // An unversioned tombstone lasts only until the row of the deleted file is gone, and
+            // the row of a purged file may still wait for a look at its path.
+            Some(value)
+                if value == TOMBSTONE && (self.file.version.is_empty() || self.file.purged) =>
+            {
                 let forget = ForgetDeletedOperation::new(self.file.clone(), claim);
                 self.tail(IoCall::child(forget))
             }
@@ -448,7 +454,7 @@ impl Operation for ForgetDeletedOperation {
                 let named = matches!(row, Some(Ok(row)) if row.version_id == version_id);
                 match observed.filter(|_| named && !shared) {
                     Some(observed) => {
-                        let drop = DropRowOperation::new(&self.file, observed.to_vec(), counted);
+                        let drop = SettleRowOperation::new(&self.file, observed.to_vec(), counted);
                         self.step = ForgetStep::Dropped;
                         Ok(Next::Call(IoCall::child(drop)))
                     }
@@ -685,7 +691,7 @@ impl ReleaseClaimedOperation {
     fn drop_row(&mut self) -> Turn<Released> {
         match self.observed.take().filter(|_| !self.shared) {
             Some(observed) => {
-                let drop = DropRowOperation::new(&self.file, observed.to_vec(), self.counted);
+                let drop = SettleRowOperation::new(&self.file, observed.to_vec(), self.counted);
                 self.call(ClaimedStep::Dropped, IoCall::child(drop))
             }
             None => self.clear_claim(),
@@ -973,15 +979,75 @@ impl PinnedOperation {
     }
 }
 
+/// Drops the row of a deleted file. A purged one keeps it while the provider shows another file
+/// at its path, such as an older backend version: an import would take that for a new file.
+#[derive(Debug, PartialEq)]
+struct SettleRowOperation {
+    stat: Option<BlobEffect>,
+    drop: Option<DropRowOperation>,
+}
+
+impl Operation for SettleRowOperation {
+    type Output = bool;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<bool> {
+        match self.stat.take() {
+            Some(stat) => Ok(Next::Call(Effect::blob(stat).into())),
+            None => self.drop_row(None),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<bool> {
+        if self.drop.is_none() {
+            return Ok(Next::Done(result.child::<bool, MigrationError>()??));
+        }
+        match result.event()?.into_blob() {
+            Ok(BlobEvent::ExternalStat { location, .. }) => {
+                self.drop_row(location.map(|left| left.blob_size))
+            }
+            // Without an answer the release looks again later.
+            _ => Ok(Next::Done(false)),
+        }
+    }
+}
+
+impl SettleRowOperation {
+    fn new(file: &ReleaseFile, observed: Vec<u8>, counted: bool) -> Self {
+        // Without backend versions the delete leaves nothing at the path. A folder also answers
+        // for its children, so its row always goes.
+        let folder = file.location.backend_path.ends_with('/');
+        let looks = file.purged && !file.version.is_empty() && !folder;
+        Self {
+            stat: looks.then(|| BlobEffect::StatExternal {
+                resolved: ResolvedBackend::new(file.location.backend.clone(), None),
+                path: file.location.backend_path.clone(),
+                created_by: file.location.created_by,
+            }),
+            drop: Some(DropRowOperation::new(file, observed, counted)),
+        }
+    }
+
+    fn drop_row(&mut self, left: Option<u64>) -> Turn<bool> {
+        let drop = self.drop.take();
+        let mut drop = drop.ok_or_else(|| MigrationError::Failed("no row to drop".to_string()))?;
+        drop.left = left;
+        Ok(Next::Call(IoCall::child(drop)))
+    }
+}
+
 /// Deletes the row only if it is still the one read before the file went; an import may have
-/// committed a replacement meanwhile. A counted file leaves the count in the same transaction.
+/// committed a replacement meanwhile. With a file left at the path the row stays with the size
+/// of that one. The count of the provider bucket follows in the same transaction.
 #[derive(Debug, PartialEq)]
 struct DropRowOperation {
     import_id: Ulid,
     key: Key,
     observed: Vec<u8>,
     counted: bool,
-    deleting: bool,
+    /// The size of the file left at the path.
+    left: Option<u64>,
+    changing: bool,
 }
 
 impl Operation for DropRowOperation {
@@ -1000,25 +1066,30 @@ impl Operation for DropRowOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Turn<bool> {
-        if self.deleting {
+        if self.changing {
             result.done()?;
             if !std::mem::take(&mut self.counted) {
                 return Ok(Next::Done(true));
             }
             let row = ImportedObject::from_bytes(&self.observed)?;
-            let removed = LinkDelta {
+            let changed = LinkDelta {
                 import_id: self.import_id,
-                objects: -1,
-                bytes: -i128::from(row.size),
+                objects: -i128::from(self.left.is_none()),
+                bytes: i128::from(self.left.unwrap_or_default()) - i128::from(row.size),
             };
-            return Ok(Next::Call(removed.call()));
+            return Ok(Next::Call(changed.call()));
         }
         if result.value()?.as_deref() != Some(self.observed.as_slice()) {
             return Ok(Next::Done(true));
         }
-        self.deleting = true;
-        let row = (IMPORTED_OBJECT_KEYSPACE, self.key.clone());
-        Ok(Next::Call(IoCall::Delete(vec![row])))
+        self.changing = true;
+        let (space, key) = (IMPORTED_OBJECT_KEYSPACE, self.key.clone());
+        let Some(size) = self.left else {
+            return Ok(Next::Call(IoCall::Delete(vec![(space, key)])));
+        };
+        let row = ImportedObject::from_bytes(&self.observed)?;
+        let row = ImportedObject { size, ..row }.to_bytes()?;
+        Ok(Next::Call(IoCall::Write(vec![(space, key, row.into())])))
     }
 }
 
@@ -1029,7 +1100,8 @@ impl DropRowOperation {
             key: file.row_key(),
             observed,
             counted,
-            deleting: false,
+            left: None,
+            changing: false,
         }
     }
 }
