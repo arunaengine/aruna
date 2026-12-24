@@ -460,13 +460,14 @@ fn no_redirect_route(route: &str) -> bool {
     route == "/access/users/register"
 }
 
-/// Whether a node-local enrollment miss may be tried on the next target.
+/// Whether a node-local miss of an enrollment or a session may be tried on the next target.
 fn may_try_response(route: &str, status: u16) -> bool {
     matches!(
         (route, status),
         (
             "/access/onboarding/secrets/{id}"
                 | "/access/onboarding/secrets/{id}/status"
+                | "/access/sessions/{session_id}"
                 | "/access/users/me/devices/{id}",
             404
         ) | ("/access/onboarding/bootstrap", 401)
