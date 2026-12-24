@@ -25,6 +25,7 @@ use aruna_core::structs::identity::auth::{Actor, AuthContext, NodeCapabilities, 
 use aruna_core::structs::identity::realm::{
     OidcProviderConfig, RealmAuthorizationDocument, RealmConfigDocument, RealmNodeKind,
 };
+use aruna_core::structs::placement::policy::{PlacementPolicy, PlacementSelector};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::types::{GroupId, RoleId};
 use aruna_core::user::id::UserId;
@@ -44,13 +45,18 @@ use crate::groups::remove_member::{RemoveFromInput, RemoveFromOperation};
 use crate::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
 use crate::groups::set_policies::{SetGroupConfig, SetGroupOperation};
 use crate::groups::update_group::{GroupChange, UpdateGroupConfig, UpdateGroupOperation};
+use crate::placement::policy::create::{CreatePolicyConfig, CreatePolicyOperation};
 use crate::realm::add_role::{RealmRoleConfig, RealmRoleOperation};
 use crate::realm::assign_role::{AssignRolesInput, AssignRolesOperation};
+use crate::realm::mutate_placement::{
+    MutatePlacementConfig, MutatePlacementOperation, RealmPlacementMutation,
+};
 use crate::realm::set_admin::{SetAdminConfig, SetAdminOperation};
 use crate::realm::set_email::{SetEmailConfig, SetEmailOperation};
 use crate::realm::set_federation::{SetFederationConfig, SetFederationOperation};
 use crate::realm::set_policies::{SetPoliciesConfig, SetPoliciesOperation};
 use crate::realm::set_provider::{ProviderChange, SetProviderConfig, SetProviderOperation};
+use crate::realm::set_quota::{SetQuotaConfig, SetQuotaOperation};
 use crate::sync::outbox::record::new_identified_record;
 
 /// Runs `operation` as if its first call, the check, had been answered before the right was lost.
@@ -481,10 +487,41 @@ async fn late_setting_refused() {
         expected: None,
         now: 100,
     });
+    let placement = MutatePlacementConfig {
+        actor: actor.clone(),
+        mutation: RealmPlacementMutation::SetNodeAttributes {
+            node_id: first.node_id,
+            location: Some("another".to_string()),
+            labels: None,
+        },
+    };
+    let placement = MutatePlacementOperation::authorized(placement, auth_context.clone());
+    let selector = PlacementSelector {
+        node_id: None,
+        location: Some("another".to_string()),
+        labels: Vec::new(),
+        executor_kind: None,
+    };
+    let rule = PlacementPolicy::new(Ulid::generate(), "rule".to_string(), vec![selector]);
+    let rule = CreatePolicyOperation::new(CreatePolicyConfig {
+        actor: actor.clone(),
+        auth_context: auth_context.clone(),
+        policy: rule.unwrap(),
+        created_at_ms: 1,
+    });
+    let quota = SetQuotaOperation::new(SetQuotaConfig {
+        actor: actor.clone(),
+        auth_context: auth_context.clone(),
+        quota: Default::default(),
+        replicas: Default::default(),
+    });
     let late = [
         ("provider", late_change(&base, provider).await),
         ("email", late_change(&base, email).await),
         ("federation", late_change(&base, federation).await),
+        ("placement", late_change(&base, placement).await),
+        ("placement rule", late_change(&base, rule).await),
+        ("quota", late_change(&base, quota).await),
     ];
     let late = late.into_iter().filter(|(_, outcome)| outcome.is_some());
     assert_eq!(
