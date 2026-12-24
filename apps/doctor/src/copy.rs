@@ -348,4 +348,4 @@ thread_local! {
 
 #[cfg(test)]
 #[path = "copy_tests.rs"]
-mod tests;
+pub(crate) mod tests;
