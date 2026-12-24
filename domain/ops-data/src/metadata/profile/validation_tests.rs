@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::metadata::profile::rules::crate_is_profile;
 use aruna_core::effects::Effect;
 use aruna_core::metadata::CRATE_PROFILE_IRI;
 use aruna_core::structured_id::{BucketId, MetaResourceId, PlacementHandle, StructuredId};
@@ -120,7 +119,7 @@ fn root_from_descriptor() {
     }
     let context = "https://w3id.org/ro/crate/1.2/context";
     let jsonld = serde_json::json!({"@context": context, "@graph": graph}).to_string();
-    assert!(crate_is_profile(&jsonld));
+    assert!(CrateRoot::read(&jsonld).unwrap().is_profile);
     // A subject whose name only ends like the descriptor's names no root either.
     let mut graph =
         vec![serde_json::json!({"@id": "https://example.test/profile", "@type": DX_PROFILE})];
@@ -138,7 +137,7 @@ fn root_from_descriptor() {
         "about": {"@id": "https://example.test/profile"}
     }));
     let jsonld = serde_json::json!({"@context": context, "@graph": graph}).to_string();
-    assert!(crate_is_profile(&jsonld));
+    assert!(CrateRoot::read(&jsonld).unwrap().is_profile);
 }
 
 #[test]
@@ -474,6 +473,43 @@ fn untagged_checks_structure() {
     assert!(matches!(render.first(), Ok(Next::Done(_))));
 }
 
+// A root the create read before leads to the same check or refusal as a fresh parse.
+#[test]
+fn known_root_agrees() {
+    let mut two_tags: serde_json::Value =
+        serde_json::from_str(&crate_with_tag(Some(CRATE_PROFILE_IRI))).unwrap();
+    two_tags["@graph"][1]["conformsTo"] = serde_json::json!([
+        {"@id": CRATE_PROFILE_IRI},
+        {"@id": "https://example.test/other-profile"}
+    ]);
+    let crates = [
+        crate_with_tag(None),
+        crate_with_tag(Some(CRATE_PROFILE_IRI)),
+        crate_with_tag(Some("https://example.test/unknown-profile")),
+        two_tags.to_string(),
+        r#"{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": []}"#.to_string(),
+        "{".to_string(),
+    ];
+    let mut answers = Vec::new();
+    for jsonld in crates {
+        let root = CrateRoot::read(&jsonld).ok();
+        let write = ProfileAssessOperation::write(None, Ulid::nil(), Ulid::nil(), jsonld);
+        let known = ProfileAssessOperation {
+            root,
+            jsonld: write.jsonld.clone(),
+            ..ProfileAssessOperation::write(None, Ulid::nil(), Ulid::nil(), String::new())
+        };
+        let [fresh, known] = [write, known].map(|mut write| format!("{:?}", write.first()));
+        assert_eq!(fresh, known);
+        answers.push(fresh);
+    }
+    let refused = answers.iter().map(|answer| answer.starts_with("Err"));
+    assert_eq!(
+        Vec::from_iter(refused),
+        [false, false, true, true, true, true]
+    );
+}
+
 #[test]
 fn missing_evaluator_unavailable() {
     let jsonld = crate_with_tag(None);
@@ -653,8 +689,7 @@ fn spec_tags_ignored() {
             ]
         })
         .to_string();
-        let (data, root) = data_graph(&document).unwrap();
-        assert!(profile_tags(&data, &root).is_empty());
+        assert!(CrateRoot::read(&document).unwrap().tags.is_empty());
     }
 }
 
@@ -662,9 +697,9 @@ fn spec_tags_ignored() {
 fn builtin_tag_resolves() {
     // The built-in Profile must survive the specification-marker filter.
     let document = crate_with_tag(Some(CRATE_PROFILE_IRI));
-    let (data, root) = data_graph(&document).unwrap();
+    let root = CrateRoot::read(&document).unwrap();
     assert_eq!(
-        single_profile_tag(&data, &root).unwrap().as_deref(),
+        single_profile_tag(root.tags).unwrap().as_deref(),
         Some(CRATE_PROFILE_IRI)
     );
     assert!(builtin_shapes(CRATE_PROFILE_IRI).is_some());

@@ -7,6 +7,7 @@ use crate::key_index::RangeIndexes;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -24,7 +25,7 @@ use async_trait::async_trait;
 use byteview::ByteView;
 use commonstorage::{Database, Durability, WriteTransaction};
 use crossfire::{TrySendError, mpsc};
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tracing::{Span, warn};
 use ulid::Ulid;
 
@@ -50,7 +51,10 @@ pub(super) const QUEUE_CAPACITY: usize = 65_536;
 // Bulk lane queues are small so background work hits QueueFull backpressure early
 // instead of building an unbounded backlog ahead of foreground sync traffic.
 pub(super) const EFFECT_QUEUE_CAPACITY: usize = 4_096;
-pub(super) const MAX_TRANSACTION_CLEANUP: usize = 1024;
+/// Transactions callers have open at once; a further start waits for its turn.
+pub(super) const TRANSACTION_SLOTS: usize = 1024;
+/// Leaves room for the commits of the backends, which take no slot and cannot wait.
+pub(super) const MAX_TRANSACTION_CLEANUP: usize = TRANSACTION_SLOTS + 128;
 pub(super) const MAX_CLEANUP_ATTEMPTS: u8 = 2;
 #[derive(Debug, Clone, Copy)]
 pub(super) enum CleanupKind {
@@ -63,12 +67,14 @@ pub(super) enum CleanupKind {
     Committed(u64),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(super) struct CleanupEntry {
     pub(super) kind: CleanupKind,
     pub(super) attempts: u8,
     /// An effect for this entry is in the worker queue; retries must not race it.
     pub(super) queued: bool,
+    /// Free again once the entry is gone.
+    pub(super) slot: Option<OwnedSemaphorePermit>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -102,6 +108,8 @@ pub struct StorageHandle {
     pub(super) priority: StoragePriority,
     pub(super) metrics: Arc<StorageMetrics>,
     pub(super) transaction_cleanup: Arc<Mutex<BTreeMap<Ulid, CleanupEntry>>>,
+    /// Handed out in the order of the callers.
+    pub(super) transaction_slots: Arc<Semaphore>,
     pub(super) worker: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
     pub(super) secret_key: Arc<OnceLock<CredentialEncryptionKey>>,
     pub(super) vault_key: Arc<OnceLock<NodeVaultKey>>,
@@ -192,6 +200,7 @@ impl StorageHandle {
                 priority: StoragePriority::Foreground,
                 metrics: Arc::new(StorageMetrics::default()),
                 transaction_cleanup: Arc::new(Mutex::new(BTreeMap::new())),
+                transaction_slots: Arc::new(Semaphore::new(TRANSACTION_SLOTS)),
                 worker: Arc::new(Mutex::new(None)),
                 secret_key: Arc::new(OnceLock::new()),
                 vault_key: Arc::new(OnceLock::new()),
@@ -716,12 +725,38 @@ impl StorageHandle {
     }
 
     async fn dispatch_queued(&self, effect: StorageEffect) -> StorageEvent {
+        if matches!(effect, StorageEffect::StartTransaction { .. }) {
+            return self.start_slotted(effect).await;
+        }
         match join_call(effect) {
             ControlFlow::Break(answer) => answer.await.unwrap_or(StorageEvent::Error {
                 error: StorageError::ChannelClosed,
             }),
             ControlFlow::Continue(effect) => self.dispatch_alone(effect).await,
         }
+    }
+
+    /// Starts a transaction once a slot is free. The wait ends like that of any other request, so
+    /// callers that all hold one transaction and start another do not wait for each other forever.
+    /// Boxed, so that no other call carries this one on the small stack of a plugin.
+    fn start_slotted(
+        &self,
+        start: StorageEffect,
+    ) -> Pin<Box<dyn Future<Output = StorageEvent> + Send + '_>> {
+        Box::pin(async move {
+            let slot = self.transaction_slots.clone().acquire_owned();
+            let Ok(Ok(slot)) = tokio::time::timeout(STORAGE_REQUEST_TIMEOUT, slot).await else {
+                let error = StorageError::CleanupCapacity;
+                return self.observe_storage_event(StorageEvent::Error { error });
+            };
+            let event = self.dispatch_alone(start).await;
+            if let StorageEvent::TransactionStarted { txn_id } = &event
+                && let Some(entry) = self.transaction_cleanup.lock().get_mut(txn_id)
+            {
+                entry.slot = Some(slot);
+            }
+            event
+        })
     }
 
     pub(super) async fn dispatch_alone(&self, effect: StorageEffect) -> StorageEvent {
@@ -1203,6 +1238,7 @@ pub(super) fn reserve_cleanup(
                 kind,
                 attempts: 0,
                 queued: false,
+                slot: None,
             },
         );
     } else if matches!(

@@ -40,8 +40,7 @@ use ulid::Ulid;
 
 use crate::metadata::id_mapping::{mapping_revision, mapping_route_for, transition_entries};
 use crate::metadata::profile::rules::{
-    crate_is_profile, not_profiled_status, profile_path_rule, submission_profile_tag,
-    unprofiled_create,
+    CrateRoot, not_profiled_status, profile_path_rule, unprofiled_create,
 };
 use crate::metadata::repository::{audit_entry, event_audit};
 use aruna_core::placement::resolver::{
@@ -136,6 +135,8 @@ pub struct CreateDocumentOperation {
     conflict_recheck: bool,
     stage: CreateStage,
     pub route_profile_status: Option<ProfileValidationStatus>,
+    /// The root of the crate; none for a scaffold and for a crate that cannot be read.
+    root: Option<CrateRoot>,
     /// The author's commit message for the ARC snapshot of this create.
     message: Option<String>,
 }
@@ -160,9 +161,8 @@ impl Operation for CreateDocumentOperation {
         if self.conflict_recheck {
             return self.commit();
         }
-        if let CreateDocumentPayload::RoCrate { jsonld } = &self.config.payload {
-            profile_path_rule(&self.config.document_path, || crate_is_profile(jsonld))?;
-        }
+        let is_profile = self.root.as_ref().is_some_and(|root| root.is_profile);
+        profile_path_rule(&self.config.document_path, || is_profile)?;
         let validation = self.graph_validation_effect();
         Ok(Next::Call(IoCall::Effect(Box::new(validation))))
     }
@@ -185,13 +185,15 @@ impl Operation for CreateDocumentOperation {
 
 impl CreateDocumentOperation {
     pub fn new(config: CreateDocumentConfig) -> Self {
-        let route_profile_status = match &config.payload {
-            CreateDocumentPayload::Scaffold { .. } => Some(not_profiled_status(config.document_id)),
-            CreateDocumentPayload::RoCrate { jsonld } if !submission_profile_tag(jsonld) => {
-                Some(not_profiled_status(config.document_id))
+        let (root, tagged) = match &config.payload {
+            CreateDocumentPayload::Scaffold { .. } => (None, false),
+            CreateDocumentPayload::RoCrate { jsonld } => {
+                let root = CrateRoot::read(jsonld).ok();
+                let tagged = root.as_ref().is_none_or(|root| !root.tags.is_empty());
+                (root, tagged)
             }
-            CreateDocumentPayload::RoCrate { .. } => None,
         };
+        let route_profile_status = (!tagged).then(|| not_profiled_status(config.document_id));
         Self {
             config,
             skip_existing_check: false,
@@ -199,6 +201,7 @@ impl CreateDocumentOperation {
             conflict_recheck: false,
             stage: CreateStage::Validate,
             route_profile_status,
+            root,
             message: None,
         }
     }
@@ -222,6 +225,10 @@ impl CreateDocumentOperation {
         &self.config
     }
 
+    pub(super) fn root(&self) -> Option<&CrateRoot> {
+        self.root.as_ref()
+    }
+
     /// Records `message` as the commit message of this create's ARC snapshot.
     pub fn with_message(mut self, message: Option<String>) -> Self {
         self.message = message;
@@ -241,6 +248,7 @@ impl CreateDocumentOperation {
             conflict_recheck: false,
             stage: CreateStage::Validate,
             route_profile_status: self.route_profile_status.clone(),
+            root: self.root.clone(),
             message: self.message.clone(),
         }
     }
