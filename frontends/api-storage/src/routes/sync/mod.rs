@@ -22,6 +22,7 @@ use aruna_core::structs::storage::replication_queue::{ReplicateScopeInput, Repli
 use aruna_core::structs::sync_relationship::{
     ReferenceHandling, SyncMode, SyncRelationship, SyncState, SyncStatusSnapshot,
 };
+use aruna_ops_data::distribution::routing::bound_view;
 use aruna_ops_data::replication::mirror_repair::kick::KickRepairOperation;
 use aruna_ops_data::replication::mirror_repair::record::MirrorRecordOperation;
 use aruna_ops_data::replication::mirror_repair::remove::RemoveMirrorOperation;
@@ -291,7 +292,8 @@ node checks WRITE on the target bucket before it accepts its half of the relatio
 **Limits**
 - Source and target must differ.
 - Bucket names must be non-empty and free of `/`, and workspace buckets are refused.
-- A bucket stored on several nodes is refused as source and as target.
+- A bucket stored on several nodes is refused as source and as target. A distributed bucket with
+  one member node is refused as target only.
 - A prefix, when given, must be a confined relative path.
 - A create that reaches the target more than 10 s after this node gave up on it can store the
   target's mirror again after the rollback removed it. That mirror receives no data."#,
@@ -359,7 +361,8 @@ node checks WRITE on the target bucket before it accepts its half of the relatio
         ),
         (status = 404, description = "The source bucket is unknown to this node, or the target node does not know the target bucket", body = ErrorResponse),
         (status = 409, description = "An enabled relationship with the same source, target and mode already exists, or the source or target bucket is stored on several nodes", body = ErrorResponse),
-        (status = 502, description = "The target node could not be reached to store its mirror; nothing was created, a partial mirror is repaired in the background, and the caller may retry", body = ErrorResponse)
+        (status = 502, description = "The target node could not be reached to store its mirror; nothing was created, a partial mirror is repaired in the background, and the caller may retry", body = ErrorResponse),
+        (status = 503, description = "This node has no readable record of the members of the source bucket yet; the caller may retry", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -406,8 +409,11 @@ pub async fn create_sync(
         Permission::READ,
     )
     .await?;
-    if source_info.distribution.is_some() {
-        return Err(SyncRelationshipError::Distributed.into());
+    if let Some(binding) = &source_info.distribution {
+        let view = drive(bound_view(binding), state.get_ctx().as_ref()).await?;
+        if !view.snapshot().sole_member(binding.member_id) {
+            return Err(SyncRelationshipError::Distributed.into());
+        }
     }
     let plaintext = match request.plaintext {
         true => plaintext_holder(&state, &request.source.bucket, auth.user_id).await?,

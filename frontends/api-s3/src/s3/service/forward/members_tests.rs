@@ -1807,15 +1807,14 @@ async fn copy_read_marked() {
     assert_eq!(text, "k/1");
 }
 
-// A bucket stored on several nodes is neither the source nor the target of a replication rule.
-#[tokio::test]
-async fn replication_refused() {
+/// The errors of a replication rule from and to a bucket whose set has `count` members.
+async fn rule_errors(count: u8, boundaries: &[&str]) -> Vec<Option<String>> {
     use aruna_core::structs::storage::replication::ArunaArn;
     use s3s::dto::{
         Destination, PutBucketReplicationInput, ReplicationConfiguration, ReplicationRule,
         ReplicationRuleStatus,
     };
-    let members = members(1, &[], 0).await;
+    let members = members(count, boundaries, 0).await;
     let node = &members.nodes[0];
     let bound = node.bucket().await;
     let mut plain = bound.clone();
@@ -1861,6 +1860,15 @@ async fn replication_refused() {
         let answer = node.service.put_bucket_replication(put).await;
         codes.push(answer.err().map(|error| error.code().as_str().to_string()));
     }
+    codes
+}
+
+// A bucket stored on several nodes is neither the source nor the target of a replication rule.
+// The only member of a set has every file, so its bucket is a source.
+#[tokio::test]
+async fn replication_refused() {
     let refused = Some("InvalidRequest".to_string());
-    assert_eq!(codes, [refused.clone(), refused]);
+    let several = rule_errors(2, &["h"]).await;
+    assert_eq!(several, [refused.clone(), refused.clone()]);
+    assert_eq!(rule_errors(1, &[]).await, [None, refused]);
 }
