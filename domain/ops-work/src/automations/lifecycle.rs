@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use aruna_core::automation::record::Automation;
+use aruna_core::automation::record::{Automation, Spec};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::AuthorizationError;
 use aruna_core::id::NodeId;
@@ -45,6 +45,8 @@ pub struct ChangeAutomationOperation {
     change: AutomationChange,
     local: NodeId,
     disabled_features: BTreeSet<Feature>,
+    /// The check of the buckets that a new spec, or the one to approve, writes.
+    checked: Option<RefuseTablesOperation>,
     step: Step,
 }
 
@@ -62,6 +64,7 @@ impl ChangeAutomationOperation {
             change,
             local,
             disabled_features: BTreeSet::new(),
+            checked: None,
             step: Step::Access,
         }
     }
@@ -76,18 +79,14 @@ impl ChangeAutomationOperation {
         self.expected
     }
 
-    fn uses_applets(&self, auto: &Automation) -> bool {
+    /// The spec that the change stores or approves; the others leave the automation's own.
+    fn changed_spec<'a>(&'a self, auto: &'a Automation) -> Option<&'a Spec> {
         match &self.change {
-            AutomationChange::Update {
-                spec: Some(next_spec),
-                ..
-            } => next_spec.uses_applets(),
-            AutomationChange::Approve | AutomationChange::RequestApproval => auto
-                .pending
-                .as_ref()
-                .map_or(&auto.spec, |pending| &pending.spec)
-                .uses_applets(),
-            _ => auto.spec.uses_applets(),
+            AutomationChange::Update { spec, .. } => spec.as_ref(),
+            AutomationChange::Approve | AutomationChange::RequestApproval => {
+                Some((auto.pending.as_ref()).map_or(&auto.spec, |pending| &pending.spec))
+            }
+            _ => None,
         }
     }
 
@@ -102,6 +101,9 @@ impl ChangeAutomationOperation {
     }
 
     fn after_config(&mut self, auto: Automation) -> Next<Automation> {
+        let owner = (auto.group_id, self.local);
+        self.checked =
+            (self.changed_spec(&auto)).and_then(|spec| RefuseTablesOperation::new(spec, owner));
         if self.change.edits_workflow_link() {
             let path = workflow_permission_path(self.auth.realm_id, auto.group_id);
             self.step = Step::AuthWorkflow(Box::new(auto));
@@ -119,15 +121,10 @@ impl ChangeAutomationOperation {
         self.check_tables()
     }
 
-    /// Refuses a new spec that writes a table bucket, once the caller is authorized.
+    /// Refuses a spec that writes a table bucket or has its results on another node, once the
+    /// caller is authorized.
     fn check_tables(&mut self) -> Next<Automation> {
-        let AutomationChange::Update {
-            spec: Some(spec), ..
-        } = &self.change
-        else {
-            return self.write_call();
-        };
-        match RefuseTablesOperation::new(spec) {
+        match self.checked.take() {
             Some(check) => {
                 self.step = Step::Tables;
                 Next::Call(IoCall::child(check))
@@ -171,7 +168,8 @@ impl Operation for ChangeAutomationOperation {
                 Ok(self.after_config(auto))
             }
             Step::Config(auto) => {
-                let features: &[Feature] = if self.uses_applets(&auto) {
+                let spec = self.changed_spec(&auto).unwrap_or(&auto.spec);
+                let features: &[Feature] = if spec.uses_applets() {
                     &[Feature::Automations, Feature::Applets]
                 } else {
                     &[Feature::Automations]

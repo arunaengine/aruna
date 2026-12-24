@@ -86,6 +86,9 @@ pub const SESSION_MOUNT_DIR: &str = "data";
 /// Unix socket the session helper listens on, relative to the working
 /// directory. The node passes the absolute path in `ARUNA_SESSION_SOCKET`.
 pub const SESSION_SOCKET_PATH: &str = ".aruna/session.sock";
+/// Folder at the root of a bucket that holds the scripts of runs, one folder per run. Any other
+/// path below `.aruna/` there is a user's own.
+pub const SCRIPTS_FOLDER: &str = ".aruna/scripts/";
 
 /// Helper program every session image ships. Started by the image, and started
 /// again in `SESSION_CLIENT_MODE` by an exec that bridges standard input and
