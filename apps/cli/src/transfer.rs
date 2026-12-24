@@ -760,7 +760,8 @@ async fn stored_parts(
     }
 }
 
-/// A new file `.<name>.<random>.aruna-part` beside `dest`, removed on drop unless persisted.
+/// A new file `.<name>.<random>.aruna-part` beside `dest`, removed on drop unless persisted. It
+/// has the rights of the file it replaces, else those of any new file.
 fn scratch_file(dest: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     let folder = match dest.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -769,11 +770,28 @@ fn scratch_file(dest: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     let mut prefix = std::ffi::OsString::from(".");
     prefix.push(dest.file_name().unwrap_or_default());
     prefix.push(".");
-    tempfile::Builder::new()
+    let mut builder = tempfile::Builder::new();
+    builder
         .prefix(&prefix)
         .rand_bytes(SCRATCH_RANDOM)
-        .suffix(PARTIAL_SUFFIX)
-        .tempfile_in(folder)
+        .suffix(PARTIAL_SUFFIX);
+    #[cfg(unix)]
+    {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        let replaced = std::fs::metadata(dest)
+            .ok()
+            .map(|old| Permissions::from_mode(old.permissions().mode() & 0o777));
+        let created = replaced.clone().unwrap_or(Permissions::from_mode(0o666));
+        let scratch = builder.permissions(created).tempfile_in(folder)?;
+        // The umask may have narrowed them; a mount that refuses the change keeps them narrow.
+        if let Some(rights) = replaced {
+            let _ = scratch.as_file().set_permissions(rights);
+        }
+        Ok(scratch)
+    }
+    #[cfg(not(unix))]
+    builder.tempfile_in(folder)
 }
 
 /// Whether a file name has the `.<name>.<random>.aruna-part` form of `scratch_file`.

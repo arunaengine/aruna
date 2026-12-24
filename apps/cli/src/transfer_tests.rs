@@ -425,6 +425,52 @@ fn keeps_foreign_partials() {
     assert_eq!(std::fs::read(&foreign).unwrap(), b"not ours");
 }
 
+/// Downloads a small object to `dest` and returns the rights of the file.
+#[cfg(unix)]
+async fn fetched_rights(dest: &Path) -> u32 {
+    let (endpoint, _) = serve(|_| (200, "data".into())).await;
+    let later = (chrono::Utc::now() + chrono::TimeDelta::hours(1)).to_rfc3339();
+    let token = session_token("key", later, "node");
+    let client = s3_client(&S3Session { token, endpoint });
+    download(&client, "bucket", "key", dest, None, None)
+        .await
+        .unwrap();
+    file_rights(dest)
+}
+
+#[cfg(unix)]
+fn file_rights(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn download_follows_umask() {
+    // A download is as readable for others as any other new file of the user.
+    let folder = tempfile::tempdir().unwrap();
+    let made = folder.path().join("made");
+    std::fs::File::create(&made).unwrap();
+    let fetched = fetched_rights(&folder.path().join("fetched")).await;
+    let expected = file_rights(&made);
+    assert_eq!(fetched, expected, "{fetched:o} instead of {expected:o}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn replacement_keeps_rights() {
+    // A shared file stays shared and a private one private when a download replaces it.
+    use std::os::unix::fs::PermissionsExt;
+    let folder = tempfile::tempdir().unwrap();
+    let dest = folder.path().join("data");
+    std::fs::File::create(&dest).unwrap();
+    for rights in [0o600, 0o640, 0o664] {
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(rights)).unwrap();
+        let fetched = fetched_rights(&dest).await;
+        assert_eq!(fetched, rights, "{fetched:o} instead of {rights:o}");
+    }
+}
+
 #[test]
 fn splits_exact_sizes() {
     // No parts for an empty file, no zero-length last part, and a zero part size means one byte.
