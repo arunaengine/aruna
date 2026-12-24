@@ -375,11 +375,14 @@ impl ApplyBatchOperation {
         let target_topic = event
             .target()
             .sync_topic_id(self.realm_id, &event.placement());
+        // An admin event has the signature of its origin and says what that node knew. It counts
+        // whoever brings it, also when that node holds the shard no longer.
+        let signed = matches!(event, DocumentEvent::AdminOperation { .. });
         match screen_event(
             self.topic_id,
             target_topic,
             event.target(),
-            publisher_allowed,
+            publisher_allowed || signed,
         ) {
             EventScreen::Apply => {}
             EventScreen::Drop => return None,
@@ -476,7 +479,6 @@ impl ApplyBatchOperation {
     ) -> ValidateAdminPlan {
         ValidateAdminPlan {
             topic_id: self.topic_id,
-            actor_id: item.identity.actor,
             target: item.target.clone(),
             event: item.event.clone(),
             realm_id: self.realm_id,

@@ -413,7 +413,6 @@ pub(crate) struct ConfigValidationCache {
 pub(crate) async fn validate_admin_event(
     storage: &dyn StoragePort,
     topic_id: ::irokle::TopicId,
-    actor_id: ::irokle::ActorId,
     target: &DocumentTarget,
     event: &AdminDocumentEvent,
     realm_id: RealmId,
@@ -423,7 +422,6 @@ pub(crate) async fn validate_admin_event(
 ) -> Result<AdminEventValidation> {
     let plan = ValidateAdminPlan {
         topic_id,
-        actor_id,
         target: target.clone(),
         event: event.clone(),
         realm_id,

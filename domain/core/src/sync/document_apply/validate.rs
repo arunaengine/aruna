@@ -6,9 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::distribution::validate_distribution_authority;
-use super::reads::{
-    group_authorization, realm_authorization, realm_config, reducer_state, relay_allowed,
-};
+use super::reads::{group_authorization, realm_authorization, realm_config, reducer_state};
 use super::{ApplyError, Step, invalid};
 use crate::admin_checks::{
     AdminOperationFamily, family_matches_targets, foreign_actor_allowed, has_write_permission,
@@ -30,7 +28,6 @@ use crate::structs::identity::group::{Group, GroupAuthorizationDocument};
 use crate::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use crate::structs::identity::user::User;
 use crate::structs::placement::record::PlacementRef;
-use crate::sync_checks::published_by;
 use crate::types::RoleId;
 use crate::user::validation::{MERGED_INTO_ATTRIBUTE, MERGED_PREFIX};
 
@@ -47,7 +44,6 @@ pub struct ConfigSnapshot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValidateAdminPlan {
     pub topic_id: irokle::TopicId,
-    pub actor_id: irokle::ActorId,
     pub target: DocumentTarget,
     pub event: AdminDocumentEvent,
     pub realm_id: RealmId,
@@ -612,7 +608,7 @@ pub fn validate_admin_event(
     let reject = |reason: &str| Ok(AdminEventValidation::Rejected(reason.to_string()));
     let (target, event) = (&plan.target, &plan.event);
 
-    let admission = validate_admin_envelope(rows, plan)?;
+    let admission = validate_admin_envelope(plan);
     if !matches!(admission, AdminEventValidation::Accepted) {
         return Ok(admission);
     }
@@ -688,13 +684,10 @@ pub fn validate_admin_event(
     accept_reducer_event(previous_state, event)
 }
 
-/// Shared admission prerequisites for every replicated admin event: the topic
-/// binding, origin signature, relay permission, actor pairing, and observed
-/// clock. `Accepted` means the event may reach its family decision.
-fn validate_admin_envelope(
-    rows: &mut PlanRows,
-    plan: &ValidateAdminPlan,
-) -> Step<AdminEventValidation> {
+/// Shared admission prerequisites for every replicated admin event: the topic binding, origin
+/// signature, actor pairing, and observed clock, but not who brought it. `Accepted` means the event
+/// is one of its origin and may reach its family decision.
+fn validate_admin_envelope(plan: &ValidateAdminPlan) -> AdminEventValidation {
     let ValidateAdminPlan {
         target,
         event,
@@ -702,9 +695,8 @@ fn validate_admin_envelope(
         signature: origin_signature,
         ..
     } = plan;
-    let (topic_id, authenticated_actor_id) = (plan.topic_id, plan.actor_id);
-    let realm_id = plan.realm_id;
-    let reject = |reason: &str| Ok(AdminEventValidation::Rejected(reason.to_string()));
+    let (topic_id, realm_id) = (plan.topic_id, plan.realm_id);
+    let reject = |reason: &str| AdminEventValidation::Rejected(reason.to_string());
 
     if target.sync_topic_id(realm_id, placement) != topic_id {
         return reject("document sync target does not belong to the reconciled topic");
@@ -714,12 +706,6 @@ fn validate_admin_envelope(
     }
     if !event.origin_signed(placement, origin_signature) {
         return reject("admin event is not signed by its origin node");
-    }
-    // A relay hop must itself be a realm node allowed administrative traffic;
-    // before config materializes only the origin may publish.
-    let self_published = published_by(topic_id, authenticated_actor_id, &event.origin_node_id);
-    if !self_published && !relay_allowed(rows, topic_id, authenticated_actor_id, realm_id)? {
-        return reject("relayed admin event publisher is not a realm relay node");
     }
     if event.actor.user_id.realm_id != event.actor.realm_id
         && !foreign_actor_allowed(event, realm_id)
@@ -737,7 +723,7 @@ fn validate_admin_envelope(
     {
         return reject("event origin sequence does not follow its observed clock");
     }
-    Ok(AdminEventValidation::Accepted)
+    AdminEventValidation::Accepted
 }
 
 fn config_snapshot(

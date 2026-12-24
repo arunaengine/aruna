@@ -308,12 +308,10 @@ impl World {
         let event = self.sent[index].event.clone();
         let placement = placement(&self.target);
         let topic_id = self.target.sync_topic_id(realm(), &placement);
-        let peer = irokle::PeerId::from_bytes(*event.origin_node_id.as_bytes());
         let origin = (0..NODES).find(|node| secret(*node).public() == event.origin_node_id);
         let signature = secret(origin.unwrap()).sign(&event.signing_bytes(&placement).unwrap());
         let check = ValidateAdminPlan {
             topic_id,
-            actor_id: irokle::actor_id_for(topic_id, peer),
             target: self.target.clone(),
             event: event.clone(),
             realm_id: realm(),

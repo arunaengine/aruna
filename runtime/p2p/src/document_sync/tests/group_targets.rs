@@ -2,7 +2,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::node_to_peer;
 use super::*;
 use std::collections::BTreeSet;
 
@@ -438,7 +437,6 @@ async fn validate_rename(
     validate_admin_event(
         storage,
         topic_id,
-        ::irokle::actor_id_for(topic_id, node_to_peer(&actor.node_id)),
         &document_target,
         &event,
         realm_id,
@@ -529,7 +527,6 @@ async fn replicated_role_confined() {
     let document_target = DocumentTarget::GroupAuthorization { group_id };
     let placement = admin_test_placement();
     let topic_id = document_target.sync_topic_id(realm_id, &placement);
-    let actor_id = ::irokle::actor_id_for(topic_id, node_to_peer(&actor.node_id));
 
     let event = test_admin_event(
         Ulid::from_parts(213, 1),
@@ -544,7 +541,6 @@ async fn replicated_role_confined() {
     let outcome = validate_admin_event(
         &storage,
         topic_id,
-        actor_id,
         &document_target,
         &event,
         realm_id,

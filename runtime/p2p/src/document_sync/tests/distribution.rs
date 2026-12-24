@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::{DocumentSyncService, node_to_peer};
+use super::super::DocumentSyncService;
 use super::*;
 use crate::test_support::sync_options;
 use aruna_core::document::{DocumentNetEvent, DocumentSyncPublish};
@@ -107,7 +107,6 @@ async fn receive(storage: &StorageHandle, event: AdminDocumentEvent) -> AdminEve
     let outcome = validate_admin_event(
         storage,
         topic_id,
-        ::irokle::actor_id_for(topic_id, node_to_peer(&event.origin_node_id)),
         &target,
         &event,
         realm(),

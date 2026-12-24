@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::{DocumentSyncService, node_to_peer};
+use super::super::DocumentSyncService;
 use super::*;
 use crate::document_sync::cursor::applied_cursor_clock;
 use crate::document_sync::cursor::applied_cursor_value;
@@ -335,25 +335,26 @@ async fn publisher_impersonation_rejected() {
     for (target, event) in cases {
         let placement = admin_test_placement();
         let topic_id = target.sync_topic_id(realm_id, &placement);
-        let impersonator = ::irokle::actor_id_for(topic_id, node_to_peer(&node(64)));
+        // The key of another node signs in the name of the origin.
+        let bytes = event.signing_bytes(&placement).expect("event serializes");
+        let forged = iroh::SecretKey::from_bytes(&[64; 32]).sign(&bytes);
         assert!(
             matches!(
                 validate_admin_event(
                     &storage,
                     topic_id,
-                    impersonator,
                     &target,
                     &event,
                     realm_id,
                     &placement,
-                    &sign_as_origin(&event, &placement),
+                    &forged,
                     &mut ConfigValidationCache::default(),
                 )
                 .await
                 .expect("storage succeeds"),
                 AdminEventValidation::Rejected(_)
             ),
-            "publisher impersonation must be rejected for {target:?}"
+            "impersonation of the origin must be rejected for {target:?}"
         );
     }
 }
@@ -365,7 +366,6 @@ async fn management_preserves_genesis() {
     let nil_actor = test_actor(65, UserId::nil(realm_id), realm_id);
     let config_target = DocumentTarget::RealmConfig { realm_id };
     let config_topic = config_target.sync_topic_id(realm_id, &PlacementRef::NIL);
-    let publisher = ::irokle::actor_id_for(config_topic, node_to_peer(&nil_actor.node_id));
     let ensure = test_admin_event(
         Ulid::from_parts(1_610, 1),
         AdminDocumentTarget::RealmConfig { realm_id },
@@ -380,7 +380,6 @@ async fn management_preserves_genesis() {
         validate_admin_event(
             &storage,
             config_topic,
-            publisher,
             &config_target,
             &ensure,
             realm_id,
@@ -410,7 +409,6 @@ async fn management_preserves_genesis() {
         validate_admin_event(
             &storage,
             config_topic,
-            publisher,
             &config_target,
             &description,
             realm_id,
@@ -427,7 +425,6 @@ async fn management_preserves_genesis() {
     let (_auth_dir, auth_storage) = test_storage();
     let auth_target = DocumentTarget::RealmAuthorization { realm_id };
     let auth_topic = auth_target.sync_topic_id(realm_id, &PlacementRef::NIL);
-    let auth_publisher = ::irokle::actor_id_for(auth_topic, node_to_peer(&nil_actor.node_id));
     let genesis_role = test_admin_event(
         Ulid::from_parts(1_612, 1),
         AdminDocumentTarget::Realm { realm_id },
@@ -446,7 +443,6 @@ async fn management_preserves_genesis() {
         validate_admin_event(
             &auth_storage,
             auth_topic,
-            auth_publisher,
             &auth_target,
             &genesis_role,
             realm_id,
@@ -502,12 +498,10 @@ async fn management_preserves_genesis() {
     ] {
         let placement = admin_test_placement();
         let topic_id = target.sync_topic_id(realm_id, &placement);
-        let publisher = ::irokle::actor_id_for(topic_id, node_to_peer(&server_actor.node_id));
         assert!(matches!(
             validate_admin_event(
                 &auth_storage,
                 topic_id,
-                publisher,
                 &target,
                 &event,
                 realm_id,
@@ -573,12 +567,10 @@ async fn inbound_rejects_pool() {
         1,
         AdminDocumentOperation::BandPoolAssigned { pool: forged },
     );
-    let forged_publisher = ::irokle::actor_id_for(topic, node_to_peer(&attacker.node_id));
     assert!(matches!(
         validate_admin_event(
             &storage,
             topic,
-            forged_publisher,
             &config_target,
             &forged_event,
             realm_id,
@@ -606,12 +598,10 @@ async fn inbound_rejects_pool() {
         1,
         AdminDocumentOperation::BandPoolAssigned { pool: orphan },
     );
-    let publisher = ::irokle::actor_id_for(topic, node_to_peer(&coordinator.node_id));
     assert!(matches!(
         validate_admin_event(
             &storage,
             topic,
-            publisher,
             &config_target,
             &orphan_event,
             realm_id,
@@ -635,7 +625,6 @@ async fn inbound_checks_grants() {
     let config_target = DocumentTarget::RealmConfig { realm_id };
     let admin_target = AdminDocumentTarget::RealmConfig { realm_id };
     let topic = config_target.sync_topic_id(realm_id, &PlacementRef::NIL);
-    let publisher = ::irokle::actor_id_for(topic, node_to_peer(&coordinator.node_id));
 
     let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 3);
     config.ensure_node(coordinator.node_id, RealmNodeKind::Management);
@@ -693,7 +682,6 @@ async fn inbound_checks_grants() {
             validate_admin_event(
                 &storage,
                 topic,
-                publisher,
                 &config_target,
                 &event,
                 realm_id,
@@ -738,7 +726,6 @@ async fn inbound_checks_grants() {
         validate_admin_event(
             &storage,
             topic,
-            publisher,
             &config_target,
             &waiting,
             realm_id,
@@ -776,7 +763,6 @@ async fn malformed_targets_rejected() {
     let target = DocumentTarget::User { user_id };
     let placement = admin_test_placement();
     let topic_id = target.sync_topic_id(realm_id, &placement);
-    let publisher = ::irokle::actor_id_for(topic_id, node_to_peer(&actor.node_id));
 
     let wrong_target = test_admin_event(
         Ulid::from_parts(1_620, 1),
@@ -793,7 +779,6 @@ async fn malformed_targets_rejected() {
         validate_admin_event(
             &storage,
             topic_id,
-            publisher,
             &target,
             &wrong_target,
             realm_id,
@@ -820,7 +805,6 @@ async fn malformed_targets_rejected() {
         validate_admin_event(
             &storage,
             topic_id,
-            publisher,
             &target,
             &malformed,
             realm_id,

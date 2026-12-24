@@ -2,7 +2,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::node_to_peer;
 use super::*;
 use crate::error::NetError;
 use aruna_core::auth::{bearer_token_hash, user_cutoff_expiry, user_cutoff_hash};
@@ -87,7 +86,6 @@ async fn receive(
     let outcome = validate_admin_event(
         storage,
         topic_id,
-        ::irokle::actor_id_for(topic_id, node_to_peer(&event.origin_node_id)),
         &target,
         &event,
         realm_id,

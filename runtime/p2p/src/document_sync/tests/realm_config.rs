@@ -2,10 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::node_to_peer;
 use super::*;
 use aruna_core::effects::StorageEffect;
-use aruna_core::id::NodeId;
 use byteview::ByteView;
 use std::collections::BTreeSet;
 
@@ -1051,13 +1049,11 @@ async fn accepts_onboarded_origin() {
             token_owner,
         },
     );
-    let publisher = ::irokle::actor_id_for(topic, node_to_peer(&attacker.node_id));
 
     assert_eq!(
         validate_admin_event(
             &storage,
             topic,
-            publisher,
             &config_target,
             &event,
             realm_id,
@@ -1087,7 +1083,6 @@ async fn accepts_onboarded_origin() {
         validate_admin_event(
             &storage,
             topic,
-            publisher,
             &config_target,
             &event,
             realm_id,
@@ -1123,7 +1118,6 @@ async fn accepts_onboarded_origin() {
         validate_admin_event(
             &storage,
             topic,
-            publisher,
             &config_target,
             &long_event,
             realm_id,
@@ -1164,7 +1158,6 @@ async fn accepts_onboarded_origin() {
         validate_admin_event(
             &storage,
             topic,
-            publisher,
             &config_target,
             &user_event,
             realm_id,
@@ -1186,8 +1179,8 @@ async fn accepts_onboarded_origin() {
     ));
 }
 
-/// Fixture for the relay tests: a realm with one Server origin, one Server
-/// relay, and one User device, plus a group-create event from the origin.
+/// Fixture for the relay tests: a realm with one Server origin and one User device, plus a
+/// group-create event from the origin.
 struct RelayFixture {
     storage: StorageHandle,
     realm_id: RealmId,
@@ -1196,8 +1189,6 @@ struct RelayFixture {
     event: AdminDocumentEvent,
     placement: PlacementRef,
     origin: Actor,
-    relay: NodeId,
-    device: NodeId,
 }
 
 async fn relay_fixture(dir: &TempDir) -> RelayFixture {
@@ -1208,11 +1199,9 @@ async fn relay_fixture(dir: &TempDir) -> RelayFixture {
         UserId::local(Ulid::from_parts(1_700, 1), realm_id),
         realm_id,
     );
-    let relay = node(32);
     let device = node(33);
     let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 3);
     config.ensure_node(origin.node_id, RealmNodeKind::Server);
-    config.ensure_node(relay, RealmNodeKind::Server);
     config.ensure_node(
         device,
         RealmNodeKind::User {
@@ -1255,16 +1244,13 @@ async fn relay_fixture(dir: &TempDir) -> RelayFixture {
         event,
         placement,
         origin,
-        relay,
-        device,
     }
 }
 
-async fn validate_relayed(fixture: &RelayFixture, publisher: NodeId) -> AdminEventValidation {
+async fn validate_relayed(fixture: &RelayFixture) -> AdminEventValidation {
     validate_admin_event(
         &fixture.storage,
         fixture.topic,
-        ::irokle::actor_id_for(fixture.topic, node_to_peer(&publisher)),
         &fixture.target,
         &fixture.event,
         fixture.realm_id,
@@ -1278,28 +1264,13 @@ async fn validate_relayed(fixture: &RelayFixture, publisher: NodeId) -> AdminEve
 
 #[tokio::test]
 async fn relay_preserves_origin() {
-    // A Server that is not the origin may carry the origin-signed envelope.
+    // Whoever carries the origin-signed envelope, only its origin is judged.
     let dir = tempfile::tempdir().expect("temp dir");
     let fixture = relay_fixture(&dir).await;
     assert_eq!(
-        validate_relayed(&fixture, fixture.origin.node_id).await,
+        validate_relayed(&fixture).await,
         AdminEventValidation::Accepted
     );
-    assert_eq!(
-        validate_relayed(&fixture, fixture.relay).await,
-        AdminEventValidation::Accepted
-    );
-}
-
-#[tokio::test]
-async fn rejects_user_relay() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let fixture = relay_fixture(&dir).await;
-    assert!(matches!(
-        validate_relayed(&fixture, fixture.device).await,
-        AdminEventValidation::Rejected(reason)
-            if reason == "relayed admin event publisher is not a realm relay node"
-    ));
 }
 
 #[tokio::test]
@@ -1316,7 +1287,7 @@ async fn rejects_user_origin() {
         fixture.event.op.clone(),
     );
     assert!(matches!(
-        validate_relayed(&fixture, fixture.relay).await,
+        validate_relayed(&fixture).await,
         AdminEventValidation::Rejected(reason)
             if reason == "group admin event origin is not a publisher-capable realm node"
     ));
@@ -1334,7 +1305,6 @@ async fn rejects_forged_relay() {
         validate_admin_event(
             &fixture.storage,
             fixture.topic,
-            ::irokle::actor_id_for(fixture.topic, node_to_peer(&fixture.relay)),
             &fixture.target,
             &forged,
             fixture.realm_id,
@@ -1363,7 +1333,6 @@ async fn rejects_reshard_relay() {
         validate_admin_event(
             &fixture.storage,
             fixture.target.sync_topic_id(fixture.realm_id, &elsewhere),
-            ::irokle::actor_id_for(fixture.topic, node_to_peer(&fixture.relay)),
             &fixture.target,
             &fixture.event,
             fixture.realm_id,
@@ -1449,7 +1418,6 @@ async fn caps_flooding_origin() {
         validate_admin_event(
             &storage,
             topic,
-            ::irokle::actor_id_for(topic, node_to_peer(&flooder.node_id)),
             &config_target,
             &flood_event,
             realm_id,
@@ -1478,7 +1446,6 @@ async fn caps_flooding_origin() {
         validate_admin_event(
             &storage,
             topic,
-            ::irokle::actor_id_for(topic, node_to_peer(&neighbour.node_id)),
             &config_target,
             &neighbour_event,
             realm_id,

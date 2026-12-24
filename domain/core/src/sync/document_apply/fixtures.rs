@@ -130,7 +130,6 @@ pub(super) fn batch_event(event: DocumentEvent) -> BatchEvent {
 pub(super) fn check_plan(event: AdminDocumentEvent) -> ValidateAdminPlan {
     ValidateAdminPlan {
         topic_id: config_topic(),
-        actor_id: actor(),
         target: config_target(),
         event,
         realm_id: realm(),
