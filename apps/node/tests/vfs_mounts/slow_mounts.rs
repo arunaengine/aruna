@@ -5,24 +5,26 @@
 
 use std::sync::Arc;
 
-use aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE;
+use aruna_core::keyspaces::{BLOB_CLEANUP_KEYSPACE, NFS_STATE_KEYSPACE};
 use aruna_core::operation::Operation;
+use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::blob::BlobCleanupWork;
 use aruna_core::structs::storage::vfs::{
-    BucketScope, FileIdentity, HandleIdentity, HandleKind, NfsMountTarget, StageBase,
+    BucketScope, FileIdentity, HandleIdentity, HandleKind, NfsMountTarget, PendingCloseRecord,
+    StageBase, VfsBootState, VfsKey, VfsRecord,
 };
 use aruna_core::vfs_effects::{ShareMode, VfsEffect, VfsEvent, VfsProtocol};
 use aruna_nfs::NfsBackend;
 use aruna_ops_data::s3::object::put::{PreparePutInput, PreparePutOperation, PutObjectConfig};
-use aruna_ops_data::vfs::io::{OpenInput, OpenResult};
+use aruna_ops_data::vfs::io::{OpenInput, OpenResult, StageChange, WriteInput, WriteStable};
 use aruna_ops_data::vfs::mutate::RenameInput;
 use aruna_ops_data::vfs::publish::PublishInput;
 use aruna_ops_data::vfs::{
     BucketScopeOperation, InstanceTarget, LookupInstanceOperation, VfsAccessContext, VfsError,
-    VfsOpenOperation, VfsPublishOperation, VfsRenameOperation, stage_scope,
+    VfsOpenOperation, VfsPublishOperation, VfsRenameOperation, VfsWriteOperation, stage_scope,
 };
 use aruna_runner::driver::{chunked_body, drive, node_routing};
-use aruna_runner::testing::scan_prefix;
+use aruna_runner::testing::{read_value, scan_prefix, write_value};
 use aruna_smb::{ArunaSmbBackend, Disposition, ObjectKind, OpenRequest, Scope, SmbBackend};
 use aruna_smb::{BackendError, WriteMode, WriteRequest};
 use futures_util::FutureExt;
@@ -73,13 +75,13 @@ impl<'a> SlowCopy<'a> {
         })
     }
 
-    /// Opens `key` for the slow write itself, which shares it with everybody.
-    async fn open(&self, key: &str, create: bool) -> TestResult<OpenResult> {
+    /// Opens `key` as `open_id` for the slow write itself, which shares it with everybody.
+    async fn open(&self, key: &str, open_id: Ulid) -> TestResult<OpenResult> {
         let context = self.access()?;
         let input = OpenInput {
             key: key.to_string(),
             kind: HandleKind::File,
-            create,
+            create: false,
             exclusive: false,
             write: true,
             share: ShareMode {
@@ -91,7 +93,7 @@ impl<'a> SlowCopy<'a> {
                 share_delete: true,
             },
             delete_on_close: false,
-            open_id: Ulid::generate(),
+            open_id,
             stable: false,
             mode: 0,
             mount_id: Ulid::nil(),
@@ -133,7 +135,7 @@ impl<'a> SlowCopy<'a> {
     /// The move of `before.bin` with `data` to `after.bin`.
     async fn rename(&self, data: &'static [u8]) -> TestResult<VfsRenameOperation> {
         self.mounts.put("before.bin", data).await?;
-        let opened = self.open("before.bin", false).await?;
+        let opened = self.open("before.bin", Ulid::generate()).await?;
         let input = RenameInput {
             context: self.access()?,
             from: "before.bin".to_string(),
@@ -606,6 +608,81 @@ async fn dropped_save_steps(mounts: &Mounts) -> TestResult<()> {
     drop_publishing(&mounts.seed.context, smb.flush(scope, edit)).await?;
     wait_until("the dropped save ends", WAIT_CAP, || async {
         let saved = mounts.get("shared.txt").await;
+        saved.is_ok_and(|saved| saved == b"EDIT! version") && slow.settled().await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn dropped_open_ends() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = dropped_open_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// An open of a file that is being deleted first ends the queued saves of the bucket. A client
+/// that goes away meanwhile leaves such a save to its end, so the saved file stays usable.
+async fn dropped_open_steps(mounts: &Mounts) -> TestResult<()> {
+    let slow = SlowCopy::new(mounts).await?;
+    let (smb, scope) = &slow.other;
+    let context = &mounts.seed.context;
+    mounts.put("queued.txt", b"first version").await?;
+    let open_id = Ulid::generate();
+    let opened = slow.open("queued.txt", open_id).await?;
+    let write = WriteInput {
+        context: slow.access()?,
+        key: "queued.txt".to_string(),
+        instance_id: opened.instance_id,
+        owner_id: 1,
+        change: StageChange::Write {
+            offset: 0,
+            data: b"EDIT!".to_vec(),
+            append: false,
+        },
+        stable: WriteStable::Unstable,
+        anonymous: false,
+        checkpoint: None,
+    };
+    drive(VfsWriteOperation::new(write), context).await?;
+    let storage = &context.storage_handle;
+    let boot = read_value(storage, NFS_STATE_KEYSPACE, VfsKey::Boot.to_bytes()?).await;
+    let boot = boot.map(|row| VfsBootState::from_bytes(&row)).transpose()?;
+    let user = mounts.seed.user_id;
+    let queued = PendingCloseRecord {
+        scope: slow.scope.clone(),
+        open_id,
+        instance_id: opened.instance_id,
+        boot_generation: boot.unwrap_or_default().boot_generation,
+        identity: opened.identity,
+        key: "queued.txt".to_string(),
+        kind: HandleKind::File,
+        access_key: mounts.keys.access_key_id.clone(),
+        write: true,
+        delete_on_close: false,
+        delete_pending: false,
+        disposition_owner: None,
+        version_id: None,
+        owner_user: user,
+        auth: AuthContext::new(user, mounts.seed.realm_id),
+        group_id: opened.grant.bucket.group_id,
+        sealed_checkpoint: None,
+        prior_publish: None,
+        attempts: 0,
+        next_at_ms: 0,
+        generation: 0,
+        lease_until_ms: 0,
+    };
+    let key = VfsKey::PendingClose(slow.scope.clone(), open_id).to_bytes()?;
+    write_value(storage, NFS_STATE_KEYSPACE, key, queued.to_bytes()?).await;
+
+    mounts.put("doomed.txt", b"goes away").await?;
+    let doomed = slow.smb_open("doomed.txt", Disposition::Open).await?;
+    smb.set_disposition(scope, doomed, true).await?;
+    let opening = slow.smb_open("doomed.txt", Disposition::Open);
+    drop_publishing(context, opening).await?;
+    wait_until("the queued save ends", WAIT_CAP, || async {
+        let saved = mounts.get("queued.txt").await;
         saved.is_ok_and(|saved| saved == b"EDIT! version") && slow.settled().await
     })
     .await

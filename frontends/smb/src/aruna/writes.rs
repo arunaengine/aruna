@@ -166,7 +166,7 @@ impl ArunaSmbBackend {
             (self.node_id, self.realm_id),
             node_routing(&self.driver),
         );
-        match drive(drain, &self.driver).await {
+        match drive_owned(drain, &self.driver).await {
             Ok(outcome) => outcome.ended,
             Err(error) => {
                 warn!(error = %error, "Failed to drain durable pending SMB closes");
