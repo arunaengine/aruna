@@ -361,7 +361,7 @@ mod coverage {
                 break;
             }
         }
-        let link_named = named.contains(&"b.txt".to_string());
+        let link_named = named.iter().any(|key| key == "b.txt");
         let read = (counted, named.len(), link_named);
         assert_eq!(read, ((1, MAX_PREFLIGHT_LIMIT as u64 - 1), 1, false));
 
