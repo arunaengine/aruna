@@ -584,6 +584,46 @@ fn repeat_cuts_off() {
 }
 
 /// Drives a full merge: B holds a subject, a group role, a device and a secondary of its own.
+// Changes of the status of one of the accounts contradict, although it is stored as active. The
+// merge is refused in its transaction, as for an account that is switched off.
+#[test]
+fn contradicted_account_refused() {
+    let (a, b) = (id(1), id(2));
+    let mut realm = RealmConfigDocument::new(REALM, Vec::new(), 3);
+    realm.ensure_node(node(), RealmNodeKind::Management);
+    let realm: Option<Value> = Some(realm.to_bytes(&actor(a)).unwrap().into());
+    let path = format!("user.attributes.{DEACTIVATED_ATTRIBUTE}");
+    for contradicted in [None, Some(a), Some(b)] {
+        let states = [a, b].map(|user_id| {
+            let mut state = AdminDocumentState::new(AdminDocumentTarget::User { user_id });
+            if contradicted == Some(user_id) {
+                let mut contradiction = aruna_core::testing::admin_conflict(&path, 13, 14);
+                contradiction.values[0].value = Some("true".to_string());
+                contradiction.values[1].value = None;
+                state.conflicts.insert(path.clone(), contradiction);
+            }
+            Some(reducer_state_entry(&state).unwrap().2)
+        });
+        let mut operation = writer(config(a, b));
+        cut_off(&mut operation, realm.clone()).unwrap();
+        let mut values = vec![bytes(&user(1, &[])), bytes(&user(2, &[]))];
+        values.extend(states);
+        let pinned = pin(Some(node()));
+        values.extend([None, None, realm.clone(), pinned, None, None]);
+        operation.next(read(values)).unwrap();
+        let groups = IoResult::Page {
+            rows: Vec::new(),
+            next: None,
+        };
+        operation.next(groups).unwrap();
+        let staged = operation.next(read(Vec::new()));
+        match contradicted {
+            None => assert!(matches!(staged, Ok(Next::Call(IoCall::Write(_))))),
+            Some(_) => assert_eq!(staged, Err(MergeError::Inactive)),
+        }
+    }
+}
+
 #[test]
 fn merge_moves_everything() {
     let (a, b, c) = (id(1), id(2), id(3));
@@ -624,16 +664,10 @@ fn merge_moves_everything() {
     let mut operation = writer(config(a, b));
     let reads = cut_off(&mut operation, realm_bytes.clone());
     assert!(matches!(reads, Ok(Next::Call(IoCall::Read(_)))));
-    // The survivor is stored as active, although changes of its status contradict.
-    let path = format!("user.attributes.{DEACTIVATED_ATTRIBUTE}");
-    let mut contradicted = AdminDocumentState::new(AdminDocumentTarget::User { user_id: a });
-    let mut contradiction = aruna_core::testing::admin_conflict(&path, 13, 14);
-    contradiction.values[0].value = Some("true".to_string());
-    contradicted.conflicts.insert(path, contradiction);
     let scan = operation.next(read(vec![
         bytes(&survivor),
         bytes(&merged),
-        Some(reducer_state_entry(&contradicted).unwrap().2),
+        None,
         None,
         None,
         None,
@@ -681,7 +715,6 @@ fn merge_moves_everything() {
         .unwrap()
     };
     let (a_after, b_after, c_after) = (stored(a), stored(b), stored(c));
-    assert!(a_after.is_deactivated(), "the contradiction holds");
     assert!(a_after.subject_ids.iter().any(|item| item == "subject-b"));
     assert_eq!(a_after.merged_user_ids(), vec![b, c]);
     assert_eq!(

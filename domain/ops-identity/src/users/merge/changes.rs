@@ -200,6 +200,12 @@ impl MergeUsersOperation {
         let actor = self.acting(user.user_id);
         let user_id = user.user_id;
         let mut change = Change::new(state.as_ref(), AdminDocumentTarget::User { user_id })?;
+        // An account that may be switched off takes over nothing and hands over nothing.
+        if (user_id == self.survivor_id() || user_id == self.merged_id())
+            && change.state.contradicted_status().is_some()
+        {
+            return Err(MergeError::Inactive);
+        }
         for op in ops {
             change.apply(&actor, op, self.ids.mint(self.now_ms))?;
         }
