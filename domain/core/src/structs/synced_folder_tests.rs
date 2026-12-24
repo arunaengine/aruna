@@ -226,6 +226,12 @@ fn adopts_equal_bytes() {
         decide(two_way(), Some(&local), None, Some(&remote)),
         SyncAction::AdoptBase
     );
+    // Both sides moved to the same bytes, as after the owner chose the realm's version.
+    let base = base("4-0", 9, Some(Ulid::from_bytes([1u8; 16])));
+    assert_eq!(
+        decide(two_way(), Some(&local), Some(&base), Some(&remote)),
+        SyncAction::AdoptBase
+    );
 }
 
 #[test]

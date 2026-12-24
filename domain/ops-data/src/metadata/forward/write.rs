@@ -38,6 +38,9 @@ pub enum MetadataWriteError {
     /// outbox that can only drain to a topic this node may not join.
     #[error("metadata write is undeliverable: {0}")]
     Undeliverable(String),
+    /// No holder gave an answer, as without a connection; one may have applied the write.
+    #[error("metadata write reached no holder: {0}")]
+    Unreachable(String),
 }
 
 /// A runner failure leaves the write undelivered.

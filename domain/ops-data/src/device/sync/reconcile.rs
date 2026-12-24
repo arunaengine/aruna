@@ -239,6 +239,9 @@ impl ReconcileFolderOperation {
                 continue;
             }
             let action = decide(policy, local.as_ref(), base.as_ref(), remote.as_ref());
+            if self.awaits_answer(index, &action) {
+                continue;
+            }
             self.record(
                 index,
                 relative,
@@ -570,6 +573,18 @@ impl ReconcileFolderOperation {
                         }
                 ) && !queued.deleted
                     && queued.local_version == Some(version)
+            })
+    }
+
+    /// Whether `action` replaces a file while an earlier edit of it is on its way to the realm.
+    /// The new head may be that edit, which must not undo what the owner chose since.
+    fn awaits_answer(&self, index: usize, action: &SyncAction) -> bool {
+        let replaces = matches!(action, SyncAction::Materialize { guard, .. }
+            if *guard != WriteGuard::MustNotExist);
+        let queued = self.queued.get(index).and_then(Option::as_ref);
+        replaces
+            && queued.is_some_and(|queued| {
+                !queued.deleted && !matches!(queued.state, UploadState::Failed { .. })
             })
     }
 
@@ -967,6 +982,27 @@ pub(super) mod pure_tests {
             assert!(plan.downloads.is_empty(), "no second conflicted copy");
             assert_eq!(plan.uploads, 0);
         }
+    }
+
+    // The owner chose another version while the device published its edit. That edit is the new
+    // head until its answer is settled, and must not replace the choice.
+    #[test]
+    fn choice_survives_pass() {
+        let (chosen, edit) = (Ulid::from_bytes([3; 16]), Ulid::from_bytes([4; 16]));
+        let mut queued = failed_upload(&observed("5-0-0-0"), "", true);
+        queued.blake3 = head(edit, false).blake3;
+        let downloads = |queued| {
+            let (local, base) = (observed("5-1-1-1"), base("5-1-1-1", Some(chosen)));
+            let (operation, base) = operation(Some(local), Some(base), Some(head(edit, false)));
+            run_queued(operation, base, queued).downloads.len()
+        };
+        assert_eq!(downloads(Some(queued.clone())), 1, "nothing is on its way");
+        queued.state = UploadState::Transferring {
+            attempts: 0,
+            bytes_done: 5,
+        };
+        assert_eq!(downloads(Some(queued)), 0);
+        assert_eq!(downloads(None), 1);
     }
 
     fn failed_upload(local: &Observed, reason: &str, retryable: bool) -> SyncUpload {

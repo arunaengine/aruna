@@ -28,8 +28,8 @@ pub const MAX_PUBLISH_ENTRIES: usize = 256;
 /// Entries one drain pass reads at a time.
 pub const PUBLISH_PAGE_SIZE: usize = 64;
 
-/// Forward attempts before a still-retryable entry parks for the owner. An
-/// entry that keeps failing must stay visible instead of retrying forever.
+/// Forward attempts before a still-retryable entry parks for the owner. An entry the realm keeps
+/// refusing must stay visible instead of retrying forever; one that reaches no holder waits.
 pub const MAX_PUBLISH_ATTEMPTS: u32 = 8;
 
 /// What the owner asked the device to publish once the realm is reachable: a

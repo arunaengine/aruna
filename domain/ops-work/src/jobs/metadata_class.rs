@@ -45,7 +45,7 @@ pub fn metadata_is_transient(error: &MetadataWriteError) -> bool {
         MetadataWriteError::Unauthorized
         | MetadataWriteError::Forbidden
         | MetadataWriteError::NotFound => false,
-        MetadataWriteError::Undeliverable(_) => true,
+        MetadataWriteError::Undeliverable(_) | MetadataWriteError::Unreachable(_) => true,
         MetadataWriteError::Create(error) => match error {
             CreateDocumentError::StorageError(error) => error.is_transient(),
             CreateDocumentError::MetadataError(error) => error.is_transient(),
@@ -217,6 +217,7 @@ mod pure_tests {
 
         let retryable: Vec<MetadataWriteError> = vec![
             MetadataWriteError::Undeliverable("no holder".to_string()),
+            MetadataWriteError::Unreachable("no connection".to_string()),
             create(CreateDocumentError::StorageError(
                 StorageError::TransactionConflict,
             )),

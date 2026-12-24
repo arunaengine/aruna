@@ -14,7 +14,7 @@ use aruna_core::keyspaces::{
     SYNC_BASE_KEYSPACE, SYNC_ORIGIN_KEYSPACE, SYNC_UPLOAD_KEYSPACE, SYNCED_FOLDER_KEYSPACE,
 };
 use aruna_core::metadata::AuthToken;
-use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::execution::offered_directory::modified_ms;
 use aruna_core::structs::identity::auth::AuthContext;
@@ -37,6 +37,7 @@ use aruna_core::structs::identity::realm::NodeRealm;
 use aruna_ops_identity::device_node::scan_rows::{ScanRowsError, ScanRowsOperation};
 use aruna_ops_identity::document_repository::{config_of, realm_config};
 
+use super::folder_scope;
 use super::folders::FolderError;
 use super::pull::{PullStep, PullWalk};
 use super::repository::{
@@ -327,7 +328,11 @@ impl ForwardUploadOperation {
 
     /// Spends one attempt and backs off, parking the row once the attempts are spent.
     fn retry(&mut self, reason: String) -> Forwarding {
-        let attempts = self.upload.attempts().saturating_add(1);
+        // Without an answer of the realm the file is not at fault: it waits longer each time, but
+        // is never parked.
+        let unanswered = self.walk.as_ref().is_some_and(PullWalk::unanswered);
+        let limit = MAX_UPLOAD_ATTEMPTS - u32::from(unanswered);
+        let attempts = self.upload.attempts().saturating_add(1).min(limit);
         let next = match exhausted(attempts, MAX_UPLOAD_ATTEMPTS) {
             true => UploadState::Failed {
                 reason,
@@ -453,6 +458,11 @@ impl Operation for SettleUploadOperation {
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
+    }
+
+    /// The folder's pass scope: a pass or an action writes back the base it read before.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(folder_scope(self.upload.folder_id))
     }
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
@@ -694,23 +704,31 @@ fn settled_base(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
+    use aruna_core::metadata::protocol::MetadataTransportMessage;
     use aruna_core::structs::synced_folder::{FolderMode, RemoteBinding};
     use aruna_core::user::id::UserId;
     use ulid::Ulid;
 
     use super::{
-        ForwardOutcome, ForwardUploadOperation, SettleUploadOperation, StoreUploadOperation,
-        SyncPullAck, SyncUpload, UploadState, drain_sync_outbox,
+        Effect, EntryState, ForwardOutcome, ForwardUploadOperation, IoCall, IoResult, Next,
+        Operation, SettleUploadOperation, StoreUploadOperation, SyncPullAck, SyncRefusal,
+        SyncUpload, SyncedBytes, UploadState, base_entry, drain_sync_outbox, folder_scope,
     };
     use crate::device::publish_queue::DrainOutcome;
+    use crate::device::sync::remove::RemoveEntryOperation;
     use crate::device::sync::repository::requeued;
     use crate::device::sync::repository::{base_key, upload_entry};
     use crate::tests::device::{context, read_value, store_folder, write_rows};
+    use crate::tests::loopback::{Later, OnePeer, own_net};
+    use aruna_core::events::{Event, LocalFileEvent};
     use aruna_core::keyspaces::{SYNC_BASE_KEYSPACE, SYNC_UPLOAD_KEYSPACE};
     use aruna_core::structs::identity::realm::RealmId;
-    use aruna_core::structs::synced_folder::{FolderState, SyncBase, SyncedFolder};
+    use aruna_core::structs::synced_folder::{
+        ActionKind, ActionOutcome, ActionScope, FolderState, Observed, RemoteHead, SyncAction,
+        SyncActionRecord, SyncBase, SyncPullStatus, SyncedFolder, WriteGuard, decide,
+    };
     use aruna_runner::driver::{DriverContext, drive};
 
     fn node_id() -> aruna_core::id::NodeId {
@@ -929,6 +947,45 @@ mod tests {
         }
     }
 
+    // Ten tries without an answer leave the upload waiting, and it goes out by itself once the realm
+    // is back. An upload the realm keeps refusing is parked for the owner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_upload_returns() {
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let answer = |status| Some(MetadataTransportMessage::ForwardedSyncPull { status });
+        let refusal = answer(SyncPullStatus::Refused(SyncRefusal::Unavailable));
+        for (failure, parks) in [(None, false), (refusal, true)] {
+            let net = own_net([1; 32], RealmId::from_bytes([1; 32])).await;
+            let peer = Arc::new(OnePeer(Mutex::new(failure)));
+            net.set_inbound_handler(peer.clone());
+            let (_tempdir, context) = context().await;
+            let context = Arc::new(DriverContext {
+                net_handle: Some(net),
+                ..context
+            });
+            let folder = folder(Ulid::generate());
+            store_folder(&context, &folder).await.unwrap();
+            let entry = upload(folder.folder_id);
+            store(&context, &entry).await;
+            for day in 1..=10 {
+                let drain = drain_sync_outbox(context.node_and_realm());
+                drive(Later(drain, day * DAY_MS), &context).await.unwrap();
+            }
+            let state = stored(&context, &entry).await.state;
+            assert_eq!(matches!(state, UploadState::Failed { .. }), parks);
+
+            *peer.0.lock().unwrap() = answer(SyncPullStatus::Done(SyncPullAck {
+                version_id: Ulid::generate(),
+                already_applied: false,
+            }));
+            let drain = drain_sync_outbox(context.node_and_realm());
+            drive(Later(drain, 11 * DAY_MS), &context).await.unwrap();
+            let key = base_key(entry.folder_id, &entry.relative);
+            let row = read_value(&context, SYNC_UPLOAD_KEYSPACE, key, None).await;
+            assert_eq!(row.is_some(), parks, "a published upload leaves the queue");
+        }
+    }
+
     #[tokio::test]
     async fn drops_suppressed_delete() {
         // Propagation was turned off after the deletion queued: it is never forwarded.
@@ -1000,6 +1057,132 @@ mod tests {
         };
         settle_upload(&context, &older, &ack).await;
         assert_eq!(stored(&context, &newer).await, newer);
+    }
+
+    // An action and a pass write back the base they read, so an answer is settled before or after
+    // them. After the action, the owner's choice is a change of the version just published.
+    #[tokio::test]
+    async fn choice_survives_ack() {
+        let (_tempdir, context) = context().await;
+        let edit = upload(Ulid::generate());
+        let ack = SyncPullAck {
+            version_id: Ulid::from_bytes([4; 16]),
+            already_applied: true,
+        };
+        let settle = SettleUploadOperation::new(edit.clone(), ack.clone());
+        assert_eq!(settle.hold_scope(), Some(folder_scope(edit.folder_id)));
+
+        let chosen = SyncedBytes {
+            fingerprint: "2-2-2-2".to_string(),
+            blake3: [6; 32],
+            size: 1,
+            remote_version_id: Ulid::from_bytes([3; 16]),
+        };
+        let base = SyncBase {
+            synced: Some(chosen.clone()),
+            local_version_id: None,
+            synced_at_ms: 1,
+            entry: EntryState::InSync,
+            pending_at: None,
+            local: None,
+            remote: None,
+        };
+        let base = base_entry(edit.folder_id, &edit.relative, &base).unwrap();
+        assert!(write_rows(&context, vec![base, upload_entry(&edit).unwrap()], None).await);
+        drive(settle, &context).await.expect("the answer settles");
+        let key = base_key(edit.folder_id, &edit.relative);
+        let row = read_value(&context, SYNC_BASE_KEYSPACE, key, None).await;
+        let base = SyncBase::from_bytes(&row.expect("the base row is stored")).unwrap();
+        let local = Observed {
+            fingerprint: chosen.fingerprint,
+            size: 1,
+            blake3: Some(chosen.blake3),
+            modified_at_ms: None,
+            version_id: None,
+            stat: None,
+        };
+        let head = RemoteHead {
+            relative: edit.relative,
+            version_id: ack.version_id,
+            size: 1,
+            blake3: edit.blake3,
+            modified_at_ms: None,
+            deleted: false,
+        };
+        let policy = folder(edit.folder_id).policy();
+        assert_eq!(
+            decide(policy, Some(&local), Some(&base), Some(&head)),
+            SyncAction::Upload { deleted: false }
+        );
+    }
+
+    // The owner removes a file whose edit is on its way. The late answer must not bring the entry
+    // back, or the next pass would take the missing file for a deletion and pass it on.
+    #[tokio::test]
+    async fn removal_ends_upload() {
+        let (_tempdir, context) = context().await;
+        let context = Arc::new(context);
+        let folder = SyncedFolder {
+            propagate_deletes: true,
+            ..folder(Ulid::generate())
+        };
+        let edit = upload(folder.folder_id);
+        store(&context, &edit).await;
+        let guard = WriteGuard::MatchesBase {
+            fingerprint: edit.fingerprint.clone(),
+            blake3: [5; 32],
+        };
+        let record = SyncActionRecord {
+            action_id: Ulid::generate(),
+            folder_id: folder.folder_id,
+            kind: ActionKind::RemoveLocal,
+            scope: ActionScope::AllPending,
+            actor: folder.created_by,
+            at_ms: 1,
+            before: None,
+            after: None,
+            outcome: ActionOutcome::Applied,
+            trashed_to: None,
+            entries: 1,
+        };
+        let relative = edit.relative.clone();
+        let mut remove = RemoveEntryOperation::new(folder.clone(), relative, guard, record);
+        remove.first().unwrap();
+        let moved = Event::LocalFile(LocalFileEvent::Moved {
+            to: ".aruna/trash/notes.txt".to_string(),
+        });
+        let commit = remove.next(IoResult::Event(Box::new(moved)));
+        let Ok(Next::Call(IoCall::Child(mut commit))) = commit else {
+            panic!("the removal commits its rows");
+        };
+        let mut effects = commit.start();
+        while let Some(Effect::Storage(effect)) = effects.pop() {
+            effects = commit.step(context.storage_handle.send_storage_effect(effect).await);
+        }
+
+        let ack = SyncPullAck {
+            version_id: Ulid::generate(),
+            already_applied: true,
+        };
+        settle_upload(&context, &edit, &ack).await;
+        let key = base_key(edit.folder_id, &edit.relative);
+        let row = read_value(&context, SYNC_BASE_KEYSPACE, key, None).await;
+        let base = row.map(|row| SyncBase::from_bytes(&row).unwrap());
+        let head = RemoteHead {
+            relative: edit.relative,
+            version_id: ack.version_id,
+            size: 1,
+            blake3: edit.blake3,
+            modified_at_ms: None,
+            deleted: false,
+        };
+        assert_eq!(
+            decide(folder.policy(), None, base.as_ref(), Some(&head)),
+            SyncAction::Materialize {
+                remote_version: ack.version_id,
+                guard: WriteGuard::MustNotExist,
+            }
+        );
     }
 
     #[tokio::test]
