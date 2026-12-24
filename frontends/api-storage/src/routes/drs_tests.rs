@@ -487,6 +487,9 @@ fn canonical_response_complete() {
     );
     assert_eq!(response.access_methods.len(), 1);
     assert_eq!(response.access_methods[0].kind, "https");
+    // No route answers an access id, so none may be promised.
+    let method = serde_json::to_value(&response.access_methods[0]).unwrap();
+    assert_eq!(method.get("access_id"), None);
     assert_eq!(
         response.access_methods[0].access_url.as_ref().unwrap().url,
         format!(

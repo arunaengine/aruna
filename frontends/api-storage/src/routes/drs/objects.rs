@@ -5,10 +5,10 @@
 use super::holders::pin_holder;
 use super::resolve::resolve_object;
 use super::{
-    ACCESS_ID_HTTPS, BULK_PROBE_CONCURRENCY, DATA_PREFIX, DRS_ROUTED_TIMEOUT, DrsAccessMethod,
-    DrsAccessUrl, DrsBulk, DrsBulkBody, DrsBulkItem, DrsChecksum, DrsError, DrsErrorPayload,
-    DrsObjectResponse, DrsPartOf, MAX_OBJECT_IDS, ResolveOutcome, ResolvedObject, drs_auth,
-    drs_denied_error, drs_json_response, encode_component, routed_deadline,
+    BULK_PROBE_CONCURRENCY, DATA_PREFIX, DRS_ROUTED_TIMEOUT, DrsAccessMethod, DrsAccessUrl,
+    DrsBulk, DrsBulkBody, DrsBulkItem, DrsChecksum, DrsError, DrsErrorPayload, DrsObjectResponse,
+    DrsPartOf, MAX_OBJECT_IDS, ResolveOutcome, ResolvedObject, drs_auth, drs_denied_error,
+    drs_json_response, encode_component, routed_deadline,
 };
 use crate::forwarded::{DirectOrigin, external_base_url};
 use crate::server::state::ServerState;
@@ -81,7 +81,6 @@ anonymous caller resolves only publicly readable objects.
                         "aliases": [],
                         "access_methods": [
                             {
-                                "access_id": "https",
                                 "type": "https",
                                 "region": null,
                                 "access_url": {
@@ -242,7 +241,6 @@ objects.
             "aliases": [],
             "access_methods": [
                 {
-                    "access_id": "https",
                     "type": "https",
                     "region": null,
                     "access_url": {
@@ -363,7 +361,6 @@ pub(super) fn build_object_response(
     let access_methods = origin
         .into_iter()
         .map(|(origin, pin)| DrsAccessMethod {
-            access_id: ACCESS_ID_HTTPS.to_string(),
             kind: "https".to_string(),
             region: None,
             access_url: Some(DrsAccessUrl {

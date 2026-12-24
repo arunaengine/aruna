@@ -37,7 +37,6 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 const DATA_PREFIX: &str = "https://w3id.org/aruna/data/";
-const ACCESS_ID_HTTPS: &str = "https";
 /// Whole-request budget for the routed probes one call may need, however many
 /// identifiers it names.
 const DRS_ROUTED_TIMEOUT: Duration = Duration::from_secs(5);
@@ -148,7 +147,6 @@ pub struct DrsAccessUrl {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DrsAccessMethod {
-    access_id: String,
     #[serde(rename = "type")]
     kind: String,
     region: Option<String>,
