@@ -459,12 +459,7 @@ fn logged(event: &MetadataEventRecord) -> IoResult {
 fn logged_close_stays() {
     let mut stored = record(&actor());
     stored.public = true;
-    let mut close = commit(&stored, replace(&stored, "Closed"));
-    close.config.public = Some(false);
-    let rows = written(commit_rows(&mut close, &stored, first_budget(&stored)));
-    let closing = update_event(&rows, |payload| {
-        matches!(payload, MetadataEventPayload::ApplyBatch { .. })
-    });
+    let closing = replacement(&stored, false);
     for mutation in unnamed_changes(&stored) {
         let mut update = commit(&stored, mutation);
         update.config.public = None;
@@ -483,6 +478,16 @@ fn logged_close_stays() {
     }
 }
 
+/// The event of a crate that replaces the one of `record` and names this visibility.
+fn replacement(record: &MetadataRegistryRecord, public: bool) -> MetadataEventRecord {
+    let mut update = commit(record, replace(record, "Replaced"));
+    update.config.public = Some(public);
+    let rows = written(commit_rows(&mut update, record, first_budget(record)));
+    update_event(&rows, |payload| {
+        matches!(payload, MetadataEventPayload::ApplyBatch { .. })
+    })
+}
+
 /// The changes that name no visibility: a checkpoint and the edit of a device.
 fn unnamed_changes(record: &MetadataRegistryRecord) -> [UpdateDocumentMutation; 2] {
     let edit = UpdateDocumentMutation::ApplyBatch {
@@ -495,24 +500,32 @@ fn unnamed_changes(record: &MetadataRegistryRecord) -> [UpdateDocumentMutation; 
 }
 
 // The change that opens a document is logged, but its graph is not built yet. A change that names
-// no visibility waits for it, as its own graph would show everybody the content from before.
+// no visibility waits for it, as its own graph would show everybody the content from before. Only
+// one that names it as its base was planned on its graph.
 #[test]
 fn logged_opening_waits() {
     let stored = record(&actor());
-    let mut opening = create_event(&stored);
-    opening.record.public = true;
-    let answers = unnamed_changes(&stored).map(|mutation| {
+    let opening = replacement(&stored, true);
+    let answer = |mutation, base| {
         let mut update = commit(&stored, mutation);
         update.config.public = None;
+        update.config.expected_revision = base;
         update.snapshot = Some(None);
         update.first().unwrap();
         let read = update.next(IoResult::Values(vec![encoded(&stored)]));
         assert!(matches!(read, Ok(Next::Call(_))));
         update.next(logged(&opening)).err()
-    });
+    };
     let expected = opening.event_id;
     let pending = || Some(UpdateDocumentError::GraphPending { expected });
-    assert_eq!(answers, [pending(), pending()]);
+    for (base, refused) in [
+        (None, [pending(), pending()]),
+        (Some(stored.last_event_id), [pending(), pending()]),
+        (Some(expected), [None, None]),
+    ] {
+        let answers = unnamed_changes(&stored).map(|mutation| answer(mutation, base));
+        assert_eq!(answers, refused, "{base:?}");
+    }
 }
 
 #[test]

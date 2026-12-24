@@ -969,8 +969,12 @@ impl UpdateCommitOperation {
         let public = known
             .as_ref()
             .map_or(stored.public, |event| event.record.public);
+        let base = self.config.expected_revision;
         // Until the change that opens the document is built, the graph shows the content before it.
-        if let Some(opening) = known.filter(|_| public && !stored.public) {
+        // Only a change that names it as its base was planned on its graph.
+        let opening =
+            known.filter(|event| public && !stored.public && base != Some(event.event_id));
+        if let Some(opening) = opening {
             let expected = opening.event_id;
             return Err(UpdateDocumentError::GraphPending { expected });
         }
