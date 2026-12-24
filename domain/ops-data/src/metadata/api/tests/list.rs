@@ -783,6 +783,50 @@ async fn orders_recent_first() {
     assert_eq!(listed_ids(&second), vec![records[2].document_id]);
 }
 
+// A waiting change has its place in a recent list below a prefix too. No page leaves the document
+// out when the change lands between two of them.
+#[tokio::test]
+async fn prefix_cursor_stable() {
+    let test = metadata_test();
+    let group_id = Ulid::generate();
+    let records = seed_timed_records(&test, group_id).await;
+    let changed = MetadataRegistryRecord {
+        updated_at_ms: 40,
+        last_event_id: Ulid::generate(),
+        ..records[0].clone()
+    };
+    let event = MetadataEventRecord {
+        event_id: changed.last_event_id,
+        occurred_at_ms: changed.updated_at_ms,
+        user_id: UserId::nil(TEST_REALM_ID),
+        node_id: iroh::SecretKey::from_bytes(&[7; 32]).public(),
+        record: changed.clone(),
+        payload: MetadataEventPayload::Checkpoint { snapshot: None },
+    };
+    for entry in create_projection_entries(&event).expect("the event encodes") {
+        write_entry(&test, entry).await;
+    }
+
+    let (mut listed, mut after) = (Vec::new(), None);
+    for _ in 0..records.len() {
+        let request = ListVisibleRequest {
+            path_prefix: Some("datasets".to_string()),
+            order: MetadataListOrder::Recent,
+            limit: Some(1),
+            after,
+            ..summary_request(group_id, false)
+        };
+        let list = ListVisibleOperation::new((TEST_REALM_ID, None), request);
+        let page = drive(list, &test.context).await.expect("listing succeeds");
+        listed.extend(listed_ids(&page));
+        after = page.next;
+        seed_registry(&test, &changed).await;
+    }
+    let ids = |index: usize| records[index].document_id;
+    assert_eq!(listed, [ids(0), ids(1), ids(2)]);
+    assert_eq!(after, None);
+}
+
 // The default page stays in ascending document id order.
 #[tokio::test]
 async fn default_keeps_created() {
