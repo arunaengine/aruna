@@ -201,6 +201,8 @@ impl FjallStorage {
     pub(super) fn close_txn(&mut self, txn_id: Ulid) -> Result<Closing, StorageEvent> {
         let open = self.txns.contains_key(&txn_id) || self.failed_txns.contains_key(&txn_id);
         if let Some(event) = commit_gate(&self.transaction_cleanup, txn_id, open) {
+            // What a withdrawn commit left open ends here.
+            self.forget_txn(txn_id);
             return Err(event);
         }
         let refuse = |error| Err(StorageEvent::Error { error });

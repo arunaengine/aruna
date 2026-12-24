@@ -5,8 +5,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use aruna_core::effects::StorageEffect;
+use aruna_core::events::Event;
+use aruna_core::handle::{CommitPart, StoragePort};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE,
@@ -29,7 +33,11 @@ use aruna_runner::explore::{Scenario, assert_sound};
 use aruna_runner::testing::{read_value, scan_prefix, test_context, with_blob};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
+use aruna_storage::storage::worker::FjallStorage;
 use aruna_test_harness::staging::create_test_bucket;
+use craqle::commonstorage::{self, Durability};
+use tempfile::tempdir;
+use tokio::sync::oneshot;
 use ulid::Ulid;
 
 use super::delete::{DeleteObjectInput, DeleteObjectOperation};
@@ -414,4 +422,112 @@ async fn removing_survives_faults() {
 #[tokio::test]
 async fn restoring_survives_faults() {
     assert_sound(&Change::Restore).await;
+}
+
+/// Holds the storage thread at the end of a commit until the test lets it go on.
+struct Gate(oneshot::Sender<()>, mpsc::Receiver<()>);
+
+impl CommitPart for Gate {
+    fn durability(&self) -> Durability {
+        Durability::Buffer
+    }
+
+    fn publish(self: Box<Self>) {
+        let Self(reached, open) = *self;
+        let _ = reached.send(());
+        let _ = open.recv();
+    }
+
+    fn refuse(self: Box<Self>, _error: &commonstorage::Error) {}
+}
+
+/// Holds the storage thread, and gives what lets it go on.
+async fn hold_thread(storage: &StorageHandle) -> mpsc::Sender<()> {
+    let (reached, at_gate) = oneshot::channel();
+    let (open, gate) = mpsc::channel();
+    let txn = storage.database().unwrap().transaction().unwrap();
+    let owner = StoragePort::attach(storage, txn, Box::new(Gate(reached, gate)));
+    let mut owner = owner.unwrap();
+    let txn_id = owner.id().unwrap();
+    owner.finish();
+    let storage = storage.clone();
+    tokio::spawn(async move {
+        let commit = StorageEffect::CommitTransaction { txn_id };
+        storage.send_storage_effect(commit).await
+    });
+    at_gate.await.unwrap();
+    open
+}
+
+/// The bulk lane of `real`, where the first commit waits behind many reads and a storage thread
+/// that stands still. `held` gets what lets the thread go on.
+fn busy_lane(real: &StorageHandle, held: oneshot::Sender<mpsc::Sender<()>>) -> StorageHandle {
+    let (lane, receivers) = real.proxy_channels();
+    drop(receivers.bulk);
+    let (real, runtime) = (real.clone(), tokio::runtime::Handle::current());
+    std::thread::spawn(move || {
+        let mut held = Some(held);
+        while let Ok((effect, response, _, _, in_flight)) = receivers.foreground.recv() {
+            let commits = matches!(effect, StorageEffect::CommitTransaction { .. });
+            let (real, held) = (real.clone(), held.take_if(|_| commits));
+            runtime.spawn(async move {
+                let bulk = real.bulk();
+                if let Some(held) = held {
+                    let open = hold_thread(&real).await;
+                    for _ in 0..4_000 {
+                        let bulk = bulk.clone();
+                        let read = StorageEffect::Read {
+                            key_space: BLOB_HEAD_KEYSPACE,
+                            key: b"ahead".as_slice().into(),
+                            txn_id: None,
+                        };
+                        tokio::spawn(async move { bulk.send_storage_effect(read).await });
+                    }
+                    tokio::task::yield_now().await;
+                    held.send(open).unwrap();
+                }
+                let Event::Storage(event) = bulk.send_storage_effect(effect).await else {
+                    panic!("a storage call answers a storage event");
+                };
+                let _ = response.send(event);
+                drop(in_flight);
+            });
+        }
+    });
+    lane
+}
+
+// The commit of a write waits too long on the bulk lane, and the clean-up in the foreground
+// overtakes it. No version is listed whose content the clean-up deleted.
+#[tokio::test]
+async fn late_commit_refused() {
+    let (rows, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let storage = FjallStorage::open_test(rows.path().to_str().unwrap()).unwrap();
+    let context = with_blob(&test_context(storage.clone()), files.path()).await;
+    create_test_bucket(&context, group(), owner(), BUCKET).await;
+    let (held, holding) = oneshot::channel();
+    let late = DriverContext {
+        storage_handle: busy_lane(&storage, held),
+        ..context.clone()
+    };
+    let write = tokio::spawn(async move { drive(put(NEW), &late).await.map(drop) });
+    let open = holding.await.unwrap();
+    // Every wait for the thread that stands still ends at once.
+    tokio::time::pause();
+    let written = write.await.unwrap();
+    tokio::time::resume();
+    assert!(written.is_err(), "the write is refused");
+
+    open.send(()).unwrap();
+    Change::Store.recover(&context).await;
+    while storage.in_flight() > 0 {
+        tokio::task::yield_now().await;
+    }
+    let versions = scan_prefix(&storage, BLOB_VERSIONS_KEYSPACE, &[]).await;
+    for (key, _) in &versions {
+        let version_id = VersionKey::from_bytes(key).unwrap().version_id;
+        assert_eq!(served(&context, version_id).await, Ok(Some(NEW.to_vec())));
+    }
+    assert!(versions.is_empty());
+    assert!(content_files(files.path()).is_empty());
 }

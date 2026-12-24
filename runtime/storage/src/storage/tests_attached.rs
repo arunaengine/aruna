@@ -110,21 +110,7 @@ impl Node {
 
     /// Queues the commit of `txn_id` with a row of the node beside those of the backend.
     async fn commit(&self, name: &str, txn_id: Ulid) -> Answer {
-        let write = StorageEffect::Write {
-            key_space: SPACE,
-            key: ByteView::from(name.as_bytes()),
-            value: ByteView::from(&b"node"[..]),
-            txn_id: Some(txn_id),
-        };
-        assert!(matches!(
-            self.handle.send_storage_effect(write).await,
-            Event::Storage(StorageEvent::WriteResult { .. })
-        ));
-        let handle = self.handle.clone();
-        let commit = StorageEffect::CommitTransaction { txn_id };
-        let mut answer = Box::pin(async move { handle.send_storage_effect(commit).await });
-        poll_queued(&mut answer).await;
-        answer
+        commit_on(self.handle.clone(), name, txn_id).await
     }
 
     fn waiting(&mut self) -> Vec<EffectHandle> {
@@ -158,6 +144,24 @@ impl Node {
         assert_eq!(backend, row(SPACE), "{name} is there in part");
         backend
     }
+}
+
+/// Queues the commit on the lane of `handle`.
+async fn commit_on(handle: StorageHandle, name: &str, txn_id: Ulid) -> Answer {
+    let write = StorageEffect::Write {
+        key_space: SPACE,
+        key: ByteView::from(name.as_bytes()),
+        value: ByteView::from(&b"node"[..]),
+        txn_id: Some(txn_id),
+    };
+    assert!(matches!(
+        handle.send_storage_effect(write).await,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
+    let commit = StorageEffect::CommitTransaction { txn_id };
+    let mut answer = Box::pin(async move { handle.send_storage_effect(commit).await });
+    poll_queued(&mut answer).await;
+    answer
 }
 
 fn attach(
@@ -526,8 +530,8 @@ async fn rebuild_commits_group() {
     .await;
 }
 
-// The last writes of the node travel with the commit. A caller that runs into the time limit or
-// goes away leaves it in the queue, and nothing commits the rest of the transaction before it.
+// The last writes of the node travel with the commit. A caller that runs into the time limit hears
+// that nothing was committed, and nothing is. The commit of one that went away runs whole.
 #[tokio::test(start_paused = true)]
 async fn late_commits_whole() {
     every_kind(async |kind| {
@@ -546,8 +550,10 @@ async fn late_commits_whole() {
             let commit = node.commit(name, owner.id().unwrap()).await;
             match times_out {
                 true => {
-                    assert_eq!(failed(commit.await), StorageError::Timeout);
+                    let withdrawn = StorageError::RolledBack(Box::new(StorageError::Timeout));
+                    assert_eq!(failed(commit.await), withdrawn);
                     owner.unknown();
+                    assert_eq!(owner.id(), None, "nobody has to end it");
                 }
                 false => drop(commit),
             }
@@ -556,11 +562,96 @@ async fn late_commits_whole() {
             node.storage.process_single(active, slow);
             assert!(!node.holds(name) && node.taken().is_empty());
             node.serve();
-            assert!(node.holds(name));
-            let ended = ["published", "ended"].map(|end| format!("{name} {end}"));
-            assert_eq!(node.taken(), ended);
+            assert_eq!(node.holds(name), !times_out);
+            let ends = ["published", "ended"].map(|end| format!("{name} {end}"));
+            assert_eq!(node.taken(), ends[usize::from(times_out)..]);
+            assert!(node.storage.txns.is_empty());
             assert_eq!(node.handle.pending_transactions(), 0);
         }
+    })
+    .await;
+}
+
+// A commit the storage thread took runs on whatever its caller does, who hears no outcome.
+#[tokio::test(start_paused = true)]
+async fn taken_commits_unknown() {
+    every_kind(async |kind| {
+        let mut node = Node::open(kind);
+        let txn_id = finish(&mut node.attach("taken", &[]));
+        let commit = node.commit("taken", txn_id).await;
+        let waiting = node.waiting();
+        let Ok(closing) = node.storage.close_txn(txn_id) else {
+            panic!("the commit starts");
+        };
+        assert_eq!(failed(commit.await), StorageError::Timeout);
+        node.storage.commit_closing(vec![closing]);
+        assert!(node.holds("taken"));
+        drop(waiting);
+    })
+    .await;
+}
+
+// The caller withdraws the commit or the storage thread takes it, never both and never neither.
+#[tokio::test]
+async fn one_side_wins() {
+    every_kind(async |kind| {
+        let mut node = Node::open(kind);
+        let mut won = [0, 0];
+        for round in 0..400 {
+            let txn_id = finish(&mut node.attach("raced", &[]));
+            let commit = node.commit("raced", txn_id).await;
+            let waiting = node.waiting();
+            let (handle, start) = (node.handle.clone(), std::sync::Barrier::new(2));
+            let (withdrawn, taken) = std::thread::scope(|scope| {
+                let caller = scope.spawn(|| {
+                    start.wait();
+                    // Each side comes first in some rounds.
+                    (0..round % 40 * 20).for_each(|_| std::hint::spin_loop());
+                    handle.withdraw_commit(txn_id)
+                });
+                start.wait();
+                let taken = node.storage.close_txn(txn_id).is_ok();
+                (caller.join().unwrap(), taken)
+            });
+            assert_ne!(withdrawn, taken, "round {round}");
+            won[usize::from(taken)] += 1;
+            assert!(!node.storage.txns.contains_key(&txn_id));
+            drop((waiting, commit));
+        }
+        println!("{kind}: withdrawn {}, taken {}", won[0], won[1]);
+    })
+    .await;
+}
+
+// A withdrawn commit waits on the bulk lane, where an abort of the foreground overtakes it. Neither
+// that nor another commit of the same transaction brings it back.
+#[tokio::test(start_paused = true)]
+async fn withdrawn_commits_stay() {
+    every_kind(async |kind| {
+        let mut node = Node::open(kind);
+        let (handle, name) = (node.handle.clone(), "withdrawn");
+        let txn_id = finish(&mut node.attach(name, &[]));
+        let commit = || StorageEffect::CommitTransaction { txn_id };
+        let first = commit_on(handle.bulk(), name, txn_id).await;
+        let second = failed(handle.send_storage_effect(commit()).await);
+        assert_eq!(second, StorageError::CommitFailed, "the first still waits");
+        let withdrawn = StorageError::RolledBack(Box::new(StorageError::Timeout));
+        assert_eq!(failed(first.await), withdrawn);
+        let third = failed(handle.send_storage_effect(commit()).await);
+        assert_eq!(third, StorageError::TransactionConflict);
+
+        let abort = StorageEffect::AbortTransaction { txn_id };
+        let mut abort = Box::pin(handle.send_storage_effect(abort));
+        poll_queued(&mut abort).await;
+        node.serve();
+        abort.await;
+        let mut late = node.receivers.bulk.try_recv().unwrap();
+        node.storage.admit(&mut late);
+        let slow = &mut SlowQueueAggregator::default();
+        node.storage.process_single(late, slow);
+        assert!(!node.holds(name) && node.storage.txns.is_empty());
+        assert_eq!(node.taken(), [format!("{name} ended")]);
+        assert_eq!(handle.pending_transactions(), 0);
     })
     .await;
 }
