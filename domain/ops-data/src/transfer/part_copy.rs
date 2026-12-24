@@ -200,7 +200,7 @@ impl PartCopyOperation {
         let (location, metadata) = (source.location.as_ref(), source.source_metadata.as_ref());
         self.modified = source_modified(source.info.version_created_at, location, metadata);
         self.source_version_id = source.version_id;
-        let etag = source_etag(location, metadata);
+        let etag = source_etag(location, metadata).or_else(|| source.info.etag.clone());
         evaluate_source_conditions(&self.input.conditions, etag.as_deref(), self.modified, true)
             .map_err(|_| PartCopyError::PreconditionFailed)?;
         let upload = self.upload.as_ref().ok_or(IoError::Unfinished)?;

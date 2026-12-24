@@ -431,7 +431,7 @@ impl Operation for ReadCopyOperation {
         let source = result.child::<GetObjectResult, GetObjectError>()??;
         let (location, metadata) = (source.location.as_ref(), source.source_metadata.as_ref());
         let modified = source_modified(source.info.version_created_at, location, metadata);
-        let etag = source_etag(location, metadata);
+        let etag = source_etag(location, metadata).or_else(|| source.info.etag.clone());
         evaluate_source_conditions(&self.conditions, etag.as_deref(), modified, true)?;
         Ok(Next::Done(source))
     }

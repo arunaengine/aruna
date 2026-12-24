@@ -1804,21 +1804,18 @@ async fn record_answers_head() {
     assert_eq!(alone.version_id, held.version_id);
 }
 
-/// Copies one version of `q/src` on node 3 to `t/dst`, which that node coordinates.
+/// Copies one version of `q/src` on node 3 to `key`.
 async fn copy_version(
     members: &Members,
     version: &str,
+    key: &str,
     (matching, changed): (Option<&ETag>, Option<&ETag>),
 ) -> Result<s3s::dto::CopyObjectOutput, s3s::S3ErrorCode> {
     let node = &members.nodes[3];
     let input = s3s::dto::CopyObjectInput::builder()
         .bucket(BUCKET.to_string())
-        .key("t/dst".to_string())
-        .copy_source(s3s::dto::CopySource::Bucket {
-            bucket: BUCKET.into(),
-            key: "q/src".into(),
-            version_id: Some(version.into()),
-        })
+        .key(key.to_string())
+        .copy_source(source_version(version))
         .copy_source_if_match(matching.cloned().map(ETagCondition::ETag))
         .copy_source_if_none_match(changed.cloned().map(ETagCondition::ETag))
         .build()
@@ -1830,15 +1827,49 @@ async fn copy_version(
         .map_err(|error| error.code().clone())
 }
 
-// The same member copies that version to a key it coordinates, under the conditions a holder
-// checks, also when it keeps the bytes it reads.
+fn source_version(version: &str) -> s3s::dto::CopySource {
+    s3s::dto::CopySource::Bucket {
+        bucket: BUCKET.into(),
+        key: "q/src".into(),
+        version_id: Some(version.into()),
+    }
+}
+
+/// The refusal of a part copied from one version of `q/src` on node 3, if any.
+async fn part_refusal(
+    members: &Members,
+    version: &str,
+    (matching, changed): (Option<&ETag>, Option<&ETag>),
+) -> Option<s3s::S3ErrorCode> {
+    let (node, key) = (&members.nodes[3], "t/parts");
+    let part = s3s::dto::UploadPartCopyInput::builder()
+        .bucket(BUCKET.to_string())
+        .key(key.to_string())
+        .copy_source(source_version(version))
+        .copy_source_if_match(matching.cloned().map(ETagCondition::ETag))
+        .copy_source_if_none_match(changed.cloned().map(ETagCondition::ETag))
+        .part_number(1)
+        .upload_id(create_upload(members, 3, key).await)
+        .build()
+        .unwrap();
+    let part = request(part, Method::PUT, members.user_on(3), node.bucket().await);
+    let copied = node.service.upload_part_copy(part).await;
+    copied.err().map(|error| error.code().clone())
+}
+
+// The same member copies that version to a key it coordinates or another node does, whole or as a
+// part, under the conditions a holder checks, also when it keeps the bytes it reads.
 #[tokio::test]
 async fn record_copies_here() {
-    for strategy in [DataStrategy::Stream, DataStrategy::CopyOnUse] {
+    for (strategy, key) in [
+        (DataStrategy::Stream, "t/dst"),
+        (DataStrategy::CopyOnUse, "t/dst"),
+        (DataStrategy::Stream, "a/dst"),
+    ] {
         let (members, version) = record_member(strategy).await;
         let tag = head_version(&members, 2, &version).await.e_tag.unwrap();
         let other = ETag::Strong("other".into());
-        let mut refusals = Vec::new();
+        let (mut refusals, mut parts) = (Vec::new(), Vec::new());
         for conditions in [
             (Some(&tag), None),
             (Some(&other), None),
@@ -1846,19 +1877,22 @@ async fn record_copies_here() {
             (None, Some(&other)),
             (None, None),
         ] {
-            refusals.push(copy_version(&members, &version, conditions).await.err());
+            let copied = copy_version(&members, &version, key, conditions).await;
+            refusals.push(copied.err());
+            parts.push(part_refusal(&members, &version, conditions).await);
         }
         let refused = Some(s3s::S3ErrorCode::PreconditionFailed);
         assert_eq!(
             refusals,
             [None, refused.clone(), refused, None, None],
-            "{strategy:?}"
+            "{strategy:?} to {key}"
         );
-        let (body, copied) = read(&members, 3, "t/dst").await;
+        assert_eq!(parts, refusals, "{strategy:?} as a part");
+        let (body, copied) = read(&members, 3, key).await;
         assert_eq!(body, b"held");
         assert_eq!(copied.e_tag, Some(tag));
         assert_eq!(
-            origin_of(&members, 3, "t/dst").await,
+            origin_of(&members, 3, key).await,
             global_copy(&members, &version)
         );
     }
@@ -1880,7 +1914,7 @@ async fn copy_owns_bytes() {
     let output = node.service.get_object(get).await.unwrap().output;
     assert!(output.e_tag.is_some());
     assert_eq!(body_of(output.body).await, b"held");
-    copy_version(&members, &version, (None, None))
+    copy_version(&members, &version, "t/dst", (None, None))
         .await
         .unwrap();
     let head = HeadObjectOperation::new(HeadObjectInput {
