@@ -210,18 +210,21 @@ fn marks_need_proof() {
         ..deletion
     };
     for save in [unsigned, first] {
+        let bytes = save.to_bytes().unwrap();
         record.target = save.target();
         record.event = DocumentOutboxEvent::Upsert {
-            bytes: save.to_bytes().unwrap(),
+            bytes: bytes.clone(),
             change: save.sync_change(),
         };
         let value = postcard::to_allocvec(&record).unwrap();
-        insert(
-            &open_database(&folder.to),
-            SYNC_OUTBOX_KEYSPACE,
-            key,
-            &value,
-        );
+        // The store agrees with the announcement, so only the save itself can be at fault.
+        let stored = save.target().storage_key();
+        for (space, key, value) in [
+            (SYNC_OUTBOX_KEYSPACE, &key[..], &value),
+            (VAULT_REVISION_KEYSPACE, &stored[..], &bytes),
+        ] {
+            insert(&open_database(&folder.to), space, key, value);
+        }
         assert_eq!(before - marks(), 2);
     }
 }
