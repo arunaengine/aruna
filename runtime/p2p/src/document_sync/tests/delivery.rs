@@ -5,7 +5,9 @@
 
 use super::publish_runs::{create_shards, numbers, shard_topic, upsert};
 use super::*;
+use crate::document_sync::PEER_SYNC_TIMEOUT;
 use crate::document_sync::undelivered::{DeliveryLag, DeliveryWatch};
+use aruna_core::document::BATCH_TOPIC_LIMIT;
 use iroh::address_lookup::memory::MemoryLookup;
 
 const SHARDS: u32 = 3;
@@ -14,6 +16,18 @@ async fn connected_service(
     seed: u8,
     lookup: &MemoryLookup,
     peer: NodeId,
+) -> (DocumentSyncService, StorageHandle) {
+    let opened = open_service(seed, lookup, peer, Duration::from_secs(2)).await;
+    opened.0.net.start_accept_loop().expect("the loop starts");
+    opened
+}
+
+/// A service that dials `peer` for `connect_timeout` and answers nobody yet.
+async fn open_service(
+    seed: u8,
+    lookup: &MemoryLookup,
+    peer: NodeId,
+    connect_timeout: Duration,
 ) -> (DocumentSyncService, StorageHandle) {
     let bind = "127.0.0.1:0".parse::<std::net::SocketAddr>();
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -29,7 +43,7 @@ async fn connected_service(
     let (_dir, storage) = test_storage();
     let realm_id = RealmId::from_bytes([42; 32]);
     let mut options = sync_options();
-    options.runtime.connect_timeout = Duration::from_secs(2);
+    options.runtime.connect_timeout = connect_timeout;
     let service = DocumentSyncService::open_with_policy(
         endpoint,
         storage.clone(),
@@ -37,9 +51,18 @@ async fn connected_service(
         options,
         realm_id,
     );
-    let service = service.expect("document sync service opens");
-    service.net.start_accept_loop().expect("the loop starts");
-    (service, storage)
+    (service.expect("document sync service opens"), storage)
+}
+
+/// Waits until the topic of `shard` holds `number` at `peer`, which nobody writes again.
+async fn brought(peer: &DocumentSyncService, shard: u32, number: u64) {
+    let arrives = async {
+        while !numbers(peer, shard).contains(&number) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let arrived = tokio::time::timeout(Duration::from_secs(60), arrives).await;
+    arrived.expect("the peer gets the event without another write");
 }
 
 async fn publish(service: &DocumentSyncService, documents: Vec<DocumentSyncPublish>) {
@@ -104,6 +127,72 @@ async fn delivery_brings_own() {
         "{failed:?}"
     );
     service.shutdown().await;
+}
+
+// A peer goes silent for as long as a delivery waits for it. Once it answers again it gets the event,
+// although no outbox row is left that would bring it.
+#[tokio::test]
+async fn silent_peer_noted() {
+    let lookup = MemoryLookup::new();
+    let nodes = [95, 96].map(node);
+    // The delivery gives up while Irokle still dials.
+    let longer = PEER_SYNC_TIMEOUT * 2;
+    let (service, _storage) = open_service(95, &lookup, nodes[1], longer).await;
+    let (peer, _peer_storage) = open_service(96, &lookup, nodes[0], longer).await;
+    let accepting = peer.net.spawn_accept_loop().expect("the loop starts");
+    create_shards(&service, 1);
+    let deliver = async || {
+        let topics = vec![shard_topic(0)];
+        service.deliver_documents(topics, vec![nodes[1]]).await
+    };
+    let synced = deliver().await;
+    assert!(matches!(synced, DocumentNetEvent::DocumentsSynced { .. }));
+
+    let accepting = accepting.expect("the first loop of the peer");
+    accepting.abort();
+    accepting.await.expect_err("the peer stops answering");
+    publish(&service, vec![upsert(0, 1)]).await;
+    tokio::time::pause();
+    let failed = deliver().await;
+    tokio::time::resume();
+    assert!(matches!(failed, DocumentNetEvent::Error { .. }));
+    assert!(numbers(&peer, 0).is_empty(), "the peer was silent");
+
+    peer.net.start_accept_loop().expect("the peer answers");
+    brought(&peer, 0, 1).await;
+    for service in [service, peer] {
+        service.shutdown().await;
+    }
+}
+
+// The topics go out in batches. A peer that fails the first one at once must not keep the second one
+// from the other peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_batch_noted() {
+    let shards = BATCH_TOPIC_LIMIT as u32 + 1;
+    let lookup = MemoryLookup::new();
+    let [own, good, missing] = [97, 98, 99].map(node);
+    let (service, _storage) = connected_service(97, &lookup, good).await;
+    let (peer, _peer_storage) = connected_service(98, &lookup, own).await;
+    create_shards(&service, shards);
+    let order: BTreeMap<_, _> = (0..shards)
+        .map(|shard| (shard_topic(shard), shard))
+        .collect();
+    let deliver = async |peers: Vec<NodeId>| {
+        let topics = order.keys().copied().collect();
+        service.deliver_documents(topics, peers).await
+    };
+    let synced = deliver(vec![good]).await;
+    assert!(matches!(synced, DocumentNetEvent::DocumentsSynced { .. }));
+
+    let last = *order.values().last().expect("the second batch");
+    publish(&service, vec![upsert(last, 1)]).await;
+    let failed = deliver(vec![good, missing]).await;
+    assert!(matches!(failed, DocumentNetEvent::Error { .. }));
+    brought(&peer, last, 1).await;
+    for service in [service, peer] {
+        service.shutdown().await;
+    }
 }
 
 // An event no peer confirmed counts from the time it was made, and nothing counts once the peers
