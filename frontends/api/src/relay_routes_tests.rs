@@ -5,13 +5,17 @@
 
 use std::sync::Arc;
 
+use crate::auth::handle_token;
+use crate::error::TokenError;
 use crate::routes::management_relay::{RELAY_HOP_HEADER, healthy_first, relay_middleware};
 use crate::server::state::ServerState;
 use aruna_core::keyspaces::{MANAGEMENT_URL_KEYSPACE, REALM_CONFIG_KEYSPACE};
-use aruna_core::structs::identity::auth::{Actor, NodeCapabilities};
+use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, SessionKind};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::user::id::UserId;
-use aruna_runner::driver::DriverContext;
+use aruna_ops_identity::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
+use aruna_ops_identity::session::create::{CreateSessionConfig, CreateSessionOperation};
+use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_scheduler::TaskHandle;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -363,6 +367,116 @@ async fn circling_call_refused() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// A management node of the fixture's realm behind its REST router, and its address.
+async fn serve_manager(seed: u8) -> (Arc<ServerState>, String, tokio::task::JoinHandle<()>) {
+    let (_dir, storage) = crate::tests::routes::test_storage();
+    let context = Arc::new(aruna_runner::testing::test_context(storage));
+    let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+    let realm_id = RealmId::from_bytes(signing_key.verifying_key().to_bytes());
+    let node_id = iroh::SecretKey::from_bytes(&[seed; 32]).public();
+    let realm = CreateRealmConfig {
+        actor: Actor {
+            node_id,
+            user_id: UserId::nil(realm_id),
+            realm_id,
+        },
+        realm_description: "Realm".to_string(),
+        oidc_providers: Vec::new(),
+        node_location: None,
+        node_weight: None,
+        node_labels: Default::default(),
+    };
+    drive(CreateRealmOperation::new(realm), &context)
+        .await
+        .unwrap();
+    let capabilities = NodeCapabilities::management_node(signing_key).unwrap();
+    let state = crate::tests::routes::test_state(context, realm_id, node_id, capabilities).await;
+    let state = Arc::new(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = crate::routes::rest_router(state.clone());
+    let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (state, url, handle)
+}
+
+// Ending a session through a device ends it on the management node that issued it, also when
+// another one is asked first.
+#[tokio::test]
+async fn device_ends_session() {
+    let (_, other_url, other_task) = serve_manager(10).await;
+    let (issuer, issuer_url, issuer_task) = serve_manager(11).await;
+    let fixture = setup(vec![other_url, issuer_url]).await;
+    let now = aruna_core::time::unix_timestamp_secs();
+    let realm_id = issuer.get_realm_id();
+    let config = CreateSessionConfig {
+        time: now,
+        expiry: now + 600,
+        user_id: UserId::local(Ulid::from_bytes([9u8; 16]), realm_id),
+        realm_id,
+        node_capabilities: issuer.node_capabilities().clone(),
+        kind: SessionKind::Portal,
+        label: None,
+        name: None,
+        restrictions: None,
+        via: None,
+        auth_time: None,
+        cutoff: None,
+    };
+    let mut created = Vec::new();
+    for _ in 0..3 {
+        let create = CreateSessionOperation::new(config.clone());
+        created.push(drive(create, &issuer.get_ctx()).await.unwrap());
+    }
+    let (ended, later, kept) = (&created[0], &created[1], &created[2]);
+    let end = async |sid: &str, token: &str| {
+        let request = Request::builder()
+            .method("DELETE")
+            .uri(format!("/access/sessions/{sid}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let device = crate::routes::rest_router(fixture.state.clone());
+        device.oneshot(request).await.unwrap().status()
+    };
+
+    let status = end(&ended.session.sid, ended.token.expose()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let refused = handle_token(&issuer, ended.token.expose()).await;
+    assert!(
+        matches!(refused, Err(TokenError::TokenBlacklisted)),
+        "the ended session still works: {refused:?}"
+    );
+    // A session no management node holds is not reported as ended.
+    let unknown = Ulid::from_bytes([1u8; 16]).to_string();
+    let status = end(&unknown, kept.token.expose()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Nor is it reported as gone while the realm names a management node without an address.
+    let mut answers = Vec::new();
+    for managers in [&[10u8, 11][..], &[10, 11, 12]] {
+        let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+        for seed in managers {
+            let node_id = iroh::SecretKey::from_bytes(&[*seed; 32]).public();
+            config.ensure_node(node_id, RealmNodeKind::Management);
+        }
+        let actor = Actor {
+            node_id: fixture.state.get_node_id(),
+            user_id: UserId::nil(realm_id),
+            realm_id,
+        };
+        let (key, config) = (realm_id.as_bytes().to_vec(), config.to_bytes(&actor));
+        write_row(&fixture.state, REALM_CONFIG_KEYSPACE, key, config.unwrap()).await;
+        *fixture.state.management_url_cache().write().await = Default::default();
+        answers.push(end(&unknown, kept.token.expose()).await);
+    }
+    let unsure = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(answers, [StatusCode::NOT_FOUND, unsure]);
+    let status = end(&later.session.sid, later.token.expose()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    issuer_task.abort();
+    other_task.abort();
 }
 
 // A device runs no document sync: its listing shows the names a realm node last served it.
