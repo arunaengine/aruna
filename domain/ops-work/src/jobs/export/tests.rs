@@ -44,7 +44,7 @@ use aruna_core::rocrate_archive::{file_id_candidates, payload_entries, signature
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::blob::BackendRef;
-use aruna_core::structs::storage::data::identity::{ObjectLocation, normalized_id};
+use aruna_core::structs::storage::data::identity::{ObjectLocation, content_id, normalized_id};
 use aruna_core::user::id::UserId;
 use aruna_storage::storage::memory::MemoryStorage;
 use aruna_test_harness::staging::setup_driver_context;
@@ -876,6 +876,34 @@ fn rejects_report_collision() {
         Err(ExportFailure::Permanent(message))
             if message.contains("reserved export report")
     ));
+}
+
+#[test]
+fn replaces_own_report() {
+    // An import gives the report file a data id and keeps the entity that describes it.
+    let mut document = crate_document(&[]);
+    add_report(&mut document).unwrap();
+    let stored = BTreeMap::from([(REPORT_PATH.to_string(), content_id([1; 32]))]);
+    rewrite_ids(&mut document, &stored);
+    document["@graph"][3]["@type"] = json!("CreativeWork");
+
+    add_report(&mut document).unwrap();
+
+    let report = json!({"@id": "#aruna-export-report"});
+    let graph = document["@graph"].as_array().unwrap();
+    let named = |id: &str| graph.iter().filter(|entity| entity["@id"] == id).count();
+    assert_eq!((named("#aruna-export-report"), named(REPORT_PATH)), (1, 1));
+    assert_eq!(graph[0]["subjectOf"], report);
+    // Any other entity under the reserved id is still refused, also a changed report.
+    let (mut other, mut changed) = (graph[4].clone(), graph[4].clone());
+    let mut described = graph[4].clone();
+    described["about"]["identifier"] = json!("dataset-42");
+    other["about"] = json!([{"@id": "./"}, {"@id": "https://example.org/other"}]);
+    changed["author"] = json!("Ada");
+    for entity in [report, other, changed, described] {
+        let mut foreign = crate_document(std::slice::from_ref(&entity));
+        assert!(add_report(&mut foreign).is_err(), "{entity}");
+    }
 }
 
 fn stored_file(hash: u8, location: &str) -> JsonValue {

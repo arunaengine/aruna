@@ -882,7 +882,8 @@ impl FinalizeOperation {
                 let scope = &self.scope;
                 warn!(job_id = %scope.job_id, bucket = %scope.bucket, error = ?error, "Output record store failed; failing");
                 let bucket = job_bucket(record);
-                let result = execution_result(&bucket, None, Vec::new(), LogTails::default());
+                let logs = LogTails::default();
+                let result = execution_result(&bucket, self.exit_code, Vec::new(), logs);
                 self.end(RunEnding::Fail { error, result })
             }
             Err(error) => self.park(error),
@@ -893,7 +894,8 @@ impl FinalizeOperation {
         match result.child::<Option<JobRecord>, JobMutationError>()? {
             Ok(Some(record)) => {
                 let bucket = job_bucket(&record);
-                let result = execution_result(&bucket, None, Vec::new(), LogTails::default());
+                let logs = LogTails::default();
+                let result = execution_result(&bucket, self.exit_code, Vec::new(), logs);
                 self.end(RunEnding::Fail { error, result })
             }
             _ => self.park(error),

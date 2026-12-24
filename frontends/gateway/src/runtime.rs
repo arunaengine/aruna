@@ -177,7 +177,7 @@ fn same_origin(headers: &HeaderMap, host: &str) -> bool {
 }
 
 /// The client: the socket peer, or the last hop the trusted proxy added.
-fn client_ip(gateway: &Gateway, request: &Request) -> Option<IpAddr> {
+pub(crate) fn client_ip(gateway: &Gateway, request: &Request) -> Option<IpAddr> {
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()?
@@ -186,20 +186,17 @@ fn client_ip(gateway: &Gateway, request: &Request) -> Option<IpAddr> {
     if gateway.settings.trusted_proxy != Some(peer) {
         return Some(peer);
     }
-    let forwarded = request.headers().get("x-forwarded-for")?.to_str().ok()?;
-    forwarded
-        .rsplit(',')
-        .next()?
-        .trim()
-        .parse()
-        .ok()
-        .or(Some(peer))
+    let mut lines = request.headers().get_all("x-forwarded-for").iter();
+    let hops = (lines.next_back()).and_then(|line| line.to_str().ok());
+    let last = hops.unwrap_or_default().rsplit(',').next()?;
+    last.trim().parse().ok().or(Some(peer))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{NAMES, seeded, spelled};
+    use crate::settings::Settings;
+    use crate::tests::{NAMES, seeded, settings, spelled};
     use axum::http::header::HOST;
     use proptest::option;
     use proptest::prelude::*;
@@ -239,6 +236,36 @@ mod tests {
         assert!(!same_origin(&headers, "b.apps.test"));
         headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(!same_origin(&headers, "a.apps.test"));
+    }
+
+    // Only the last address of the last header is the proxy's own; a visitor may have sent the
+    // others. Without a readable one the proxy itself counts.
+    #[test]
+    fn last_hop_counts() {
+        let proxy = SocketAddr::from(([127, 0, 0, 1], 443));
+        let gateway = Gateway::new(Settings {
+            trusted_proxy: Some(proxy.ip()),
+            ..settings()
+        });
+        let gateway = gateway.expect("gateway");
+        let (visitor, own) = ("203.0.113.9", "127.0.0.1");
+        for (lines, expected) in [
+            (vec![&b"203.0.113.9"[..]], visitor),
+            (vec![b"198.51.100.1, 203.0.113.9"], visitor),
+            (vec![b"198.51.100.1", b"203.0.113.9"], visitor),
+            (vec![b"198.51.100.1", b"unknown"], own),
+            (vec![b"\xff, 203.0.113.9"], own),
+            (vec![], own),
+        ] {
+            let mut request = Request::new(Body::empty());
+            request.extensions_mut().insert(ConnectInfo(proxy));
+            for line in &lines {
+                let value = HeaderValue::from_bytes(line).expect("a header value");
+                request.headers_mut().append("x-forwarded-for", value);
+            }
+            let seen = client_ip(&gateway, &request).map(|ip| ip.to_string());
+            assert_eq!(seen.as_deref(), Some(expected), "{lines:?}");
+        }
     }
 
     proptest! {

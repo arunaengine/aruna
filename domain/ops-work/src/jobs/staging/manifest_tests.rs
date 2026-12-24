@@ -282,3 +282,18 @@ fn chunk_needs_newline() {
     let next = chunk.next.manifest.as_ref().expect("the manifest goes on");
     assert_eq!(next.offset, 40);
 }
+
+// A digest belongs to the exact name in its line, not to a file named alike without the space.
+#[test]
+fn digest_keeps_name() {
+    let line = format!("{}  a.txt ", "0".repeat(32));
+    let mut chunk = allowed_reader(0);
+    chunk.observation = Some(aruna_test_harness::staging::sized_source(40, None));
+    chunk.end = 40;
+    let turn = chunk.collected(format!("{line}\n").into_bytes());
+    let digest = postcard::to_allocvec(&(ChecksumAlgorithm::Md5, vec![0u8; 16])).unwrap();
+    let key = manifest_key(chunk.run.job_id, "data/a.txt ");
+    let row = (STAGING_MANIFEST_KEYSPACE, key, ByteView::from(digest));
+    let commit = (chunk.run).commit_call(None, &chunk.next, vec![row], Vec::new());
+    assert_eq!(turn, Ok(Next::Call(commit.unwrap())));
+}

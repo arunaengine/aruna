@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::HashMap;
+
 use aruna_core::automation::firing::{CopiedFile, Firing};
 use aruna_core::automation::glob::{expand_copy, format_date, glob_match};
 use aruna_core::automation::keys::copy_plan_key;
@@ -64,6 +66,7 @@ pub struct CopyStageOp {
     src_group: Option<GroupId>,
     dest_info: Option<BucketInfo>,
     quota_ceiling: Option<u64>,
+    sources: Vec<CopyItem>,
     item: Option<CopyItem>,
     intent: Option<CallIntent>,
     ids: IdMint,
@@ -87,6 +90,9 @@ impl Operation for CopyStageOp {
         let Some(item) = &self.item else {
             return Ok(Next::Done(StageOutcome::CopiedAll));
         };
+        if let Some(clash) = self.name_clash() {
+            return Ok(Next::Done(StageOutcome::Failed(clash)));
+        }
         let auth = automation_auth_for(&self.auto, &self.spec, self.local.1)
             .ok_or_else(|| AutomationError::Conflict("automation has no active account".into()))?;
         self.auth = Some(auth);
@@ -171,9 +177,8 @@ impl CopyStageOp {
                 None => return Err(AutomationError::Invalid("missing copy stage".into())),
             };
         let done = firing.stages[stage_idx].receipt.copied.len();
-        let item = collect_sources(&firing, &from_stage, file.as_deref())
-            .into_iter()
-            .nth(done);
+        let sources = collect_sources(&firing, &from_stage, file.as_deref());
+        let item = sources.get(done).cloned();
         let stage_id = stage_intent_id(firing.firing_id, &stage_name);
         Ok(Self {
             auto,
@@ -188,11 +193,32 @@ impl CopyStageOp {
             src_group: None,
             dest_info: None,
             quota_ceiling: None,
+            sources,
             item,
             intent: None,
             ids: IdMint::default(),
             now_ms: 0,
             step: CopyStep::Begin,
+        })
+    }
+
+    fn dest_key(&self, src_key: &str) -> Result<String, String> {
+        let (date, run) = (format_date(self.now_ms), self.firing_id.to_string());
+        expand_copy(&self.dest_template, &date, &run, src_key)
+    }
+
+    /// Two different files the template gives one target name; the later copy would replace the
+    /// earlier one there.
+    fn name_clash(&self) -> Option<String> {
+        let mut taken = HashMap::new();
+        self.sources.iter().find_map(|item| {
+            let key = self.dest_key(&item.src_key).ok()?;
+            let source = (&item.src_bucket, &item.src_key);
+            let other = taken.insert(key.clone(), source)?;
+            (other != source).then(|| {
+                let (first, second) = (other.1, source.1);
+                format!("`{first}` and `{second}` would both be copied to `{key}`")
+            })
         })
     }
 
@@ -297,9 +323,7 @@ impl CopyStageOp {
             }
         }
         let bytes = source_length(&head).unwrap_or(0);
-        let run_str = self.firing_id.to_string();
-        let date = format_date(self.now_ms);
-        let dest_key = match expand_copy(&self.dest_template, &date, &run_str, &item.src_key) {
+        let dest_key = match self.dest_key(&item.src_key) {
             Ok(key) => key,
             Err(err) => return Ok(self.drop_intent(intent, err)),
         };

@@ -409,8 +409,8 @@ impl From<PutRoutingError> for ServerError {
 impl From<SyncRelationshipError> for ServerError {
     fn from(error: SyncRelationshipError) -> Self {
         match error {
-            SyncRelationshipError::Duplicate => {
-                ServerError::Conflict("sync relationship already exists".to_string())
+            SyncRelationshipError::Duplicate | SyncRelationshipError::Distributed => {
+                ServerError::Conflict(error.to_string())
             }
             // The target's answer was lost and repair rolls the mirror back; the caller may retry.
             SyncRelationshipError::RolledBack => ServerError::BadGatewayReason(

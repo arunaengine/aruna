@@ -12,6 +12,7 @@ use aruna_core::query::{
     ColumnStats, FileCompression, FileFormat, FileReport, InputFile, InputTable, QueryError,
     QueryOutput, QueryTask, ResultTarget, RowGroupInfo,
 };
+use datafusion::arrow::csv::reader::Format;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::ipc::convert::fb_to_schema;
 use datafusion::arrow::ipc::reader::{StreamReader, read_footer_length};
@@ -19,6 +20,7 @@ use datafusion::arrow::ipc::root_as_footer;
 use datafusion::common::DataFusionError;
 use datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -37,6 +39,7 @@ use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::io::AsyncWriteExt;
+use tokio_util::io::{StreamReader as ByteReader, SyncIoBridge};
 
 use crate::encode::{StreamEncoder, columns, failed, inline, json_lines};
 use crate::frames::{WorkerLimits, WorkerReply, WorkerRequest};
@@ -48,6 +51,8 @@ const KEY_SAFE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'.')
     .remove(b'~');
+/// Files of one table whose headers are read at the same time.
+const HEADER_READS: usize = 16;
 
 fn refused(error: impl std::fmt::Display) -> QueryError {
     QueryError::Refused(error.to_string())
@@ -197,9 +202,10 @@ impl<'a> Worker<'a> {
                 Some(version) => self.pin(&file.bucket, version)?,
                 None => (file.bucket.clone(), self.store(&file.bucket)?),
             };
+            // `Path::from` would encode characters such as `[`, which names another object.
+            let path = Path::parse(&file.key).map_err(failed)?;
             // A URL naming no object lists as an empty folder, so a missing input would drop
             // its rows silently; every input must be found before the query runs.
-            let path = Path::from(file.key.as_str());
             let head = store.head(&path).await.map_err(|error| {
                 QueryError::Failed(format!("`{}` could not be read: {error}", file.key))
             })?;
@@ -245,6 +251,7 @@ impl<'a> Worker<'a> {
     }
 
     async fn inspect(&self, file: &InputFile, offset: u64, rows: u64) -> WorkerReply {
+        keep_order(&self.context);
         let frame = self.frame(std::slice::from_ref(file)).await?;
         let columns = columns(frame.schema().as_arrow());
         self.context
@@ -281,7 +288,8 @@ impl<'a> Worker<'a> {
             Some(version) => self.pin(&file.bucket, version)?.1,
             None => self.store(&file.bucket)?,
         };
-        let reader = ParquetObjectReader::new(store, Path::from(file.key.as_str()));
+        let path = Path::parse(&file.key).map_err(failed)?;
+        let reader = ParquetObjectReader::new(store, path);
         let builder = ParquetRecordBatchStreamBuilder::new(reader)
             .await
             .map_err(failed)?;
@@ -314,7 +322,8 @@ impl<'a> Worker<'a> {
         let mut stream = frame.execute_stream().await.map_err(failed)?;
         let mut encoder = StreamEncoder::new(&schema, target.format)?;
         // Small results go up in one request, large ones as a multipart upload; both are fenced.
-        let mut upload = BufWriter::new(store, Path::from(target.key.as_str()));
+        let path = Path::parse(&target.key).map_err(failed)?;
+        let mut upload = BufWriter::new(store, path);
         let (mut row_count, mut size) = (0u64, 0u64);
         let streamed: Result<(), QueryError> = async {
             while let Some(batch) = stream.next().await {
@@ -347,6 +356,14 @@ impl<'a> Worker<'a> {
     }
 }
 
+/// Has `context` read each file in one piece: the parts of a split file arrive in any order.
+pub(crate) fn keep_order(context: &SessionContext) {
+    let state = context.state_ref();
+    let mut state = state.write();
+    let options = state.config_mut().options_mut();
+    options.optimizer.repartition_file_scans = false;
+}
+
 /// The names a caller knows the columns of a file by, from those in its header.
 type Naming = fn(Vec<String>) -> Vec<String>;
 
@@ -374,14 +391,27 @@ pub(crate) async fn read_files(
             } else {
                 b','
             };
+            // Without `newlines_in_values` a large file is cut at line ends, also inside a cell.
             let options = CsvReadOptions::new()
                 .delimiter(delimiter)
                 .has_header(has_header)
                 .schema_infer_max_records(sample)
+                .newlines_in_values(true)
                 .file_extension("");
             let options = options.file_compression_type(compression);
-            let found = context.read_csv(urls.clone(), options.clone()).await;
-            let schema = text_schema(found.map_err(failed)?.schema().as_arrow(), text, naming);
+            check_headers(context, &urls, &options).await?;
+            let (mut schema, mut more) = (Schema::empty(), false);
+            for (index, url) in urls.iter().enumerate() {
+                let (found, rows) = csv_schema(context, url, &options).await?;
+                if rows > 0 || schema.fields().is_empty() {
+                    schema = found;
+                }
+                if rows > 0 {
+                    more = rows == sample || index + 1 < urls.len();
+                    break;
+                }
+            }
+            let schema = text_schema(&schema, (text, naming), more);
             context.read_csv(urls, options.schema(&schema)).await
         }
         FileFormat::JsonLines => {
@@ -408,14 +438,71 @@ pub(crate) async fn read_files(
     frame.map_err(failed)
 }
 
-/// `found` with the `text` columns, named by `naming`, as text, and also every one without a value
-/// in the sample: the null type reads each row as empty, whatever it holds.
-fn text_schema(found: &Schema, text: &[String], naming: Naming) -> Schema {
+/// Refuses text files whose header differs from the first one's: cells are read by position, so
+/// a column at another place would pass for the wrong one.
+async fn check_headers(
+    context: &SessionContext,
+    urls: &[String],
+    options: &CsvReadOptions<'_>,
+) -> Result<(), QueryError> {
+    if urls.len() < 2 {
+        return Ok(());
+    }
+    let headers = futures::stream::iter(urls).map(|url| async move {
+        let options = options.clone().schema_infer_max_records(0);
+        let (file, _) = csv_schema(context, url, &options).await?;
+        let fields = file.fields().iter();
+        let names: Vec<_> = fields.map(|field| field.name().clone()).collect();
+        Ok::<_, QueryError>((url, names))
+    });
+    let mut headers = headers.buffered(HEADER_READS);
+    let mut first = None;
+    while let Some(header) = headers.next().await.transpose()? {
+        let (url, names) = header;
+        // An empty file has no header, and no row that could be misread.
+        if !names.is_empty() && *first.get_or_insert_with(|| names.clone()) != names {
+            return Err(refused(format!(
+                "`{url}` has another header than the files before it; the CSV or TSV files of \
+                 one table must share their column names and order"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The schema of the CSV file at `url` and the rows read for it, by one reader: DataFusion would
+/// cut the file into pieces for this, also at line ends inside a cell.
+async fn csv_schema(
+    context: &SessionContext,
+    url: &str,
+    options: &CsvReadOptions<'_>,
+) -> Result<(Schema, usize), QueryError> {
+    let url = ListingTableUrl::parse(url).map_err(failed)?;
+    let store = context.runtime_env().object_store(&url).map_err(failed)?;
+    let read = store.get(url.prefix()).await.map_err(failed)?;
+    if read.meta.size == 0 {
+        return Ok((Schema::empty(), 0));
+    }
+    let bytes = (read.into_stream()).map(|part| part.map_err(DataFusionError::from));
+    let bytes = (options.file_compression_type).convert_stream(bytes.boxed());
+    let reader = SyncIoBridge::new(ByteReader::new(bytes.map_err(failed)?));
+    let format = Format::default().with_delimiter(options.delimiter);
+    let format = format.with_header(options.has_header);
+    let records = Some(options.schema_infer_max_records);
+    let found = tokio::task::spawn_blocking(move || format.infer_schema(reader, records));
+    let found = found.await.map_err(failed)?;
+    let unreadable = |error| QueryError::Failed(format!("`{}`: {error}", url.prefix()));
+    found.map_err(unreadable)
+}
+
+/// `found` with the `text` columns, named by `naming`, as text, and while `more` rows may follow
+/// also every one without a value so far: the null type reads each row as empty.
+fn text_schema(found: &Schema, (text, naming): (&[String], Naming), more: bool) -> Schema {
     let names = found.fields().iter().map(|field| field.name().clone());
     let names = naming(names.collect());
     let fields = found.fields().iter().zip(names).map(|(field, name)| {
         let field = field.as_ref().clone();
-        match field.data_type().is_null() || text.contains(&name) {
+        match (more && field.data_type().is_null()) || text.contains(&name) {
             true => field.with_data_type(DataType::Utf8),
             false => field,
         }

@@ -204,7 +204,11 @@ impl RoutedStatusOperation {
                     auth_error.get_or_insert(MetadataApiError::Forbidden);
                 }
                 Err(MetadataReadError::NotFound) => not_found += 1,
-                Err(MetadataReadError::Unavailable | MetadataReadError::TooLarge) => {
+                Err(
+                    MetadataReadError::Unavailable
+                    | MetadataReadError::TooLarge
+                    | MetadataReadError::Refused,
+                ) => {
                     unavailable = true;
                 }
             }
