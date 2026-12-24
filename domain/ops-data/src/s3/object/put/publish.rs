@@ -673,6 +673,7 @@ impl PutObjectOperation {
         self.usage_update = Some(
             UsageCounterUpdate::with_stored(self.config.group_id, group_delta, stored)
                 .in_bucket(&self.config.request.bucket, RowChange::AddedVersion)
+                .in_link(self.link_delta())
                 .with_inventory(inventory),
         );
 
@@ -825,6 +826,7 @@ impl PutObjectOperation {
             &self.config.request.bucket,
             self.changed_heads(),
         ));
+        calls.extend(self.opening_call());
         Ok(Next::Then {
             output: PutObjectResult {
                 location,

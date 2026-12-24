@@ -5,9 +5,11 @@
 use super::{CompleteUploadError, CompleteUploadOperation, CompleteUploadState, Turn};
 use crate::s3::object::put::fenced::{Fenced, FencedWrite};
 use crate::s3::object::put::plain::{
-    PlainRecord, intent_keys, intent_rows, owner_call, path_owned, same_name_path, version_row,
+    PlainRecord, added_file, intent_keys, intent_rows, opening_wake, pick_place, places_call,
+    same_name_path, version_row,
 };
 use crate::s3::object::put::trail::{Trail, TrailScan, trail_ranges};
+use crate::s3::usage::LinkDelta;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::errors::{BlobError, ConversionError, StorageError};
@@ -61,11 +63,9 @@ impl CompleteUploadOperation {
             .version_id
             .unwrap_or_else(|| mint_version(self.ids.mint(self.now_ms), self.set_hint));
         let (bucket, key) = (&self.input.bucket, &self.input.key);
-        let target = self
-            .routing
-            .as_ref()?
-            .plain_target(bucket, key, id)
-            .filter(|target| target.backend == upload.backend)?;
+        let mut places = self.routing.as_ref()?.plain_targets(bucket, key, id);
+        places.retain(|place| place.backend == upload.backend);
+        let target = places.first().cloned()?;
         self.version_id = Some(id);
         let stat_at = (target.backend.clone(), target.path.clone());
         let (same_name, path) = (target.same_name, target.path.clone());
@@ -73,6 +73,7 @@ impl CompleteUploadOperation {
         if !same_name {
             return Some(self.compose_plain(path, false));
         }
+        self.plain_places = places;
         Some(self.read_owner(stat_at))
     }
 
@@ -80,12 +81,16 @@ impl CompleteUploadOperation {
     /// The record is read at the path the object completes at. Without the rule nothing proves
     /// an owner, so the file there is kept.
     fn read_owner(&mut self, stat_at: (BackendRef, String)) -> Turn {
-        let at = self.plain.clone().map(|target| PlainTarget {
-            path: stat_at.1.clone(),
-            ..target
-        });
+        // An upload opened at its path completes there, so it has no other place to pick.
+        if self.plain_places.is_empty() {
+            let at = self.plain.clone().map(|target| PlainTarget {
+                path: stat_at.1.clone(),
+                ..target
+            });
+            self.plain_places.extend(at);
+        }
         self.plain_stat_at = Some(stat_at);
-        match at.as_ref().and_then(owner_call) {
+        match places_call(&self.plain_places) {
             Some(read) => self.call(CompleteUploadState::ReadPlainOwner, read),
             None => {
                 // The rules may have changed since the upload began, so nothing proves an owner.
@@ -95,8 +100,14 @@ impl CompleteUploadOperation {
         }
     }
 
-    pub(super) fn plain_owner(&mut self, value: Option<Value>) -> Turn {
-        self.plain_owned = path_owned(value.as_deref(), &self.input.key)?;
+    pub(super) fn plain_owner(&mut self, values: Vec<Option<Value>>) -> Turn {
+        let places = std::mem::take(&mut self.plain_places);
+        let placed = pick_place(&places, &values, &self.input.key)?;
+        let placed = placed.ok_or(CompleteUploadError::InvalidOperationState)?;
+        let target = placed.target;
+        self.plain_stat_at = Some((target.backend.clone(), target.path.clone()));
+        (self.plain, self.plain_owned) = (Some(target), placed.owned);
+        (self.plain_recorded, self.plain_counts) = (placed.recorded, placed.counts);
         self.stat_plain()
     }
 
@@ -561,6 +572,20 @@ impl CompleteUploadOperation {
             return Err(BlobError::PathTaken.into());
         }
         self.write_cleanup_records(rule.is_some())
+    }
+
+    /// What the object adds to a provider bucket with limits, as a plain write does.
+    pub(super) fn link_delta(&self) -> Option<LinkDelta> {
+        let (target, written) = (self.plain.as_ref()?, self.composed_location.as_ref()?);
+        let in_place = written.backend_path == target.path;
+        added_file(target, self.plain_recorded.filter(|_| in_place), written)
+    }
+
+    /// The call after the commit that has the next provider bucket opened.
+    pub(super) fn opening_call(&self) -> Option<IoCall> {
+        let overflows = &self.routing.as_ref()?.overflows;
+        let added = (self.plain_counts, self.link_delta());
+        opening_wake(overflows.get(&self.input.bucket), added, self.now_ms)
     }
 
     /// The backend version and import row of a plain object, written with its version.

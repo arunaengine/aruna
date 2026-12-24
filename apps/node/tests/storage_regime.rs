@@ -4,6 +4,8 @@
 
 #[path = "abe_access.rs"]
 mod abe_access;
+#[path = "operations/bucket_overflow.rs"]
+mod bucket_overflow;
 #[path = "compression.rs"]
 mod compression;
 #[path = "drs.rs"]

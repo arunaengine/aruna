@@ -1101,9 +1101,11 @@ impl BlobHandler {
                 version,
                 etag,
             } => Box::pin(self.delete_plain(location, version, etag)).await,
-            BlobEffect::EnsureBucket { backend, bucket } => {
-                Box::pin(self.ensure_bucket(&backend, &bucket)).await
-            }
+            BlobEffect::EnsureBucket {
+                backend,
+                bucket,
+                unused,
+            } => Box::pin(self.ensure_bucket(&backend, &bucket, unused)).await,
             BlobEffect::HeadBucket { backend, bucket } => {
                 Box::pin(self.head_bucket(&backend, &bucket)).await
             }

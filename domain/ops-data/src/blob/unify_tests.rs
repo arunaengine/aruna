@@ -19,6 +19,7 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::format::{StoredFormat, StoredLayout};
 use aruna_core::structs::storage::linked_job::LinkedTask;
+use aruna_core::structs::storage::overflow::BucketOverflow;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::BucketAccessOperation;
 use aruna_runner::driver::{DriverContext, drive, node_routing};
@@ -219,6 +220,36 @@ fn capped_walk_cuts() {
     assert!(walk.cut);
     assert!(matches!(walk.advance(), Ok(WalkStep::Read(_))));
     assert!(!walk.cut);
+}
+
+#[test]
+fn keeps_older_bucket() {
+    // A key named by a version id keeps its file in an older provider bucket, too.
+    use aruna_core::structs::storage::backend_import::PLAIN_PATTERN;
+    let link = |at: u64, folder: &str| BackendImport {
+        import_id: Ulid::from_parts(at, 1),
+        backend_prefix: folder.to_string(),
+        key_prefix: String::new(),
+        write_pattern: PLAIN_PATTERN.to_string(),
+        ..rule()
+    };
+    let mut routing = NodeRouting::default().snapshot(group());
+    routing.imports = vec![link(3, "lab/"), link(4, "lab-2/")];
+    let overflow = BucketOverflow {
+        limits: None,
+        open: Ulid::from_parts(4, 1),
+        failure: None,
+    };
+    routing.overflows.insert(BUCKET.to_string(), overflow);
+    let (first, second) = (Ulid::from_parts(1, 1), Ulid::from_parts(2, 1));
+    let key = format!("{first}_a.csv");
+    let older = file(&format!("lab/{key}"), first, 1);
+    let tagged = file(&format!("lab-2/{key}~{second}"), second, 1);
+    let files = [
+        (older, vec![(first, Vec::new())]),
+        (tagged, vec![(second, Vec::new())]),
+    ];
+    assert_eq!(kept_file(Some(&routing), (BUCKET, &key), &files), 0);
 }
 
 #[tokio::test]

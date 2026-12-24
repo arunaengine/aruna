@@ -9,9 +9,9 @@ use aruna_ops_identity::groups::fence::group_fence_key;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::{
-    BACKEND_IMPORT_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, COMPRESSION_MIGRATION_KEYSPACE,
-    IMPORT_DISCOVERY_KEYSPACE, IMPORT_PATTERN_KEYSPACE, JOB_KEYSPACE, S3_BUCKET_KEYSPACE,
-    STORAGE_BACKEND_KEYSPACE,
+    BACKEND_IMPORT_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, BUCKET_OVERFLOW_KEYSPACE,
+    COMPRESSION_MIGRATION_KEYSPACE, IMPORT_DISCOVERY_KEYSPACE, IMPORT_PATTERN_KEYSPACE,
+    JOB_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
@@ -25,6 +25,7 @@ use aruna_core::structs::storage::discovery::{DiscoveryRules, check_naming};
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::format::{Compression, CompressionMigration};
 use aruna_core::structs::storage::group_backend::GroupStorage;
+use aruna_core::structs::storage::overflow::overflow_key;
 use aruna_core::types::{GroupId, Key, Value};
 use std::time::SystemTime;
 use ulid::Ulid;
@@ -149,6 +150,10 @@ impl ChangeImportOperation {
                 record.bucket.as_bytes().to_vec().into(),
             ),
             (IMPORT_DISCOVERY_KEYSPACE, record.key()),
+            (
+                BUCKET_OVERFLOW_KEYSPACE,
+                overflow_key(self.group_id, &record.bucket),
+            ),
         ];
         if let Some(last_job) = record.last_job {
             reads.push((JOB_KEYSPACE, job_record_key(last_job)));
@@ -168,7 +173,7 @@ impl ChangeImportOperation {
         let (moving, earlier) = (values.next().flatten(), values.next().flatten());
         let (storage, bucket) = (values.next().flatten(), values.next().flatten());
         let (encryption, mappings) = (values.next().flatten(), values.next().flatten());
-        let run = values.next().flatten();
+        let (overflow, run) = (values.next().flatten(), values.next().flatten());
         let rules = (mappings.as_deref())
             .map(DiscoveryRules::from_bytes)
             .transpose()?
@@ -183,9 +188,18 @@ impl ChangeImportOperation {
         old_rule.write_pattern = old.clone();
         // Without a shared bucket, encoded writes of an ordinary link would have nowhere to go.
         let shared = !storage.splits() || storage.default_bucket().is_some();
-        if old_rule.mapped_bucket().is_some() && record.mapped_bucket().is_none() && !shared {
+        let ends = old_rule.mapped_bucket().is_some() && record.mapped_bucket().is_none();
+        if ends && !shared {
             return Err(ImportRuleError::Conflict(
                 "Its storage has no shared bucket, so this link keeps {dir}{name}.".to_string(),
+            ));
+        }
+        // Only 1:1 links have limits, and every provider bucket of a bucket is one.
+        if ends && overflow.is_some() {
+            return Err(ImportRuleError::Conflict(
+                "Its bucket has provider bucket limits or several provider buckets, so this link \
+                 keeps {dir}{name}."
+                    .to_string(),
             ));
         }
         if record.mapped_bucket().is_some() && old_rule.mapped_bucket().is_none() {
@@ -402,13 +416,23 @@ mod tests {
             S3_BUCKET_KEYSPACE,
             BUCKET_ENCRYPTION_KEYSPACE,
             IMPORT_DISCOVERY_KEYSPACE,
+            BUCKET_OVERFLOW_KEYSPACE,
         ];
         if run.is_some() {
             expected.push(JOB_KEYSPACE);
         }
         assert_eq!(spaces, expected);
         let moving = moving.map(|record| record.to_bytes().unwrap().into());
-        let answers = [moving, None, Some(storage), bucket, None, mappings, run];
+        let answers = [
+            moving,
+            None,
+            Some(storage),
+            bucket,
+            None,
+            mappings,
+            None,
+            run,
+        ];
         let values = answers.into_iter().take(reads.len()).collect();
         operation.next(IoResult::Values(values))
     }
@@ -435,6 +459,27 @@ mod tests {
         let (_, turn) = read(&stored, None);
         assert_eq!(writes(&turn).len(), 1);
         assert_eq!(written(&turn).write_pattern, stored.write_pattern);
+    }
+
+    #[test]
+    fn limits_keep_link() {
+        // While the bucket has an overflow row, each of its links keeps the bucket's keys.
+        let mut linked = rule(PLAIN_PATTERN, None);
+        linked.backend_prefix = "lab/".to_string();
+        linked.key_prefix = String::new();
+        let row = Some(Value::from(vec![1]));
+        let answers = |row| {
+            let storage = Some(storage_with_bucket());
+            IoResult::Values(vec![None, None, storage, None, None, None, row])
+        };
+        let (mut operation, _) = read(&linked, Some(DEFAULT_PATTERN));
+        conflict(&operation.next(answers(row.clone())));
+        let (mut operation, _) = read(&linked, Some(DEFAULT_PATTERN));
+        let turn = operation.next(answers(None));
+        assert_eq!(written(&turn).write_pattern, DEFAULT_PATTERN);
+        // A pattern change of an ordinary link is as free as before.
+        let (mut operation, _) = read(&rule("{dir}{id}_{name}", None), Some(DEFAULT_PATTERN));
+        written(&operation.next(answers(row)));
     }
 
     #[test]

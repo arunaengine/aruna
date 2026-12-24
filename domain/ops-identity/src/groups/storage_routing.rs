@@ -9,8 +9,8 @@ use aruna_core::effects::Effect;
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, SubOperationEvent};
 use aruna_core::keyspaces::{
-    BACKEND_IMPORT_KEYSPACE, BACKEND_INDEX_KEYSPACE, IMPORT_DISCOVERY_KEYSPACE,
-    STORAGE_ROUTING_KEYSPACE,
+    BACKEND_IMPORT_KEYSPACE, BACKEND_INDEX_KEYSPACE, BUCKET_OVERFLOW_KEYSPACE,
+    IMPORT_DISCOVERY_KEYSPACE, STORAGE_ROUTING_KEYSPACE,
 };
 use aruna_core::operation::{Operation, boxed_suboperation};
 use aruna_core::rows::{PrefixPages, values};
@@ -19,6 +19,7 @@ use aruna_core::structs::storage::backend_import::BackendImport;
 use aruna_core::structs::storage::blob::BackendRef;
 use aruna_core::structs::storage::discovery::DiscoveryRules;
 use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
+use aruna_core::structs::storage::overflow::{BucketOverflow, overflow_parts};
 use aruna_core::structs::storage::routing::{
     GroupRoutingInputs, GroupStorageRouting, RoutingError, RoutingTarget, validate_tenant_target,
 };
@@ -46,6 +47,7 @@ enum InputsStage {
     Backends,
     Imports,
     Mappings,
+    Overflows,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -78,7 +80,7 @@ pub struct GroupInputsOperation {
     stage: InputsStage,
     inputs: GroupRoutingInputs,
     pages: PrefixPages,
-    /// Links and mapping rows read at most; more fail instead of being cut.
+    /// Links, mapping and overflow rows read at most; more fail instead of being cut.
     cap: usize,
     read_rules: usize,
 }
@@ -99,7 +101,8 @@ impl GroupInputsOperation {
         }
     }
 
-    /// Fails with `TooManyRules` instead of reading more than `cap` links or mapping rows.
+    /// Fails with `TooManyRules` instead of reading more than `cap` links, mapping and
+    /// overflow rows.
     pub fn capped(mut self, cap: usize) -> Self {
         self.cap = cap;
         self
@@ -118,7 +121,7 @@ impl GroupInputsOperation {
         if !self.pages.done() {
             return Ok(Next::Call(self.pages.call()));
         }
-        // The import and discovery rules are keyed by group first, so one prefix holds them.
+        // The import, discovery and overflow keys start with the group, so one prefix holds them.
         let prefix = Key::from(self.group_id.to_bytes().to_vec());
         self.pages = PrefixPages::new(space, prefix, BACKEND_PAGE_SIZE);
         self.stage = next;
@@ -163,6 +166,20 @@ impl GroupInputsOperation {
                 .mappings
                 .insert(Ulid::from_bytes(id), rules.rules);
         }
+        // Only a bucket with an import rule has an overflow row, so a group without one is done.
+        if self.pages.done() && self.inputs.imports.is_empty() {
+            return Ok(Next::Done(std::mem::take(&mut self.inputs)));
+        }
+        self.advance(InputsStage::Overflows, BUCKET_OVERFLOW_KEYSPACE)
+    }
+
+    fn overflows(&mut self, rows: Vec<(Key, Value)>) -> InputsTurn {
+        self.count_rules(rows.len())?;
+        for (key, value) in rows {
+            let (_, bucket) = overflow_parts(&key).ok_or(RecordReadError::Unexpected)?;
+            let overflow = BucketOverflow::from_bytes(&value).map_err(RecordReadError::from)?;
+            self.inputs.overflows.insert(bucket.to_string(), overflow);
+        }
         if !self.pages.done() {
             return Ok(Next::Call(self.pages.call()));
         }
@@ -194,6 +211,7 @@ impl Operation for GroupInputsOperation {
             InputsStage::Default | InputsStage::Backends => self.backends(rows),
             InputsStage::Imports => self.imports(rows),
             InputsStage::Mappings => self.mappings(rows),
+            InputsStage::Overflows => self.overflows(rows),
         }
     }
 }
@@ -408,13 +426,16 @@ mod pure_tests {
     use crate::groups::backends::{index_key, index_prefix};
     use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
     use aruna_core::keyspaces::{
-        BACKEND_IMPORT_KEYSPACE, BACKEND_INDEX_KEYSPACE, IMPORT_DISCOVERY_KEYSPACE,
-        STORAGE_ROUTING_KEYSPACE,
+        BACKEND_IMPORT_KEYSPACE, BACKEND_INDEX_KEYSPACE, BUCKET_OVERFLOW_KEYSPACE,
+        IMPORT_DISCOVERY_KEYSPACE, STORAGE_ROUTING_KEYSPACE,
     };
     use aruna_core::operation::Operation;
     use aruna_core::structs::storage::backend_import::BackendImport;
     use aruna_core::structs::storage::blob::BackendRef;
     use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
+    use aruna_core::structs::storage::overflow::{
+        BucketLimits, BucketOverflow, overflow_key, overflow_prefix,
+    };
     use aruna_core::structs::storage::routing::{
         GroupRoutingInputs, GroupStorageRouting, RoutingError, RoutingTarget,
     };
@@ -464,6 +485,52 @@ mod pure_tests {
             disabled: false,
             cleanup: aruna_core::structs::storage::cleanup::CleanupStrategy::Retain,
         }
+    }
+
+    fn rule(import: u8, backend_id: Ulid) -> BackendImport {
+        BackendImport {
+            import_id: Ulid::from_bytes([import; 16]),
+            group_id: group(),
+            backend_id,
+            backend_prefix: String::new(),
+            bucket: "b".to_string(),
+            key_prefix: String::new(),
+            schedule: None,
+            created_by: Default::default(),
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            updated_at: std::time::SystemTime::UNIX_EPOCH,
+            last_job: None,
+            last_started_ms: None,
+            write_backend_id: None,
+            write_prefix: None,
+            write_pattern: "{dir}{id}_{name}".to_string(),
+        }
+    }
+
+    fn overflow(open: Ulid) -> BucketOverflow {
+        BucketOverflow {
+            limits: Some(BucketLimits {
+                max_objects: Some(10),
+                max_bytes: None,
+            }),
+            open,
+            failure: None,
+        }
+    }
+
+    /// Answers the reads before the import scan of a group with one storage.
+    fn scans_imports(operation: &mut GroupInputsOperation, storage: Ulid) {
+        operation.first().unwrap();
+        operation.next(IoResult::Values(vec![None])).unwrap();
+        let row = backend(storage, group()).to_bytes().unwrap().into();
+        let scan = operation.next(page(vec![(index_key(group(), storage), row)]));
+        assert!(matches!(
+            scan,
+            Ok(Next::Call(IoCall::Page {
+                space: BACKEND_IMPORT_KEYSPACE,
+                ..
+            }))
+        ));
     }
 
     fn record(target: Option<RoutingTarget>) -> GroupStorageRouting {
@@ -617,23 +684,6 @@ mod pure_tests {
         assert_eq!(space, BACKEND_IMPORT_KEYSPACE);
 
         // A rule that writes to a disabled backend keeps Aruna's own layout.
-        let rule = |import: u8, backend_id| BackendImport {
-            import_id: Ulid::from_bytes([import; 16]),
-            group_id: group(),
-            backend_id,
-            backend_prefix: String::new(),
-            bucket: "b".to_string(),
-            key_prefix: String::new(),
-            schedule: None,
-            created_by: Default::default(),
-            created_at: std::time::SystemTime::UNIX_EPOCH,
-            updated_at: std::time::SystemTime::UNIX_EPOCH,
-            last_job: None,
-            last_started_ms: None,
-            write_backend_id: None,
-            write_prefix: None,
-            write_pattern: "{dir}{id}_{name}".to_string(),
-        };
         let (kept, dropped) = (rule(8, mine), rule(9, disabled));
         let scan = operation.next(page(
             [&kept, &dropped]
@@ -641,7 +691,7 @@ mod pure_tests {
                 .map(|rule| (rule.key(), rule.to_bytes().unwrap().into()))
                 .collect(),
         ));
-        // The mapping rules of the group's links load last, keyed like the links.
+        // The mapping rules of the group's links load next, keyed like the links.
         let Ok(Next::Call(IoCall::Page { space, .. })) = scan else {
             panic!("expected the mapping scan");
         };
@@ -652,10 +702,20 @@ mod pure_tests {
                 folder: "foobar/".to_string(),
             }],
         };
-        let done = operation.next(page(vec![(kept.key(), mapping.to_bytes().unwrap().into())]));
+        let scan = operation.next(page(vec![(kept.key(), mapping.to_bytes().unwrap().into())]));
+        // The overflow rows load last, keyed by group and bucket.
+        let Ok(Next::Call(IoCall::Page { space, prefix, .. })) = scan else {
+            panic!("expected the overflow scan");
+        };
+        assert_eq!(space, BUCKET_OVERFLOW_KEYSPACE);
+        assert_eq!(prefix, overflow_prefix(group()));
+        let row = overflow(kept.import_id);
+        let value = row.to_bytes().unwrap().into();
+        let done = operation.next(page(vec![(overflow_key(group(), "b"), value)]));
         let Ok(Next::Done(inputs)) = done else {
             panic!("expected the inputs");
         };
+        assert_eq!(inputs.overflows.get("b"), Some(&row));
         assert_eq!(inputs.mappings.get(&kept.import_id), Some(&mapping.rules));
         assert_eq!(
             inputs.default_target,
@@ -664,6 +724,70 @@ mod pure_tests {
         assert_eq!(inputs.backend_ids, BTreeSet::from([mine]));
         assert_eq!(inputs.imports, vec![kept]);
         assert!(!inputs.containers.contains_key(&disabled));
+    }
+
+    #[test]
+    fn ruleless_group_ends() {
+        // A group without an import rule never pays for the overflow scan.
+        let mut operation = GroupInputsOperation::new(group());
+        scans_imports(&mut operation, Ulid::from_bytes([4u8; 16]));
+        operation.next(page(Vec::new())).unwrap();
+        let Ok(Next::Done(inputs)) = operation.next(page(Vec::new())) else {
+            panic!("expected the inputs");
+        };
+        assert!(inputs.imports.is_empty() && inputs.overflows.is_empty());
+    }
+
+    #[test]
+    fn caps_overflow_rows() {
+        // One link and two overflow rows pass a cap of three and fail a cap of two.
+        let storage = Ulid::from_bytes([4u8; 16]);
+        let link = rule(8, storage);
+        let loaded = |cap: usize| {
+            let mut operation = GroupInputsOperation::new(group()).capped(cap);
+            scans_imports(&mut operation, storage);
+            let row = link.to_bytes().unwrap().into();
+            operation.next(page(vec![(link.key(), row)])).unwrap();
+            operation.next(page(Vec::new())).unwrap();
+            // The rows come in two pages.
+            let first = overflow_key(group(), "b");
+            let row = |key: &Key| {
+                let value = overflow(link.import_id).to_bytes().unwrap();
+                vec![(key.clone(), value.into())]
+            };
+            let more = IoResult::Page {
+                rows: row(&first),
+                next: Some(first.clone()),
+            };
+            let Ok(Next::Call(IoCall::Page { space, after, .. })) = operation.next(more) else {
+                panic!("expected the next overflow page");
+            };
+            assert_eq!((space, after), (BUCKET_OVERFLOW_KEYSPACE, Some(first)));
+            operation.next(page(row(&overflow_key(group(), "c"))))
+        };
+        assert_eq!(loaded(2), Err(GroupInputsError::TooManyRules(2)));
+        let Ok(Next::Done(inputs)) = loaded(3) else {
+            panic!("expected the inputs");
+        };
+        assert_eq!(inputs.overflows.len(), 2);
+    }
+
+    #[test]
+    fn broken_overflow_fails() {
+        // A row that names no bucket or holds no record fails the load instead of being skipped.
+        let storage = Ulid::from_bytes([4u8; 16]);
+        let link = rule(8, storage);
+        let value = overflow(link.import_id).to_bytes().unwrap();
+        let short = Key::from(vec![2u8; 15]);
+        for (key, value) in [(short, value), (overflow_key(group(), "b"), vec![0xff])] {
+            let mut operation = GroupInputsOperation::new(group());
+            scans_imports(&mut operation, storage);
+            let row = link.to_bytes().unwrap().into();
+            operation.next(page(vec![(link.key(), row)])).unwrap();
+            operation.next(page(Vec::new())).unwrap();
+            let turn = operation.next(page(vec![(key, value.into())]));
+            assert!(matches!(turn, Err(GroupInputsError::Read(_))));
+        }
     }
 
     #[test]

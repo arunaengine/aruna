@@ -760,6 +760,7 @@ impl CompleteUploadOperation {
         self.usage_update = Some(
             UsageCounterUpdate::with_stored(group_id, group_delta, stored)
                 .in_bucket(&self.input.bucket, RowChange::AddedVersion)
+                .in_link(self.link_delta())
                 .with_inventory(inventory),
         );
         let Some(ceiling) = self.input.quota_ceiling.filter(|_| object_size > 0) else {

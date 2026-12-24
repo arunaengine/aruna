@@ -14,8 +14,11 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::local::JobResultPayload;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::backend_import::PLAIN_PATTERN;
 use aruna_core::structs::storage::cleanup::CleanupStrategy;
 use aruna_core::structs::storage::group_backend::GroupBackendKind;
+use aruna_core::structs::storage::usage::BucketCounters;
+use aruna_ops_data::s3::imports::ImportRuleError;
 use byteview::ByteView;
 
 use super::job::{BackendImportOperation, ImportRunError};
@@ -468,6 +471,43 @@ fn empty_listing_succeeds() {
             }
         )))
     );
+}
+
+// A 1:1 link may have limits, so each end of its run counts its files. A good run whose count
+// fails is resumed, since no later run may come; another end keeps its outcome.
+#[test]
+fn link_recounts_files() {
+    let page = |objects: Vec<ExternalObject>| {
+        let mut import = started();
+        let mut linked = run();
+        linked.rule.key_prefix = String::new();
+        linked.rule.write_pattern = PLAIN_PATTERN.to_string();
+        import.next(answer(Ok::<_, RunEnd>(linked))).unwrap();
+        listed(&mut import, objects, None);
+        page_read(&mut import).unwrap();
+        import
+    };
+    let counted = |import: &mut BackendImportOperation, last: IoResult, count| {
+        let recount = import.next(last);
+        assert!(matches!(recount, Ok(Next::Call(IoCall::Child(_)))));
+        match import.next(answer::<Option<BucketCounters>, ImportRuleError>(count)) {
+            Ok(Next::Done(outcome)) => outcome,
+            other => panic!("expected the end of the run, got {other:?}"),
+        }
+    };
+    let finished = |count| {
+        let mut import = page(Vec::new());
+        import.next(written()).unwrap();
+        counted(&mut import, job_event(JobEvent::Reported), count)
+    };
+    let good = finished(Ok(Some(BucketCounters::default())));
+    assert!(matches!(good, JobRunOutcome::Succeeded(_)));
+    let again = finished(Err(ImportRuleError::NotFound));
+    assert_eq!(again, retryable(ImportRuleError::NotFound));
+    let mut import = page(vec![object("raw/a")]);
+    let failed = Err(ImportRuleError::NotFound);
+    let ended = counted(&mut import, stops(true, false), failed);
+    assert_eq!(ended, JobRunOutcome::Cancelled);
 }
 
 // A stop is honored before the next object; another answer fails the run.

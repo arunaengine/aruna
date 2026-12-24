@@ -6,6 +6,7 @@ use crate::compute::SecretBytes;
 use crate::errors::ConversionError;
 use crate::node::vault::{VaultEntry, VaultPurpose};
 use crate::structs::storage::cleanup::CleanupStrategy;
+use crate::structs::storage::overflow::BucketLimits;
 use crate::types::GroupId;
 use crate::user::id::UserId;
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,13 @@ pub const LAYOUT_BUCKET: &str = "layout:";
 /// Public config key Aruna sets from the group default: each new bucket gets its own provider
 /// bucket, this template with `{bucket}` and `{group}` filled in.
 pub const BUCKET_TEMPLATE: &str = "bucket_template";
+
+/// Public config key Aruna sets from the group default: the number of files after which a new
+/// bucket gets its next provider bucket.
+pub const BUCKET_OBJECTS: &str = "bucket_max_objects";
+
+/// Like [`BUCKET_OBJECTS`], for the bytes of the files.
+pub const BUCKET_BYTES: &str = "bucket_max_bytes";
 
 /// Public config key a tenant sets: `keep` or `delete_empty`, for the provider bucket of a
 /// deleted bucket.
@@ -218,6 +226,16 @@ impl GroupStorage {
         template.filter(|_| self.splits())
     }
 
+    /// The limits each new bucket gets for its provider buckets, on a storage without a bucket.
+    pub fn bucket_limits(&self) -> Option<BucketLimits> {
+        let limit = |key: &str| self.public_config.get(key)?.parse::<u64>().ok();
+        let limits = BucketLimits {
+            max_objects: limit(BUCKET_OBJECTS),
+            max_bytes: limit(BUCKET_BYTES),
+        };
+        limits.checked().ok().filter(|_| self.splits())
+    }
+
     /// Whether a deleted bucket also deletes its empty provider bucket, when Aruna created it.
     pub fn deletes_empty(&self, bucket: &str) -> bool {
         self.public_config.get(BUCKET_DELETE).map(String::as_str) == Some("delete_empty")
@@ -232,10 +250,16 @@ impl GroupStorage {
 
     /// The public config entries Aruna sets itself; a replaced record keeps them.
     pub fn managed_config(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        let named = [
+            DEFAULT_BUCKET,
+            BUCKET_TEMPLATE,
+            BUCKET_OBJECTS,
+            BUCKET_BYTES,
+        ];
         self.public_config
             .iter()
-            .filter(|(key, _)| {
-                [DEFAULT_BUCKET, BUCKET_TEMPLATE].contains(&key.as_str())
+            .filter(move |(key, _)| {
+                named.contains(&key.as_str())
                     || key.starts_with(BUCKET_STATE)
                     || key.starts_with(LAYOUT_BUCKET)
             })
@@ -332,6 +356,7 @@ mod tests {
     use super::{GroupBackendKind, GroupStorage, GroupStorageSecret};
     use crate::structs::identity::realm::RealmId;
     use crate::structs::storage::cleanup::CleanupStrategy;
+    use crate::structs::storage::overflow::BucketLimits;
     use crate::user::id::UserId;
     use std::collections::HashMap;
     use std::str::FromStr;
@@ -457,6 +482,45 @@ mod tests {
             .public_config
             .insert("bucket".to_string(), "fixed".to_string());
         assert!(!record.splits());
+    }
+
+    #[test]
+    fn reads_bucket_limits() {
+        let config = [("bucket_max_objects", "10"), ("bucket_max_bytes", "2048")];
+        let mut record = GroupStorage {
+            backend_id: Ulid::from_bytes([1u8; 16]),
+            group_id: Ulid::from_bytes([2u8; 16]),
+            name: "lab".to_string(),
+            kind: GroupBackendKind::S3,
+            public_config: HashMap::from([("endpoint".to_string(), "https://s3".to_string())]),
+            created_at: SystemTime::UNIX_EPOCH,
+            updated_at: SystemTime::UNIX_EPOCH,
+            created_by: UserId::default(),
+            disabled: false,
+            cleanup: CleanupStrategy::Retain,
+        };
+        assert_eq!(record.bucket_limits(), None);
+        let set = config.map(|(key, value)| (key.to_string(), value.to_string()));
+        record.public_config.extend(set.clone());
+        let limits = BucketLimits {
+            max_objects: Some(10),
+            max_bytes: Some(2048),
+        };
+        assert_eq!(record.bucket_limits(), Some(limits));
+        // A replaced record keeps both limits, and only what Aruna set.
+        assert_eq!(
+            record.managed_config().collect::<HashMap<_, _>>(),
+            HashMap::from(set)
+        );
+        // One limit is enough.
+        record.public_config.remove("bucket_max_bytes");
+        let objects = record.bucket_limits().map(|limits| limits.max_objects);
+        assert_eq!(objects, Some(Some(10)));
+        // A storage with a fixed bucket cannot open more.
+        record
+            .public_config
+            .insert("bucket".to_string(), "fixed".to_string());
+        assert_eq!(record.bucket_limits(), None);
     }
 
     #[test]

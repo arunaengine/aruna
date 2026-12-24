@@ -6,7 +6,7 @@ use crate::distribution::guard::write_authority;
 use crate::distribution::guard::{GuardError, WriteAuthority, authority_reads, check_authority};
 use crate::distribution::inventory::{InventoryChange, InventoryError, InventoryUpdate};
 use crate::s3::object::put::abe::{abe_reads, keyed, parse_abe};
-use crate::s3::object::put::plain::{owner_call, path_owned, same_name_path};
+use crate::s3::object::put::plain::{pick_place, places_call, same_name_path};
 use crate::s3::purge_fence::{PurgeFenceError, check_fence_row, fence_key};
 use crate::s3::usage::upload_count;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -33,7 +33,9 @@ use aruna_core::structs::storage::multipart::{
     BackendUpload, MultipartChecksumHint, MultipartChecksumType, MultipartUpload,
     MultipartUploadStatus, UploadEncryption,
 };
-use aruna_core::structs::storage::routing::{RoutingError, RoutingSnapshot, resolve_backend};
+use aruna_core::structs::storage::routing::{
+    PlainTarget, RoutingError, RoutingSnapshot, resolve_backend,
+};
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::groups::backends::{BackendFenceError, backend_key};
@@ -155,6 +157,8 @@ pub struct CreateMultipartOperation {
     committing: bool,
     /// The plain path and version id a same-name upload checks before it opens.
     plain: Option<PlainPath>,
+    /// The provider buckets that may hold the key, until their records pick the plain path.
+    places: Vec<PlainTarget>,
     /// The file at the plain path may be replaced: the rule recorded it for this key.
     plain_owned: bool,
     /// Bucket and settings read before the gate, kept until the key record completes the plan.
@@ -214,7 +218,7 @@ impl Operation for CreateMultipartOperation {
                 self.open_upload(outside_answer(result)?.value()?)
             }
             CreateMultipartState::ReadPlainOwner => {
-                self.plain_owner(outside_answer(result)?.value()?)
+                self.plain_owner(outside_answer(result)?.values()?)
             }
             CreateMultipartState::StatPlain => self.plain_stat(result.event()?),
             CreateMultipartState::OpenUpload => self.upload_opened(result.event()?),
@@ -290,6 +294,7 @@ impl CreateMultipartOperation {
             backend_upload: None,
             committing: false,
             plain: None,
+            places: Vec::new(),
             plain_owned: false,
             settings: None,
             encryption: None,
@@ -379,12 +384,9 @@ impl CreateMultipartOperation {
         if key.ends_with('/') && self.input.routing.mapped(bucket) {
             return Err(CreateMultipartError::Unmapped);
         }
-        let Some(target) = self
-            .input
-            .routing
-            .plain_target(bucket, key, id)
-            .filter(|target| target.backend == resolved.backend)
-        else {
+        let mut places = self.input.routing.plain_targets(bucket, key, id);
+        places.retain(|place| place.backend == resolved.backend);
+        let Some(target) = places.first() else {
             if self.input.routing.mapped(bucket) {
                 return Err(CreateMultipartError::Unmapped);
             }
@@ -402,8 +404,11 @@ impl CreateMultipartOperation {
         }
         // A same-name upload picks its path as a single write does; completion checks it again.
         self.plain = Some(plain);
-        match owner_call(&target) {
-            Some(read) => self.call(CreateMultipartState::ReadPlainOwner, outside(read)),
+        match places_call(&places) {
+            Some(read) => {
+                self.places = places;
+                self.call(CreateMultipartState::ReadPlainOwner, outside(read))
+            }
             None => {
                 // As at completion, only a record proves the path the upload's own.
                 self.plain_owned = false;
@@ -412,8 +417,14 @@ impl CreateMultipartOperation {
         }
     }
 
-    fn plain_owner(&mut self, value: Option<Value>) -> Turn {
-        self.plain_owned = path_owned(value.as_deref(), &self.input.key)?;
+    fn plain_owner(&mut self, values: Vec<Option<Value>>) -> Turn {
+        let places = std::mem::take(&mut self.places);
+        let placed = pick_place(&places, &values, &self.input.key)?;
+        let placed = placed.ok_or(CreateMultipartError::CreateUploadFailed)?;
+        let plain = self.plain.as_mut();
+        let plain = plain.ok_or(CreateMultipartError::CreateUploadFailed)?;
+        plain.path = placed.target.path;
+        self.plain_owned = placed.owned;
         self.stat_plain()
     }
 

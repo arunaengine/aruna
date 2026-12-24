@@ -44,7 +44,10 @@ fn storage() -> Value {
 }
 
 fn storage_with(naming: (&str, &str)) -> Value {
-    let public = [("endpoint", "https://s3.example.test"), naming];
+    storage_on(&[("endpoint", "https://s3.example.test"), naming])
+}
+
+fn storage_on(public: &[(&str, &str)]) -> Value {
     let record = GroupStorage {
         backend_id: BACKEND,
         group_id: GROUP,
@@ -153,7 +156,10 @@ fn until_ensure_on(storage: Value) -> (Stepper, Effects) {
 
 /// Answers the checks the transaction runs again after the ensure.
 fn rechecked(operation: &mut Stepper, txn_id: TxnId, storage: Value) -> Effects {
-    let effects = operation.step(Event::blob(BlobEvent::BucketReady { created: true }));
+    let effects = operation.step(Event::blob(BlobEvent::BucketReady {
+        created: true,
+        used: false,
+    }));
     assert_eq!(
         effects.as_slice(),
         [Effect::Storage(StorageEffect::StartTransaction {
@@ -175,6 +181,7 @@ fn links_provider_bucket() {
         [Effect::blob(BlobEffect::EnsureBucket {
             backend: BackendRef::Group(BACKEND),
             bucket: "team-a-x".to_string(),
+            unused: false,
         })]
     );
     rechecked(&mut operation, txn_id, storage());
@@ -242,6 +249,66 @@ fn links_provider_bucket() {
 }
 
 #[test]
+fn stores_group_limits() {
+    // The limits of the group default commit with the bucket and name its link as open.
+    let txn_id = TxnId::default();
+    let limited = storage_on(&[
+        ("endpoint", "https://s3.example.test"),
+        ("bucket_template", "team-a-{bucket}"),
+        ("bucket_max_objects", "10"),
+    ]);
+    let (mut operation, _) = until_ensure_on(limited.clone());
+    rechecked(&mut operation, txn_id, limited.clone());
+    operation.step(no_rules());
+    operation.step(written());
+    operation.step(written());
+    operation.step(written());
+    let bucket: Value = info().to_bytes().unwrap().into();
+    let storage = Some(limited);
+    let reads = vec![Some(bucket), None, storage.clone(), None, storage];
+    operation.step(batch(reads.clone()));
+    operation.step(batch(reads));
+    let effects = operation.step(no_rules());
+    let [Effect::Storage(StorageEffect::BatchWrite { writes, .. })] = effects.as_slice() else {
+        panic!("expected the link writes, got {effects:?}");
+    };
+    let link = BackendImport::from_bytes(&writes[0].2).unwrap();
+    let effects = operation.step(written());
+    let [
+        Effect::Storage(StorageEffect::BatchWrite {
+            writes,
+            txn_id: Some(_),
+        }),
+    ] = effects.as_slice()
+    else {
+        panic!("expected the limits, got {effects:?}");
+    };
+    let [(space, key, value)] = writes.as_slice() else {
+        panic!("expected one row, got {writes:?}");
+    };
+    assert_eq!(*space, BUCKET_OVERFLOW_KEYSPACE);
+    assert_eq!(*key, overflow_key(GROUP, "x"));
+    let row = BucketOverflow::from_bytes(value).unwrap();
+    assert_eq!((row.open, row.failure), (link.import_id, None));
+    assert_eq!(row.limits.and_then(|limits| limits.max_objects), Some(10));
+    let effects = operation.step(written());
+    assert_eq!(
+        effects.as_slice(),
+        [Effect::Storage(StorageEffect::CommitTransaction { txn_id })]
+    );
+    // The schedule looks at the new limits once they are committed.
+    let effects = operation.step(Event::Storage(StorageEvent::TransactionCommitted {
+        txn_id,
+        sequence: 1,
+    }));
+    let wake = Effect::Task(TaskEffect::ShortenTimer {
+        key: TaskKey::RunBackendImports,
+        after: std::time::Duration::ZERO,
+    });
+    assert_eq!(effects.as_slice(), [wake]);
+}
+
+#[test]
 fn fills_bucket_template() {
     let storage = storage_with(("bucket_template", "aruna-{group}-{bucket}"));
     let (_, effects) = until_ensure_on(storage);
@@ -250,6 +317,7 @@ fn fills_bucket_template() {
         [Effect::blob(BlobEffect::EnsureBucket {
             backend: BackendRef::Group(BACKEND),
             bucket: "aruna-spire-x".to_string(),
+            unused: false,
         })]
     );
 }

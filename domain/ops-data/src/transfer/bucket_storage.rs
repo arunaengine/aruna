@@ -264,11 +264,14 @@ impl BucketStorageOperation {
     }
 }
 
-/// Where uploads of `bucket` go: a whole-bucket link's write folder, else the backend an
-/// upload resolves to. Encoded uploads keep Aruna's layout and skip the link.
+/// Where new uploads of `bucket` go: the write folder of a whole-bucket link, of several the
+/// open one's, else the backend an upload resolves to. Encoded uploads keep Aruna's layout and
+/// skip the link.
 fn destination(snapshot: &RoutingSnapshot, bucket: &str, encoded: bool) -> BucketStorage {
-    let link =
-        (snapshot.imports.iter()).find(|rule| rule.bucket == bucket && rule.key_prefix.is_empty());
+    let rules = snapshot.imports.iter();
+    let whole = rules.filter(|rule| rule.bucket == bucket && rule.key_prefix.is_empty());
+    let link = snapshot.open_rule(bucket);
+    let link = link.or_else(|| whole.max_by_key(|rule| rule.import_id));
     if let Some(rule) = link.filter(|_| !encoded) {
         return BucketStorage {
             bucket: bucket.to_string(),
@@ -406,6 +409,38 @@ mod tests {
             ),
             (Some(WRITES), true, Some("aruna-spire"))
         );
+    }
+
+    #[test]
+    fn names_open_bucket() {
+        // Of several provider buckets the one that takes new files is named.
+        use aruna_core::structs::storage::overflow::BucketOverflow;
+        let mapped = |at: u64, folder: &str| BackendImport {
+            import_id: Ulid::from_parts(at, 1),
+            write_backend_id: None,
+            write_prefix: None,
+            ..link("genes", folder, "")
+        };
+        let links = [mapped(3, "genes/"), mapped(4, "genes-2/")];
+        for open in &links {
+            let overflow = BucketOverflow {
+                limits: None,
+                open: open.import_id,
+                failure: None,
+            };
+            let inputs = GroupRoutingInputs {
+                backend_ids: [BACKEND].into(),
+                imports: links.to_vec(),
+                overflows: [("genes".to_string(), overflow)].into(),
+                ..GroupRoutingInputs::default()
+            };
+            let catalog = BackendCatalog::new("default").with_backend("default", None);
+            let snapshot =
+                RoutingSnapshot::new(Ulid::from_parts(1, 1), catalog).with_group_inputs(inputs);
+            let found = destination(&snapshot, "genes", false);
+            assert_eq!(found.import_id, Some(open.import_id));
+            assert_eq!(found.folder.as_deref(), Some(open.write_folder()));
+        }
     }
 
     #[test]

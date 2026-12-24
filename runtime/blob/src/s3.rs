@@ -617,14 +617,25 @@ pub fn multipart_etag(etags: &[(u16, String)]) -> Option<String> {
 }
 
 /// Finds `bucket` on a tenant S3 storage or creates it in the storage's region; `true` when
-/// Aruna created it.
+/// Aruna created it. A storage that never answers fails after `limit`, since a schedule waits.
+/// A name the storage refuses, as one of another account, answers `MakeBucketError`.
 pub async fn ensure_bucket(
     config: &HashMap<String, String>,
     bucket: &str,
     guard: &EgressGuard,
+    limit: Duration,
 ) -> Result<bool, BlobError> {
     let client = config_client(config, Transport::Screened(guard))?;
-    if head_bucket(&client, bucket).await? {
+    let ensured = timeout(limit, find_or_create(&client, config, bucket)).await;
+    ensured.map_err(|_| unanswered())?
+}
+
+async fn find_or_create(
+    client: &Client,
+    config: &HashMap<String, String>,
+    bucket: &str,
+) -> Result<bool, BlobError> {
+    if head_bucket(client, bucket).await? {
         return Ok(false);
     }
     let region = s3_region(config, environment_variable).unwrap_or_default();
@@ -640,7 +651,7 @@ pub async fn ensure_bucket(
         Ok(_) => Ok(true),
         Err(error) => match error.as_service_error() {
             Some(service) if service.is_bucket_already_owned_by_you() => Ok(false),
-            Some(service) if service.is_bucket_already_exists() => Err(BlobError::WriteError(
+            Some(service) if service.is_bucket_already_exists() => Err(BlobError::MakeBucketError(
                 format!("The bucket name `{bucket}` is taken by another account."),
             )),
             _ => Err(bucket_error(bucket, "create", &error)),
@@ -648,23 +659,71 @@ pub async fn ensure_bucket(
     }
 }
 
-/// Whether `bucket` exists; nothing is created.
+/// What a found bucket holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BucketContent {
+    Nothing,
+    /// Only the test object of this storage, which an earlier check could not delete.
+    TestObject,
+    Files,
+}
+
+/// What `bucket` holds, also outside the root of the storage; `own` is the whole key of the
+/// storage's test object. It fails after `limit` and refuses like [`ensure_bucket`].
+pub async fn bucket_content(
+    config: &HashMap<String, String>,
+    (bucket, own): (&str, &str),
+    guard: &EgressGuard,
+    limit: Duration,
+) -> Result<BucketContent, BlobError> {
+    let client = config_client(config, Transport::Screened(guard))?;
+    let list = client.list_objects_v2().bucket(bucket).max_keys(2);
+    let listed = timeout(limit, list.send().boxed()).await;
+    let listed = listed.map_err(|_| unanswered())?;
+    let page = listed.map_err(|error| bucket_error(bucket, "list", &error))?;
+    // A page cut short may hide files behind the keys it shows.
+    if page.is_truncated() == Some(true) {
+        return Ok(BucketContent::Files);
+    }
+    let mut keys = page.contents().iter().map(|object| object.key());
+    Ok(match (keys.next(), keys.next()) {
+        (None, _) => BucketContent::Nothing,
+        (Some(key), None) if key == Some(own) => BucketContent::TestObject,
+        _ => BucketContent::Files,
+    })
+}
+
+fn unanswered() -> BlobError {
+    BlobError::WriteError("The storage did not answer in time.".to_string())
+}
+
+/// Whether `bucket` exists; nothing is created. It fails after `limit` like [`ensure_bucket`].
 pub async fn bucket_exists(
     config: &HashMap<String, String>,
     bucket: &str,
     guard: &EgressGuard,
+    limit: Duration,
 ) -> Result<bool, BlobError> {
-    head_bucket(&config_client(config, Transport::Screened(guard))?, bucket).await
+    let client = config_client(config, Transport::Screened(guard))?;
+    let found = timeout(limit, head_bucket(&client, bucket)).await;
+    found.map_err(|_| unanswered())?
 }
 
 /// Deletes `bucket` only while it holds no object; answers whether it is gone. A missing
-/// bucket counts as deleted, since an earlier attempt may have deleted it already.
+/// bucket counts as deleted, since an earlier attempt may have deleted it already. It fails
+/// after `limit` like [`ensure_bucket`].
 pub async fn delete_empty(
     config: &HashMap<String, String>,
     bucket: &str,
     guard: &EgressGuard,
+    limit: Duration,
 ) -> Result<bool, BlobError> {
     let client = config_client(config, Transport::Screened(guard))?;
+    let deleted = timeout(limit, drop_empty(&client, bucket)).await;
+    deleted.map_err(|_| unanswered())?
+}
+
+async fn drop_empty(client: &Client, bucket: &str) -> Result<bool, BlobError> {
     let listed = client.list_objects_v2().bucket(bucket).max_keys(1);
     let listed = listed.send().boxed().await;
     match listed {
@@ -820,7 +879,10 @@ where
         }
         None => "The storage could not be reached. Check the endpoint.".to_string(),
     };
-    BlobError::WriteError(message)
+    match status(error) {
+        Some(403 | 301) => BlobError::MakeBucketError(message),
+        _ => BlobError::WriteError(message),
+    }
 }
 
 fn write_error<E: ProvideErrorMetadata>(call: &str, error: SdkError<E>) -> BlobError {
@@ -912,6 +974,12 @@ mod tests {
 
     /// Answers every request with `status`, an S3 error `code` and a message reflecting a signature.
     async fn answering(status: &'static str, code: &'static str) -> String {
+        let text = "<Message>X-Amz-Signature=leaked</Message>";
+        serving(status, format!("<Error><Code>{code}</Code>{text}</Error>")).await
+    }
+
+    /// Answers every request with `status` and `body`.
+    async fn serving(status: &'static str, body: String) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -919,9 +987,6 @@ mod tests {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut buffer = vec![0u8; 8192];
                 let _ = stream.read(&mut buffer).await;
-                let body = format!(
-                    "<Error><Code>{code}</Code><Message>X-Amz-Signature=leaked</Message></Error>"
-                );
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -933,23 +998,98 @@ mod tests {
         format!("http://{addr}")
     }
 
+    fn endpoint_config(endpoint: String) -> HashMap<String, String> {
+        HashMap::from([
+            ("endpoint".to_string(), endpoint),
+            ("region".to_string(), "us-east-1".to_string()),
+            ("access_key_id".to_string(), "key".to_string()),
+            ("secret_access_key".to_string(), "secret".to_string()),
+        ])
+    }
+
     #[tokio::test]
     async fn missing_bucket_deleted() {
         let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
-        let config = |endpoint: String| {
-            HashMap::from([
-                ("endpoint".to_string(), endpoint),
-                ("region".to_string(), "us-east-1".to_string()),
-                ("access_key_id".to_string(), "key".to_string()),
-                ("secret_access_key".to_string(), "secret".to_string()),
-            ])
-        };
         // An earlier attempt deleted the bucket, so the cleanup is done.
-        let gone = config(answering("404 Not Found", "NoSuchBucket").await);
-        assert_eq!(delete_empty(&gone, "team-a-x", &guard).await, Ok(true));
+        let gone = endpoint_config(answering("404 Not Found", "NoSuchBucket").await);
+        let deleted = delete_empty(&gone, "team-a-x", &guard, TIMEOUT).await;
+        assert_eq!(deleted, Ok(true));
         // Any other refusal stays an error, so the cleanup is tried again.
-        let denied = config(answering("403 Forbidden", "AccessDenied").await);
-        assert!(delete_empty(&denied, "team-a-x", &guard).await.is_err());
+        let denied = endpoint_config(answering("403 Forbidden", "AccessDenied").await);
+        let refused = delete_empty(&denied, "team-a-x", &guard, TIMEOUT).await;
+        assert!(refused.is_err());
+    }
+
+    #[tokio::test]
+    async fn refused_names_differ() {
+        // A refused name is told apart from a storage in trouble, so another name can be tried.
+        let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
+        for (status, code, refused) in [
+            ("403 Forbidden", "AccessDenied", true),
+            ("301 Moved Permanently", "PermanentRedirect", true),
+            ("400 Bad Request", "InvalidRequest", false),
+        ] {
+            let config = endpoint_config(answering(status, code).await);
+            let ensured = ensure_bucket(&config, "lab-2", &guard, TIMEOUT).await;
+            let named = matches!(ensured, Err(BlobError::MakeBucketError(_)));
+            assert_eq!(named, refused, "{status}: {ensured:?}");
+            assert!(ensured.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn tells_bucket_content() {
+        let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
+        let own = "aruna/_aruna_backend_probe/01J";
+        let listing = |keys: &[&str]| {
+            let file = |key: &&str| format!("<Contents><Key>{key}</Key><Size>1</Size></Contents>");
+            let files: String = keys.iter().map(file).collect();
+            format!("<ListBucketResult>{files}</ListBucketResult>")
+        };
+        for (keys, content) in [
+            (&[][..], BucketContent::Nothing),
+            (&[own][..], BucketContent::TestObject),
+            // Files count wherever they lie, also ones named like a test object.
+            (&["backups/data"][..], BucketContent::Files),
+            (
+                &["aruna/_aruna_backend_probe.json"][..],
+                BucketContent::Files,
+            ),
+            (&[own, "z"][..], BucketContent::Files),
+        ] {
+            let config = endpoint_config(serving("200 OK", listing(keys)).await);
+            let found = bucket_content(&config, ("lab-2", own), &guard, TIMEOUT).await;
+            assert_eq!(found, Ok(content), "{keys:?}");
+        }
+        for keys in [&[][..], &[own][..]] {
+            let cut = "<IsTruncated>true</IsTruncated></ListBucketResult>";
+            let body = listing(keys).replace("</ListBucketResult>", cut);
+            let config = endpoint_config(serving("200 OK", body).await);
+            let found = bucket_content(&config, ("lab-2", own), &guard, TIMEOUT).await;
+            assert_eq!(found, Ok(BucketContent::Files), "{keys:?}");
+        }
+        // Without a listing nobody knows: a refusal names a foreign bucket, trouble is tried again.
+        let denied = endpoint_config(answering("403 Forbidden", "AccessDenied").await);
+        let found = bucket_content(&denied, ("lab-2", own), &guard, TIMEOUT).await;
+        assert!(matches!(found, Err(BlobError::MakeBucketError(_))));
+        let broken = endpoint_config(serving("200 OK", "no listing".to_string()).await);
+        let found = bucket_content(&broken, ("lab-2", own), &guard, TIMEOUT).await;
+        assert!(matches!(found, Err(BlobError::WriteError(_))));
+    }
+
+    #[tokio::test]
+    async fn silent_storage_ends() {
+        // The storage accepts the connection and never answers.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = endpoint_config(format!("http://{}", listener.local_addr().unwrap()));
+        let guard = EgressGuard::new(aruna_core::egress::EgressPolicy::loopback()).unwrap();
+        let limit = Duration::from_millis(50);
+        let ensured = capped(ensure_bucket(&config, "lab-2", &guard, limit)).await;
+        assert_eq!(ensured, Err(unanswered()));
+        let found = capped(bucket_exists(&config, "lab-2", &guard, limit)).await;
+        assert_eq!(found, Err(unanswered()));
+        let deleted = capped(delete_empty(&config, "lab-2", &guard, limit)).await;
+        assert_eq!(deleted, Err(unanswered()));
     }
 
     #[tokio::test]

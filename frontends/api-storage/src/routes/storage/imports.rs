@@ -487,7 +487,8 @@ pub async fn get_import(
   replicated copies and ends the link when it is deleted. A switch to `{dir}{name}` is refused
   with 409 while the bucket is compressed or encrypted.
 - A 1:1 link keeps `{dir}{name}` (409) while its storage has no shared bucket, since a
-  compressed or encrypted bucket would then have nowhere to write.
+  compressed or encrypted bucket would then have nowhere to write. It also keeps it (409) while
+  its bucket has provider bucket limits or several provider buckets.
 - A `<folder>/{name}` discovery rule needs a pattern with `{dir}` (400)."#,
     params(
         ("group_id" = String, Path, description = "Group that owns the rule, as a 26-character ULID"),
@@ -520,7 +521,7 @@ pub async fn get_import(
         (status = 400, description = "Malformed body, invalid ids, schedule or pattern", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path", body = ErrorResponse),
         (status = 404, description = "No such rule in this group on this node", body = ErrorResponse),
-        (status = 409, description = "The group is being deleted, a run or move has not finished, or a compressed or encrypted bucket would become a 1:1 link", body = ErrorResponse)
+        (status = 409, description = "The group is being deleted, a run or move has not finished, a compressed or encrypted bucket would become a 1:1 link, or a bucket with provider bucket limits would lose its 1:1 link", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -561,6 +562,7 @@ pub async fn update_import(
   removal is refused with 409. Deleting the bucket ends a 1:1 link; empty the bucket for others.
 - A 1:1 link whose storage has no shared bucket is the bucket's only storage, so its removal is
   refused with 409 while the bucket exists.
+- One of several provider buckets of a bucket is never removed alone (409); delete the bucket.
 - A running import stops before its next page.
 - The bucket routing rule the import added stays, so later writes keep going to the backend.
 - Objects added to the backend afterwards are no longer imported."#,
@@ -573,7 +575,7 @@ pub async fn update_import(
         (status = 400, description = "The group id or the rule id is not a ULID", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path", body = ErrorResponse),
         (status = 404, description = "No such rule in this group on this node", body = ErrorResponse),
-        (status = 409, description = "The bucket still holds files or has no other storage, or the group is being deleted", body = ErrorResponse)
+        (status = 409, description = "The bucket still holds files, has no other storage or has several provider buckets, or the group is being deleted", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -694,6 +696,8 @@ key the caller may read are counted and listed.
   listed, and a rename leaves it in place.
 - A filter limits the plan and the pages alike.
 - Changing the pattern renames nothing; only `POST` on this path does.
+- Files in a provider bucket that no longer takes new files, as its bucket has a later one, count
+  as `unchanged_files`; a rename leaves them in place.
 
 **Limits**
 - Pages hold 1 to 1000 files, in path order; `next` resumes after the last listed file. The

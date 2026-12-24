@@ -5,13 +5,14 @@
 use super::fenced::{Fenced, FencedWrite};
 use super::{PutObjectError, PutObjectOperation, PutObjectState, Turn};
 use crate::s3::object::head::{HeadMatch, match_head, match_location};
+use crate::s3::usage::LinkDelta;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::errors::{BlobError, ConversionError, StorageError};
 use aruna_core::events::{BlobEvent, Event};
 use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BACKEND_VERSION_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
-    FILE_PROOF_KEYSPACE, IMPORT_INTENT_KEYSPACE, IMPORTED_OBJECT_KEYSPACE,
+    FILE_PROOF_KEYSPACE, IMPORT_COUNT_KEYSPACE, IMPORT_INTENT_KEYSPACE, IMPORTED_OBJECT_KEYSPACE,
 };
 use aruna_core::rows::read_row;
 use aruna_core::structs::storage::backend_import::{
@@ -22,9 +23,13 @@ use aruna_core::structs::storage::blob::{
     BackendLocation, BlobHeadKey, BlobVersion, CurrentVersionPointer, ResolvedBackend,
 };
 use aruna_core::structs::storage::distribution::hint::mint_version;
+use aruna_core::structs::storage::overflow::{BucketOverflow, count_key};
 use aruna_core::structs::storage::proof::adopted_key;
 use aruna_core::structs::storage::routing::PlainTarget;
+use aruna_core::structs::storage::usage::BucketCounters;
+use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{Key, Value};
+use std::time::Duration;
 use tracing::warn;
 use ulid::Ulid;
 
@@ -32,11 +37,17 @@ use ulid::Ulid;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct PlainWrite {
     pub(super) target: PlainTarget,
+    /// The provider buckets that may hold the key, until their records pick the target.
+    places: Vec<PlainTarget>,
     resolved: ResolvedBackend,
     pub(super) version: Option<String>,
     pub(super) etag: Option<String>,
     /// The file at the path may be replaced: the rule recorded it for this key.
     owned: bool,
+    /// The size of the file the rule recorded at the path, for any key.
+    recorded: Option<u64>,
+    /// What the provider bucket for new files counted before this write, if it has limits.
+    counts: Option<BucketCounters>,
 }
 
 /// Rows an import commits with its version; the rule must still exist in that transaction.
@@ -51,42 +62,51 @@ pub(super) struct ImportRows {
 }
 
 impl PutObjectOperation {
-    /// A plain path only where routing sends the key to the rule's write backend, and only
-    /// for raw bytes; an encrypting bucket keeps Aruna's own layout.
-    pub(super) fn plain_target(&mut self, resolved: &ResolvedBackend) -> Option<PlainTarget> {
+    /// Plain paths only where routing sends the key to the rule's write backend, and only for
+    /// raw bytes; an encrypting bucket keeps Aruna's own layout. The place of a new key is first.
+    pub(super) fn plain_places(&mut self, resolved: &ResolvedBackend) -> Vec<PlainTarget> {
         let request = &self.config.request;
         let id = self
             .version_id
             .unwrap_or_else(|| mint_version(self.ids.mint(self.now_ms), self.set_hint));
-        let target = self
-            .config
-            .routing
-            .plain_target(&request.bucket, &request.key, id)
-            .filter(|target| target.backend == resolved.backend)?;
+        let routing = &self.config.routing;
+        let mut places = routing.plain_targets(&request.bucket, &request.key, id);
+        places.retain(|place| place.backend == resolved.backend);
+        let Some(first) = places.first() else {
+            return places;
+        };
         if self.seal_plan.is_some() {
             warn!(
-                import_id = %target.import_id,
+                import_id = %first.import_id,
                 bucket = %request.bucket,
                 "Encrypting bucket keeps Aruna's layout for an import folder"
             );
-            return None;
+            return Vec::new();
         }
         self.version_id = Some(id);
-        Some(target)
+        places
     }
 
     /// Nothing at a tenant path is ever deleted, so the write counts as adopted from here on.
     /// A same-name write first looks at the path; no lock is held.
-    pub(super) fn start_plain(&mut self, target: PlainTarget, resolved: ResolvedBackend) -> Turn {
+    pub(super) fn start_plain(
+        &mut self,
+        places: Vec<PlainTarget>,
+        resolved: ResolvedBackend,
+    ) -> Turn {
+        let target = places.first().cloned();
+        let target = target.ok_or(PutObjectError::InvalidOperationState)?;
         self.adopted = true;
-        let owner = owner_call(&target);
         self.plain = Some(PlainWrite {
             // Only a record proves a mapped path the key's own.
-            owned: owner.is_none() && !target.mapped,
+            owned: !target.listed && !target.mapped,
             target,
+            places,
             resolved,
             version: None,
             etag: None,
+            recorded: None,
+            counts: None,
         });
         if self.create_only || self.if_match.is_some() {
             let request = &self.config.request;
@@ -143,24 +163,33 @@ impl PutObjectOperation {
         self.continue_plain()
     }
 
+    /// The records of the paths decide first which provider bucket takes the write and whether
+    /// the file there may be replaced.
     fn continue_plain(&mut self) -> Turn {
         let plain = self
             .plain
             .as_ref()
             .ok_or(PutObjectError::InvalidOperationState)?;
-        let (same_name, path) = (plain.target.same_name, plain.target.path.clone());
+        // A path no other write takes needs its record only to pick or to count.
+        let target = &plain.target;
+        let reads = target.same_name || target.limits.is_some() || plain.places.len() > 1;
+        match places_call(&plain.places).filter(|_| reads) {
+            Some(read) => self.call(PutObjectState::ReadPlainOwner, read),
+            None => self.approach_path(),
+        }
+    }
+
+    fn approach_path(&mut self) -> Turn {
+        let plain = self
+            .plain
+            .as_ref()
+            .ok_or(PutObjectError::InvalidOperationState)?;
+        let path = plain.target.path.clone();
         let folder_create = self.create_only && path.ends_with('/');
-        let owner = owner_call(&plain.target);
-        if !same_name && !folder_create {
+        if !plain.target.same_name && !folder_create {
             return self.write_plain(path, false);
         }
-        if folder_create {
-            return self.stat_plain();
-        }
-        match owner {
-            Some(read) => self.call(PutObjectState::ReadPlainOwner, read),
-            None => self.stat_plain(),
-        }
+        self.stat_plain()
     }
 
     fn stat_plain(&mut self) -> Turn {
@@ -173,12 +202,16 @@ impl PutObjectOperation {
         self.effect(PutObjectState::StatPlain, Effect::blob(stat))
     }
 
-    pub(super) fn plain_owner(&mut self, value: Option<Value>) -> Turn {
-        let owned = path_owned(value.as_deref(), &self.config.request.key);
-        let owned = owned.map_err(PutObjectError::BlobWriteFailed)?;
+    pub(super) fn plain_owner(&mut self, values: Vec<Option<Value>>) -> Turn {
         let plain = self.plain.as_mut();
-        plain.ok_or(PutObjectError::InvalidOperationState)?.owned = owned;
-        self.stat_plain()
+        let plain = plain.ok_or(PutObjectError::InvalidOperationState)?;
+        let places = std::mem::take(&mut plain.places);
+        let placed = pick_place(&places, &values, &self.config.request.key);
+        let placed = placed.map_err(PutObjectError::BlobWriteFailed)?;
+        let placed = placed.ok_or(PutObjectError::InvalidOperationState)?;
+        (plain.owned, plain.recorded) = (placed.owned, placed.recorded);
+        (plain.target, plain.counts) = (placed.target, placed.counts);
+        self.approach_path()
     }
 
     pub(super) fn plain_stat(&mut self, event: Event) -> Turn {
@@ -461,6 +494,23 @@ impl PutObjectOperation {
         guards
     }
 
+    /// What this write adds to a provider bucket with limits, also when its file is released
+    /// again right after. An import run counts its files at its end.
+    pub(super) fn link_delta(&self) -> Option<LinkDelta> {
+        let (written, plain) = (self.get_written_location()?, self.plain.as_ref()?);
+        let in_place = written.backend_path == plain.target.path;
+        added_file(&plain.target, plain.recorded.filter(|_| in_place), written)
+    }
+
+    /// The call after the commit that has the next provider bucket opened.
+    pub(super) fn opening_call(&self) -> Option<IoCall> {
+        let overflow = (self.config.routing.overflows).get(&self.config.request.bucket);
+        let counts = self.plain.as_ref().and_then(|plain| plain.counts);
+        // A version an import registered first was counted there.
+        let added = self.link_delta().filter(|_| self.usage_update.is_some());
+        opening_wake(overflow, (counts, added), self.now_ms)
+    }
+
     /// The rule whose existence the version transaction must read before its rows.
     fn rule_fence(&self) -> Option<Key> {
         let import_id = match (&self.import_rows, &self.plain) {
@@ -619,6 +669,105 @@ pub fn path_owned(value: Option<&[u8]>, key: &str) -> Result<bool, BlobError> {
     };
     let row = ImportedObject::from_bytes(value)?;
     Ok(row.key.as_deref() == Some(key))
+}
+
+/// Reads what each place records at its path, where the rules record their files, and the
+/// counts of the first place if it has limits.
+pub fn places_call(places: &[PlainTarget]) -> Option<IoCall> {
+    let first = places.first().filter(|first| first.listed)?;
+    let records = places.iter().map(|place| {
+        let key = object_key(place.import_id, &place.path);
+        (IMPORTED_OBJECT_KEYSPACE, key)
+    });
+    let counts = (first.limits).map(|_| (IMPORT_COUNT_KEYSPACE, count_key(first.import_id)));
+    Some(IoCall::Read(records.chain(counts).collect()))
+}
+
+/// Where a write goes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placed {
+    pub target: PlainTarget,
+    /// The rule recorded the file at the path for this key, so it may be replaced.
+    pub owned: bool,
+    /// The size of the file the rule recorded at the path, for any key.
+    pub recorded: Option<u64>,
+    /// What the provider bucket for new files counted before this write, if it has limits.
+    pub counts: Option<BucketCounters>,
+}
+
+/// Picks the place whose record names `key`, else the first one, which takes new files; `None`
+/// when `values` do not answer [`places_call`].
+pub fn pick_place(
+    places: &[PlainTarget],
+    values: &[Option<Value>],
+    key: &str,
+) -> Result<Option<Placed>, BlobError> {
+    let limited = places.first().is_some_and(|first| first.limits.is_some());
+    let Some((records, counts)) = values.split_at_checked(places.len()) else {
+        return Ok(None);
+    };
+    if counts.len() != usize::from(limited) {
+        return Ok(None);
+    }
+    let mut picked = None;
+    for (place, record) in places.iter().zip(records) {
+        let record = record.as_deref().map(ImportedObject::from_bytes);
+        let record = record.transpose()?;
+        let named = record.as_ref().map(|record| record.key.as_deref());
+        // An older record without a key keeps the key of its path, unless rules map it.
+        let holds = named.is_some_and(|named| named.map_or(!place.mapped, |named| named == key));
+        if holds || picked.is_none() {
+            picked = Some((place, record));
+        }
+        if holds {
+            break;
+        }
+    }
+    // A provider bucket that counted nothing yet has no row.
+    let counts = match counts.first() {
+        Some(Some(row)) => Some(BucketCounters::from_bytes(row)?),
+        Some(None) => Some(BucketCounters::default()),
+        None => None,
+    };
+    Ok(picked.map(|(target, record)| Placed {
+        target: target.clone(),
+        owned: (record.as_ref()).is_some_and(|record| record.key.as_deref() == Some(key)),
+        recorded: record.as_ref().map(|record| record.size),
+        counts,
+    }))
+}
+
+/// What the file `written` adds to a provider bucket with limits; one that replaces a counted
+/// file of `replaced` bytes at its path adds only the difference.
+pub fn added_file(
+    target: &PlainTarget,
+    replaced: Option<u64>,
+    written: &BackendLocation,
+) -> Option<LinkDelta> {
+    let counted = target.listed && target.limits.is_some();
+    counted.then(|| LinkDelta {
+        import_id: target.import_id,
+        objects: i128::from(replaced.is_none()),
+        bytes: i128::from(written.blob_size) - i128::from(replaced.unwrap_or_default()),
+    })
+}
+
+/// Wakes the schedule that opens the next provider bucket, when `added` brings `counts` to a
+/// limit of the one that takes new files.
+pub fn opening_wake(
+    overflow: Option<&BucketOverflow>,
+    (counts, added): (Option<BucketCounters>, Option<LinkDelta>),
+    now_ms: u64,
+) -> Option<IoCall> {
+    let (overflow, mut counts, added) = (overflow?, counts?, added?);
+    counts.apply(&added.delta()).ok()?;
+    let full = added.import_id == overflow.open && overflow.wakes(&counts, now_ms);
+    full.then(|| {
+        IoCall::task(TaskEffect::ShortenTimer {
+            key: TaskKey::RunBackendImports,
+            after: Duration::ZERO,
+        })
+    })
 }
 
 /// What a plain write commits with its version.

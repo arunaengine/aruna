@@ -25,6 +25,7 @@ use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
 use aruna_core::structs::storage::multipart::{BackendUpload, MultipartUpload};
 use aruna_core::structs::storage::multipart::{MultipartChecksumHint, MultipartChecksumType};
+use aruna_core::structs::storage::overflow::{BucketLimits, BucketOverflow};
 use aruna_core::structs::storage::routing::{
     BackendCatalog, GroupRoutingInputs, RoutingError, RoutingSnapshot, RoutingTarget,
     StorageRoutingRule,
@@ -712,6 +713,55 @@ fn opens_plain_path() {
         };
         assert_eq!(plain.path, expected);
         assert_eq!(plain.if_not_exists, if_not_exists);
+    }
+}
+
+#[test]
+fn picks_provider_bucket() {
+    // The upload opens in the provider bucket that holds the key, a new key in the open one.
+    use aruna_core::keyspaces::{IMPORT_COUNT_KEYSPACE, IMPORTED_OBJECT_KEYSPACE};
+    use aruna_core::structs::storage::backend_import::{ImportedObject, PLAIN_PATTERN};
+    for (held, path) in [(true, "lab/archive/one"), (false, "lab-2/archive/one")] {
+        let (operation, _) = plain_create(PLAIN_PATTERN);
+        let mut input = operation.input;
+        let mut link = input.routing.imports.remove(0);
+        link.key_prefix = String::new();
+        for (id, folder) in [(4, "lab/"), (6, "lab-2/")] {
+            link.import_id = Ulid::from_bytes([id; 16]);
+            link.backend_prefix = folder.to_string();
+            input.routing.imports.push(link.clone());
+        }
+        let overflow = BucketOverflow {
+            limits: Some(BucketLimits {
+                max_objects: Some(10),
+                max_bytes: None,
+            }),
+            open: link.import_id,
+            failure: None,
+        };
+        let overflows = &mut input.routing.overflows;
+        overflows.insert("bucket".to_string(), overflow);
+        let mut operation = CreateMultipartOperation::new(input);
+        operation.first().unwrap();
+        operation.next(ungoverned_bucket()).unwrap();
+        let mut turn = operation.next(fence_clear());
+        let effects = outside(&mut turn);
+        let [Effect::Storage(StorageEffect::BatchRead { reads, .. })] = effects.as_slice() else {
+            panic!("expected the records of the paths, got {effects:?}")
+        };
+        let spaces: Vec<_> = reads.iter().map(|(space, _)| *space).collect();
+        let records = IMPORTED_OBJECT_KEYSPACE;
+        assert_eq!(spaces, [records, records, IMPORT_COUNT_KEYSPACE]);
+        let id = Ulid::from_parts(8, 8);
+        let row = ImportedObject::written(id, "archive/one".to_string(), 1, None);
+        let row = held.then(|| row.to_bytes().unwrap());
+        operation.next(values(vec![None, row, None])).unwrap();
+        let stat = BlobEvent::PlainStat {
+            exists: held,
+            version: held.then(|| "v1".to_string()),
+        };
+        let plain = opened_plain(&operation.next(event(Event::blob(stat))));
+        assert_eq!((plain.path.as_str(), plain.if_not_exists), (path, !held));
     }
 }
 

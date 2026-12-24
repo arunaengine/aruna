@@ -13,12 +13,13 @@ use aruna_core::keyspaces::{
     ABE_DUE_KEYSPACE, ABE_REISSUE_KEYSPACE, ABE_REKEY_KEYSPACE, AUTH_KEYSPACE,
     BACKEND_IMPORT_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
     BUCKET_CREATION_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, BUCKET_HOLDER_KEYSPACE,
-    BUCKET_KEY_KEYSPACE, COUNT_QUEUE_KEYSPACE, COVERAGE_COUNT_KEYSPACE, GROUP_ENCRYPTED_KEYSPACE,
-    IMPORT_DISCOVERY_KEYSPACE, IMPORT_REMOVAL_KEYSPACE, KEY_COPY_KEYSPACE, LINKED_JOB_KEYSPACE,
-    MIGRATION_AHEAD_KEYSPACE, NODE_VAULT_KEYSPACE, RELATIONSHIP_IN_KEYSPACE,
-    RELATIONSHIP_OUT_KEYSPACE, RENAME_MOVE_KEYSPACE, RENAME_TOTAL_KEYSPACE, S3_BUCKET_KEYSPACE,
-    STORAGE_BACKEND_KEYSPACE, TABLE_BUCKET_KEYSPACE, TABLE_GROUP_KEYSPACE, TABLE_MARKER_KEYSPACE,
-    TABLE_RETIREMENT_KEYSPACE, UPLOAD_INVENTORY_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
+    BUCKET_KEY_KEYSPACE, BUCKET_OVERFLOW_KEYSPACE, COUNT_QUEUE_KEYSPACE, COVERAGE_COUNT_KEYSPACE,
+    GROUP_ENCRYPTED_KEYSPACE, IMPORT_COUNT_KEYSPACE, IMPORT_DISCOVERY_KEYSPACE,
+    IMPORT_REMOVAL_KEYSPACE, KEY_COPY_KEYSPACE, LINKED_JOB_KEYSPACE, MIGRATION_AHEAD_KEYSPACE,
+    NODE_VAULT_KEYSPACE, RELATIONSHIP_IN_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE, RENAME_MOVE_KEYSPACE,
+    RENAME_TOTAL_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_BACKEND_KEYSPACE, TABLE_BUCKET_KEYSPACE,
+    TABLE_GROUP_KEYSPACE, TABLE_MARKER_KEYSPACE, TABLE_RETIREMENT_KEYSPACE,
+    UPLOAD_INVENTORY_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
 };
 use aruna_core::node::vault::{VaultEntry, VaultPurpose};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -37,6 +38,7 @@ use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::encryption::{BucketEncryption, BucketKeyRecord};
 use aruna_core::structs::storage::group_backend::{BUCKET_DELETING, BUCKET_STATE, GroupStorage};
 use aruna_core::structs::storage::multipart::MultipartUpload;
+use aruna_core::structs::storage::overflow::{count_key, overflow_key};
 use aruna_core::structs::storage::table_bucket::{bucket_prefix, group_key};
 use aruna_core::structs::storage::usage::{UsageDelta, usage_bucket_key};
 use aruna_core::structs::sync_relationship::{
@@ -457,6 +459,7 @@ impl DeleteBucketOperation {
     /// Drops the links with a removal mark for their rows. A provider bucket that Aruna created
     /// on a `delete_empty` storage turns `deleting`, and its mark deletes it once it is empty.
     fn storages_read(&mut self, values: Vec<Option<Value>>) -> Turn {
+        let group_id = self.group_id.ok_or(DeleteBucketError::DeleteBucketFailed)?;
         let mut writes: Vec<(&'static str, Key, Value)> = Vec::new();
         let mut providers = Vec::new();
         for value in values.into_iter().flatten() {
@@ -502,7 +505,12 @@ impl DeleteBucketOperation {
             self.key_deletes.push((BACKEND_IMPORT_KEYSPACE, rule.key()));
             self.key_deletes
                 .push((IMPORT_DISCOVERY_KEYSPACE, rule.key()));
+            let count = count_key(rule.import_id);
+            self.key_deletes.push((IMPORT_COUNT_KEYSPACE, count));
         }
+        // A bucket created again under this name starts without limits.
+        let limits = overflow_key(group_id, &self.bucket);
+        self.key_deletes.push((BUCKET_OVERFLOW_KEYSPACE, limits));
         self.call(DeleteBucketState::WriteLinks, IoCall::Write(writes))
     }
 

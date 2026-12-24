@@ -780,8 +780,9 @@ fn kept_file(
     // Among files all named by ids, the one the current pattern names stays.
     let current = |(file, readers): &File| {
         readers.iter().any(|(id, _)| {
-            let target = routing.and_then(|routing| routing.plain_target(bucket, key, *id));
-            target.is_some_and(|target| target.path == file.backend_path)
+            let places = routing.map(|routing| routing.plain_targets(bucket, key, *id));
+            let mut places = places.iter().flatten();
+            places.any(|place| place.path == file.backend_path)
         })
     };
     let read = files

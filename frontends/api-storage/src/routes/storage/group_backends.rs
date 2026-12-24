@@ -554,7 +554,8 @@ pub async fn get_group_backend(
   the stored policy. An empty or omitted `secret_config` keeps the stored credentials, so a
   name, region or path-style change needs no keys.
 - The entries Aruna manages in `public_config` stay, such as `default_bucket`,
-  `bucket_template` and the `bucket:` and `layout:` entries.
+  `bucket_template`, `bucket_max_objects`, `bucket_max_bytes` and the `bucket:` and `layout:`
+  entries.
 - The `disabled` flag is preserved, and a disabled backend still accepts the call, so a leaked
   credential can be rotated without opening the backend for writes first.
 - The new credentials are proved with the same sentinel probe as registration, and a failed probe

@@ -2411,9 +2411,10 @@ async fn plain_owns_copy() {
             listed: true,
             shared: Vec::new(),
             mapped: false,
+            limits: None,
         };
         op.version_id = Some(Ulid::generate());
-        let _ = op.start_plain(target, ResolvedBackend::new(backend.clone(), None));
+        let _ = op.start_plain(vec![target], ResolvedBackend::new(backend.clone(), None));
         (op.written_location, op.publishing) = (Some(written.clone()), true);
         // The lookup and the location row go through the storage, as in the commit.
         let Ok(Next::Call(IoCall::Read(reads))) = op.start_hash_lookup() else {
