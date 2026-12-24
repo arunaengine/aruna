@@ -70,6 +70,8 @@ pub struct RawViewOperation {
     with_status: bool,
     status: Option<MaterializationStatusRecord>,
     events: Option<RawEventsOperation>,
+    /// The newest event the view shows.
+    until: Option<Ulid>,
     step: ViewStep,
     log_empty: bool,
 }
@@ -84,6 +86,7 @@ impl RawViewOperation {
             with_status,
             status: None,
             events: None,
+            until: None,
             step: ViewStep::Document,
             log_empty: false,
         }
@@ -144,7 +147,8 @@ impl RawViewOperation {
             return self.done(state.revision);
         }
         let budget = RawLoadBudget::default();
-        let mut events = RawEventsOperation::new(self.document_id, None, None, self.txn_id, budget);
+        let mut events =
+            RawEventsOperation::new(self.document_id, None, self.until, self.txn_id, budget);
         let turn = events.first()?;
         self.events = Some(events);
         self.step = ViewStep::Events;
@@ -212,6 +216,14 @@ impl RawDisplayOperation {
         Self {
             view: RawViewOperation::new(document_id, None, true),
         }
+    }
+
+    /// Shows no event after the one `record` names, since its readers may not be those of a
+    /// later one.
+    pub fn of_record(record: &MetadataRegistryRecord) -> Self {
+        let mut display = Self::new(record.document_id);
+        display.view.until = Some(record.last_event_id);
+        display
     }
 
     /// Whether the replay found no event at all: this node holds no copy of the document.

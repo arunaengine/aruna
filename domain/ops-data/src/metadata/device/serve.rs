@@ -512,7 +512,8 @@ struct ReadGraphOperation {
     auth: Option<AuthContext>,
     record: Option<Document>,
     snapshot: Option<GraphReplicaSnapshot>,
-    scaffold: Option<String>,
+    /// The displayed text, its digest and its findings.
+    shown: Option<(String, Option<[u8; 32]>, u32)>,
 }
 
 /// What the pending call of reading a graph answers.
@@ -580,7 +581,7 @@ impl Operation for ReadGraphOperation {
                 MetadataEvent::GraphSnapshotResult { snapshot, .. } => {
                     self.snapshot = Some(*snapshot);
                     self.step = GraphStep::Raw;
-                    let raw = RawDisplayOperation::new(self.document_id);
+                    let raw = RawDisplayOperation::of_record(self.record()?);
                     Ok(Next::Call(IoCall::child(raw)))
                 }
                 other => {
@@ -610,10 +611,8 @@ impl Operation for ReadGraphOperation {
                 if current.last_event_id != self.record()?.last_event_id {
                     return Err(SyncRefusal::Unavailable);
                 }
-                let jsonld = self.scaffold.take().ok_or(IoError::Unfinished)?;
-                let digest =
-                    (craqle::canonicalize_jsonld(&jsonld).ok()).map(|canonical| canonical.digest);
-                self.finish(jsonld, digest, 0)
+                let (jsonld, digest, findings) = self.shown.take().ok_or(IoError::Unfinished)?;
+                self.finish(jsonld, digest, findings)
             }
         }
     }
@@ -631,7 +630,7 @@ impl ReadGraphOperation {
             auth: None,
             record: None,
             snapshot: None,
-            scaffold: None,
+            shown: None,
         }
     }
 
@@ -669,7 +668,8 @@ impl ReadGraphOperation {
         };
         let revision = raw.revision;
         let findings = revision.merged.map_or(0, |merged| merged.findings);
-        self.finish(revision.jsonld, revision.dataset_digest, findings)
+        self.shown = Some((revision.jsonld, revision.dataset_digest, findings));
+        self.live_call(GraphStep::Current)
     }
 
     /// Anything that may have moved between the snapshot and the render is refused, so the
@@ -685,7 +685,8 @@ impl ReadGraphOperation {
         if version != graph_version(&snapshot.clock) {
             return Err(SyncRefusal::Unavailable);
         }
-        self.scaffold = Some(jsonld);
+        let digest = (craqle::canonicalize_jsonld(&jsonld).ok()).map(|canonical| canonical.digest);
+        self.shown = Some((jsonld, digest, 0));
         self.live_call(GraphStep::Current)
     }
 }
@@ -850,7 +851,7 @@ impl DeviceBatchOperation {
     fn update(&mut self) -> BatchTurn {
         let (node_id, realm_id) = node_ids(self.ids)?;
         let record = self.record()?;
-        let (group_id, public) = (record.group_id, record.public);
+        let group_id = record.group_id;
         let user_id = self.auth.as_ref().ok_or(IoError::Unfinished)?.user_id;
         let placeholder = MetadataTransportMessage::Reject(String::new());
         let MetadataTransportMessage::ForwardApplyBatch {
@@ -870,7 +871,7 @@ impl DeviceBatchOperation {
             },
             group_id,
             document_id,
-            public,
+            public: None,
             mutation: UpdateDocumentMutation::ApplyBatch { batch, authored },
             expected_revision: None,
         });

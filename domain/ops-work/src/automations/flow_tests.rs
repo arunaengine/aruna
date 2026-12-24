@@ -26,6 +26,7 @@ use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::seed_bucket;
 use aruna_storage::storage::memory::MemoryStorage;
 use byteview::ByteView;
 use ulid::Ulid;
@@ -275,6 +276,17 @@ impl Env {
     }
 
     pub(super) async fn create_active(&self, spec: Spec) -> Automation {
+        // A save checks that this node holds the bucket of the results.
+        for stage in &spec.stages {
+            if let StageKind::Run {
+                output_bucket: Some(bucket),
+                ..
+            } = &stage.kind
+            {
+                let (group, owner) = (self.group, self.owner.user_id);
+                seed_bucket(&self.ctx, bucket, group, owner, Vec::new()).await;
+            }
+        }
         let created = drive(
             CreateAutomationOperation::new(
                 &self.owner,

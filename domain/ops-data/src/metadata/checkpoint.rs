@@ -70,7 +70,7 @@ impl CheckpointOperation {
             },
             group_id: self.record.group_id,
             document_id: self.record.document_id,
-            public: self.record.public,
+            public: None,
             mutation: UpdateDocumentMutation::Checkpoint,
             expected_revision: None,
         });

@@ -691,12 +691,7 @@ fn describe_action(graph: &mut Vec<Value>, record: &WorkflowRunRecord, action: &
     entity["identifier"] = json!(record.run_id.to_string());
     entity["agent"] = json!({ "@id": agent });
     entity["actionStatus"] = json!(status_iri(record.state));
-    if let Some(started) = time_text(record.created_at_ms) {
-        set_missing(entity, "startTime", json!(started));
-    }
-    if let Some(ended) = record.finished_at_ms.and_then(time_text) {
-        entity["endTime"] = json!(ended);
-    }
+    run_times(entity, record);
     if let Some(error) = &record.error {
         entity["error"] = json!(error);
     }
@@ -708,6 +703,24 @@ fn describe_action(graph: &mut Vec<Value>, record: &WorkflowRunRecord, action: &
     }
     for id in property_ids {
         push_ref(entity, "additionalProperty", &id);
+    }
+    let engines = (graph.iter_mut()).filter(|entity| has_type(entity, "OrganizeAction"));
+    for engine in engines.filter(|engine| engine["result"]["@id"] == action) {
+        run_times(engine, record);
+    }
+}
+
+/// Sets the recorded start and end of a run, which uwe dates at the moment it reads the run log.
+fn run_times(entity: &mut Value, record: &WorkflowRunRecord) {
+    let started = record.started_at_ms.unwrap_or(record.created_at_ms);
+    set_times(entity, Some(started), record.finished_at_ms);
+}
+
+fn set_times(entity: &mut Value, started: Option<u64>, ended: Option<u64>) {
+    for (field, time) in [("startTime", started), ("endTime", ended)] {
+        if let Some(time) = time.and_then(time_text) {
+            entity[field] = json!(time);
+        }
     }
 }
 
@@ -771,15 +784,13 @@ fn describe_task(graph: &mut Vec<Value>, record: &WorkflowRunRecord, task: &Work
         entity["name"] = json!(task.name);
         entity["description"] = json!(format!("step {}", task.step));
         entity["actionStatus"] = json!(status_iri(task.state));
-        if let Some(started) = task.started_at_ms.and_then(time_text) {
-            entity["startTime"] = json!(started);
-        }
-        if let Some(ended) = task.finished_at_ms.and_then(time_text) {
-            entity["endTime"] = json!(ended);
-        }
         if let Some(error) = &task.error {
             entity["error"] = json!(error);
         }
+    }
+    // A result from the cache ran nowhere, so the run log holds no times for it either.
+    if !known || task.cached {
+        set_times(entity, task.started_at_ms, task.finished_at_ms);
     }
     set_missing(entity, "instrument", json!({ "@id": instrument }));
     for id in objects {

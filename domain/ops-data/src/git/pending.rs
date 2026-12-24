@@ -360,7 +360,7 @@ impl ApplyMergeOperation {
             },
             group_id: document.group_id,
             document_id: document.document_id,
-            public: document.public,
+            public: None,
             mutation: UpdateDocumentMutation::ReplaceRoCrate { jsonld },
             expected_revision: None,
         })
