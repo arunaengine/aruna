@@ -577,7 +577,10 @@ impl ReplicateObjectOperation {
         Ok(Next::Done(ReplicationSuboperationResult::Skipped))
     }
 
-    fn reference_matches(&self, metadata: &SourceMetadata) -> Result<bool, ReplicateObjectError> {
+    fn reference_matches(
+        &self,
+        metadata: &SourceMetadata,
+    ) -> Result<ObservationMatch, ReplicateObjectError> {
         let Some(ReplicationVersion::Reference {
             cached_metadata, ..
         }) = self.replication_version.as_ref()
@@ -586,16 +589,15 @@ impl ReplicateObjectOperation {
         };
         let standalone = self.sync.is_none() && self.request.mode == ReplicationMode::OnDemand;
         match cached_metadata.compare(metadata) {
-            ObservationMatch::Same => Ok(true),
             // The write checks recorded digests even when a validator was omitted.
             ObservationMatch::Unknown if !cached_metadata.enforced_checksums().is_empty() => {
-                Ok(true)
+                Ok(ObservationMatch::Same)
             }
             ObservationMatch::Unknown if standalone => {
                 Err(ReplicationError::ReplicationFailed.into())
             }
             ObservationMatch::Changed if standalone => Err(ReplicateObjectError::SourceChanged),
-            ObservationMatch::Unknown | ObservationMatch::Changed => Ok(false),
+            found => Ok(found),
         }
     }
 
@@ -734,8 +736,11 @@ impl ReplicateObjectOperation {
         match event.into_staging() {
             Ok(StagingSourceEvent::HeadResult { metadata }) => {
                 match self.reference_matches(&metadata) {
-                    Ok(true) => {}
-                    Ok(false) => return self.skip_version(),
+                    Ok(ObservationMatch::Same) => {}
+                    Ok(ObservationMatch::Unknown) => {
+                        return Ok(Next::Done(ReplicationSuboperationResult::Unverified));
+                    }
+                    Ok(ObservationMatch::Changed) => return self.skip_version(),
                     Err(error) => return self.fail(error),
                 }
                 self.reference_metadata = Some(metadata);
@@ -904,8 +909,11 @@ impl ReplicateObjectOperation {
                 stream,
             }) => {
                 match self.reference_matches(&source_metadata) {
-                    Ok(true) => {}
-                    Ok(false) => return self.skip_version(),
+                    Ok(ObservationMatch::Same) => {}
+                    Ok(ObservationMatch::Unknown) => {
+                        return Ok(Next::Done(ReplicationSuboperationResult::Unverified));
+                    }
+                    Ok(ObservationMatch::Changed) => return self.skip_version(),
                     Err(error) => return self.fail(error),
                 }
                 let Some(ReplicationVersion::Reference { created_by, .. }) =

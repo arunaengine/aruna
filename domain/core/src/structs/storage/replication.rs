@@ -369,6 +369,8 @@ pub enum ReplicationSuboperationResult {
     ReplicatedBytes(u64),
     /// The source key is locked here; the item runs again after its next unlock.
     AwaitingKey(BucketKeyRef),
+    /// A linked file that was left out: its source gives nothing to compare it with.
+    Unverified,
 }
 
 /// Stable failure category of one replication item. Retry and terminal policy

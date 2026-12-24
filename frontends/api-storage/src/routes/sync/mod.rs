@@ -650,7 +650,10 @@ creator may read a relationship, so one created by somebody else is refused rath
 - `pending_jobs` and `oldest_lag_ms` come from this node's own replication queue: the jobs still
   queued for this relationship, and the age in milliseconds of the oldest of them.
 - `pending_jobs` reaching zero with no `last_error` is how a caller sees an accepted run finish; the
-  counters advance only as replication reports back, so they lag the objects already written."#,
+  counters advance only as replication reports back, so they lag the objects already written.
+- A linked file whose source gives no ETag, date or checksum to verify it with is not copied. A run
+  that left such files out still ends, and `last_error` then says how many, until the next run or
+  copied object succeeds."#,
     params(("id" = String, Path, description = "Relationship id as a 26-character ULID, as returned when the relationship was created")),
     responses(
         (

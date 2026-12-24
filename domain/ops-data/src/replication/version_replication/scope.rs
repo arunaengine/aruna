@@ -47,6 +47,8 @@ pub struct ReplicateScopeResult {
     pub replicated: u64,
     pub replicated_bytes: u64,
     pub skipped: u64,
+    /// Linked files that this run and the earlier ones of its job left out unverified.
+    pub unverified: u64,
     pub failed: u64,
     /// Human-readable reason of the last failed item, for the external boundary.
     pub last_error: Option<String>,
@@ -357,6 +359,7 @@ impl ReplicateScopeOperation {
         let saved = value.and_then(|value| postcard::from_bytes::<SavedPlace>(value.as_ref()).ok());
         if let Some(saved) = saved.filter(|saved| Some(saved.job_id) == job_id) {
             self.next_start_after = Some(saved.after.into());
+            self.result.unverified = saved.unverified;
         }
         self.state = ReplicateScopeState::IterateVersions;
         self.request_iteration_page()
@@ -370,6 +373,10 @@ impl ReplicateScopeOperation {
         match &result {
             Ok(ReplicationSuboperationResult::Replicated) => self.result.replicated += 1,
             Ok(ReplicationSuboperationResult::Skipped) => self.result.skipped += 1,
+            Ok(ReplicationSuboperationResult::Unverified) => {
+                self.result.skipped += 1;
+                self.result.unverified += 1;
+            }
             Ok(ReplicationSuboperationResult::AwaitingKey(key)) => {
                 if !self.result.awaiting.contains(key) {
                     self.result.awaiting.push(*key);
@@ -430,6 +437,7 @@ impl ReplicateScopeOperation {
                 replicated: 0,
                 replicated_bytes: 0,
                 skipped: 0,
+                unverified: 0,
                 failed: 0,
                 last_error: None,
                 failure: None,
@@ -846,6 +854,7 @@ impl ReplicateScopeOperation {
         let saved = SavedPlace {
             job_id: resume.job.job_id,
             after: after.to_vec(),
+            unverified: self.result.unverified,
         };
         let value = match postcard::to_allocvec(&saved) {
             Ok(value) => value,
@@ -916,4 +925,5 @@ impl ReplicateScopeOperation {
 pub(super) struct SavedPlace {
     pub(super) job_id: Ulid,
     pub(super) after: Vec<u8>,
+    pub(super) unverified: u64,
 }

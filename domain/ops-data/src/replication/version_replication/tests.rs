@@ -53,7 +53,9 @@ use aruna_core::keyspaces::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::replication_protocol::{VersionReplicationMessage, VersionReplicationRequest};
 use aruna_core::stream::BackendStream;
-use aruna_core::structs::execution::source_access::{ResolvedSourceAccess, SourceMetadata};
+use aruna_core::structs::execution::source_access::{
+    ObservationMatch, ResolvedSourceAccess, SourceMetadata,
+};
 use aruna_core::structs::execution::source_connector::SourceConnectorKind;
 use aruna_core::structs::execution::staging::{
     PortableSourceDescriptor, StagingStrategy, VersionSourceBinding,
@@ -502,6 +504,7 @@ fn saved_place(job_id: Ulid, after: u8) -> IoResult {
     let place = SavedPlace {
         job_id,
         after: vec![after],
+        unverified: 0,
     };
     row(Some(postcard::to_allocvec(&place).unwrap().into()))
 }
@@ -632,6 +635,7 @@ fn failed_versions_move() {
         let place = SavedPlace {
             job_id: resume.job.job_id,
             after: vec![3],
+            unverified: 0,
         };
         let place = postcard::to_allocvec(&place).unwrap().into();
         // The versions of a page run last to first, so the second one is `key-0`.
@@ -663,6 +667,22 @@ fn failed_versions_move() {
         assert!(result.resumes);
         assert_eq!(result.replicated, 1);
     }
+}
+
+#[test]
+fn unverified_count_continues() {
+    // A linked file that an earlier run of the job left out still counts when the last one ends.
+    let resume = scope_resume();
+    let (_, turn) = ended_window(&resume, Ok(ReplicationSuboperationResult::Unverified));
+    let Ok(Next::Call(IoCall::Write(rows))) = turn else {
+        panic!("the budget saves the place");
+    };
+    let mut op = resumed_scope(ReplicateScopeTarget::Bucket, &resume);
+    op.next(row(Some(rows[0].2.clone()))).unwrap();
+    let Ok(Next::Done(result)) = op.next(page(Vec::new(), None)) else {
+        panic!("the last page ends the run");
+    };
+    assert_eq!((result.skipped, result.unverified), (0, 1));
 }
 
 /// Runs one call as the runner does.
@@ -1969,7 +1989,8 @@ fn unknown_digest_matches() {
         advance_count: 0,
     };
     op.replication_version = Some(reference(cached.clone()));
-    assert_eq!(op.reference_matches(&cached), Ok(false));
+    let unknown = Ok(ObservationMatch::Unknown);
+    assert_eq!(op.reference_matches(&cached), unknown);
 
     cached.digests.insert(
         ChecksumAlgorithm::Sha256,
@@ -1980,7 +2001,7 @@ fn unknown_digest_matches() {
         },
     );
     op.replication_version = Some(reference(cached.clone()));
-    assert_eq!(op.reference_matches(&cached), Ok(true));
+    assert_eq!(op.reference_matches(&cached), Ok(ObservationMatch::Same));
 }
 
 #[test]

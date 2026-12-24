@@ -1440,6 +1440,12 @@ impl ProcessJobOperation {
                     (result.replicated, result.replicated_bytes),
                     self.now_ms,
                 );
+                if result.unverified > 0 {
+                    relationship.status.last_error = Some(format!(
+                        "linked files left out, their source gives nothing to verify them with: {}",
+                        result.unverified
+                    ));
+                }
             }
             return self.store(Some((result.replicated, None)), outcome);
         }
