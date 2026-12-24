@@ -234,7 +234,7 @@ impl RowPlan for CreateBatchPlan {
                     writes.extend(candidate.entries.iter().cloned());
                     // Staged as well, so an older change of this pass does not replace it.
                     if with_revision {
-                        rows.stage(Vec::new(), candidate.revision.iter().cloned().collect());
+                        rows.stage(Vec::new(), candidate.revision.to_vec());
                         writes.extend(candidate.revision.iter().cloned());
                     }
                     if let Some((_, queued)) = &mut queued {
