@@ -340,7 +340,8 @@ impl Comparison {
         let tellers: Vec<_> = tellers.map(|teller| teller.name.clone()).collect();
         (!tellers.is_empty()).then(|| {
             format!(
-                "nobody can announce it, as no holder of its shard has it by the settings of {}",
+                "nobody can announce it, as no holder of its shard has it by the settings of {}. A \
+                 current holder needs a copy of it while the old release still runs",
                 joined(&tellers)
             )
         })
@@ -944,10 +945,12 @@ mod tests {
 
         let expected = [
             "document away: missing on three, there on one; nobody can announce it, as no holder \
-             of its shard has it by the settings of one and two and three",
+             of its shard has it by the settings of one and two and three. A current holder \
+             needs a copy of it while the old release still runs",
             "document lost: missing on two, there on one and three",
             "document nobody: nobody can announce it, as no holder of its shard has it by the \
-             settings of one and two and three",
+             settings of one and two and three. A current holder needs a copy of it while the \
+             old release still runs",
             "document other: newest event: 5 one and three, 6 two",
         ];
         assert_eq!(found.differences, expected);
@@ -1028,7 +1031,7 @@ mod tests {
         comparison.nodes[1].line.holders.remove("c");
         let entries = [None, NodeFile::open(&files[1]).unwrap().next];
         let silent = comparison.silent_holders(&entries, &[0, 1], &shard(1));
-        assert!(silent.unwrap().ends_with("by the settings of two"));
+        assert!(silent.unwrap().contains("by the settings of two."));
     }
 
     #[test]
