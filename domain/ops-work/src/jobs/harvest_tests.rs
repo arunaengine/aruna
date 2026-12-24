@@ -213,7 +213,7 @@ fn page_advances_window() {
         operation.next(gate_open()),
         Ok(Next::Call(IoCall::Effect(_)))
     ));
-    let page = page_xml(&[("oai:1", "2026-01-02T00:00:00Z")], None);
+    let page = page_xml(&[("oai:1", "2020-01-02T00:00:00Z")], None);
     assert_eq!(
         operation.next(text(page)),
         Ok(Next::Call(operation.checkpoint()))
@@ -234,15 +234,37 @@ fn page_advances_window() {
 }
 
 #[test]
-fn future_datestamp_clamped() {
+fn future_datestamp_ignored() {
     let mut operation = listing(source());
     operation.next(gate_open()).unwrap();
-    let page = page_xml(&[("oai:1", "2099-01-01T00:00:00Z")], None);
-    operation.next(text(page)).unwrap();
+    let dated = [
+        ("oai:1", "2020-01-02T00:00:00Z"),
+        ("oai:2", "2099-01-01T00:00:00Z"),
+    ];
+    operation.next(text(page_xml(&dated, None))).unwrap();
+    operation.stamp(NOW_MS + 60_000);
     operation.next(gate_open()).unwrap();
-    let applied = child::<_, HarvestFailure>(Ok(RecordApplied::Minted));
-    let cursor = saved_cursor(operation.next(applied));
-    assert_eq!(cursor.last_datestamp_ms, NOW_MS);
+    let applied = || child::<_, HarvestFailure>(Ok(RecordApplied::Minted));
+    operation.next(applied()).unwrap();
+    operation.next(gate_open()).unwrap();
+    let cursor = saved_cursor(operation.next(applied()));
+    assert_eq!(
+        Some(cursor.last_datestamp_ms),
+        parse_datestamp_ms("2020-01-02T00:00:00Z")
+    );
+}
+
+#[test]
+fn future_cursor_dropped() {
+    // A position that an earlier run stored past the present starts the listing again.
+    let mut stuck = source();
+    stuck.cursor = Some(HarvestCursor {
+        last_datestamp_ms: NOW_MS + 1,
+        resumption_token: Some("T1".into()),
+    });
+    let operation = listing(stuck);
+    assert_eq!(operation.original_last, 0);
+    assert_eq!((&operation.from, &operation.token), (&None, &None));
 }
 
 #[test]
