@@ -1632,6 +1632,7 @@ fn distribution_rows() -> Vec<Sample> {
             &set_key,
             &[],
         ),
+        waiting_row(),
         sample(
             "parked distribution",
             DISTRIBUTION_PARKED_KEYSPACE,
@@ -2087,6 +2088,61 @@ fn actor() -> Actor {
         user_id: USER,
         realm_id: REALM,
     }
+}
+
+/// A change of a group that waits for the events its author knew.
+fn waiting_row() -> Sample {
+    use aruna_core::admin_documents::{
+        AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+        KnownClocks,
+    };
+    use aruna_core::document::{DocumentEvent, DocumentTarget};
+    use aruna_core::document_apply::waiting::{WaitingEvent, waiting_key};
+    use aruna_core::keyspaces::ADMIN_WAITING_KEYSPACE;
+    use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
+    let clock = |number| AdminDocumentClock::default().with_observed(node(), number);
+    let event = AdminDocumentEvent {
+        event_id: EVENT,
+        target: AdminDocumentTarget::Group { group_id: GROUP },
+        origin_node_id: node(),
+        origin_seq: 3,
+        observed: clock(2),
+        known_clocks: Some(KnownClocks {
+            nodes: clock(4),
+            rights: clock(5),
+            group: Some((GROUP, clock(6))),
+        }),
+        actor: actor(),
+        op: AdminDocumentOperation::GroupAssignmentAdded {
+            role_id: ROLE,
+            user_id: ALIAS,
+        },
+    };
+    let key = waiting_key(&event);
+    let waiting = WaitingEvent {
+        identity: SyncQuarantineIdentity {
+            topic: irokle::TopicId::from_bytes([0x64; 32]),
+            actor: irokle::ActorId::from_bytes([0x65; 32]),
+            actor_seq: 7,
+            position: 1,
+        },
+        event: DocumentEvent::AdminOperation {
+            target: DocumentTarget::GroupAuthorization { group_id: GROUP },
+            event: Box::new(event),
+            placement: PlacementRef {
+                strategy_id: STRATEGY,
+                shard: 9,
+            },
+            origin_signature: iroh::Signature::from_bytes(&[0x66; 64]),
+        },
+        since_ms: 1_790_008_000_000,
+    };
+    sample(
+        "waiting admin event",
+        ADMIN_WAITING_KEYSPACE,
+        &key,
+        &waiting.to_bytes().expect("waiting event encodes"),
+    )
 }
 
 /// The user acting through a portal session under one path restriction.

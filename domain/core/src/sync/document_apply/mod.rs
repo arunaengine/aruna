@@ -22,6 +22,7 @@ pub mod registry;
 #[cfg(test)]
 mod rights_tests;
 pub mod validate;
+pub mod waiting;
 
 use byteview::ByteView;
 use thiserror::Error;

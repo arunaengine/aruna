@@ -31,7 +31,7 @@ use crate::document::{
     DocumentReconcileResult, DocumentSyncRevision, DocumentTarget, order_counter_key,
     order_entry_key,
 };
-use crate::effects::{Effect, StorageEffect};
+use crate::effects::{Effect, IterStart, StorageEffect};
 use crate::events::{Event, StorageEvent};
 use crate::keyspaces::{
     APPLIED_OPS_KEYSPACE, APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE,
@@ -100,16 +100,24 @@ fn scan_answer(effect: Effect, stored: &Stored) -> IoResult {
     let Effect::Storage(StorageEffect::Iter {
         key_space,
         prefix,
+        start,
         limit,
         ..
     }) = effect
     else {
         panic!("a plan asked for other I/O: {effect:?}");
     };
+    let after = |key: &Key| match &start {
+        Some(IterStart::After(start)) => key > start,
+        Some(IterStart::At(start)) => key >= start,
+        None => true,
+        Some(other) => panic!("a plan scans forward, not from {other:?}"),
+    };
     let values = stored
         .iter()
         .filter(|((space, key), _)| {
             *space == key_space
+                && after(key)
                 && prefix
                     .as_ref()
                     .is_none_or(|prefix| key.starts_with(prefix.as_ref()))
