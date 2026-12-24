@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::jobs::workflow::outputs::CONTROL_LIMIT;
 use crate::workflows::CatalogError;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -17,7 +18,6 @@ use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_ops_data::s3::object::get::{
     GetObjectError, GetObjectInput, GetObjectOperation, GetObjectResult,
 };
-use aruna_workflow_contract::MAX_FRAME_BYTES;
 use std::collections::BTreeMap;
 use tracing::warn;
 use ulid::Ulid;
@@ -127,9 +127,8 @@ impl Operation for ControlFilesOperation {
                 Ok(mut object) => {
                     let stream = std::mem::replace(&mut object.blob, BackendStream::empty());
                     let limit = match name {
-                        "stdout" | "stderr" => TAIL_BYTES,
-                        // A list of outputs above it fits in no answer to the coordinator.
-                        _ => MAX_FRAME_BYTES as u64,
+                        "manifest" => CONTROL_LIMIT,
+                        _ => TAIL_BYTES,
                     };
                     let collect = JobEffect::CollectUpTo { stream, limit };
                     self.step = ControlStep::Collect(name, Box::new(object));
@@ -150,7 +149,9 @@ impl Operation for ControlFilesOperation {
                     Event::Job(JobEvent::CollectedUpTo(Ok(Some(bytes)))) => {
                         self.files.insert(name.to_owned(), bytes);
                     }
-                    Event::Job(JobEvent::CollectedUpTo(_)) => return self.skip(name),
+                    // The size of a list above the limit fails the task with its own message.
+                    Event::Job(JobEvent::CollectedUpTo(Ok(None))) => {}
+                    Event::Job(JobEvent::CollectedUpTo(Err(_))) => return self.skip(name),
                     _ => return Err(crate::workflows::unexpected("JobEvent::CollectedUpTo")),
                 }
                 self.get_next()

@@ -27,7 +27,7 @@ use tracing::{info, warn};
 use super::attempt::{AttemptScope, stops_call};
 use super::compute::compute_answer;
 use super::inventory::CollectOutputsOperation;
-use super::outputs::CaptureOutputsOperation;
+use super::outputs::{CaptureOutputsOperation, Captured};
 use super::prepare::job_bucket;
 use super::receipt::{receipt_call, receipt_found};
 use super::session::SessionReportOperation;
@@ -724,9 +724,14 @@ impl FinalizeOperation {
     }
 
     fn export_answered(&mut self, result: IoResult, until_stop: bool) -> FinalNext {
-        match result.child::<Vec<OutputObject>, JobError>()? {
-            Ok(outputs) => {
-                self.captured = outputs;
+        match result.child::<Captured, JobError>()? {
+            Ok(captured) => {
+                self.captured = captured.outputs;
+                // The kept files are stored as after a success, but no table is made of a part.
+                if let Some(error) = captured.excess {
+                    (self.plan).retain(|task| !matches!(task, Task::Table | Task::Finish(_)));
+                    self.plan.push_back(Task::Finish(Finish::Fail(error)));
+                }
                 self.next_task()
             }
             // The cancel path itself captures what finished before the cancel.

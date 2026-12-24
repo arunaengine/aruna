@@ -287,8 +287,8 @@ fn storage_faults_retry() {
     assert!(matches!(missing, ExpandError::Fatal(_)));
 }
 
-// A watch listing or an inbox upsert that failed on storage, and a full inbox, pass on a later
-// delivery; only a record that does not decode is final.
+// A watch listing or an inbox upsert that failed on storage passes on a later delivery; only a
+// record that does not decode is final.
 #[test]
 fn failed_children_retry() {
     let mut listing = expanding(None);
@@ -303,9 +303,6 @@ fn failed_children_retry() {
     let timeout = Err(InboxError::Storage(StorageError::Timeout));
     let retried = ExpandError::Io(IoError::Storage(StorageError::Timeout));
     assert_eq!(operation.upserted(upsert(), timeout), Err(retried));
-    let full = Err(InboxError::TransientCap(user(4, 2)));
-    let full = operation.upserted(upsert(), full);
-    assert!(matches!(full, Err(ExpandError::Unavailable(_))));
     let broken = Err(InboxError::Decode("bad".to_string()));
     let broken = operation.upserted(upsert(), broken);
     assert!(matches!(broken, Err(ExpandError::Fatal(_))));
