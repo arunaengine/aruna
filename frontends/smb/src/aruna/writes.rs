@@ -24,7 +24,7 @@ use aruna_ops_data::vfs::{
     VfsMkdirOperation, VfsPublishOperation, VfsReadOperation, VfsRenameOperation,
     is_transient_close, owns_publish,
 };
-use aruna_runner::driver::{chunked_body, drive, node_routing};
+use aruna_runner::driver::{chunked_body, drive, drive_owned, node_routing};
 use bytes::Bytes;
 use tracing::warn;
 use ulid::Ulid;
@@ -282,7 +282,7 @@ impl ArunaSmbBackend {
         if let Some(put) = parts.marker {
             close = close.with_parent_marker(put);
         }
-        drive(close, &self.driver).await
+        drive_owned(close, &self.driver).await
     }
 
     /// The exact committed version `version_id` of `key`, else its head, with its length.
@@ -421,7 +421,7 @@ impl ArunaSmbBackend {
             let stage = self.live_stage(&live, &summary).await?;
             let (input, put) = self.prepare(&live, &summary, stage).await?;
             let publish = VfsPublishOperation::new(input, put);
-            match drive(publish, &self.driver).await {
+            match drive_owned(publish, &self.driver).await {
                 Ok(published) => {
                     self.published(open, &published);
                     return Ok(());

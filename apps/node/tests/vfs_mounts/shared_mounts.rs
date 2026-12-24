@@ -3,12 +3,18 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use aruna_api::routes::storage::nfs::{MountView, StagePage};
 use aruna_nfs::types::share;
+use aruna_nfs::{ArunaNfsBackend, Caller, IoState, NfsBackend, NfsStat4, ObjectRef, OwnerKey};
+use aruna_nfs::{ShareRequest, StableHow};
 use aruna_ops_data::vfs::recovery::{ColdStart, ColdStartOperation};
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_smb::status;
+use aruna_smb::{ArunaSmbBackend, Disposition, ObjectKind, OpenRequest, Scope, SmbBackend};
+use aruna_smb::{WriteMode, WriteRequest, status};
 use aruna_vfs::{VfsConfig, VfsHandle};
 use reqwest::StatusCode;
 use rustls::pki_types::CertificateDer;
@@ -17,8 +23,9 @@ use ulid::Ulid;
 use super::nfs_client::{self, CREATOR, FILE_SYNC, NfsClient, READER, Share, UNSTABLE};
 use super::smb_client::{DELETE, FILE_CREATE, FILE_OPEN, NOT_DIRECTORY, READ_ATTRIBUTES};
 use super::smb_client::{READ_DATA, SmbClient, WRITER};
-use super::{BUCKET, HostKey, Mounts, answered, loopback_tls, server_tls};
+use super::{BUCKET, HostKey, Mounts, answered, drop_publishing, loopback_tls, server_tls};
 use crate::shared::{TestResult, WAIT_CAP, wait_until};
+use crate::shared::{create_s3_credentials, revoke_s3_credentials};
 
 #[tokio::test]
 async fn cross_protocol_mount() -> TestResult<()> {
@@ -401,7 +408,7 @@ fn checkpoints(stage_dir: &Path) -> TestResult<Vec<(PathBuf, Ulid)>> {
 
 /// Opens a fresh file server state on the seed's stage folder, as a restarted node does, and
 /// runs the startup recovery against the seed's storage.
-async fn cold_start(mounts: &Mounts, stage_dir: &Path) -> TestResult<ColdStart> {
+async fn cold_start(mounts: &Mounts, stage_dir: &Path) -> TestResult<(DriverContext, ColdStart)> {
     let vfs = VfsHandle::open(VfsConfig {
         stage_dir: stage_dir.to_path_buf(),
         node_stage_bytes: 1 << 30,
@@ -413,7 +420,8 @@ async fn cold_start(mounts: &Mounts, stage_dir: &Path) -> TestResult<ColdStart> 
     };
     let cold =
         ColdStartOperation::new().with_admission(mounts.seed.realm_id, mounts.seed.net.node_id());
-    Ok(drive(cold, &context).await?)
+    let report = drive(cold, &context).await?;
+    Ok((context, report))
 }
 
 async fn recovery_steps(mounts: &Mounts) -> TestResult<()> {
@@ -438,7 +446,7 @@ async fn recovery_steps(mounts: &Mounts) -> TestResult<()> {
         "one stage was written"
     );
 
-    let report = cold_start(mounts, &stage_dir).await?;
+    let (_, report) = cold_start(mounts, &stage_dir).await?;
     assert!(
         report.corrupt.is_empty(),
         "intact checkpoints recover: {report:?}"
@@ -451,10 +459,490 @@ async fn recovery_steps(mounts: &Mounts) -> TestResult<()> {
     for (path, _) in checkpoints(&stage_dir)? {
         std::fs::write(path, b"not a checkpoint")?;
     }
-    let report = cold_start(mounts, &stage_dir).await?;
+    let (_, report) = cold_start(mounts, &stage_dir).await?;
     assert!(
         report.corrupt.contains(&stage_id),
         "startup fails closed: {report:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reader_keeps_stage() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = reader_steps(&mounts, false, &[false, false, true]).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn reader_leaves_writer() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = reader_steps(&mounts, true, &[false]).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn revoked_leaves_writer() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = reader_steps(&mounts, true, &[true]).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// After a restart a file still holds a writer's acknowledged, unpublished bytes. Reading it
+/// through a read-only mount leaves them in the folder, also when an SMB user is `editing` the
+/// file. Each of the `closes` says whether the mount is revoked before it.
+async fn reader_steps(mounts: &Mounts, editing: bool, closes: &[bool]) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let mut writer = nfs_client::plain(address).await?;
+    let root = writer.export_root(&mount.mount_id).await?;
+    let mut staged = b"acknowledged before the restart".to_vec();
+    let (stateid, file) = writer.open(&root, "draft.bin", CREATOR).await?;
+    writer.write(&file, &stateid, &staged, FILE_SYNC).await?;
+    let (context, report) = cold_start(mounts, &stage_dir).await?;
+    assert_eq!(report.restored, 1, "{report:?}");
+
+    let (host, mount) = mounts.bind_ro_host(&HostKey::generate()?).await?;
+    let context = Arc::new(context);
+    let (backend, caller) = mounts.nfs_caller(context.clone(), &mount).await?;
+    let (smb, scope) = mounts.smb_caller(context).await?;
+    let mut edit = None;
+    if editing {
+        edit = Some(smb_edit(&smb, &scope, "draft.bin", (0, b"ACK")).await?);
+        staged[..3].copy_from_slice(b"ACK");
+    }
+    let root = ObjectRef {
+        mount_id: caller.export.mount_id,
+        object_id: caller.export.root,
+    };
+    let owner = OwnerKey {
+        client_id: 1,
+        owner: b"reader"[..].into(),
+    };
+    let request = ShareRequest {
+        owner: owner.clone(),
+        access: share::READ,
+        deny: 0,
+    };
+    let state = IoState::Open {
+        owner: owner.clone(),
+        lock_owner: None,
+    };
+    let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
+    for revoked in closes.iter().copied() {
+        let found = backend.lookup(&caller, root, "draft.bin").await;
+        let object = found.map_err(failed)?;
+        let opened = backend.open(&caller, object, &request).await;
+        opened.map_err(failed)?;
+        let read = backend.read(&caller, object, &state, 0, 1024).await;
+        assert_eq!(read.map_err(failed)?.data, staged);
+        if revoked {
+            mounts.revoke_host(&host.host_id).await?;
+        }
+        assert_eq!(backend.close(&caller, object, &owner).await, Ok(()));
+        let kept = kept_stages(mounts).await?;
+        assert!(kept.is_empty(), "the bytes left the folder: {kept:?}");
+    }
+    if let Some(handle) = edit {
+        smb.close(&scope, handle).await?;
+        assert_eq!(mounts.get("draft.bin").await?, staged);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replaced_base_frees() -> TestResult<()> {
+    let mounts = Mounts::start(true, None).await?;
+    let result = replaced_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// The name and reason of every stage recovery keeps for the test bucket.
+async fn kept_stages(mounts: &Mounts) -> TestResult<Vec<String>> {
+    let route = format!(
+        "{}/api/v1/data/buckets/{BUCKET}/nfs/stages?access_key={}",
+        mounts.seed.base_url, mounts.keys.access_key_id
+    );
+    let request = reqwest::Client::new().get(route).bearer_auth(&mounts.token);
+    let kept: StagePage = answered(request, StatusCode::OK).await?.json().await?;
+    let kept = kept.items.into_iter();
+    let kept = kept.map(|stage| format!("{}: {}", stage.key, stage.reason.unwrap_or_default()));
+    Ok(kept.collect())
+}
+
+/// Whether a fresh SMB reader of `name` gets `data`.
+async fn smb_shows(client: &mut SmbClient, name: &str, data: &[u8]) -> bool {
+    let access = READ_DATA | READ_ATTRIBUTES;
+    let Ok(file) = client.open(name, access, FILE_OPEN, NOT_DIRECTORY).await else {
+        return false;
+    };
+    let read = client.read_all(file, data.len()).await;
+    client.close(file).await.is_ok() && read.is_ok_and(|read| read == data)
+}
+
+/// An SMB edit whose file S3 replaced meanwhile is refused and kept for recovery; the share then
+/// shows the S3 version, and the next edit of the file is saved again.
+async fn replaced_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.smb.ok_or("no SMB listener")?;
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    mounts.put("shared.txt", b"first version").await?;
+    let mut client = SmbClient::login(address, &mounts.keys, BUCKET).await?;
+    let file = client
+        .open("shared.txt", WRITER, FILE_OPEN, NOT_DIRECTORY)
+        .await?;
+    let newer = b"NEWER version";
+    mounts.put("shared.txt", newer).await?;
+    client.write(file, 0, b"EDIT!").await?;
+    assert!(
+        client.close(file).await.is_err(),
+        "the close reports the refused edit"
+    );
+    let client = tokio::sync::Mutex::new(client);
+    let shared = &client;
+    wait_until(
+        "the share shows the version S3 wrote",
+        WAIT_CAP,
+        move || async move { smb_shows(&mut *shared.lock().await, "shared.txt", newer).await },
+    )
+    .await?;
+    assert_eq!(kept_stages(mounts).await?, ["shared.txt: lost_life"]);
+    let files = checkpoints(&stage_dir)?;
+    let (path, _) = files.first().ok_or("the edit left no checkpoint")?;
+    assert_eq!(std::fs::read(path)?, b"EDIT! version");
+
+    let mut client = client.into_inner();
+    let file = client
+        .open("shared.txt", WRITER, FILE_OPEN, NOT_DIRECTORY)
+        .await?;
+    client.write(file, 0, b"SAVED").await?;
+    client.close(file).await?;
+    assert_eq!(mounts.get("shared.txt").await?, b"SAVED version");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopped_close_retains() -> TestResult<()> {
+    let mounts = Mounts::start(true, None).await?;
+    let result = stopped_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// A server that stops while the CLOSE of an edit publishes still hands the edit to recovery
+/// when S3 replaced its file.
+async fn stopped_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.smb.ok_or("no SMB listener")?;
+    mounts.put("shared.txt", b"first version").await?;
+    let mut client = SmbClient::login(address, &mounts.keys, BUCKET).await?;
+    let file = client
+        .open("shared.txt", WRITER, FILE_OPEN, NOT_DIRECTORY)
+        .await?;
+    client.write(file, 0, b"EDIT!").await?;
+    mounts.put("shared.txt", b"NEWER version").await?;
+    drop_publishing(&mounts.seed.context, client.close(file)).await?;
+    let server = mounts.handles.0.as_ref().ok_or("no SMB server")?;
+    server.abort();
+    wait_until("recovery keeps the edit", WAIT_CAP, || async {
+        let kept = kept_stages(mounts).await;
+        kept.is_ok_and(|kept| kept == ["shared.txt: lost_life"])
+    })
+    .await
+}
+
+/// Opens `name` over SMB, writes `data` at its offset and leaves the file open.
+async fn smb_edit(
+    smb: &ArunaSmbBackend,
+    scope: &Scope,
+    name: &str,
+    (offset, data): (u64, &'static [u8]),
+) -> TestResult<u64> {
+    let request = OpenRequest {
+        path: name.to_string(),
+        disposition: Disposition::Open,
+        kind: Some(ObjectKind::File),
+        granted: WRITER,
+        share_access: 7,
+        delete_on_close: false,
+    };
+    let handle = smb.open(scope, request).await?.handle;
+    let edit = WriteRequest {
+        offset: Some(offset),
+        data: data.into(),
+        mode: WriteMode::Overwrite,
+        through: false,
+    };
+    smb.write(scope, handle, edit).await?;
+    Ok(handle)
+}
+
+#[tokio::test]
+async fn newest_edit_retained() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = newest_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// After a restart an SMB user edits a file that still holds a writer's unpublished bytes, and
+/// S3 replaces it before the close: recovery keeps the file with the last edit.
+async fn newest_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    mounts.put("draft.bin", b"first version").await?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let mut writer = nfs_client::plain(address).await?;
+    let root = writer.export_root(&mount.mount_id).await?;
+    let (stateid, file) = writer.open(&root, "draft.bin", CREATOR).await?;
+    writer.write(&file, &stateid, b"saved", FILE_SYNC).await?;
+    let (context, report) = cold_start(mounts, &stage_dir).await?;
+    assert_eq!(report.restored, 1, "{report:?}");
+
+    let context = Arc::new(context);
+    let (smb, scope) = mounts.smb_caller(context.clone()).await?;
+    let handle = smb_edit(&smb, &scope, "draft.bin", (6, b"EDIT")).await?;
+    mounts.put("draft.bin", b"newer version").await?;
+    let closed = smb.close(&scope, handle).await;
+    assert!(closed.is_err(), "the close reports the refused edit");
+    assert_eq!(kept_stages(mounts).await?, ["draft.bin: lost_life"]);
+    let files = checkpoints(&stage_dir)?;
+    let (path, _) = files.first().ok_or("the edit left no checkpoint")?;
+    assert_eq!(std::fs::read(path)?, b"saved EDITion");
+    Ok(())
+}
+
+#[tokio::test]
+async fn old_reader_keeps() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = old_reader_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// An NFS reader still holds the file as it was before a refused SMB edit left it. Its close
+/// does not touch what a new NFS writer has saved in the same file since.
+async fn old_reader_steps(mounts: &Mounts) -> TestResult<()> {
+    let context = mounts.seed.context.clone();
+    mounts.put("shared.txt", b"first version").await?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let (nfs, caller) = mounts.nfs_caller(context.clone(), &mount).await?;
+    let (smb, scope) = mounts.smb_caller(context).await?;
+    let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
+    let root = ObjectRef {
+        mount_id: caller.export.mount_id,
+        object_id: caller.export.root,
+    };
+    let found = nfs.lookup(&caller, root, "shared.txt").await;
+    let object = found.map_err(failed)?;
+    let request = |owner: &'static [u8], access| ShareRequest {
+        owner: OwnerKey {
+            client_id: 1,
+            owner: owner.into(),
+        },
+        access,
+        deny: 0,
+    };
+    let reader = request(b"reader", share::READ);
+    let opened = nfs.open(&caller, object, &reader).await;
+    opened.map_err(failed)?;
+    let handle = smb_edit(&smb, &scope, "shared.txt", (0, b"EDIT!")).await?;
+    mounts.put("shared.txt", b"NEWER version").await?;
+    let closed = smb.close(&scope, handle).await;
+    assert!(closed.is_err(), "the close reports the refused edit");
+    wait_until("recovery keeps the edit", WAIT_CAP, || async {
+        let kept = kept_stages(mounts).await;
+        kept.is_ok_and(|kept| kept == ["shared.txt: lost_life"])
+    })
+    .await?;
+
+    let writer = request(b"writer", share::BOTH);
+    let opened = nfs.open(&caller, object, &writer).await;
+    opened.map_err(failed)?;
+    let state = IoState::Open {
+        owner: writer.owner.clone(),
+        lock_owner: None,
+    };
+    let data = b"SAVED"[..].into();
+    let saved = nfs.write(&caller, object, &state, 0, data, StableHow::FileSync);
+    saved.await.map_err(failed)?;
+    assert_eq!(nfs.close(&caller, object, &reader.owner).await, Ok(()));
+    assert_eq!(kept_stages(mounts).await?, ["shared.txt: lost_life"]);
+    assert_eq!(nfs.close(&caller, object, &writer.owner).await, Ok(()));
+    assert_eq!(mounts.get("shared.txt").await?, b"SAVED version");
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoked_writer_retains() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = revoked_writer_steps(&mounts, Some(b"saved")).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn revoked_open_retains() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = revoked_writer_steps(&mounts, None).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// The NFS backend, its caller and the open `shared.txt` of a writer, which saves `data`.
+async fn nfs_writer(
+    mounts: &Mounts,
+    context: Arc<DriverContext>,
+    mount: &MountView,
+    data: Option<&'static [u8]>,
+) -> TestResult<(ArunaNfsBackend, Caller, ObjectRef, OwnerKey)> {
+    let (nfs, caller) = mounts.nfs_caller(context, mount).await?;
+    let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
+    let root = ObjectRef {
+        mount_id: caller.export.mount_id,
+        object_id: caller.export.root,
+    };
+    let found = nfs.lookup(&caller, root, "shared.txt").await;
+    let object = found.map_err(failed)?;
+    let owner = OwnerKey {
+        client_id: 1,
+        owner: b"writer"[..].into(),
+    };
+    let request = ShareRequest {
+        owner: owner.clone(),
+        access: share::BOTH,
+        deny: 0,
+    };
+    let opened = nfs.open(&caller, object, &request).await;
+    opened.map_err(failed)?;
+    let state = IoState::Open {
+        owner: owner.clone(),
+        lock_owner: None,
+    };
+    if let Some(data) = data {
+        let saved = nfs.write(&caller, object, &state, 0, data.into(), StableHow::FileSync);
+        saved.await.map_err(failed)?;
+    }
+    Ok((nfs, caller, object, owner))
+}
+
+/// An SMB user saves into a file that an NFS writer holds open, with `data` of its own or none.
+/// When the host of the writer is revoked, recovery keeps the file with what the user saved.
+async fn revoked_writer_steps(mounts: &Mounts, data: Option<&'static [u8]>) -> TestResult<()> {
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    mounts.put("shared.txt", b"first version").await?;
+    let (host, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let context = mounts.seed.context.clone();
+    let (nfs, caller, object, owner) = nfs_writer(mounts, context.clone(), &mount, data).await?;
+    let (smb, scope) = mounts.smb_caller(context).await?;
+    let handle = smb_edit(&smb, &scope, "shared.txt", (6, b"EDIT")).await?;
+    smb.close(&scope, handle).await?;
+
+    mounts.revoke_host(&host.host_id).await?;
+    assert_eq!(nfs.close(&caller, object, &owner).await, Ok(()));
+    assert_eq!(kept_stages(mounts).await?, ["shared.txt: lost_life"]);
+    let files = checkpoints(&stage_dir)?;
+    let (path, _) = files.first().ok_or("the edit left no checkpoint")?;
+    let mut expected = b"first EDITion".to_vec();
+    expected[..5].copy_from_slice(data.unwrap_or(b"first"));
+    assert_eq!(std::fs::read(path)?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_checkpoint_stays() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = queued_steps(&mounts, Some(b"saved"), false).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn refused_delete_stays() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = queued_steps(&mounts, Some(b"saved"), true).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn first_checkpoint_apart() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = queued_steps(&mounts, None, false).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// An SMB user deletes a file that an NFS writer holds open, so the SMB close stays queued with
+/// the bytes of the file. The next COMMITs of the writer leave them in a stage of their own, also
+/// when the writer saved no `data` before, or when the delete was `refused` after a restart.
+async fn queued_steps(
+    mounts: &Mounts,
+    data: Option<&'static [u8]>,
+    refused: bool,
+) -> TestResult<()> {
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    let (route, token) = (&mounts.seed.base_url, &mounts.token);
+    mounts.put("shared.txt", b"first version").await?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let context = mounts.seed.context.clone();
+    let mut writer = nfs_writer(mounts, context.clone(), &mount, data).await?;
+    let (smb, mut scope) = mounts.smb_caller(context).await?;
+    let keys = create_s3_credentials(route, token, &mounts.group_id).await?;
+    scope.credential.access_key = keys.access_key_id.clone();
+    smb.connect_tree(&scope.credential, &scope.share).await?;
+    let edit: &[u8] = if data.is_some() { b"" } else { b"EDIT!" };
+    let handle = smb_edit(&smb, &scope, "shared.txt", (0, edit)).await?;
+    smb.set_disposition(&scope, handle, true).await?;
+    smb.close(&scope, handle).await?;
+    if refused {
+        revoke_s3_credentials(route, token, &keys.access_key_id).await?;
+        let (context, report) = cold_start(mounts, &stage_dir).await?;
+        assert!(report.corrupt.is_empty(), "{report:?}");
+        wait_until("recovery keeps the queued bytes", WAIT_CAP, || async {
+            let kept = kept_stages(mounts).await;
+            kept.is_ok_and(|kept| kept == ["shared.txt: lost_life"])
+        })
+        .await?;
+        writer = nfs_writer(mounts, Arc::new(context), &mount, Some(b"again")).await?;
+    }
+    let (nfs, caller, object, _) = writer;
+    let committed = nfs.commit(&caller, object, 0, 0).await;
+    committed.map_err(|status| format!("the NFS call failed: {status:?}"))?;
+    let stages = checkpoints(&stage_dir)?.into_iter();
+    let stages: BTreeSet<_> = stages.map(|(_, stage_id)| stage_id).collect();
+    assert_eq!(stages.len(), 2, "the queued copy shares its stage");
+    // The node refuses to start while a checkpoint that a row names is missing.
+    let (_, report) = cold_start(mounts, &stage_dir).await?;
+    assert!(report.corrupt.is_empty(), "{report:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn final_delete_starts() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = final_delete_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// Two SMB users hold a file open. One edits and deletes it, so that close stays queued with the
+/// bytes; the close of the other deletes file and bytes. The node still starts after that.
+async fn final_delete_steps(mounts: &Mounts) -> TestResult<()> {
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    mounts.put("shared.txt", b"first version").await?;
+    let (smb, scope) = mounts.smb_caller(mounts.seed.context.clone()).await?;
+    let other = smb_edit(&smb, &scope, "shared.txt", (0, b"")).await?;
+    let handle = smb_edit(&smb, &scope, "shared.txt", (0, b"EDIT!")).await?;
+    smb.set_disposition(&scope, handle, true).await?;
+    smb.close(&scope, handle).await?;
+    assert_eq!(checkpoints(&stage_dir)?.len(), 1, "the close is queued");
+    smb.close(&scope, other).await?;
+    assert_eq!(checkpoints(&stage_dir)?.len(), 0, "the file is deleted");
+    let (_, report) = cold_start(mounts, &stage_dir).await?;
+    assert!(report.corrupt.is_empty(), "{report:?}");
     Ok(())
 }

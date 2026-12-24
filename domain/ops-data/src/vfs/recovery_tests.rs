@@ -337,47 +337,7 @@ fn cold_start_order() {
         [aruna_core::structs::storage::vfs::CLOSE_TAG].as_slice()
     );
     let pending_attempt = id(34);
-    let close_record = aruna_core::structs::storage::vfs::PendingCloseRecord {
-        scope: scope(),
-        open_id: id(32),
-        instance_id: 1,
-        boot_generation: 4,
-        identity: HandleIdentity::File(FileIdentity::Unpublished {
-            token: id(33),
-            predecessor: None,
-        }),
-        key: "pending.txt".into(),
-        kind: aruna_core::structs::storage::vfs::HandleKind::File,
-        access_key: "AKTEST".into(),
-        write: true,
-        delete_on_close: false,
-        delete_pending: false,
-        disposition_owner: None,
-        version_id: None,
-        owner_user: user(),
-        auth: aruna_core::structs::identity::auth::AuthContext::new(user(), context().realm_id),
-        group_id: id(3),
-        sealed_checkpoint: Some(aruna_core::structs::storage::vfs::SealedClose {
-            stage_id: id(31),
-            generation: 1,
-            logical_size: 7,
-            base: StageBase::Unpublished {
-                token: id(33),
-                predecessor: None,
-            },
-            handle_id: None,
-        }),
-        prior_publish: Some(aruna_core::structs::storage::vfs::PublishAttempt {
-            attempt_id: pending_attempt,
-            key: "pending.txt".into(),
-            logical_size: 7,
-            expected_edit: None,
-        }),
-        attempts: 0,
-        next_at_ms: 0,
-        generation: 0,
-        lease_until_ms: 0,
-    };
+    let close_record = queued_close();
     let close_key = Key::from(VfsKey::PendingClose(scope(), id(32)).to_bytes().unwrap());
     let Ok(Next::Call(IoCall::Page { prefix, .. })) = operation.next(IoResult::Page {
         rows: vec![(close_key, row(&close_record).unwrap())],
@@ -438,6 +398,95 @@ fn cold_start_order() {
     assert_eq!(report.corrupt, vec![id(12)]);
     assert_eq!(report.orphans, vec![(id(30), 1)]);
     assert_ne!(boot_verifier(5), boot_verifier(6));
+}
+
+/// A queued close of `pending.txt` with its 7 bytes sealed in stage 31.
+fn queued_close() -> aruna_core::structs::storage::vfs::PendingCloseRecord {
+    aruna_core::structs::storage::vfs::PendingCloseRecord {
+        scope: scope(),
+        open_id: id(32),
+        instance_id: 1,
+        boot_generation: 4,
+        identity: HandleIdentity::File(FileIdentity::Unpublished {
+            token: id(33),
+            predecessor: None,
+        }),
+        key: "pending.txt".into(),
+        kind: aruna_core::structs::storage::vfs::HandleKind::File,
+        access_key: "AKTEST".into(),
+        write: true,
+        delete_on_close: false,
+        delete_pending: false,
+        disposition_owner: None,
+        version_id: None,
+        owner_user: user(),
+        auth: aruna_core::structs::identity::auth::AuthContext::new(user(), context().realm_id),
+        group_id: id(3),
+        sealed_checkpoint: Some(aruna_core::structs::storage::vfs::SealedClose {
+            stage_id: id(31),
+            generation: 1,
+            logical_size: 7,
+            base: StageBase::Unpublished {
+                token: id(33),
+                predecessor: None,
+            },
+            handle_id: None,
+        }),
+        prior_publish: Some(aruna_core::structs::storage::vfs::PublishAttempt {
+            attempt_id: id(34),
+            key: "pending.txt".into(),
+            logical_size: 7,
+            expected_edit: None,
+        }),
+        attempts: 0,
+        next_at_ms: 0,
+        generation: 0,
+        lease_until_ms: 0,
+    }
+}
+
+#[test]
+fn final_delete_excused() {
+    // Only a close that still has to delete may miss its checkpoint, as the final delete took the
+    // file along. A damaged file and a file that another close needs stop the start.
+    let file = |bytes| DiskStage {
+        stage_id: id(31),
+        generation: 1,
+        bytes,
+        corrupt: false,
+    };
+    let cases = [
+        (true, None, false),
+        (false, None, true),
+        (true, Some(file(3)), true),
+        (true, Some(file(7)), false),
+    ];
+    let empty = || IoResult::Page {
+        rows: Vec::new(),
+        next: None,
+    };
+    for (deletes, file, damaged) in cases {
+        let mut operation = ColdStartOperation::new();
+        operation.first().unwrap();
+        operation.next(IoResult::Values(vec![None])).unwrap();
+        operation.next(IoResult::Done).unwrap();
+        operation.next(IoResult::Done).unwrap();
+        operation.next(vfs(VfsEvent::Done)).unwrap();
+        let mut record = queued_close();
+        record.delete_pending = deletes;
+        let key = Key::from(VfsKey::PendingClose(scope(), id(32)).to_bytes().unwrap());
+        let rows = vec![(key, row(&record).unwrap())];
+        operation.next(IoResult::Page { rows, next: None }).unwrap();
+        operation.next(empty()).unwrap();
+        let files = file.into_iter().collect();
+        operation
+            .next(vfs(VfsEvent::StageInventory { files }))
+            .unwrap();
+        let Ok(Next::Done(report)) = operation.next(empty()) else {
+            panic!("expected the report without a removed file");
+        };
+        assert_eq!(report.corrupt.is_empty(), !damaged, "{report:?}");
+    }
 }
 
 #[test]

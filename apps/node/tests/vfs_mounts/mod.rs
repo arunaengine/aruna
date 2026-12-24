@@ -10,16 +10,20 @@ mod smb_client;
 mod smb_mounts;
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use aruna_admission::RateLimits;
 use aruna_api::routes::storage::nfs::{HostPage, HostView, MountPage, MountView};
 use aruna_core::keys::generate_signing_key;
+use aruna_core::vfs_effects::{VfsEffect, VfsEvent};
 use aruna_nfs::{ArunaNfsBackend, ArunaNfsConfig, NfsServer, NfsServerConfig, NfsServerHandle};
-use aruna_nfs::{NfsTlsConfig, Revocation};
+use aruna_nfs::{Caller, HostIdentity, NfsBackend, NfsTlsConfig, Revocation};
+use aruna_ops_data::vfs::BucketScopeOperation;
+use aruna_runner::driver::{DriverContext, drive};
 use aruna_smb::{ArunaSmbBackend, ArunaSmbConfig, SmbConfig, SmbServer, SmbServerHandle};
+use aruna_smb::{Credential, Scope, ShareTarget, SmbBackend};
 use aruna_vfs::GrantRevocation;
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::primitives::ByteStream;
@@ -140,6 +144,31 @@ fn forward(
         if let Some(nfs) = nfs {
             nfs.publish_revocation(event);
         }
+    }
+}
+
+/// Runs `save` until its publication in the test bucket is under way, then drops it, as a server
+/// does with the call of a client that went away.
+pub(crate) async fn drop_publishing<T>(
+    context: &DriverContext,
+    save: impl Future<Output = T>,
+) -> TestResult<()> {
+    let scope = drive(BucketScopeOperation::new(BUCKET), context).await?;
+    let vfs = context.vfs_handle.as_ref().ok_or("no file servers")?;
+    let publishing = async {
+        loop {
+            let scope = scope.clone();
+            let attempts = vfs.execute(VfsEffect::ActiveAttempts { scope }).await;
+            if matches!(attempts, VfsEvent::Attempts { ids } if !ids.is_empty()) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = publishing => Ok(()),
+        _ = save => Err("the save ended before its publication was seen".into()),
     }
 }
 
@@ -323,6 +352,50 @@ impl Mounts {
     pub(crate) async fn revoke_key(&self) -> TestResult<()> {
         let key = &self.keys.access_key_id;
         revoke_s3_credentials(&self.seed.base_url, &self.token, key).await
+    }
+
+    /// An NFS backend over `context` and the caller of `mount`, without a server between them.
+    pub(crate) async fn nfs_caller(
+        &self,
+        context: Arc<DriverContext>,
+        mount: &MountView,
+    ) -> TestResult<(ArunaNfsBackend, Caller)> {
+        let backend = ArunaNfsBackend::new(ArunaNfsConfig {
+            context,
+            realm_id: self.seed.realm_id,
+            node_id: self.seed.net.node_id(),
+        });
+        let host = HostIdentity {
+            host_id: Ulid::from_string(&mount.host_id)?,
+            owner: self.seed.user_id,
+            fingerprint: None,
+        };
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mount_id = Ulid::from_string(&mount.mount_id)?;
+        let export = backend.mount_export(&host, peer, mount_id).await;
+        let export = Arc::new(export.map_err(|status| format!("no export: {status:?}"))?);
+        Ok((backend, Caller { host, peer, export }))
+    }
+
+    /// An SMB backend over `context` and the scope of the bucket share, without a server between
+    /// them.
+    pub(crate) async fn smb_caller(
+        &self,
+        context: Arc<DriverContext>,
+    ) -> TestResult<(ArunaSmbBackend, Scope)> {
+        let config = ArunaSmbConfig {
+            realm_id: self.seed.realm_id,
+            node_id: self.seed.net.node_id(),
+            credential_key: self.seed.net.credential_encryption_key(),
+        };
+        let backend = ArunaSmbBackend::new(context, config);
+        let credential = Credential {
+            access_key: self.keys.access_key_id.clone(),
+            principal: self.seed.user_id,
+        };
+        let share = ShareTarget::Bucket(BUCKET.to_string());
+        backend.connect_tree(&credential, &share).await?;
+        Ok((backend, Scope { credential, share }))
     }
 
     fn nfs_route(&self, path: &str) -> String {

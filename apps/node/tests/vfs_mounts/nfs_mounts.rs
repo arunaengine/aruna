@@ -6,11 +6,15 @@
 use std::sync::Arc;
 
 use aruna_admission::RateLimits;
+use aruna_nfs::types::share;
+use aruna_nfs::{AttributeChange, CreateMode, IoState, NfsBackend, NfsStat4, ObjectRef};
+use aruna_nfs::{OwnerKey, ShareRequest, StableHow};
+use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
 use super::nfs_client::{self, CREATOR, NfsClient, UNSTABLE};
-use super::{HostKey, Mounts, loopback_tls, server_tls, start_nfs};
-use crate::shared::TestResult;
+use super::{HostKey, Mounts, drop_publishing, loopback_tls, server_tls, start_nfs};
+use crate::shared::{TestResult, WAIT_CAP, wait_until};
 
 #[tokio::test]
 async fn nfs_loopback_lifecycle() -> TestResult<()> {
@@ -76,6 +80,72 @@ async fn lifecycle_steps(mounts: &Mounts) -> TestResult<()> {
         mounts.missing("dest/hello.txt").await,
         "REMOVE deleted the object"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nfs_dropped_close() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = dropped_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// A CLOSE whose connection ends while it publishes still ends its publication, so the next
+/// open and save of the file never wait for it without end.
+async fn dropped_steps(mounts: &Mounts) -> TestResult<()> {
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let context = mounts.seed.context.clone();
+    let (backend, caller) = mounts.nfs_caller(context.clone(), &mount).await?;
+    let root = ObjectRef {
+        mount_id: caller.export.mount_id,
+        object_id: caller.export.root,
+    };
+    let owner = OwnerKey {
+        client_id: 1,
+        owner: Bytes::from_static(b"writer"),
+    };
+    let request = ShareRequest {
+        owner: owner.clone(),
+        access: share::BOTH,
+        deny: 0,
+    };
+    let state = IoState::Open {
+        owner: owner.clone(),
+        lock_owner: None,
+    };
+    let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
+    let change = AttributeChange::default();
+    let created = backend
+        .create_file(
+            &caller,
+            root,
+            "saved.txt",
+            CreateMode::Guarded,
+            &request,
+            &change,
+        )
+        .await;
+    let file = created.map_err(failed)?.object;
+    for (index, data) in [&b"first"[..], b"later"].into_iter().enumerate() {
+        let open = backend.open(&caller, file, &request);
+        let opened = tokio::time::timeout(WAIT_CAP, open).await?;
+        opened.map_err(failed)?;
+        let data = Bytes::from_static(data);
+        let write = backend.write(&caller, file, &state, 0, data.clone(), StableHow::Unstable);
+        write.await.map_err(failed)?;
+        let close = backend.close(&caller, file, &owner);
+        if index == 0 {
+            drop_publishing(&context, close).await?;
+            // The engine asks for the release of the open again until it has ended.
+            let release = || async { backend.release_open(&caller, file, &owner).await.is_ok() };
+            wait_until("the dropped close ends", WAIT_CAP, release).await?;
+        } else {
+            let closed = tokio::time::timeout(WAIT_CAP, close).await?;
+            closed.map_err(failed)?;
+        }
+        assert_eq!(mounts.get("saved.txt").await?, data);
+    }
     Ok(())
 }
 

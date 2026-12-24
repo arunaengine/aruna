@@ -453,7 +453,7 @@ pub struct ColdStartOperation {
     report: ColdStart,
     cursor: Option<Key>,
     pending_attempts: BTreeSet<Ulid>,
-    pending_sealed: Vec<SealedClose>,
+    pending_sealed: Vec<(SealedClose, bool)>,
     receipts: VecDeque<VfsReceipt>,
     files: BTreeMap<(Ulid, u64), DiskStage>,
     referenced: BTreeSet<(Ulid, u64)>,
@@ -613,11 +613,12 @@ impl ColdStartOperation {
             let Ok(Some(record)) = record_of::<PendingCloseRecord>(Some(value)) else {
                 continue;
             };
+            let deletes = record.wants_delete();
             if let Some(prior) = record.prior_publish {
                 self.pending_attempts.insert(prior.attempt_id);
             }
             if let Some(sealed) = record.sealed_checkpoint {
-                self.pending_sealed.push(sealed);
+                self.pending_sealed.push((sealed, deletes));
             }
         }
         self.cursor = next;
@@ -673,10 +674,12 @@ impl ColdStartOperation {
             .into_iter()
             .map(|file| ((file.stage_id, file.generation), file))
             .collect();
-        for sealed in std::mem::take(&mut self.pending_sealed) {
+        for (sealed, deletes) in std::mem::take(&mut self.pending_sealed) {
             self.referenced.insert((sealed.stage_id, sealed.generation));
             let file = self.files.get(&(sealed.stage_id, sealed.generation));
-            if file.is_none_or(|file| file.corrupt || file.bytes != sealed.logical_size) {
+            // The final delete of a file takes the checkpoint of a queued close along.
+            let gone = deletes && file.is_none();
+            if !gone && file.is_none_or(|file| file.corrupt || file.bytes != sealed.logical_size) {
                 self.report.corrupt.push(sealed.stage_id);
             }
         }

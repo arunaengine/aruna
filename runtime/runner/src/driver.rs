@@ -91,6 +91,28 @@ pub async fn drive<O: Operation>(
     run_machine(CallRun::new(operation), context, None).await.0
 }
 
+/// [`drive`] on a task of its own: a caller that goes away only stops waiting, and the operation
+/// still ends what it began.
+pub async fn drive_owned<O>(operation: O, context: &DriverContext) -> Result<O::Output, O::Error>
+where
+    O: Operation<Output: 'static, Error: 'static> + 'static,
+{
+    let context = context.clone();
+    run_owned(async move { drive(operation, &context).await }).await
+}
+
+/// Runs `work` on a task of its own, which a caller that goes away does not end.
+pub async fn run_owned<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> T {
+    match tokio::spawn(work.in_current_span()).await {
+        Ok(result) => result,
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // Only a stopping runtime cancels the task, and it drops this caller too.
+            Err(_) => std::future::pending().await,
+        },
+    }
+}
+
 /// Drives one `CallRun`, returning its outcome and whether the runner saw a storage conflict.
 async fn run_machine<P: Operation>(
     mut operation: CallRun<P>,

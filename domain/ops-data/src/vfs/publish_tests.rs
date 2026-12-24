@@ -10,6 +10,7 @@ use super::super::mutate::tests::{prepared, put_done, stored};
 use super::super::path::marker_key;
 use super::super::recovery_tests::{binding, host};
 use super::*;
+use aruna_core::calls::ChildOutcome;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::storage::vfs::{
     ExclusiveCreate, HandleKind, LiveHandle, VfsRecord, decode_handle_id,
@@ -325,6 +326,146 @@ fn reader_close_keeps() {
     assert_eq!(turn, Ok(Next::Done(CloseOutcome::Closed)));
 }
 
+#[test]
+fn refused_reader_keeps() {
+    // A reader without write rights leaves a restored checkpoint in place, with its own key or
+    // another one; a writer that lost its rights still has it retained.
+    for (access_key, reader) in [("KEY9", true), ("KEY1", true), ("KEY1", false)] {
+        let input = CloseInput {
+            context: VfsAccessContext {
+                access_key: access_key.to_string(),
+                ..context()
+            },
+            scope: scope(),
+            open_id: id(22),
+            publish: Some((publish_input(), prepared("p/a"))),
+            stage: Some(stage()),
+        };
+        let mut operation = VfsCloseOperation::new(input);
+        if reader {
+            operation = operation.with_reader();
+        }
+        operation.first().unwrap();
+        let last = CloseSummary {
+            remaining_opens: 0,
+            ..summary(0)
+        };
+        operation.next(vfs(VfsEvent::Closed(last))).unwrap();
+        let refused = Err::<Published, _>(VfsError::ReadOnly);
+        let turn = operation.next(IoResult::Child(ChildOutcome::new(refused)));
+        match reader {
+            true => assert_eq!(turn, Ok(Next::Done(CloseOutcome::Closed))),
+            false => assert!(matches!(asked(&turn), VfsEffect::LookupById { .. })),
+        }
+    }
+}
+
+#[test]
+fn stale_checkpoint_seals() {
+    // A lasting refusal keeps a checkpoint with every edit as it is and seals later edits first.
+    let current = InstanceSummary {
+        stage_id: Some(id(12)),
+        generation: 2,
+        edit_generation: 3,
+        sealed_edit: Some(3),
+        writer_count: 0,
+        ..instance()
+    };
+    let edited = InstanceSummary {
+        edit_generation: 4,
+        ..current.clone()
+    };
+    // The instance rests on the copy of a queued close, which its row does not name.
+    let copied = InstanceSummary {
+        stage_id: Some(id(13)),
+        generation: 1,
+        ..current.clone()
+    };
+    let joined = InstanceSummary {
+        writer_count: 1,
+        ..edited.clone()
+    };
+    let cases = [
+        (current, CloseStep::Stage),
+        (edited, CloseStep::Seal),
+        (copied, CloseStep::Seal),
+        (joined, CloseStep::Seal),
+    ];
+    for (found, step) in cases {
+        let (operation, turn) = refused_close(found);
+        assert_eq!((turn.is_ok(), operation.step), (true, step));
+    }
+}
+
+/// Runs the last close of a writer whose publication was refused with a conflict, up to the
+/// answer to its look at the instance, which is `found`.
+fn refused_close(found: InstanceSummary) -> (VfsCloseOperation, CloseTurn) {
+    let input = CloseInput {
+        context: context(),
+        scope: scope(),
+        open_id: id(22),
+        publish: Some((publish_input(), prepared("p/a"))),
+        stage: Some(stage()),
+    };
+    let mut operation = VfsCloseOperation::new(input);
+    operation.first().unwrap();
+    let last = CloseSummary {
+        remaining_opens: 0,
+        ..summary(0)
+    };
+    operation.next(vfs(VfsEvent::Closed(last))).unwrap();
+    let refused = Err::<Published, _>(VfsError::Conflict);
+    let refused = IoResult::Child(ChildOutcome::new(refused));
+    operation.next(refused).unwrap();
+    let turn = operation.next(vfs(VfsEvent::Instance(Some(found))));
+    (operation, turn)
+}
+
+#[test]
+fn later_writer_settles() {
+    // A close that sealed its edits looks at the file once more: a writer that came during the
+    // seal keeps the file with all it wrote, and only a file nobody changed since is retained.
+    let edited = InstanceSummary {
+        stage_id: Some(id(12)),
+        generation: 2,
+        edit_generation: 4,
+        sealed_edit: Some(3),
+        writer_count: 0,
+        ..instance()
+    };
+    let sealed = InstanceSummary {
+        generation: 3,
+        sealed_edit: Some(4),
+        ..edited.clone()
+    };
+    let joined = InstanceSummary {
+        writer_count: 1,
+        ..sealed.clone()
+    };
+    let written = InstanceSummary {
+        edit_generation: 5,
+        ..sealed.clone()
+    };
+    for (found, retains) in [(sealed, true), (joined, false), (written, false)] {
+        let (mut operation, turn) = refused_close(edited.clone());
+        assert!(turn.is_ok());
+        let turn = operation.next(child([0_u8; 8]));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
+        let newer = NfsStageRecord {
+            generation: 3,
+            ..stage()
+        };
+        let row = Value::from(newer.to_bytes().unwrap());
+        let turn = operation.next(IoResult::Values(vec![Some(row), None]));
+        assert!(matches!(asked(&turn), VfsEffect::LookupById { .. }));
+        let turn = operation.next(vfs(VfsEvent::Instance(Some(found))));
+        match retains {
+            true => assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_))))),
+            false => assert_eq!(turn, Ok(Next::Done(CloseOutcome::Retained(id(12))))),
+        }
+    }
+}
+
 /// Runs one stage move against `row` as it reads and answers the row it writes.
 fn moved(mut change: StageMoveOperation, row: &NfsStageRecord) -> (VfsKey, NfsStageRecord) {
     assert!(matches!(change.first(), Ok(Next::Call(IoCall::Read(_)))));
@@ -444,6 +585,31 @@ fn stale_edit_refused() {
     assert_eq!(checked(input.clone(), resized), Err(VfsError::Conflict));
     let turn = checked(input, instance());
     assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
+}
+
+#[test]
+fn saved_edits_return() {
+    // Another publication saved the same edits while this one waited: its version is the answer.
+    let input = PublishInput {
+        expected_edit: Some(3),
+        ..publish_input()
+    };
+    let saved = InstanceSummary {
+        dirty: false,
+        base_version: Some(id(2)),
+        ..instance()
+    };
+    let Ok(Next::Then { output, calls }) = checked(input, saved) else {
+        panic!("nothing is left to publish");
+    };
+    let published = Published {
+        version_id: id(2),
+        life_id: Some(id(4)),
+    };
+    assert_eq!(output, published);
+    let guard = VfsEffect::ReleaseGuard { guard_id: id(10) };
+    let permit = VfsEffect::ReleasePermit { permit_id: id(9) };
+    assert_eq!(calls, vec![vfs_call(guard), vfs_call(permit)]);
 }
 
 #[test]
