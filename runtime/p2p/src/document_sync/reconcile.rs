@@ -238,6 +238,31 @@ impl DocumentSyncService {
         Ok(batch)
     }
 
+    /// A page is read again while an event in it waits, for example for a create behind the page.
+    /// Each time the next page behind it comes along, and the cursor still ends the first one.
+    fn add_ahead(
+        &self,
+        topic_id: ::irokle::TopicId,
+        start: &Value,
+        page: &mut DocumentEventBatch,
+    ) -> Result<()> {
+        let mut topics = self.read_ahead.lock();
+        let read = topics.remove(&topic_id).filter(|(from, _)| from == start);
+        let mut end = page.cursor.clone();
+        if let Some((_, ahead)) = read {
+            let next = self.document_event_batch(topic_id, &ahead, FRAME_LEN_LIMIT)?;
+            // The page was applied before, so what still waits in it comes after what it waits for.
+            page.events.splice(0..0, next.events);
+            page.rejections.extend(next.rejections);
+            page.more = next.more;
+            end = next.cursor;
+        } else if !page.more {
+            return Ok(());
+        }
+        topics.insert(topic_id, (start.clone(), end));
+        Ok(())
+    }
+
     /// Counts one durably stored Git record for the readers of its document.
     pub fn note_git_record(&self, document_id: ulid::Ulid) -> DocumentNetEvent {
         aruna_core::git::record_written(document_id);
@@ -265,12 +290,13 @@ impl DocumentSyncService {
         let storage = self.node.storage();
         let genesis = topic.genesis;
         let cursor = self.applied_clock((topic_id, genesis), stored_cursor)?;
-        let batch = self.document_event_batch(topic_id, &cursor, FRAME_LEN_LIMIT)?;
+        let mut batch = self.document_event_batch(topic_id, &cursor, FRAME_LEN_LIMIT)?;
         if batch.cursor == cursor {
             return Ok(None);
         }
         let start_value = applied_cursor_value(storage, topic_id, genesis, &cursor)?;
         let cursor_value = applied_cursor_value(storage, topic_id, genesis, &batch.cursor)?;
+        self.add_ahead(topic_id, &start_value, &mut batch)?;
         let policies = self.shard_publishers.read();
         let policy = policies.get(&topic_id);
         let events = (batch.events.into_iter())

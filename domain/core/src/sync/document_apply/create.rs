@@ -100,8 +100,6 @@ pub struct CreateBatchOutcome {
     pub failed: Option<ApplyError>,
     /// The topics with an event that failed.
     pub failed_topics: BTreeSet<irokle::TopicId>,
-    /// The topics whose cursor stayed.
-    pub held: BTreeSet<irokle::TopicId>,
 }
 
 /// Applies the mapping events a reconcile pass kept for its end, admits its pending creates and
@@ -327,7 +325,6 @@ impl RowPlan for CreateBatchPlan {
         for (_, cursor) in (self.cursor_writes.iter()).filter(|(topic, _)| !held.contains(topic)) {
             writes.push(moved_cursor(rows, cursor)?);
         }
-        outcome.held = held;
         Ok(Planned::changes(outcome, joined.deletes, writes))
     }
 
