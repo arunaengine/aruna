@@ -19,7 +19,6 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, S3_BUCKET_KEYSPACE};
-use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::identity::auth::{Actor, AuthContext, NodeCapabilities};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{
@@ -458,14 +457,7 @@ fn canonical_response_complete() {
         holders: Vec::new(),
         pinned: None,
         answered_by: None,
-        source_metadata: Some(SourceMetadata {
-            content_length: 42,
-            content_type: Some("application/octet-stream".to_string()),
-            etag: Some("etag-from-materialized".to_string()),
-            last_modified: None,
-            source_version: None,
-            digests: Default::default(),
-        }),
+        content_type: Some("application/octet-stream".to_string()),
     };
 
     let response = build_object_response("https://drs.example.test", &resolved);
@@ -520,14 +512,7 @@ fn content_response_aliases() {
         holders: Vec::new(),
         pinned: None,
         answered_by: None,
-        source_metadata: Some(SourceMetadata {
-            content_length: 42,
-            content_type: Some("application/octet-stream".to_string()),
-            etag: Some("etag-from-materialized".to_string()),
-            last_modified: None,
-            source_version: None,
-            digests: Default::default(),
-        }),
+        content_type: Some("application/octet-stream".to_string()),
     };
 
     let response = build_object_response("https://drs.example.test", &resolved);
@@ -567,7 +552,7 @@ fn names_versioned_objects() {
             requested_id: arn.to_string(),
             size: 42,
             hashes: Default::default(),
-            source_metadata: None,
+            content_type: None,
             location: None,
             origin: None,
             holders: Vec::new(),
@@ -643,7 +628,7 @@ async fn routed_uses_origin() {
         requested_id: arn.to_string(),
         size: 42,
         hashes: Default::default(),
-        source_metadata: None,
+        content_type: None,
         location: None,
         origin,
         holders: Vec::new(),
@@ -729,7 +714,7 @@ fn pinned_holder_url() {
         requested_id: "/realm/version".to_string(),
         size: 42,
         hashes: Default::default(),
-        source_metadata: None,
+        content_type: None,
         location: None,
         origin: Some("https://answered.example".to_string()),
         holders: vec![test_node_id()],
@@ -759,7 +744,7 @@ fn local_holder_pinned() {
         requested_id: "/realm/version".to_string(),
         size: 42,
         hashes: Default::default(),
-        source_metadata: None,
+        content_type: None,
         location: Some(materialized_location(blake3)),
         origin: None,
         holders: vec![test_node_id()],
@@ -926,7 +911,9 @@ mod global {
         assert_eq!(served.status(), StatusCode::OK);
         assert_eq!(served.headers()[http::header::CONTENT_LENGTH], "5");
         assert_eq!(body(served).await, "bytes");
-        assert_eq!(object(&node, &id).await["size"], 5);
+        let found = object(&node, &id).await;
+        assert_eq!(found["size"], 5);
+        assert_eq!(found["mime_type"], "text/plain; charset=utf-8");
 
         let anonymous = resolve(&node, (None, None), &id, (false, None)).await;
         assert_eq!(anonymous.status(), StatusCode::NOT_FOUND);
@@ -1132,6 +1119,8 @@ mod global {
         );
         // A caller who may not read the local copy is refused the distributed one too.
         let known = format!("{DATA_PREFIX}{}", blake3::hash(b"bytes").to_hex());
+        let found = object(&node, &known).await;
+        assert_eq!(found["mime_type"], "text/plain; charset=utf-8");
         assert_eq!(
             object_status(&node, &node.stranger, &known).await,
             StatusCode::FORBIDDEN

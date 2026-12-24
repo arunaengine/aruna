@@ -375,10 +375,7 @@ pub(super) fn build_object_response(
         description: None,
         size: Some(resolved.size),
         checksums,
-        mime_type: resolved
-            .source_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.content_type.clone()),
+        mime_type: resolved.content_type.clone(),
         aliases,
         access_methods,
         contents: None,
