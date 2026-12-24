@@ -738,7 +738,6 @@ async fn expects_the_decision() {
 #[test]
 fn enters_unlisted_documents() {
     let node = Checked::new(named_kind(), 1);
-    let whole = node.check(&node.old.from, "whole.json");
     let rows = node_rows(&node.old.from);
     let entries = (rows.iter()).filter(|((space, _), _)| space == names::SHARD_MANIFEST_KEYSPACE);
     let entries = entries.map(|((_, key), value)| (key, decode::<ShardManifestEntry>(value)));
@@ -764,6 +763,14 @@ fn enters_unlisted_documents() {
         shard: u32::from_be_bytes(*key[24..].first_chunk().unwrap()),
     };
     let (save, _) = entries.iter().find(|(_, entry)| is_save(entry)).unwrap();
+    let gone = replaced.target.storage_key();
+    insert(
+        &open_database(&node.old.from),
+        names::VAULT_RETIRED_KEYSPACE,
+        &gone,
+        b"",
+    );
+    let whole = node.check(&node.old.from, "whole.json");
     let main = open_database(&node.old.from);
     let manifest = main.keyspace(names::SHARD_MANIFEST_KEYSPACE, KeyspaceOptions::default());
     manifest.unwrap().remove(document.as_slice()).unwrap();
@@ -773,14 +780,11 @@ fn enters_unlisted_documents() {
         &shard_manifest_key(&placement(save), &replaced.target),
         &encoded(&replaced).unwrap(),
     );
-    let gone = replaced.target.storage_key();
-    insert(&main, names::VAULT_RETIRED_KEYSPACE, &gone, b"");
     drop(main);
 
     let same = |path: &Path| {
         let text = std::fs::read_to_string(path).unwrap();
         let lines = text.lines().filter(|line| line.starts_with("{\"entry\""));
-        let lines = lines.filter(|line| !line.contains("vault_retired"));
         lines.map(String::from).collect::<Vec<_>>()
     };
     let after = node.check(&node.old.from, "after.json");

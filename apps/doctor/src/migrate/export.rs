@@ -13,7 +13,7 @@ use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
-    REALM_CONFIG_KEYSPACE, USER_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, USER_KEYSPACE, VAULT_RETIRED_KEYSPACE,
 };
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::reducer_state_key;
@@ -55,6 +55,8 @@ pub(super) struct NodeStates {
     pub(super) roles: Vec<(AdminDocumentTarget, Vec<Role>)>,
     /// Changes that did not reach every node.
     pub(super) open_changes: Vec<OpenChange>,
+    /// The saves of vaults that a later save replaced here, by the keys of their rows.
+    pub(super) replaced_saves: Vec<Vec<u8>>,
 }
 
 pub async fn export_states(request: ExportRequest) -> Result<(), CliError> {
@@ -105,6 +107,9 @@ impl NodeStates {
             states,
             roles,
             open_changes: serde_json::from_slice(&open).map_err(std::io::Error::from)?,
+            replaced_saves: (rows(VAULT_RETIRED_KEYSPACE)?.into_iter())
+                .map(|(key, _)| key)
+                .collect(),
         };
         let mut documents: Vec<_> = (node.roles.iter())
             .map(|(target, _)| target.clone())

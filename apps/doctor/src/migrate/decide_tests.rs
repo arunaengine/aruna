@@ -220,6 +220,7 @@ fn holding(seed: u8, states: Vec<AdminDocumentState>) -> NodeStates {
         states,
         roles: Vec::new(),
         open_changes: Vec::new(),
+        replaced_saves: Vec::new(),
     }
 }
 

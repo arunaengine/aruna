@@ -3,17 +3,19 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::announce::tests::nodes::{
-    admit, hand_over, meet, stored_config, wait_until, write_rows,
+    admit, check_folder, hand_over, meet, stored_config, wait_until, write_rows,
 };
+use super::super::compare::Comparison;
 use super::super::decide::realm_key;
 use super::super::decide::tests::{decided, decided_by};
 use super::super::export::tests::states_of;
 use super::super::rows::decode;
 use super::super::tests::OldFolder;
 use super::*;
+use crate::bundle::tests::insert;
 use crate::copy::tests::{NodeRows, node_rows};
 use crate::merge::peer_tests::Peer;
-use crate::tests::fixtures::named_kind;
+use crate::tests::fixtures::{named_kind, open_database};
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::document::DocumentTarget;
 use aruna_core::keyspaces::{
@@ -32,8 +34,10 @@ use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId, RealmNodeKind,
 };
 use aruna_core::structs::identity::user::User;
+use aruna_core::structs::identity::user::vault::{VaultRevision, head_rows};
 use aruna_ops_identity::groups::deletion::coordinator::InstallOnboardingOperation;
 use aruna_ops_identity::onboarding::issue_ticket::{IssueSyncInput, IssueSyncOperation};
+use commonstorage::KeyspaceOptions;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeSet;
 use tokio::runtime::Runtime;
@@ -88,6 +92,110 @@ async fn nodes_agree_afterwards() {
         });
         assert_eq!(differ.collect::<Vec<_>>(), Vec::<String>::new());
     }
+}
+
+// One node missed that a save of a vault was replaced and that its user then deleted the vault. The
+// deletion names only the later save, so nothing else would tell the node that its save is gone.
+#[tokio::test]
+async fn deleted_saves_stay() {
+    let folders = [1, 2, 3].map(|number| OldFolder::new(named_kind(), number));
+    let rows = node_rows(&folders[0].from);
+    let first = rows
+        .iter()
+        .find(|((space, _), _)| space == VAULT_REVISION_KEYSPACE);
+    let first: VaultRevision = decode(first.unwrap().1).unwrap();
+    let keys = folders.each_ref().map(|folder| {
+        let state = (NODE_STATE_KEYSPACE.to_string(), NODE_STATE_KEY.to_vec());
+        let state: PersistedNodeState = decode(&node_rows(&folder.from)[&state]).unwrap();
+        iroh::SecretKey::from_bytes(&state.net_secret_key)
+    });
+    let author = keys.iter().find(|key| key.public() == first.node_id);
+    let after = |save: &VaultRevision, payload| {
+        let mut next = VaultRevision {
+            revision_id: save.revision_id.increment().unwrap(),
+            predecessors: vec![save.revision_id],
+            payload,
+            signature: None,
+            ..save.clone()
+        };
+        next.signature = Some(author.unwrap().sign(&next.signing_bytes().unwrap()));
+        next
+    };
+    let second = after(&first, first.payload.clone());
+    let deletion = after(&second, None);
+    for folder in &folders[1..] {
+        let database = open_database(&folder.from);
+        for save in [&second, &deletion] {
+            let (writes, deletes) = head_rows(save, &save.to_bytes().unwrap()).unwrap();
+            for (space, key, value) in &writes {
+                insert(&database, space, key, value);
+            }
+            for (space, key) in deletes {
+                let rows = database.keyspace(space, KeyspaceOptions::default());
+                rows.unwrap().remove(key).unwrap();
+            }
+        }
+    }
+    let (nodes, cut) = decided_by(folders.map(|folder| {
+        assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
+        states_of(folder)
+    }));
+    let heads = |rows: &NodeRows| {
+        let saves = rows
+            .iter()
+            .filter(|((space, _), _)| space == VAULT_REVISION_KEYSPACE);
+        let saves = saves.map(|(_, value)| decode::<VaultRevision>(value).unwrap());
+        let of_user = saves.filter(|save| save.user_id == first.user_id);
+        of_user.map(|save| save.revision_id).collect::<Vec<_>>()
+    };
+    assert_eq!(heads(&node_rows(&nodes[0].0.to)), [first.revision_id]);
+    for (number, (folder, _)) in (1..).zip(&nodes) {
+        let request = TakeRequest {
+            database_path: folder.to.clone(),
+            cut: cut.clone(),
+        };
+        take(&request).await.unwrap();
+        let rows = node_rows(&folder.to);
+        // The first node learns of the deletion from the announcements of the others.
+        let expected: &[Ulid] = match number {
+            1 => &[],
+            _ => &[deletion.revision_id],
+        };
+        assert_eq!(heads(&rows), expected, "node {number}");
+        let gone = [&first, &second].map(|save| save.target().storage_key().to_vec());
+        // The first node never had the second one.
+        for key in &gone[..number.min(2)] {
+            let marker = (VAULT_RETIRED_KEYSPACE.to_string(), key.clone());
+            assert!(rows.contains_key(&marker), "node {number}");
+        }
+        let told = rows
+            .iter()
+            .filter_map(|((space, _), value)| match &space[..] {
+                SHARD_MANIFEST_KEYSPACE => {
+                    Some(decode::<ShardManifestEntry>(value).unwrap().target)
+                }
+                SYNC_OUTBOX_KEYSPACE => Some(decode::<DocumentOutboxRecord>(value).unwrap().target),
+                _ => None,
+            });
+        let told = told.filter(|target| matches!(target, DocumentTarget::VaultRevision { .. }));
+        let mut told = told.map(|target| target.storage_key().to_vec());
+        assert!(told.all(|key| !gone.contains(&key)), "node {number}");
+    }
+    let folders = nodes
+        .iter()
+        .flat_map(|(folder, _)| [&folder.from, &folder.to]);
+    let files: Vec<_> = folders.map(|folder| check_folder(folder)).collect();
+    let mut found = Comparison::read(&files).unwrap();
+    found.expected.retain(|text| text.starts_with("vault "));
+    let expected = format!(
+        "vault {}: changed on new by the decision of the realm",
+        first.user_id
+    );
+    assert_eq!(found.expected, [expected]);
+    found
+        .differences
+        .retain(|text| text.contains(" on new: ") || text.contains("is new on"));
+    assert_eq!(found.differences, Vec::<String>::new());
 }
 
 #[tokio::test]

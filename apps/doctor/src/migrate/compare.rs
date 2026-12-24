@@ -30,13 +30,14 @@ pub(super) const GRAPH_STATES: &str = "graph states";
 /// The kinds that the realm settles as a whole, so that no holder announces them.
 const SETTLED: [&str; 2] = ["group", "user"];
 /// All kinds that the realm decides over.
-const DECIDED: [&str; 6] = [
+const DECIDED: [&str; 7] = [
     "distributed bucket",
     "group",
     "realm rights",
     "realm settings",
     "revoked token",
     "user",
+    "vault",
 ];
 
 /// What a YES does not promise.
@@ -272,7 +273,8 @@ impl Comparison {
             return;
         }
         let has_decided = !self.nodes[new].line.waits && DECIDED.contains(&name.kind.as_str());
-        // The realm decides over what its nodes held differently, and `decide` names it.
+        // The realm decides over what its nodes held differently. `decide` names all of it but the
+        // replaced saves of vaults.
         let is_decided = has_decided && differed;
         let others = self.of_form(Form::Old);
         let mut others = others.into_iter().map(|other| &entries[other]);
@@ -300,7 +302,7 @@ impl Comparison {
                     self.expected.push(text);
                     changes.clear();
                 }
-                // The decision moves the floor of the revocations.
+                // The decision moves the floor of the revocations and marks replaced saves.
                 if !has_decided {
                     changes.extend(tell_facts(&names, &[&old.own, &new.own]));
                 }

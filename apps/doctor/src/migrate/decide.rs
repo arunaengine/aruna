@@ -61,6 +61,8 @@ pub(super) struct RealmCut {
     /// The nodes that had a part in it, each with the sum of the states it held.
     pub(super) nodes: Vec<(NodeId, [u8; 32])>,
     pub(super) events: Vec<Signed<StateEvent>>,
+    /// The saves of vaults that a later save replaced on any node.
+    pub(super) replaced_saves: BTreeSet<Vec<u8>>,
 }
 
 impl RealmCut {
@@ -123,6 +125,9 @@ fn decide(request: &DecideRequest) -> Result<usize, BackupError> {
         realm_id: nodes[0].realm_id,
         nodes: members,
         events,
+        replaced_saves: (nodes.into_iter())
+            .flat_map(|node| node.replaced_saves)
+            .collect(),
     };
     cut.write(&request.output)?;
     Ok(cut.events.len())

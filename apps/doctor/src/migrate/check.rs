@@ -398,7 +398,9 @@ impl Check {
                 let user_id = UserId::from_storage_key(key)?;
                 self.user(user_id).count("record", key, &encoded(&user)?);
             }
-            names::VAULT_REVISION_KEYSPACE | names::USER_KEY_KEYSPACE => {
+            names::VAULT_REVISION_KEYSPACE
+            | names::USER_KEY_KEYSPACE
+            | names::VAULT_RETIRED_KEYSPACE => {
                 let (user_id, revision_id) = parse_watch_key(key)?;
                 let place = self.place(&DocumentTarget::VaultRevision {
                     realm_id: self.config.realm_id,
@@ -407,10 +409,13 @@ impl Check {
                 });
                 let fact = match name {
                     names::USER_KEY_KEYSPACE => "public keys",
+                    names::VAULT_RETIRED_KEYSPACE => "replaced saves",
                     _ => "saves",
                 };
                 let held = self.entry("vault", &user_id.to_string(), place);
-                held.count(fact, key, value);
+                // Another holder may never have had the replaced save.
+                let is_own = name == names::VAULT_RETIRED_KEYSPACE;
+                held.add_row(fact.into(), is_own, key, value);
             }
             names::DISTRIBUTION_KEYSPACE => {
                 let id = Ulid::from_bytes(id_bytes(key)?).to_string();
