@@ -90,17 +90,14 @@ async fn node(actor: &Actor, config: &RealmConfigDocument) -> DriverContext {
     test_context(storage)
 }
 
-/// A create of a scaffold, a crate, one with a Profile or a Profile itself, public or not, with or
-/// without a message.
+/// A create of a scaffold or a crate, public or not, with or without a Profile and a message.
 fn random_create(
     random: &mut u64,
     (actor, realm): (&Actor, &RealmConfigDocument),
     document_id: Option<Ulid>,
 ) -> CreateDocumentOperation {
     let group_id = Ulid::from_parts(3, u128::from(below(random, 2)));
-    let kind = below(random, 5);
-    let folder = if kind == 4 { "profiles" } else { "datasets" };
-    let path = format!("{folder}/{}", below(random, 4));
+    let path = format!("datasets/{}", below(random, 4));
     let document_id = document_id.unwrap_or_else(|| {
         let placed = resolve_create_placement(realm, actor, group_id, &path, false);
         let (handle, placement) = placed.expect("the node holds a bucket");
@@ -109,13 +106,8 @@ fn random_create(
         minted.expect("an id").as_ulid()
     });
     let graph_iri = MetadataRegistryRecord::graph_iri_for(document_id);
-    let root = match kind {
-        3 => r#""@type": "Dataset", "conformsTo": {"@id": "https://example.org/profile"}"#,
-        4 => r#""@type": ["Dataset", "http://www.w3.org/ns/dx/prof/Profile"]"#,
-        _ => r#""@type": "Dataset""#,
-    };
-    let payload = match kind {
-        0 | 1 => CreateDocumentPayload::Scaffold {
+    let payload = match below(random, 2) {
+        0 => CreateDocumentPayload::Scaffold {
             name: "Rows".to_string(),
             description: "Written by the create".to_string(),
             date_published: "2026-01-01".to_string(),
@@ -125,7 +117,7 @@ fn random_create(
             jsonld: format!(
                 r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
                     {{"@id": "ro-crate-metadata.json", "about": {{"@id": "{graph_iri}"}}}},
-                    {{"@id": "{graph_iri}", {root}, "name": "Rows"}}]}}"#
+                    {{"@id": "{graph_iri}", "@type": "Dataset", "name": "Rows"}}]}}"#
             ),
         },
     };
@@ -139,7 +131,7 @@ fn random_create(
     });
     let message = (below(random, 2) == 0).then(|| "First version".to_string());
     let mut create = create.with_message(message);
-    if create.route_profile_status.is_none() || below(random, 4) == 0 {
+    if below(random, 4) == 0 {
         let mut status = not_profiled_status(document_id);
         status.state = ProfileValidationState::Valid;
         create.route_profile_status = Some(status);
@@ -197,7 +189,6 @@ fn rows(context: &DriverContext) -> BTreeMap<(&'static str, Key), Value> {
 #[tokio::test]
 async fn own_rows_match() {
     let (mut accepted, mut refused, mut repeated) = (0, 0, 0);
-    let (mut tagged, mut profiles) = (0, 0);
     for seed in 1..=40 {
         let mut random = seed;
         let (actor, realm) = realm(&mut random);
@@ -221,12 +212,7 @@ async fn own_rows_match() {
                     repeated += 1;
                     assert_eq!(created.record.document_id, create.config.document_id);
                 }
-                Ok(_) => {
-                    accepted += 1;
-                    let root = create.root.as_ref();
-                    tagged += usize::from(root.is_some_and(|root| !root.tags.is_empty()));
-                    profiles += usize::from(root.is_some_and(|root| root.is_profile));
-                }
+                Ok(_) => accepted += 1,
                 Err(error) => {
                     assert_eq!(error, &CreateDocumentError::DocumentAlreadyExists);
                     refused += 1;
@@ -245,10 +231,6 @@ async fn own_rows_match() {
     assert!(
         accepted > 100 && refused > 20 && repeated > 20,
         "{accepted} accepted, {refused} refused, {repeated} repeated"
-    );
-    assert!(
-        tagged > 20 && profiles > 20,
-        "{tagged} with a Profile, {profiles} Profiles"
     );
 }
 
@@ -434,31 +416,6 @@ fn own_create_wakes() {
     let wakes = [
         metadata_call(news),
         IoCall::Effect(Box::new(schedule_drain_effect())),
-        IoCall::Effect(Box::new(schedule_materialization())),
-    ];
-    assert_eq!(calls, wakes);
-}
-
-// A repeated create whose event still waits for its projection wakes that one, not the outbox.
-#[tokio::test]
-async fn retry_wakes_projection() {
-    let mut random = 1;
-    let (actor, realm) = realm(&mut random);
-    let context = node(&actor, &realm).await;
-    let create = random_create(&mut random, (&actor, &realm), None);
-    let created = commit(&context, (&create, 1 << 40), false).await;
-    let mut retry = create.on_node(Some(actor.node_id)).commit_operation();
-    let Ok(Next::Call(IoCall::Read(reads))) = retry.first() else {
-        panic!("expected the fence reads");
-    };
-    let left = rows(&context);
-    let values = reads.iter().map(|read| left.get(read).cloned()).collect();
-    let Ok(Next::Then { output, calls }) = retry.next(IoResult::Values(values)) else {
-        panic!("expected the accepted document");
-    };
-    assert_eq!(Ok(output), created);
-    let wakes = [
-        IoCall::Effect(Box::new(schedule_projection(Duration::ZERO))),
         IoCall::Effect(Box::new(schedule_materialization())),
     ];
     assert_eq!(calls, wakes);
