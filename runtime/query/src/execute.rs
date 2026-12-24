@@ -239,6 +239,7 @@ impl<'a> Worker<'a> {
     }
 
     async fn inspect(&self, file: &InputFile, offset: u64, rows: u64) -> WorkerReply {
+        keep_order(&self.context);
         let frame = self.frame(std::slice::from_ref(file)).await?;
         let columns = columns(frame.schema().as_arrow());
         self.context
@@ -341,6 +342,14 @@ impl<'a> Worker<'a> {
             bytes: size,
         })
     }
+}
+
+/// Has `context` read each file in one piece: the parts of a split file arrive in any order.
+pub(crate) fn keep_order(context: &SessionContext) {
+    let state = context.state_ref();
+    let mut state = state.write();
+    let options = state.config_mut().options_mut();
+    options.optimizer.repartition_file_scans = false;
 }
 
 /// The rows of the files at `urls`, all of one text or columnar format; a CSV or TSV file's

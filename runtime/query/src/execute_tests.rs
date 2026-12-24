@@ -475,6 +475,36 @@ async fn partial_reads_fail() {
     );
 }
 
+/// Splits files of any size into parts, as the engine splits those from 10 MiB on.
+fn split_files(worker: &Worker<'_>) {
+    let state = worker.context.state_ref();
+    let mut state = state.write();
+    let options = state.config_mut().options_mut();
+    options.execution.target_partitions = 4;
+    options.optimizer.repartition_file_min_size = 0;
+}
+
+/// Stores `files` as they are named and binds them to `alias` as one table of `format`.
+async fn text_table(
+    worker: &Worker<'_>,
+    alias: &str,
+    format: FileFormat,
+    files: &[(&str, &str)],
+) -> InputTable {
+    let store = worker.store("data").unwrap();
+    for (key, text) in files {
+        let path = Path::parse(key).unwrap();
+        store.put(&path, text.to_string().into()).await.unwrap();
+    }
+    InputTable {
+        alias: alias.to_string(),
+        files: (files.iter())
+            .map(|(key, _)| input(key, format, FileCompression::None))
+            .collect(),
+        iceberg: None,
+    }
+}
+
 const SPECIAL_KEY: &str = "runs/Übersicht [50%~#1].parquet";
 
 #[tokio::test]
@@ -523,4 +553,30 @@ async fn stores_special_keys() {
     let store = worker.store("data").unwrap();
     let stored = store.head(&Path::parse(SPECIAL_KEY).unwrap()).await;
     assert!(stored.is_ok(), "{stored:?}");
+}
+
+#[tokio::test]
+async fn inspects_in_order() {
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    split_files(&worker);
+    let lines: String = (0..100_000)
+        .map(|id| format!("{{\"id\":{id}}}\n"))
+        .collect();
+    let files = [("runs/long.jsonl", lines.as_str())];
+    let table = text_table(&worker, "long", FileFormat::JsonLines, &files).await;
+    let task = QueryTask::Inspect {
+        file: table.files[0].clone(),
+        offset: 90_000,
+        rows: 3,
+    };
+
+    let answer = run(&worker, &task).await;
+
+    let Ok(QueryOutput::Inspected(report)) = answer else {
+        panic!("expected a report, got {answer:?}")
+    };
+    let expected = [90_000, 90_001, 90_002].map(|id| serde_json::json!({ "id": id }));
+    assert_eq!(report.rows, expected);
 }
