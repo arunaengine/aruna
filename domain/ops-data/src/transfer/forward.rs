@@ -51,6 +51,7 @@ impl From<PublishError> for PublishRefusal {
             PublishError::Storage(_) | PublishError::SignUnavailable(_) => {
                 Self::Unavailable("the publisher could not commit the change".to_string())
             }
+            PublishError::Behind => Self::Unavailable(error.to_string()),
             other => Self::Rejected(other.to_string()),
         }
     }

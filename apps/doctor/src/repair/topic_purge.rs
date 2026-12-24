@@ -24,6 +24,8 @@ pub struct PurgeOutput {
     cursors: usize,
     quarantine: usize,
     outbox: usize,
+    /// Unsent changes of users, groups and the realm, which stay in the outbox.
+    outbox_kept: usize,
     /// Topic ops and fan-out cursors deleted; zero on a dry run.
     ops_deleted: usize,
     fanout_deleted: usize,
@@ -72,23 +74,14 @@ fn purge_output(
         usage: &usage,
         outbox: &outbox,
     };
-    let mut unsent = Vec::new();
+    let mut kept = 0;
     let cleanup = topic_rows::topic_rows(&db, &[topic], rows, |record| {
         let queued = record.target.sync_topic_id(realm_id, &record.placement) == topic;
-        if let DocumentOutboxEvent::AdminOperation { event, .. } = &record.event
-            && queued
-        {
-            unsent.push(event.event_id.to_string());
-        }
-        queued
+        // Later changes name these by their numbers. They go out once the topic is back.
+        let stays = queued && matches!(record.event, DocumentOutboxEvent::AdminOperation { .. });
+        kept += usize::from(stays);
+        queued && !stays
     })?;
-    // Other nodes would let every later change of this node wait for the missing one.
-    if !unsent.is_empty() {
-        return Err(ExplorerError::Refused(format!(
-            "topic {topic} holds admin events that were not sent yet: {}; start the node and let it send them first",
-            unsent.join(", ")
-        )));
-    }
     // A run that removed the topic before its rows were durable repeats to remove the rows.
     let rows_left =
         !(cleanup.cursors.is_empty() && cleanup.quarantine.is_empty() && cleanup.outbox.is_empty());
@@ -102,6 +95,7 @@ fn purge_output(
         cursors: cleanup.cursors.len(),
         quarantine: cleanup.quarantine.len(),
         outbox: cleanup.outbox.len(),
+        outbox_kept: kept,
         ops_deleted: 0,
         fanout_deleted: 0,
     };
@@ -329,16 +323,14 @@ mod tests {
             vec![(b"config".as_slice(), row)],
         );
 
+        genesis(&open_sync(&open_database(&store.path)), topic);
+
         for apply in [false, true] {
-            let error = run(&store, &topic.to_string(), apply).unwrap_err();
-            let ExplorerError::Refused(reason) = error else {
-                panic!("not refused: {error}");
-            };
-            assert!(
-                reason.contains(&Ulid::from_parts(7, 7).to_string()),
-                "{reason}"
-            );
+            let output = run(&store, &topic.to_string(), apply).unwrap();
+            assert_eq!((output.outbox, output.outbox_kept), (0, 1));
+            assert_eq!(output.ops_deleted, usize::from(apply));
         }
+        assert!(!topic_exists(&store, &topic));
         assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE).len(), 3);
     }
 

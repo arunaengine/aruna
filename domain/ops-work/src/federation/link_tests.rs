@@ -3,19 +3,29 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
 use aruna_core::federation::{
     AcceptedRealms, FederationSettings, RealmDescriptor, RegistrationMode,
 };
 use aruna_core::handoff::secret_nonce;
+use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::reducer::decode_reducer_state;
+use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::time::unix_timestamp_secs;
 use aruna_core::types::{Key, KeySpace, Value};
+use aruna_ops_identity::realm::claim_admin::{ClaimInitialInput, ClaimInitialOperation};
+use aruna_ops_identity::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
+use aruna_ops_identity::realm::set_admin::{SetAdminConfig, SetAdminOperation};
 use aruna_ops_identity::users::update_user::{UserWrite, UserWritten};
 use aruna_runner::driver::drive_retry;
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::{run_between, task_context, write_entries};
+use aruna_storage::storage::memory::MemoryStorage;
 use ed25519_dalek::SigningKey;
 use tempfile::{TempDir, tempdir};
 use url::Url;
@@ -441,4 +451,97 @@ async fn unlink_cuts_first() {
     assert!(config.user_cutoff(&foreign(), now).is_some());
     let replay = drive(link(local(2), confirmation, now), &context).await;
     assert_eq!(replay, Err(LinkLoginError::CutOff));
+}
+
+// An administrator who loses the right while they unlink the login of another account changes the
+// account no more. Other nodes would refuse the change and keep the login.
+#[tokio::test]
+async fn unlink_checks_again() {
+    let first = actor(local(2));
+    let set_admin = |admin| {
+        SetAdminOperation::new(SetAdminConfig {
+            actor: first.clone(),
+            auth_context: AuthContext::from(&first),
+            user_id: local(3),
+            admin,
+        })
+    };
+    let user = User {
+        user_id: local(4),
+        name: "linked".to_string(),
+        subject_ids: Vec::new(),
+        alias_user_ids: [foreign()].into(),
+        attributes: Default::default(),
+    };
+    let copy_of = async |context: &DriverContext| {
+        let rows = MemoryStorage::rows(&context.storage_handle).into_iter();
+        let rows = rows.map(|((space, key), value)| (space, key, value));
+        let copy = task_context(MemoryStorage::open());
+        write_entries(&copy.storage_handle, rows.collect()).await;
+        copy
+    };
+    let base = task_context(MemoryStorage::open());
+    let found = CreateRealmOperation::new(CreateRealmConfig {
+        actor: first.clone(),
+        realm_description: "realm".to_string(),
+        oidc_providers: Vec::new(),
+        node_location: None,
+        node_weight: None,
+        node_labels: Default::default(),
+    });
+    drive(found, &base).await.unwrap();
+    let actor = first.clone();
+    let claim = ClaimInitialOperation::new(ClaimInitialInput { actor });
+    drive(claim, &base).await.unwrap();
+    drive(set_admin(true), &base).await.unwrap();
+    let bytes = user.to_bytes(&first).unwrap();
+    put(&base, USER_KEYSPACE, local(4).to_bytes(), bytes).await;
+    // The loss comes as finished rows, since an operation would wait for the paused one.
+    let after = copy_of(&base).await;
+    drive(set_admin(false), &after).await.unwrap();
+    let before = MemoryStorage::rows(&base.storage_handle);
+    let loss = MemoryStorage::rows(&after.storage_handle).into_iter();
+    let loss = loss.filter(|(row, value)| before.get(row) != Some(value));
+    let loss: Vec<_> = loss
+        .map(|((space, key), value)| (space, key, value))
+        .collect();
+
+    let mut refused = false;
+    for at in 0.. {
+        let context = copy_of(&base).await;
+        let caller = self::actor(local(3));
+        let unlink = UnlinkLoginOperation::new(UnlinkLoginConfig {
+            auth_context: AuthContext::from(&caller),
+            actor: caller,
+            user_id: local(4),
+            alias: foreign(),
+            now: unix_timestamp_secs(),
+        });
+        let lose = write_entries(&context.storage_handle, loss.clone());
+        let running = drive(unlink, &context);
+        let Some(done) = run_between(&context.storage_handle, at, running, lose).await else {
+            assert!(refused, "the right never went before the change");
+            break;
+        };
+        refused |= done == Err(LinkLoginError::Unauthorized);
+        let rights = AdminDocumentTarget::Realm { realm_id: realm() };
+        let rows = MemoryStorage::rows(&context.storage_handle);
+        let state = &rows[&(DOCUMENT_STATE_KEYSPACE, reducer_state_key(&rights))];
+        let removed = decode_reducer_state(state).unwrap().clock;
+        let outbox = rows
+            .iter()
+            .filter(|((space, _), _)| *space == SYNC_OUTBOX_KEYSPACE);
+        for (_, record) in outbox {
+            let record: DocumentOutboxRecord = postcard::from_bytes(record).unwrap();
+            if let DocumentOutboxEvent::AdminOperation { event, .. } = record.event
+                && record.target == (DocumentTarget::User { user_id: local(4) })
+            {
+                let known = event.known_clocks.unwrap().rights;
+                assert!(
+                    !known.covers(&removed),
+                    "changed without the right at call {at}"
+                );
+            }
+        }
+    }
 }

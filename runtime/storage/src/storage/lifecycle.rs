@@ -192,7 +192,8 @@ fn read_series(db: &Database) -> Result<u32, StorageLibError> {
         Some(rows) => rows.get(&key)?,
         None => None,
     };
-    Ok(decode_series(row.as_deref()).map_err(ConversionError::from)?)
+    let broken = |_| ConversionError::InvalidLength(format!("{space}/author_series"));
+    Ok(decode_series(row.as_deref()).map_err(broken)?)
 }
 
 /// The database of the callers that name none, which are tests: `ARUNA_DATABASE` or the default.

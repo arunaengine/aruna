@@ -17,10 +17,11 @@ use aruna_core::events::{Event, NetEvent, SnapshotSignEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    CATCH_UP_KEYSPACE, DISTRIBUTION_ACCEPT_KEYSPACE, DISTRIBUTION_KEYSPACE,
-    DISTRIBUTION_LIFECYCLE_KEYSPACE, DISTRIBUTION_PUBLISHER_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
-    NODE_STATS_KEYSPACE,
+    CATCH_UP_KEYSPACE, COMPUTE_DEPARTURE_KEYSPACE, DISTRIBUTION_ACCEPT_KEYSPACE,
+    DISTRIBUTION_KEYSPACE, DISTRIBUTION_LIFECYCLE_KEYSPACE, DISTRIBUTION_PUBLISHER_KEYSPACE,
+    DOCUMENT_STATE_KEYSPACE, NODE_STATS_KEYSPACE,
 };
+use aruna_core::node::state::{LAST_CONTACT_KEY, restored_row};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::reducer::{AdminApplyStatus, AdminDocumentError, AdminDocumentState};
 use aruna_core::rows::values;
@@ -77,6 +78,8 @@ pub enum PublishError {
     Conflicted,
     #[error("a newer admin revision made this automatic request stale")]
     Dropped,
+    #[error("the publisher was restored from a backup and catches up first; try again soon")]
+    Behind,
     #[error("realm config document missing")]
     ConfigMissing,
     #[error("the request id was already used for another request or requester")]
@@ -242,12 +245,14 @@ impl PublishOperation {
             ),
             (document.storage_keyspace(), document.storage_key()),
             (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&self.target())),
+            restored_row(),
+            (COMPUTE_DEPARTURE_KEYSPACE, LAST_CONTACT_KEY.into()),
         ])
     }
 
     /// Validates the request against the head; admin requests continue to authorization.
     fn decide(&mut self, result: IoResult) -> PublishNext {
-        let [view, accepted, config, reducer] = values::<4>(result)?;
+        let [view, accepted, config, reducer, restored, contact] = values::<6>(result)?;
         if let Some(accepted) = accepted {
             let accepted: AcceptedRequest =
                 postcard::from_bytes(accepted.as_ref()).map_err(ConversionError::from)?;
@@ -257,6 +262,13 @@ impl PublishOperation {
                 return Err(PublishError::RequestReused);
             }
             return Ok(Next::Done(accepted.revision));
+        }
+        // Both hold a time. Until the first contact after a restore, peers may have later revisions
+        // of this set, and another one of the same number would end it for good.
+        let behind =
+            restored.is_some_and(|restored| contact.is_none_or(|contact| contact < restored));
+        if behind && view.is_some() {
+            return Err(PublishError::Behind);
         }
         self.stored = Stored {
             view: view

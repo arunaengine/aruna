@@ -9,6 +9,7 @@ use aruna_core::handle::Handle;
 use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::storage::distribution::presets::replica_layout;
+use aruna_core::structs::storage::distribution::request::PublishRefusal;
 use aruna_core::structs::storage::distribution::snapshot::install;
 use aruna_core::structs::storage::distribution::statement::{SetRoot, Statement, StatementKind};
 use aruna_core::structs::storage::distribution::{DistributionConfig, DistributionSettings};
@@ -115,7 +116,35 @@ fn view_value(snapshot: DistributionSnapshot) -> Value {
 fn begin(operation: &mut PublishOperation, values: [Option<Value>; 4]) -> PublishNext {
     assert_eq!(operation.transaction(), TransactionMode::Write);
     operation.first().unwrap();
-    operation.next(IoResult::Values(values.into()))
+    let mut values = Vec::from(values);
+    values.extend([None, None]);
+    operation.next(IoResult::Values(values))
+}
+
+// Peers may hold later revisions of a publisher that was restored. It signs none of its own before
+// it has heard from them, or two revisions of one number would end the set.
+#[test]
+fn restored_publisher_waits() {
+    let created = next_snapshot(realm(), None, &create()).unwrap();
+    let settings = DistributionRequest::ChangeSettings {
+        settings: DistributionSettings::default(),
+    };
+    let time = |ms: u64| Some(Value::from(ms.to_be_bytes().to_vec()));
+    let begun = |restored, contact| {
+        let mut operation = operation(PUBLISHER, settings.clone());
+        operation.first().unwrap();
+        let view = Some(view_value(created.clone()));
+        let values = vec![view, None, Some(config_value()), None, restored, contact];
+        operation.next(IoResult::Values(values))
+    };
+    assert_eq!(begun(time(300), None), Err(PublishError::Behind));
+    assert_eq!(begun(time(300), time(299)), Err(PublishError::Behind));
+    let refusal = PublishRefusal::from(PublishError::Behind);
+    assert!(matches!(refusal, PublishRefusal::Unavailable(_)));
+    for (restored, contact) in [(time(300), time(300)), (None, None), (None, time(1))] {
+        let check = begun(restored, contact);
+        assert!(matches!(check, Ok(Next::Call(IoCall::Read(_)))));
+    }
 }
 
 fn signed_reply(next: PublishNext) -> IoResult {
