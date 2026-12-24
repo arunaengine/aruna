@@ -1806,3 +1806,45 @@ async fn private_row_stays() {
     assert!(!stored.public);
     assert_eq!(stored.last_event_id, newer.event_id);
 }
+
+// A node that handed the document over gets only the delete of the registry entry. The start plans
+// its whole log again, which must not bring the entry back.
+#[tokio::test]
+async fn replay_keeps_delete() {
+    use aruna_core::document::{DocumentChange, DocumentChangeKind, DocumentSyncRevision};
+    use aruna_core::document_apply::registry::DeleteRegistryPlan;
+    use aruna_core::row_plan::PlanOperation;
+    use aruna_core::storage_entries::registry_write_entries;
+
+    let context = aruna_runner::testing::memory_context();
+    let event = create_event();
+    let record = &event.record;
+    let mut rows = registry_write_entries(record).expect("registry rows");
+    rows.push(create_event_entry(&event).expect("event log entry"));
+    write_entries(&context.storage_handle, rows).await;
+
+    let deleted_ms = record.updated_at_ms + 1;
+    let delete = DeleteRegistryPlan {
+        realm_id: record.realm_id,
+        group_id: record.group_id,
+        document_id: record.document_id,
+        change: DocumentChange {
+            base: None,
+            current: DocumentSyncRevision {
+                generation: deleted_ms,
+                event_id: Ulid::from_parts(deleted_ms, 1),
+                actor: node(3),
+                updated_at_ms: deleted_ms,
+            },
+            kind: DocumentChangeKind::Delete,
+            placement: PlacementRef::NIL,
+        },
+    };
+    let deleted = drive(PlanOperation::new(delete), &context).await;
+    deleted.expect("the delete applies");
+    let replayed = drive(ReplayPageOperation::new(None, Some(node(2))), &context).await;
+    replayed.expect("replay runs");
+    let read = DocumentRecordOperation::new(record.document_id);
+    let entry = drive(read, &context).await.expect("the entry is read");
+    assert_eq!(entry, None);
+}

@@ -9,6 +9,7 @@ use aruna_core::blob_paths::ResolvePathsOperation;
 use aruna_core::metadata::api::{ExportMetadataResult, RoCrateExportView};
 use aruna_core::structs::identity::auth::{AuthContext, Permission, SessionKind, SessionRef};
 use aruna_core::structs::storage::blob::BucketInfo;
+use aruna_core::structs::storage::data::identity::ObjectLocation;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structs::storage::share::{ShareLink, ShareTarget, TicketBody};
 use aruna_ops_data::distribution::resolve::{
@@ -19,11 +20,12 @@ use aruna_ops_data::metadata::api::MetadataApiError;
 use aruna_ops_data::metadata::api::export::ExportOperation;
 use aruna_ops_data::metadata::api::export_types::ExportMetadataRequest;
 use aruna_ops_data::metadata::forward::routed::export::ensure_export_limit;
+use aruna_ops_data::s3::object::head::{HeadObjectInput, HeadObjectOperation};
 use aruna_ops_data::shares::dataset::{
     DatasetFile, FilePlace, MemberSet, NamedSets, dataset_files, named_sets,
 };
 use aruna_ops_data::shares::rules::{
-    NodeScope, bucket_pattern, exact_pattern, relative_path, visit_context,
+    NodeScope, bucket_pattern, exact_pattern, opens_place, relative_path, visit_context,
 };
 use aruna_ops_data::transfer::status::read_view;
 use aruna_runner::driver::{drive, drive_until};
@@ -112,6 +114,10 @@ pub struct DatasetTicketRequest {
   global version, by content hash or by another member's ARN; other members serve their keys.
 - Parts on other nodes, in other distributed buckets or outside Aruna stay in the metadata
   only.
+- A file whose `@id` is a content hash is served with that content only, also when the path or
+  version beside it holds other bytes.
+- In buckets of other groups than the dataset's, only places and content the dataset named when
+  the link was made are listed.
 - Files the creator can no longer read, and parts in buckets this node lacks, are left out."#,
     responses(
         (status = 200, description = "The dataset and its local parts", body = DatasetView, example = json!({"dataset_id": "01JMETADATA0123456789ABCDE", "rocrate": {"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": []}, "files": [{"entity_id": "https://w3id.org/aruna/data/<blake3>", "name": "table.csv", "kind": "file"}]})),
@@ -125,13 +131,15 @@ pub async fn read_dataset(
     headers: HeaderMap,
 ) -> ServerResult<Json<DatasetView>> {
     let (link, _) = visited_link(&state, &headers).await?;
-    let (document_id, rocrate, parts) = local_parts(&state, &link).await?;
+    let (document_id, rocrate, parts) = local_parts(&state, &link, None).await?;
     let mut visible = Vec::new();
     for part in parts {
         // A part in a bucket this node does not hold is skipped, never the whole dataset.
         let readable = match part.folder {
-            true => bucket_info(&state, &part.bucket).await.is_ok(),
-            false => reads_object(&state, &link, &part.bucket, &part.key).await,
+            true => part_scope(&state, &link, &part.bucket, &part.key, None, true)
+                .await
+                .is_ok(),
+            false => reads_object(&state, &link, &part.bucket, &part.key, part.content()).await,
         };
         if readable {
             visible.push(DatasetFileView {
@@ -178,11 +186,8 @@ pub async fn list_part(
             "this part is a file; request a ticket for it".into(),
         ));
     }
-    let prefix = part.key.clone();
-    let (bucket, info, auth) = part_scope(&state, &link, &part.bucket, |base| {
-        format!("{base}{}**", exact_pattern(&prefix))
-    })
-    .await?;
+    let (bucket, info, auth) =
+        part_scope(&state, &link, &part.bucket, &part.key, None, true).await?;
     let list = VisitListQuery {
         prefix: query.prefix,
         cursor: query.cursor,
@@ -233,7 +238,8 @@ pub async fn dataset_ticket(
             ));
         }
     };
-    let (bucket, info, auth) = object_scope(&state, &link, &part.bucket, &key).await?;
+    let (bucket, info, auth) =
+        object_scope(&state, &link, &part.bucket, &key, part.content()).await?;
     let permission = (Permission::READ, "share.read");
     authorize_object(&state, &auth, (&bucket, &info), &key, permission).await?;
     let version = match part.version_id {
@@ -246,7 +252,7 @@ pub async fn dataset_ticket(
     Ok(Json(sign_ticket(
         (&link, visit_end),
         (&bucket, &key),
-        version,
+        (version, Some(request.entity_id)),
     )?))
 }
 
@@ -261,8 +267,47 @@ pub(crate) async fn resolve_dataset(
     let (record, _) = export_here(state, auth.clone(), document_id)
         .await
         .map_err(export_error)?;
-    let target = ShareTarget::Dataset { document_id };
+    let target = ShareTarget::Dataset {
+        document_id,
+        places: None,
+        contents: Vec::new(),
+    };
     Ok((record.group_id, target, record.permission_path))
+}
+
+/// Notes on a new dataset link where the dataset names data in buckets of other groups.
+pub(crate) async fn note_places(state: &ServerState, link: &mut ShareLink) -> ServerResult<()> {
+    let ShareTarget::Dataset { document_id, .. } = link.target else {
+        return Ok(());
+    };
+    let (mut noted, mut contents) = (Vec::new(), Vec::new());
+    for part in local_parts(state, link, None).await?.2 {
+        let (bucket, key) = (part.bucket, part.key);
+        let info = bucket_info(state, &bucket).await;
+        if info.is_ok_and(|info| info.group_id != link.group_id) {
+            // The key of a copy that the hash or version led to is no place the dataset names.
+            if let FilePlace::Hash(hash, path, _) = &part.file.place {
+                contents.push(*hash);
+                let named = |path: &ObjectLocation| path.bucket == bucket && path.key == key;
+                if !path.as_ref().is_some_and(named) {
+                    continue;
+                }
+            }
+            noted.push(match part.folder {
+                true => ShareTarget::Folder {
+                    bucket,
+                    prefix: key,
+                },
+                false => ShareTarget::Object { bucket, key },
+            });
+        }
+    }
+    link.target = ShareTarget::Dataset {
+        document_id,
+        places: Some(noted),
+        contents,
+    };
+    Ok(())
 }
 
 /// Checks that a ticket names an object the link still covers, and returns its scope.
@@ -279,12 +324,12 @@ pub(crate) async fn ticket_scope(
             false => Err(unavailable()),
         };
     }
-    let (_, _, parts) = local_parts(state, link).await?;
-    let listed = parts
-        .iter()
-        .any(|part| part.covers(&ticket.bucket, &ticket.key, ticket.version_id));
-    match listed {
-        true => object_scope(state, link, &ticket.bucket, &ticket.key).await,
+    let entity_id = ticket.entity_id.as_deref().ok_or_else(unavailable)?;
+    let part = named_part(state, link, entity_id)
+        .await
+        .map_err(|_| unavailable())?;
+    match part.covers(&ticket.bucket, &ticket.key, ticket.version_id) {
+        true => object_scope(state, link, &ticket.bucket, &ticket.key, part.content()).await,
         false => Err(unavailable()),
     }
 }
@@ -299,6 +344,14 @@ struct LocalPart {
 }
 
 impl LocalPart {
+    /// The content hash the dataset names this file by.
+    fn content(&self) -> Option<[u8; 32]> {
+        match self.file.place {
+            FilePlace::Hash(hash, ..) => Some(hash),
+            _ => None,
+        }
+    }
+
     fn covers(&self, bucket: &str, key: &str, version_id: Option<Ulid>) -> bool {
         self.bucket == bucket
             && match self.folder {
@@ -310,12 +363,14 @@ impl LocalPart {
     }
 }
 
-/// The dataset's crate and its parts on this node, as the creator may read them now.
+/// The dataset's crate and its parts on this node, as the creator may read them now; with
+/// `only`, the parts of that entity id, so a ticket does not look up every file.
 async fn local_parts(
     state: &ServerState,
     link: &ShareLink,
+    only: Option<&str>,
 ) -> ServerResult<(Ulid, serde_json::Value, Vec<LocalPart>)> {
-    let ShareTarget::Dataset { document_id } = link.target else {
+    let ShareTarget::Dataset { document_id, .. } = link.target else {
         return Err(ServerError::Refused(
             StatusCode::BAD_REQUEST,
             "not_dataset",
@@ -331,7 +386,9 @@ async fn local_parts(
     let named = named_sets(&rocrate, &record.graph_iri, realm);
     let sets = member_sets(state, named).await;
     let mut parts = Vec::new();
-    for file in dataset_files(&rocrate, &record.graph_iri, (realm, node), &sets) {
+    let files = dataset_files(&rocrate, &record.graph_iri, (realm, node), &sets);
+    let asked = |file: &DatasetFile| only.is_none_or(|entity_id| file.entity_id == entity_id);
+    for file in files.into_iter().filter(asked) {
         let (bucket, key, version_id, folder) = match &file.place {
             FilePlace::Object {
                 bucket,
@@ -339,18 +396,9 @@ async fn local_parts(
                 version_id,
             } => (bucket.clone(), key.clone(), *version_id, false),
             FilePlace::Prefix { bucket, prefix } => (bucket.clone(), prefix.clone(), None, true),
-            FilePlace::Hash(hash) => {
-                let indexed = drive(ResolvePathsOperation::new(*hash), &state.get_ctx())
-                    .await
-                    .unwrap_or_default();
-                let local = (indexed.into_iter())
-                    .find(|index| index.realm_id == realm && index.node_id == node)
-                    .map(|index| (index.bucket, index.key, index.version_id));
-                let found = match local {
-                    Some(found) => Some(found),
-                    None => member_content(state, link, *hash).await,
-                };
-                let Some((bucket, key, version_id)) = found else {
+            FilePlace::Hash(hash, path, version) => {
+                let held = held_content(state, link, *hash, (path.as_ref(), *version)).await;
+                let Some((bucket, key, version_id)) = held else {
                     continue;
                 };
                 (bucket, key, Some(version_id), false)
@@ -461,26 +509,74 @@ async fn member_sets(state: &ServerState, named: NamedSets) -> Vec<MemberSet> {
     sets
 }
 
+/// A copy of `hash` that the link's creator may read: the current version at `path` when it holds
+/// that content, else one on this node or in a set it is a member of, `version` before others.
+async fn held_content(
+    state: &ServerState,
+    link: &ShareLink,
+    hash: [u8; 32],
+    (path, version): (Option<&ObjectLocation>, Option<Ulid>),
+) -> Option<(String, String, Ulid)> {
+    let context = state.get_ctx();
+    if let Some(ObjectLocation { bucket, key }) = path {
+        let head = HeadObjectOperation::new(HeadObjectInput {
+            bucket: bucket.clone(),
+            key: key.clone(),
+            version_id: None,
+        });
+        if let Ok(head) = drive(head, &context).await
+            && let (Some(version_id), Some(found)) = (head.version_id, head.location)
+            && found.get_blake3() == Some(hash.as_slice())
+            && reads_object(state, link, bucket, key, Some(hash)).await
+        {
+            return Some((bucket.clone(), key.clone(), version_id));
+        }
+    }
+    let mut copies = drive(ResolvePathsOperation::new(hash), &context)
+        .await
+        .unwrap_or_default();
+    // The named version, then an older one at the path come first: the download keeps its name.
+    copies.sort_by_key(|copy| {
+        let at = |path: &ObjectLocation| path.bucket == copy.bucket && path.key == copy.key;
+        (Some(copy.version_id) != version, !path.is_some_and(at))
+    });
+    for copy in copies {
+        let here = copy.realm_id == state.get_realm_id() && copy.node_id == state.get_node_id();
+        if here && reads_object(state, link, &copy.bucket, &copy.key, Some(hash)).await {
+            return Some((copy.bucket, copy.key, copy.version_id));
+        }
+    }
+    // The named version leads to its set, though other sets are many or out of reach.
+    if version.is_some()
+        && let Some(found) = member_content(state, link, hash, version).await
+    {
+        return Some(found);
+    }
+    member_content(state, link, hash, None).await
+}
+
 /// The first version of `hash` in a set this node is a bound member of that the link's
-/// creator may read, by the sets' content indexes; no other part needs to name that set.
+/// creator may read, by the sets' content indexes; `near` first, and then only in its sets.
 async fn member_content(
     state: &ServerState,
     link: &ShareLink,
     hash: [u8; 32],
+    near: Option<Ulid>,
 ) -> Option<(String, String, Ulid)> {
     let deadline = Instant::now() + RESOLVE_TIMEOUT;
-    let found = content_resolved(
+    let mut found = content_resolved(
         drive_until(
-            resolve_content(state.get_ctx().node_and_realm(), hash, RESOLVE_TIMEOUT),
+            resolve_content(state.get_ctx().node_and_realm(), hash, RESOLVE_TIMEOUT).near(near),
             &state.get_ctx(),
             deadline,
         )
         .await,
     );
+    (found.versions).sort_by_key(|found| Some(found.version_id) != near);
     for found in found.versions {
         let (bucket, key) = (found.bucket.as_str(), found.key.as_str());
         if bound_here(state, found.set_id, bucket).await
-            && reads_object(state, link, bucket, key).await
+            && reads_object(state, link, bucket, key, Some(hash)).await
         {
             return Some((found.bucket, found.key, found.version_id));
         }
@@ -501,8 +597,14 @@ async fn bound_here(state: &ServerState, set_id: Ulid, bucket: &str) -> bool {
 }
 
 /// Whether the link's creator may read `key` of `bucket` for this visit now.
-async fn reads_object(state: &ServerState, link: &ShareLink, bucket: &str, key: &str) -> bool {
-    let Ok((bucket, info, auth)) = object_scope(state, link, bucket, key).await else {
+async fn reads_object(
+    state: &ServerState,
+    link: &ShareLink,
+    bucket: &str,
+    key: &str,
+    content: Option<[u8; 32]>,
+) -> bool {
+    let Ok((bucket, info, auth)) = object_scope(state, link, bucket, key, content).await else {
         return false;
     };
     let permission = (Permission::READ, "share.read");
@@ -517,27 +619,32 @@ async fn object_scope(
     link: &ShareLink,
     bucket: &str,
     key: &str,
+    content: Option<[u8; 32]>,
 ) -> ServerResult<(String, BucketInfo, AuthContext)> {
-    part_scope(state, link, bucket, |base| {
-        format!("{base}{}", exact_pattern(key))
-    })
-    .await
+    part_scope(state, link, bucket, key, content, false).await
 }
 
-/// The bucket of one part and the creator narrowed to `pattern` in it; `pattern` gets the
-/// pattern of the bucket's permission path, on every member of a distributed one, with `/`.
+/// The bucket of one part, a file of `content` if given, and the creator narrowed to `key` in it,
+/// or to every key below a `folder`, on every member of a distributed one.
 async fn part_scope(
     state: &ServerState,
     link: &ShareLink,
     bucket: &str,
-    pattern: impl FnOnce(&str) -> String,
+    key: &str,
+    content: Option<[u8; 32]>,
+    folder: bool,
 ) -> ServerResult<(String, BucketInfo, AuthContext)> {
     let info = bucket_info(state, bucket)
         .await
         .map_err(|_| unavailable())?;
+    if !opens_place(link, info.group_id, (bucket, key), content, folder) {
+        return Err(unavailable());
+    }
     let nodes = NodeScope::of(&info, state.get_node_id());
     let base = bucket_pattern(state.get_realm_id(), info.group_id, nodes, bucket);
-    let auth = visit_context(link, state.get_realm_id(), pattern(&format!("{base}/")));
+    let below = if folder { "**" } else { "" };
+    let pattern = format!("{base}/{}{below}", exact_pattern(key));
+    let auth = visit_context(link, state.get_realm_id(), pattern);
     Ok((bucket.to_string(), info, auth))
 }
 
@@ -547,11 +654,8 @@ async fn named_part(
     link: &ShareLink,
     entity_id: &str,
 ) -> ServerResult<LocalPart> {
-    let (_, _, parts) = local_parts(state, link).await?;
-    parts
-        .into_iter()
-        .find(|part| part.file.entity_id == entity_id)
-        .ok_or(ServerError::NotFound)
+    let (_, _, parts) = local_parts(state, link, Some(entity_id)).await?;
+    parts.into_iter().next().ok_or(ServerError::NotFound)
 }
 
 fn export_error(error: MetadataApiError) -> ServerError {

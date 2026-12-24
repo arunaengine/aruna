@@ -388,6 +388,22 @@ impl ForwardEntryOperation {
         publishing_retry(self.now_ms, self.document_id, self.attempts, reason)
     }
 
+    /// Waits for another try. Without an answer of the realm, or with a busy holder, the entry is
+    /// not at fault: it then waits longer each time, but is never parked.
+    fn failed(&mut self, error: MetadataWriteError) -> ForwardTurn {
+        let blameless = matches!(
+            error,
+            MetadataWriteError::Unreachable(_)
+                | MetadataWriteError::Create(CreateDocumentError::MetadataError(
+                    MetadataError::NodeBusy
+                ))
+        );
+        let limit = MAX_PUBLISH_ATTEMPTS - u32::from(blameless);
+        self.attempts = self.attempts.min(limit);
+        let state = self.retry(error.to_string());
+        self.store(state)
+    }
+
     /// Stores the state this forward ended in.
     fn store(&mut self, state: PublishState) -> ForwardTurn {
         let draft_id = self.entry.draft_id;
@@ -493,10 +509,7 @@ impl ForwardEntryOperation {
                 self.step = ForwardStep::Reject;
                 Ok(Next::Call(IoCall::child(reject)))
             }
-            Err(error) => {
-                let state = self.retry(error.to_string());
-                self.store(state)
-            }
+            Err(error) => self.failed(error),
         }
     }
 
@@ -524,15 +537,7 @@ impl ForwardEntryOperation {
                 document_id: None,
             }),
             // An unknown outcome keeps the minted id, so the retry is the same create.
-            Err(error) => {
-                // A busy holder uses up no attempt, so the device never gives this document up.
-                let busy = CreateDocumentError::MetadataError(MetadataError::NodeBusy);
-                if error == MetadataWriteError::Create(busy) {
-                    self.attempts = self.attempts.saturating_sub(1);
-                }
-                let state = self.retry(error.to_string());
-                self.store(state)
-            }
+            Err(error) => self.failed(error),
         }
     }
 

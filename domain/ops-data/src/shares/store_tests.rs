@@ -72,6 +72,35 @@ async fn lists_own_links() {
     assert_eq!(drive(foreign, &context).await.unwrap(), None);
 }
 
+// A link whose row cannot be read is left out of the list, also of a page it would have filled, and
+// reads like a missing one.
+#[tokio::test]
+async fn unreadable_links_skipped() {
+    let context = context();
+    for id in [9, 10, 11] {
+        save(&context, link(3, id)).await;
+    }
+    let broken = Ulid::from_bytes([9; 16]);
+    let effect = StorageEffect::Write {
+        key_space: SHARE_LINK_KEYSPACE,
+        key: broken.to_bytes().to_vec().into(),
+        value: vec![0xff; 3].into(),
+        txn_id: None,
+    };
+    let event = context.storage_handle.send_storage_effect(effect).await;
+    assert!(matches!(
+        event,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
+    let owner = link(3, 0).created_by;
+    let list = |limit| ListSharesOperation::new(owner).window(None, limit);
+    assert_eq!(drive(list(1), &context).await, Ok(vec![link(3, 10)]));
+    let all = Ok(vec![link(3, 10), link(3, 11)]);
+    assert_eq!(drive(list(100), &context).await, all);
+    let read = drive(GetShareOperation::for_owner(broken, owner), &context).await;
+    assert_eq!(read, Ok(None));
+}
+
 #[tokio::test]
 async fn log_pages_ordered() {
     let context = context();

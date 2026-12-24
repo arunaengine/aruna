@@ -911,7 +911,7 @@ fn handoff_needs_permission() {
     let mut operation = handoff();
     let write = operation.next(allowed(true));
     assert!(matches!(write, Ok(Next::Call(IoCall::Child(_)))));
-    let finished = IoResult::Child(ChildOutcome::new(Ok::<(), MergeError>(())));
+    let finished = IoResult::Child(ChildOutcome::new(Ok::<_, MergeError>(Some(()))));
     assert!(matches!(operation.next(finished), Ok(Next::Done(()))));
 }
 

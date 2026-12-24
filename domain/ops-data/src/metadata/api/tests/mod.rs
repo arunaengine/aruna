@@ -2,11 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::list::{GroupRecordsOperation, ListVisibleOperation, PendingRecordsOperation};
-use super::list_types::{check_policy_limit, merge_pending_records};
+use super::list::ListVisibleOperation;
+use super::list_types::merge_pending_records;
 use super::*;
 use crate::metadata::local_query::QUERY_MAX_BYTES;
-use aruna_runner::driver::DriverContext;
 
 use super::distributed_types::{
     MetadataQueryForm, aggregate_query_results, query_form, query_select_limit,

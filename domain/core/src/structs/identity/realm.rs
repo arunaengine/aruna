@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::{
-    REVOCATION_GRACE_SECS, cutoff_of, revocation_live, revocation_retained, user_cutoff_hash,
+    REVOCATION_GRACE_SECS, cutoff_of, revocation_live, revocation_retained, session_cutoff_hash,
+    user_cutoff_hash,
 };
 use crate::errors::ConversionError;
 use crate::id::NodeId;
@@ -353,7 +354,17 @@ impl RealmConfigDocument {
 
     /// Unix seconds before which every credential of this user is denied, if a cutoff is live.
     pub fn user_cutoff(&self, user_id: &UserId, now: u64) -> Option<u64> {
-        let hash = user_cutoff_hash(user_id);
+        self.latest_cutoff(&user_cutoff_hash(user_id), now)
+    }
+
+    /// Unix seconds before which every bearer token of this user is denied: the user's cutoff, or
+    /// a later one that signing out moved.
+    pub fn session_cutoff(&self, user_id: &UserId, now: u64) -> Option<u64> {
+        let signed_out = self.latest_cutoff(&session_cutoff_hash(user_id), now);
+        self.user_cutoff(user_id, now).max(signed_out)
+    }
+
+    fn latest_cutoff(&self, hash: &str, now: u64) -> Option<u64> {
         self.revoked_tokens
             .iter()
             .filter(|entry| entry.token_hash == hash && revocation_live(entry.expires_at, now))

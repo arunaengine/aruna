@@ -6,7 +6,7 @@ use super::*;
 use crate::notifications::watch::listing::{ListWatchesOperation, WatchScope};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
-use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE};
+use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE};
 use aruna_core::structs::execution::notification_watch::{
     INTEREST_ENTRY_CAP, dirty_marker_write, interest_dirty_key,
 };
@@ -20,6 +20,7 @@ use aruna_core::user::id::UserId;
 use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::write_value;
 use aruna_storage::storage::memory::MemoryStorage;
 use tempfile::{TempDir, tempdir};
 use ulid::Ulid;
@@ -530,6 +531,38 @@ async fn retry_stays_dirty() {
         .unwrap();
     assert_eq!(after, before);
     assert!(read_marker(&ctx, realm_id).await.is_some());
+}
+
+// A digest without a place to go to is not announced, so its markers keep asking for it.
+#[tokio::test]
+async fn unplaced_stays_dirty() {
+    let ctx = test_ctx();
+    let (realm_id, node_id) = (RealmId([8u8; 32]), node(6));
+    let mut config = install_realm_config(&ctx, realm_id, &[node_id]).await;
+    config.seed_default_placement();
+    // A candidate map that no bucket uses yet.
+    config.candidate_maps.push(config.freeze_map(1));
+    let actor = Actor {
+        node_id,
+        user_id: UserId::nil(realm_id),
+        realm_id,
+    };
+    let (space, key) = (REALM_CONFIG_KEYSPACE, realm_id.as_bytes().to_vec());
+    write_value(
+        &ctx.storage_handle,
+        space,
+        key,
+        config.to_bytes(&actor).unwrap(),
+    )
+    .await;
+    drive(InterestOperation::mark(realm_id), &ctx)
+        .await
+        .expect("mark dirty");
+
+    let published = publish_watch_interest(&ctx, node_id).await;
+    assert!(published.is_err(), "announced nothing: {published:?}");
+    assert!(read_marker(&ctx, realm_id).await.is_some());
+    assert!(read_pending(&ctx, realm_id).await.is_some());
 }
 
 #[tokio::test]

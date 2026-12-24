@@ -2,10 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{
-    AuthContext, Deserialize, GroupId, HashMap, MetadataApiError, MetadataRegistryRecord,
-    REGISTRY_CANDIDATE_LIMIT, Serialize,
-};
+use super::{AuthContext, Deserialize, GroupId, HashMap, MetadataRegistryRecord, Serialize};
 use crate::metadata::repository::held_record;
 
 pub(super) const LIST_METADATA_LIMIT: usize = 50;
@@ -67,15 +64,6 @@ pub(super) fn effective_list_limit(requested: Option<usize>, anonymous: bool) ->
         MAX_METADATA_LIMIT
     };
     requested.unwrap_or(LIST_METADATA_LIMIT).clamp(1, maximum)
-}
-
-pub(super) fn check_policy_limit(
-    group_ids: Vec<GroupId>,
-) -> Result<Vec<GroupId>, MetadataApiError> {
-    if group_ids.len() > REGISTRY_CANDIDATE_LIMIT {
-        return Err(MetadataApiError::ServiceUnavailable);
-    }
-    Ok(group_ids)
 }
 
 pub(super) fn merge_pending_records(

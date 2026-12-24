@@ -17,7 +17,7 @@ use super::access::{ReadAccess, ReadAccessOperation, child_results, children, in
 use super::export::SummaryOperation;
 use super::list_types::{
     ESTIMATE_MIN_LIMIT, ListVisibleRequest, ListVisibleResult, ListedMetadataDocument,
-    MetadataListOrder, check_policy_limit, effective_list_limit, merge_pending_records,
+    MetadataListOrder, effective_list_limit, merge_pending_records,
 };
 use super::{
     EVENT_LOG_KEYSPACE, Event, GroupId, HashMap, LIST_METADATA_SIZE, ListGroupOperation,
@@ -204,8 +204,7 @@ pub enum CandidateScan {
     Claims { realm_id: RealmId },
 }
 
-/// The registry rows of one group, or of every group, with the pending creates the scan asks
-/// for; never more than [`REGISTRY_CANDIDATE_LIMIT`] of them.
+/// The registry rows of one group, or of every group, with the pending creates the scan asks for.
 #[derive(Debug, PartialEq)]
 pub struct CandidatesOperation {
     group_id: Option<GroupId>,
@@ -231,7 +230,7 @@ impl Operation for CandidatesOperation {
         match self.group_id {
             Some(group_id) => self.listed(vec![group_id]),
             None => {
-                let groups = ListGroupOperation::with_pagination(REGISTRY_CANDIDATE_LIMIT + 1, 0);
+                let groups = ListGroupOperation::with_pagination(usize::MAX, 0);
                 Ok(Next::Call(IoCall::child(groups)))
             }
         }
@@ -268,7 +267,7 @@ impl CandidatesOperation {
     }
 
     fn listed(&mut self, groups: Vec<GroupId>) -> Result<Next<Records>, MetadataApiError> {
-        self.groups = check_policy_limit(groups)?.into();
+        self.groups = groups.into();
         // The pending keyspace is scanned once per request, never once per group.
         let pending = match self.scan {
             CandidateScan::Listing { pending } => pending,
@@ -276,7 +275,7 @@ impl CandidatesOperation {
         };
         if pending {
             self.stage = CandidateStage::Pending;
-            let pending = PendingRecordsOperation::new(self.group_id, REGISTRY_CANDIDATE_LIMIT);
+            let pending = PendingRecordsOperation::new(self.group_id);
             return Ok(Next::Call(IoCall::child(pending)));
         }
         self.next_group()
@@ -287,8 +286,7 @@ impl CandidatesOperation {
             return self.finish();
         };
         self.stage = CandidateStage::Records;
-        let remaining = REGISTRY_CANDIDATE_LIMIT.saturating_sub(self.records.len());
-        let records = GroupRecordsOperation::new(group_id, remaining);
+        let records = GroupRecordsOperation::new(group_id);
         Ok(Next::Call(IoCall::child(records)))
     }
 
@@ -296,11 +294,7 @@ impl CandidatesOperation {
         let group_id = (self.groups.pop_front()).ok_or_else(|| internal("no group listed"))?;
         let claims = matches!(self.scan, CandidateScan::Claims { .. });
         if let Some(pending) = self.pending.remove(&group_id) {
-            let remaining = REGISTRY_CANDIDATE_LIMIT.saturating_sub(self.records.len());
             merge_pending_records(&mut records, pending);
-            if records.len() > remaining {
-                return Err(MetadataApiError::ServiceUnavailable);
-            }
             records.sort_by_key(|record| record.document_id);
         } else if claims {
             records.sort_by_key(|record| record.document_id);
@@ -313,9 +307,6 @@ impl CandidatesOperation {
         let mut records = std::mem::take(&mut self.records);
         if let CandidateScan::Claims { realm_id } = self.scan {
             for pending in std::mem::take(&mut self.pending).into_values() {
-                if records.len().saturating_add(pending.len()) > REGISTRY_CANDIDATE_LIMIT {
-                    return Err(MetadataApiError::ServiceUnavailable);
-                }
                 records.extend(pending);
             }
             records.retain(|record| record.realm_id == realm_id);
@@ -324,12 +315,11 @@ impl CandidatesOperation {
     }
 }
 
-/// The live registry rows of one group, at most `limit`: the fresh copy of the registry cache
-/// when it holds one, else every registry page of the group. Deleted documents are left out.
+/// The live registry rows of one group: the fresh copy of the registry cache when it holds one,
+/// else every registry page of the group. Deleted documents are left out.
 #[derive(Debug, PartialEq)]
 pub struct GroupRecordsOperation {
     group_id: GroupId,
-    limit: usize,
     pages: Option<PrefixPages>,
     records: Records,
     live: bool,
@@ -354,9 +344,6 @@ impl Operation for GroupRecordsOperation {
             return self.cached(result);
         };
         let rows = pages.take(result)?;
-        if self.records.len().saturating_add(rows.len()) > self.limit {
-            return Err(MetadataApiError::ServiceUnavailable);
-        }
         for (_, value) in rows {
             self.records.push(decode(&value)?);
         }
@@ -368,10 +355,9 @@ impl Operation for GroupRecordsOperation {
 }
 
 impl GroupRecordsOperation {
-    pub fn new(group_id: GroupId, limit: usize) -> Self {
+    pub fn new(group_id: GroupId) -> Self {
         Self {
             group_id,
-            limit,
             pages: None,
             records: Vec::new(),
             live: false,
@@ -390,7 +376,6 @@ impl GroupRecordsOperation {
             && let Event::Metadata(MetadataEvent::CachedGroup {
                 records: Some(records),
             }) = event.as_ref()
-            && records.len() <= self.limit
         {
             self.records = records.clone();
             return Ok(self.live());
@@ -403,15 +388,14 @@ impl GroupRecordsOperation {
     }
 }
 
-/// The live documents whose create projection has not landed yet, by group, at most `limit`
-/// of them: the pending markers, then their create events in one batch read.
+/// The live documents whose create projection has not landed yet, by group: the pending markers,
+/// then their create events, [`REGISTRY_CANDIDATE_LIMIT`] per read.
 #[derive(Debug, PartialEq)]
 pub struct PendingRecordsOperation {
     group_filter: Option<GroupId>,
-    limit: usize,
     markers: PrefixPages,
-    scanned: usize,
-    targets: Vec<(ulid::Ulid, ulid::Ulid)>,
+    targets: VecDeque<(ulid::Ulid, ulid::Ulid)>,
+    records: Records,
     live: bool,
 }
 
@@ -439,14 +423,13 @@ impl Operation for PendingRecordsOperation {
 }
 
 impl PendingRecordsOperation {
-    pub fn new(group_filter: Option<GroupId>, limit: usize) -> Self {
+    pub fn new(group_filter: Option<GroupId>) -> Self {
         let space = PENDING_PROJECTION_KEYSPACE;
         Self {
             group_filter,
-            limit: limit.min(REGISTRY_CANDIDATE_LIMIT),
             markers: PrefixPages::new(space, Key::from(Vec::new()), LIST_METADATA_SIZE),
-            scanned: 0,
-            targets: Vec::new(),
+            targets: VecDeque::new(),
+            records: Vec::new(),
             live: false,
         }
     }
@@ -461,10 +444,6 @@ impl PendingRecordsOperation {
 
     fn marked(&mut self, result: IoResult) -> Result<Next<PendingRecords>, MetadataApiError> {
         let rows = self.markers.take(result).map_err(internal)?;
-        self.scanned = self.scanned.saturating_add(rows.len());
-        if self.scanned > self.limit {
-            return Err(MetadataApiError::ServiceUnavailable);
-        }
         let targets = rows
             .iter()
             .filter_map(|(key, _)| pending_projection_target(key));
@@ -472,56 +451,57 @@ impl PendingRecordsOperation {
         if !self.markers.done() {
             return Ok(Next::Call(self.markers.call()));
         }
-        if self.targets.is_empty() {
-            return Ok(Next::Done(HashMap::new()));
+        Ok(self.read_events())
+    }
+
+    /// Reads the next events, or checks the records found once every event was read.
+    fn read_events(&mut self) -> Next<PendingRecords> {
+        if !self.targets.is_empty() {
+            let reads = (self.targets.iter().take(REGISTRY_CANDIDATE_LIMIT))
+                .map(|(document_id, event_id)| {
+                    let key = event_log_key(*document_id, *event_id);
+                    (EVENT_LOG_KEYSPACE, key)
+                })
+                .collect();
+            return Next::Call(IoCall::Read(reads));
         }
-        let reads = (self.targets.iter())
-            .map(|(document_id, event_id)| {
-                let key = event_log_key(*document_id, *event_id);
-                (EVENT_LOG_KEYSPACE, key)
-            })
-            .collect();
-        Ok(Next::Call(IoCall::Read(reads)))
+        if self.records.is_empty() {
+            return Next::Done(HashMap::new());
+        }
+        self.live = true;
+        let live = LiveRecordsOperation::new(std::mem::take(&mut self.records), None);
+        Next::Call(IoCall::child(live))
     }
 
     fn events(&mut self, result: IoResult) -> Result<Next<PendingRecords>, MetadataApiError> {
         let values = result.values().map_err(internal)?;
-        if values.len() != self.targets.len() {
+        let expected = self.targets.len().min(REGISTRY_CANDIDATE_LIMIT);
+        if values.len() != expected {
             return Err(internal(format!(
-                "metadata pending event batch returned {} values for {} targets",
+                "metadata pending event batch returned {} values for {expected} targets",
                 values.len(),
-                self.targets.len()
             )));
         }
-        let mut pending = Vec::with_capacity(values.len());
-        for ((document_id, event_id), value) in self.targets.iter().zip(values) {
+        for ((document_id, event_id), value) in self.targets.drain(..expected).zip(values) {
             let Some(value) = value else {
                 continue;
             };
             let event: MetadataEventRecord = postcard::from_bytes(&value).map_err(internal)?;
-            if event.record.document_id != *document_id || event.event_id != *event_id {
+            if event.record.document_id != document_id || event.event_id != event_id {
                 return Err(internal(format!(
                     "metadata create event log target {document_id}/{event_id} did not match payload {}/{}",
                     event.record.document_id, event.event_id
                 )));
             }
             if (self.group_filter).is_none_or(|group_id| event.record.group_id == group_id) {
-                pending.push(event.record);
+                self.records.push(event.record);
             }
         }
-        if pending.is_empty() {
-            return Ok(Next::Done(HashMap::new()));
-        }
-        self.live = true;
-        let live = LiveRecordsOperation::new(pending, None);
-        Ok(Next::Call(IoCall::child(live)))
+        Ok(self.read_events())
     }
 
     fn grouped(&self, result: IoResult) -> Result<Next<PendingRecords>, MetadataApiError> {
         let pending = result.child::<Records, LiveRecordsError>()??;
-        if pending.len() > self.limit {
-            return Err(MetadataApiError::ServiceUnavailable);
-        }
         let mut records: PendingRecords = HashMap::new();
         for record in pending {
             records.entry(record.group_id).or_default().push(record);
@@ -593,7 +573,7 @@ mod call_tests {
     use crate::metadata::api::access::tests::{access_for, realm};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::events::{GroupEvent, GroupResult};
-    use aruna_core::metadata::{MetadataError, MetadataEventPayload};
+    use aruna_core::metadata::MetadataEventPayload;
     use aruna_core::storage_entries::pending_projection_key;
     use aruna_core::types::Value;
     use aruna_core::user::id::UserId;
@@ -652,7 +632,7 @@ mod call_tests {
 
     #[test]
     fn group_cache_answers() {
-        let mut records = GroupRecordsOperation::new(group(), 2);
+        let mut records = GroupRecordsOperation::new(group());
         let cached = MetadataEffect::CachedGroup { group_id: group() };
         let first = Ok(Next::Call(metadata_call(cached)));
         assert_eq!(records.first(), first);
@@ -665,29 +645,6 @@ mod call_tests {
         ));
         let live = child(Ok::<_, LiveRecordsError>(vec![record(group(), 1)]));
         assert_eq!(records.next(live), Ok(Next::Done(vec![record(group(), 1)])));
-    }
-
-    #[test]
-    fn group_pages_capped() {
-        let mut records = GroupRecordsOperation::new(group(), 1);
-        records.first().unwrap();
-        let missing = answer(MetadataEvent::Error {
-            graph_iri: None,
-            error: MetadataError::HandleMissing,
-        });
-        let Ok(Next::Call(IoCall::Page { prefix, .. })) = records.next(missing) else {
-            panic!("expected the registry page");
-        };
-        assert_eq!(prefix, metadata_registry_prefix(group()));
-        let row = |document| (Key::from(vec![document]), encoded(&record(group(), 1)));
-        let page = IoResult::Page {
-            rows: vec![row(1), row(2)],
-            next: None,
-        };
-        assert_eq!(
-            records.next(page),
-            Err(MetadataApiError::ServiceUnavailable)
-        );
     }
 
     fn event(record: MetadataRegistryRecord) -> MetadataEventRecord {
@@ -707,7 +664,7 @@ mod call_tests {
     fn pending_reads_events() {
         let pending = record(group(), 1);
         let other = record(Ulid::from_parts(9, 9), 2);
-        let mut operation = PendingRecordsOperation::new(Some(group()), 4);
+        let mut operation = PendingRecordsOperation::new(Some(group()));
         assert!(matches!(
             operation.first(),
             Ok(Next::Call(IoCall::Page { .. }))
@@ -733,21 +690,6 @@ mod call_tests {
         let live = child(Ok::<_, LiveRecordsError>(vec![pending.clone()]));
         let grouped = HashMap::from([(group(), vec![pending])]);
         assert_eq!(operation.next(live), Ok(Next::Done(grouped)));
-    }
-
-    #[test]
-    fn pending_scan_capped() {
-        let mut operation = PendingRecordsOperation::new(None, 1);
-        operation.first().unwrap();
-        let row = |byte| (Key::from(vec![byte; 32]), Value::from(Vec::new()));
-        let page = IoResult::Page {
-            rows: vec![row(1), row(2)],
-            next: None,
-        };
-        assert_eq!(
-            operation.next(page),
-            Err(MetadataApiError::ServiceUnavailable)
-        );
     }
 
     #[test]

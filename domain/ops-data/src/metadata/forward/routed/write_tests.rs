@@ -128,7 +128,43 @@ fn ambiguous_edit_stops() {
     apply.holders = VecDeque::from([node(3)]);
     apply.asked = Some(node(2));
     let turn = apply.next(answer(node(2), Err(PeerRequestError::TimedOut)));
-    assert!(matches!(turn, Err(MetadataWriteError::Undeliverable(_))));
+    assert!(matches!(turn, Err(MetadataWriteError::Unreachable(_))));
+}
+
+// Only when no holder answered, the edit reached nobody. A frame that cannot be sent counts as
+// the fault of the edit.
+#[test]
+fn silent_holders_unreachable() {
+    let refused = || MetadataTransportMessage::ForwardedApplyBatch {
+        result: Err(SyncRefusal::Unavailable),
+    };
+    let lost = || Err(PeerRequestError::NotSent(MetadataError::HandleMissing));
+    let broken = || {
+        let error = MetadataError::InvalidInput("bad frame".to_string());
+        Err(PeerRequestError::NotSent(error))
+    };
+    let hung_up = || Err(PeerRequestError::Failed(MetadataError::HandleMissing));
+    let timed_out = || Err(PeerRequestError::TimedOut);
+    for (answers, unreachable) in [
+        ([lost(), lost()], true),
+        ([lost(), timed_out()], true),
+        ([Ok(refused()), lost()], false),
+        ([Ok(refused()), timed_out()], false),
+        ([Ok(refused()), hung_up()], false),
+        ([lost(), broken()], false),
+    ] {
+        let mut apply = batch();
+        apply.holders = VecDeque::from([node(3)]);
+        apply.asked = Some(node(2));
+        let [first, second] = answers;
+        assert!(apply.next(answer(node(2), first)).is_ok());
+        let end = apply.next(answer(node(3), second));
+        let expected = match unreachable {
+            true => matches!(end, Err(MetadataWriteError::Unreachable(_))),
+            false => matches!(end, Err(MetadataWriteError::Undeliverable(_))),
+        };
+        assert!(expected, "{end:?}");
+    }
 }
 
 #[test]

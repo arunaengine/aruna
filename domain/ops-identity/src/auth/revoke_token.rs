@@ -4,8 +4,8 @@
 
 use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
 use aruna_core::auth::{
-    revocation_live, revocation_retained, user_cutoff_expiry, user_cutoff_hash,
-    valid_revocation_expiry, valid_token_hash,
+    revocation_live, revocation_retained, session_cutoff_hash, user_cutoff_expiry,
+    user_cutoff_hash, valid_revocation_expiry, valid_token_hash,
 };
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
@@ -68,6 +68,14 @@ pub fn owner_cutoff(actor: Actor, owner: UserId, issued_at: u64, now: u64) -> Re
         admission: RevokeTokenAdmission::Privileged,
         actor,
         now,
+    }
+}
+
+/// Like [`owner_cutoff`] for `owner`'s bearer tokens alone, so S3 credentials stay valid.
+pub fn session_cutoff(actor: Actor, owner: UserId, issued_at: u64, now: u64) -> RevokeTokenConfig {
+    RevokeTokenConfig {
+        token_hash: session_cutoff_hash(&owner),
+        ..owner_cutoff(actor, owner, issued_at, now)
     }
 }
 
