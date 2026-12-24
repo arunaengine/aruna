@@ -586,6 +586,11 @@ pub(crate) fn refusal(error: &PutObjectError) -> Option<VfsError> {
     }
 }
 
+/// The error of bytes that were not written: no version can have committed yet.
+pub(crate) fn unwritten(error: PutObjectError) -> VfsError {
+    refusal(&error).unwrap_or_else(|| VfsError::Storage(error.to_string()))
+}
+
 /// How a stage row changes after a close, compared against the row as it was read.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StageMoveOperation {

@@ -375,6 +375,8 @@ pub struct PutObjectOperation {
     config: PutObjectConfig,
     /// This instance is the version transaction.
     publishing: bool,
+    /// `write_ahead` runs this instance: it stops once the bytes are written.
+    ahead: bool,
     conflicts: u8,
     version_id: Option<Ulid>,
     written_location: Option<BackendLocation>,
@@ -519,6 +521,7 @@ impl Operation for PutObjectOperation {
     fn first(&mut self) -> Turn {
         match self.publishing {
             true => self.read_publication(),
+            false if self.written_location.is_some() => self.read_stored_copy(),
             false => self.begin(),
         }
     }
@@ -755,6 +758,7 @@ impl PutObjectOperation {
             state: PutObjectState::Init,
             config,
             publishing: false,
+            ahead: false,
             conflicts: 0,
             version_id,
             written_location: None,
@@ -1023,6 +1027,37 @@ impl PutObjectOperation {
     pub fn with_rocrate_limits(mut self, limits: RoCrateLimits) -> Self {
         self.rocrate_limits = limits;
         self
+    }
+
+    /// The key this write goes to and the version id planned for it.
+    pub(crate) fn planned(&self) -> (&str, Option<Ulid>) {
+        (&self.config.request.key, self.version_id)
+    }
+
+    /// Whether bytes still have to be written before the version can commit.
+    pub(crate) fn unwritten(&self) -> bool {
+        self.written_location.is_none() && self.config.request.content_length != Some(0)
+    }
+
+    /// Writes the bytes alone in the caller's run, which then takes its locks and runs this as a
+    /// child for the version: the next call, or `None` once the bytes are written.
+    pub(crate) fn write_ahead(
+        &mut self,
+        result: Option<IoResult>,
+        (now_ms, ids): (u64, &mut IdMint),
+    ) -> Result<Option<IoCall>, PutObjectError> {
+        (self.now_ms, self.ids, self.ahead) = (now_ms, *ids, true);
+        let turn = match result {
+            Some(result) => self.next(result),
+            None => self.first(),
+        };
+        *ids = self.ids;
+        match turn? {
+            Next::Call(call) => Ok(Some(call)),
+            Next::Wait => Ok(None),
+            // The planned version exists already, so these bytes are not needed.
+            _ => Err(PutObjectError::VersionExists),
+        }
     }
 
     fn call(&mut self, state: PutObjectState, call: IoCall) -> Turn {
@@ -1364,6 +1399,9 @@ impl PutObjectOperation {
     /// A location row is no proof of bytes, so the copy the written bytes would give way to is
     /// asked for at the backend before the version transaction.
     fn read_stored_copy(&mut self) -> Turn {
+        if std::mem::take(&mut self.ahead) {
+            return Ok(Next::Wait);
+        }
         if let Some(turn) = self.read_current() {
             return turn;
         }

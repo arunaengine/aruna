@@ -11,7 +11,9 @@ use super::super::{VfsError, head_key, state_key, vfs_call};
 use super::*;
 use crate::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectResult};
 use aruna_core::calls::{ChildOutcome, Next};
+use aruna_core::events::{BlobEvent, Event};
 use aruna_core::operation::Operation;
+use aruna_core::stream::BackendStream;
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
 use aruna_core::structs::storage::format::StoredFormat;
 use aruna_core::structs::storage::routing::RoutingSnapshot;
@@ -43,6 +45,34 @@ pub(in crate::vfs) fn prepared(key: &str) -> PutObjectConfig {
         quota_ceiling: None,
         routing: RoutingSnapshot::single(id(3)),
     }
+}
+
+/// A prepared write of five bytes to `key`.
+pub(in crate::vfs) fn sized(key: &str) -> PutObjectConfig {
+    let mut put = prepared(key);
+    put.request.content_length = Some(5);
+    put.request.body = Some(BackendStream::empty());
+    put
+}
+
+/// Answers the calls that store the bytes of a [`sized`] write, the first of them in `turn`.
+pub(in crate::vfs) fn store_bytes<T: std::fmt::Debug>(
+    mut turn: Result<Next<T>, VfsError>,
+    mut next: impl FnMut(IoResult) -> Result<Next<T>, VfsError>,
+) -> Result<Next<T>, VfsError> {
+    // The planned version, the bucket, its purge fence and its encryption settings are absent.
+    for _ in 0..4 {
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))), "{turn:?}");
+        turn = next(IoResult::Values(vec![None]));
+    }
+    assert!(
+        matches!(turn, Ok(Next::Call(IoCall::Effect(_)))),
+        "{turn:?}"
+    );
+    let mut location = stored().location;
+    location.blob_size = 5;
+    let event = Event::blob(BlobEvent::WriteFinished { location });
+    next(IoResult::Event(Box::new(event)))
 }
 
 fn identity(kind: HandleKind) -> HandleIdentity {
@@ -314,6 +344,114 @@ fn committed_file_moves() {
         reason: DetachReason::Displaced,
     });
     assert_eq!(calls.first(), Some(&detach));
+}
+
+/// Admits a move and takes the permit for it.
+fn permit_taken(operation: &mut VfsRenameOperation) -> Result<Next<()>, VfsError> {
+    for _ in 0..3 {
+        operation.next(granted()).unwrap();
+    }
+    operation.next(permitted())
+}
+
+/// A move of a file with bytes, `found` open at its name, up to the rows it reads again after
+/// the copy.
+fn copied(input: RenameInput, read: Vec<Option<Value>>, found: IoResult) -> VfsRenameOperation {
+    let replaces = read[2].is_some();
+    let mut operation = VfsRenameOperation::new(input).with_destination_put(sized("q/b"));
+    operation.first().unwrap();
+    let turn = permit_taken(&mut operation);
+    shared(&mut operation, turn);
+    operation.next(IoResult::Values(read)).unwrap();
+    if replaces {
+        operation.next(granted()).unwrap();
+    }
+    // Every check passed, so the permit goes before the bytes are copied.
+    let turn = operation.next(staged_none());
+    assert_eq!(asked(&turn), VfsEffect::ReleasePermit { permit_id: id(9) });
+    let turn = operation.next(vfs(VfsEvent::Done));
+    let turn = store_bytes(turn, |result| operation.next(result));
+    // The rights are checked again, then everything under the permit.
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let turn = permit_taken(&mut operation);
+    assert!(matches!(asked(&turn), VfsEffect::LookupInstance { key, .. } if key == "p/a"));
+    operation.next(found).unwrap();
+    operation
+}
+
+/// The rollback of the copied bytes is the only child among `calls`.
+fn rolls_back(calls: &[IoCall]) -> bool {
+    let children = calls.iter().filter(|call| matches!(call, IoCall::Child(_)));
+    children.count() == 1
+}
+
+#[test]
+fn copied_file_moves() {
+    // The checks pass again after the copy, then the move commits as one put.
+    let mut operation = copied(
+        moving(HandleKind::File),
+        rows(HandleKind::File),
+        vfs(VfsEvent::Instance(Some(instance()))),
+    );
+    operation.next(no_open()).unwrap();
+    let read = IoResult::Values(rows(HandleKind::File));
+    operation.next(read).unwrap();
+    let turn = operation.next(staged_none());
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    assert!(!rolls_back(&operation.abort()), "the put owns the bytes");
+}
+
+#[test]
+fn stale_copy_removed() {
+    // A source removed during the copy refuses the move, and the copied bytes go.
+    let mut operation = copied(moving(HandleKind::File), rows(HandleKind::File), no_open());
+    operation.next(no_open()).unwrap();
+    let gone = vec![None; rows(HandleKind::File).len()];
+    let turn = operation.next(IoResult::Values(gone));
+    assert_eq!(turn, Err(VfsError::StaleHandle));
+    let calls = operation.abort();
+    let release = vfs_call(VfsEffect::ReleasePermit { permit_id: id(9) });
+    assert_eq!(calls[0], release);
+    assert!(rolls_back(&calls));
+}
+
+#[test]
+fn unneeded_copy_removed() {
+    // A replaced destination that is gone after the copy takes the staged file as it is.
+    let mut operation = copied(replacing(), replaced_rows(token_row()), no_open());
+    operation.next(no_open()).unwrap();
+    let mut free = replaced_rows(token_row());
+    free[2] = None;
+    operation.next(IoResult::Values(free)).unwrap();
+    let turn = operation.next(staged_none());
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    assert!(!operation.committed);
+    operation.next(child(())).unwrap();
+    operation.next(IoResult::Done).unwrap();
+    let settled = ReceiptOutcome::Applied {
+        life_id: None,
+        version_id: None,
+    };
+    let Ok(Next::Then { calls, .. }) = operation.next(child(settled)) else {
+        panic!("the move settles with its releases");
+    };
+    assert!(rolls_back(&calls));
+}
+
+#[test]
+fn later_open_moves() {
+    // An open that came during the copy moves with the file, and so does its handle.
+    let mut input = moving(HandleKind::File);
+    (input.handle_id, input.instance_id) = (None, None);
+    let mut read = rows(HandleKind::File);
+    read.pop();
+    let found = vfs(VfsEvent::Instance(Some(instance())));
+    let mut operation = copied(input, read, found);
+    let Ok(Next::Call(IoCall::Read(reads))) = operation.next(no_open()) else {
+        panic!("the move reads its rows");
+    };
+    let handle = state_key(&VfsKey::Handle(scope(), 4)).unwrap();
+    assert!(reads.iter().any(|(_, key)| *key == handle));
 }
 
 #[test]

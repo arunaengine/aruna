@@ -675,7 +675,9 @@ impl ArunaSmbBackend {
         {
             rename = rename.with_parent_marker(put);
         }
-        drive(rename, &self.driver).await.map_err(vfs_failure)?;
+        drive_owned(rename, &self.driver)
+            .await
+            .map_err(vfs_failure)?;
         // The file instance at the destination tells its live identity and base version.
         let found = match open.kind {
             HandleKind::File => self.summary(open).await.ok().flatten(),
