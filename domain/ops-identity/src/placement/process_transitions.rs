@@ -1291,6 +1291,33 @@ fn submit_failed(result: IoResult) -> Result<bool, IoError> {
     )
 }
 
+/// Whether `node_id` can take a step it still owes a transition: the barrier of an old holder, the
+/// proof of a target once every old holder has reported, the drain of a departed holder, or the
+/// abort of a stale plan by a management node.
+pub fn owes_transition(config: &RealmConfigDocument, node_id: NodeId, now_ms: u64) -> bool {
+    config.placement_transitions.iter().any(|transition| {
+        if transition_stale(config, transition) {
+            return is_management(config, node_id);
+        }
+        let mut open = transition.plan.admitted_buckets(&transition.completed);
+        let step = open.any(|plan| {
+            let mut proofs = transition.proofs_for(plan.bucket);
+            let reported =
+                |holders: &[NodeId]| transition.barrier_established(plan.bucket, holders);
+            let proved = proofs
+                .any(|proof| proof.holder == node_id && transition.proof_valid(plan.bucket, proof));
+            plan.old_holders.contains(&node_id) && !reported(&[node_id])
+                || plan.target_holders.contains(&node_id) && reported(&plan.old_holders) && !proved
+        });
+        let drain = transition.completed.iter().any(|done| {
+            now_ms >= (done.completed_at_ms).saturating_add(transition.plan.limits.grace_ms)
+                && transition.departing_holders(done.bucket).contains(&node_id)
+                && !transition.drain_reported(done.bucket, node_id)
+        });
+        step && !transition.is_terminal() || drain
+    })
+}
+
 /// An active plan none of whose incomplete buckets can ever apply: every one
 /// was derived from an activation epoch the bucket has since left.
 fn transition_stale(config: &RealmConfigDocument, transition: &PlacementTransition) -> bool {

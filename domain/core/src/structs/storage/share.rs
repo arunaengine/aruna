@@ -158,6 +158,11 @@ impl ShareLink {
         self.revoked_at.is_none() && self.expires_at.is_none_or(|expiry| now < expiry)
     }
 
+    /// Whether the creator's `cutoff` (Unix seconds) ends this link: it was made before.
+    pub fn cut_off(&self, cutoff: Option<u64>) -> bool {
+        cutoff.is_some_and(|cutoff| self.created_at < cutoff)
+    }
+
     /// The token the link URL carries in its fragment: `<id>.<secret>`.
     pub fn link_token(&self) -> String {
         format!("{}.{}", self.id, URL_SAFE_NO_PAD.encode(self.secret))

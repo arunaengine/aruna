@@ -223,13 +223,17 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
 **Behavior**
 - The caller must read the version, read every pinned input this node holds and write the
   output bucket below its prefix. The run's control files are kept below
-  `<prefix>/.uwe/runs/<run_id>/`, so a run needs an output bucket. Each task's work folder
-  stays on the node that runs it, in the group's run area bucket there, which is named
+  `<prefix>/.uwe/runs/<run_id>/`, so a run needs an output bucket. The files of each task
+  stay on the node that runs it, in the group's run area bucket there, which is named
   `runs-<group id>-<node prefix>` and created once when it is missing.
+- A task that succeeds keeps only its declared results, none of its temporary files. A task
+  that fails keeps its logs and its work folder. A task keeps at most 1024 files, control files
+  included: with more it keeps the first 1024 in sorted order, fails, and its `error` names the
+  real number.
 - `placement.site` pins every task of the run to that site; a task never falls back to
   another site.
 - A run is `protected` when a pinned input bucket of this node or the output bucket encrypts:
-  it reuses only its own tasks, keeps every task's work folder below its output prefix and
+  it reuses only its own tasks, keeps the files of every task below its output prefix and
   never publishes its crate as a group document. An encrypting input needs an encrypting output
   bucket. The encryption of inputs held by other nodes is not known here and protects nothing.
 - The same `Idempotency-Key` header with the same request answers the run it started, never a

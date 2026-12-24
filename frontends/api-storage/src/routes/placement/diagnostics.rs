@@ -81,8 +81,8 @@ operation.
 - A copy that is quarantined or was last seen on a departed node is listed as a violation with the
   references it was registered under; a serveable registration is counted but never listed, and
   being counted is no compliance claim.
-- Cache figures are diagnostics only and never policy truth: an evicted entry only costs a refetch,
-  and a negative entry is an availability hint that expires.
+- Cache figures are diagnostics only and never policy truth: a verified entry is a rule this node
+  accepted and is never evicted, and a negative entry is an availability hint that expires.
 - `complete` refers to this node's bounded copy iterator, and `cache_truncated` says the cache scan
   hit its own bound."#,
     params(DiagnosticsQuery),

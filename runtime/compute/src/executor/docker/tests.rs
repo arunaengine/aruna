@@ -1005,6 +1005,18 @@ fn lists_past_transfer() {
 }
 
 #[test]
+fn lists_large_folder() {
+    let names: Vec<_> = (0..=1024).map(|index| format!("work/{index}")).collect();
+    let entries: Vec<_> = (names.iter())
+        .map(|name| (name.as_str(), tar::EntryType::Regular, b"1".as_slice()))
+        .collect();
+    let glob = OutputMatcher::new(["/work/**"]).unwrap();
+    let archive = io::Cursor::new(make_archive(&entries));
+    let matched = list_archive(archive, Path::new("/"), &glob).unwrap();
+    assert_eq!(matched.len(), names.len());
+}
+
+#[test]
 fn lists_matched_directory() {
     // MultiQC's `*_data` names a directory, so the files below it are the outputs.
     let bytes = make_archive(&[
