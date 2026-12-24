@@ -71,7 +71,7 @@ mod tests {
 
     #[test]
     fn lists_every_posting() {
-        for (number, expected) in [(1, 253), (2, 253), (3, 273)] {
+        for (number, expected) in [(1, 253), (2, 253), (3, 273), (4, 313), (5, 293), (6, 217)] {
             let old = OldFolder::new(named_kind(), number);
             let new = old.step(DOCUMENT_IRI_KEYSPACE);
             assert_eq!(new.unreadable, Vec::<String>::new());

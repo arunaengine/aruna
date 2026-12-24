@@ -288,7 +288,7 @@ mod tests {
 
     #[test]
     fn events_keep_content() {
-        for number in 1..=3 {
+        for number in 1..=6 {
             let old = OldFolder::new(named_kind(), number);
             let before = node_rows(&old.from);
             let new = old.step(EVENT_LOG_KEYSPACE);
@@ -319,13 +319,13 @@ mod tests {
                     assert_eq!(row(EVENT_SIZE_KEYSPACE, key), size);
                 }
             }
-            assert!(creates > 60 && later > 0, "{creates} {later}");
+            assert!(creates > 40 && later > 0, "{creates} {later}");
         }
     }
 
     #[test]
     fn waiting_creates_claim() {
-        for (number, waiting) in [(1, 0), (2, 1), (3, 3)] {
+        for (number, waiting) in [(1, 0), (2, 1), (3, 3), (4, 0)] {
             let new = OldFolder::new(named_kind(), number).step(EVENT_LOG_KEYSPACE);
             let claims = new
                 .rows
