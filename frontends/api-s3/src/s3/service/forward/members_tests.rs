@@ -6,6 +6,7 @@
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use aruna_core::structs::storage::distribution::DataStrategy;
+use aruna_core::structs::storage::distribution::delegation::Payload;
 use http::{Extensions, HeaderMap, Method, Uri};
 use s3s::dto::{ETag, ETagCondition, GetObjectInput, PutObjectInput, StreamingBlob};
 use s3s::{S3, S3Request};
@@ -13,6 +14,7 @@ use s3s::{S3, S3Request};
 use aruna_ops_data::s3::object::delete::bulk::BulkDeleteEntry;
 
 use super::reads::STALE_HEADER;
+use crate::s3::auth::DelegatedRequest;
 use crate::s3::server::body::DeleteObjectsBody;
 use crate::tests::members::{BUCKET, Members, members};
 
@@ -1766,8 +1768,12 @@ async fn record_member(strategy: DataStrategy) -> (Members, String) {
     (members, version)
 }
 
-/// The HEAD answer of node `on` for one version of `q/src`.
-async fn head_version(members: &Members, on: usize, version: &str) -> s3s::dto::HeadObjectOutput {
+/// The HEAD of one version of `q/src` as node `on` gets it.
+async fn version_head(
+    members: &Members,
+    on: usize,
+    version: &str,
+) -> S3Request<s3s::dto::HeadObjectInput> {
     let node = &members.nodes[on];
     let input = s3s::dto::HeadObjectInput {
         bucket: BUCKET.to_string(),
@@ -1775,13 +1781,15 @@ async fn head_version(members: &Members, on: usize, version: &str) -> s3s::dto::
         version_id: Some(version.to_string()),
         ..Default::default()
     };
-    let head = request(
-        input,
-        Method::HEAD,
-        members.user_on(on),
-        node.bucket().await,
-    );
-    node.service.head_object(head).await.unwrap().output
+    let user = members.user_on(on);
+    let head = request(input, Method::HEAD, user, node.bucket().await);
+    at(head, "q/src", &format!("versionId={version}"))
+}
+
+async fn head_version(members: &Members, on: usize, version: &str) -> s3s::dto::HeadObjectOutput {
+    let head = version_head(members, on, version).await;
+    let answer = members.nodes[on].service.head_object(head).await;
+    answer.unwrap().output
 }
 
 // A member with only the record of a version answers its HEAD as the holder does, and from the
@@ -1789,6 +1797,7 @@ async fn head_version(members: &Members, on: usize, version: &str) -> s3s::dto::
 #[tokio::test]
 async fn record_answers_head() {
     let (mut members, version) = record_member(DataStrategy::Stream).await;
+    put(&members, 2, "q/src", b"newer bytes").await;
     let held = head_version(&members, 2, &version).await;
     assert!(held.e_tag.is_some() && held.metadata.is_some());
     let here = head_version(&members, 3, &version).await;
@@ -1802,6 +1811,22 @@ async fn record_answers_head() {
     let alone = head_version(&members, 3, &version).await;
     assert_eq!(alone.content_length, Some(4));
     assert_eq!(alone.version_id, held.version_id);
+}
+
+// Another member that asks this one gets a miss, so that it asks the coordinator for the ETag.
+#[tokio::test]
+async fn record_misses_delegated() {
+    let (members, version) = record_member(DataStrategy::Stream).await;
+    let mut head = version_head(&members, 3, &version).await;
+    head.extensions.insert(DelegatedRequest {
+        issuer: members.nodes[0].node_id(),
+        nonce: [6; 16],
+        payload: Payload::Framed { checksum: None },
+        copy_read: false,
+        share: None,
+    });
+    let error = members.nodes[3].service.head_object(head).await;
+    assert_eq!(*error.unwrap_err().code(), s3s::S3ErrorCode::NoSuchVersion);
 }
 
 /// Copies one version of `q/src` on node 3 to `key`.

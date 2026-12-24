@@ -29,6 +29,7 @@ use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use aruna_core::structs::storage::distribution::delegation::COPY_CONTEXT_HEADER;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_ops_data::distribution::held::record_only;
+use aruna_ops_data::distribution::routing::read_coordinator;
 use aruna_ops_data::s3::object::attributes::{
     GetAttributesInput, GetAttributesOperation, PartSelection,
 };
@@ -479,6 +480,16 @@ pub(super) async fn head_object(
         let read = adapter.missed_read(&req.extensions, caller, member_key, &error);
         if let MemberRead::Remote { body, .. } = read.await? {
             return Ok(forward::reads::forwarded_head(&body));
+        }
+        // A member that asks this copy goes on to the coordinator after a miss.
+        let binding = bucket_info
+            .as_ref()
+            .and_then(|info| info.distribution.as_ref());
+        if req.extensions.get::<DelegatedRequest>().is_some()
+            && let Some(binding) = binding
+            && let Ok(Some(_)) = drive(read_coordinator(binding, &key), &adapter.state).await
+        {
+            return Err(error);
         }
     }
 
