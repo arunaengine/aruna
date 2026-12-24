@@ -1292,9 +1292,13 @@ fn submit_failed(result: IoResult) -> Result<bool, IoError> {
 }
 
 /// Whether `node_id` can take a step it still owes a transition: the barrier of an old holder, the
-/// proof of a target once every old holder has reported, or the drain of a departed holder.
+/// proof of a target once every old holder has reported, the drain of a departed holder, or the
+/// abort of a stale plan by a management node.
 pub fn owes_transition(config: &RealmConfigDocument, node_id: NodeId, now_ms: u64) -> bool {
     config.placement_transitions.iter().any(|transition| {
+        if transition_stale(config, transition) {
+            return is_management(config, node_id);
+        }
         let mut open = transition.plan.admitted_buckets(&transition.completed);
         let step = open.any(|plan| {
             let mut proofs = transition.proofs_for(plan.bucket);
@@ -1310,8 +1314,7 @@ pub fn owes_transition(config: &RealmConfigDocument, node_id: NodeId, now_ms: u6
                 && transition.departing_holders(done.bucket).contains(&node_id)
                 && !transition.drain_reported(done.bucket, node_id)
         });
-        let stale = transition_stale(config, transition);
-        !stale && (step && !transition.is_terminal() || drain)
+        step && !transition.is_terminal() || drain
     })
 }
 

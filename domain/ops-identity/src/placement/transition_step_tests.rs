@@ -417,6 +417,9 @@ fn finds_step(config: &RealmConfigDocument, seed: u8, now_ms: u64) -> bool {
     let mut pass = ProcessTransitionsOperation::new(realm_id, local, Arc::new(config.clone()));
     pass.now_ms = now_ms;
     pass.plan_work();
+    if !pass.steps.is_empty() {
+        return true;
+    }
     let work = std::mem::take(&mut pass.work);
     work.into_iter().any(|work| match work {
         BucketWork::Drain(..) => true,

@@ -947,6 +947,7 @@ fn stale_plan_aborted() {
     transition.plan.buckets[0].predecessor_epoch = 7;
     let mut config = config(&[node(1)], RealmNodeKind::Management);
     config.placement_transitions.push(transition);
+    assert!(owes_transition(&config, node(1), 0));
     let mut operation = ProcessTransitionsOperation::new(realm(), node(1), Arc::new(config));
     operation.first().unwrap();
     operation.next(child(Ok::<_, IoError>(false))).unwrap();
