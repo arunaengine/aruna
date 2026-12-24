@@ -3,19 +3,24 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::calls::{ChildOutcome, IoResult, Next};
 use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
+use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow_run::{
-    RunFile, RunOutput, RunState, WorkflowRunRecord, run_key,
+    RunFile, RunOutput, RunState, WorkflowRunRecord, WorkflowTaskRecord, run_key,
 };
 use aruna_core::structs::storage::data::identity::content_id;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_runner::driver::drive;
-use aruna_workflow_contract::message::{CoordinatorMode, CoordinatorToHost, HostToCoordinator};
+use aruna_workflow_contract::message::{
+    CoordinatorMode, CoordinatorToHost, HostToCoordinator, LiveWorkflowEvent, TaskChange,
+};
 use aruna_workflow_contract::preflight::RunLogEntry;
 use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use super::super::events::time_text;
 use super::super::log::AppendLogOperation;
 use super::super::provenance::{
     PROCESS_PROFILE, PROVENANCE_PROFILE, RunCrateOperation, WORKFLOW_PROFILE,
@@ -26,7 +31,7 @@ use super::super::tests::{Runs, encrypt, runs, task};
 use super::super::{ChangeRunOperation, RunChange, RunTasksOperation};
 use super::{
     CompareRunsOperation, RunChangesOperation, RunReportOperation, RunTimeOperation,
-    TaskWhyOperation,
+    TaskWhyOperation, TimeStep, recorded_times,
 };
 use crate::workflows::CatalogError;
 use crate::workflows::tests::write;
@@ -279,9 +284,26 @@ async fn reports_time_changes() {
         .unwrap();
     assert!(html.contains("<html") && html.contains(&plain.run_id.to_string()));
 
+    // A run that waited in the queue starts when it begins to run.
+    let queued = WorkflowRunRecord {
+        started_at_ms: Some(plain.created_at_ms + 5),
+        finished_at_ms: Some(plain.created_at_ms + 9),
+        ..plain.clone()
+    };
+    for report in [Some(json!({"critical_path": []})), None] {
+        let mut time = RunTimeOperation::new(&alice, plain.run_id);
+        time.step = TimeStep::Tasks(Box::new(queued.clone()), report);
+        let tasks = Ok::<_, CatalogError>(Vec::<WorkflowTaskRecord>::new());
+        let answered = time.next(IoResult::Child(ChildOutcome::new(tasks)));
+        let Ok(Next::Done(time)) = answered else {
+            panic!("the tasks end the report");
+        };
+        assert_eq!(time["started"], plain.created_at_ms + 5);
+    }
+
     let run = ended(&runs, json!({"message": "Hola"}), true).await;
     let spent = json!({"run": run.run_id.to_string(), "started": 1, "ended": 5, "tasks": 1,
-        "reused": 0, "ran": 3, "waited": 1, "busy": 3, "before": 1, "after": 0,
+        "reused": 0, "ran": 3, "waited": 0, "busy": 3, "before": 1, "after": 0,
         "critical_path": [], "steps": []});
     let recorded = json!({"run": {"id": run.run_id.to_string()},
         "images": [{"named": "debian:stable-slim", "ran": "debian@sha256:00"}]});
@@ -299,10 +321,9 @@ async fn reports_time_changes() {
     let time = drive(RunTimeOperation::new(&alice, run.run_id), context)
         .await
         .unwrap();
-    assert_eq!(
-        (time["source"].as_str(), time["ended"].as_u64()),
-        (Some("uwe"), Some(5))
-    );
+    let named = (&time["source"], &time["started"], &time["ended"]);
+    let recorded_run = (json!(run.created_at_ms), json!(run.finished_at_ms));
+    assert_eq!(named, (&json!("uwe"), &recorded_run.0, &recorded_run.1));
     let changes = drive(RunChangesOperation::new(&alice, run.run_id), context)
         .await
         .unwrap();
@@ -313,6 +334,55 @@ async fn reports_time_changes() {
     assert_eq!(html, "<html>uwe</html>");
     let hidden = RunReportOperation::new(&runs.fixture.stranger, run.run_id);
     assert_eq!(drive(hidden, context).await, Err(CatalogError::NotFound));
+}
+
+// uwe dates a run and its requests at the moment it reads the log, here 9,000,000 and 6 ms long;
+// with the recorded times the run is as long as the parts of its critical path.
+#[test]
+fn report_keeps_times() {
+    let ended = |task_id: u64, ended_ms: i64| {
+        let LiveWorkflowEvent::TaskChanged(change) = task(TaskState::Finished, Some(0)) else {
+            panic!("a task change");
+        };
+        let change = TaskChange {
+            task_id,
+            ended_ms: Some(ended_ms),
+            ..change
+        };
+        super::super::run::changed_task(Ulid::nil(), &change)
+    };
+    let step =
+        |task: u64, ran: u64| json!({"task": task, "gap": 9_000_000, "waited": 0, "ran": ran});
+    let report = json!({"started": 9_000_000, "ended": 9_000_006, "before": 1, "after": 8_990_000,
+        "ran": 2268, "critical_path": [step(1, 1200), step(2, 1068)]});
+    let tasks = [ended(1, 2500), ended(2, 4000)];
+    let time = recorded_times(report.clone(), (1000, 5000), &tasks);
+    assert_eq!(
+        (&time["started"], &time["ended"]),
+        (&json!(1000), &json!(5000))
+    );
+    let path = &time["critical_path"];
+    let parts = [
+        &time["before"],
+        &path[0]["gap"],
+        &path[1]["gap"],
+        &time["after"],
+    ];
+    assert_eq!(parts, [&json!(300), &json!(0), &json!(432), &json!(1000)]);
+
+    // While the second task goes on or waits again, its part lasts until now and nothing comes
+    // after it, whatever its earlier attempt left behind.
+    for (state, gap, ran) in [(RunState::Running, 500, 2000), (RunState::Queued, 2500, 0)] {
+        let going = WorkflowTaskRecord {
+            state,
+            started_at_ms: Some(3000),
+            ..ended(2, 2900)
+        };
+        let time = recorded_times(report.clone(), (1000, 5000), &[ended(1, 2500), going]);
+        let last = &time["critical_path"][1];
+        let parts = [&last["gap"], &last["ran"], &time["after"]];
+        assert_eq!(parts, [&json!(gap), &json!(ran), &json!(0)]);
+    }
 }
 
 fn by_id<'a>(document: &'a Value, id: &str) -> &'a Value {
@@ -557,6 +627,48 @@ async fn builds_missing_crate() {
     );
     let action = by_id(&built, &action_id(run.run_id));
     assert_eq!(action["identifier"], run.run_id.to_string());
+}
+
+// uwe dates the run, its own part in it and a cached task when it reads the run log, long after
+// the run. The crate gives their recorded times, and keeps uwe's times of a task that ran.
+#[test]
+fn crate_keeps_times() {
+    let mut record = super::super::tests::sample_run();
+    record.started_at_ms = Some(record.created_at_ms + 1000);
+    record.finished_at_ms = Some(record.created_at_ms + 5000);
+    let run = record.run_id;
+    let late = "2030-01-01T00:00:00+00:00";
+    let action = |id: String, kind: &str| json!({"@id": id, "@type": kind, "startTime": late, "endTime": late});
+    let mut engine = action(format!("#engine/{run}"), "OrganizeAction");
+    engine["result"] = json!({"@id": format!("#run/{run}")});
+    let uwe = json!({"@graph": [
+        action(format!("#run/{run}"), "CreateAction"),
+        engine,
+        action("#task/1".into(), "CreateAction"),
+        action("#task/2".into(), "CreateAction")
+    ]});
+    let at = |after: u64| json!(time_text(record.created_at_ms + after));
+    let LiveWorkflowEvent::TaskChanged(change) = task(TaskState::Finished, Some(0)) else {
+        panic!("a task change");
+    };
+    let ran = super::super::run::changed_task(run, &change);
+    let cached = WorkflowTaskRecord {
+        task_id: 2,
+        cached: true,
+        started_at_ms: Some(record.created_at_ms + 2000),
+        finished_at_ms: Some(record.created_at_ms + 2000),
+        ..ran.clone()
+    };
+    let merged = crate_json(&record, &[ran, cached], Some(uwe));
+    let times = |id: &str| {
+        let entity = by_id(&merged, id);
+        [entity["startTime"].clone(), entity["endTime"].clone()]
+    };
+    for id in [action_id(run), format!("#engine/{run}")] {
+        assert_eq!(times(&id), [at(1000), at(5000)], "{id}");
+    }
+    assert_eq!(times("#task/1"), [json!(late), json!(late)]);
+    assert_eq!(times("#task/2"), [at(2000), at(2000)]);
 }
 
 // A real UWE crate with relative @id tool URLs and URI @id URLs passes the embedded SHACL shapes.

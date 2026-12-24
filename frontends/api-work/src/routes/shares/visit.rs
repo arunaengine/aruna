@@ -7,6 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use aruna_clock::unix_timestamp_millis;
+use aruna_core::compute::runtimes::SCRIPTS_FOLDER;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::notification::{
     NotificationClass, NotificationKind, NotificationRecord,
@@ -29,7 +30,7 @@ use aruna_ops_data::shares::lifecycle::{
 };
 use aruna_ops_data::shares::names::{ClaimNameOperation, ReleaseNameOperation};
 use aruna_ops_data::shares::rules::{
-    NodeScope, numbered_key, relative_path, scope_pattern, upload_key, visit_context,
+    NodeScope, hidden_key, numbered_key, relative_path, scope_pattern, upload_key, visit_context,
 };
 use aruna_ops_data::shares::store::GetShareOperation;
 use aruna_ops_data::transfer::read::GetRoutedOperation;
@@ -134,7 +135,7 @@ pub struct VisitFile {
     pub last_modified: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, ToSchema)]
+#[derive(Clone, Debug, Default, Serialize, ToSchema)]
 pub struct VisitListing {
     pub files: Vec<VisitFile>,
     /// Subfolders below the listed folder, each ending with `/`.
@@ -280,6 +281,7 @@ pub async fn open_share(
 **Behavior**
 - Only what the link's creator may still read shows; in a distributed bucket each member
   decides for its own keys.
+- A link to a whole bucket leaves out `.aruna/scripts/`, where the scripts of runs lie.
 - Upload-only links list nothing and answer 403 `upload_only`."#,
     params(VisitListQuery),
     responses(
@@ -300,10 +302,31 @@ pub async fn list_files(
     require_reads(&link)?;
     let (bucket, info, auth) = visit_scope(&state, &link).await?;
     let root = root(&link.target).to_string();
+    let hidden = |key: &str| hidden_key(&link.target, key);
+    // Answers like a folder that does not exist.
+    if query.prefix.as_deref().is_some_and(hidden) {
+        return Ok(Json(VisitListing::default()));
+    }
     let covers = |key: &str| link.target.covers(&bucket, key);
     let scope = (bucket.as_str(), &info, &auth);
     let visit = (&link, visit_end);
-    let listing = list_below(&state, scope, &root, query, visit, covers).await?;
+    let mut listing = list_below(&state, scope, &root, query, visit, covers).await?;
+    listing.folders.retain(|folder| !hidden(folder));
+    // The folder around the scripts shows only when it holds something else, like a user's file.
+    let around = ".aruna/";
+    let whole = matches!(link.target, ShareTarget::Bucket { .. });
+    if whole && listing.folders.iter().any(|folder| folder == around) {
+        let query = VisitListQuery {
+            prefix: Some(around.to_string()),
+            cursor: None,
+            limit: Some(2),
+        };
+        let inside = list_below(&state, scope, &root, query, visit, covers).await?;
+        let own = inside.folders.iter().any(|folder| !hidden(folder));
+        if inside.files.is_empty() && !own && inside.next_cursor.is_none() {
+            listing.folders.retain(|folder| folder != around);
+        }
+    }
     Ok(Json(listing))
 }
 
@@ -338,7 +361,7 @@ pub async fn create_ticket(
         .map_err(|error| ServerError::BadRequestReason(error.to_string()))?;
     let (bucket, info, auth) = visit_scope(&state, &link).await?;
     let key = format!("{}{}", root(&link.target), request.name);
-    if !link.target.covers(&bucket, &key) {
+    if !link.target.covers(&bucket, &key) || hidden_key(&link.target, &key) {
         return Err(ServerError::NotFound);
     }
     authorize_object(
@@ -501,7 +524,7 @@ pub async fn download_file(
     request_body(content = Vec<u8>, content_type = "application/octet-stream"),
     responses(
         (status = 201, description = "Where the file landed", body = UploadResponse, example = json!({"name": "report (1).pdf", "size": 52344})),
-        (status = 400, description = "The name is not a valid relative path", body = ErrorResponse),
+        (status = 400, description = "The name is not a valid relative path, or lies in `.aruna/scripts/` of a shared bucket", body = ErrorResponse),
         (status = 403, description = "The link does not accept uploads, or the folder is read-only", body = ErrorResponse),
         (status = 404, description = "`share_unavailable`", body = ErrorResponse),
         (status = 409, description = "The group storage quota is exhausted, or `name_taken`", body = ErrorResponse),
@@ -529,6 +552,12 @@ pub async fn upload_file(
         .map_err(|error| ServerError::BadRequestReason(error.to_string()))?;
     crate::object_key::validate_object_key(&wanted)
         .map_err(|_| ServerError::BadRequestReason("the name is not a valid object key".into()))?;
+    // The visitor would never see the file again, so the upload says so instead.
+    if hidden_key(&link.target, &wanted) {
+        return Err(ServerError::BadRequestReason(format!(
+            "`{SCRIPTS_FOLDER}` is kept for the scripts of runs; choose another folder"
+        )));
+    }
     let (bucket, info, auth) = visit_scope(&state, &link).await?;
     drive(
         BucketGuardOperation::new(bucket.as_str()),

@@ -92,6 +92,12 @@ impl Operation for InputSourceOperation {
             let role = LocalUserOperation::new(self.run.realm_id);
             return self.call(SourceStep::Role(holder), IoCall::child(role));
         }
+        // Planned here for its copy of the bytes: the object's name is only valid on its own node.
+        let captured = self.captured().map(|captured| captured.source_node_id);
+        if let Some(source) = captured.filter(|source| *source != node_id) {
+            self.input.source_node_id = Some(source);
+            return self.seek_copies();
+        }
         let (bucket, key) = (self.source.bucket.clone(), self.source.key.clone());
         self.authorize(SourceStep::Authorize, &bucket, &key)
     }
@@ -342,10 +348,14 @@ impl InputSourceOperation {
         self.call(SourceStep::Device(bucket, key), IoCall::child(read))
     }
 
-    /// The planner credits a node holding a registered copy of the bytes, so the same content
-    /// under another key is read here instead of fetched again.
     fn local_read_failed(&mut self, failure: GetObjectError) -> SourceNext {
         self.failure = Some(failure);
+        self.seek_copies()
+    }
+
+    /// The planner credits a node holding a registered copy of the bytes, so the same content
+    /// under another key is read here instead of fetched again.
+    fn seek_copies(&mut self) -> SourceNext {
         let Some(captured) = self.captured() else {
             return self.fail(JobError::retryable("input is not readable"));
         };

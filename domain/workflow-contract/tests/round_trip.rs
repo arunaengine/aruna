@@ -214,6 +214,11 @@ fn preflight_results() -> Vec<PreflightResult> {
             wir_json: Some(json!({"wir_version": "0.1"})),
             step_settings: BTreeMap::from([("sort".into(), settings())]),
             check_json: Some(json!({"fit": "fits"})),
+            files: vec![SourceFile {
+                path: "generated/f00.nf".into(),
+                content: b"workflow node {}".to_vec(),
+                executable: false,
+            }],
         }),
         PreflightResult::ExtractTools {
             tools: vec![json!({"id": "upper"})],
