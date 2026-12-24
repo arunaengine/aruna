@@ -430,6 +430,7 @@ fn reads_long_list() {
         source_policies: Vec::new(),
         served_source: None,
         reference_bound: true,
+        holder_encrypted: false,
     };
     let run = sample_run();
     let mut read = ControlFilesOperation::new(&run, "results".into(), "control/".into());
