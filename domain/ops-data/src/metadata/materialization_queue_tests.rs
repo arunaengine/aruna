@@ -1860,7 +1860,7 @@ async fn late_merges_chain() {
                 status: Some(materialization_success_status(
                     &job,
                     &late,
-                    None,
+                    plan.revision.as_ref(),
                     unix_timestamp_millis(),
                 )),
                 iri_index_writes: Vec::new(),
@@ -1889,11 +1889,17 @@ async fn late_merges_chain() {
         "the second merge builds on the first"
     );
     assert_eq!(raw.winning_event_id, newer.event_id);
+    let status = Status {
+        context_digest: Some(raw.context_digest),
+        dataset_digest: raw.dataset_digest,
+        ..newer_status
+    };
     assert_eq!(
         read_materialization_status(&storage, document_id)
             .await
             .unwrap(),
-        Some(newer_status)
+        Some(status),
+        "the newer event stays with the graph the merges left"
     );
 }
 

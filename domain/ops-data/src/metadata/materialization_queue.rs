@@ -585,12 +585,20 @@ fn plan_rows(
                         plan.writes.push(materialization_status_entry(&status)?);
                         planned.insert(status.document_id, status);
                     } else if job.merge
-                        && current.is_some_and(|current| current.event_id > status.event_id)
+                        && let Some(current) = current
+                        && current.event_id > status.event_id
                         && let Some(raw_state_write) = job.raw_state_write
                     {
-                        // A late merge keeps the newer status but stores the graph it published.
+                        // A late merge keeps the newer event but stores the graph it published.
+                        let status = Status {
+                            context_digest: status.context_digest,
+                            dataset_digest: status.dataset_digest,
+                            ..current.clone()
+                        };
                         ready = Some(status.document_id);
                         plan.writes.push(raw_state_write);
+                        plan.writes.push(materialization_status_entry(&status)?);
+                        planned.insert(status.document_id, status);
                     }
                 }
                 plan.deletes
