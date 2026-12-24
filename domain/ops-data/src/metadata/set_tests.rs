@@ -13,7 +13,9 @@ use aruna_core::keyspaces::{
     DATA_LINK_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, LINK_CHANGE_KEYSPACE,
     PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE,
 };
-use aruna_core::metadata::api::{ExportMetadataResult, MetadataRawView, RoCrateExportView};
+use aruna_core::metadata::api::{
+    ExportMetadataResult, MetadataRawView, RoCrateExportView, UpdateDocumentMutation,
+};
 use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataBatch, MetadataBatchSource, MetadataDot, MetadataQuadOp,
     MetadataQueryResults, MetadataSearchHit,
@@ -21,11 +23,15 @@ use aruna_core::metadata::{
 use aruna_core::storage_entries::{
     create_event_key, create_projection_entries, graph_lifecycle_entry, metadata_document_key,
 };
+use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::data::identity::content_id;
 use aruna_core::structs::storage::data::link::LinkPosting;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::task::{PersistedTaskTimer, TaskKey};
+use aruna_core::time::unix_timestamp_millis;
+use aruna_core::user::id::UserId;
+use aruna_ops_identity::sync::shard_placement::sort_node_ids;
 use aruna_rdf_graph::{GraphHandle, GraphOptions};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::explore::{Scenario, assert_sound};
@@ -46,6 +52,10 @@ use crate::metadata::deletion_guard::PruneGraphsOperation;
 use crate::metadata::local_query::LocalQueryOperation;
 use crate::metadata::projection::ProjectEventsOperation;
 use crate::metadata::text_search::LocalSearchOperation;
+use crate::metadata::update_document::{
+    UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,
+};
+use crate::metadata::update_entry::UpdateEntryOperation;
 use crate::tests::metadata_api::rename_payload;
 
 /// Longer than every retry of a failed job.
@@ -191,6 +201,31 @@ impl Node {
         let search = LocalSearchOperation::new((REALM, None), (None, None), words, Some(reference));
         let hits = drive(search, &self.context).await;
         hits.expect("the search answers")
+    }
+
+    /// Lets this node change a document with its own clock.
+    async fn change(
+        &self,
+        record: &MetadataRegistryRecord,
+        mutation: UpdateDocumentMutation,
+        expected_revision: Option<Ulid>,
+    ) -> Result<MetadataRegistryRecord, UpdateDocumentError> {
+        let update = UpdateDocumentOperation::new(UpdateDocumentConfig {
+            actor: Actor {
+                node_id: node(9),
+                user_id: UserId::local(Ulid::from_parts(7, 2), REALM),
+                realm_id: REALM,
+            },
+            group_id: record.group_id,
+            document_id: record.document_id,
+            public: None,
+            mutation,
+            expected_revision,
+        });
+        let entry = UpdateEntryOperation::new(update, Some(node(9)));
+        let changed = drive(entry, &self.context).await;
+        self.materialize(true).await;
+        changed
     }
 
     async fn left(&self, documents: &[Ulid]) -> Left {
@@ -1109,6 +1144,59 @@ async fn late_merge_status() {
         assert_eq!(shown, [true, true]);
         assert_eq!(raw.projection_state, MaterializationState::Materialized);
         assert_eq!(raw.projected_event_id, Some(Ulid::from_parts(1_003, 1)));
+    }
+}
+
+/// Document 1 on a node that holds it too and whose clock is behind the last change.
+async fn behind_node() -> (Node, MetadataRegistryRecord) {
+    let mut changes = revisions(&[true, true]);
+    let ahead_ms = unix_timestamp_millis() + 240_000;
+    for (index, change) in changes.iter_mut().enumerate() {
+        let Change::Event(event) = change else {
+            panic!("a revision is an event");
+        };
+        event.record.holder_node_ids.push(node(9));
+        sort_node_ids(&mut event.record.holder_node_ids);
+        if index == 1 {
+            event.event_id = Ulid::from_parts(ahead_ms, 1);
+            event.record.last_event_id = event.event_id;
+            (event.record.updated_at_ms, event.occurred_at_ms) = (ahead_ms, ahead_ms);
+        }
+    }
+    let (node, _) = revised_node(&changes).await;
+    node.materialize(true).await;
+    let Change::Event(event) = changes.remove(1) else {
+        panic!("a revision is an event");
+    };
+    (node, event.record)
+}
+
+fn new_file() -> UpdateDocumentMutation {
+    UpdateDocumentMutation::UpsertDataEntity {
+        jsonld: r#"{"@id":"new.csv","@type":"File","name":"New"}"#.to_string(),
+    }
+}
+
+// A change that a device made and a checkpoint come after the last event too, also with a clock
+// behind it, so that the next change can name them as its base.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_revision_advances() {
+    let MetadataEventPayload::ApplyBatch { batch, authored } = mention(document(1), 9) else {
+        panic!("a mention is a merge");
+    };
+    let batch = Box::new(batch);
+    for (mutation, mentions) in [
+        (UpdateDocumentMutation::ApplyBatch { batch, authored }, true),
+        (UpdateDocumentMutation::Checkpoint, false),
+    ] {
+        let (node, record) = behind_node().await;
+        let changed = node.change(&record, mutation, None).await.unwrap();
+        let newest = Some(changed.last_event_id);
+        let next = node.change(&record, new_file(), newest).await;
+        next.expect("the change is the newest event");
+        let graph = node.graph(document(1)).await.unwrap();
+        assert!(graph.contains("new.csv"));
+        assert_eq!(graph.contains(&thing(9)), mentions);
     }
 }
 
