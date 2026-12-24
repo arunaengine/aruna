@@ -359,7 +359,7 @@ mod tests {
                 })
                 .rev()
                 .collect(),
-            truncated: false,
+            rest: Default::default(),
         }];
         assert!(document.validate().is_err());
         assert!(NodeInfoDocument::from_bytes(&postcard::to_allocvec(&document).unwrap()).is_err());

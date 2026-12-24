@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::quota::{
-    ComputeDemandSnapshot, DemandFamily, DemandGroup, MAX_DEMAND_FAMILIES, MAX_DEMAND_GROUPS,
-    ResourceTotals, bound_demand,
+    ComputeDemandSnapshot, DemandFamily, DemandGroup, MAX_DEMAND_GROUPS, ResourceTotals,
+    bound_demand,
 };
 use aruna_core::heartbeat::HeldHeartbeat;
 use aruna_core::id::NodeId;
@@ -44,12 +44,12 @@ pub enum DemandError {
 }
 
 /// Bounded logical admission demand this node observes: admitted, nonterminal request
-/// families with their group and resources (replicas dedupe by family). Truncation is
-/// per group, so one busy group never understates another group's view.
+/// families with their group and resources (replicas dedupe by family). The families past
+/// the bound are summed per group, so one busy group never changes another group's view.
 #[derive(Debug, PartialEq)]
 pub struct DemandSnapshotOperation {
     epoch: AdvertisementEpoch,
-    collected: BTreeMap<GroupId, (Vec<DemandFamily>, bool)>,
+    collected: BTreeMap<GroupId, BTreeMap<FamilyKey, DemandFamily>>,
     unnamed: bool,
     /// Projection rows of the current page still to judge, and the page's last key.
     rows: VecDeque<(Key, Value)>,
@@ -67,6 +67,9 @@ enum DemandState {
     Project(JobFamilyId),
     Spec,
 }
+
+/// Submission id and request digest, the canonical family order of a snapshot.
+type FamilyKey = ([u8; 32], [u8; 32]);
 
 type Step = Result<Next<ComputeDemandSnapshot>, DemandError>;
 
@@ -209,38 +212,23 @@ impl DemandSnapshotOperation {
             },
         };
         let full = self.collected.len() >= MAX_DEMAND_GROUPS;
-        match self.collected.get_mut(&group_id) {
-            Some((families, truncated)) => {
-                let same = |kept: &DemandFamily| {
-                    run.is_some() && kept.submission_id == demand.submission_id
-                };
-                match families.iter().position(same) {
-                    Some(at) => {
-                        let kept = &mut families[at];
-                        kept.resources = combined(&kept.resources, &resources);
-                    }
-                    None if families.len() >= MAX_DEMAND_FAMILIES => *truncated = true,
-                    None => families.push(demand),
-                }
-            }
-            None if full => self.unnamed = true,
-            None => {
-                self.collected.insert(group_id, (vec![demand], false));
-            }
+        if full && !self.collected.contains_key(&group_id) {
+            self.unnamed = true;
+            return;
         }
+        let families = self.collected.entry(group_id).or_default();
+        (families.entry((demand.submission_id.0, demand.request_digest)))
+            .and_modify(|kept| kept.resources = combined(&kept.resources, &resources))
+            .or_insert(demand);
     }
 
     fn snapshot(&mut self) -> ComputeDemandSnapshot {
         let mut groups: Vec<DemandGroup> = std::mem::take(&mut self.collected)
             .into_iter()
-            .map(|(group_id, (mut families, truncated))| {
-                families
-                    .sort_unstable_by_key(|family| (family.submission_id.0, family.request_digest));
-                DemandGroup {
-                    group_id,
-                    families,
-                    truncated,
-                }
+            .map(|(group_id, families)| DemandGroup {
+                group_id,
+                families: families.into_values().collect(),
+                rest: ResourceTotals::default(),
             })
             .collect();
         let truncated = bound_demand(&mut groups) || self.unnamed;
