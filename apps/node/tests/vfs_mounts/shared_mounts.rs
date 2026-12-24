@@ -806,11 +806,80 @@ async fn revoked_both_retains() -> TestResult<()> {
 }
 
 #[tokio::test]
-async fn revoked_open_retains() -> TestResult<()> {
+async fn open_host_saved() -> TestResult<()> {
     let mounts = Mounts::start(false, None).await?;
     let result = revoked_writer_steps(&mounts, None, (true, false)).await;
     mounts.shutdown().await;
     result
+}
+
+#[tokio::test]
+async fn open_key_saved() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = revoked_writer_steps(&mounts, None, (false, true)).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn open_both_saved() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = revoked_writer_steps(&mounts, None, (true, true)).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn shared_save_continues() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = shared_save_steps(&mounts, false).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn refused_save_reported() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = shared_save_steps(&mounts, true).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// An SMB user saves into a file that an NFS writer only holds open. The close publishes the
+/// save, or reports it when the key of the user is `refused`; the writer goes on with its bytes.
+async fn shared_save_steps(mounts: &Mounts, refused: bool) -> TestResult<()> {
+    mounts.put("shared.txt", b"first version").await?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let context = mounts.seed.context.clone();
+    let (nfs, caller, object, owner) = nfs_writer(mounts, context.clone(), &mount, None).await?;
+    let (smb, scope, keys) = other_user(mounts, context).await?;
+    let handle = smb_edit(&smb, &scope, "shared.txt", (6, b"EDIT")).await?;
+    if refused {
+        let (route, token) = (&mounts.seed.base_url, &mounts.token);
+        revoke_s3_credentials(route, token, &keys.access_key_id).await?;
+    }
+    let closed = smb.close(&scope, handle).await;
+    assert_eq!(closed.is_err(), refused, "{closed:?}");
+    let published: &[u8] = if refused {
+        b"first version"
+    } else {
+        b"first EDITion"
+    };
+    assert_eq!(mounts.get("shared.txt").await?, published);
+
+    let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
+    let state = IoState::Open {
+        owner: owner.clone(),
+        lock_owner: None,
+    };
+    let read = nfs.read(&caller, object, &state, 0, 64).await;
+    assert_eq!(read.map_err(failed)?.data, b"first EDITion"[..]);
+    let data = b"saved"[..].into();
+    let saved = nfs.write(&caller, object, &state, 0, data, StableHow::FileSync);
+    saved.await.map_err(failed)?;
+    assert_eq!(nfs.close(&caller, object, &owner).await, Ok(()));
+    assert_eq!(mounts.get("shared.txt").await?, b"saved EDITion");
+    Ok(())
 }
 
 /// The NFS backend, its caller and the open `shared.txt` of a writer, which saves `data`.
@@ -864,8 +933,8 @@ async fn other_user(
 }
 
 /// An SMB user saves into a file that an NFS writer holds open, with `data` of its own or none.
-/// When the `host` of the writer, its access `key` or both are revoked, recovery keeps the file
-/// with what the user saved, and the writer neither reads nor publishes anything any more.
+/// When the `host` of the writer, its access `key` or both are revoked, recovery or without any
+/// `data` the bucket keeps what the user saved, and the writer reads and publishes nothing more.
 async fn revoked_writer_steps(
     mounts: &Mounts,
     data: Option<&'static [u8]>,
@@ -895,18 +964,29 @@ async fn revoked_writer_steps(
         mounts.revoke_host(&enrolled.host_id).await?;
     }
     // A writer whose mount still stands learns that the name did not get its bytes.
-    let ended = if host { Ok(()) } else { Err(NfsStat4::Io) };
+    let ended = match host || data.is_none() {
+        true => Ok(()),
+        false => Err(NfsStat4::Io),
+    };
     assert_eq!(nfs.close(&caller, object, &owner).await, ended);
-    assert_eq!(kept_for(mounts, &keys).await?, ["shared.txt: lost_life"]);
+    let mut edited = b"first EDITion".to_vec();
+    edited[..5].copy_from_slice(data.unwrap_or(b"first"));
+    let (kept, held, published) = match data {
+        Some(_) => (
+            vec!["shared.txt: lost_life"],
+            vec![edited],
+            b"first version".to_vec(),
+        ),
+        None => (vec![], vec![], edited),
+    };
     let s3 = s3_client(mounts.seed.s3.as_ref().ok_or("the seed runs no S3")?, &keys);
     let object = s3.get_object().bucket(BUCKET).key("shared.txt").send();
-    let published = object.await?.body.collect().await?.into_bytes();
-    assert_eq!(published, b"first version"[..], "nothing is published");
-    let files = checkpoints(&stage_dir)?;
-    let (path, _) = files.first().ok_or("the edit left no checkpoint")?;
-    let mut expected = b"first EDITion".to_vec();
-    expected[..5].copy_from_slice(data.unwrap_or(b"first"));
-    assert_eq!(std::fs::read(path)?, expected);
+    let current = object.await?.body.collect().await?.into_bytes();
+    assert_eq!(current, published, "what the bucket holds");
+    assert_eq!(kept_for(mounts, &keys).await?, kept);
+    let files = checkpoints(&stage_dir)?.into_iter();
+    let files = files.map(|(path, _)| std::fs::read(path));
+    assert_eq!(files.collect::<Result<Vec<_>, _>>()?, held);
     Ok(())
 }
 

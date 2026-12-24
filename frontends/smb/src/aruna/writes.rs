@@ -457,6 +457,25 @@ impl ArunaSmbBackend {
         Ok(Some(self.put_config(user, bucket, prepared).await?))
     }
 
+    /// Publishes what `open` wrote into a file that an NFS user still writes without a checkpoint
+    /// of its own, since that user may lose the right to save it later.
+    async fn save_shared(&self, open: &FileOpen) -> Result<(), BackendError> {
+        let found = match open.write && !open.delete_on_close {
+            true => self.summary(open).await?,
+            false => None,
+        };
+        let shared = found.filter(|found| {
+            found.writer_count > 1 && found.handle_id.is_some() && !found.delete_pending
+        });
+        let Some(found) = shared else {
+            return Ok(());
+        };
+        match self.live_stage(open, &found).await? {
+            Some(_) => Ok(()),
+            None => self.flush_file(open).await,
+        }
+    }
+
     /// What one close brings: the shared durable stage and the publication of the last dirty
     /// writer, each read from the live instance. The close itself turns FILE_DELETE_ON_CLOSE
     /// into delete-pending owned by this open.
@@ -482,6 +501,7 @@ impl ArunaSmbBackend {
         let mut failure = None;
         let mut time = open.version_id;
         let mut detached = false;
+        let saved = self.save_shared(&open).await;
         match self.summary(&open).await {
             Ok(Some(summary)) => {
                 parts.size = summary.logical_size;
@@ -524,7 +544,11 @@ impl ArunaSmbBackend {
                 self.published(&open, &published);
                 time = Some(published.version_id);
             }
-            (CloseOutcome::Closed | CloseOutcome::Deleted | CloseOutcome::Discarded, _) => {}
+            (CloseOutcome::Closed | CloseOutcome::Deleted | CloseOutcome::Discarded, _) => {
+                if let Err(error) = saved {
+                    return CloseHandoff::HandedOff(error);
+                }
+            }
             // Persist deferred delete obligations before acknowledging a foreground SMB close.
             (CloseOutcome::DeleteDeferred, _) | (CloseOutcome::Pending, true) => {
                 if let Err(handoff) = self.queue_pending(open, None).await {
