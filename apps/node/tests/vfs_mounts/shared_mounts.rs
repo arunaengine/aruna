@@ -20,7 +20,7 @@ use ulid::Ulid;
 use super::nfs_client::{self, CREATOR, FILE_SYNC, NfsClient, READER, Share, UNSTABLE};
 use super::smb_client::{DELETE, FILE_CREATE, FILE_OPEN, NOT_DIRECTORY, READ_ATTRIBUTES};
 use super::smb_client::{READ_DATA, SmbClient, WRITER};
-use super::{BUCKET, HostKey, Mounts, answered, loopback_tls, server_tls};
+use super::{BUCKET, HostKey, Mounts, answered, drop_publishing, loopback_tls, server_tls};
 use crate::shared::{TestResult, WAIT_CAP, wait_until};
 
 #[tokio::test]
@@ -525,6 +525,19 @@ async fn replaced_base_frees() -> TestResult<()> {
     result
 }
 
+/// The name and reason of every stage recovery keeps for the test bucket.
+async fn kept_stages(mounts: &Mounts) -> TestResult<Vec<String>> {
+    let route = format!(
+        "{}/api/v1/data/buckets/{BUCKET}/nfs/stages?access_key={}",
+        mounts.seed.base_url, mounts.keys.access_key_id
+    );
+    let request = reqwest::Client::new().get(route).bearer_auth(&mounts.token);
+    let kept: StagePage = answered(request, StatusCode::OK).await?.json().await?;
+    let kept = kept.items.into_iter();
+    let kept = kept.map(|stage| format!("{}: {}", stage.key, stage.reason.unwrap_or_default()));
+    Ok(kept.collect())
+}
+
 /// Whether a fresh SMB reader of `name` gets `data`.
 async fn smb_shows(client: &mut SmbClient, name: &str, data: &[u8]) -> bool {
     let access = READ_DATA | READ_ATTRIBUTES;
@@ -560,16 +573,7 @@ async fn replaced_steps(mounts: &Mounts) -> TestResult<()> {
         move || async move { smb_shows(&mut *shared.lock().await, "shared.txt", newer).await },
     )
     .await?;
-    let route = format!(
-        "{}/api/v1/data/buckets/{BUCKET}/nfs/stages?access_key={}",
-        mounts.seed.base_url, mounts.keys.access_key_id
-    );
-    let request = reqwest::Client::new().get(route).bearer_auth(&mounts.token);
-    let kept: StagePage = answered(request, StatusCode::OK).await?.json().await?;
-    let kept: Vec<_> = (kept.items.iter())
-        .map(|stage| (stage.key.as_str(), stage.reason.as_deref()))
-        .collect();
-    assert_eq!(kept, [("shared.txt", Some("lost_life"))]);
+    assert_eq!(kept_stages(mounts).await?, ["shared.txt: lost_life"]);
     let files = checkpoints(&stage_dir)?;
     let (path, _) = files.first().ok_or("the edit left no checkpoint")?;
     assert_eq!(std::fs::read(path)?, b"EDIT! version");
@@ -582,4 +586,33 @@ async fn replaced_steps(mounts: &Mounts) -> TestResult<()> {
     client.close(file).await?;
     assert_eq!(mounts.get("shared.txt").await?, b"SAVED version");
     Ok(())
+}
+
+#[tokio::test]
+async fn stopped_close_retains() -> TestResult<()> {
+    let mounts = Mounts::start(true, None).await?;
+    let result = stopped_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// A server that stops while the CLOSE of an edit publishes still hands the edit to recovery
+/// when S3 replaced its file.
+async fn stopped_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.smb.ok_or("no SMB listener")?;
+    mounts.put("shared.txt", b"first version").await?;
+    let mut client = SmbClient::login(address, &mounts.keys, BUCKET).await?;
+    let file = client
+        .open("shared.txt", WRITER, FILE_OPEN, NOT_DIRECTORY)
+        .await?;
+    client.write(file, 0, b"EDIT!").await?;
+    mounts.put("shared.txt", b"NEWER version").await?;
+    drop_publishing(&mounts.seed.context, client.close(file)).await?;
+    let server = mounts.handles.0.as_ref().ok_or("no SMB server")?;
+    server.abort();
+    wait_until("recovery keeps the edit", WAIT_CAP, || async {
+        let kept = kept_stages(mounts).await;
+        kept.is_ok_and(|kept| kept == ["shared.txt: lost_life"])
+    })
+    .await
 }

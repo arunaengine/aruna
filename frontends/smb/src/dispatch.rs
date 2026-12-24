@@ -6,12 +6,13 @@
 use std::sync::Arc;
 
 use aruna_admission::SlotPermit;
+use aruna_runner::driver::run_owned;
 use bytes::Bytes;
 
 use crate::access::{self, INFO_FILE, INFO_FILESYSTEM, INFO_SECURITY, Rights};
 use crate::backend::{
-    BasicChange, Credential, Disposition, FileInfo, InfoChange, LockRange, ObjectKind, OpenRequest,
-    Scope, ShareTarget, SmbBackend, TreeGrant, WriteRequest,
+    BackendError, BasicChange, Credential, Disposition, FileInfo, InfoChange, LockRange,
+    ObjectKind, OpenRequest, Scope, ShareTarget, SmbBackend, TreeGrant, WriteRequest,
 };
 use crate::info::{self, VolumeFacts, class};
 use crate::messages::{
@@ -242,7 +243,7 @@ impl<B: SmbBackend> Connection<B> {
             .map(|open| (open, OpenReservation::new(&self.state)))
             .collect();
         for ((scope, handle), _place) in places {
-            if let Err(error) = self.backend.close(&scope, handle).await {
+            if let Err(error) = self.close_handle(&scope, handle).await {
                 if self.backend.holds_handle(&scope, handle) {
                     tracing::warn!(
                         %error,
@@ -255,6 +256,13 @@ impl<B: SmbBackend> Connection<B> {
                 }
             }
         }
+    }
+
+    /// Closes `handle` on a task of its own, so a connection that ends meanwhile still leaves a
+    /// refused close to its retry.
+    async fn close_handle(&self, scope: &Scope, handle: u64) -> Result<FileInfo, BackendError> {
+        let (backend, scope) = (self.backend.clone(), scope.clone());
+        run_owned(async move { backend.close(&scope, handle).await }).await
     }
 
     async fn tree_connect(self: &Arc<Self>, element: &Element, context: Context) -> Outcome {
@@ -554,7 +562,7 @@ impl<B: SmbBackend> Connection<B> {
             open_entry.read_only,
         );
         let admitted = self.authorize(context.session_id).await;
-        let closed = self.backend.close(&scope, handle).await;
+        let closed = self.close_handle(&scope, handle).await;
         if closed.is_err() && self.backend.holds_handle(&scope, handle) {
             place.fill(&mut self.state.lock(), file_id.volatile, open_entry);
         } else {
