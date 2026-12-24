@@ -1118,8 +1118,12 @@ impl JobGroupOperation {
         self.stage = GroupStage::Job(job.event_id);
         let status = self.group.status.clone();
         let cache = std::mem::take(&mut self.cache);
-        let run =
+        let earlier = (self.group.pending.iter()).any(|pending| {
+            pending.event_id < job.event_id && !self.advanced.contains(&pending.event_id)
+        });
+        let mut run =
             MaterializationJobOperation::new((job_key, job), status, cache, self.node.clone());
+        run.earlier = earlier;
         Ok(Next::Call(IoCall::child(run)))
     }
 

@@ -21,8 +21,12 @@ use super::{
 use crate::metadata::checkpoint::{CheckpointError, CheckpointOperation};
 use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
 use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::errors::ConversionError;
 use aruna_core::git::{CaptureMark, GitNode};
-use aruna_core::keyspaces::{MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE};
+use aruna_core::keyspaces::{
+    DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE,
+};
 use aruna_core::metadata::{
     ApplyRoCrateRequest, MaterializationState, MaterializationStatusRecord, MetadataCrateRequest,
     MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
@@ -30,9 +34,12 @@ use aruna_core::metadata::{
     ProfileValidationStatus, deterministic_materialization_actor,
 };
 use aruna_core::operation::Operation;
+use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
-    document_job_key, materialization_job_key, profile_validation_entry,
+    dead_letter_key, document_job_key, document_job_prefix, materialization_job_key,
+    metadata_document_key, profile_validation_entry,
 };
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use byteview::ByteView;
 use std::collections::{BTreeSet, VecDeque};
 use std::time::Duration;
@@ -141,6 +148,8 @@ pub(super) struct MaterializationJobOperation {
     pub(super) apply_started_ms: u64,
     pub(super) craqle_elapsed: Duration,
     pub(super) capture: Option<CaptureMark>,
+    /// Whether an earlier change of the document still waits to be built.
+    pub(super) earlier: bool,
     pub(super) stage: JobStage,
 }
 
@@ -151,6 +160,10 @@ pub(super) enum JobStage {
     Removed,
     Policy,
     Change,
+    /// Reading whether this merge opens the document.
+    Held,
+    /// Looking for an earlier change that is set aside until its next try.
+    Parked,
     Export,
     Assess(String),
     Merged(Box<ProfileValidationStatus>),
@@ -277,6 +290,7 @@ impl MaterializationJobOperation {
             apply_started_ms: 0,
             craqle_elapsed: Duration::ZERO,
             capture: None,
+            earlier: false,
             stage: JobStage::Event,
         }
     }
@@ -403,12 +417,40 @@ impl MaterializationJobOperation {
             },
             JobStage::Change => match graph_event(result)? {
                 MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. } => {
-                    self.stage = JobStage::Export;
-                    let export = MetadataEffect::ExportRoCrate { graph_iri };
-                    Ok(graph_call(export))
+                    if event.record.public {
+                        self.stage = JobStage::Held;
+                        let key = metadata_document_key(event.record.document_id);
+                        return Ok(Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, key)));
+                    }
+                    self.export(graph_iri)
                 }
                 other => Err(unexpected(other)),
             },
+            JobStage::Held => {
+                let row = result.value()?.map(|row| postcard::from_bytes(&row));
+                let row: Option<MetadataRegistryRecord> =
+                    row.transpose().map_err(ConversionError::from)?;
+                if row.is_none_or(|row| row.public || row.last_event_id != event.event_id) {
+                    return self.export(graph_iri);
+                }
+                self.stage = JobStage::Parked;
+                Ok(Next::Call(IoCall::Page {
+                    space: DEAD_LETTER_KEYSPACE,
+                    prefix: document_job_prefix(event.record.document_id),
+                    after: None,
+                    limit: 1,
+                }))
+            }
+            // The earlier change may wait for this merge, so only the opening waits for that one.
+            JobStage::Parked => {
+                let (rows, _) = result.page()?;
+                let own = dead_letter_key(event.record.document_id, event.event_id);
+                if self.earlier || rows.first().is_some_and(|(key, _)| *key < own) {
+                    let reason = "an earlier change of the closed document is not built yet";
+                    return Err(MetadataError::MissingDependencies(reason.to_string()).into());
+                }
+                self.export(graph_iri)
+            }
             JobStage::Export => match graph_event(result)? {
                 MetadataEvent::RoCrateExportResult { jsonld, .. } => {
                     let record = &event.record;
@@ -475,6 +517,11 @@ impl MaterializationJobOperation {
                 "materialization step {other:?} is not an apply step"
             ))),
         }
+    }
+
+    fn export(&mut self, graph_iri: String) -> MaterializationTurn<ProcessedMaterializationJob> {
+        self.stage = JobStage::Export;
+        Ok(graph_call(MetadataEffect::ExportRoCrate { graph_iri }))
     }
 
     pub(super) fn apply_failed(

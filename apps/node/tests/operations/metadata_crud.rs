@@ -14,14 +14,16 @@ use aruna_core::document_apply::registry::RegistryUpsertPlan;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, GROUP_KEYSPACE,
-    MATERIALIZATION_JOB_KEYSPACE, METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE, REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    AUTH_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE,
+    GROUP_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
+    METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
-    EVENT_LIMIT, GraphLifecycleRecord, MetadataEffect, MetadataEvent, MetadataEventPayload,
-    MetadataEventRecord, MetadataQueryResults, RAW_BYTES_LIMIT,
+    DeadLetterRecord, EVENT_LIMIT, GraphLifecycleRecord, MaterializationState,
+    MaterializationStatusRecord, MetadataEffect, MetadataEvent, MetadataEventPayload,
+    MetadataEventRecord, MetadataMaterializationRecord, MetadataQueryResults, RAW_BYTES_LIMIT,
 };
 use aruna_core::operation::Operation;
 use aruna_core::placement::resolver::{
@@ -30,8 +32,10 @@ use aruna_core::placement::resolver::{
 use aruna_core::placement::{choose_origin_bucket, resolve_shard_holders};
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::storage_entries::{
-    create_event_entry, create_projection_entries, event_log_prefix, graph_lifecycle_entry,
-    metadata_document_key, metadata_registry_key, pending_projection_key, registry_write_entries,
+    create_event_entry, create_projection_entries, dead_letter_entry, document_job_entry,
+    document_job_key, event_log_prefix, graph_lifecycle_entry, materialization_job_entry,
+    materialization_status_key, metadata_document_key, metadata_registry_key,
+    pending_projection_key, registry_write_entries,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
@@ -47,6 +51,7 @@ use aruna_ops_data::metadata::delete_document::DeleteDocumentOperation;
 use aruna_ops_data::metadata::get_document::{GetDocumentError, GetDocumentOperation};
 use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
 use aruna_ops_data::metadata::local_query::LocalQueryOperation;
+use aruna_ops_data::metadata::materialization_queue::RequeueParkedOperation;
 use aruna_ops_data::metadata::registry_cache::RegistryReadOperation;
 use aruna_ops_data::metadata::text_search::LocalSearchOperation;
 use aruna_ops_data::metadata::update_document::{
@@ -550,6 +555,91 @@ async fn opening_checks_window() -> Result<(), Box<dyn std::error::Error>> {
     let opened = format!("\"{}\"", text("b", 12));
     assert!(shown == [opened], "{} names", shown.len());
     replace_crate(&test, &record, (false, &text("c", 15))).await?;
+    Ok(())
+}
+
+// A checkpoint without a snapshot is built while the change before it waits for another try, or is
+// set aside after many. It opens no closed document on its own, but an open one goes on. Once both
+// are built, everybody reads the new crate.
+#[tokio::test]
+async fn empty_checkpoint_waits() -> Result<(), Box<dyn std::error::Error>> {
+    for (open_before, aside) in [(false, false), (false, true), (true, false)] {
+        let test = build_offline_context().await?;
+        let context = test.context.as_ref();
+        let record = built_document(&test, "datasets/waiting-change").await?;
+        seed_group(&test, record.group_id).await?;
+        replace_crate(&test, &record, (open_before, "Crate 1")).await?;
+        process_materialization_batch(context).await?;
+        let waiting = replace_crate(&test, &record, (true, "Crate 2")).await?;
+        let events = read_create_events(&test, record.document_id).await?;
+        let waiting = events
+            .into_iter()
+            .find(|event| event.event_id == waiting.last_event_id)
+            .ok_or("the logged change")?;
+        let mut checkpoint = waiting.clone();
+        checkpoint.event_id = waiting.event_id.increment().expect("a later id");
+        checkpoint.record.last_event_id = checkpoint.event_id;
+        checkpoint.payload = MetadataEventPayload::Checkpoint { snapshot: None };
+        // Moves the queued job of a change to another time.
+        let due = async |event: &MetadataEventRecord, due_ms| {
+            let key = document_job_key(record.document_id, event.event_id).to_vec();
+            let storage = &context.storage_handle;
+            let job = aruna_runner::testing::read_value(storage, DOCUMENT_JOB_KEYSPACE, key).await;
+            let mut job: MetadataMaterializationRecord =
+                postcard::from_bytes(&job.ok_or("a queued job")?)?;
+            job.due_at_ms = due_ms;
+            let rows = vec![document_job_entry(&job)?, materialization_job_entry(&job)?];
+            aruna_runner::testing::write_entries(storage, rows).await;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        if aside {
+            let letter = DeadLetterRecord {
+                job: MetadataMaterializationRecord::new(&waiting, 1),
+                last_error: "failed too often".to_string(),
+                parked_at_ms: 1,
+                parks: 1,
+                requeue_at_ms: 1,
+            };
+            let rows = vec![dead_letter_entry(&letter)?];
+            aruna_runner::testing::write_entries(&context.storage_handle, rows).await;
+            let queued = StorageEffect::Delete {
+                key_space: DOCUMENT_JOB_KEYSPACE,
+                key: document_job_key(record.document_id, waiting.event_id),
+                txn_id: None,
+            };
+            context.storage_handle.send_storage_effect(queued).await;
+        } else {
+            due(&waiting, u64::MAX).await?;
+        }
+        write_pending_event(&test, &checkpoint).await?;
+        let projected = project_create_events(context, vec![checkpoint.clone()], None).await?;
+        assert_eq!(projected, 1);
+
+        process_materialization_batch(context).await?;
+        let shown = open_names(&test).await?;
+        let before: &[&str] = if open_before { &["\"Crate 1\""] } else { &[] };
+        assert_eq!(shown, before);
+        let key = materialization_status_key(record.document_id).to_vec();
+        let space = MATERIALIZATION_STATUS_KEYSPACE;
+        let status = aruna_runner::testing::read_value(&context.storage_handle, space, key).await;
+        let status: MaterializationStatusRecord =
+            postcard::from_bytes(&status.ok_or("a stored status")?)?;
+        assert_eq!(status.event_id, checkpoint.event_id);
+        let built = status.state == MaterializationState::Materialized;
+        assert_eq!(built, open_before, "{status:?}");
+
+        if aside {
+            let tried = drive(RequeueParkedOperation::new(), context).await?;
+            assert_eq!(tried, 1, "the change set aside is tried again");
+        } else {
+            due(&waiting, 1).await?;
+        }
+        if !open_before {
+            due(&checkpoint, 1).await?;
+        }
+        process_materialization_batch(context).await?;
+        assert_eq!(open_names(&test).await?, ["\"Crate 2\""]);
+    }
     Ok(())
 }
 
