@@ -148,7 +148,7 @@ fn batch(realm_id: RealmId, records: &[DocumentOutboxRecord], seed: u8) -> Apply
         let DocumentOutboxEvent::AdminOperation { event, .. } = &record.event else {
             panic!("a change of rights is an admin operation");
         };
-        let placement = record.placement.clone();
+        let placement = record.placement;
         let origin_signature = key.sign(&event.signing_bytes(&placement).unwrap());
         BatchEvent {
             event: DocumentEvent::AdminOperation {
