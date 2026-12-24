@@ -188,7 +188,7 @@ async fn load(
         error => error,
     };
     // The upload is small and in memory, so its types come from every record of it.
-    let columns = (usize::MAX, text);
+    let columns = (usize::MAX, text, unique_names as fn(_) -> _);
     let frame = crate::execute::read_files(context, vec![url], format, columns).await;
     let frame = frame.map_err(unreadable)?;
     // A file with a header and no rows yields no batch; its columns stay in the frame's schema.
@@ -660,6 +660,28 @@ mod tests {
             let output = run(&SessionContext::new(), &task).await;
             assert_eq!(output.is_ok(), fits, "{first} {late}");
         }
+    }
+
+    #[tokio::test]
+    async fn chosen_column_only() {
+        // Two headers that differ by a blank become `id` and `id_2`; only the chosen one is text.
+        let mut chosen = convert_task(b"id ,id\n001,10\n002,2\n", FileFormat::Csv, None);
+        if let QueryTask::ConvertTabular {
+            column_overrides, ..
+        } = &mut chosen
+        {
+            column_overrides.push(ColumnOverride {
+                name: "id".into(),
+                iceberg_type: Some("string".into()),
+                nullable: None,
+            });
+        }
+        let output = run(&SessionContext::new(), &chosen).await.unwrap();
+        let (schema, _, _) = converted(output);
+        let schema: iceberg::spec::Schema = serde_json::from_str(&schema).unwrap();
+        let types = ["id", "id_2"].map(|name| schema.field_by_name(name).unwrap());
+        let types = types.map(|field| field.field_type.to_string());
+        assert_eq!(types, ["string", "long"]);
     }
 
     #[tokio::test]

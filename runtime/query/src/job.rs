@@ -297,7 +297,11 @@ impl Staged<'_> {
                     FileFormat::Xlsx => crate::import::sheets_frame(self.context, sheets)?,
                     format => {
                         let read = (*format, *compression, true);
-                        let columns = (DEFAULT_SCHEMA_INFER_MAX_RECORD, text);
+                        let columns = (
+                            DEFAULT_SCHEMA_INFER_MAX_RECORD,
+                            text,
+                            (|names| names) as fn(_) -> _,
+                        );
                         crate::execute::read_files(self.context, urls, read, columns).await?
                     }
                 };
