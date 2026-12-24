@@ -49,7 +49,6 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         names::AUTH_KEYSPACE
         | names::GROUP_KEYSPACE
         | names::USER_KEYSPACE
-        | names::DOCUMENT_STATE_KEYSPACE
         | names::DOCUMENT_CONFLICT_KEYSPACE
         | names::GROUP_DELETE_KEYSPACE
         | names::OWNER_INDEX_KEYSPACE
@@ -74,7 +73,9 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         }
         names::SOURCE_ROOT_KEYSPACE => Kind::Step(earlier_rows::renew_roots),
         names::SCHEDULE_INDEX_KEYSPACE => Kind::Step(earlier_rows::split_queue),
+        // The rest of both is left to the decision over the rights of the realm.
         names::REALM_CONFIG_KEYSPACE => Kind::Step(earlier_rows::renew_config),
+        names::DOCUMENT_STATE_KEYSPACE => Kind::Step(earlier_rows::renew_state),
         names::SYNC_OUTBOX_KEYSPACE | names::OUTBOX_INDEX_KEYSPACE => {
             Kind::Step(announce::renew_outbox)
         }

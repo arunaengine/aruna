@@ -52,9 +52,13 @@ pub(crate) mod fixtures {
     /// rows are of format 1.0. One graph has a replaced topic, another one only a policy.
     pub(crate) const OLD_GRAPHS: &[u8] = include_bytes!("../tests/fixtures/old_graphs.backup");
 
-    /// Three nodes of a realm that release 3.0.0-alpha.159 wrote until each was stopped by a kill,
-    /// after `aruna-doctor migrate` of a7e94a903a. A throwaway realm: its keys open nothing else.
-    const OLD_REALM: &[u8] = include_bytes!("../tests/fixtures/old_realm.backup.zst");
+    /// Two realms of three nodes that release 3.0.0-alpha.159 wrote until each was stopped by a kill,
+    /// after `aruna-doctor migrate` of a7e94a903a. The first has creates that wait and refused
+    /// changes, the second revoked S3 keys and encrypted buckets. Their keys open nothing else.
+    const OLD_REALMS: [&[u8]; 2] = [
+        include_bytes!("../tests/fixtures/old_realm.backup.zst"),
+        include_bytes!("../tests/fixtures/second_realm.backup.zst"),
+    ];
 
     pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -97,10 +101,11 @@ pub(crate) mod fixtures {
         write_stores(root, kind, OLD_GRAPHS, "");
     }
 
-    /// Writes node `number` (1 to 3) of [`OLD_REALM`] below `root` as it was, with three databases
-    /// of `kind`.
+    /// Writes node `number` of [`OLD_REALMS`] below `root` as it was, with three databases of
+    /// `kind`: 1 to 3 are the nodes of the first realm, 4 to 6 those of the second.
     pub(crate) fn write_realm_node(root: &Path, kind: DatabaseKind, number: u8) {
-        let backup = zstd::Decoder::new(OLD_REALM).unwrap();
+        let (realm, number) = ((number - 1) / 3, (number - 1) % 3 + 1);
+        let backup = zstd::Decoder::new(OLD_REALMS[usize::from(realm)]).unwrap();
         write_stores(
             root,
             kind,
@@ -433,6 +438,9 @@ fn reads_old_realm() {
         (1, [76, 90, 17183]),
         (2, [76, 82, 17151]),
         (3, [79, 95, 17108]),
+        (4, [88, 132, 18848]),
+        (5, [85, 375, 20098]),
+        (6, [60, 0, 18297]),
     ] {
         let root = tempfile::tempdir().unwrap();
         fixtures::write_realm_node(root.path(), fixtures::named_kind(), number);
