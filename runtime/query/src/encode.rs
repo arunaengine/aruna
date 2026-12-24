@@ -203,10 +203,15 @@ struct DecimalEncoder<'a>(ArrayFormatter<'a>);
 impl Encoder for DecimalEncoder<'_> {
     fn encode(&mut self, index: usize, out: &mut Vec<u8>) {
         let number = self.0.value(index).to_string();
-        let digits = number.trim_matches(['-', '0', '.']).bytes();
+        // Zeros that pad a fraction are left out; every other digit can make a parser round.
+        let short = match number.contains('.') {
+            true => number.trim_end_matches('0').trim_end_matches('.'),
+            false => &number,
+        };
+        let digits = short.trim_start_matches(['-', '0']).bytes();
         match digits.filter(u8::is_ascii_digit).count() > f64::DIGITS as usize {
             true => out.extend(format!("\"{number}\"").into_bytes()),
-            false => out.extend(number.into_bytes()),
+            false => out.extend(short.bytes()),
         }
     }
 }

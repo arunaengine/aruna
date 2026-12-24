@@ -654,6 +654,9 @@ async fn keeps_decimal_digits() {
     let text = "SELECT CAST('-12345678901234567890.12' AS DECIMAL(38,2)) AS large, \
                 CAST('12.50' AS DECIMAL(38,18)) AS small, \
                 make_array(CAST('0.1234567890123456' AS DECIMAL(38,20))) AS nested, \
+                CAST('1000000000000010.00' AS DECIMAL(18,2)) AS round, \
+                CAST('0.0000000000000000000000007' AS DECIMAL(38,25)) AS tiny, \
+                CAST('120.00' AS DECIMAL(18,2)) AS whole, \
                 CAST(NULL AS DECIMAL(38,2)) AS missing";
 
     let (_, rows) = json_rows(&worker, text, Vec::new()).await;
@@ -661,7 +664,10 @@ async fn keeps_decimal_digits() {
     let expected = serde_json::json!([{
         "large": "-12345678901234567890.12",
         "small": 12.5,
-        "nested": ["0.12345678901234560000"]
+        "nested": ["0.12345678901234560000"],
+        "round": "1000000000000010.00",
+        "tiny": "0.0000000000000000000000007",
+        "whole": 120
     }]);
     assert_eq!(rows, expected);
 }
