@@ -567,7 +567,7 @@ fn observed_expected(base: &SyncBase) -> Option<ExpectedEntry> {
 }
 
 /// The remote version a pending entry was reported against.
-fn pending_version(entry: &EntryState) -> Option<Ulid> {
+pub fn pending_version(entry: &EntryState) -> Option<Ulid> {
     match entry {
         EntryState::Conflict { remote_version, .. }
         | EntryState::PendingReplace { remote_version, .. }
