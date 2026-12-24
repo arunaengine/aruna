@@ -25,6 +25,7 @@ use byteview::ByteView;
 use thiserror::Error;
 
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::checked_write::CheckedWrite;
 use crate::auth::epoch_due::DueMarks;
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
@@ -113,19 +114,16 @@ impl Operation for RemoveGroupOperation {
 
     fn first(&mut self) -> Result<Next<RemovedRole>, RemoveGroupError> {
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: self.input.auth_context.clone(),
-                path: format!("/{}/g/{}/admin", self.input.realm_id, self.input.group_id),
-                required_permission: Permission::WRITE,
-            },
+            self.check(),
         ))))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<RemovedRole>, RemoveGroupError> {
         if self.authorized {
             return result
-                .child::<RemovedRole, RemoveGroupError>()?
-                .map(Next::Done);
+                .child::<Option<RemovedRole>, RemoveGroupError>()??
+                .map(Next::Done)
+                .ok_or(RemoveGroupError::Unauthorized);
         }
         if !result.child::<bool, AuthorizationError>()?? {
             return Err(RemoveGroupError::Unauthorized);
@@ -154,8 +152,18 @@ impl RemoveGroupOperation {
         let input = self.input.clone();
         let guard = self.guard;
         let seed = self.input.role_id.to_bytes();
-        let build = move || RoleRemoval::new(input.clone(), guard);
+        let check = Some(self.check());
+        let build =
+            move || CheckedWrite::new(check.clone(), RoleRemoval::new(input.clone(), guard));
         IoCall::retry_with(build, &seed)
+    }
+
+    fn check(&self) -> CheckPermissionsConfig {
+        CheckPermissionsConfig {
+            auth_context: self.input.auth_context.clone(),
+            path: format!("/{}/g/{}/admin", self.input.realm_id, self.input.group_id),
+            required_permission: Permission::WRITE,
+        }
     }
 }
 
