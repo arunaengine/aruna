@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use aruna_admission::RateLimits;
+use aruna_admission::{RateLimits, enable_keepalive};
 use aruna_core::metrics::{NfsMetrics, NodeMetrics};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -355,6 +355,9 @@ async fn serve_connection<B: NfsBackend>(
         debug!(peer = %peer, "Dropped an NFS connection: too many connections");
         return;
     };
+    if let Err(error) = enable_keepalive(&socket) {
+        debug!(%error, "NFS socket option failed");
+    }
     let _open = shared.engine.metrics.open_connection();
     let admitted = tokio::select! {
         _ = abort.cancelled() => return,

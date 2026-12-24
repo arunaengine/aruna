@@ -682,6 +682,7 @@ dependencies = [
  "aruna-core",
  "governor",
  "proptest",
+ "socket2",
  "tokio",
  "ulid 3.0.0",
 ]

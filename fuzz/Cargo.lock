@@ -204,6 +204,7 @@ version = "3.0.0-alpha.238"
 dependencies = [
  "aruna-core",
  "governor",
+ "socket2",
  "tokio",
  "ulid 3.0.0",
 ]
