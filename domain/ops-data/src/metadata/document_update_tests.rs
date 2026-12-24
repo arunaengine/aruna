@@ -416,12 +416,10 @@ fn waiting_readers_kept() {
         update.first().unwrap();
         let mut turn = update.next(IoResult::Values(vec![encoded(&stored)]));
         if asked.is_none() {
-            let key = event_log_key(stored.document_id, stored.last_event_id);
-            let read = IoCall::Read(vec![(EVENT_LOG_KEYSPACE, key)]);
-            assert_eq!(turn, Ok(Next::Call(read)));
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
             let mut event = create_event(&stored);
             event.record.public = newest;
-            turn = update.next(IoResult::Values(vec![encoded(&event)]));
+            turn = update.next(logged(&event));
         }
         assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
         update.next(page(Vec::new(), None)).unwrap();
@@ -447,6 +445,42 @@ fn waiting_readers_kept() {
     let row = values_in(&rows, DOCUMENT_INDEX_KEYSPACE)[0];
     let row: MetadataRegistryRecord = postcard::from_bytes(row).unwrap();
     assert!(!row.public);
+}
+
+/// The answer that `event` is the newest of its document's log.
+fn logged(event: &MetadataEventRecord) -> IoResult {
+    let key = event_log_key(event.record.document_id, event.event_id);
+    page(vec![(key, encoded(event).unwrap())], None)
+}
+
+// A change that closed a document may be logged before the row says so. A checkpoint and the edit
+// of a device name no visibility, so they keep the document closed.
+#[test]
+fn logged_close_stays() {
+    let mut stored = record(&actor());
+    stored.public = true;
+    let mut closing = create_event(&stored);
+    closing.event_id = stored.last_event_id.increment().unwrap();
+    closing.record.last_event_id = closing.event_id;
+    closing.record.updated_at_ms += 1;
+    closing.record.public = false;
+    let edit = UpdateDocumentMutation::ApplyBatch {
+        batch: Box::new(batch(&stored)),
+        authored: MetadataBatchSource::RemoveDataEntity {
+            id: "./a".to_string(),
+        },
+    };
+    for mutation in [UpdateDocumentMutation::Checkpoint, edit] {
+        let mut update = commit(&stored, mutation);
+        update.config.public = None;
+        update.snapshot = Some(None);
+        update.first().unwrap();
+        update
+            .next(IoResult::Values(vec![encoded(&stored)]))
+            .unwrap();
+        update.next(logged(&closing)).unwrap();
+        assert!(!update.update_event().unwrap().record.public);
+    }
 }
 
 #[test]
