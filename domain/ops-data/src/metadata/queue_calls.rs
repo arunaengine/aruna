@@ -40,11 +40,10 @@ use aruna_core::metadata::{
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::repository::link::schedule_drain;
-use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
     capture_key, create_event_entry, dead_letter_entry, dead_letter_key, document_job_entry,
     document_job_key, document_job_prefix, materialization_job_key, materialization_status_entry,
-    metadata_document_key, registry_write_entries,
+    registry_write_entries,
 };
 use aruna_core::task::{TaskEvent, TaskKey};
 use aruna_core::types::{Key, Value};
@@ -338,7 +337,10 @@ fn prepare_failure_reschedules() {
 // a later try may still build it, and a change that opens the document must not lose its removals.
 #[test]
 fn only_rejected_dropped() {
-    let change = |public: bool| {
+    let jsonld = || "{}".to_string();
+    let entry = || MetadataBatchSource::UpsertDataEntity { jsonld: jsonld() };
+    let whole = || MetadataBatchSource::ReplaceRoCrate { jsonld: jsonld() };
+    let change = |public: bool, authored: MetadataBatchSource| {
         let mut event = event();
         event.record.public = public;
         let batch = MetadataBatch {
@@ -353,9 +355,6 @@ fn only_rejected_dropped() {
                 witnessed: craqle::VectorClock::default(),
             }],
             timestamp_millis: 1,
-        };
-        let authored = MetadataBatchSource::UpsertDataEntity {
-            jsonld: "{}".to_string(),
         };
         event.payload = MetadataEventPayload::ApplyBatch { batch, authored };
         event
@@ -392,29 +391,23 @@ fn only_rejected_dropped() {
         MetadataError::ChannelClosed,
     ] {
         let label = format!("{error:?}");
-        assert!(waits(merging(&change(true)).next(failed(error))), "{label}");
+        assert!(
+            waits(merging(&change(true, entry())).next(failed(error))),
+            "{label}"
+        );
     }
 
-    for (public, open, dropped) in [
-        (true, Some(true), true),
-        (false, Some(false), true),
-        (false, Some(true), true),
-        (true, Some(false), false),
-        (true, None, false),
+    for (event, dropped) in [
+        (change(true, entry()), true),
+        (change(false, entry()), true),
+        (change(false, whole()), true),
+        (change(true, whole()), false),
+        (event(), false),
     ] {
-        let event = change(public);
         let mut run = merging(&event);
-        let key = metadata_document_key(event.record.document_id);
-        let read = read_row(DOCUMENT_INDEX_KEYSPACE, key);
-        assert_eq!(run.next(invalid()), Ok(Next::Call(read)));
-        let row = open.map(|public| {
-            let mut record = event.record.clone();
-            record.public = public;
-            postcard::to_allocvec(&record).unwrap().into()
-        });
-        let turn = run.next(IoResult::Values(vec![row]));
+        let turn = run.next(invalid());
         if !dropped {
-            assert!(waits(turn), "{public} {open:?}");
+            assert!(waits(turn), "{:?}", event.payload);
             continue;
         }
         let MetadataEventPayload::ApplyBatch { mut batch, .. } = event.payload else {
@@ -423,7 +416,7 @@ fn only_rejected_dropped() {
         batch.ops.clear();
         let graph_iri = batch.graph_iri.clone();
         let merge = MetadataEffect::MergeBatch { graph_iri, batch };
-        assert_eq!(turn, Ok(graph_call(merge)), "{public} {open:?}");
+        assert_eq!(turn, Ok(graph_call(merge)));
         // The graph store rejects the place in the order too, so nothing is tried again.
         let finished = processed(run.next(invalid())).finished;
         let Some(FinishedMaterializationJob::Completed(job)) = finished else {

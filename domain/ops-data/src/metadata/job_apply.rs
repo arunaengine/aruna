@@ -29,8 +29,8 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::{
     ApplyRoCrateRequest, MaterializationState, MaterializationStatusRecord, MetadataBatch,
-    MetadataCrateRequest, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
-    MetadataEventRecord, MetadataMaterializationRecord, MetadataRawRevision,
+    MetadataBatchSource, MetadataCrateRequest, MetadataEffect, MetadataError, MetadataEvent,
+    MetadataEventPayload, MetadataEventRecord, MetadataMaterializationRecord, MetadataRawRevision,
     MetadataRequestDurability, ProfileValidationStatus, deterministic_materialization_actor,
 };
 use aruna_core::operation::Operation;
@@ -161,8 +161,6 @@ pub(super) enum JobStage {
     Policy,
     /// Merging the change, or only its place in the order with the reason its content is left out.
     Change(Option<String>),
-    /// Reading whether the change whose content the graph store rejected opens the document.
-    Rejected(String),
     /// Reading whether this merge opens the document.
     Held,
     /// Looking for an earlier change that is set aside until its next try.
@@ -436,34 +434,19 @@ impl MaterializationJobOperation {
                     }
                     self.export(graph_iri)
                 }
+                // Every node rejects this content for good, but later changes build on its place.
                 Err(MetadataMaterializationError::Metadata(MetadataError::InvalidInput(
                     reason,
                 ))) if left_out.is_none() => {
-                    self.stage = JobStage::Rejected(reason);
-                    let key = metadata_document_key(event.record.document_id);
-                    Ok(Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, key)))
+                    let Some(batch) = without_content(event) else {
+                        return Err(MetadataError::Backend(reason).into());
+                    };
+                    self.stage = JobStage::Change(Some(reason));
+                    Ok(graph_call(MetadataEffect::MergeBatch { graph_iri, batch }))
                 }
                 Ok(other) => Err(unexpected(other)),
                 Err(error) => Err(error),
             },
-            // Every node rejects the same content for good, and later changes build on its place
-            // in the order. A change that opens the document may remove words, so it stays failed.
-            JobStage::Rejected(reason) => {
-                let row = result.value()?.map(|row| postcard::from_bytes(&row));
-                let row: Option<MetadataRegistryRecord> =
-                    row.transpose().map_err(ConversionError::from)?;
-                let opens = event.record.public && row.is_none_or(|row| !row.public);
-                let batch = match &event.payload {
-                    MetadataEventPayload::ApplyBatch { batch, .. } if !opens => batch.clone(),
-                    _ => return Err(MetadataError::Backend(reason).into()),
-                };
-                self.stage = JobStage::Change(Some(reason));
-                let batch = MetadataBatch {
-                    ops: Vec::new(),
-                    ..batch
-                };
-                Ok(graph_call(MetadataEffect::MergeBatch { graph_iri, batch }))
-            }
             JobStage::Held => {
                 let row = result.value()?.map(|row| postcard::from_bytes(&row));
                 let row: Option<MetadataRegistryRecord> =
@@ -654,6 +637,19 @@ impl MaterializationJobOperation {
         let elapsed = self.craqle_elapsed;
         self.finish(ProcessedMaterializationJob::completed(completed, elapsed))
     }
+}
+
+/// The place of a change in the order without its content. A save of the whole document has none
+/// if it is public: only such a save can open a document, and what it takes back must not show.
+fn without_content(event: &MetadataEventRecord) -> Option<MetadataBatch> {
+    let MetadataEventPayload::ApplyBatch { batch, authored } = &event.payload else {
+        return None;
+    };
+    let whole = matches!(authored, MetadataBatchSource::ReplaceRoCrate { .. });
+    (!(event.record.public && whole)).then(|| MetadataBatch {
+        ops: Vec::new(),
+        ..batch.clone()
+    })
 }
 
 pub(super) fn graph_materialization_effect(
