@@ -97,6 +97,12 @@ impl RawViewOperation {
         Self::new(document_id, None, false)
     }
 
+    /// Replays no event after `event_id`.
+    pub fn until(mut self, event_id: Ulid) -> Self {
+        self.until = Some(event_id);
+        self
+    }
+
     /// Whether the replay found no event at all: this node holds no copy of the document.
     pub fn log_empty(&self) -> bool {
         self.log_empty

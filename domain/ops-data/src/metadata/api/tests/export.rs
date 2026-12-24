@@ -7,6 +7,7 @@ use super::*;
 use crate::metadata::api::export::ExportOperation;
 use crate::metadata::api::read_types::metadata_read_request;
 use crate::metadata::forward::routed::export::ExportWithinOperation;
+use crate::metadata::profile::validation::RevalidateOperation;
 use crate::metadata::registry_cache::RegistryReadOperation;
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataBatchSource,
@@ -175,6 +176,54 @@ async fn entry_precedes_open() {
         matches!(shown, Err(MetadataApiError::ServiceUnavailable)),
         "{shown:?}"
     );
+}
+
+// A caller who may read the entry has that revision judged, and none that came after it.
+#[tokio::test]
+async fn judges_named_revision() {
+    let test = metadata_test();
+    let record = public_record(Ulid::generate(), Ulid::generate());
+    let text = |name: &str| {
+        let graph_iri = &record.graph_iri;
+        format!(
+            r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+                {{"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+                  "conformsTo": {{"@id": "https://w3id.org/ro/crate/1.2"}},
+                  "about": {{"@id": "{graph_iri}"}}}},
+                {{"@id": "{graph_iri}", "@type": "Dataset", "name": "{name}",
+                  "description": "A revision", "datePublished": "2026-12-24",
+                  "license": {{"@id": "https://creativecommons.org/licenses/by/4.0/"}}}}]}}"#
+        )
+    };
+    let authored = MetadataEventPayload::RoCrate {
+        jsonld: text("open"),
+    };
+    seed_raw_document(&test, &record, authored).await;
+    let judged = drive(
+        RevalidateOperation::new(None, record.clone()),
+        &test.context,
+    );
+    let judged = judged.await.expect("the named revision is judged");
+    assert_eq!(judged.dataset_revision, record.last_event_id);
+
+    let mut closed = record.clone();
+    closed.public = false;
+    closed.updated_at_ms += 1;
+    closed.last_event_id = record.last_event_id.increment().expect("a later event");
+    let received = MetadataEventRecord {
+        event_id: closed.last_event_id,
+        record: closed,
+        user_id: UserId::local(Ulid::generate(), TEST_REALM_ID),
+        node_id: iroh::SecretKey::from_bytes(&[8u8; 32]).public(),
+        payload: batch_payload(MetadataBatchSource::ReplaceRoCrate {
+            jsonld: text("secret"),
+        }),
+        occurred_at_ms: 2,
+    };
+    let logged = aruna_core::storage_entries::create_event_entry(&received);
+    write_entry(&test, logged.expect("event entry encodes")).await;
+    let later = drive(RevalidateOperation::new(None, record), &test.context).await;
+    assert!(later.is_err(), "judged a later revision: {later:?}");
 }
 
 #[tokio::test]
