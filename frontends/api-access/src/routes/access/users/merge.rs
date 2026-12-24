@@ -110,6 +110,8 @@ that account. Both prove control; a matching email or name is never enough.
   `aruna-engine.org/merged.<ulid>`. Secondaries of the other account move to the primary too, so a
   secondary never points at another secondary.
 - The other account's sign-ins move to the primary: its next sign-in opens the primary.
+- Its linked logins of other realms move too. An account links one login per realm, so a login of
+  a realm the primary already has one of is unlinked and can be linked again.
 - Its group and realm roles move to the primary. A role is added only where it grants the primary
   more than its own roles; the primary never loses a role. A deny of the other account that
   overlaps a moved grant moves with it, and one that would also cut the primary's own access

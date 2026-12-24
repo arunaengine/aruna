@@ -20,8 +20,8 @@ use aruna_core::events::{Event, SubOperationEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE,
-    SYNC_REVISION_KEYSPACE,
+    AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, FEDERATION_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE,
+    SUBJECT_INDEX_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
@@ -53,7 +53,7 @@ use crate::auth::revoke_token::{
 use crate::secrets::owner::{OwnerSecretError, OwnerSecretsOperation};
 use crate::sync::outbox::record::schedule_drain_effect;
 use crate::users::vault::read::{ReadVaultConfig, ReadVaultOperation};
-use aruna_core::link::fresh_local;
+use aruna_core::link::{alias_claims_key, fresh_local};
 
 /// Group authorization documents read per scan page.
 const SCAN_PAGE: usize = 256;
@@ -515,6 +515,8 @@ impl MergeUsersOperation {
             reads.push((SUBJECT_CLAIMS_KEYSPACE, key.clone()));
             reads.push((SUBJECT_INDEX_KEYSPACE, key));
         }
+        let logins = (self.documents.iter()).flat_map(|held| plan::linked_logins(&held.merged));
+        reads.extend(logins.map(|alias| (FEDERATION_KEYSPACE, alias_claims_key(&alias).into())));
         Ok(Next::Call(IoCall::Read(reads)))
     }
 

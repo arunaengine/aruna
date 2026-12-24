@@ -9,7 +9,8 @@ use aruna_core::calls::{IoCall, Next};
 use aruna_core::document::{DocumentChange, DocumentTarget};
 use aruna_core::errors::ConversionError;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE};
+use aruna_core::keyspaces::{FEDERATION_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE};
+use aruna_core::link::alias_claims_key;
 use aruna_core::storage_entries::{subject_index_key, subject_index_value, sync_revision_entry};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::identity::user::User;
@@ -20,6 +21,7 @@ use aruna_core::user::validation::{
     DEACTIVATED_ATTRIBUTE, MERGED_INTO_ATTRIBUTE, MERGED_PREFIX, counted_attributes,
     validate_attribute_count,
 };
+use byteview::ByteView;
 use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
@@ -65,7 +67,8 @@ impl MergeUsersOperation {
         let mut plans = plan::hand_over(&all_roles, &others, self.survivor_id(), self.merged_id())?;
         let realm_plan = plans.remove(0);
         let subjects = documents.merged.subject_ids.clone();
-        self.stage_users(&mut documents, &mut outcome)?;
+        let (claims, linked) = claims.split_at((subjects.len() * 2).min(claims.len()));
+        self.stage_users(&mut documents, &mut outcome, linked)?;
         self.stage_claims(&subjects, claims)?;
         self.stage_realm(&mut documents, &mut outcome, realm_plan)?;
         self.stage_groups(group_states, &documents.config, &mut outcome, &plans)?;
@@ -95,9 +98,10 @@ impl MergeUsersOperation {
         &mut self,
         documents: &mut Documents,
         outcome: &mut MergeOutcome,
+        linked: &[Option<Value>],
     ) -> Result<(), MergeError> {
         let survivor = self.survivor_id();
-        let mut survivor_ops = Vec::new();
+        let (mut survivor_ops, unlinks) = self.stage_logins(documents, linked)?;
         for subject_id in &documents.merged.subject_ids {
             if !documents.survivor.subject_ids.contains(subject_id) {
                 documents.survivor.subject_ids.push(subject_id.clone());
@@ -127,6 +131,7 @@ impl MergeUsersOperation {
             .collect();
         outcome.subjects = removals.len();
         merged_ops.extend(removals);
+        merged_ops.extend(unlinks);
         // The survivor stays the one primary: the merged account and its secondaries point at it.
         let merged = documents.merged.user_id;
         let moved: Vec<UserId> = std::iter::once(merged)
@@ -185,6 +190,44 @@ impl MergeUsersOperation {
             )?;
         }
         Ok(())
+    }
+
+    /// Moves the linked logins of other realms with their claims, read in the same order. An
+    /// account has one login per realm, so one that does not fit is unlinked and free again.
+    fn stage_logins(
+        &mut self,
+        documents: &mut Documents,
+        values: &[Option<Value>],
+    ) -> Result<(Vec<AdminDocumentOperation>, Vec<AdminDocumentOperation>), MergeError> {
+        let (survivor, merged) = (&mut documents.survivor, &mut documents.merged);
+        let (mut added, mut removed) = (Vec::new(), Vec::new());
+        for (alias, value) in plan::linked_logins(merged).into_iter().zip(values) {
+            let mut claims = (value.as_ref())
+                .map(|bytes| postcard::from_bytes::<BTreeSet<UserId>>(bytes))
+                .transpose()
+                .map_err(ConversionError::from)?
+                .unwrap_or_default();
+            claims.remove(&merged.user_id);
+            removed.push(AdminDocumentOperation::UserAliasRemoved { alias });
+            let mut own = survivor.alias_user_ids.iter();
+            if merged.linked_login(&alias) && own.all(|own| own.realm_id != alias.realm_id) {
+                claims.insert(survivor.user_id);
+                survivor.alias_user_ids.insert(alias);
+                added.push(AdminDocumentOperation::UserAliasAdded { alias });
+            }
+            let key = ByteView::from(alias_claims_key(&alias));
+            if claims.is_empty() {
+                self.batch.deletes.push((FEDERATION_KEYSPACE, key));
+                continue;
+            }
+            let claims = postcard::to_allocvec(&claims).map_err(ConversionError::from)?;
+            self.batch
+                .writes
+                .push((FEDERATION_KEYSPACE, key, claims.into()));
+        }
+        let home = merged.user_id.realm_id;
+        merged.alias_user_ids.retain(|alias| alias.realm_id == home);
+        Ok((added, removed))
     }
 
     fn stage_user(
