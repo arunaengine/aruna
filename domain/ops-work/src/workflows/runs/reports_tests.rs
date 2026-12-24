@@ -345,7 +345,7 @@ fn own_end_counts() {
     };
     let page = |entries| RunLogPage { entries };
     let earlier = page(vec![begin(), change("ended")]);
-    assert!(logged_end(&[earlier.clone()]));
+    assert!(logged_end(std::slice::from_ref(&earlier)));
     let cut = page(vec![begin(), change("started")]);
     assert!(!logged_end(&[earlier, cut]));
 }
