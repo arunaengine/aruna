@@ -9,7 +9,7 @@ use aruna_core::events::Event;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, METADATA_ACTOR_KEYSPACE, METADATA_CHECKPOINT_KEYSPACE,
-    METADATA_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
 use aruna_core::metadata::api::UpdateDocumentMutation;
 use aruna_core::metadata::{
@@ -18,12 +18,12 @@ use aruna_core::metadata::{
     MetadataEventRecord, MetadataMaterializationRecord, ProfileValidationStatus, RAW_BYTES_LIMIT,
     RawOriginBudget, raw_quotas,
 };
-use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::operation::{AfterConflict, Operation, TransactionMode};
 use aruna_core::plugin_runs::{SourceEvent, SourceKind, audited_entries};
 use aruna_core::storage_entries::{
     commit_message_entry, create_event_key, document_event_key, event_log_prefix,
-    logged_event_reads, logged_event_value, metadata_actor_entry, metadata_actor_key,
-    metadata_registry_key, profile_validation_entry, shard_revision_entry, stale_index_deletes,
+    metadata_actor_entry, metadata_actor_key, metadata_registry_key, pending_projection_key,
+    pending_projection_target, profile_validation_entry, shard_revision_entry, stale_index_deletes,
 };
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -127,11 +127,17 @@ pub struct UpdateDocumentOperation {
     now_ms: u64,
     /// The fresh ids of this run.
     ids: IdMint,
+    /// Whether a try before this one lost to another change.
+    retried: bool,
+    /// The document and the id of the last event in the log, which only a retry reads.
+    logged: Option<(Ulid, Ulid)>,
     stage: UpdateStage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum UpdateStage {
+    /// Reading the last event of the log, whose registry row may still be missing.
+    Logged,
     /// Reading the registry row outside any transaction.
     Record,
     /// Reading the realm config and, for a planned change, this node's actor.
@@ -160,13 +166,31 @@ impl Operation for UpdateDocumentOperation {
         if self.event_id.is_nil() {
             self.event_id = self.ids.mint(self.now_ms);
         }
-        let key = metadata_registry_key(self.config.group_id, self.config.document_id);
-        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
-        Ok(Next::Call(IoCall::Read(read)))
+        if self.retried {
+            self.stage = UpdateStage::Logged;
+            let last = StorageEffect::Last {
+                key_space: EVENT_LOG_KEYSPACE,
+                prefix: Some(event_log_prefix(self.config.document_id)),
+                txn_id: None,
+            };
+            return Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(last)))));
+        }
+        self.read_record()
+    }
+
+    /// A received change may be in the log without its registry row, so a retry looks there too.
+    fn on_conflict(&mut self, attempt: u32) -> AfterConflict<MetadataRegistryRecord> {
+        self.retried = true;
+        AfterConflict::rerun_within(attempt, Self::conflict_retries())
     }
 
     fn next(&mut self, result: IoResult) -> UpdateTurn {
         match self.stage {
+            UpdateStage::Logged => {
+                let (rows, _) = result.page()?;
+                self.logged = (rows.first()).and_then(|(key, _)| pending_projection_target(key));
+                self.read_record()
+            }
             UpdateStage::Record => self.record_read(result),
             UpdateStage::Config => self.config_read(result),
             UpdateStage::Snapshot => self.snapshot_taken(result),
@@ -213,6 +237,8 @@ impl UpdateDocumentOperation {
             message: None,
             now_ms: 0,
             ids: IdMint::new(0),
+            retried: false,
+            logged: None,
             stage: UpdateStage::Record,
         }
     }
@@ -292,12 +318,30 @@ impl UpdateDocumentOperation {
         )
     }
 
+    fn read_record(&mut self) -> UpdateTurn {
+        self.stage = UpdateStage::Record;
+        let key = metadata_registry_key(self.config.group_id, self.config.document_id);
+        let mut read = vec![(METADATA_INDEX_KEYSPACE, key)];
+        read.extend(self.logged.map(|(document_id, last)| {
+            let marker = pending_projection_key(document_id, last);
+            (PENDING_PROJECTION_KEYSPACE, marker)
+        }));
+        Ok(Next::Call(IoCall::Read(read)))
+    }
+
     fn record_read(&mut self, result: IoResult) -> UpdateTurn {
-        let bytes = result
-            .value()?
-            .ok_or(UpdateDocumentError::DocumentNotFound)?;
+        let mut values = result.values()?.into_iter();
+        let bytes = (values.next().flatten()).ok_or(UpdateDocumentError::DocumentNotFound)?;
         let record: MetadataRegistryRecord =
             postcard::from_bytes(&bytes).map_err(ConversionError::from)?;
+        if let Some((_, last)) = self.logged {
+            // An event that this node holds back must not pass its time on to this change.
+            let is_held = values.next().flatten().is_some();
+            if is_held && last > record.last_event_id {
+                return Err(UpdateDocumentError::GraphPending { expected: last });
+            }
+            self.follow(last)?;
+        }
         let mut reads = vec![(
             REALM_CONFIG_KEYSPACE,
             ByteView::from(*record.realm_id.as_bytes()),
@@ -318,6 +362,7 @@ impl UpdateDocumentOperation {
         if let Some(bytes) = values.next().flatten() {
             self.realm_config = Some(RealmConfigDocument::from_bytes(&bytes)?);
         }
+        self.follow(self.record()?.last_event_id)?;
         if let UpdateDocumentMutation::Checkpoint = self.config.mutation {
             let graph_iri = self.record()?.graph_iri.clone();
             self.stage = UpdateStage::Snapshot;
@@ -330,6 +375,19 @@ impl UpdateDocumentOperation {
         self.take_actor(values.next().flatten())
     }
 
+    /// Raises the event id above `last`, as a document's events apply in id order. It keeps the
+    /// random part of this run, so holders with a clock behind `last` never make the same id.
+    fn follow(&mut self, last: Ulid) -> Result<(), UpdateDocumentError> {
+        if self.event_id <= last {
+            let next_ms = last.timestamp_ms() + 1;
+            if next_ms >> Ulid::TIME_BITS != 0 {
+                return Err(UpdateDocumentError::RawLimit);
+            }
+            self.event_id = self.ids.mint(next_ms);
+        }
+        Ok(())
+    }
+
     /// Takes this node's next dot for the document. The event id is raised above the
     /// node's previous one, so materialization applies the actor's dots in order.
     fn take_actor(&mut self, value: Option<Value>) -> UpdateTurn {
@@ -338,21 +396,8 @@ impl UpdateDocumentOperation {
             .map(postcard::from_bytes::<MetadataActor>)
             .transpose()
             .map_err(ConversionError::from)?;
-        // Materialization runs a document's events in id order, so a new event
-        // must sort after every event its plan may depend on.
-        let floor = self
-            .record
-            .as_ref()
-            .map(|record| record.last_event_id)
-            .into_iter()
-            .chain(current.as_ref().map(|current| current.last_event_id))
-            .max();
-        if let Some(floor) = floor
-            && self.event_id <= floor
-        {
-            self.event_id = floor
-                .increment()
-                .map_err(|_| UpdateDocumentError::RawLimit)?;
+        if let Some(current) = &current {
+            self.follow(current.last_event_id)?;
         }
         self.actor = MetadataActor::next(
             current.as_ref(),
@@ -480,7 +525,7 @@ pub struct UpdateCommitOperation {
 enum CommitStage {
     /// Re-reading the registry row inside the transaction.
     Registry,
-    /// Reading the newest event of a document whose readers wait for its graph.
+    /// Reading the newest event of a document, for a change that names no visibility.
     Newest,
     /// Reading the latest checkpoint, which opens the current history window.
     Window,
@@ -542,7 +587,9 @@ impl UpdateCommitOperation {
         public: bool,
     ) -> MetadataRegistryRecord {
         record.public = public;
-        record.updated_at_ms = self.now_ms;
+        // Readers take the newest record by time and the newest graph by event id, so the time is
+        // that of the event and never below the time of the record before.
+        record.updated_at_ms = (record.updated_at_ms).max(self.event_id.timestamp_ms());
         record
     }
 
@@ -864,24 +911,30 @@ impl UpdateCommitOperation {
             .ok_or(UpdateDocumentError::DocumentNotFound)?;
         let record: MetadataRegistryRecord =
             postcard::from_bytes(&bytes).map_err(ConversionError::from)?;
-        if let Some(public) = self.config.public.or(record.public.then_some(true)) {
+        if let Some(public) = self.config.public {
             return self.open_window(record, public);
         }
-        // The row may only hold back readers until the graph of the newest event is there.
-        let newest = logged_event_reads(record.document_id, record.last_event_id);
+        // The row may hold back readers until its graph is there, or lack a change logged already.
         self.stored = Some(record);
         self.stage = CommitStage::Newest;
-        Ok(Next::Call(IoCall::Read(newest.to_vec())))
+        let last = StorageEffect::Last {
+            key_space: EVENT_LOG_KEYSPACE,
+            prefix: Some(event_log_prefix(self.config.document_id)),
+            txn_id: None,
+        };
+        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(last)))))
     }
 
     fn newest_read(&mut self, result: IoResult) -> CommitTurn {
         let stored = (self.stored.take()).ok_or(UpdateDocumentError::DocumentNotFound)?;
-        let mut values = result.values()?.into_iter();
-        let newest = (logged_event_value(stored.last_event_id, &mut values).as_deref())
-            .map(postcard::from_bytes::<MetadataEventRecord>)
+        let (rows, _) = result.page()?;
+        let newest = (rows.first())
+            .map(|(_, event)| postcard::from_bytes::<MetadataEventRecord>(event))
             .transpose()
             .map_err(ConversionError::from)?;
-        self.open_window(stored, newest.is_some_and(|event| event.record.public))
+        let known = newest.filter(|event| event.record.freshness() >= stored.freshness());
+        let public = known.map_or(stored.public, |event| event.record.public);
+        self.open_window(stored, public)
     }
 
     /// Prepares the event on `stored` and reads the checkpoint that opens its history window.
@@ -1012,6 +1065,10 @@ impl UpdateCommitOperation {
             && expected != current
         {
             return Err(UpdateDocumentError::RevisionConflict { expected, current });
+        }
+        // A later event came since the change was planned, which then has to follow that one.
+        if self.event_id <= current {
+            return Err(IoError::Conflict.into());
         }
         match self.config.mutation {
             // The checkpoint is the first event of the window it opens.
