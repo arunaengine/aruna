@@ -1678,7 +1678,8 @@ fn timer_needs_marker() {
 #[tokio::test]
 async fn owned_recovery_waits() {
     use aruna_core::document::{
-        AppliedStep, AppliedSync, DocumentReconcileResult, applied_sync_entry, order_entry_key,
+        AppliedStep, AppliedSync, DocumentReconcileResult, applied_sync_entry, order_counter_key,
+        order_entry_key,
     };
     use aruna_core::keyspaces::{APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE};
 
@@ -1711,6 +1712,11 @@ async fn owned_recovery_waits() {
                 APPLIED_ORDER_KEYSPACE,
                 entry.clone(),
                 ByteView::from(batch.id.to_bytes().to_vec()),
+            ),
+            (
+                APPLIED_ORDER_KEYSPACE,
+                order_counter_key(document_id),
+                ByteView::from(1u64.to_be_bytes().to_vec()),
             ),
         ],
     )
