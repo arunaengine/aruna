@@ -43,6 +43,8 @@ enum Stage {
 #[derive(Debug, PartialEq)]
 pub struct CreateSecretOperation {
     input: CreateSecretInput,
+    /// Whose right counts when a node redeems the secret.
+    creator: Option<UserId>,
     stage: Stage,
     pages: PrefixPages,
     /// The runner's clock in Unix seconds, the unit secrets store their expiry in.
@@ -88,10 +90,16 @@ impl CreateSecretOperation {
     pub fn new(input: CreateSecretInput) -> Self {
         Self {
             input,
+            creator: None,
             stage: Stage::Config,
             pages: secret_pages(),
             now_secs: 0,
         }
+    }
+
+    pub fn with_creator(mut self, creator: UserId) -> Self {
+        self.creator = Some(creator);
+        self
     }
 
     fn write_record(&mut self) -> CreateTurn {
@@ -102,10 +110,12 @@ impl CreateSecretOperation {
             self.input.record.enrollment_id,
             OnboardingSecretState::Available,
         )?;
+        let (space, expiry, _) = expiry_entry(&self.input.record);
+        let creator = self.creator.map(|creator| creator.to_storage_key());
         Ok(Next::Call(IoCall::Write(vec![
             (ONBOARDING_KEYSPACE, key, ByteView::from(value)),
             state_entry,
-            expiry_entry(&self.input.record),
+            (space, expiry, ByteView::from(creator.unwrap_or_default())),
         ])))
     }
 

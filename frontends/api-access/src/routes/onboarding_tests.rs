@@ -13,7 +13,9 @@ use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::keys::generate_signing_key;
-use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE};
+use aruna_core::keyspaces::{
+    AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE, USER_KEYSPACE,
+};
 use aruna_core::onboarding::{
     BootstrapOnboardingRequest, CreateSecretRequest, OnboardingMode, OnboardingPurpose,
     OnboardingSecret, OnboardingSecretRecord, OnboardingSecretState, RequestedOnboardingMode,
@@ -22,11 +24,16 @@ use aruna_core::onboarding::{
 use aruna_core::reducer::AdminDocumentState;
 use aruna_core::request_policy::{PolicyKind, RequestPolicy};
 use aruna_core::storage_entries::reducer_state_key;
-use aruna_core::structs::identity::auth::{Actor, AuthContext, NodeCapabilities};
-use aruna_core::structs::identity::realm::{
-    RealmConfigDocument, RealmDiscoveryConfig, RealmId, RealmNodeKind, StaticRealmEndpoint,
+use aruna_core::structs::identity::auth::{
+    Actor, AuthContext, NodeCapabilities, SessionKind, SessionRef,
 };
+use aruna_core::structs::identity::realm::{
+    RealmAuthorizationDocument, RealmConfigDocument, RealmDiscoveryConfig, RealmId, RealmNodeKind,
+    StaticRealmEndpoint,
+};
+use aruna_core::structs::identity::user::User;
 use aruna_core::user::id::UserId;
+use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
 use aruna_ops_identity::onboarding::create_secret::{CreateSecretInput, CreateSecretOperation};
 use aruna_ops_identity::onboarding::finalize_bootstrap::BootstrapFinalizeError;
 use aruna_ops_identity::onboarding::list_secrets::ListSecretsOperation;
@@ -36,6 +43,7 @@ use aruna_ops_identity::realm::create_realm::{CreateRealmConfig, CreateRealmOper
 use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::write_value;
 use aruna_scheduler::TaskHandle;
 use aruna_storage::storage;
 use axum::Extension;
@@ -1119,4 +1127,227 @@ async fn bootstrap_wraps_key() {
     assert!(pem.contains("BEGIN PRIVATE KEY"));
 
     net_handle.shutdown().await;
+}
+
+/// Creates a secret over its route as `user_id`, who is signed in to the portal.
+async fn mint(state: &Arc<ServerState>, user_id: UserId, mode: RequestedOnboardingMode) -> String {
+    let session = SessionRef {
+        sid: Ulid::generate().to_string(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    };
+    let auth = AuthContext {
+        session: Some(session),
+        ..AuthContext::new(user_id, state.get_realm_id())
+    };
+    let request = CreateSecretRequest {
+        seed_url: "http://127.0.0.1:3000".to_string(),
+        mode,
+        expires_in_seconds: Some(600),
+    };
+    let created = create_onboarding_secret(
+        State(state.clone()),
+        Extension(Some(auth)),
+        JsonBody(request),
+    );
+    let (_, Json(created)) = created.await.unwrap();
+    created.onboarding_secret
+}
+
+/// The node that redeems secrets in the tests of the creator's right, and its request.
+fn join_request(secret: String) -> (iroh::PublicKey, BootstrapOnboardingRequest) {
+    let key = SigningKey::from_bytes(&[13u8; 32]);
+    let node_id = iroh::SecretKey::from_bytes(&key.to_bytes()).public();
+    let node_name = node_id.to_string();
+    let encoded = |key: [u8; 32]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+    let transport = encoded(TransportSecret::take(&mut [7u8; 32]).public_bytes());
+    let issuer = encoded(key.verifying_key().to_bytes());
+    let node_proof = node_proof_message(&secret, &node_name, Some(&transport));
+    let issuer_proof = issuer_proof_message(&secret, &node_name, &issuer);
+    let request = BootstrapOnboardingRequest {
+        onboarding_secret: secret,
+        node_id: node_name,
+        node_proof: key.sign(&node_proof).to_string(),
+        transport_public_key: Some(transport),
+        issuer_public_key: Some(issuer),
+        issuer_proof: Some(key.sign(&issuer_proof).to_string()),
+        node_location: None,
+        node_weight: None,
+        node_labels: Default::default(),
+    };
+    (node_id, request)
+}
+
+/// Redeems `secret` over the route, which must refuse it because of its creator.
+async fn expect_withdrawn(state: &Arc<ServerState>, secret: String) {
+    let (_, request) = join_request(secret);
+    match bootstrap_onboarding(State(state.clone()), JsonBody(request)).await {
+        Err(ServerError::Refused(status, code, _)) => assert_eq!(
+            (status, code),
+            (StatusCode::FORBIDDEN, "onboarding_secret_withdrawn")
+        ),
+        Err(other) => panic!("another refusal: {other:?}"),
+        Ok((_, Json(joined))) => panic!(
+            "the node joined, with the realm key: {}, with a delegation: {}",
+            joined.wrapped_realm_key.is_some(),
+            joined.delegation_signature.is_some()
+        ),
+    }
+}
+
+/// The refusal changed nothing: the secret is unclaimed and the realm lists no new node.
+async fn assert_untouched(state: &Arc<ServerState>, secret: String) {
+    let enrollment_id = OnboardingSecret::decode(&secret).unwrap().enrollment_id;
+    let (node_id, _) = join_request(secret);
+    let config = read_realm_config(state, state.get_realm_id()).await;
+    assert!(!config.has_node(node_id));
+    let secrets = drive(ListSecretsOperation::new(None), &state.get_ctx()).await;
+    let secrets = secrets.unwrap().entries;
+    let secret = (secrets.iter()).find(|entry| entry.record.enrollment_id == enrollment_id);
+    assert_eq!(secret.unwrap().state, OnboardingSecretState::Available);
+}
+
+/// Takes all realm roles from everybody, or switches off the account of `actor`.
+async fn withdraw(state: &Arc<ServerState>, actor: &Actor, account: bool) {
+    let (space, key, value) = match account {
+        true => {
+            let attributes = [(DEACTIVATED_ATTRIBUTE.to_string(), String::new())];
+            let user = User {
+                user_id: actor.user_id,
+                name: "Creator".to_string(),
+                subject_ids: Vec::new(),
+                alias_user_ids: Default::default(),
+                attributes: attributes.into(),
+            };
+            (
+                USER_KEYSPACE,
+                actor.user_id.to_bytes(),
+                user.to_bytes(actor),
+            )
+        }
+        false => {
+            let nobody = RealmAuthorizationDocument::default_realm_doc(actor.realm_id);
+            let key = actor.realm_id.as_bytes().to_vec();
+            (AUTH_KEYSPACE, key, nobody.to_bytes(actor))
+        }
+    };
+    write_value(&state.get_ctx().storage_handle, space, key, value.unwrap()).await;
+}
+
+// Whoever made a secret loses the right to it, by the role or with the whole account. The secret
+// then hands out neither the realm key nor a delegation.
+#[tokio::test]
+async fn lost_right_withdraws() {
+    for mode in [
+        RequestedOnboardingMode::Management,
+        RequestedOnboardingMode::Server,
+    ] {
+        for account in [false, true] {
+            let (state, realm_id, node_id, user_id, net, _dir) = setup_management_state().await;
+            let secret = mint(&state, user_id, mode).await;
+            let actor = Actor {
+                node_id,
+                user_id,
+                realm_id,
+            };
+            withdraw(&state, &actor, account).await;
+            expect_withdrawn(&state, secret.clone()).await;
+            assert_untouched(&state, secret).await;
+            net.shutdown().await;
+        }
+    }
+}
+
+// The realm asks every request for a session of the portal. That judges whoever makes a secret. The
+// node that redeems it has no session, and only the roles of the creator count then.
+#[tokio::test]
+async fn policy_judges_creation() {
+    for mode in [
+        RequestedOnboardingMode::Management,
+        RequestedOnboardingMode::Server,
+    ] {
+        let (state, realm_id, _, user_id, net, _dir) = setup_management_state().await;
+        let mut config = read_realm_config(&state, realm_id).await;
+        config.request_policies.push(RequestPolicy {
+            policy_id: Ulid::generate(),
+            name: "portal-only".to_string(),
+            kind: PolicyKind::Require,
+            when: None,
+            expression: "request.session.kind == 'portal'".to_string(),
+            enabled: true,
+        });
+        write_realm_config(&state, realm_id, &config).await;
+        let (_, request) = join_request(mint(&state, user_id, mode).await);
+        let joined = bootstrap_onboarding(State(state.clone()), JsonBody(request)).await;
+        let (_, Json(joined)) = joined.unwrap();
+        assert!(joined.wrapped_realm_key.is_some() || joined.delegation_signature.is_some());
+        net.shutdown().await;
+    }
+}
+
+// A secret from before the update does not name its creator, so nobody can check the right.
+#[tokio::test]
+async fn old_secret_withdrawn() {
+    let (state, realm_id, _, _, net, _dir) = setup_management_state().await;
+    let secret = OnboardingSecret {
+        seed_url: "http://127.0.0.1:3000".to_string(),
+        enrollment_id: Ulid::generate(),
+        secret: [11u8; 32],
+        mode: OnboardingMode::Management,
+        realm_id,
+        purpose: OnboardingPurpose::NodeEnrollment,
+    };
+    let record = OnboardingSecretRecord {
+        enrollment_id: secret.enrollment_id,
+        secret_hash: secret.secret_hash(),
+        mode: OnboardingMode::Management,
+        purpose: OnboardingPurpose::NodeEnrollment,
+        expires_at: u64::MAX,
+        claimed_node_id: None,
+    };
+    let create = CreateSecretOperation::new(CreateSecretInput { record });
+    drive(create, &state.get_ctx()).await.unwrap();
+    let secret = secret.encode().unwrap();
+    expect_withdrawn(&state, secret.clone()).await;
+    assert_untouched(&state, secret).await;
+    net.shutdown().await;
+}
+
+// A node that reserved its secret and lost the answer asks again. It gets the realm key while the
+// creator holds the right, and nothing once the right is gone.
+#[tokio::test]
+async fn second_try_checked() {
+    let (state, realm_id, node_id, user_id, net, _dir) = setup_management_state().await;
+    let mut secrets = Vec::new();
+    for _ in 0..2 {
+        let secret = mint(&state, user_id, RequestedOnboardingMode::Management).await;
+        let decoded = OnboardingSecret::decode(&secret).unwrap();
+        let now = aruna_core::time::unix_timestamp_secs();
+        let reserve = ReserveSecretOperation::new(ReserveSecretInput {
+            enrollment_id: decoded.enrollment_id,
+            secret_hash: decoded.secret_hash(),
+            node_id: join_request(secret.clone()).0.to_string(),
+            now,
+            reservation_expires_at: now + 300,
+            finalizing: true,
+            realm_id,
+        });
+        drive(reserve, &state.get_ctx()).await.unwrap();
+        secrets.push(secret);
+    }
+    let late = secrets.pop().unwrap();
+    let (_, request) = join_request(secrets.pop().unwrap());
+    let joined = bootstrap_onboarding(State(state.clone()), JsonBody(request)).await;
+    let (_, Json(joined)) = joined.unwrap();
+    assert!(joined.wrapped_realm_key.is_some());
+
+    let actor = Actor {
+        node_id,
+        user_id,
+        realm_id,
+    };
+    withdraw(&state, &actor, false).await;
+    expect_withdrawn(&state, late).await;
+    net.shutdown().await;
 }

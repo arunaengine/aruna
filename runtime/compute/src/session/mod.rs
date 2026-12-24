@@ -500,6 +500,10 @@ impl Session {
             }
             HelperEvent::Kernel { state } => {
                 if inner.phase != SessionPhase::Ended {
+                    // The wait counts from the end of the work, however long that took.
+                    if inner.phase == SessionPhase::Busy {
+                        inner.bump(self.config.idle_after_ms);
+                    }
                     inner.phase = match state.as_str() {
                         "busy" => SessionPhase::Busy,
                         "starting" => SessionPhase::Starting,
@@ -694,6 +698,11 @@ impl Inner {
         self.idle_deadline = Instant::now() + Duration::from_millis(idle_after_ms);
     }
 
+    /// After a node restart the kernel may compute a cell this session never saw.
+    fn working(&self) -> bool {
+        self.phase == SessionPhase::Busy || self.cells.values().any(|cell| cell.state.is_open())
+    }
+
     fn track(&mut self, cell_id: &str) {
         if self.cells.contains_key(cell_id) {
             return;
@@ -785,13 +794,16 @@ fn build_session(config: SessionConfig) -> (Arc<Session>, mpsc::Receiver<HelperR
     (session, receiver)
 }
 
-/// Ends the session once it has gone without a submit for its idle wait.
+/// Ends the session once it has gone without work or a submit for its idle wait. Only the
+/// walltime of the job ends one whose cell hangs.
 async fn idle_watch(session: Arc<Session>) {
     loop {
         let deadline = session.lock().idle_deadline;
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
-                if session.lock().idle_deadline <= Instant::now() {
+                if session.lock().working() {
+                    session.touch();
+                } else if session.lock().idle_deadline <= Instant::now() {
                     session.end(EndReason::Idle);
                     return;
                 }

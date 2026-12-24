@@ -115,6 +115,19 @@ fn lists_matching_files() {
 }
 
 #[test]
+fn lists_large_folder() {
+    let root = tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for index in 0..=1024 {
+        std::fs::write(work.join(index.to_string()), b"x").unwrap();
+    }
+    let glob = OutputMatcher::new(["/work/**"]).unwrap();
+    let matched = list_workspace(root.path(), &work, &glob).unwrap();
+    assert_eq!(matched.len(), 1025);
+}
+
+#[test]
 fn skips_invalid_name() {
     // A lossy name matches the pattern but addresses no file, so the fetch
     // that follows would fail forever.

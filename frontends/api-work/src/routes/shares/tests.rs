@@ -820,3 +820,68 @@ async fn deactivation_ends_open() {
     .unwrap();
     assert!(log.entries.is_empty());
 }
+
+// Ending all access of a user also closes the links they made, for open visits too. A link made
+// after that works.
+#[tokio::test]
+async fn cutoff_closes_links() {
+    use aruna_core::auth::{user_cutoff_expiry, user_cutoff_hash};
+    use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::realm::TokenRevocation;
+    use aruna_ops_data::shares::store::save_rows;
+    use aruna_ops_identity::document_repository::GetConfigOperation;
+    let node = node_state().await;
+    let context = node.state.get_ctx();
+    let realm_id = node.owner.realm_id;
+    let request = || folder_request("shared/", ShareModeBody::ReadUpload);
+    let old = create(&node, &node.owner, request()).await.unwrap();
+    let visit = open(&node, &old.token, None).await.unwrap();
+    // The link is dated back, so that the cutoff lies between it and the next one.
+    let id = Ulid::from_string(&old.share.id).unwrap();
+    let read = drive(GetShareOperation::new(id), &context).await;
+    let mut link = read.unwrap().unwrap();
+    link.created_at -= 100;
+    for (key_space, key, value) in save_rows(&link).unwrap() {
+        crate::tests::routes::write_doc(&context, key_space, key, value).await;
+    }
+    let read = drive(GetConfigOperation::new(realm_id), &context).await;
+    let mut config = read.unwrap();
+    config.revoked_tokens.push(TokenRevocation {
+        token_hash: user_cutoff_hash(&node.owner.user_id),
+        expires_at: user_cutoff_expiry(link.created_at + 50),
+    });
+    let actor = Actor {
+        node_id: node.state.get_node_id(),
+        user_id: node.owner.user_id,
+        realm_id,
+    };
+    let key = realm_id.as_bytes().to_vec().into();
+    let value = config.to_bytes(&actor).unwrap().into();
+    crate::tests::routes::write_doc(&context, REALM_CONFIG_KEYSPACE, key, value).await;
+
+    let opened = open(&node, &old.token, None).await.map(|_| ());
+    let listed = list(&node, &visit, "").await.map(|_| ());
+    let uploaded = upload(&node, &visit, "a.txt", "x").await.map(|_| ());
+    let answers = [opened, listed, uploaded].map(|answer| answer.map_err(code));
+    assert_eq!(answers, [Err("share_unavailable"); 3]);
+    let owner = || UnrestrictedAuth(node.owner.clone());
+    let path = Path(old.share.id.clone());
+    let read = get_share(State(node.state.clone()), owner(), path).await;
+    assert_eq!(read.unwrap().0.share.status, ShareStatus::Revoked);
+    let page = Query(InventoryQuery::default());
+    let links = list_shares(State(node.state.clone()), owner(), page).await;
+    assert_eq!(links.unwrap().0.shares[0].status, ShareStatus::Revoked);
+
+    // A deactivation moves the cutoff some minutes ahead; a link made in them still works.
+    config.revoked_tokens.push(TokenRevocation {
+        token_hash: user_cutoff_hash(&node.owner.user_id),
+        expires_at: user_cutoff_expiry(aruna_clock::unix_timestamp_secs() + 300),
+    });
+    let value = config.to_bytes(&actor).unwrap().into();
+    let key = realm_id.as_bytes().to_vec().into();
+    crate::tests::routes::write_doc(&context, REALM_CONFIG_KEYSPACE, key, value).await;
+    let new = create(&node, &node.owner, request()).await.unwrap();
+    let visit = open(&node, &new.token, None).await.unwrap();
+    assert!(upload(&node, &visit, "b.txt", "x").await.is_ok());
+}

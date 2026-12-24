@@ -5,11 +5,11 @@
 use crate::tasks::runner::{execution_host, resume_attempt as run_resume, run_execution_job};
 use crate::tasks::runner::{run_wiring, under_lease};
 use aruna_clock::unix_timestamp_millis;
-use aruna_compute::executor::ExecutorBackend;
+use aruna_compute::executor::{ExecutorBackend, SessionChannel};
 use aruna_compute::registry::ExecutorRegistry;
 use aruna_compute::session::{Session, SessionConfig};
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
-use aruna_core::compute::session::EndReason;
+use aruna_core::compute::session::{EndReason, SessionPhase};
 use aruna_core::compute::{
     AdoptableEvidence, AttemptPhase, AttemptRef, AttemptStatus, BackendError, CancelEvidence,
     ExecutorKind, FenceContext, LogLimits, LogTails, NOBODY, NetworkAccess, ReconcileEvidence,
@@ -60,6 +60,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::tempdir;
+use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
@@ -346,6 +347,8 @@ struct StubBackend {
     capture_hangs: AtomicBool,
     capture_fails: AtomicBool,
     cancel_exited: AtomicBool,
+    /// The node's end of the session channel, handed out once.
+    channel: Mutex<Option<DuplexStream>>,
 }
 
 impl StubBackend {
@@ -368,6 +371,7 @@ impl StubBackend {
             capture_hangs: AtomicBool::new(false),
             capture_fails: AtomicBool::new(false),
             cancel_exited: AtomicBool::new(false),
+            channel: Mutex::new(None),
         })
     }
 }
@@ -495,6 +499,15 @@ impl ExecutorBackend for StubBackend {
             return Err(BackendError::Unavailable("exec stream dropped".to_string()));
         }
         Err(BackendError::InvalidSpec("no listing".to_string()))
+    }
+    async fn open_session(&self, _context: &FenceContext) -> Result<SessionChannel, BackendError> {
+        let channel = self.channel.lock().unwrap().take();
+        let stream = channel.ok_or(BackendError::Unavailable("stub channel".to_string()))?;
+        let (output, input) = tokio::io::split(stream);
+        Ok(SessionChannel {
+            input: Box::pin(input),
+            output: Box::pin(output),
+        })
     }
     async fn reconcile(&self, _context: &FenceContext) -> ReconcileEvidence {
         match self.reconcile {
@@ -1336,9 +1349,69 @@ async fn session_kernel_fails() {
 /// Moves virtual time past the next execution heartbeat so a rotated claim is
 /// noticed without a real wait.
 async fn skip_heartbeat() {
+    skip_time(Duration::from_millis(2 * JOB_HEARTBEAT_MS)).await;
+}
+
+async fn skip_time(time: Duration) {
     tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(2 * JOB_HEARTBEAT_MS)).await;
+    tokio::time::advance(time).await;
     tokio::time::resume();
+}
+
+// A cell that hangs outlasts the idle wait, and the walltime still ends its session and job.
+#[tokio::test]
+async fn walltime_ends_cell() {
+    let dir = tempdir().unwrap();
+    let storage = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
+    let context = aruna_runner::testing::test_context(storage.clone());
+    let backend = StubBackend::new(StubReconcile::Waiting);
+    let (channel, mut helper) = tokio::io::duplex(1024);
+    *backend.channel.lock().unwrap() = Some(channel);
+    let (ctx, net, registry) = session_context(storage.clone(), backend.clone()).await;
+    let (record, token, attempt) = ready_with_intent(&context).await;
+    let job_id = record.job_id;
+    begin_external_running(&context, job_id, token, None, unix_timestamp_millis())
+        .await
+        .unwrap();
+    let mut spec = session_spec(Some(600_000));
+    spec.resources.max_walltime_ms = Some(1_200_000);
+    let supervisor = tokio::spawn(supervise_and_finalize(
+        ctx,
+        job_id,
+        token,
+        backend.clone(),
+        fence(&attempt),
+        spec,
+        "ws-test".to_string(),
+        CancellationToken::new(),
+    ));
+    let session = wait_for_session(&registry, job_id, &backend).await;
+    let (_, mut events) = session.subscribe_all();
+    let busy = b"{\"kind\":\"kernel\",\"state\":\"busy\"}\n";
+    helper.write_all(busy).await.unwrap();
+    while session.snapshot().state != SessionPhase::Busy {
+        events.recv().await.unwrap();
+    }
+    session.submit_cell("c1", "while True: pass").unwrap();
+
+    let (_, mut events) = session.subscribe_all();
+    skip_time(Duration::from_millis(600_001)).await;
+    events.recv().await.unwrap();
+    assert_eq!(session.snapshot().ended, None, "the idle wait passed");
+    skip_time(Duration::from_millis(600_001)).await;
+    supervisor.await.unwrap();
+
+    assert_eq!(session.finished().await, EndReason::Walltime);
+    let stored = read_job_record(&context, job_id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, JobState::Failed);
+    assert_eq!(
+        stored.last_error.unwrap().message,
+        "walltime limit exceeded"
+    );
+    net.shutdown().await;
 }
 
 // A lost claim while the attempt wait is still pending must stop and release

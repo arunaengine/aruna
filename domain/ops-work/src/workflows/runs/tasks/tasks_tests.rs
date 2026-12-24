@@ -7,7 +7,9 @@ use aruna_core::job_request::LABEL_TAG_PREFIX;
 use aruna_core::structs::execution::job::family::{
     ExecutionRole, OutputSet, PhysicalExecutionState, ProjectedExecution,
 };
-use aruna_core::structs::execution::job::input::{InputMode, InputSelection, OutputDestination};
+use aruna_core::structs::execution::job::input::{
+    InputMode, InputSelection, OutputDestination, WORKFLOW_CONTROL_TAG,
+};
 use aruna_core::structs::execution::job::local::OutputObject;
 use aruna_core::structs::storage::node_info::{LOCATION_LABEL_KEY, NODE_LABEL_KEY};
 use aruna_workflow_contract::settings::StepPlacement;
@@ -17,6 +19,7 @@ use ulid::Ulid;
 use super::super::data::address_on;
 use super::super::tests::{child, ingress, runs, sample_run, start_task};
 use super::*;
+use crate::jobs::workflow::outputs::CONTROL_LIMIT;
 use crate::tests::records::{Family, captured_input, node};
 
 fn label(key: &str) -> String {
@@ -110,6 +113,8 @@ fn maps_task_placement() {
     let prefix = format!("{}/tasks/run-7-1/work", run.run_id);
     assert_eq!(work.destination, OutputDestination::RunArea { prefix });
     assert_eq!(work.destination_node_id, None);
+    // The child reads here which files of the work folder are the step's results.
+    assert_eq!(spec.tags[WORKFLOW_CONTROL_TAG], "/uwe/control");
 
     // The task's own site wins over the run's; no site leaves the task free.
     request.site = Some("eu-central".into());
@@ -380,7 +385,9 @@ fn reports_failed_child() {
     // The script's own non-zero exit code still counts as the task's result.
     let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
     let files = BTreeMap::from([("exit".to_owned(), b"3\n".to_vec())]);
-    let _ = task.collected(summary, files).unwrap();
+    let change = task.collected(summary, files).unwrap();
+    // The task's record says why its child failed, such as a work folder with too many files.
+    assert!(format!("{change:?}").contains("input staging failed"));
     let TaskStep::Finished(ref finished) = task.step else {
         panic!("expected a finished task, got {:?}", task.step);
     };
@@ -388,6 +395,137 @@ fn reports_failed_child() {
         (finished.exit_code, finished.error.as_deref()),
         (Some(3), None)
     );
+}
+
+// The run reads a list of results as long as the capture takes it, and of the logs only a tail.
+#[test]
+fn reads_long_list() {
+    use aruna_core::bucket_read::GetBucketError;
+    use aruna_core::effects::Effect;
+    use aruna_core::jobs::{JobEffect, JobEvent};
+    use aruna_core::stream::BackendStream;
+    use aruna_core::structs::storage::multipart::MultipartChecksumType;
+    use aruna_core::structs::storage::object_read::ObjectInfo;
+    use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectResult};
+
+    let found = || GetObjectResult {
+        blob: BackendStream::empty(),
+        location: None,
+        metadata: Default::default(),
+        info: ObjectInfo {
+            size: 3,
+            version_created_at: None,
+            etag: None,
+            checksum_type: MultipartChecksumType::FullObject,
+            hashes: Default::default(),
+            composite_hashes: Default::default(),
+            part_count: None,
+        },
+        source_metadata: None,
+        source_binding: None,
+        last_refresh: None,
+        version_id: None,
+        resolved_version_id: None,
+        resolved_range: None,
+        source_policies: Vec::new(),
+        served_source: None,
+        reference_bound: true,
+        holder_encrypted: false,
+    };
+    let run = sample_run();
+    let mut read = ControlFilesOperation::new(&run, "results".into(), "control/".into());
+    read.first().unwrap();
+    let bucket = BucketInfo {
+        group_id: run.group_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: run.created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    let mut next = read.next(child(Ok::<_, GetBucketError>(bucket))).unwrap();
+    let mut limits = Vec::new();
+    while let Next::Call(_) = next {
+        let collect = read.next(child(Ok::<_, GetObjectError>(found()))).unwrap();
+        let Next::Call(IoCall::Effect(effect)) = collect else {
+            panic!("a found control file is read: {collect:?}");
+        };
+        let Effect::Job(JobEffect::CollectUpTo { limit, .. }) = *effect else {
+            panic!("a control file is read up to a limit: {effect:?}");
+        };
+        limits.push(limit);
+        let bytes = JobEvent::CollectedUpTo(Ok(Some(Vec::new())));
+        next = read
+            .next(IoResult::Event(Box::new(Event::Job(bytes))))
+            .unwrap();
+    }
+    // The order is exit, start, end, manifest, stdout and stderr.
+    let mut expected = [TAIL_BYTES; 6];
+    expected[3] = CONTROL_LIMIT;
+    assert_eq!(limits, expected);
+}
+
+// A list of results above the limit ends the task with an error, never as an empty success.
+#[test]
+fn refuses_long_list() {
+    let fixture = Family::new([1; 32]);
+    let executor = node(2);
+    for (size, refused) in [(CONTROL_LIMIT, false), (CONTROL_LIMIT + 1, true)] {
+        let mut list = work_output(executor, "results", "control/manifest");
+        list.container_path = "/uwe/control/manifest".into();
+        list.size = size;
+        let ran = projection(&fixture, executor, vec![list]);
+        let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
+        let files = BTreeMap::from([("exit".to_owned(), b"0\n".to_vec())]);
+        let _ = task
+            .collected(ChildSummary::from_projection(&ran), files)
+            .unwrap();
+        let error = match &task.step {
+            TaskStep::Finished(finished) if !finished.retryable => finished.error.as_deref(),
+            _ => None,
+        };
+        let named = error.is_some_and(|error| error.contains("list of the step's results"));
+        assert_eq!(named, refused, "{size}: {:?}", task.step);
+    }
+}
+
+// A step that ended with 0 but whose child failed, such as over too many files, still shows its
+// logs; those of a step with secrets are never stored.
+#[test]
+fn failed_child_logs() {
+    use aruna_workflow_contract::host::SecretPlaceholder;
+
+    let fixture = Family::new([1; 32]);
+    let mut ran = projection(&fixture, node(2), Vec::new());
+    ran.state = LogicalJobState::Failed;
+    let files = ["exit", "stdout", "stderr"].map(|name| (name.to_owned(), b"0".to_vec()));
+    for secret in [false, true] {
+        let mut request = start_task();
+        if secret {
+            request.secret_placeholders.push(SecretPlaceholder {
+                name: "TOKEN".into(),
+                placeholder: "__TOKEN__".into(),
+                env_name: None,
+            });
+        }
+        let run = sample_run();
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(request));
+        let summary = ChildSummary::from_projection(&ran);
+        let mut expected = task.record(RunState::Failed);
+        expected.child_job_id = Some(summary.job_id);
+        expected.error = Some("the child job failed".into());
+        expected.finished_at_ms = Some(0);
+        if !secret {
+            expected.stdout_tail = b"0".to_vec();
+            expected.stderr_tail = b"0".to_vec();
+        }
+        let change = task.collected(summary, BTreeMap::from(files.clone()));
+        let stored = change_call(run.run_id, vec![RunChange::Task(Box::new(expected))]);
+        assert_eq!(change, Ok(Next::Call(stored)), "secret: {secret}");
+    }
 }
 
 /// What a task does with a refused child submission.

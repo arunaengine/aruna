@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::auth::REVOCATION_GRACE_SECS;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::AuthorizationError;
 use aruna_core::events::{Event, SubOperationEvent};
@@ -10,8 +11,10 @@ use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::user::id::UserId;
 use thiserror::Error;
 
+use crate::auth::bearer_token::UserCutoffOperation;
 use crate::auth::check_permissions::authorization_event;
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::error::ArunaBearerError;
 use crate::auth::revoke_token::RevokeTokenOperation;
 use crate::auth::revoke_token::owner_cutoff;
 
@@ -58,9 +61,13 @@ impl RevokeAllOperation {
         Self { config }
     }
 
-    fn cutoff(&self) -> Next<()> {
+    /// Moves the cutoff past now and past `ahead`, where a deactivation or a sign-out put one.
+    fn cutoff(&self, ahead: Option<u64>) -> Next<()> {
         let now = self.config.now;
-        let config = owner_cutoff(self.config.actor.clone(), self.config.target, now, now);
+        // The revocation set takes no cutoff that lies further ahead than the grace.
+        let latest = now.saturating_add(REVOCATION_GRACE_SECS - 1);
+        let issued = ahead.unwrap_or_default().clamp(now, latest);
+        let config = owner_cutoff(self.config.actor.clone(), self.config.target, issued, now);
         let child = boxed_suboperation(RevokeTokenOperation::new(config), |result| {
             Event::SubOperation(SubOperationEvent::TokenRevoked {
                 result: result.map(|_| ()).map_err(|error| error.to_string()),
@@ -95,12 +102,19 @@ impl Operation for RevokeAllOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, RevokeAllError> {
         let IoResult::Event(event) = result else {
-            return Err(RevokeAllError::NotFinished);
+            let ahead = result.child::<Option<u64>, ArunaBearerError>()?;
+            let ahead = ahead.map_err(|error| RevokeAllError::Cutoff(error.to_string()))?;
+            return Ok(self.cutoff(ahead));
         };
         match *event {
             Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed }) => {
                 match allowed {
-                    Ok(true) => Ok(self.cutoff()),
+                    Ok(true) => {
+                        let target = &self.config.target;
+                        // Signing out can have moved the cutoff of the sessions further ahead.
+                        let read = UserCutoffOperation::new(target.realm_id, target).sessions();
+                        Ok(Next::Call(IoCall::child(read)))
+                    }
                     Ok(false) => Err(RevokeAllError::Refused),
                     Err(error) => Err(error.into()),
                 }
@@ -121,6 +135,7 @@ impl Operation for RevokeAllOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::identity::realm::RealmId;
     use ulid::Ulid;
 
@@ -163,10 +178,11 @@ mod tests {
         let denied = SubOperationEvent::AuthorizationResult { allowed: Ok(false) };
         assert_eq!(operation.next(answer(denied)), Err(RevokeAllError::Refused));
         let allowed = SubOperationEvent::AuthorizationResult { allowed: Ok(true) };
-        assert!(matches!(
-            operation.next(answer(allowed)),
-            Ok(Next::Call(IoCall::Child(_)))
-        ));
+        let read = operation.next(answer(allowed));
+        assert!(matches!(read, Ok(Next::Call(IoCall::Child(_)))));
+        let ahead = ChildOutcome::new(Ok::<_, ArunaBearerError>(Some(9u64)));
+        let write = operation.next(IoResult::Child(ahead));
+        assert!(matches!(write, Ok(Next::Call(IoCall::Child(_)))));
         let revoked = SubOperationEvent::TokenRevoked { result: Ok(()) };
         assert_eq!(operation.next(answer(revoked)), Ok(Next::Done(())));
     }

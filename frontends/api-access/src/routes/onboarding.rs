@@ -20,6 +20,7 @@ use aruna_core::structs::identity::realm::{
 use aruna_ops_identity::auth::enforcement::EnforcePolicyOperation;
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::onboarding::create_secret::{CreateSecretInput, CreateSecretOperation};
+use aruna_ops_identity::onboarding::creator_right::CreatorRightOperation;
 use aruna_ops_identity::onboarding::delete_secret::{DeleteSecretInput, DeleteSecretOperation};
 use aruna_ops_identity::onboarding::expiry_page::ExpiryPageOperation;
 use aruna_ops_identity::onboarding::finalize_bootstrap::{
@@ -197,6 +198,9 @@ node serves this route, and every other node relays the call to one.
   `issuer_public_key` and a matching `issuer_proof` and returns a delegation signature; a
   `Management` secret requires `transport_public_key` and returns the realm private key encrypted
   to it, with the nonce and ephemeral public key needed to open it.
+- A `Management` or `Server` secret counts only while its creator is active and has a role to make
+  one. Otherwise the call fails with code `onboarding_secret_withdrawn`, and a new secret is needed.
+  The request policies are checked when the secret is created.
 - A `User` secret needs neither: a device holds no realm key and no issuer delegation, and joins as
   an owner-bound member that never becomes a sync, holder or placement target.
 - Redeeming a `User` secret re-checks the owner's device cap against the realm configuration this
@@ -259,7 +263,7 @@ node serves this route, and every other node relays the call to one.
         ),
         (status = 400, description = "Malformed body, malformed node id, key material or proof, or key material missing for the mode the secret was minted for", body = crate::error::ErrorResponse),
         (status = 401, description = "Unknown, expired, already claimed or non-matching onboarding secret, or a proof that does not verify; which of the two failed is deliberately not said", body = crate::error::ErrorResponse),
-        (status = 403, description = "This node does not serve enrollment, or the secret was not minted for it", body = crate::error::ErrorResponse),
+        (status = 403, description = "This node does not serve enrollment, or the secret was not minted for it. Or the secret no longer counts, because its creator may no longer make one or is not stored with it (code `onboarding_secret_withdrawn`)", body = crate::error::ErrorResponse),
         (status = 409, description = "The device's owner is at the realm's device cap, or a concurrent enrollment won the transaction; retryable", body = crate::error::ErrorResponse),
         (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = crate::error::ErrorResponse),
         (status = 503, description = "Storage cleanup capacity is exhausted, or no management node was reachable to serve the relayed call; code `no_management_node`", body = crate::error::ErrorResponse)
@@ -311,6 +315,14 @@ pub async fn bootstrap_onboarding(
     let bootstrap_endpoint = state
         .bootstrap_endpoint()
         .ok_or_else(|| ServerError::InternalError("net handle unavailable".to_string().into()))?;
+    // A server gets a signature that lets it issue tokens for the realm, a management node the key.
+    if record.mode.owner().is_none() {
+        // Finalizing lists the node and uses up the secret, so the check cannot come after it.
+        let creator = CreatorRightOperation::new(state.get_realm_id(), &record);
+        drive(creator, &state.get_ctx())
+            .await
+            .map_err(ServerError::from)?;
+    }
     let wrapped_management_key = if matches!(record.mode, OnboardingMode::Management) {
         Some(wrap_realm_key(
             &state,
@@ -418,7 +430,8 @@ unrestricted token. A management node serves the route, and every other node rel
   like a credential, hand it to exactly one joiner, and revoke and re-mint a lost one.
 - `enrollment_id` is the non-secret handle the status and revoke routes take.
 - `mode` fixes what the joiner may become. A `Management` secret later carries the realm private key
-  wrapped to the joiner's transport key, so it is the most sensitive of the three.
+  wrapped to the joiner's transport key, so it is the most sensitive of the three. It and a
+  `Server` secret stop counting once their creator loses the grant to make one.
 - A `User` secret enrolls an owner-bound device whose owner is always the calling user; the body
   cannot name one, and a path-restricted token cannot mint one at all.
 - Self-service device minting rests on no role grant, so the realm request policies gate it: a
@@ -526,7 +539,7 @@ pub async fn create_onboarding_secret(
     };
 
     drive(
-        CreateSecretOperation::new(CreateSecretInput { record }),
+        CreateSecretOperation::new(CreateSecretInput { record }).with_creator(auth.user_id),
         &state.get_ctx(),
     )
     .await

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use aruna_core::compute::{BackendError, MAX_OUTPUT_MATCHES, output_suffix};
+use aruna_core::compute::{BackendError, output_suffix};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id::NodeId;
 use aruna_core::stream::BackendStream;
@@ -168,20 +168,13 @@ pub(super) fn expand_selection(
             output.container_path
         ))
     })?;
-    if matched.len() > MAX_OUTPUT_MATCHES {
-        return Err(JobError::permanent(format!(
-            "output `{}` matches more than {MAX_OUTPUT_MATCHES} files",
-            output.container_path
-        )));
-    }
+    let staged: HashSet<_> = (inputs.iter())
+        .filter_map(|input| input.container_path.as_deref())
+        .collect();
     let (bucket, key) = s3_destination(output)?;
     matched
         .into_iter()
-        .filter(|path| {
-            !inputs
-                .iter()
-                .any(|input| input.container_path.as_deref() == Some(path.as_str()))
-        })
+        .filter(|path| !staged.contains(path.as_str()))
         .map(|path| {
             let suffix = output_suffix(&path, prefix).ok_or_else(|| {
                 JobError::permanent(format!("output `{path}` is outside path_prefix `{prefix}`"))

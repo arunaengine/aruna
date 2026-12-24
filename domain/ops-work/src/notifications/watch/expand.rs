@@ -18,7 +18,9 @@ mod tests {
         AUTH_KEYSPACE, GROUP_KEYSPACE, NOTIFICATION_INBOX_KEYSPACE, REALM_CONFIG_KEYSPACE,
         WATCH_INTEREST_KEYSPACE,
     };
-    use aruna_core::structs::execution::notification::InboxWriteOutcome;
+    use aruna_core::structs::execution::notification::{
+        InboxWriteOutcome, NotificationClass, TRANSIENT_USER_CAP,
+    };
     use aruna_core::structs::execution::notification_watch::{
         WatchAuthorizationBinding, WatchEvent, WatchEventDetail, WatchEventKind, WatchEventMask,
         WatchEventRetry, watch_resource_path, watch_retry_key, watch_retry_prefix,
@@ -35,7 +37,7 @@ mod tests {
     use aruna_storage::storage::handle::StorageHandle;
     use ulid::Ulid;
 
-    use crate::tests::notifications::{create_holder_watch, create_local_watch};
+    use crate::tests::notifications::{create_holder_watch, create_local_watch, record, seed};
 
     /// Expands one bounded subscription page into idempotent inbox records.
     /// Later pages are durably retried; placement and authorization are rechecked.
@@ -489,6 +491,90 @@ mod tests {
         assert_eq!(outcome.0.written, 1);
         assert_eq!(outcome.0.recipients, vec![authorized_owner]);
         assert!(outcome.1);
+    }
+
+    /// `full` and `other` watch one bucket, and the inbox of `full` holds all it may keep.
+    async fn watch_full(context: &DriverContext, group_id: Ulid, full: UserId, other: UserId) {
+        let realm = full.realm_id;
+        let (local_node_id, _) = local_config(realm);
+        install_authorization(context, realm, local_node_id, group_id, full).await;
+        let mut group = GroupAuthorizationDocument::default_group_doc(full, realm, group_id);
+        for role in group.roles.values_mut() {
+            role.assigned_users.insert(other);
+        }
+        let actor = Actor {
+            node_id: local_node_id,
+            user_id: full,
+            realm_id: realm,
+        };
+        let write = StorageEffect::Write {
+            key_space: AUTH_KEYSPACE,
+            key: group_id.to_bytes().to_vec().into(),
+            value: group.to_bytes(&actor).unwrap().into(),
+            txn_id: None,
+        };
+        let written = context.storage_handle.send_storage_effect(write).await;
+        assert!(matches!(
+            written,
+            Event::Storage(StorageEvent::WriteResult { .. })
+        ));
+        for owner in [full, other] {
+            create_local_watch(
+                &context.storage_handle,
+                owner,
+                watch_resource_path(group_id, local_node_id, "bucket", ""),
+                WatchEventMask::from_kinds([WatchEventKind::DataUploaded]),
+                1,
+            )
+            .await
+            .expect("create");
+        }
+        let old: Vec<_> = (0..TRANSIENT_USER_CAP)
+            .map(|at| record(full, NotificationClass::Transient, at as u64))
+            .collect();
+        seed(&context.storage_handle, &old).await;
+    }
+
+    /// A watcher whose inbox is full gets the event and keeps it from nobody else.
+    #[tokio::test]
+    async fn full_inbox_isolated() {
+        let (_dir, context) = temp_context();
+        let realm = RealmId([12u8; 32]);
+        let (local_node_id, config) = local_config(realm);
+        let (full, other) = (user(realm, 1), user(realm, 2));
+        let group_id = Ulid::from_bytes([13u8; 16]);
+        watch_full(&context, group_id, full, other).await;
+
+        let event = upload_event(realm, user(realm, 3), group_id, local_node_id);
+        let expanded = expand_watch_events(&context, realm, &config, local_node_id, &[event])
+            .await
+            .expect("the full inbox holds nobody back");
+        assert!(expanded.0.recipients.contains(&full));
+        assert!(expanded.0.recipients.contains(&other));
+    }
+
+    /// Two events at the same moment for one full inbox both reach every watcher.
+    #[tokio::test]
+    async fn full_inbox_concurrent() {
+        let (_dir, context) = temp_context();
+        let realm = RealmId([12u8; 32]);
+        let (local_node_id, config) = local_config(realm);
+        let (full, other) = (user(realm, 1), user(realm, 2));
+        let group_id = Ulid::from_bytes([13u8; 16]);
+        watch_full(&context, group_id, full, other).await;
+
+        let first = upload_event(realm, user(realm, 3), group_id, local_node_id);
+        let mut second = first.clone();
+        second.event_id = Ulid::from_bytes([8u8; 16]);
+        let (first, second) = ([first], [second]);
+        let (first, second) = tokio::join!(
+            expand_watch_events(&context, realm, &config, local_node_id, &first),
+            expand_watch_events(&context, realm, &config, local_node_id, &second),
+        );
+        assert_eq!(first.expect("the first event arrives").0.written, 2);
+        assert_eq!(second.expect("the second event arrives").0.written, 2);
+        let stored = count_inbox(&context.storage_handle).await;
+        assert_eq!(stored, TRANSIENT_USER_CAP + 2);
     }
 
     #[tokio::test]

@@ -1048,6 +1048,29 @@ fn skips_staged_inputs() {
 }
 
 #[test]
+fn staged_inputs_uncounted() {
+    // A step that gathers many inputs in its work folder writes one file itself.
+    let input = |index: usize| InputSelection {
+        source: InputSource::S3 {
+            bucket: "input".to_string(),
+            key: format!("{index}.txt"),
+            version_id: None,
+        },
+        source_node_id: None,
+        dest_key: format!("out/{index}.txt"),
+        mode: InputMode::Snapshot,
+        container_path: Some(format!("/out/{index}.txt")),
+        name: None,
+        description: None,
+    };
+    let inputs: Vec<_> = (0..MAX_EXECUTION_OUTPUTS).map(input).collect();
+    let staged = (inputs.iter()).filter_map(|input| input.container_path.clone());
+    let matched = staged.chain(["/out/result.txt".to_string()]).collect();
+    let expanded = expand_selection(&wildcard_output("/out/*.txt"), matched, &inputs).unwrap();
+    assert_eq!(expanded.len(), 1);
+}
+
+#[test]
 fn counts_shared_matches() {
     // Two globs over the same 600 files fill a manifest of 600, not 1,200.
     let matched: Vec<String> = (0..600).map(|index| format!("/out/{index}.txt")).collect();

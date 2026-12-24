@@ -1364,6 +1364,18 @@ fn derives_family_tags() {
 }
 
 #[test]
+fn failure_shows_outputs() {
+    // A failed task that kept some of its files names them beside its error.
+    let mut report = family_fixture();
+    report.job.state = JobState::Failed;
+    let details = TaskDetails::from_report(&report);
+    let record = family_record(&report);
+    let task = project_task(&record, &details, TesView::Full, ("http://x", realm()));
+    assert_eq!(task.logs[0].outputs.len(), report.outputs.len());
+    assert!(!report.outputs.is_empty());
+}
+
+#[test]
 fn filters_projected_state() {
     // A failed family's exit code lives only in its projection, so the state
     // filter must agree with the task detail, also next to a derived tag.

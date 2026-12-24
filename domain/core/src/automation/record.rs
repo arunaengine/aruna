@@ -257,13 +257,23 @@ pub struct Automation {
 
 impl Automation {
     /// Whether this automation should hold an active service account and role right now.
+    /// A pause keeps both, since runs that have started act as this account until they end.
     pub fn wants_account(&self) -> bool {
-        self.lifecycle == Lifecycle::Active && self.approved_by.is_some()
+        self.lifecycle != Lifecycle::Removed && self.approved_by.is_some()
+    }
+
+    /// Whether the account and role stay as they are until a resume or an approval: runs that have
+    /// started keep their rights, and what an administrator took away does not come back.
+    pub fn holds_identity(&self) -> bool {
+        self.wants_account() && self.lifecycle != Lifecycle::Active
     }
 
     /// Whether the service account or role needs synchronization with the current revision.
     pub fn needs_identity_sync(&self) -> bool {
         let has_role = self.account.is_some() && self.role_id.is_some();
+        if self.holds_identity() {
+            return false;
+        }
         if self.wants_account() != has_role {
             return true;
         }

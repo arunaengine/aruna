@@ -478,15 +478,26 @@ impl PolicyWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::placement::policy::gate::{PolicyGateConfig, PolicyGateOperation};
     use crate::placement::policy::read::{PolicySource, ReadPolicyConfig, ReadPolicyOperation};
+    use crate::placement::policy::subject::{
+        SubjectScanConfig, SubjectScanMode, SubjectScanOperation,
+    };
     use crate::realm::claim_admin::{ClaimInitialInput, ClaimInitialOperation};
     use crate::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::StorageEvent;
     use aruna_core::handle::Handle;
-    use aruna_core::structs::identity::realm::RealmId;
-    use aruna_core::structs::placement::policy::PlacementSelector;
+    use aruna_core::keyspaces::{MANAGED_COPY_KEYSPACE, NODE_SUBJECT_KEYSPACE};
+    use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
+    use aruna_core::structs::placement::node_subject::{NODE_SUBJECT_KEY, NodeSubjectRecord};
     use aruna_core::structs::placement::policy::document::verify_policy_authority;
+    use aruna_core::structs::placement::policy::{PlacementDecision, PlacementSelector};
+    use aruna_core::structs::storage::blob::{
+        BackendLocation, BackendRef, ManagedCopyQuarantine, ManagedCopyRecord, ManagedCopyState,
+        VersionKey,
+    };
+    use aruna_core::types::{Key, KeySpace};
     use aruna_core::user::id::UserId;
     use aruna_p2p::NetHandle;
     use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
@@ -839,5 +850,229 @@ mod tests {
         )
         .await;
         assert_eq!(denied, Err(CreatePolicyError::Unauthorized));
+    }
+
+    /// What the gate decides on `node_id` in eu-west for one rule.
+    async fn gated(
+        context: &DriverContext,
+        document: &PlacementPolicyDocument,
+        node_id: NodeId,
+    ) -> PlacementDecision {
+        let gate = PolicyGateOperation::new(PolicyGateConfig {
+            realm_id: document.realm_id,
+            local_node_id: node_id,
+            refs: vec![document.policy_ref().expect("document verifies")],
+            subject: crate::tests::policy::subject(node_id, "eu-west"),
+            group_id: document.policy.owner_group_id,
+            now_ms: 1_700_000_000_000,
+        });
+        drive(gate, context)
+            .await
+            .expect("the gate decides")
+            .decision
+    }
+
+    async fn write_row(context: &DriverContext, key_space: KeySpace, key: Key, value: Vec<u8>) {
+        let write = StorageEffect::Write {
+            key_space,
+            key,
+            value: value.into(),
+            txn_id: None,
+        };
+        let event = context
+            .storage_handle
+            .send_effect(Effect::Storage(write))
+            .await;
+        assert!(matches!(
+            event,
+            Event::Storage(StorageEvent::WriteResult { .. })
+        ));
+    }
+
+    /// Admin A publishes a rule of its group, then user C is the group's only admin.
+    async fn replaced_author() -> (
+        tempfile::TempDir,
+        DriverContext,
+        Actor,
+        PlacementPolicyDocument,
+    ) {
+        let (dir, context, author) = setup().await;
+        let group_id = Ulid::from_bytes([7u8; 16]);
+        seed_group_admin(&context, &author, group_id).await;
+        let owned = policy("eu-west")
+            .owned_by(group_id)
+            .expect("owner is valid");
+        let document = drive(CreatePolicyOperation::new(config(&author, owned)), &context)
+            .await
+            .expect("policy is created");
+        assert_eq!(
+            gated(&context, &document, author.node_id).await,
+            PlacementDecision::Allowed,
+            "the rule admits this node while its author is administrator"
+        );
+        let successor = Actor {
+            user_id: UserId::local(Ulid::from_bytes([6u8; 16]), author.realm_id),
+            ..author
+        };
+        seed_group_admin(&context, &successor, group_id).await;
+        (dir, context, successor, document)
+    }
+
+    #[tokio::test]
+    async fn author_loss_admits() {
+        let (_dir, context, successor, document) = replaced_author().await;
+        assert_eq!(
+            gated(&context, &document, successor.node_id).await,
+            PlacementDecision::Allowed,
+            "a write under the rule after its author left the group"
+        );
+    }
+
+    #[tokio::test]
+    async fn successor_repairs_rule() {
+        let (_dir, context, successor, document) = replaced_author().await;
+        let again = config(&successor, document.policy.clone());
+        drive(CreatePolicyOperation::new(again), &context)
+            .await
+            .expect("the new administrator sends the rule again");
+        assert_eq!(
+            gated(&context, &document, successor.node_id).await,
+            PlacementDecision::Allowed,
+            "a write under the rule after the new administrator sent it again"
+        );
+    }
+
+    #[tokio::test]
+    async fn former_author_refused() {
+        // The accepted rule stays, but its author can neither change it nor publish another one.
+        let (_dir, context, successor, document) = replaced_author().await;
+        let author = Actor {
+            user_id: document.publication.created_by,
+            ..successor
+        };
+        let changed = PlacementPolicy {
+            allowed: vec![selector("us-east")],
+            ..document.policy.clone()
+        };
+        let another = PlacementPolicy {
+            policy_id: Ulid::from_bytes([9u8; 16]),
+            ..document.policy.clone()
+        };
+        for policy in [changed, another] {
+            let refused = drive(
+                CreatePolicyOperation::new(config(&author, policy)),
+                &context,
+            );
+            assert_eq!(refused.await, Err(CreatePolicyError::Unauthorized));
+        }
+    }
+
+    #[tokio::test]
+    async fn relabel_keeps_copies() {
+        // The node still fits the rule after a label change, so its copy keeps being served.
+        let (_dir, context, successor, document) = replaced_author().await;
+        let location = BackendLocation {
+            backend: BackendRef::node_default(),
+            storage_class: None,
+            root: "/data".to_string(),
+            storage_bucket: "aruna".to_string(),
+            backend_path: "objects/one".to_string(),
+            ulid: Ulid::from_bytes([5u8; 16]),
+            format: Default::default(),
+            created_by: Default::default(),
+            created_at: std::time::UNIX_EPOCH,
+            staging: false,
+            partial: false,
+            blob_size: 3,
+            hashes: Default::default(),
+        };
+        let copy = ManagedCopyRecord::new(
+            VersionKey::new("bucket", "file.txt", Ulid::from_bytes([4u8; 16])),
+            successor.node_id,
+            location,
+            vec![document.policy_ref().expect("document verifies")],
+            1,
+            ManagedCopyState::Registered,
+        )
+        .expect("record builds");
+        let key = copy.key().to_bytes().expect("key encodes").into();
+        let value = copy.to_bytes().expect("record encodes");
+        write_row(&context, MANAGED_COPY_KEYSPACE, key, value).await;
+        let mut observed = crate::tests::policy::subject(successor.node_id, "eu-west");
+        let record = NodeSubjectRecord::seed(observed.clone()).expect("subject is valid");
+        let key = Key::from(NODE_SUBJECT_KEY.to_vec());
+        let value = record.to_bytes().expect("record encodes");
+        write_row(&context, NODE_SUBJECT_KEYSPACE, key, value).await;
+
+        observed
+            .labels
+            .insert("rack".to_string(), "two".to_string());
+        let scan = SubjectScanOperation::new(SubjectScanConfig {
+            realm_id: successor.realm_id,
+            observed,
+            mode: SubjectScanMode::Revalidate(ManagedCopyQuarantine::SubjectTransition),
+            now_ms: 1_700_000_000_000,
+        });
+        let scanned = drive(scan, &context).await.expect("the scan ends");
+        assert_eq!((scanned.scanned, scanned.quarantined), (1, 0));
+    }
+
+    /// A rule published by node 1, which then left the realm; node 2 stays and holds the row.
+    async fn removed_publisher() -> (
+        tempfile::TempDir,
+        DriverContext,
+        Actor,
+        PlacementPolicyDocument,
+    ) {
+        let (dir, context, publisher) = setup().await;
+        let created = CreatePolicyOperation::new(config(&publisher, policy("eu-west")));
+        let document = drive(created, &context).await.expect("policy is created");
+        let remaining = Actor {
+            node_id: iroh::SecretKey::from_bytes(&[4u8; 32]).public(),
+            ..publisher.clone()
+        };
+        let target = DocumentTarget::RealmConfig {
+            realm_id: publisher.realm_id,
+        };
+        let bytes = read_document(&context, target.clone()).await;
+        let mut realm = RealmConfigDocument::from_bytes(&bytes).expect("config decodes");
+        realm.ensure_node(remaining.node_id, RealmNodeKind::Management);
+        let (space, key) = (target.storage_keyspace(), target.storage_key());
+        let bytes = realm.to_bytes(&remaining).expect("config encodes");
+        write_row(&context, space, key.clone(), bytes).await;
+        assert_eq!(
+            gated(&context, &document, remaining.node_id).await,
+            PlacementDecision::Allowed,
+            "the rule admits node 2 while node 1 is a member"
+        );
+        let removed = publisher.node_id.to_string();
+        realm.nodes.retain(|node| node.node_id != removed);
+        let bytes = realm.to_bytes(&remaining).expect("config encodes");
+        write_row(&context, space, key, bytes).await;
+        (dir, context, remaining, document)
+    }
+
+    #[tokio::test]
+    async fn publisher_removal_admits() {
+        let (_dir, context, remaining, document) = removed_publisher().await;
+        assert_eq!(
+            gated(&context, &document, remaining.node_id).await,
+            PlacementDecision::Allowed,
+            "a write under the rule after its publisher left the realm"
+        );
+    }
+
+    #[tokio::test]
+    async fn remaining_repairs_rule() {
+        let (_dir, context, remaining, document) = removed_publisher().await;
+        let again = config(&remaining, document.policy.clone());
+        drive(CreatePolicyOperation::new(again), &context)
+            .await
+            .expect("node 2 sends the rule again");
+        assert_eq!(
+            gated(&context, &document, remaining.node_id).await,
+            PlacementDecision::Allowed,
+            "a write under the rule after node 2 sent it again"
+        );
     }
 }

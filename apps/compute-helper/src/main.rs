@@ -15,6 +15,8 @@ const MAX_LISTING_BYTES: u64 = 16 * 1024 * 1024;
 /// Exit code of a fetch whose output is missing or no regular file. The caller knows it and
 /// then fails the job instead of trying again.
 const MISSING_OUTPUT: i32 = 3;
+/// Exit code of a listing over one of the two limits above, which fails the job in the same way.
+const LISTING_LIMIT: i32 = 4;
 
 fn main() {
     if let Err(error) = run() {
@@ -66,8 +68,14 @@ fn fetch_command(arguments: &[std::ffi::OsString]) -> Result<(), String> {
 fn list_command(arguments: &[std::ffi::OsString]) -> Result<(), String> {
     let workspace = required_path(arguments, "--workspace")?;
     let prefix = required_value(arguments, "--prefix")?;
-    list_files(&workspace, &prefix, io::stdout().lock())
-        .map_err(|error| format!("list failed: {error}"))
+    let listed = list_files(&workspace, &prefix, io::stdout().lock());
+    if let Err(error) = &listed
+        && error.kind() == io::ErrorKind::FileTooLarge
+    {
+        eprintln!("list failed: {error}");
+        std::process::exit(LISTING_LIMIT);
+    }
+    listed.map_err(|error| format!("list failed: {error}"))
 }
 
 fn probe_command(arguments: &[std::ffi::OsString]) -> Result<(), String> {
@@ -204,7 +212,8 @@ fn list_files(workspace: &Path, prefix: &str, mut writer: impl Write) -> io::Res
             }
             listed += 1;
             if listed > MAX_LISTED_FILES {
-                return Err(io::Error::other("listing limit exceeded"));
+                let message = "listing limit exceeded";
+                return Err(io::Error::new(io::ErrorKind::FileTooLarge, message));
             }
             let path = directory.join(name);
             let bytes = path.as_os_str().as_bytes();
@@ -212,7 +221,8 @@ fn list_files(workspace: &Path, prefix: &str, mut writer: impl Write) -> io::Res
                 .checked_add(bytes.len() as u64 + 2)
                 .ok_or_else(|| io::Error::other("listing size overflows"))?;
             if written > MAX_LISTING_BYTES {
-                return Err(io::Error::other("listing byte limit exceeded"));
+                let message = "listing byte limit exceeded";
+                return Err(io::Error::new(io::ErrorKind::FileTooLarge, message));
             }
             writer.write_all(b"/")?;
             writer.write_all(bytes)?;

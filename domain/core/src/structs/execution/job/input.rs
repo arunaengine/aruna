@@ -231,6 +231,8 @@ pub const WORKFLOW_TAG_PREFIX: &str = "aruna-engine.org/workflow-";
 pub const WORKFLOW_RUN_TAG: &str = "aruna-engine.org/workflow-run";
 /// The task key of a workflow child job.
 pub const WORKFLOW_TASK_TAG: &str = "aruna-engine.org/workflow-task";
+/// The control folder of a workflow child job, whose `exit` and `manifest` say what is saved.
+pub const WORKFLOW_CONTROL_TAG: &str = "aruna-engine.org/workflow-control";
 /// The vault secret bindings of a workflow child job, as JSON; never carries secret values.
 pub const WORKFLOW_SECRETS_TAG: &str = "aruna-engine.org/workflow-secrets";
 /// Marks an unprotected workflow child job so input staging refuses encrypted buckets.

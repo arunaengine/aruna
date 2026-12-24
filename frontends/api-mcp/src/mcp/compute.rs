@@ -367,7 +367,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Start an interactive notebook session as a job and return its job_id. The session stays running until end_session, the idle wait passes, the walltime is reached, or it is cancelled. It runs inside an existing bucket of the group, which is where the notebook and every result belong; the container's scratch directory is not kept. On a backend with an S3 mount driver the bucket folder mount_prefix (default data, an empty string for the whole bucket) appears as the kernel folder mount_path (default /work/data), so files written there land in the bucket. Call list_session_runtimes first for the runtime id. Then run_cell to execute code and read_cell_outputs for what it produced.",
+        description = "Start an interactive notebook session as a job and return its job_id. The session stays running until end_session, the idle wait passes with no cell queued or running, the walltime is reached, or it is cancelled. It runs inside an existing bucket of the group, which is where the notebook and every result belong; the container's scratch directory is not kept. On a backend with an S3 mount driver the bucket folder mount_prefix (default data, an empty string for the whole bucket) appears as the kernel folder mount_path (default /work/data), so files written there land in the bucket. Call list_session_runtimes first for the runtime id. Then run_cell to execute code and read_cell_outputs for what it produced.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     pub async fn start_session(
@@ -426,7 +426,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Queue one cell of code in a running notebook session and return its place in the queue. The cell runs asynchronously: call read_cell_outputs for what it produced. A submit resets the session's idle wait. Cell traffic creates no job records.",
+        description = "Queue one cell of code in a running notebook session and return its place in the queue. The cell runs asynchronously: call read_cell_outputs for what it produced. A submit resets the session's idle wait, and a queued or running cell keeps the session open up to its walltime. Cell traffic creates no job records.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     pub async fn run_cell(

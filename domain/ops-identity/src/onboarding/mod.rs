@@ -4,6 +4,7 @@
 
 pub mod consume_secret;
 pub mod create_secret;
+pub mod creator_right;
 pub mod delete_secret;
 pub mod expiry_page;
 pub mod finalize_bootstrap;

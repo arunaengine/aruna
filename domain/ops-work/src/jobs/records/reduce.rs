@@ -134,9 +134,14 @@ pub fn reduce_family(
         };
     }
 
-    let outputs = success
+    // A failure supplies the outputs it kept only when its signed result names their record.
+    let named = (projected.iter())
+        .find(|execution| Some(execution.execution_id) == canonical)
+        .and_then(|execution| execution.result.as_ref()?.output_digest);
+    let outputs = canonical
         .and_then(|execution_id| executions.get(&execution_id))
         .and_then(|collected| collected.output.as_ref())
+        .filter(|output| named.is_some() && output.digest().ok() == named)
         .map(|output| output.outputs.clone())
         .map_or_else(|| OutputSet::new(Vec::new()), Ok)?;
 

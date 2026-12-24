@@ -201,8 +201,8 @@ impl Operation for ChangeAutomationOperation {
             }
             Step::Write => {
                 let auto = result.child::<Automation, AutomationError>()??;
-                if self.change.moves_identity() && (auto.wants_account() || auto.account.is_some())
-                {
+                let moves = self.change.moves_identity() && !auto.holds_identity();
+                if moves && (auto.wants_account() || auto.account.is_some()) {
                     self.step = Step::Sync;
                     let sync = SyncIdentityOperation::new(&auto, (self.local, self.auth.realm_id));
                     return Ok(Next::Call(IoCall::child(sync)));

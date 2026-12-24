@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::jobs::workflow::outputs::CONTROL_LIMIT;
 use crate::workflows::CatalogError;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -112,10 +113,11 @@ impl Operation for ControlFilesOperation {
             ControlStep::Get(name) => match result.child::<GetObjectResult, GetObjectError>()? {
                 Ok(mut object) => {
                     let stream = std::mem::replace(&mut object.blob, BackendStream::empty());
-                    let collect = JobEffect::CollectUpTo {
-                        stream,
-                        limit: TAIL_BYTES,
+                    let limit = match name {
+                        "manifest" => CONTROL_LIMIT,
+                        _ => TAIL_BYTES,
                     };
+                    let collect = JobEffect::CollectUpTo { stream, limit };
                     self.step = ControlStep::Collect(name, Box::new(object));
                     Ok(Next::Call(IoCall::Effect(Box::new(Effect::Job(collect)))))
                 }
