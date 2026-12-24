@@ -653,6 +653,8 @@ pub(super) struct NodeLine {
     pub(super) form: Form,
     /// Whether the first step of the migration never ran on this node.
     pub(super) untouched: bool,
+    /// Whether the node waits for the decision of its realm.
+    pub(super) waits: bool,
     /// The nodes that hold documents by the settings of the realm.
     pub(super) realm_nodes: Vec<String>,
     /// The shards of each node by the settings that this node has.
@@ -744,6 +746,7 @@ impl Display for Finding {
         } = self;
         let link = match what.as_str() {
             OPEN_CHANGES => return write!(f, "{what} {at}: {number} {first}"),
+            NOT_READY => return write!(f, "{at}, {what}"),
             NO_DEFINITION => ": ",
             _ => ", the first is ",
         };

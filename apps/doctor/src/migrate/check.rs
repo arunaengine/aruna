@@ -208,6 +208,7 @@ impl Check {
             node: node.to_string(),
             form: self.node.form(),
             untouched: self.node.is_untouched(),
+            waits: (self.node.get(names::NODE_STATE_KEYSPACE, MIGRATION_ROW)?).is_some(),
             realm_nodes: others.map(|other| other.node_id.clone()).collect(),
             holders: self.holders,
         }))?;
@@ -450,9 +451,8 @@ impl Check {
                     .links += links;
             }
             names::NODE_STATE_KEYSPACE if key == MIGRATION_ROW => {
-                let what = "steps that the realm still has to take together";
                 let step = String::from_utf8_lossy(value);
-                self.find(Weight::Left, what, "this node", &step);
+                self.find(Weight::Left, NOT_READY, "this node", &step);
             }
             names::S3_BUCKET_KEYSPACE => {
                 let bucket: BucketInfo = decode(value)?;
@@ -933,6 +933,10 @@ impl Check {
 
     /// Counts a row that no other question is about.
     fn add_other(&mut self, name: &str, kind: Kind, key: &[u8], value: &[u8]) {
+        if self.node.form() == Form::New && names::RETIRED_KEYSPACES.contains(&name) {
+            let what = "rows with which this release does not start";
+            self.find(Weight::Lost, what, name, &hex::encode(key));
+        }
         let id = match name {
             name if name.starts_with(names::GRAPH_SPACE_PREFIX) => "graph store",
             name if name.starts_with(names::SYNC_SPACE_PREFIX) => "document sync",
@@ -1107,6 +1111,9 @@ impl Check {
 
 /// The finding that names each case, and that no migrated node may have.
 pub(super) const NO_DEFINITION: &str = "administrator roles without a recorded definition";
+/// The state of every node between `migrate` and the decision of its realm.
+pub(super) const NOT_READY: &str = "not ready to start, since the realm has not decided yet \
+                                    (`realm export`, `realm decide` and `realm take`)";
 /// Rows of a node without the first step, which brings them up to date.
 pub(super) const OTHER_ROWS: &str = "rows of an unknown form, which were not compared";
 /// The finding that only the old release can solve.
