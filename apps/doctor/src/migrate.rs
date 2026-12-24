@@ -11,6 +11,7 @@ use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use crate::repair::node_state;
 use crate::storage::{STAGING_PREFIX, ensure_target_path};
 use admin_events::OpenChange;
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
 use commonstorage::backup::BackupError;
@@ -126,9 +127,9 @@ fn migrate(
     // The old databases stay open, and so locked, until the new folder has its place.
     let main = open_stopped(from, OpenOptions::new().read_only(true))?;
     check_form(&main, from)?;
-    node_id(&main)?;
+    let node = NodeId::from_bytes(&node_id(&main)?).map_err(std::io::Error::other)?;
     let open_shards = match (&request.open_shards, node_state(&main)?) {
-        (Some(path), Some(state)) => Some(read_shards(path, &state.realm_id)?),
+        (Some(path), Some(state)) => Some(read_shards(path, (&state.realm_id, &node))?),
         _ => None,
     };
     let kind = main.kind();

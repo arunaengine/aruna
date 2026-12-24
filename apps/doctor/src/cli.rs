@@ -184,8 +184,9 @@ pub enum Commands {
         /// `<from>/document-sync`.
         #[arg(long)]
         sync_path: Option<PathBuf>,
-        /// List of the shards whose holders differ, which `compare` writes. Without it this node
-        /// announces its documents in every shard as if the holders differed.
+        /// List of the shards whose holders differ, which `compare` made from the present files of
+        /// all nodes. Without it this node announces its documents in every shard as if the holders
+        /// differed.
         #[arg(long)]
         open_shards: Option<PathBuf>,
         /// Read everything, write nothing and name each row that cannot be migrated.
@@ -223,7 +224,8 @@ pub enum Commands {
     Compare {
         #[arg(required = true)]
         files: Vec<PathBuf>,
-        /// New file for the shards whose holders differ, which `migrate` reads on each node.
+        /// New file for the shards whose holders differ, which `migrate` reads on each node. It has
+        /// to be made from the present files of all nodes.
         #[arg(long)]
         shards: Option<PathBuf>,
     },
