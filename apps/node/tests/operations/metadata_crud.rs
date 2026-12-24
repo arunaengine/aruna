@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aruna::tasks::incoming::restore::start_task_queues;
+use aruna_clock::testing::poll_until;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::document::DocumentTarget;
 use aruna_core::document_apply::PlacementOutcome;
@@ -44,11 +45,13 @@ use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNo
 use aruna_core::structs::placement::record::{NodePlacementEntry, PlacementRef};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::StructuredId;
+use aruna_ops_data::metadata::api::export_types::GetVisibleRequest;
 use aruna_ops_data::metadata::checkpoint_window::{CheckpointWindowOperation, due};
 use aruna_ops_data::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentError, CreateDocumentOperation, mint_local_document,
 };
 use aruna_ops_data::metadata::delete_document::DeleteDocumentOperation;
+use aruna_ops_data::metadata::forward::routed::status::LocalStatusOperation;
 use aruna_ops_data::metadata::get_document::{GetDocumentError, GetDocumentOperation};
 use aruna_ops_data::metadata::iri_index::ReferenceLookupOperation;
 use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
@@ -517,6 +520,55 @@ async fn late_verdict_counts() -> Result<(), Box<dyn std::error::Error>> {
     );
     let changed = Some("dataset_revision_changed".to_string());
     assert_eq!(stale(&open).await?, changed, "a verdict of a later change");
+    Ok(())
+}
+
+// A private change is built late, while the one that opens the document again waits for a change in
+// between. Everybody then keeps the verdict from before, until the opening is built as well.
+#[tokio::test]
+async fn pending_reopen_waits() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/pending-reopen").await?;
+    seed_group(&test, record.group_id).await?;
+    let open = replace_crate(&test, &record, (true, "Visible")).await?;
+    process_materialization_batch(context).await?;
+    let mut events = read_create_events(&test, open.document_id).await?;
+    let replacement = events.pop().ok_or("the replacement")?.payload;
+    let MetadataEventPayload::ApplyBatch { authored, .. } = replacement else {
+        return Err("a replacement is a batch".into());
+    };
+
+    let mut other = SecondNode::join(context, &open).await;
+    let private = authored.jsonld().replace("Visible", "Private");
+    let private = MetadataBatchSource::ReplaceRoCrate { jsonld: private };
+    let mut closed = other.change(private).await;
+    closed.record.public = false;
+    let between = based_file("between.txt", "https://example.org/between");
+    let between = other.change(between).await;
+    let reopened = other.change(authored).await;
+    let opening = reopened.event_id;
+
+    let shown = async || {
+        let request = GetVisibleRequest {
+            document_id: open.document_id,
+            auth: None,
+        };
+        let read = LocalStatusOperation::new((test.actor.realm_id, None), request, None, false);
+        let verdict = drive(read, context).await?;
+        Ok::<_, Box<dyn std::error::Error>>((verdict.dataset_revision, verdict.stale_reason))
+    };
+    deliver_changes(context, vec![reopened, closed]).await;
+    assert_eq!(shown().await?.0, open.last_event_id, "the one from before");
+
+    deliver_changes(context, vec![between]).await;
+    let built = poll_until(Duration::from_secs(30), async || {
+        process_materialization_batch(context).await.ok()?;
+        (shown().await.ok()? == (opening, None)).then_some(())
+    });
+    built.await.ok_or("the verdict of the opened document")?;
+    let license = "https://creativecommons.org/licenses/by/4.0/";
+    assert_eq!(naming(&test, "license", license).await?, 1);
     Ok(())
 }
 
