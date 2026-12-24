@@ -1,5 +1,5 @@
-//! Measures exact-key lookups through iceberg-datafusion: a table sorted on the key with page
-//! statistics and a Bloom filter returns the same rows as an unindexed one and reads less.
+//! Counts what tables read: an exact-key lookup on a sorted table with a Bloom filter reads less
+//! than on an unindexed one, and listing a table's files reads each manifest once.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -8,9 +8,11 @@ mod support;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use aruna_core::query::{IcebergInput, QueryOutput};
 use async_trait::async_trait;
 use datafusion::prelude::SessionContext;
 use futures::stream::BoxStream;
+use iceberg::spec::Operation;
 use iceberg_datafusion::IcebergStaticTableProvider;
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -18,7 +20,7 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
-use support::{lookup_table, store_io};
+use support::{commit_snapshot, data_file, lookup_table, manifest, new_table, store_io};
 
 /// Counts the read requests and bytes served from the store it wraps.
 #[derive(Debug, Default)]
@@ -135,4 +137,39 @@ async fn lookups_read_less() {
         indexed_reads.1 * 2 < plain_reads.1,
         "indexed {indexed_reads:?} against plain {plain_reads:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manifests_read_once() {
+    // Every append keeps the manifests before it, so each snapshot lists all of them again.
+    let appends = 20;
+    let counted = Arc::new(Counted::default());
+    let io = store_io(counted.clone());
+    let mut table = new_table(&io).await;
+    for id in 1..=appends {
+        let mut manifests = match table.metadata().current_snapshot() {
+            Some(parent) => {
+                let list = table.manifest_list_reader(parent).load().await;
+                list.unwrap().entries().to_vec()
+            }
+            None => Vec::new(),
+        };
+        let file = data_file(&io, &format!("part-{id}"), vec![id]).await;
+        manifests.push(manifest(&table, id, false, vec![file], Vec::new()).await);
+        let next = commit_snapshot(&table, id, Operation::Append, manifests).await;
+        table = next.unwrap();
+    }
+    let input = IcebergInput {
+        bucket: support::BUCKET.to_string(),
+        metadata_location: table.metadata_location().unwrap().to_string(),
+        snapshot_id: None,
+    };
+    counted.reset();
+    let listed = aruna_query::catalog::table_files(counted.clone(), &input, true).await;
+    let Ok(QueryOutput::Files { files }) = listed else {
+        panic!("expected the table's files, got {listed:?}");
+    };
+    // The metadata file, then a manifest list, a manifest and a data file per append.
+    assert_eq!(files.len() as i64, 1 + 3 * appends);
+    assert_eq!(counted.read().0 as i64, 1 + 2 * appends);
 }
