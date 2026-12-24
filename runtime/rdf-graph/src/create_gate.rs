@@ -15,6 +15,9 @@ const SLOW_MS: u64 = 1_000;
 const SLOW: Duration = Duration::from_millis(SLOW_MS);
 /// Turns of [`SLOW`] a create waits before it is refused.
 const WAIT_TURNS: u32 = 5;
+/// Creates that go on between two batches at most. These are two full batches, and as many
+/// commits as the storage takes at once, so the drain still gets its turns.
+const UNBUILT_CREATES: u64 = 1_024;
 /// Forwarded creates that wait at once. Each holds an incoming stream other requests need too.
 const FORWARDED_WAITS: usize = 128;
 
@@ -32,6 +35,8 @@ struct GateState {
     lag_ms: u64,
     /// When the last create went on.
     passed: Option<Instant>,
+    /// Creates that went on since the last batch.
+    unbuilt: u64,
 }
 
 impl CreateGate {
@@ -74,8 +79,15 @@ impl CreateGate {
     pub(crate) fn built(&self, count: u64, lag_ms: u64) {
         let mut state = self.state();
         state.lag_ms = lag_ms;
+        state.unbuilt = 0;
         let early = SLOW_MS.saturating_sub(lag_ms);
         state.release((2 * count * early).div_ceil(SLOW_MS));
+    }
+
+    /// Notes that a create that went on was no valid one, so no graph will follow.
+    pub(crate) fn invalid(&self) {
+        let mut state = self.state();
+        state.unbuilt = state.unbuilt.saturating_sub(1);
     }
 
     fn state(&self) -> MutexGuard<'_, GateState> {
@@ -89,13 +101,19 @@ impl GateState {
         while self.line.front().is_some_and(oneshot::Sender::is_closed) {
             self.line.pop_front();
         }
-        if self.line.is_empty() && (self.lag_ms < SLOW_MS || self.quiet()) {
-            self.passed = Some(Instant::now());
+        let free = self.lag_ms < SLOW_MS && self.unbuilt < UNBUILT_CREATES;
+        if self.line.is_empty() && (free || self.quiet()) {
+            self.pass();
             return None;
         }
         let (go, turn) = oneshot::channel();
         self.line.push_back(go);
         Some(turn)
+    }
+
+    fn pass(&mut self) {
+        self.passed = Some(Instant::now());
+        self.unbuilt += 1;
     }
 
     /// Whether no create went on for [`SLOW`]. The next one then shows how the drain does.
@@ -115,7 +133,7 @@ impl GateState {
             && let Some(turn) = self.line.pop_front()
         {
             if turn.send(()).is_ok() {
-                self.passed = Some(Instant::now());
+                self.pass();
                 count -= 1;
             }
         }
@@ -189,6 +207,25 @@ mod tests {
         gate.built(1, 0);
         assert_eq!(late.await, Ok(()));
         assert_eq!(gate.enter(false, true).now_or_never(), Some(Ok(())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_must_end() {
+        // However many creates come at once, only so many go on before a batch has ended.
+        let gate = gate(0);
+        for _ in 0..UNBUILT_CREATES {
+            assert_eq!(gate.enter(false, true).now_or_never(), Some(Ok(())));
+        }
+        let mut line = Line::waiting(&gate, 3);
+        gate.built(1, 0);
+        assert_eq!(line.passed(), [0, 1]);
+        gate.built(1, 0);
+        assert_eq!(line.passed(), [2]);
+        // Invalid documents never get a graph, so any number of them holds nobody back.
+        for _ in 0..UNBUILT_CREATES * 2 {
+            assert_eq!(gate.enter(false, true).now_or_never(), Some(Ok(())));
+            gate.invalid();
+        }
     }
 
     #[tokio::test(start_paused = true)]

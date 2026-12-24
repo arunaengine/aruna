@@ -48,25 +48,32 @@ impl GraphHandle {
         if let MetadataEffect::StoreRegistry { records, .. } = &effect {
             self.warn_unprojected(records).await;
         }
-        if let MetadataEffect::ValidateCreateCrate {
-            forwarded,
-            refusable,
-            ..
-        }
-        | MetadataEffect::ValidateRoCrate {
-            forwarded,
-            refusable,
-            ..
-        } = &effect
-            && let Err(error) = self.inner.creates.enter(*forwarded, *refusable).await
-        {
-            return MetadataEvent::Error {
-                graph_iri: effect.graph_iri(),
-                error,
-            };
-        }
+        let creates = match &effect {
+            MetadataEffect::ValidateCreateCrate {
+                forwarded,
+                refusable,
+                ..
+            }
+            | MetadataEffect::ValidateRoCrate {
+                forwarded,
+                refusable,
+                ..
+            } => {
+                if let Err(error) = self.inner.creates.enter(*forwarded, *refusable).await {
+                    return MetadataEvent::Error {
+                        graph_iri: effect.graph_iri(),
+                        error,
+                    };
+                }
+                true
+            }
+            _ => false,
+        };
         let mutates_graph = effect.mutates_graph();
         let event = self.run_store(effect).await;
+        if creates && matches!(event, MetadataEvent::Error { .. }) {
+            self.inner.creates.invalid();
+        }
         if mutates_graph && !matches!(event, MetadataEvent::Error { .. }) {
             self.inner.queries.bump_apply();
         }
