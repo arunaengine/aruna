@@ -172,7 +172,7 @@ impl Operation for CaptureOutputsOperation {
             CaptureStep::Control(output, name) => self.control_opened(result, output, name),
             CaptureStep::Collect(output, name) => self.control_read(result, output, name),
             CaptureStep::Resolve(output) => self.wildcard_listed(result, output),
-            CaptureStep::Unkept => opened_output(result).and_then(|_| self.check_unkept()),
+            CaptureStep::Declared => opened_output(result).and_then(|_| self.check_declared()),
             CaptureStep::Hint(bucket) => self.hint_read(result, bucket),
             CaptureStep::Reserve => self.commits_reserved(result),
             CaptureStep::Run => self.run_read(result),
@@ -315,12 +315,9 @@ impl CaptureOutputsOperation {
             };
             selections.sort_by_cached_key(rank);
             selections.truncate(MAX_EXECUTION_OUTPUTS);
-            // The listed files exist, but a declared one may be missing.
+            // The listed files exist, but a declared one may be missing, and then none is saved.
             let mut declared = self.scope.spec.file_outputs.clone();
-            declared.retain(|output| {
-                let path = &output.container_path;
-                !has_wildcard(path) && !selections.iter().any(|kept| kept.container_path == *path)
-            });
+            declared.retain(|output| !has_wildcard(&output.container_path));
             self.declared = declared.into();
             self.captured.excess = Some(JobError::permanent(format!(
                 "the job has {found} output files, but at most {MAX_EXECUTION_OUTPUTS} are kept: \
@@ -338,11 +335,11 @@ impl CaptureOutputsOperation {
             .map(|(_, bucket, _)| bucket.clone())
             .collect();
         self.buckets = local.into_iter().collect();
-        self.check_unkept()
+        self.check_declared()
     }
 
-    /// Opens the next declared result that is not kept, so a missing one still fails the job.
-    fn check_unkept(&mut self) -> CaptureNext {
+    /// Opens the next declared result, so a missing one fails the job before a file is saved.
+    fn check_declared(&mut self) -> CaptureNext {
         let Some(output) = self.declared.pop_front() else {
             return self.next_hint();
         };
@@ -351,7 +348,7 @@ impl CaptureOutputsOperation {
             until_stop: self.scope.until_stop,
         };
         let call = attempt_call(&self.scope.backend, &self.scope.fence, request);
-        self.call(CaptureStep::Unkept, call)
+        self.call(CaptureStep::Declared, call)
     }
 
     /// Reads the set hint of the next local destination bucket. A remote destination has no
@@ -553,8 +550,8 @@ enum CaptureStep {
     Control(OutputSelection, &'static str),
     Collect(OutputSelection, &'static str),
     Resolve(OutputSelection),
-    /// A declared result behind the kept ones is opened, but not saved.
-    Unkept,
+    /// A declared result is opened, but not saved yet.
+    Declared,
     Hint(String),
     Reserve,
     /// The run record of a pinned workflow child names its creator's restrictions.

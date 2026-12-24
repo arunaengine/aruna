@@ -307,8 +307,8 @@ fn captures_large_folder() {
     assert!(excess.message.contains("1029 output files"), "{excess:?}");
 }
 
-// A declared file that is not kept is opened before the number is told: a missing one fails the
-// job like any missing result, and only one that exists counts.
+// Every declared file is opened before one is saved or the number is told: a missing one fails the
+// job like any missing result, and only those that exist count.
 #[test]
 fn cut_result_opened() {
     let mut folder = output("/out/**", node());
@@ -322,31 +322,43 @@ fn cut_result_opened() {
         };
         spec.file_outputs.push(declared);
     }
-    let opened = |answer| {
+    let absent = |name: &str| {
+        BackendError::InvalidSpec(format!("output path `/{name}/summary.txt` does not exist"))
+    };
+    // The first one is among the kept files, the second one is cut off.
+    let opened = |missing: Option<&str>| {
         let mut capture = CaptureOutputsOperation::new(scope_of(spec.clone(), false));
         capture.first().unwrap();
         let files = (0..MAX_EXECUTION_OUTPUTS).map(|index| format!("/out/{index:05}.txt"));
-        let next = capture.next(compute(ComputeAnswer::Outputs(Ok(files.collect()))));
-        let request = ComputeRequest::FetchOutput {
-            path: "/z/summary.txt".to_string(),
-            until_stop: false,
-        };
-        let open = attempt_call("docker", &fence(), request);
-        assert_eq!(next, Ok(Next::Call(open)));
-        let next = capture.next(compute(ComputeAnswer::Output(answer)));
+        let mut next = capture.next(compute(ComputeAnswer::Outputs(Ok(files.collect()))));
+        for name in ["a", "z"] {
+            let request = ComputeRequest::FetchOutput {
+                path: format!("/{name}/summary.txt"),
+                until_stop: false,
+            };
+            let open = attempt_call("docker", &fence(), request);
+            assert_eq!(next, Ok(Next::Call(open)));
+            let answer = match missing == Some(name) {
+                true => Err(absent(name)),
+                false => Ok(OutputBody {
+                    size: 3,
+                    bytes: BackendStream::empty(),
+                    failure: OutputFailure::default(),
+                }),
+            };
+            next = capture.next(compute(ComputeAnswer::Output(answer)));
+            if missing == Some(name) {
+                break;
+            }
+        }
         (capture, next)
     };
-    let missing = "output path `/z/summary.txt` does not exist".to_string();
-    let missing = BackendError::InvalidSpec(missing);
-    let (_, failed) = opened(Err(missing.clone()));
-    assert_eq!(failed, Err(output_read_error(&missing)));
+    for name in ["a", "z"] {
+        let (_, failed) = opened(Some(name));
+        assert_eq!(failed, Err(output_read_error(&absent(name))));
+    }
 
-    let body = OutputBody {
-        size: 3,
-        bytes: BackendStream::empty(),
-        failure: OutputFailure::default(),
-    };
-    let (capture, next) = opened(Ok(body));
+    let (capture, next) = opened(None);
     let read = GetBucketOperation::new("out".to_string());
     assert_eq!(next, Ok(Next::Call(IoCall::child(read))));
     let excess = capture.captured.excess.expect("some files are missing");
