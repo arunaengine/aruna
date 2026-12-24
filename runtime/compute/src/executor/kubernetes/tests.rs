@@ -1743,6 +1743,31 @@ async fn task_exit_permanent() {
 }
 
 #[tokio::test]
+async fn deadline_exceeded_fails() {
+    // A Job ended at its activeDeadlineSeconds exceeded its walltime, not the cluster.
+    let mut job = failed_job();
+    job["status"]["conditions"][0]["reason"] = json!("DeadlineExceeded");
+    job["status"]["conditions"][0]["message"] =
+        json!("Job was active longer than specified deadline");
+
+    let status = ended_status(job.clone(), vec![]).await;
+    assert_eq!(
+        status.phase,
+        AttemptPhase::Failed {
+            reason: "walltime limit exceeded".to_string(),
+        }
+    );
+
+    let status = ended_status(job, vec![ended_pod(143, "Error", json!({}))]).await;
+    assert_eq!(
+        status.phase,
+        AttemptPhase::Failed {
+            reason: "walltime limit exceeded".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
 async fn success_ignores_disruption() {
     // A completed Job stays a success beside an older disrupted Pod and under an unused condition.
     let mut job = job_json("running");
