@@ -689,14 +689,7 @@ impl ArunaSmbBackend {
         let mut rename = match moved {
             Some(prepared) => {
                 let put = self.put_config(open.owner.user, bucket, prepared).await?;
-                let rename = VfsRenameOperation::new(input);
-                match replaces {
-                    true => {
-                        let image = (summary.edit_generation, summary.logical_size);
-                        rename.with_staged_image(put, image)
-                    }
-                    false => rename.with_destination_put(put),
-                }
+                VfsRenameOperation::new(input).with_destination_put(put)
             }
             None => VfsRenameOperation::new(input),
         };
