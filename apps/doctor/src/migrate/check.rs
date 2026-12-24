@@ -13,7 +13,7 @@ use super::rows::{OldNode, RowError, decode};
 use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
 use crate::merge::refused;
-use crate::repair::cursor_repair::{GraphRow, graph_clock, graph_meta};
+use crate::repair::cursor_repair::{GraphMeta, GraphRow, graph_clock, graph_meta};
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::auth::LASTING_GRANT_SECS;
@@ -479,6 +479,7 @@ impl Check {
                 let graph = GraphRow::decode(value).map_err(RowError::unreadable)?;
                 let id = id_bytes(key)?;
                 if let Some(meta) = &graph.meta {
+                    self.add_rights(&id, meta)?;
                     self.add_clock(&id, &meta.clock)?;
                 }
                 for (quad, dots) in graph.quads {
@@ -634,6 +635,8 @@ impl Check {
             }
             names::RAW_REVISION_KEYSPACE => {
                 let (_, _, shown, _) = decode::<ShownState>(value)?;
+                // It also holds the last edit of the owner while a profile refuses that one.
+                self.document(document).count_own("kept text", key, value);
                 let shown = shown.map(|shown| (shown.winning_event_id, shown.jsonld));
                 ("shown text", encoded(&shown)?)
             }
@@ -874,6 +877,8 @@ impl Check {
         let clock = match kind {
             b'K' => graph_clock(value).map_err(RowError::unreadable)?,
             b'M' => {
+                let meta = graph_meta(value).map_err(RowError::unreadable)?;
+                self.add_rights(&graph, &meta)?;
                 let clock = [&b"K"[..], &graph].concat();
                 if (self.node.get(names::CRAQLE_GRAPHS_KEYSPACE, &clock)?).is_some() {
                     return Ok(());
@@ -885,10 +890,18 @@ impl Check {
         self.add_clock(&graph, &clock)
     }
 
+    /// Adds who may read a graph, which only its row of metadata tells.
+    fn add_rights(&mut self, graph: &[u8; 16], meta: &GraphMeta) -> Result<(), RowError> {
+        let rights = encoded(&meta.policy)?;
+        if let Some(held) = self.graph(graph) {
+            held.count("graph rights", b"", &rights);
+        }
+        Ok(())
+    }
+
     fn add_clock(&mut self, graph: &[u8; 16], clock: &VectorClock) -> Result<(), RowError> {
-        // An actor without a change only tells which node made the graph.
         let mut clock = clock.clone();
-        clock.0.retain(|_, counter| *counter > 0);
+        drop_idle(&mut clock);
         let clock = encoded(&clock)?;
         if let Some(held) = self.graph(graph) {
             held.count("graph clock", b"", &clock);
