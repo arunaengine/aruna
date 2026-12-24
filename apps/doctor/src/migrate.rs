@@ -10,6 +10,7 @@ use crate::merge::{free_space, refused};
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use crate::repair::node_state;
 use crate::storage::{STAGING_PREFIX, ensure_target_path};
+use admin_events::OpenChange;
 use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
 use commonstorage::backup::BackupError;
@@ -21,6 +22,7 @@ use rows::{Fate, NewRows, OldNode, RowCount, Run, Written, count_written};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
+mod admin_events;
 mod announce;
 pub mod check;
 pub mod compare;
@@ -65,6 +67,8 @@ pub struct MigrateOutput {
     written: Vec<Written>,
     /// Folders with local files that the operator has to move.
     content: Vec<String>,
+    /// Changes of rights, groups, users and settings that did not reach every node.
+    open_changes: Vec<OpenChange>,
     /// What the operator has to know, such as changes that are not taken along.
     notes: Vec<String>,
     /// Why the node cannot be migrated, or nothing.
@@ -144,6 +148,7 @@ fn migrate(
         keyspaces: Vec::new(),
         written: Vec::new(),
         content,
+        open_changes: Vec::new(),
         notes: Vec::new(),
         problems,
     };
@@ -200,8 +205,9 @@ impl MigrateOutput {
         run.open_shards = open_shards;
         move_rows(&mut run)?;
         // The node does not start with this row, which goes once the realm has decided.
-        run.new
-            .write(NODE_STATE_KEYSPACE, MIGRATION_ROW, b"rights")?;
+        let open = serde_json::to_vec(&run.open_changes).map_err(std::io::Error::from)?;
+        run.new.write(NODE_STATE_KEYSPACE, MIGRATION_ROW, &open)?;
+        self.open_changes = std::mem::take(&mut run.open_changes);
         self.problems.append(&mut run.problems);
         let unreadable = run.counts.iter().filter_map(RowCount::problem);
         self.problems.extend(unreadable);
