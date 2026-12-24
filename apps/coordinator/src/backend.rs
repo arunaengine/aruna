@@ -23,6 +23,7 @@ use task_model::EnvironmentValue;
 
 use crate::composed::{StepMatch, settings_for};
 use crate::protocol::RpcClient;
+use crate::run_store::CoordinatorRunStore;
 use crate::runner::match_fetched;
 use crate::storage::{self, served};
 
@@ -33,8 +34,9 @@ pub const HOME_FOLDER: &str = "/uwe/home";
 /// The scheme of the addresses that inputs only the coordinator held are uploaded to.
 pub const STAGING_SCHEME: &str = "aruna-staging://";
 
-/// Downloaded task output files keyed by `(size, sha256)` for zero-upload delivery.
-pub type FetchedFiles = Arc<Mutex<HashMap<(u64, [u8; 32]), String>>>;
+/// The addresses of downloaded task outputs by `(size, sha256)` and the attempt that made them, as
+/// files of equal content can have different placement policies.
+pub type FetchedFiles = Arc<Mutex<HashMap<(u64, [u8; 32]), HashMap<String, String>>>>;
 
 pub struct CoordinatorBackend {
     rpc: RpcClient,
@@ -45,6 +47,7 @@ pub struct CoordinatorBackend {
     secrets: Vec<SecretPlaceholder>,
     /// Whether the node copies a file from another node for a task.
     gathers: bool,
+    store: Arc<CoordinatorRunStore>,
     fetched: FetchedFiles,
 }
 
@@ -64,6 +67,7 @@ impl CoordinatorBackend {
         steps: Vec<StepMatch>,
         secrets: Vec<SecretPlaceholder>,
         gathers: bool,
+        store: Arc<CoordinatorRunStore>,
     ) -> CoordinatorBackend {
         CoordinatorBackend {
             rpc,
@@ -72,6 +76,7 @@ impl CoordinatorBackend {
             steps,
             secrets,
             gathers,
+            store,
             fetched: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -81,12 +86,17 @@ impl CoordinatorBackend {
         Arc::clone(&self.fetched)
     }
 
-    fn note_fetched(&self, done: &storage::Downloaded, address: &str) {
-        let Some(immutable) = pinned_address(address, done.version.as_deref()) else {
+    /// The scratch folder that a file was read into, `<attempt>-<random>`, tells who made it.
+    fn note_fetched(&self, done: &storage::Downloaded, address: &str, local: &Path) {
+        let folder = (local.strip_prefix(&self.scratch).ok())
+            .and_then(|path| path.iter().next()?.to_str()?.rsplit_once('-'));
+        let pinned = pinned_address(address, done.version.as_deref());
+        let (Some((maker, _)), Some(immutable)) = (folder, pinned) else {
             return;
         };
         let mut guard = self.fetched.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.insert((done.size, done.sha256), immutable);
+        let made = guard.entry((done.size, done.sha256)).or_default();
+        made.insert(maker.to_owned(), immutable);
     }
 
     async fn run_attempt(
@@ -242,10 +252,12 @@ impl CoordinatorBackend {
             let path = format!("{CONTROL_FOLDER}/{}", wrapper::STDIN);
             files.push((path, stdin.clone(), false));
         }
+        let task = parse_name(&self.run, job.name).task;
         for (index, (path, source, executable)) in files.into_iter().enumerate() {
             let size = std::fs::metadata(&source)?.len();
             // The nodes still have what an earlier task of the run made, with its policies.
-            let known = match_fetched(&source, &self.fetched)
+            let maker = task.and_then(|_| self.store.maker(&self.run, task, Path::new(&path)));
+            let known = match_fetched(&source, maker, &self.fetched)
                 .filter(|address| self.gathers || !storage::names_node(address));
             let address = match known {
                 Some(address) => address,
@@ -369,7 +381,7 @@ impl CoordinatorBackend {
             .map_err(|error| {
                 engine_error(format!("cannot read output {}: {error}", output.path))
             })?;
-        self.note_fetched(&done, &output.address);
+        self.note_fetched(&done, &output.address, &local);
         Ok(())
     }
 
@@ -398,7 +410,7 @@ impl CoordinatorBackend {
                 .map_err(|error| {
                     engine_error(format!("cannot read output {}: {error}", entry.path))
                 })?;
-            self.note_fetched(&done, &entry.address);
+            self.note_fetched(&done, &entry.address, &child);
         }
         Ok(())
     }
@@ -428,7 +440,7 @@ impl CoordinatorBackend {
                     let done = storage::download_hashed(&self.rpc, &child, &path)
                         .await
                         .map_err(|error| engine_error(error.to_string()))?;
-                    self.note_fetched(&done, &child);
+                    self.note_fetched(&done, &child, &path);
                 }
             }
         }

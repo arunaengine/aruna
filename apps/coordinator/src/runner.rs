@@ -104,6 +104,7 @@ async fn prepare_and_run(
         steps,
         placeholders.clone(),
         payload.gathers_files,
+        store.clone(),
     );
     let fetched = backend.fetched_files();
     let mut settings = workspace.settings(payload.language, &SecretValues::default())?;
@@ -675,9 +676,10 @@ async fn deliver_outputs(
         if rpc.cancel_token().is_cancelled() {
             return Ok(());
         }
+        let maker = store.maker(run_id, None, &item.local);
         let source_ref = match item.remote_hint {
             Some(remote) => remote,
-            None => match match_fetched(&item.local, fetched) {
+            None => match match_fetched(&item.local, maker, fetched) {
                 Some(remote) => remote,
                 None => {
                     let staging = format!("{STAGING_SCHEME}deliveries/{index}");
@@ -1123,11 +1125,26 @@ fn walk_output(
     Ok(())
 }
 
-/// Matches a local output file by `(size, sha256)` against downloaded task outputs.
-pub(crate) fn match_fetched(local: &Path, fetched: &FetchedFiles) -> Option<String> {
+/// The address of the downloaded task output that a local file is: the one of its maker. A file
+/// that no task made counts as a copy of the only output with its content, if there is one.
+pub(crate) fn match_fetched(
+    local: &Path,
+    maker: Option<String>,
+    fetched: &FetchedFiles,
+) -> Option<String> {
     let key = file_digest(local).ok()?;
     let guard = fetched.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.get(&key).cloned()
+    let made = guard.get(&key)?;
+    let known = match maker {
+        Some(maker) => made.get(&maker),
+        None if made.len() == 1 && key.0 > 0 => made.values().next(),
+        None => None,
+    };
+    // An empty file holds nothing that a policy could protect.
+    if known.is_none() && key.0 > 0 {
+        tracing::warn!(file = %local.display(), "a file with the content of task outputs gets none of their placement policies");
+    }
+    known.cloned()
 }
 
 fn file_digest(path: &Path) -> std::io::Result<(u64, [u8; 32])> {

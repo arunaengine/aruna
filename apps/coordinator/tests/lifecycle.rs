@@ -13,7 +13,7 @@ use aruna_workflow_contract::{
 use serde_json::{Map, Value, json};
 
 use crate::host::{FakeHost, MockNode, TaskMode, drive_run};
-use crate::workflows::{COMPOSED, REVERSE_TOOL, SHOUT_TOOL, SNAKEMAKE, source};
+use crate::workflows::{COMPOSED, EQUAL_FILES, REVERSE_TOOL, SHOUT_TOOL, SNAKEMAKE, source};
 
 pub fn snakemake_start() -> RunStartPayload {
     RunStartPayload {
@@ -207,7 +207,59 @@ async fn applies_step_settings() {
     assert_eq!(staged, ["/tmp/in/text.txt"]);
 }
 
-// A tool that ends with another code its task accepts keeps that code, which its outputs may read.
+// Files of equal content can have different placement policies. So a task and a result get each
+// file from the task that made it, whichever of the files came last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn separates_equal_files() {
+    for content in ["", "done\n"] {
+        equal_files_run(content).await;
+    }
+    // A result of Snakemake goes through the folder of the workflow first.
+    let mut node = MockNode::new(TaskMode::Succeed);
+    node.content = Some("done\n");
+    let node = finished_run("run-folder", snakemake_start(), node).await;
+    let from = (node.delivered.iter()).map(|(from, _)| from.as_str());
+    let from: Vec<_> = from.collect();
+    assert!(
+        matches!(from[..], [from] if from.contains("-collect-")),
+        "{from:?}"
+    );
+}
+
+async fn equal_files_run(content: &'static str) {
+    let mut start = snakemake_start();
+    start.source = source(&[("main.nf", EQUAL_FILES)]);
+    start.entrypoint = "main.nf".into();
+    start.language = Some(WorkflowLanguage::Nextflow);
+    let mut node = MockNode::new(TaskMode::Succeed);
+    node.content = Some(content);
+    let node = finished_run("run-equal", start, node).await;
+    let read = (node.tasks.iter())
+        .find(|task| task.step_id == "READ")
+        .expect("READ");
+    let staged = (read.staged_files.iter())
+        .filter_map(|file| Some((file.path.as_str(), file.address.as_deref()?)));
+    let staged: BTreeMap<&str, &str> = staged.collect();
+    let sent = (node.delivered.iter()).map(|(from, to)| (to.as_str(), from.as_str()));
+    let sent: BTreeMap<&str, &str> = sent.collect();
+    let made = |maker: &str| format!("aruna://object/run-equal-{maker}-1-");
+    for (files, path, from) in [
+        (&staged, "early.txt", made("EARLY-1")),
+        (&staged, "late.txt", made("LATE-2")),
+        (&staged, "dir/in.txt", made("EARLY-1")),
+        // No task made this one, and its content does not tell which policies it needs.
+        (&staged, "merged.txt", "aruna-staging://".into()),
+        (&sent, "early/done.txt", made("EARLY-1")),
+        (&sent, "early/dir/in.txt", made("EARLY-1")),
+        (&sent, "late/done.txt", made("LATE-2")),
+    ] {
+        let known = files
+            .get(path)
+            .is_some_and(|address| address.starts_with(&from));
+        assert!(known, "{path} is not from {from}: {files:?}");
+    }
+}
+
 // A file that lies on another node keeps its placement policies only when the node copies it, so
 // it goes by its address, unless the node is too old for that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -228,6 +280,7 @@ async fn stages_away_files() {
     }
 }
 
+// A tool that ends with another code its task accepts keeps that code, which its outputs may read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keeps_accepted_code() {
     let tool = r#"cwlVersion: v1.2
