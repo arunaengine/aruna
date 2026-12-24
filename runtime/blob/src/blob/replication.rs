@@ -37,6 +37,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::{LazyLock, Mutex as StdMutex};
+use tokio::io::AsyncBufReadExt;
 use tracing::{debug, warn};
 use ulid::Ulid;
 
@@ -329,6 +330,10 @@ impl BlobHandler {
             _ = completion_tx.send(result);
         });
 
+        // The holder hashes the whole object before its first byte. An answer that starts earlier
+        // is cut as idle meanwhile; a failed read ends the stream below.
+        let mut reader = tokio::io::BufReader::new(reader);
+        _ = reader.fill_buf().await;
         let blob = BackendStream::new(tokio_util::io::ReaderStream::new(reader)).on_success_async(
             move || async move {
                 completion_rx

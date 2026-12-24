@@ -616,3 +616,28 @@ async fn waits_for_hashing() {
     };
     assert_eq!(super::read_back(&handler, location).await, data);
 }
+
+#[tokio::test]
+async fn answer_awaits_bytes() {
+    // The holder hashes the whole file before its first byte, and an S3 answer that has already
+    // started ends as idle meanwhile.
+    let context = setup_two_backends().await;
+    let handler = context.blob_handle.handler.clone();
+    let data = b"read from its holder".repeat(1000);
+    let source = plain(&handler, &data).await;
+    let (size, hash) = (source.blob_size, *blake3::hash(&data).as_bytes());
+    let (reading, inbound) = loopback(&handler).await;
+
+    let mut read = Box::pin(handler.receive_read(reading, size, hash, None));
+    let started = futures::poll!(&mut read).is_ready();
+    assert!(!started, "the answer started before the holder sent a byte");
+    let serving = handler.serve_read(inbound, (source, hash, None));
+    let (read, served) = tokio::join!(read, serving);
+
+    assert!(matches!(served, BlobEvent::ReadServed { .. }), "{served:?}");
+    let BlobEvent::ReadFinished { blob, .. } = read else {
+        panic!("read failed: {read:?}")
+    };
+    let chunks: Vec<_> = blob.0.try_collect().await.unwrap();
+    assert_eq!(chunks.concat(), data);
+}
