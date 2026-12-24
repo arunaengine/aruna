@@ -765,3 +765,28 @@ async fn early_holder_waits() {
     service.shutdown().await;
     assert!(present, "the document of the new holder is missing");
 }
+
+// Only the documents of a mere member wait. A peer that it adds counts at once, since what the
+// holders publish afterwards builds on it.
+#[tokio::test]
+async fn member_change_passes() {
+    let topic = packed_topic(SHARDS[0]);
+    let nodes = [91, 92].map(node);
+    let early = packed_node(91, &nodes[1..]).await.0;
+    let service = packed_node(92, &nodes[..1]).await.0;
+    let peers = vec![nodes[0]];
+    service.ensure_sync_topics(&[topic], peers).unwrap();
+    exchange(&service, &early, &[topic], || false);
+    install_set(&service, topic, (&nodes, &nodes[1..])).await;
+    early.allow_topic_peers(&[topic], vec![node(93)]).unwrap();
+    exchange(&early, &service, &[topic], || false);
+    let clock = service.node().storage().actor_clock(&topic).unwrap();
+    let actor = ::irokle::actor_id_for(topic, early.node().peer_id());
+    assert_eq!(clock.get(&actor), 1);
+
+    service.reconcile_document_topics([topic]).await.unwrap();
+    let caught_up = cursor_advanced(&service, topic).await;
+    early.shutdown().await;
+    service.shutdown().await;
+    assert!(caught_up, "a change of members holds the cursor back");
+}

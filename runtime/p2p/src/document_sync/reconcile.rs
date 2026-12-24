@@ -355,8 +355,8 @@ impl DocumentSyncService {
     }
 
     /// The holder set of a shard topic with the topic's members. A member that the set does not name
-    /// may have learned first that it holds the shard, so what it publishes waits for the next set
-    /// instead of being refused for good.
+    /// may have learned first that it holds the shard, so its documents wait for the next set instead
+    /// of being refused for good.
     fn holder_view(
         &self,
         topic_id: ::irokle::TopicId,
@@ -415,12 +415,6 @@ impl DocumentSyncService {
                     NetError::Bootstrap("document sync actor sequence overflow".into())
                 })?;
             if actor_seq > topic_clock.get(&actor_id) {
-                continue;
-            }
-            if holders.as_ref().is_some_and(|(policy, members)| {
-                members.contains(&actor_id) && !policy.allows(&actor_id, actor_seq)
-            }) {
-                held_back = true;
                 continue;
             }
             let op_id = storage
@@ -492,6 +486,15 @@ impl DocumentSyncService {
                 ));
             }
             let envelope = match &op.signed.body.payload {
+                // Only documents wait: what the holders publish may build on a change of members.
+                TopicPayload::Event(_)
+                    if holders.as_ref().is_some_and(|(policy, members)| {
+                        members.contains(&actor_id) && !policy.allows(&actor_id, actor_seq)
+                    }) =>
+                {
+                    held_back = true;
+                    continue;
+                }
                 TopicPayload::Event(envelope) => Some((envelope, DocumentBatch::read(envelope))),
                 TopicPayload::Genesis(_) | TopicPayload::Control(_) => None,
             };
