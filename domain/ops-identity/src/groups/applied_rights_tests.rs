@@ -6,14 +6,17 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
+use aruna_core::admin_documents::{
+    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+};
 use aruna_core::document::{
     BatchEvent, DocumentEvent, DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget,
 };
 use aruna_core::document_apply::batch::{ApplyBatchOperation, BatchOutcome};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
-use aruna_core::storage_entries::reducer_state_key;
+use aruna_core::storage_entries::{reducer_state_entry, reducer_state_key};
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission, Role};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::{
@@ -23,8 +26,9 @@ use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::{read_value, run_between, task_context, write_entries, write_value};
+use aruna_runner::testing::{read_value, run_between, task_context, write_entries};
 use aruna_storage::storage::memory::MemoryStorage;
+use byteview::ByteView;
 use ulid::Ulid;
 
 use crate::document_repository::GetConfigOperation;
@@ -38,15 +42,16 @@ use crate::groups::update_group::{GroupChange, UpdateGroupConfig, UpdateGroupOpe
 use crate::realm::add_role::{RealmRoleConfig, RealmRoleOperation};
 use crate::realm::assign_role::{AssignRolesInput, AssignRolesOperation};
 use crate::realm::claim_admin::{ClaimInitialInput, ClaimInitialOperation};
+use crate::realm::ensure_config::overlay_reducer_state;
 use crate::realm::set_admin::{SetAdminConfig, SetAdminOperation};
-use crate::sync::outbox::record::new_identified_record;
+use crate::sync::outbox::record::{new_identified_record, outbox_write_entry};
 
 /// The keys of the two nodes; the fixtures of a realm use the first one.
 fn secret(seed: u8) -> iroh::SecretKey {
     iroh::SecretKey::from_bytes(&[seed; 32])
 }
 
-async fn copy_of(context: &DriverContext) -> Arc<DriverContext> {
+pub(super) async fn copy_of(context: &DriverContext) -> Arc<DriverContext> {
     let storage = MemoryStorage::open();
     let rows = MemoryStorage::rows(&context.storage_handle);
     let rows = rows
@@ -57,18 +62,14 @@ async fn copy_of(context: &DriverContext) -> Arc<DriverContext> {
 }
 
 /// A realm with two management nodes and a group of its first user.
-async fn two_nodes() -> (Arc<DriverContext>, Actor, Actor, GroupId, Ulid) {
+pub(super) async fn two_nodes() -> (Arc<DriverContext>, Actor, Actor, GroupId, Ulid) {
     let base = task_context(MemoryStorage::open());
     let (first, group, document) = crate::tests::groups::setup_group(&base).await;
     let realm_id = first.realm_id;
-    let config = drive(GetConfigOperation::new(realm_id), &base).await;
-    let mut config: RealmConfigDocument = config.unwrap();
-    config.ensure_node(secret(2).public(), RealmNodeKind::Management);
-    let bytes = config.to_bytes(&first).unwrap();
-    let key = realm_id.as_bytes().to_vec();
-    write_value(&base.storage_handle, REALM_CONFIG_KEYSPACE, key, bytes).await;
+    let node_id = secret(2).public();
+    change_node(&base, &first, node_id, Some(RealmNodeKind::Management)).await;
     let second = Actor {
-        node_id: secret(2).public(),
+        node_id,
         user_id: UserId::local(Ulid::generate(), realm_id),
         realm_id,
     };
@@ -108,7 +109,7 @@ async fn realm_admins(context: &DriverContext, realm_id: RealmId) -> BTreeSet<Us
     assigned(context, target, decode, "realm_admin").await
 }
 
-fn remove(actor: &Actor, group_id: GroupId, user_id: UserId) -> RemoveFromOperation {
+pub(super) fn remove(actor: &Actor, group_id: GroupId, user_id: UserId) -> RemoveFromOperation {
     RemoveFromOperation::new(RemoveFromInput {
         actor: actor.clone(),
         group_id,
@@ -117,7 +118,7 @@ fn remove(actor: &Actor, group_id: GroupId, user_id: UserId) -> RemoveFromOperat
     })
 }
 
-fn set_admin(actor: &Actor, user_id: UserId, admin: bool) -> SetAdminOperation {
+pub(super) fn set_admin(actor: &Actor, user_id: UserId, admin: bool) -> SetAdminOperation {
     SetAdminOperation::new(SetAdminConfig {
         actor: actor.clone(),
         auth_context: AuthContext::from(actor),
@@ -127,7 +128,7 @@ fn set_admin(actor: &Actor, user_id: UserId, admin: bool) -> SetAdminOperation {
 }
 
 /// The changes `context` queued for other nodes since it was copied from `base`.
-fn sent(base: &DriverContext, context: &DriverContext) -> Vec<DocumentOutboxRecord> {
+pub(super) fn sent(base: &DriverContext, context: &DriverContext) -> Vec<DocumentOutboxRecord> {
     let known = MemoryStorage::rows(&base.storage_handle);
     let rows = MemoryStorage::rows(&context.storage_handle).into_iter();
     let rows = rows.filter(|((space, _), _)| *space == SYNC_OUTBOX_KEYSPACE);
@@ -137,7 +138,11 @@ fn sent(base: &DriverContext, context: &DriverContext) -> Vec<DocumentOutboxReco
 }
 
 /// The batch in which another node receives `records` of the node with the key `seed`.
-fn batch(realm_id: RealmId, records: &[DocumentOutboxRecord], seed: u8) -> ApplyBatchOperation {
+pub(super) fn batch(
+    realm_id: RealmId,
+    records: &[DocumentOutboxRecord],
+    seed: u8,
+) -> ApplyBatchOperation {
     let key = secret(seed);
     let peer = irokle::PeerId::from_bytes(*key.public().as_bytes());
     let topic_of =
@@ -166,7 +171,7 @@ fn batch(realm_id: RealmId, records: &[DocumentOutboxRecord], seed: u8) -> Apply
     ApplyBatchOperation::new(topic, realm_id, events.collect(), Vec::new())
 }
 
-async fn receive(context: &DriverContext, batch: ApplyBatchOperation) -> BatchOutcome {
+pub(super) async fn receive(context: &DriverContext, batch: ApplyBatchOperation) -> BatchOutcome {
     drive(batch, context).await.unwrap()
 }
 
@@ -318,25 +323,72 @@ async fn two_administrators() -> (Arc<DriverContext>, Actor, Actor, GroupId, Uli
     (base, first, second, group_id, role_id)
 }
 
-/// Takes the node of `actor` out of the realm config, as an applied config event does.
-async fn drop_node(context: &DriverContext, actor: &Actor) {
-    let config = drive(GetConfigOperation::new(actor.realm_id), context).await;
+/// Adds a node to the realm or takes it out, as a change of `actor` that other nodes hear of.
+pub(super) async fn change_node(
+    context: &DriverContext,
+    actor: &Actor,
+    node_id: NodeId,
+    kind: Option<RealmNodeKind>,
+) {
+    let realm_id = actor.realm_id;
+    let target = AdminDocumentTarget::RealmConfig { realm_id };
+    let mut state = state_of(context, &target).await;
+    let op = match kind {
+        Some(kind) => AdminDocumentOperation::ConfigNodeEnsured { node_id, kind },
+        None => AdminDocumentOperation::ConfigNodeRemoved {
+            node_id,
+            cutoffs: Vec::new(),
+        },
+    };
+    let event = state.apply_operation(actor, op, Ulid::generate()).unwrap();
+    let config = drive(GetConfigOperation::new(realm_id), context).await;
     let mut config: RealmConfigDocument = config.unwrap();
-    let node_id = actor.node_id.to_string();
-    config.nodes.retain(|node| node.node_id != node_id);
-    let bytes = config.to_bytes(actor).unwrap();
-    let key = actor.realm_id.as_bytes().to_vec();
-    write_value(&context.storage_handle, REALM_CONFIG_KEYSPACE, key, bytes).await;
+    overlay_reducer_state(&mut config, &state, 1);
+    let rows = vec![
+        (
+            REALM_CONFIG_KEYSPACE,
+            ByteView::from(*realm_id.as_bytes()),
+            config.to_bytes(actor).unwrap().into(),
+        ),
+        reducer_state_entry(&state).unwrap(),
+        outbox_write_entry(&config_record(actor, event)).unwrap(),
+    ];
+    write_entries(&context.storage_handle, rows).await;
 }
 
-async fn state_of(context: &DriverContext, target: &AdminDocumentTarget) -> AdminDocumentState {
+fn config_record(actor: &Actor, event: AdminDocumentEvent) -> DocumentOutboxRecord {
+    let realm_id = actor.realm_id;
+    new_identified_record(
+        event.event_id,
+        actor.node_id,
+        DocumentTarget::RealmConfig { realm_id },
+        Vec::new(),
+        DocumentOutboxEvent::admin(event),
+        PlacementRef::NIL,
+        false,
+    )
+}
+
+/// Takes the second node out of the realm, as a change of the first one.
+async fn drop_node(context: &DriverContext, second: &Actor) {
+    let first = Actor {
+        node_id: secret(1).public(),
+        ..second.clone()
+    };
+    change_node(context, &first, second.node_id, None).await;
+}
+
+pub(super) async fn state_of(
+    context: &DriverContext,
+    target: &AdminDocumentTarget,
+) -> AdminDocumentState {
     let key = reducer_state_key(target).to_vec();
     let stored = read_value(&context.storage_handle, DOCUMENT_STATE_KEYSPACE, key).await;
     decode_reducer_state(&stored.unwrap()).unwrap()
 }
 
 /// Whether the changes of `records` count on this node.
-async fn counted(context: &DriverContext, records: &[DocumentOutboxRecord]) -> bool {
+pub(super) async fn counted(context: &DriverContext, records: &[DocumentOutboxRecord]) -> bool {
     let mut counted = true;
     for record in records {
         let DocumentOutboxEvent::AdminOperation { event, .. } = &record.event else {
@@ -369,15 +421,7 @@ async fn config_changes(
     };
     let record = |op| {
         let event = state.apply_operation(actor, op, Ulid::generate()).unwrap();
-        new_identified_record(
-            event.event_id,
-            actor.node_id,
-            DocumentTarget::RealmConfig { realm_id },
-            Vec::new(),
-            DocumentOutboxEvent::admin(event),
-            PlacementRef::NIL,
-            false,
-        )
+        config_record(actor, event)
     };
     ops.into_iter().map(record).collect()
 }
@@ -398,31 +442,58 @@ async fn node_changes(
     ]
 }
 
-// The node that made a change leaves the realm while another one applies the change. It counts only
-// when it was installed before; the check that came first is not enough.
+// The node that made a change leaves the realm while another one applies the change. The change
+// names a config without the removal, so it counts, whatever comes first.
 #[tokio::test]
-async fn dropped_node_refused() {
+async fn left_node_counts() {
     let (base, first, second, ..) = two_administrators().await;
     for (name, records) in node_changes(&base, &second).await {
         for at in 0.. {
             let context = copy_of(&base).await;
-            let mut before = false;
-            let leave = async {
-                before = counted(&context, &records).await;
-                drop_node(&context, &second).await;
-            };
+            let leave = drop_node(&context, &second);
             let apply = drive(batch(first.realm_id, &records, 2), &context);
             let ran = run_between(&context.storage_handle, at, apply, leave).await;
             let Some(applied) = ran else {
                 assert!(at > 2, "the batch checks and installs");
                 break;
             };
-            let refused = applied.unwrap().rejections.len();
-            let after = counted(&context, &records).await;
-            assert_eq!(after, before, "{name} dropped at call {at}");
-            assert_eq!(refused, if before { 0 } else { records.len() });
+            assert!(applied.unwrap().rejections.is_empty());
+            assert!(counted(&context, &records).await, "{name} at call {at}");
         }
     }
+}
+
+// A change of a node that already knew of its removal counts nowhere, not even where the removal
+// has not arrived: there it waits first.
+#[tokio::test]
+async fn known_removal_refused() {
+    let (base, first, second, group_id, role_id) = two_nodes().await;
+    let add = |actor: &Actor| {
+        AddUserOperation::new(AddUserInput {
+            actor: actor.clone(),
+            group_id,
+            user_id: UserId::local(Ulid::generate(), first.realm_id),
+            role_ids: [role_id].into(),
+        })
+    };
+    let owner = Actor {
+        node_id: second.node_id,
+        ..first.clone()
+    };
+    let remote = copy_of(&base).await;
+    drop_node(&remote, &second).await;
+    let removal = sent(&base, &remote);
+    let before = copy_of(&remote).await;
+    drive(add(&owner), &remote).await.unwrap();
+    let records = sent(&before, &remote);
+
+    let here = copy_of(&base).await;
+    let early = receive(&here, batch(first.realm_id, &records, 2)).await;
+    assert!(early.rejections.is_empty() && !early.took_in, "it waits");
+    receive(&here, batch(first.realm_id, &removal, 1)).await;
+    let applied = receive(&here, batch(first.realm_id, &records, 2)).await;
+    assert_eq!(applied.rejections.len(), records.len());
+    assert!(!counted(&here, &records).await);
 }
 
 // A pass that lost its last commit reads its events again after their node left the realm. What
@@ -442,16 +513,16 @@ async fn installed_change_stays() {
     }
 }
 
-type Running<'a> = Pin<Box<dyn Future<Output = bool> + 'a>>;
-type LocalChange = (
+pub(super) type Running<'a> = Pin<Box<dyn Future<Output = bool> + 'a>>;
+pub(super) type LocalChange = (
     &'static str,
     for<'a> fn(&'a DriverContext, &'a Case) -> Running<'a>,
 );
 
 /// Who changes what in [`LOCAL_CHANGES`].
-struct Case {
-    actor: Actor,
-    group_id: GroupId,
+pub(super) struct Case {
+    pub(super) actor: Actor,
+    pub(super) group_id: GroupId,
     /// The administrator role of the group.
     admin: Ulid,
     /// The administrator role of the realm.
@@ -483,7 +554,7 @@ impl Case {
     }
 }
 
-const GROUP_CHANGES: [LocalChange; 7] = [
+pub(super) const GROUP_CHANGES: [LocalChange; 7] = [
     ("grant", |context, case| {
         let add = AddUserOperation::new(AddUserInput {
             actor: case.actor.clone(),
@@ -554,7 +625,7 @@ const GROUP_CHANGES: [LocalChange; 7] = [
     }),
 ];
 
-const REALM_CHANGES: [LocalChange; 3] = [
+pub(super) const REALM_CHANGES: [LocalChange; 3] = [
     ("realm administrator", |context, case| {
         let grant = set_admin(&case.actor, case.member, true);
         Box::pin(async { drive(grant, context).await.is_ok() })
@@ -580,7 +651,7 @@ const REALM_CHANGES: [LocalChange; 3] = [
 ];
 
 /// Two administrators of a realm and its group, a member of the group and their open request.
-async fn local_case() -> (Arc<DriverContext>, Actor, Case) {
+pub(super) async fn local_case() -> (Arc<DriverContext>, Actor, Case) {
     let (base, first, second, group_id, admin) = two_administrators().await;
     let realm_id = first.realm_id;
     let document = RealmAuthorizationDocument::default_realm_doc(realm_id);

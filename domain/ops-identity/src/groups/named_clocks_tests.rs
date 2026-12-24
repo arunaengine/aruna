@@ -1,0 +1,223 @@
+//! Tests that every operation names what its author knew, so that its changes count on nodes that
+//! heard of other changes meanwhile.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use std::collections::BTreeMap;
+
+use aruna_core::admin_documents::{AdminDocumentClock, AdminDocumentTarget, KnownClocks};
+use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
+use aruna_core::structs::identity::auth::{Actor, AuthContext};
+use aruna_core::user::id::UserId;
+use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::task_context;
+use aruna_storage::storage::memory::MemoryStorage;
+use ulid::Ulid;
+
+use super::applied_rights_tests::{
+    Case, GROUP_CHANGES, LocalChange, REALM_CHANGES, batch, change_node, copy_of, counted,
+    local_case, receive, remove, sent, set_admin, state_of, two_nodes,
+};
+use crate::groups::create_group::{CreateGroupConfig, CreateGroupOperation};
+use crate::realm::claim_admin::{ClaimInitialInput, ClaimInitialOperation};
+use crate::users::account_status::{AccountStatusConfig, AccountStatusOperation};
+use crate::users::oidc_user::{ResolveOidcInput, ResolveOidcOperation};
+use crate::users::service_account::create::{CreateServiceConfig, CreateServiceOperation};
+use crate::users::update_user::{UpdateUserInput, UpdateUserOperation};
+
+const OTHER_CHANGES: [LocalChange; 5] = [
+    ("new group", |context, case| {
+        let create = CreateGroupOperation::new(CreateGroupConfig {
+            actor: case.actor.clone(),
+            display_name: "another group".to_string(),
+            owner_cap: None,
+        });
+        Box::pin(async { drive(create, context).await.is_ok() })
+    }),
+    ("login", |context, case| {
+        let user_id = UserId::local(Ulid::generate(), case.actor.realm_id);
+        let resolve = ResolveOidcOperation::new(ResolveOidcInput {
+            actor: Actor {
+                user_id,
+                ..case.actor.clone()
+            },
+            issuer: "https://issuer.example".to_string(),
+            subject_id: "new".to_string(),
+            name: "Anna".to_string(),
+            user_id,
+            email_hash: Some("hash".to_string()),
+            email: Some("anna@example.org".to_string()),
+            create_new: true,
+        });
+        Box::pin(async { drive(resolve, context).await.is_ok() })
+    }),
+    ("service account", |context, case| {
+        let create = service_account(&case.actor, case, "another");
+        Box::pin(async { drive(create, context).await.is_ok() })
+    }),
+    ("account status", |context, case| {
+        let status = AccountStatusOperation::new(AccountStatusConfig {
+            actor: case.actor.clone(),
+            auth_context: AuthContext::from(&case.actor),
+            target: account(case),
+            active: true,
+            now: 1,
+        });
+        Box::pin(async { drive(status, context).await.is_ok() })
+    }),
+    ("account name", |context, case| {
+        let update = UpdateUserOperation::new(UpdateUserInput {
+            actor: case.actor.clone(),
+            auth_context: AuthContext::from(&case.actor),
+            self_realm_id: case.actor.realm_id,
+            user_id: account(case).to_string(),
+            name: Some("renamed".to_string()),
+            set_attributes: Default::default(),
+            remove_attributes: Vec::new(),
+            system: false,
+            alias: None,
+            subject: None,
+        });
+        Box::pin(async { drive(update, context).await.is_ok() })
+    }),
+];
+
+/// The service account of the group of `case`, which exists from the start.
+fn account(case: &Case) -> UserId {
+    UserId::local(Ulid::from_parts(6, 6), case.actor.realm_id)
+}
+
+fn service_account(actor: &Actor, case: &Case, name: &str) -> CreateServiceOperation {
+    let first = name == "first";
+    let new = UserId::local(Ulid::generate(), actor.realm_id);
+    CreateServiceOperation::new(CreateServiceConfig {
+        actor: actor.clone(),
+        auth_context: AuthContext::from(actor),
+        group_id: case.group_id,
+        name: name.to_string(),
+        user_id: if first { account(case) } else { new },
+        install: None,
+    })
+}
+
+/// The changes of rights, groups and users among `records`, by the topic they go to.
+fn by_topic(records: Vec<DocumentOutboxRecord>, case: &Case) -> Vec<Vec<DocumentOutboxRecord>> {
+    let mut topics: BTreeMap<irokle::TopicId, Vec<DocumentOutboxRecord>> = BTreeMap::new();
+    for record in records {
+        let topic = (record.target).sync_topic_id(case.actor.realm_id, &record.placement);
+        topics.entry(topic).or_default().push(record);
+    }
+    topics.into_values().collect()
+}
+
+fn named(record: &DocumentOutboxRecord) -> (&AdminDocumentTarget, Option<&KnownClocks>) {
+    let DocumentOutboxEvent::AdminOperation { event, .. } = &record.event else {
+        panic!("these operations queue admin events");
+    };
+    (&event.target, event.known_clocks.as_ref())
+}
+
+/// What a change made on `context` has to name: node changes, realm roles and the group of `case`.
+async fn known(context: &DriverContext, case: &Case) -> [AdminDocumentClock; 3] {
+    let (realm_id, group_id) = (case.actor.realm_id, case.group_id);
+    let config = state_of(context, &AdminDocumentTarget::RealmConfig { realm_id }).await;
+    let rights = state_of(context, &AdminDocumentTarget::Realm { realm_id }).await;
+    let group = state_of(context, &AdminDocumentTarget::Group { group_id }).await;
+    [config.node_clock(), rights.clock, group.clock]
+}
+
+// Another node has heard that the author lost every role and that its node left the realm. The
+// changes made before still count there, because each names the events its author knew.
+#[tokio::test]
+async fn changes_name_clocks() {
+    let (base, first, case) = local_case().await;
+    let first_account = service_account(&first, &case, "first");
+    drive(first_account, &base).await.unwrap();
+    let [nodes, rights, group] = known(&base, &case).await;
+    assert!(
+        ![&nodes, &rights, &group]
+            .iter()
+            .any(|clock| clock.origins.is_empty())
+    );
+
+    let elsewhere = copy_of(&base).await;
+    let removal = remove(&first, case.group_id, case.actor.user_id);
+    drive(removal, &elsewhere).await.unwrap();
+    let removal = set_admin(&first, case.actor.user_id, false);
+    drive(removal, &elsewhere).await.unwrap();
+    change_node(&elsewhere, &first, case.actor.node_id, None).await;
+
+    let changes = GROUP_CHANGES
+        .iter()
+        .chain(&REALM_CHANGES)
+        .chain(&OTHER_CHANGES);
+    for (name, change) in changes {
+        let context = copy_of(&base).await;
+        assert!(change(&context, &case).await, "{name}");
+        let records = sent(&base, &context);
+        assert!(!records.is_empty(), "{name}");
+        for record in &records {
+            let expected = match named(record).0 {
+                AdminDocumentTarget::Realm { .. } => KnownClocks {
+                    nodes: nodes.clone(),
+                    ..KnownClocks::default()
+                },
+                AdminDocumentTarget::User { user_id } => KnownClocks {
+                    nodes: nodes.clone(),
+                    rights: rights.clone(),
+                    group: (*user_id == account(&case) || *name == "service account")
+                        .then(|| (case.group_id, group.clone())),
+                },
+                _ => KnownClocks {
+                    nodes: nodes.clone(),
+                    rights: rights.clone(),
+                    group: None,
+                },
+            };
+            assert_eq!(named(record).1, Some(&expected), "{name}");
+        }
+        let other = copy_of(&elsewhere).await;
+        for records in by_topic(records, &case) {
+            let applied = receive(&other, batch(first.realm_id, &records, 2)).await;
+            let refused: Vec<_> = applied.rejections.iter().map(|one| &one.reason).collect();
+            assert!(refused.is_empty(), "{name}: {refused:?}");
+            assert!(counted(&other, &records).await, "{name}");
+        }
+    }
+}
+
+// The first events of a realm name each other too, so a node that gets them in another order waits
+// for the one that made the founding node a member. So does the first administrator's claim.
+#[tokio::test]
+async fn founding_names_clocks() {
+    let empty = task_context(MemoryStorage::open());
+    let (base, first, ..) = two_nodes().await;
+    let one = AdminDocumentClock::default().with_observed(first.node_id, 1);
+    let mut groups = 0;
+    for record in sent(&empty, &base) {
+        match named(&record) {
+            (AdminDocumentTarget::RealmConfig { .. }, known) => assert_eq!(known, None),
+            (AdminDocumentTarget::Realm { .. }, known) => {
+                assert_eq!(known.unwrap().nodes, one);
+            }
+            (AdminDocumentTarget::Group { .. }, known) => {
+                groups += 1;
+                assert_eq!(known.unwrap().nodes, one);
+                assert_eq!(known.unwrap().rights, one);
+            }
+            other => panic!("a realm begins without {other:?}"),
+        }
+    }
+    assert!(groups > 0);
+
+    let context = copy_of(&base).await;
+    let actor = first.clone();
+    let claim = ClaimInitialOperation::new(ClaimInitialInput { actor });
+    drive(claim, &context).await.unwrap();
+    let realm_id = first.realm_id;
+    let config = state_of(&base, &AdminDocumentTarget::RealmConfig { realm_id }).await;
+    assert_ne!(config.node_clock(), one, "the second node joined since");
+    for record in sent(&base, &context) {
+        assert_eq!(named(&record).1.unwrap().nodes, config.node_clock());
+    }
+}
