@@ -396,6 +396,117 @@ impl World {
         later.observed.observes(&earlier.dot())
     }
 
+    /// The counted events among `known` whose change `picks`, and those of them no other replaced.
+    fn versions(
+        &self,
+        known: &BTreeSet<usize>,
+        picks: impl Fn(Change) -> bool,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let all: Vec<usize> = (known.iter().copied())
+            .filter(|index| {
+                self.sent[*index].counts && self.sent[*index].change.is_some_and(&picks)
+            })
+            .collect();
+        let live = (all.iter().copied())
+            .filter(|index| !all.iter().any(|other| self.sees(*other, *index)));
+        let live = live.collect();
+        (all, live)
+    }
+
+    fn assigned(&self, known: &BTreeSet<usize>, admin: bool, user: u8) -> bool {
+        let (grant, remove) = (Change::Grant(admin, user), Change::Remove(admin, user));
+        let (_, live) = self.versions(known, |change| change == grant || change == remove);
+        !live.is_empty() && (live.iter()).all(|index| self.sent[*index].change == Some(grant))
+    }
+
+    /// The administrators after the events `known`: who is assigned, or else the one whose removal
+    /// is the last.
+    fn administrators(&self, known: &BTreeSet<usize>) -> BTreeSet<u8> {
+        let users: BTreeSet<u8> = (0..USERS)
+            .filter(|user| self.assigned(known, true, *user))
+            .collect();
+        if !users.is_empty() {
+            return users;
+        }
+        let mut removals = Vec::new();
+        for user in 0..USERS {
+            let (grant, remove) = (Change::Grant(true, user), Change::Remove(true, user));
+            let (all, live) = self.versions(known, |change| change == grant || change == remove);
+            let grants = |index: &&usize| self.sent[**index].change == Some(grant);
+            for removal in all.iter().filter(|index| !grants(index)) {
+                let took = all.iter().filter(grants).any(|grant| {
+                    let between =
+                        |other: &usize| self.sees(*other, *grant) && self.sees(*removal, *other);
+                    self.sees(*removal, *grant) && !all.iter().any(between)
+                });
+                let beside = live.contains(removal) && live.iter().any(|index| grants(&index));
+                if took || beside {
+                    removals.push((user, *removal, took));
+                }
+            }
+        }
+        let last = (removals.iter())
+            .filter(|(_, removal, _)| {
+                !(removals.iter()).any(|(_, other, took)| *took && self.sees(*other, *removal))
+            })
+            .max_by_key(|(_, removal, _)| self.sent[*removal].event.event_id);
+        last.map(|(user, ..)| *user).into_iter().collect()
+    }
+
+    /// Whether `author` had the right to `change` after the events `known`.
+    fn may(&self, known: &BTreeSet<usize>, author: u8, change: Change) -> bool {
+        let group = matches!(self.target, DocumentTarget::GroupAuthorization { .. });
+        let administrators = self.administrators(known);
+        let role = |change| matches!(change, Change::CreateRole | Change::RemoveRole(false));
+        let (_, live) = self.versions(known, role);
+        let created =
+            |index: &usize| !group || self.sent[*index].change == Some(Change::CreateRole);
+        let manages =
+            !live.is_empty() && live.iter().all(created) && self.assigned(known, false, author);
+        match change {
+            Change::RemoveRole(true) => false,
+            Change::Remove(_, user) if user == author => true,
+            Change::Grant(true, user) if !group && administrators.is_empty() => user == author,
+            _ if !group && administrators.is_empty() => false,
+            Change::CreateRole | Change::RemoveRole(false) if group => {
+                administrators.contains(&author)
+            }
+            _ => administrators.contains(&author) || manages,
+        }
+    }
+
+    /// The users of the administrator role in the stored document of a node.
+    fn stored(&self, node: usize) -> BTreeSet<u8> {
+        let row = (self.target.storage_keyspace(), self.target.storage_key());
+        let bytes = &self.nodes[node].0[&row];
+        let roles = match &self.target {
+            DocumentTarget::GroupAuthorization { .. } => {
+                GroupAuthorizationDocument::from_bytes(bytes).unwrap().roles
+            }
+            _ => RealmAuthorizationDocument::from_bytes(bytes).unwrap().roles,
+        };
+        let role_id: RoleId = self.definition(true).role_id;
+        let role: &Role = &roles[&role_id];
+        (0..USERS)
+            .filter(|seed| role.assigned_users.contains(&user(*seed)))
+            .collect()
+    }
+
+    fn check(&self, node: usize) {
+        let expected = self.administrators(&self.nodes[node].1);
+        let made = self
+            .sent
+            .iter()
+            .map(|sent| (sent.author, sent.change, sent.counts));
+        let made: Vec<_> = made.collect();
+        assert_eq!(self.stored(node), expected, "node {node} after {made:?}");
+        let group = matches!(self.target, DocumentTarget::GroupAuthorization { .. });
+        assert!(
+            !group || !expected.is_empty(),
+            "a group keeps an administrator"
+        );
+    }
+
     fn play(mut self, turns: Vec<Turn>) {
         let mut claimed = [false; NODES];
         for turn in turns {
@@ -451,5 +562,23 @@ impl World {
             let counts = self.sent[index].counts;
             assert_eq!(accepted, counts, "{author} made {change:?}");
         }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    // Whatever order the nodes see the changes in, they count the same ones, keep an administrator
+    // and end with the same rows.
+    #[test]
+    fn group_nodes_agree(turns in turns(), skew in prop::collection::vec(0u64..200, NODES)) {
+        let group_id = Ulid::from_parts(5, 5);
+        World::new(DocumentTarget::GroupAuthorization { group_id }, skew).play(turns);
+    }
+
+    // The same for a realm, where the first administrators claim the role.
+    #[test]
+    fn realm_nodes_agree(turns in turns(), skew in prop::collection::vec(0u64..200, NODES)) {
+        World::new(DocumentTarget::RealmAuthorization { realm_id: realm() }, skew).play(turns);
     }
 }
