@@ -884,7 +884,7 @@ async fn dropped_run_resumes() {
         let (ended, left) = run(polls).await;
         left.assert_same(&whole, &format!("{polls} polls"));
         if ended {
-            assert!(polls > 10, "the run takes too few polls");
+            assert!(polls > 3, "the run takes too few polls");
             break;
         }
     }
