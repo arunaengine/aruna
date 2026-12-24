@@ -198,9 +198,9 @@ node serves this route, and every other node relays the call to one.
   `issuer_public_key` and a matching `issuer_proof` and returns a delegation signature; a
   `Management` secret requires `transport_public_key` and returns the realm private key encrypted
   to it, with the nonce and ephemeral public key needed to open it.
-- A `Management` secret counts only while its creator is active and has a role to make one. Otherwise
-  the call fails with code `onboarding_secret_withdrawn`, and a new secret is needed. The request
-  policies are checked when the secret is created.
+- A `Management` or `Server` secret counts only while its creator is active and has a role to make
+  one. Otherwise the call fails with code `onboarding_secret_withdrawn`, and a new secret is needed.
+  The request policies are checked when the secret is created.
 - A `User` secret needs neither: a device holds no realm key and no issuer delegation, and joins as
   an owner-bound member that never becomes a sync, holder or placement target.
 - Redeeming a `User` secret re-checks the owner's device cap against the realm configuration this
@@ -315,12 +315,15 @@ pub async fn bootstrap_onboarding(
     let bootstrap_endpoint = state
         .bootstrap_endpoint()
         .ok_or_else(|| ServerError::InternalError("net handle unavailable".to_string().into()))?;
-    let wrapped_management_key = if matches!(record.mode, OnboardingMode::Management) {
+    // A server gets a signature that lets it issue tokens for the realm, a management node the key.
+    if record.mode.owner().is_none() {
         // Finalizing lists the node and uses up the secret, so the check cannot come after it.
         let creator = CreatorRightOperation::new(state.get_realm_id(), &record);
         drive(creator, &state.get_ctx())
             .await
             .map_err(ServerError::from)?;
+    }
+    let wrapped_management_key = if matches!(record.mode, OnboardingMode::Management) {
         Some(wrap_realm_key(
             &state,
             request
@@ -427,8 +430,8 @@ unrestricted token. A management node serves the route, and every other node rel
   like a credential, hand it to exactly one joiner, and revoke and re-mint a lost one.
 - `enrollment_id` is the non-secret handle the status and revoke routes take.
 - `mode` fixes what the joiner may become. A `Management` secret later carries the realm private key
-  wrapped to the joiner's transport key, so it is the most sensitive of the three. It stops counting
-  once its creator loses the grant to make one.
+  wrapped to the joiner's transport key, so it is the most sensitive of the three. It and a
+  `Server` secret stop counting once their creator loses the grant to make one.
 - A `User` secret enrolls an owner-bound device whose owner is always the calling user; the body
   cannot name one, and a path-restricted token cannot mint one at all.
 - Self-service device minting rests on no role grant, so the realm request policies gate it: a

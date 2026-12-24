@@ -1236,10 +1236,13 @@ async fn withdraw(state: &Arc<ServerState>, actor: &Actor, account: bool) {
 }
 
 // Whoever made a secret loses the right to it, by the role or with the whole account. The secret
-// then does not hand out the realm key.
+// then hands out neither the realm key nor a delegation.
 #[tokio::test]
 async fn lost_right_withdraws() {
-    for mode in [RequestedOnboardingMode::Management] {
+    for mode in [
+        RequestedOnboardingMode::Management,
+        RequestedOnboardingMode::Server,
+    ] {
         for account in [false, true] {
             let (state, realm_id, node_id, user_id, net, _dir) = setup_management_state().await;
             let secret = mint(&state, user_id, mode).await;
