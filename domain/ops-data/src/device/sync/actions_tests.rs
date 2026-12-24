@@ -7,6 +7,7 @@ use byteview::ByteView;
 
 use super::super::reconcile::pure_tests::folder;
 use super::*;
+use aruna_core::structs::synced_folder::SyncedBytes;
 
 fn input(kind: ActionKind) -> ApplyActionInput {
     ApplyActionInput {
@@ -112,6 +113,37 @@ fn keep_arms_uploads() {
     assert_eq!(keep.step, EntryStep::Armed);
     let failed = child(Err::<(), _>(IoError::Unfinished));
     assert!(matches!(keep.next(failed), Ok(Next::Done(_))));
+}
+
+// A conflict the owner saw may be settled since. Without a named version there is nothing to
+// take then, and the answer is not that the bytes were replaced.
+#[test]
+fn settled_conflict_stale() {
+    let shown = ExpectedEntry {
+        remote_version: None,
+        ..expected()
+    };
+    let given = ApplyActionInput {
+        expected: Some(shown.clone()),
+        ..input(ActionKind::Replace)
+    };
+    let mut replace = entry(Some(RealmId::from_bytes([7; 32])), given);
+    replace.first().unwrap();
+    let published = SyncBase {
+        synced: Some(SyncedBytes {
+            fingerprint: shown.fingerprint,
+            blake3: shown.blake3,
+            size: 4,
+            remote_version_id: Ulid::from_bytes([4; 16]),
+        }),
+        ..base(EntryState::InSync)
+    };
+    replace.next(row(&published)).unwrap();
+    assert_eq!(replace.step, EntryStep::Settled);
+    let Ok(Next::Done(record)) = replace.next(IoResult::Done) else {
+        panic!("the action ends with its audit row");
+    };
+    assert_eq!(record.outcome, ActionOutcome::Stale);
 }
 
 // A refused guarded write keeps the file and is audited as stale.

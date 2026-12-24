@@ -409,9 +409,14 @@ impl EntryActionOperation {
     /// Asks for the remote version the owner chose to replace the local bytes with.
     fn replace(&mut self, base: SyncBase) -> EntryTurn {
         let expected = (self.input.expected.as_ref()).ok_or(ActionError::ExpectedMissing)?;
-        let version = (expected.remote_version)
-            .or_else(|| pending_version(&base.entry))
-            .or_else(|| base.synced.as_ref().map(|synced| synced.remote_version_id))
+        let named = (expected.remote_version).or_else(|| pending_version(&base.entry));
+        let synced = base.synced.as_ref();
+        // A pass settled the conflict the owner saw: their bytes are the realm version by now.
+        if named.is_none() && synced.is_some_and(|synced| synced.blake3 == expected.blake3) {
+            return self.refuse();
+        }
+        let version = named
+            .or_else(|| synced.map(|synced| synced.remote_version_id))
             .ok_or(ActionError::NoRemoteVersion)?;
         let realm_id = self.realm_id.ok_or(ActionError::RemoteUnavailable)?;
         let fetch = FetchRemoteOperation::new(realm_id, &self.folder, &self.relative, version);
@@ -419,6 +424,18 @@ impl EntryActionOperation {
         self.version = Some(version);
         self.step = EntryStep::Fetch;
         Ok(Next::Call(IoCall::child(fetch)))
+    }
+
+    /// Audits an action that found nothing left to do for the owner.
+    fn refuse(&mut self) -> EntryTurn {
+        let record = SyncActionRecord {
+            outcome: ActionOutcome::Stale,
+            ..self.take_record()?
+        };
+        let row = action_entry(&record).map_err(|_| ActionError::Unavailable)?;
+        self.record = Some(record);
+        self.step = EntryStep::Settled;
+        Ok(Next::Call(write_call(vec![row])))
     }
 
     /// Writes the fetched bytes under a guard built from the hashes the owner was shown.

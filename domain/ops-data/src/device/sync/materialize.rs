@@ -171,13 +171,24 @@ impl MaterializeEntryOperation {
             local: self.input.local.clone(),
             remote: self.input.remote.clone(),
         };
+        // The owner took a version older than the synced one: the file is then a local change of
+        // the realm's newest version, or the next pass would fetch that one again.
+        let newer = self.input.synced.clone().filter(|synced| {
+            self.input.audit.is_some() && synced.remote_version_id > self.input.remote_version
+        });
         match (outcome, written) {
             (MaterializeOutcome::Written, Some((fingerprint, blake3, size))) => SyncBase {
-                synced: Some(SyncedBytes {
-                    fingerprint: fingerprint.clone(),
-                    blake3,
-                    size,
-                    remote_version_id: self.input.remote_version,
+                entry: match newer {
+                    Some(_) => EntryState::LocalChanged,
+                    None => EntryState::InSync,
+                },
+                synced: newer.or_else(|| {
+                    Some(SyncedBytes {
+                        fingerprint: fingerprint.clone(),
+                        blake3,
+                        size,
+                        remote_version_id: self.input.remote_version,
+                    })
                 }),
                 local: Some(EntrySide {
                     size,
@@ -351,6 +362,7 @@ mod tests {
     use super::*;
     use crate::device::sync::reconcile::pure_tests::folder;
     use aruna_core::calls::ChildOutcome;
+    use aruna_core::structs::synced_folder::{ActionKind, ActionScope};
 
     fn materialize() -> MaterializeEntryOperation {
         MaterializeEntryOperation::new(MaterializeInput {
@@ -406,6 +418,52 @@ mod tests {
         };
         assert_eq!(rows.len(), 1);
         assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(())));
+    }
+
+    /// The base row a written file leaves when the device published a newer version before.
+    fn row_after(audit: Option<SyncActionRecord>, newer: &SyncedBytes) -> SyncBase {
+        let mut materialize = materialize();
+        materialize.input.synced = Some(newer.clone());
+        materialize.input.audit = audit;
+        let written = Event::LocalFile(LocalFileEvent::Written {
+            fingerprint: "5-2".to_string(),
+            blake3: [5; 32],
+            size: 5,
+        });
+        let commit = materialize.written(written).unwrap();
+        SyncBase::from_bytes(&commit.writes[0].2).unwrap()
+    }
+
+    // An older version the owner chose is a local change of the newest one, so the next pass
+    // publishes it. An automatic download of a version makes that version the synced one.
+    #[test]
+    fn older_choice_published() {
+        let newer = SyncedBytes {
+            fingerprint: "4-1".to_string(),
+            blake3: [4; 32],
+            size: 4,
+            remote_version_id: Ulid::from_bytes([10; 16]),
+        };
+        let action = SyncActionRecord {
+            action_id: Ulid::from_bytes([1; 16]),
+            folder_id: folder().folder_id,
+            kind: ActionKind::Replace,
+            scope: ActionScope::AllPending,
+            actor: folder().created_by,
+            at_ms: 1,
+            before: None,
+            after: None,
+            outcome: ActionOutcome::Applied,
+            trashed_to: None,
+            entries: 1,
+        };
+        let chosen = row_after(Some(action), &newer);
+        assert_eq!(chosen.entry, EntryState::LocalChanged);
+        assert_eq!(chosen.synced.as_ref(), Some(&newer));
+        let fetched = row_after(None, &newer);
+        assert_eq!(fetched.entry, EntryState::InSync);
+        let version = fetched.synced.map(|synced| synced.remote_version_id);
+        assert_eq!(version, Some(Ulid::from_bytes([9; 16])));
     }
 
     // A failed commit fails the materialization instead of reporting the outcome.
