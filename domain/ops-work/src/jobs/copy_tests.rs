@@ -15,6 +15,7 @@ use aruna_core::user::id::UserId;
 use ulid::Ulid;
 
 use super::*;
+use aruna_ops_data::s3::purge_fence::PurgeFenceError;
 
 fn realm() -> RealmId {
     RealmId([1; 32])
@@ -177,8 +178,6 @@ fn copy_failures_judged() {
         blob(BlobError::ConnectionFailed(away())),
         blob(BlobError::SpoolBudgetExhausted { limit: 1 }),
         PutObjectError::WriteFailed(away()).into(),
-        PutObjectError::UsageRebuilding.into(),
-        PutObjectError::PurgeFence(PurgeFenceError::Suspended).into(),
     ];
     let ended: Vec<_> = (passing.into_iter().map(copy_error))
         .filter(|error| error.kind != JobErrorKind::Retryable)
@@ -194,6 +193,9 @@ fn copy_failures_judged() {
         blob(BlobError::IntegrityCheckFailed(away())),
         PutObjectError::QuotaExceeded { limit: 1, usage: 2 }.into(),
         PutObjectError::PurgeFence(PurgeFenceError::TableBucket).into(),
+        // These refuse a file that is written already, and a retry would store it once more.
+        PutObjectError::UsageRebuilding.into(),
+        PutObjectError::PurgeFence(PurgeFenceError::Suspended).into(),
         CopyObjectError::EncryptionDowngrade,
     ];
     let retried: Vec<_> = (lasting.into_iter().map(copy_error))

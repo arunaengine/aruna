@@ -26,7 +26,6 @@ use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
 use aruna_ops_data::s3::object::put::PutObjectError;
-use aruna_ops_data::s3::purge_fence::PurgeFenceError;
 use aruna_ops_data::transfer::copy::{
     CopyObjectError, CopyObjectInput, CopyObjectOperation, CopyReferences, CopyResultData,
     CopySourceConditions,
@@ -279,9 +278,7 @@ pub fn copy_error(error: CopyObjectError) -> JobError {
                 | BlobError::WriteCleanup { .. }
                 | BlobError::ConnectionFailed(_)
                 | BlobError::SpoolBudgetExhausted { .. },
-            )
-            | PutObjectError::PurgeFence(PurgeFenceError::Suspended | PurgeFenceError::Storage(_))
-            | PutObjectError::UsageRebuilding,
+            ),
         )
         | CopyObjectError::Routing(_)
         | CopyObjectError::Gate(_) => JobError::retryable(error.to_string()),
