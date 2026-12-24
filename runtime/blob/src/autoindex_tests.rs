@@ -342,7 +342,21 @@ async fn rejects_json_content() {
     let config = HashMap::from([("endpoint".to_string(), endpoint)]);
 
     let error = page(&config, &[], 10, (false, false)).await.unwrap_err();
-    assert!(matches!(error, StagingSourceError::ListError(_)));
+    assert!(matches!(error, StagingSourceError::NoIndex(_)), "{error:?}");
+
+    server.abort();
+    let _ = server.await;
+}
+
+// A folder with its own start page never becomes an index, unlike a broken connection.
+#[tokio::test]
+async fn start_page_lasts() {
+    let (server, endpoint) =
+        spawn_index_server(vec![("/", "text/html", NON_INDEX_FIXTURE.to_string())]).await;
+    let config = HashMap::from([("endpoint".to_string(), endpoint)]);
+
+    let error = page(&config, &[], 10, (false, false)).await.unwrap_err();
+    assert!(matches!(error, StagingSourceError::NoIndex(_)), "{error:?}");
 
     server.abort();
     let _ = server.await;
@@ -370,7 +384,7 @@ async fn index_size_bounded() {
     assert_eq!(entries.len(), 1);
     let error = list("over").await.unwrap_err();
     assert!(
-        matches!(&error, StagingSourceError::ListError(message) if message.contains("size limit")),
+        matches!(&error, StagingSourceError::NoIndex(message) if message.contains("size limit")),
         "{error:?}"
     );
 

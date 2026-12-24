@@ -205,3 +205,27 @@ fn segment_of_ordinary() {
     };
     assert_eq!(segment.stop.as_deref(), Some("src/m"));
 }
+
+// A queued folder with its own start page is skipped. The walk's start folder is asked again,
+// so a maintenance page there never ends the job as done.
+#[test]
+fn missing_index_skipped() {
+    for (queue_row, skipped) in [(Some(3), true), (None, false)] {
+        let folder = StagingWalk {
+            queue_row,
+            ..walk()
+        };
+        let mut list = ListPageOperation::new(test_run(), folder, false, None);
+        list.first().unwrap();
+        list.next(child_answer(Ok::<_, AuthorizationError>(true)))
+            .unwrap();
+        let page = StagingSourceError::NoIndex("a start page".to_string());
+        let answer = child_answer(Err::<ListStagingResult, _>(ListStagingError::from(page)));
+        let message = "List error: a start page".to_string();
+        let expected = match skipped {
+            true => ItemFailure::Stage(message),
+            false => ItemFailure::System(message),
+        };
+        assert_eq!(list.next(answer), Err(expected));
+    }
+}

@@ -604,7 +604,14 @@ impl Operation for ListPageOperation {
             }
             ListPageStep::Listed => {
                 let listed = retried_result::<ListStagingResult, ListStagingError>(result)?;
-                listed.map(Next::Done).map_err(list_failure)
+                let start = self.walk.queue_row.is_none();
+                listed.map(Next::Done).map_err(|error| match error {
+                    // Without its start folder a walk finds nothing, so it must not end as done.
+                    ListStagingError::Staging(StagingSourceError::NoIndex(_)) if start => {
+                        ItemFailure::System(error.to_string())
+                    }
+                    error => list_failure(error),
+                })
             }
         }
     }
@@ -877,7 +884,9 @@ fn list_failure(error: ListStagingError) -> ItemFailure {
 fn lasting_list(error: &ListStagingError) -> bool {
     match error {
         ListStagingError::Resolve(error) => lasting_resolution(error),
-        ListStagingError::Staging(StagingSourceError::InvalidListing(_)) => true,
+        ListStagingError::Staging(
+            StagingSourceError::InvalidListing(_) | StagingSourceError::NoIndex(_),
+        ) => true,
         ListStagingError::Staging(error) => lasting_source(error),
         _ => false,
     }
