@@ -49,7 +49,7 @@ use crate::storage_entries::{
 };
 use crate::structs::execution::job::identity::JobId;
 use crate::structs::execution::notification_watch::{
-    WatchEventKind, WatchEventMask, WatchInterestDigest,
+    WatchEventKind, WatchEventMask, WatchInterestDigest, interest_dirty_key,
 };
 use crate::structs::identity::group_delete::{
     GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
@@ -65,7 +65,7 @@ use crate::structs::placement::policy::document::{
 use crate::structs::placement::policy::{PlacementPolicy, PlacementSelector, VerifiedPolicy};
 use crate::structs::placement::record::{LabelMatch, METADATA_HANDLE, PlacementRef};
 use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
-use crate::structs::storage::usage::{NodeUsageSnapshot, UsageCounters};
+use crate::structs::storage::usage::{NodeUsageSnapshot, UsageCounters, dirty_group_key};
 use crate::structs::sync_quarantine::{
     QUARANTINE_MAX_RECORDS, SyncQuarantineIdentity, SyncQuarantineRecord, SyncQuarantineUsage,
     SyncRejection, quarantine_row_entry, quarantine_usage_entry,
@@ -593,18 +593,19 @@ fn delayed_snapshot_skipped() {
         };
         snapshot.to_bytes().unwrap()
     };
-    let group_id = Some(group_id());
     let usage_target = DocumentTarget::NodeUsage {
         realm_id,
         node_id,
-        group_id,
+        group_id: Some(group_id()),
     };
     let interest = DocumentTarget::WatchInterest { realm_id, node_id };
+    let digests = ["/today/**", "/new/**", "/old/**"].map(digest);
+    let dirty_group = dirty_group_key(group_id());
     let cases = [
-        (interest, ["/today/**", "/new/**", "/old/**"].map(digest)),
-        (usage_target, [1, 3, 2].map(usage)),
+        (interest, digests, interest_dirty_key(realm_id)),
+        (usage_target, [1, 3, 2].map(usage), dirty_group),
     ];
-    for (target, [today, new, old]) in cases {
+    for (target, [today, new, old], dirty) in cases {
         let topic_id = target.sync_topic_id(realm_id, &PlacementRef::NIL);
         let peer = irokle::PeerId::from_bytes(*node_id.as_bytes());
         let row = (target.storage_keyspace(), target.storage_key());
@@ -633,6 +634,28 @@ fn delayed_snapshot_skipped() {
                     change,
                 },
             };
+            if series == 0 {
+                // The node itself gets it back with a number above its own. It publishes again unless
+                // it holds the same content already, or its own announcement would never settle.
+                change.current.generation = number - 1;
+                let local = with_row(stored.clone(), revision_row(&target, &change));
+                let same = with_row(local.clone(), (row.0, row.1.clone(), old.clone().into()));
+                let replay = QueuedApply {
+                    node: FollowUpNode {
+                        node_id,
+                        realm_id,
+                        from: AppliedStep::Metadata,
+                    },
+                    identity: plan.identity,
+                    plan: plan.clone(),
+                };
+                for (local, publishes) in [(local, true), (same, false)] {
+                    let returned = run(replay.clone(), &local);
+                    let marked = returned.writes.iter().any(|(_, key, _)| **key == *dirty);
+                    assert_eq!(marked, publishes, "{target:?}");
+                    returned.output.unwrap();
+                }
+            }
             let ran = run(plan, &stored);
             stored = ran.writes.into_iter().fold(stored, with_row);
             ran.output.unwrap();

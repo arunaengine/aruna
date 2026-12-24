@@ -729,6 +729,7 @@ mod pure_tests {
     #[tokio::test]
     async fn set_back_accepted() {
         let [first, second] = announce_digests(&MemoryStorage::open()).await;
+        assert!(second.1.current.generation > first.1.current.generation);
         let peer = MemoryStorage::open();
         for announced in [first, second] {
             let expected = announced.0.clone();

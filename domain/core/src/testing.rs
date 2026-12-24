@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 use ulid::Ulid;
 
 use crate::admin_documents::AdminDocumentDot;
+use crate::document::{AppliedStep, DocumentChange, DocumentEvent, DocumentTarget};
+use crate::document_apply::events::ApplyEventPlan;
+use crate::document_apply::followups::{FollowUpNode, QueuedApply};
+use crate::id::NodeId;
 use crate::metadata::{MetadataBatch, MetadataBatchSource, MetadataEventPayload};
 use crate::reducer::{AdminConflict, AdminConflictValue};
 use crate::structs::execution::job::identity::JobId;
@@ -18,6 +22,7 @@ use crate::structs::execution::job::input::{ImportReportDetail, ImportReportRow,
 use crate::structs::identity::realm::{OidcProviderConfig, RealmId};
 use crate::structs::placement::record::{FIRST_GRANTABLE_HANDLE, PlacementRef};
 use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
+use crate::structs::sync_quarantine::SyncQuarantineIdentity;
 use crate::structured_id::{BucketId, PlacementHandle};
 
 /// A job id at `timestamp_ms` in the first grantable handle and bucket 0.
@@ -133,6 +138,45 @@ pub fn registry_record(document_path: &str) -> MetadataRegistryRecord {
         updated_at_ms: 0,
         establishing_event_id: Ulid::nil(),
         last_event_id: Ulid::nil(),
+    }
+}
+
+/// The apply on the node `local` of a snapshot that `node_id` published to `target` in its `series`.
+pub fn snapshot_apply(
+    (local, node_id): (NodeId, NodeId),
+    (realm_id, target): (RealmId, DocumentTarget),
+    (bytes, change): (Vec<u8>, DocumentChange),
+    series: u32,
+) -> QueuedApply<ApplyEventPlan> {
+    let topic_id = target.sync_topic_id(realm_id, &PlacementRef::NIL);
+    let peer = irokle::PeerId::from_bytes(*node_id.as_bytes());
+    let actor_id = irokle::actor_id_for(topic_id, peer).in_series(series);
+    let identity = SyncQuarantineIdentity {
+        topic: topic_id,
+        actor: actor_id,
+        actor_seq: 1,
+        position: 0,
+    };
+    let event = DocumentEvent::Upsert {
+        event_id: change.current.event_id,
+        target,
+        bytes,
+        change,
+    };
+    QueuedApply {
+        plan: ApplyEventPlan {
+            topic_id,
+            actor_id,
+            realm_id,
+            identity,
+            event,
+        },
+        node: FollowUpNode {
+            node_id: local,
+            realm_id,
+            from: AppliedStep::Metadata,
+        },
+        identity,
     }
 }
 

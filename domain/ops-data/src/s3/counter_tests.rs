@@ -9,18 +9,23 @@ use crate::s3::summary_refresh::RefreshUsageOperation;
 use crate::s3::usage_rebuild::{RebuildStatsError, RebuildStatsOperation, RebuildStatsState};
 use crate::usage_publish::{ClearMarkersOperation, PublishUsageOperation, PublishedUsage};
 use aruna_core::calls::ChildOutcome;
+use aruna_core::document::{
+    DocumentChange, DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget,
+};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::keyspaces::{
-    BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, S3_BUCKET_KEYSPACE,
-    UPLOAD_KEYSPACE,
+    BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    S3_BUCKET_KEYSPACE, SYNC_OUTBOX_KEYSPACE, UPLOAD_KEYSPACE,
 };
 use aruna_core::operation_check::sample_events;
+use aruna_core::row_plan::PlanOperation;
 use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::execution::source_connector::SourceConnectorKind;
 use aruna_core::structs::execution::staging::{
     PortableSourceDescriptor, StagingStrategy, VersionSourceBinding,
 };
+use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::storage::blob::{
     BackendRef, BlobHeadKey, BucketInfo, CurrentVersionPointer,
 };
@@ -35,8 +40,11 @@ use aruna_core::structs::storage::usage::{BucketCounters, global_shard_index};
 use aruna_core::structs::storage::usage::{
     SUMMARY_GLOBAL_KEY, global_shard_keys, usage_global_key, usage_snapshot_key, usage_summary_key,
 };
+use aruna_core::testing::snapshot_apply;
+use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::memory_context;
+use aruna_runner::testing::{memory_context, scan_prefix};
+use aruna_storage::storage::memory::MemoryStorage;
 use std::time::SystemTime;
 use ulid::Ulid;
 
@@ -1412,6 +1420,71 @@ async fn publish_consumes_markers() {
     )
     .unwrap();
     assert_eq!(group.counters.logical_bytes, 10);
+}
+
+/// The usage snapshot of the group announced last, as the outbox holds it.
+async fn announced_usage(ctx: &DriverContext) -> (Vec<u8>, DocumentChange) {
+    let rows = scan_prefix(&ctx.storage_handle, SYNC_OUTBOX_KEYSPACE, b"").await;
+    let announced = rows.iter().map(|(_, value)| {
+        let record: DocumentOutboxRecord = postcard::from_bytes(value).unwrap();
+        match record.event {
+            DocumentOutboxEvent::Upsert { bytes, change } => (bytes, change),
+            event => panic!("not a snapshot: {event:?}"),
+        }
+    });
+    let newest = announced.max_by_key(|(_, change)| change.current.generation);
+    newest.expect("an announced snapshot")
+}
+
+// A restored node gets back a snapshot from before its restore, which replaces the newer one. That
+// leads to one new announcement. When that one comes back itself, nothing follows any more.
+#[tokio::test]
+async fn returned_usage_settles() {
+    use aruna_core::structs::identity::realm::RealmNodeKind;
+    let (realm_id, node_id, group_id) = (RealmId([4; 32]), node(1), Ulid::from_bytes([5; 16]));
+    let ctx = DriverContext::storage_and_tasks(MemoryStorage::open());
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.seed_default_placement();
+    for holder in [node_id, node(2)] {
+        config.ensure_node(holder, RealmNodeKind::Server);
+    }
+    let actor = Actor {
+        node_id,
+        user_id: UserId::nil(realm_id),
+        realm_id,
+    };
+    let key = realm_id.as_bytes().to_vec();
+    let row = config.to_bytes(&actor).unwrap();
+    write_stat(&ctx, REALM_CONFIG_KEYSPACE, key, row).await;
+    write_counters(&ctx, usage_group_key(group_id), logical(7)).await;
+    write_node_stat(&ctx, dirty_group_key(group_id), vec![1]).await;
+    let publish = async || {
+        let published = publish_usage_snapshots(&ctx, node_id, realm_id, false).await;
+        published.unwrap().groups
+    };
+    let apply = async |event: (Vec<u8>, DocumentChange), series: u32| {
+        let target = DocumentTarget::NodeUsage {
+            realm_id,
+            node_id,
+            group_id: Some(group_id),
+        };
+        let apply = snapshot_apply((node_id, node_id), (realm_id, target), event, series);
+        drive(PlanOperation::new(apply), &ctx).await.unwrap();
+    };
+    assert_eq!(publish().await, [group_id]);
+
+    let (bytes, mut change) = announced_usage(&ctx).await;
+    let mut before = NodeUsageSnapshot::from_bytes(&bytes).unwrap();
+    before.counters = logical(3);
+    change.current.generation += 1_000;
+    apply((before.to_bytes().unwrap(), change), 0).await;
+    for announced in [vec![group_id], Vec::new(), Vec::new()] {
+        assert_eq!(publish().await, announced);
+        let newest = announced_usage(&ctx).await;
+        assert_eq!(newest.0, bytes);
+        assert_eq!(newest.1.current.generation, change.current.generation + 1);
+        apply(newest, 7).await;
+    }
 }
 
 #[tokio::test]
