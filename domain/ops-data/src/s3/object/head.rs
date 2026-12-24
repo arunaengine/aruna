@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::connectors::resolver::{ResolveBindingInput, resolve_binding_effect};
+use crate::distribution::held::record_only;
 use crate::s3::object::lookup::{FoundVersion, VersionLookup, VersionLookupError};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 #[cfg(test)]
@@ -145,6 +146,7 @@ pub struct HeadObjectOperation {
     input: HeadObjectInput,
     state: HeadObjectState,
     found: Option<FoundVersion>,
+    records: bool,
 }
 
 type HeadTurn = Result<Next<HeadObjectResult>, HeadObjectError>;
@@ -194,7 +196,15 @@ impl HeadObjectOperation {
             input,
             state: HeadObjectState::Lookup,
             found: None,
+            records: false,
         }
+    }
+
+    /// Describes a version whose bytes only other members hold from its record, for a caller that
+    /// reads them through a holder. The record names no ETag.
+    pub fn with_records(mut self) -> Self {
+        self.records = true;
+        self
     }
 
     fn result(&self, found: FoundVersion) -> HeadObjectResult {
@@ -226,7 +236,8 @@ impl HeadObjectOperation {
 
     fn looked_up(&mut self, outcome: Result<FoundVersion, VersionLookupError>) -> HeadTurn {
         let mut found = outcome?;
-        let Some(source) = found.native_reference.take() else {
+        let native = found.native_reference.take();
+        let Some(source) = native.filter(|source| !(self.records && record_only(source))) else {
             return Ok(Next::Done(self.result(found)));
         };
         self.found = Some(found);

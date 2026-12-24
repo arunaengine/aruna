@@ -35,6 +35,7 @@ use bytes::Bytes;
 use tracing::warn;
 use ulid::Ulid;
 
+use super::copy::source_etag;
 use super::purge_steps::{DropCopyOperation, PurgeError};
 use crate::distribution::held::{HeldElsewhere, PullRequest, admitted, held_answer, held_call};
 use crate::distribution::keep::{
@@ -49,6 +50,9 @@ use aruna_core::replication_protocol::{BaoReadRefusal, BaoReadRequest, BaoReadTa
 use aruna_core::structs::storage::object_read::ResolvedObjectRange;
 
 type Blob = BackendStream<Result<Bytes, StreamError>>;
+
+/// The bytes a holder streams, the ETag it names for them, and whether its bucket is encrypted.
+type Served = (Blob, Option<String>, bool);
 
 /// A read through the holders, with the fill the caller may run beside it.
 #[derive(Debug, PartialEq)]
@@ -68,6 +72,7 @@ pub struct PullThroughOperation {
     range: Option<Range<u64>>,
     fill: Option<FillOperation>,
     location: Option<BackendLocation>,
+    etag: Option<String>,
     encrypted: bool,
 }
 
@@ -98,13 +103,13 @@ impl Operation for PullThroughOperation {
         match self.step {
             PullStep::Member => self.planned(result.child::<Member, GetObjectError>()??),
             PullStep::Serve => {
-                let (blob, encrypted) = result.child::<(Blob, bool), GetObjectError>()??;
-                self.encrypted = encrypted;
+                let (blob, etag, encrypted) = result.child::<Served, GetObjectError>()??;
+                (self.etag, self.encrypted) = (etag, encrypted);
                 self.finish(blob)
             }
             PullStep::Whole => {
-                let (whole, encrypted) = result.child::<(Blob, bool), GetObjectError>()??;
-                self.encrypted = encrypted;
+                let (whole, etag, encrypted) = result.child::<Served, GetObjectError>()??;
+                (self.etag, self.encrypted) = (etag, encrypted);
                 self.spool(whole)
             }
             PullStep::Spool => self.spooled(result.event()?),
@@ -118,6 +123,7 @@ impl Operation for PullThroughOperation {
             PullStep::Kept => match result.blob()? {
                 BlobEvent::ReadFinished { blob, .. } => {
                     let location = self.location.take().ok_or(IoError::Unfinished)?;
+                    self.etag = source_etag(Some(&location), None);
                     self.step = PullStep::Pin;
                     Ok(Next::Call(pin_call(&location.backend_path, blob)))
                 }
@@ -138,6 +144,7 @@ impl PullThroughOperation {
             range: None,
             fill: None,
             location: None,
+            etag: None,
             encrypted: false,
         }
     }
@@ -156,12 +163,15 @@ impl PullThroughOperation {
             .resolved
             .as_ref()
             .map(|resolved| resolved.range.clone());
-        let plan = PullPlan::choose(
-            member.strategy,
-            member.behaviour,
-            self.range.is_some(),
-            member.keeping,
-        );
+        let plan = match self.request.streamed {
+            true => PullPlan::Stream,
+            false => PullPlan::choose(
+                member.strategy,
+                member.behaviour,
+                self.range.is_some(),
+                member.keeping,
+            ),
+        };
         self.holders = member.holders.clone();
         let range = self.range.clone();
         match plan {
@@ -227,11 +237,14 @@ impl PullThroughOperation {
 
     fn finish(&mut self, blob: Blob) -> PullTurn {
         let held = self.request.held.clone();
+        let mut info = held.info();
+        // The ETag of an external reference is its source's, which no holder names.
+        info.etag = self.etag.take().filter(|_| held.blake3.is_some());
         Ok(Next::Done(Pulled {
             result: GetObjectResult {
                 blob,
                 location: None,
-                info: held.info(),
+                info,
                 metadata: held.metadata,
                 source_metadata: None,
                 source_binding: None,
@@ -317,10 +330,10 @@ impl Operation for FillOperation {
                     Ok(Next::Done(None))
                 }
             },
-            FillStep::Holders => match result.child::<(Blob, bool), GetObjectError>()? {
+            FillStep::Holders => match result.child::<Served, GetObjectError>()? {
                 // A kept copy is plain text, so an encrypted holder's bytes only stream.
-                Ok((_, true)) => self.release(),
-                Ok((whole, false)) => self.spool(whole),
+                Ok((_, _, true)) => self.release(),
+                Ok((whole, _, false)) => self.spool(whole),
                 Err(error) => self.failed(&error.to_string()),
             },
             FillStep::Spool => self.spooled(result.event()?),
@@ -783,10 +796,10 @@ struct FromHoldersOperation {
     now_ms: u64,
 }
 
-type HolderTurn = Result<Next<(Blob, bool)>, GetObjectError>;
+type HolderTurn = Result<Next<Served>, GetObjectError>;
 
 impl Operation for FromHoldersOperation {
-    type Output = (Blob, bool);
+    type Output = Served;
     type Error = GetObjectError;
 
     fn stamp(&mut self, now_ms: u64) {
@@ -810,10 +823,13 @@ impl Operation for FromHoldersOperation {
             Err(BaoReadError::Blob(_) | BaoReadError::Refused(BaoReadRefusal::BackendFailure))
         );
         if let Some(BaoReadOutput::Stream {
-            blob, encrypted, ..
+            blob,
+            etag,
+            encrypted,
+            ..
         }) = self.failures.consider(read)
         {
-            return Ok(Next::Done((blob, encrypted)));
+            return Ok(Next::Done((blob, etag, encrypted)));
         }
         if !failed {
             return self.ask_next();
