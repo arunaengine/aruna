@@ -7,14 +7,16 @@ use super::*;
 use crate::auth::OwnerAuth;
 use crate::auth::extract;
 use crate::routes::device::buckets::{CreateBucketRequest, create_device_bucket};
-use crate::routes::device::dto::FolderStateName;
-use aruna_core::effects::StorageEffect;
-use aruna_core::events::{Event, StorageEvent};
+use crate::routes::device::dto::{EntryStateName, FolderStateName};
+use aruna_core::effects::{LocalFileEffect, StorageEffect};
+use aruna_core::events::{Event, LocalFileEvent, StorageEvent};
 use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
-use aruna_core::structs::synced_folder::{EntryState, SyncActionRecord, SyncBase, SyncedFolder};
+use aruna_core::structs::synced_folder::{
+    EntrySide, EntryState, SyncActionRecord, SyncBase, SyncedFolder,
+};
 use aruna_core::task::TaskKey;
 use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
@@ -834,6 +836,63 @@ async fn entry_action_guard() {
     .await
     .unwrap_err();
     assert_eq!(bad_hash.status_code(), StatusCode::BAD_REQUEST);
+}
+
+// An applied removal answers with the entry without its local file, not with its dropped row.
+#[tokio::test]
+async fn answers_removed_entry() {
+    let (fixture, _fired) = local_setup().await;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("notes.txt"), b"mine").unwrap();
+    let path = root.path().to_str().unwrap();
+    let id = Ulid::from_bytes([32u8; 16]);
+    let folder = sample_folder(id, &fixture, path, FolderState::Active);
+    seed_row(&fixture.state, folder_entry(&folder).unwrap()).await;
+    let blob = fixture.state.get_ctx().blob_handle.clone().unwrap();
+    let hash = LocalFileEffect::Hash {
+        root: path.to_string(),
+        relative: "notes.txt".to_string(),
+    };
+    let Event::LocalFile(LocalFileEvent::Hashed {
+        fingerprint,
+        blake3,
+        size,
+    }) = blob.send_file_effect(hash).await
+    else {
+        panic!("expected the hash of the file");
+    };
+    let base = SyncBase {
+        entry: EntryState::RemoteDeleted {
+            remote_version: Ulid::from_bytes([33u8; 16]),
+        },
+        local: Some(EntrySide {
+            size,
+            modified_at_ms: None,
+            fingerprint: Some(fingerprint),
+            blake3: Some(blake3),
+            version_id: None,
+        }),
+        ..sample_base()
+    };
+    seed_row(&fixture.state, base_entry(id, "notes.txt", &base).unwrap()).await;
+
+    let removed = act_on_entry(
+        State(fixture.state.clone()),
+        OwnerAuth(owner_auth(&fixture)),
+        Path((id.to_string(), "notes.txt".to_string())),
+        JsonBody(EntryActionRequest {
+            action: EntryAction::RemoveLocal,
+            expected: None,
+        }),
+    )
+    .await;
+    assert!(!root.path().join("notes.txt").exists());
+    let trashed = root.path().join(".aruna/trash/notes.txt");
+    assert_eq!(std::fs::read(trashed).unwrap(), b"mine");
+    let Json(entry) = removed.expect("the removal was applied");
+    assert_eq!(entry.path, "notes.txt");
+    assert_eq!(entry.state, EntryStateName::LocalDeleted);
+    assert!(entry.local.is_none());
 }
 
 #[tokio::test]

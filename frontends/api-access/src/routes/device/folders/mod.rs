@@ -22,7 +22,8 @@ use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::id::NodeId;
 use aruna_core::structs::synced_folder::{
-    ActionKind, ActionOutcome, ActionScope, FolderMode, FolderState, RemoteBinding,
+    ActionKind, ActionOutcome, ActionScope, EntryState, FolderMode, FolderState, RemoteBinding,
+    SyncBase,
 };
 use aruna_core::types::Key;
 use aruna_ops_data::device::sync::actions::{ApplyActionInput, ExpectedEntry, apply_action};
@@ -802,7 +803,7 @@ for.
 - `keep_local` publishes the local bytes as the next realm version and clears the pending state;
   in a `download_only` folder it only clears the pending state.
 - `remove_local` moves the file into the folder's `.aruna/trash/` directory; nothing is ever
-  unlinked.
+  unlinked. The answer names the entry as `local_deleted` without a local side.
 - `resolve` accepts the current state without touching either side.
 - Every action leaves an audit row, committed with the state it changed.
 
@@ -881,6 +882,7 @@ async fn act_on_entry(
         ));
     }
     let context = state.get_ctx();
+    let before = drive(read_entry(folder_id, &path), &context).await;
     let action = apply_action(
         context.node_and_realm(),
         ApplyActionInput {
@@ -899,10 +901,16 @@ async fn act_on_entry(
             "the file changed since the owner saw it".to_string(),
         ));
     }
-    let base = drive(read_entry(folder_id, &path), &context)
-        .await
-        .map_err(ServerError::from)?;
-    Ok(Json(entry_view(path, base)))
+    // A removal drops the entry's row with the file, so its answer builds on the row before it.
+    let base = match record.trashed_to {
+        Some(_) => before.map(|base| SyncBase {
+            entry: EntryState::LocalDeleted,
+            local: None,
+            ..base
+        }),
+        None => drive(read_entry(folder_id, &path), &context).await,
+    };
+    Ok(Json(entry_view(path, base.map_err(ServerError::from)?)))
 }
 
 #[utoipa::path(
