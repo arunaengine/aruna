@@ -3,11 +3,14 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::closes::is_transient_close;
 use super::handles::{Held, advance_witness, rests_on};
+use super::io::{CommitInput, VfsCommitOperation};
 use super::mutate::{RemoveInput, VfsRemoveOperation};
 use super::path::{export_holds, marker_key, split_parent};
 use super::policy::{VfsAccess, VfsAccessContext, VfsGrant, VfsRequest, authorize_call, grant_of};
 use super::recovery::{ReceiptInput, ReceiptOutcome, VfsReceiptOperation};
+use super::retry::{Seal, seal_state};
 use super::stage_key;
 use super::{
     VfsError, record_of, state_delete, state_key, state_read, state_row, unexpected, vfs_call,
@@ -855,6 +858,8 @@ enum CloseStep {
     CheckRetained,
     Successor,
     Publish,
+    CheckSeal,
+    Seal,
     OwnerMount,
     OwnerHost,
     Remove,
@@ -892,6 +897,8 @@ impl Operation for VfsCloseOperation {
             CloseStep::CheckRetained => self.retained_checked(result),
             CloseStep::Successor => self.successor_admitted(result),
             CloseStep::Publish => self.published(result),
+            CloseStep::CheckSeal => self.seal_edits(result),
+            CloseStep::Seal => self.edits_sealed(result),
             CloseStep::OwnerMount => self.owner_mount(result),
             CloseStep::OwnerHost => self.owner_host(result),
             CloseStep::Remove => self.removed(result),
@@ -1423,9 +1430,55 @@ impl VfsCloseOperation {
                 | VfsError::Quarantined
                 | VfsError::ReadOnly
                 | VfsError::VaultLocked,
-            ) => self.retain(DetachReason::LostLife),
+            ) => {
+                let summary = self.summary.as_ref().ok_or(VfsError::Conflict)?;
+                let (scope, instance_id) = (self.input.scope.clone(), summary.instance_id);
+                let lookup = VfsEffect::LookupById { scope, instance_id };
+                self.call(CloseStep::CheckSeal, vfs_call(lookup))
+            }
             // A transient failure keeps the operation and the last stable bytes.
             Err(error) => Err(error),
+        }
+    }
+
+    /// Recovery keeps only the checkpoint, so edits made after it are sealed into it first.
+    fn seal_edits(&mut self, result: IoResult) -> CloseTurn {
+        let found = match vfs_event(result)? {
+            VfsEvent::Instance(Some(found)) if found.detached.is_none() => found,
+            VfsEvent::Instance(_) => return self.retain(DetachReason::LostLife),
+            other => return Err(unexpected(&other)),
+        };
+        let stage = self.input.stage.clone().ok_or(VfsError::Conflict)?;
+        if matches!(seal_state(&found, &stage), Seal::Current(_)) {
+            return self.retain(DetachReason::LostLife);
+        }
+        // A writer that joined meanwhile settles the file with its own close.
+        if found.writer_count > 0 {
+            return Err(VfsError::Conflict);
+        }
+        let commit = VfsCommitOperation::new(CommitInput {
+            context: self.input.context.clone(),
+            instance_id: found.instance_id,
+            record: NfsStageRecord {
+                generation: found.generation.saturating_add(1),
+                ..stage.clone()
+            },
+            previous: Some(stage),
+        });
+        self.call(CloseStep::Seal, IoCall::child(commit))
+    }
+
+    /// Retains the row as the seal left it; after a refusal for good, the older checkpoint.
+    fn edits_sealed(&mut self, result: IoResult) -> CloseTurn {
+        match result.child::<[u8; 8], VfsError>()? {
+            Ok(_) => {
+                let stage = self.input.stage.as_ref().ok_or(VfsError::Conflict)?;
+                let read = state_read(&self.stage_keys(stage.stage_id, Some(stage.handle_id)))?;
+                self.call(CloseStep::LiveStage, read)
+            }
+            Err(VfsError::VaultLocked) => self.retain(DetachReason::LostLife),
+            Err(error) if is_transient_close(&error) => Err(error),
+            Err(_) => self.retain(DetachReason::LostLife),
         }
     }
 

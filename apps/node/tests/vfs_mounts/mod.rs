@@ -23,6 +23,7 @@ use aruna_nfs::{Caller, HostIdentity, NfsBackend, NfsTlsConfig, Revocation};
 use aruna_ops_data::vfs::BucketScopeOperation;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_smb::{ArunaSmbBackend, ArunaSmbConfig, SmbConfig, SmbServer, SmbServerHandle};
+use aruna_smb::{Credential, Scope, ShareTarget, SmbBackend};
 use aruna_vfs::GrantRevocation;
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::primitives::ByteStream;
@@ -367,6 +368,27 @@ impl Mounts {
         let export = backend.mount_export(&host, peer, mount_id).await;
         let export = Arc::new(export.map_err(|status| format!("no export: {status:?}"))?);
         Ok((backend, Caller { host, peer, export }))
+    }
+
+    /// An SMB backend over `context` and the scope of the bucket share, without a server between
+    /// them.
+    pub(crate) async fn smb_caller(
+        &self,
+        context: Arc<DriverContext>,
+    ) -> TestResult<(ArunaSmbBackend, Scope)> {
+        let config = ArunaSmbConfig {
+            realm_id: self.seed.realm_id,
+            node_id: self.seed.net.node_id(),
+            credential_key: self.seed.net.credential_encryption_key(),
+        };
+        let backend = ArunaSmbBackend::new(context, config);
+        let credential = Credential {
+            access_key: self.keys.access_key_id.clone(),
+            principal: self.seed.user_id,
+        };
+        let share = ShareTarget::Bucket(BUCKET.to_string());
+        backend.connect_tree(&credential, &share).await?;
+        Ok((backend, Scope { credential, share }))
     }
 
     fn nfs_route(&self, path: &str) -> String {

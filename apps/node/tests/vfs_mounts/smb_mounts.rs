@@ -6,8 +6,8 @@
 use std::future::Future;
 
 use aruna_smb::messages::{LOCK_EXCLUSIVE, LOCK_IMMEDIATE, LOCK_UNLOCK};
-use aruna_smb::{ArunaSmbBackend, ArunaSmbConfig, Credential, Disposition, ObjectKind};
-use aruna_smb::{OpenRequest, Scope, ShareTarget, SmbBackend, WriteMode, WriteRequest, status};
+use aruna_smb::{Disposition, ObjectKind, OpenRequest, SmbBackend};
+use aruna_smb::{WriteMode, WriteRequest, status};
 
 use super::smb_client::{DELETE, DIRECTORY, FILE_CREATE, FILE_OPEN, FILE_OPEN_IF, NOT_DIRECTORY};
 use super::smb_client::{READ_ATTRIBUTES, READ_DATA, SmbClient, WRITER};
@@ -125,20 +125,8 @@ async fn dropped_close_settles() -> TestResult<()> {
 /// A FLUSH or a CLOSE whose caller goes away while it publishes still ends its publication, so
 /// the next save and open of the bucket never wait for it without end.
 async fn dropped_steps(mounts: &Mounts, close: bool) -> TestResult<()> {
-    let seed = &mounts.seed;
-    let config = ArunaSmbConfig {
-        realm_id: seed.realm_id,
-        node_id: seed.net.node_id(),
-        credential_key: seed.net.credential_encryption_key(),
-    };
-    let backend = ArunaSmbBackend::new(seed.context.clone(), config);
-    let credential = Credential {
-        access_key: mounts.keys.access_key_id.clone(),
-        principal: seed.user_id,
-    };
-    let share = ShareTarget::Bucket(BUCKET.to_string());
-    backend.connect_tree(&credential, &share).await?;
-    let scope = Scope { credential, share };
+    let context = &mounts.seed.context;
+    let (backend, scope) = mounts.smb_caller(context.clone()).await?;
     let request = |disposition| OpenRequest {
         path: "saved.txt".to_string(),
         disposition,
@@ -157,11 +145,11 @@ async fn dropped_steps(mounts: &Mounts, close: bool) -> TestResult<()> {
     let mut handle = created.handle;
     backend.write(&scope, handle, write(b"first")).await?;
     if close {
-        drop_publishing(&seed.context, backend.close(&scope, handle)).await?;
+        drop_publishing(context, backend.close(&scope, handle)).await?;
         let open = backend.open(&scope, request(Disposition::Open));
         handle = tokio::time::timeout(WAIT_CAP, open).await??.handle;
     } else {
-        drop_publishing(&seed.context, backend.flush(&scope, handle)).await?;
+        drop_publishing(context, backend.flush(&scope, handle)).await?;
         tokio::time::timeout(WAIT_CAP, backend.flush(&scope, handle)).await??;
     }
     assert_eq!(mounts.get("saved.txt").await?, b"first");

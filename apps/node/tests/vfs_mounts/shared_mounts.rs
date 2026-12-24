@@ -11,7 +11,8 @@ use aruna_nfs::types::share;
 use aruna_nfs::{IoState, NfsBackend, NfsStat4, ObjectRef, OwnerKey, ShareRequest};
 use aruna_ops_data::vfs::recovery::{ColdStart, ColdStartOperation};
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_smb::status;
+use aruna_smb::{ArunaSmbBackend, Disposition, ObjectKind, OpenRequest, Scope, SmbBackend};
+use aruna_smb::{WriteMode, WriteRequest, status};
 use aruna_vfs::{VfsConfig, VfsHandle};
 use reqwest::StatusCode;
 use rustls::pki_types::CertificateDer;
@@ -615,4 +616,65 @@ async fn stopped_steps(mounts: &Mounts) -> TestResult<()> {
         kept.is_ok_and(|kept| kept == ["shared.txt: lost_life"])
     })
     .await
+}
+
+/// Opens `name` over SMB, writes `data` at its offset and leaves the file open.
+async fn smb_edit(
+    smb: &ArunaSmbBackend,
+    scope: &Scope,
+    name: &str,
+    (offset, data): (u64, &'static [u8]),
+) -> TestResult<u64> {
+    let request = OpenRequest {
+        path: name.to_string(),
+        disposition: Disposition::Open,
+        kind: Some(ObjectKind::File),
+        granted: WRITER,
+        share_access: 7,
+        delete_on_close: false,
+    };
+    let handle = smb.open(scope, request).await?.handle;
+    let edit = WriteRequest {
+        offset: Some(offset),
+        data: data.into(),
+        mode: WriteMode::Overwrite,
+        through: false,
+    };
+    smb.write(scope, handle, edit).await?;
+    Ok(handle)
+}
+
+#[tokio::test]
+async fn newest_edit_retained() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = newest_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// After a restart an SMB user edits a file that still holds a writer's unpublished bytes, and
+/// S3 replaces it before the close: recovery keeps the file with the last edit.
+async fn newest_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    mounts.put("draft.bin", b"first version").await?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let mut writer = nfs_client::plain(address).await?;
+    let root = writer.export_root(&mount.mount_id).await?;
+    let (stateid, file) = writer.open(&root, "draft.bin", CREATOR).await?;
+    writer.write(&file, &stateid, b"saved", FILE_SYNC).await?;
+    let (context, report) = cold_start(mounts, &stage_dir).await?;
+    assert_eq!(report.restored, 1, "{report:?}");
+
+    let context = Arc::new(context);
+    let (smb, scope) = mounts.smb_caller(context.clone()).await?;
+    let handle = smb_edit(&smb, &scope, "draft.bin", (6, b"EDIT")).await?;
+    mounts.put("draft.bin", b"newer version").await?;
+    let closed = smb.close(&scope, handle).await;
+    assert!(closed.is_err(), "the close reports the refused edit");
+    assert_eq!(kept_stages(mounts).await?, ["draft.bin: lost_life"]);
+    let files = checkpoints(&stage_dir)?;
+    let (path, _) = files.first().ok_or("the edit left no checkpoint")?;
+    assert_eq!(std::fs::read(path)?, b"saved EDITion");
+    Ok(())
 }
