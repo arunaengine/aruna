@@ -155,8 +155,12 @@ fn finds_missing_groups() {
 
 #[test]
 fn migrated_node_agrees() {
-    for kind in built_kinds() {
-        let node = Checked::new(kind, 1);
+    // The second one has revoked keys and encrypted buckets.
+    for (kind, number) in built_kinds()
+        .into_iter()
+        .flat_map(|kind| [(kind, 1), (kind, 5)])
+    {
+        let node = Checked::new(kind, number);
         let new = node.dir.path().join("new");
         write_rows(&new, &node.new_rows());
         let files = [
@@ -166,9 +170,8 @@ fn migrated_node_agrees() {
 
         let found = Comparison::read(&files).unwrap();
 
-        assert_eq!(found.differences, Vec::<String>::new());
-        let dropped = format!("{}: 68 rows before and 0 on after", "metadata_holders");
-        assert_eq!(of_kind(&found.expected, &dropped).len(), 1);
+        assert_eq!(found.differences, Vec::<String>::new(), "node {number}");
+        assert_eq!(of_kind(&found.expected, "metadata_holders: ").len(), 1);
         assert!(found.to_string().contains("YES"), "{found}");
     }
 }
