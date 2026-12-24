@@ -248,14 +248,19 @@ impl DocumentSyncService {
     /// Each time the next page behind it comes along, and the cursor still ends the first one.
     fn add_ahead(
         &self,
-        topic_id: ::irokle::TopicId,
-        start: &Value,
+        (topic_id, genesis): (::irokle::TopicId, ::irokle::OpId),
+        cursor: &::irokle::ActorClock,
         page: &mut DocumentEventBatch,
     ) -> Result<()> {
+        // Own events are applied, so a publish between two passes must not end the scan.
+        let mut others = cursor.clone();
+        others.set(::irokle::actor_id_for(topic_id, self.node.peer_id()), 0);
+        let start = applied_cursor_value(self.node.storage(), topic_id, genesis, &others)?;
         let mut topics = self.read_ahead.lock();
-        let read = topics.remove(&topic_id).filter(|(from, ..)| from == start);
+        let read = topics.remove(&topic_id).filter(|(from, ..)| *from == start);
         let (mut end, mut ended) = (page.cursor.clone(), false);
-        if let Some((_, ahead, before)) = read {
+        if let Some((_, mut ahead, before)) = read {
+            ahead.merge(cursor);
             let next = self.document_event_batch(topic_id, &ahead, FRAME_LEN_LIMIT)?;
             // The page was applied before, so what still waits in it comes after what it waits for.
             page.events.splice(0..0, next.events);
@@ -266,7 +271,7 @@ impl DocumentSyncService {
         } else if !page.more {
             return Ok(());
         }
-        topics.insert(topic_id, (start.clone(), end, ended));
+        topics.insert(topic_id, (start, end, ended));
         Ok(())
     }
 
@@ -309,7 +314,7 @@ impl DocumentSyncService {
         }
         let start_value = applied_cursor_value(storage, topic_id, genesis, &cursor)?;
         let cursor_value = applied_cursor_value(storage, topic_id, genesis, &batch.cursor)?;
-        self.add_ahead(topic_id, &start_value, &mut batch)?;
+        self.add_ahead((topic_id, genesis), &cursor, &mut batch)?;
         let policies = self.shard_publishers.read();
         let policy = policies.get(&topic_id);
         let events = (batch.events.into_iter())

@@ -771,7 +771,8 @@ async fn waiting_page_progresses() {
 }
 
 // The create of an update on the second page comes with the third one, and the first page waits for
-// good. The maintenance starts the scan again, which then finds the update.
+// good. The maintenance starts the scan again, which then finds the update. What the node publishes
+// itself between two passes changes nothing.
 #[tokio::test]
 async fn retries_middle_page() {
     let topic = packed_topic(SHARDS[0]);
@@ -797,6 +798,10 @@ async fn retries_middle_page() {
                 service.restart_scans();
             }
             left = service.reconcile_document_topics(left).await.unwrap().left;
+            let own = created(SHARDS[0], 10 + pass + 5 * u64::from(restarted));
+            let own = vec![publishable(lifecycle_event(&own))];
+            let event = service.publish_documents(own, Vec::new()).await;
+            assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
         }
         assert!(left.is_empty(), "the passes end");
         assert!(row_of(&storage, &logged(&create)).await.is_some());
