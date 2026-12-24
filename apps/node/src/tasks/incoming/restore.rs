@@ -22,6 +22,8 @@ use aruna_ops_data::metadata::projection::ProjectionTimerOperation;
 use aruna_ops_data::replication::drain::RestoreDrainOperation;
 use aruna_ops_data::replication::mirror_repair::drain::RestoreTimerOperation;
 use aruna_ops_data::vfs::{STAGE_RETENTION_MS, TOMBSTONE_RETENTION_MS};
+use aruna_ops_identity::document_repository::GetConfigOperation;
+use aruna_ops_identity::placement::process_transitions::owes_transition;
 use aruna_ops_identity::sync::document_outbox::OutboxTimerOperation;
 use aruna_ops_work::jobs::drain::DrainTimerOperation;
 use aruna_ops_work::jobs::prune::PruneTimerOperation;
@@ -428,6 +430,7 @@ async fn durable_rearm_loop(
         // tick would scan the keyspace far more often than it can yield work.
         if ticks.is_multiple_of(DEAD_LETTER_TICKS) {
             sweep_dead_letters(&context).await;
+            restore_placement_timer(&context, &task_handle).await;
         }
         restore_materialization_timer(&context, &task_handle).await;
         restore_graph_prune(&context, &task_handle).await;
@@ -548,6 +551,23 @@ async fn restore_mirror_timer(context: &DriverContext) {
 async fn restore_outbox_timer(context: &DriverContext) {
     if let Err(error) = drive(OutboxTimerOperation::new(), context).await {
         warn!(%error, "Failed to restore document sync outbox timer");
+    }
+}
+
+/// Arms idle placements while this node owes a step of a transition. Whatever applied the change
+/// of the realm config that asks for the step may have ended before it could arm them.
+async fn restore_placement_timer(context: &DriverContext, task_handle: &TaskHandle) {
+    let Some(net_handle) = &context.net_handle else {
+        return;
+    };
+    let (realm_id, node_id) = (*net_handle.realm_id(), net_handle.node_id());
+    let config = drive(GetConfigOperation::new(realm_id), context).await;
+    if config.is_ok_and(|config| owes_transition(&config, node_id, unix_timestamp_millis())) {
+        let key = TaskKey::SyncPlacements { realm_id, node_id };
+        let armed = task_handle.schedule_idle_timer(key, Duration::ZERO).await;
+        if let TaskEvent::Error { message, .. } = armed {
+            warn!(message = %message, "Failed to arm the shard placements");
+        }
     }
 }
 
@@ -709,6 +729,82 @@ mod stop_tests {
         assert_eq!(seen_rx.recv().await, Some(TaskKey::PublishNodeInfo));
         let waited = started.elapsed();
         assert!(waited < INFO_PUBLISH_INTERVAL, "fired after {waited:?}");
+    }
+
+    // A change of the realm config that woke nobody asks this node for its barrier. The loop arms
+    // the placements for it, unless they run already, and no longer once the barrier is reported.
+    #[tokio::test]
+    async fn missed_transition_starts() {
+        use aruna_core::structs::identity::realm::RealmConfigDocument;
+        use aruna_core::structs::placement::transition::{
+            BucketBarrier, BucketPlan, PlacementTransition, TransitionLimits, TransitionPlan,
+        };
+        use aruna_runner::testing::{RecordingTaskHandler, local_net, test_context, write_entries};
+        let storage = aruna_storage::storage::memory::MemoryStorage::open();
+        let net = aruna_p2p::NetHandle::new(local_net(), storage.clone());
+        let net = net.await.expect("the net opens");
+        let (realm_id, node_id) = (*net.realm_id(), net.node_id());
+        let context = DriverContext {
+            net_handle: Some(net.clone()),
+            ..test_context(storage.clone())
+        };
+        let task_handle = TaskHandle::new();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::channel(1);
+        // The first run of the placements lasts until this is taken out.
+        let held = TaskKey::PublishNodeInfo;
+        seen_tx.send(held.clone()).await.expect("the channel opens");
+        let handler = Arc::new(RecordingTaskHandler { seen: seen_tx });
+        task_handle.set_inbound_handler(handler).await;
+
+        let mut transition = PlacementTransition::new(TransitionPlan {
+            transition_id: ulid::Ulid::from_parts(1, 1),
+            strategy_id: ulid::Ulid::from_parts(1, 2),
+            buckets: vec![BucketPlan {
+                bucket: 3,
+                old_holders: vec![node_id],
+                target_holders: vec![iroh::SecretKey::from_bytes(&[2; 32]).public()],
+                predecessor_epoch: 1,
+            }],
+            target_map_epoch: 2,
+            limits: TransitionLimits::default(),
+            created_by: node_id,
+            created_at_ms: 1,
+        });
+        let actor = aruna_core::structs::identity::auth::Actor {
+            node_id,
+            user_id: aruna_core::user::id::UserId::nil(realm_id),
+            realm_id,
+        };
+        let target = aruna_core::document::DocumentTarget::RealmConfig { realm_id };
+        let placements = TaskKey::SyncPlacements { realm_id, node_id };
+        for (reported, expected) in [(false, placements.clone()), (true, held.clone())] {
+            if reported {
+                transition.barriers.push(BucketBarrier {
+                    bucket: 3,
+                    reported_by: node_id,
+                    frontier: Vec::new(),
+                });
+            }
+            let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+            config.placement_transitions = vec![transition.clone()];
+            let value = config.to_bytes(&actor).expect("the config encodes").into();
+            let row = (target.storage_keyspace(), target.storage_key(), value);
+            write_entries(&storage, vec![row]).await;
+            restore_placement_timer(&context, &task_handle).await;
+            if !reported {
+                restore_placement_timer(&context, &task_handle).await;
+                let plan = task_handle.plan_shorten(placements.clone(), Duration::ZERO, 1);
+                let holder = plan.await.1.expect("the scheduler answers").holder;
+                assert_eq!(holder, Some(1), "nothing is armed behind the run");
+                assert_eq!(seen_rx.recv().await, Some(held.clone()));
+            }
+            restore_info_timer(&task_handle, Duration::from_millis(50)).await;
+            assert_eq!(seen_rx.recv().await, Some(expected));
+            if !reported {
+                assert_eq!(seen_rx.recv().await, Some(TaskKey::PublishNodeInfo));
+            }
+        }
+        net.shutdown().await;
     }
 
     // A stored renewal that restoration has not armed yet keeps its due time: it is armed at once
