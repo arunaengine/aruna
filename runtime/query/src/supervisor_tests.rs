@@ -182,3 +182,17 @@ async fn commit_wait_ends() {
     // A SQL query may hold its memory this long, and a commit has to outwait it.
     assert!(started.elapsed() > supervisor.config.classes[&WorkClass::Interactive].deadline);
 }
+
+#[tokio::test]
+async fn queries_delay_commits() {
+    use WorkClass::{Catalog, Interactive, Maintenance};
+    let dir = tempfile::tempdir().unwrap();
+    let server = node_supervisor(&dir, "exit 101", SupervisorConfig::server);
+    let desktop = node_supervisor(&dir, "exit 101", SupervisorConfig::desktop);
+    let queries = [Interactive, Interactive, Interactive, Catalog, Maintenance];
+
+    let on_server = refused(&server, &queries).await;
+    let on_desktop = refused(&desktop, &[Interactive, Catalog, Maintenance]).await;
+
+    assert_eq!((on_server, on_desktop), (vec![], vec![]));
+}

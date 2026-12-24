@@ -139,25 +139,28 @@ impl QuerySupervisor {
     }
 
     /// The slot and the memory a task of `class` holds while its worker runs. SQL is refused at
-    /// once when its slots are taken; table work waits, so writers of a table take turns.
+    /// once when either is taken; table work waits for the SQL and the commits before it.
     async fn admit(
         &self,
         class: WorkClass,
         limits: &ClassLimits,
     ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), QueryError> {
         let slots = self.slots.get(&class).ok_or(QueryError::Busy)?.clone();
-        let slot = match class {
-            WorkClass::Interactive => slots.try_acquire_owned().ok(),
-            WorkClass::Catalog | WorkClass::Maintenance => {
-                let slot = tokio::time::timeout(ADMIT_WAIT, slots.acquire_owned()).await;
-                slot.ok().and_then(Result::ok)
-            }
-        };
-        let slot = slot.ok_or(QueryError::Busy)?;
+        let budget = self.budget.clone();
         let mib = (limits.memory_bytes + self.config.headroom_bytes).div_ceil(MIB);
         let mib = u32::try_from(mib).map_err(|_| QueryError::Busy)?;
-        let memory = self.budget.clone().try_acquire_many_owned(mib);
-        Ok((slot, memory.map_err(|_| QueryError::Busy)?))
+        let permits = match class {
+            WorkClass::Interactive => (slots.try_acquire_owned().ok())
+                .and_then(|slot| Some((slot, budget.try_acquire_many_owned(mib).ok()?))),
+            WorkClass::Catalog | WorkClass::Maintenance => {
+                let permits = async {
+                    let slot = slots.acquire_owned().await.ok()?;
+                    Some((slot, budget.acquire_many_owned(mib).await.ok()?))
+                };
+                (tokio::time::timeout(ADMIT_WAIT, permits).await.ok()).flatten()
+            }
+        };
+        permits.ok_or(QueryError::Busy)
     }
 }
 
