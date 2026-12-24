@@ -1184,9 +1184,10 @@ impl VfsListOperation {
             group_id: grant.bucket.group_id,
             continuation_token: continuation,
             max_keys: Some(self.request.max_entries.max(1)),
+            // The marker of the directory is none of its entries, so the listing starts after it.
+            start_after: Some(prefix.clone()),
             prefix: Some(prefix),
             delimiter: Some("/".to_string()),
-            start_after: None,
         };
         let rule = VfsShows {
             scope: grant.scope.clone(),
