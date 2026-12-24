@@ -293,6 +293,53 @@ async fn missing_output_permanent() {
 }
 
 #[tokio::test]
+async fn unreadable_folder_permanent() {
+    // An unreadable folder or file in the task workspace fails permanently and names the path.
+    let root = tempdir().unwrap();
+    let backend = test_backend(root.path());
+    let context = identity_context();
+    drop(backend.state.control(&context).unwrap());
+    let directory = backend.state.attempt_dir(&context);
+    let locked = directory.join("workspace/root/out/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let secret = directory.join("workspace/root/out/secret.txt");
+    std::fs::write(&secret, b"data").unwrap();
+    let attempt = AttemptRecord {
+        attempt_epoch: 1,
+        pinned_image: "alpine".to_string(),
+        layout_digest: String::new(),
+        output_paths: vec!["/out/**".to_string(), "/out/secret.txt".to_string()],
+    };
+    write_json(&directory.join("attempt.json"), &attempt).unwrap();
+    let status = StatusRecord {
+        phase: AttemptPhase::Exited { code: 0 },
+        started_at_ms: Some(1),
+        finished_at_ms: 2,
+    };
+    write_json(&directory.join("status.json"), &status).unwrap();
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let listed = backend.list_outputs(&context, "/out/**").await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let error = listed.unwrap_err();
+    assert!(!error.retryable(), "{error}");
+    assert!(
+        matches!(&error, BackendError::InvalidSpec(reason) if reason.contains("/out/locked")),
+        "{error}"
+    );
+
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let fetched = backend.fetch_output(&context, "/out/secret.txt").await;
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let error = fetched.unwrap_err();
+    assert!(!error.retryable(), "{error}");
+    assert!(
+        matches!(&error, BackendError::InvalidSpec(reason) if reason.contains("/out/secret.txt")),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn dotted_job_temp() {
     let root = tempdir().unwrap();
     let backend = test_backend(root.path());
@@ -558,7 +605,8 @@ fn rejects_bind_separators() {
     for path in ["/in/a,b.txt", "/in/run:1/data.txt"] {
         let mut spec = identity_spec(&context);
         spec.security.run_as = process_identity();
-        spec.inputs.push(TaskInput::from_bytes(path, b"data".to_vec()));
+        spec.inputs
+            .push(TaskInput::from_bytes(path, b"data".to_vec()));
         assert!(
             matches!(
                 validate_spec(&context, &spec),
@@ -570,7 +618,9 @@ fn rejects_bind_separators() {
 
     let mut output = identity_spec(&context);
     output.security.run_as = process_identity();
-    output.output_paths.push("/out/run:1/result.txt".to_string());
+    output
+        .output_paths
+        .push("/out/run:1/result.txt".to_string());
     assert!(matches!(
         validate_spec(&context, &output),
         Err(BackendError::InvalidSpec(reason)) if reason.contains("must not contain")

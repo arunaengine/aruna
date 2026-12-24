@@ -341,9 +341,12 @@ impl ExecutorBackend for SlurmBackend {
                 "output is not a regular workspace file".to_string(),
             ));
         }
-        let size = candidate.metadata().map_err(io_error)?.len();
+        let file = tokio::fs::File::open(&candidate)
+            .await
+            .map_err(|error| output_error(error, path))?;
+        let size = file.metadata().await.map_err(io_error)?.len();
         let (tx, rx) = mpsc::channel(4);
-        tokio::spawn(stream_file(candidate, tx));
+        tokio::spawn(stream_file(file, tx));
         Ok(TaskOutput {
             size,
             chunks: Box::pin(ChannelStream(rx)),

@@ -2182,6 +2182,14 @@ fn ended(code: &str) -> Result<(), BackendError> {
     exec_result(serde_json::from_value(status).expect("an exec status"))
 }
 
+// A folder the helper may not read stays unreadable, so the job fails and is not tried again.
+#[test]
+fn unreadable_output_permanent() {
+    let error = ended("5").unwrap_err();
+    assert!(!error.retryable(), "{error}");
+    assert!(ended("1").unwrap_err().retryable());
+}
+
 // The helper's own exit code for a missing output is a fact about the task; any other failed
 // exec may pass.
 #[tokio::test]

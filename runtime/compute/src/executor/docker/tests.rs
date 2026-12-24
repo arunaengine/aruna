@@ -1284,7 +1284,11 @@ async fn keeps_failed_container() {
             .await
             .unwrap();
 
-        assert_eq!(!removed.load(Ordering::SeqCst), kept, "exit code {exit_code}");
+        assert_eq!(
+            !removed.load(Ordering::SeqCst),
+            kept,
+            "exit code {exit_code}"
+        );
         assert_eq!(backend.inspect(&fence().attempt).await.is_ok(), kept);
         daemon.abort();
     }
