@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -12,7 +13,7 @@ use aruna_core::events::Event;
 use aruna_core::git::GitNode;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{DOCUMENT_JOB_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE};
-use aruna_core::metadata::api::{ExportMetadataResult, RoCrateExportView};
+use aruna_core::metadata::api::{ExportMetadataResult, MetadataListOrder, RoCrateExportView};
 use aruna_core::metadata::{
     ApplyRoCrateRequest, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
     MetadataEventRecord, MetadataGraphPolicy, MetadataQueryResults, MetadataRequestDurability,
@@ -38,6 +39,7 @@ use crate::metadata::delete_document::DeleteDocumentOperation;
 use crate::metadata::local_query::LocalQueryOperation;
 use crate::metadata::materialization_queue::MaterializationBatchOperation;
 use crate::metadata::projection::ProjectEventsOperation;
+use crate::metadata::record_page::{RecordPageOperation, RecordWalk};
 use crate::metadata::text_search::LocalSearchOperation;
 use crate::tests::metadata_api::{public_record, rename_payload};
 
@@ -212,6 +214,22 @@ async fn read_steady(context: &DriverContext, record: &MetadataRegistryRecord) {
     }
 }
 
+/// The latest documents of all groups: each of `known` is there once, however often it changes.
+async fn list_recent(context: &DriverContext, known: &mut BTreeSet<Ulid>) {
+    let walk = RecordWalk {
+        group_id: None,
+        order: MetadataListOrder::Recent,
+        after: None,
+        pending: false,
+    };
+    let page = drive(RecordPageOperation::new(walk, 1_000), context).await;
+    let records = page.expect("the list is read").records;
+    let listed: BTreeSet<_> = records.iter().map(|record| record.document_id).collect();
+    assert_eq!(listed.len(), records.len(), "a document is listed twice");
+    assert!(listed.is_superset(known), "a changing document is missing");
+    *known = listed;
+}
+
 fn local_node() -> NodeId {
     iroh::SecretKey::from_bytes(&[3; 32]).public()
 }
@@ -252,7 +270,9 @@ fn start_readers(
         let record = documents[reader % DOCUMENTS].clone();
         let steady = documents[DOCUMENTS - 1].clone();
         tokio::spawn(async move {
+            let mut known = BTreeSet::new();
             while !ended.load(Ordering::SeqCst) {
+                list_recent(&context, &mut known).await;
                 read.fetch_add(read_open(&context, &record).await, Ordering::SeqCst);
                 if has_steady {
                     read_steady(&context, &steady).await;
