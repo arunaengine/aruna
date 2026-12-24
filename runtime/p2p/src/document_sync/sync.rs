@@ -39,9 +39,9 @@ impl DocumentSyncService {
         let selection = self.sync_peer_selection(&peers, &topic_id)?;
         self.log_peer_selection(topic_id, &selection);
         self.allow_sync_peers(&selection.peers)?;
-        let round = selection.round;
+        let turn = selection.turn();
         let result = self.sync_topic(topic_id, selection).await;
-        self.advance_cursor(topic_id, round)?;
+        self.advance_cursor(topic_id, turn)?;
         self.flush_database()?;
         result
     }
@@ -180,11 +180,16 @@ impl DocumentSyncService {
         current_cursor(&self.fanout_cursors, topic_id, genesis)
     }
 
+    /// Moves on from the `turn` of a selection. One that took every peer has none, so its topic
+    /// needs no commit here.
     pub(in crate::document_sync) fn advance_cursor(
         &self,
         topic_id: ::irokle::TopicId,
-        round: u64,
+        turn: Option<u64>,
     ) -> Result<()> {
+        let Some(round) = turn else {
+            return Ok(());
+        };
         let Some(genesis) = self.topic_genesis(topic_id)? else {
             return Ok(());
         };
@@ -360,18 +365,18 @@ impl DocumentSyncService {
             return Ok(());
         }
         type SyncGroups =
-            BTreeMap<BTreeSet<PeerId>, (PeerSelection, Vec<(::irokle::TopicId, u64)>)>;
+            BTreeMap<BTreeSet<PeerId>, (PeerSelection, Vec<(::irokle::TopicId, Option<u64>)>)>;
         for chunk in topic_ids.chunks(BATCH_TOPIC_LIMIT) {
             let mut groups: SyncGroups = BTreeMap::new();
             for topic_id in chunk.iter().copied() {
                 let selection = self.sync_peer_selection(peers, &topic_id)?;
-                let round = selection.round;
+                let turn = selection.turn();
                 let selected = selection.peers.clone();
                 if let Some((group, topics)) = groups.get_mut(&selected) {
                     group.truncated |= selection.truncated;
-                    topics.push((topic_id, round));
+                    topics.push((topic_id, turn));
                 } else {
-                    groups.insert(selected, (selection, vec![(topic_id, round)]));
+                    groups.insert(selected, (selection, vec![(topic_id, turn)]));
                 }
             }
             for (_, (selection, topics)) in groups {
@@ -385,8 +390,8 @@ impl DocumentSyncService {
                     .map(|(topic_id, _)| *topic_id)
                     .collect::<Vec<_>>();
                 let result = self.sync_topic_batch(&topic_ids, selection, push).await;
-                for (topic_id, round) in topics {
-                    self.advance_cursor(topic_id, round)?;
+                for (topic_id, turn) in topics {
+                    self.advance_cursor(topic_id, turn)?;
                 }
                 result?;
             }
@@ -472,12 +477,13 @@ impl DocumentSyncService {
         let selection = self.sync_peer_selection(peers, &topic_id)?;
         self.log_peer_selection(topic_id, &selection);
         self.allow_sync_peers(&selection.peers)?;
+        let turn = selection.turn();
         let mut first_error = None;
         for peer in selection.peers {
             match self.bootstrap_from_peer(topic_id, peer).await {
                 Ok(()) => match self.has_topic(topic_id) {
                     Ok(true) => {
-                        self.advance_cursor(topic_id, selection.round)?;
+                        self.advance_cursor(topic_id, turn)?;
                         return Ok(());
                     }
                     Ok(false) => {
@@ -503,7 +509,7 @@ impl DocumentSyncService {
             }
         }
         // Advance after attempted peers so omitted candidates rotate into the next retry.
-        self.advance_cursor(topic_id, selection.round)?;
+        self.advance_cursor(topic_id, turn)?;
         Err(first_error.unwrap_or_else(|| {
             NetError::Bootstrap(format!(
                 "no peers available to bootstrap document sync topic {topic_id}"
