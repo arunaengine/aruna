@@ -7,7 +7,9 @@ use aruna_core::job_request::LABEL_TAG_PREFIX;
 use aruna_core::structs::execution::job::family::{
     ExecutionRole, OutputSet, PhysicalExecutionState, ProjectedExecution,
 };
-use aruna_core::structs::execution::job::input::{InputMode, InputSelection, OutputDestination};
+use aruna_core::structs::execution::job::input::{
+    InputMode, InputSelection, OutputDestination, WORKFLOW_CONTROL_TAG,
+};
 use aruna_core::structs::execution::job::local::OutputObject;
 use aruna_core::structs::storage::node_info::{LOCATION_LABEL_KEY, NODE_LABEL_KEY};
 use aruna_workflow_contract::settings::StepPlacement;
@@ -110,6 +112,8 @@ fn maps_task_placement() {
     let prefix = format!("{}/tasks/run-7-1/work", run.run_id);
     assert_eq!(work.destination, OutputDestination::RunArea { prefix });
     assert_eq!(work.destination_node_id, None);
+    // The child reads here which files of the work folder are the step's results.
+    assert_eq!(spec.tags[WORKFLOW_CONTROL_TAG], "/uwe/control");
 
     // The task's own site wins over the run's; no site leaves the task free.
     request.site = Some("eu-central".into());
@@ -380,7 +384,9 @@ fn reports_failed_child() {
     // The script's own non-zero exit code still counts as the task's result.
     let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
     let files = BTreeMap::from([("exit".to_owned(), b"3\n".to_vec())]);
-    let _ = task.collected(summary, files).unwrap();
+    let change = task.collected(summary, files).unwrap();
+    // The task's record says why its child failed, such as a work folder with too many files.
+    assert!(format!("{change:?}").contains("input staging failed"));
     let TaskStep::Finished(ref finished) = task.step else {
         panic!("expected a finished task, got {:?}", task.step);
     };

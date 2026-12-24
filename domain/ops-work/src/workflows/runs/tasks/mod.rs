@@ -1173,6 +1173,8 @@ impl RunTaskOperation {
         let mut task = self.record(state);
         task.child_job_id = Some(summary.job_id);
         task.exit_code = exit_code;
+        // Such as a work folder with more files than the child kept.
+        task.error = summary.error.filter(|_| summary.failed);
         task.started_at_ms = finished.started.map(|seconds| (seconds * 1000.0) as u64);
         task.finished_at_ms = Some(self.now_ms);
         task.stdout_tail = finished.stdout_tail.clone();

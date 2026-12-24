@@ -3,15 +3,16 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::effect::{ComputeAnswer, ComputeRequest, OutputBody, OutputFailure};
-use aruna_core::compute::{FenceContext, has_wildcard};
-use aruna_core::effects::Effect;
-use aruna_core::events::Event;
+use aruna_core::compute::{FenceContext, has_wildcard, normalize_container_path};
+use aruna_core::effects::{BlobEffect, Effect};
+use aruna_core::events::{BlobEvent, Event};
 use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobEffect, JobEvent};
 use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
@@ -19,7 +20,7 @@ use aruna_core::operation::Operation;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
 use aruna_core::structs::execution::job::input::{
-    ExecutionSpec, OutputSelection, WORKFLOW_RUN_TAG, is_run_area,
+    ExecutionSpec, OutputSelection, WORKFLOW_CONTROL_TAG, WORKFLOW_RUN_TAG, is_run_area,
 };
 use aruna_core::structs::execution::job::local::{
     AttemptControl, JobError, JobRecord, OutputObject,
@@ -111,6 +112,9 @@ pub struct Captured {
 
 type CaptureNext = Result<Next<Captured>, JobError>;
 
+/// The largest control file of a step that is read to find its results.
+const CONTROL_LIMIT: u64 = 4 * 1024 * 1024;
+
 /// Exports every declared file output under one write-ahead commit reservation, so an
 /// interrupted capture replays into the same versions.
 #[derive(Debug, PartialEq)]
@@ -119,6 +123,9 @@ pub struct CaptureOutputsOperation {
     /// The run area bucket the declared outputs were bound to, which may not exist yet.
     area: Option<String>,
     declared: VecDeque<OutputSelection>,
+    /// The declared results of a workflow step that succeeded, the only files kept of its work
+    /// folder; `None` keeps every file.
+    results: Option<HashSet<PathBuf>>,
     selections: Vec<OutputSelection>,
     destinations: Vec<(NodeId, String, String)>,
     buckets: VecDeque<String>,
@@ -162,6 +169,8 @@ impl Operation for CaptureOutputsOperation {
     fn next(&mut self, result: IoResult) -> CaptureNext {
         match std::mem::replace(&mut self.step, CaptureStep::Put) {
             CaptureStep::Area => self.area_created(result),
+            CaptureStep::Control(output, name) => self.control_opened(result, output, name),
+            CaptureStep::Collect(output, name) => self.control_read(result, output, name),
             CaptureStep::Resolve(output) => self.wildcard_listed(result, output),
             CaptureStep::Hint(bucket) => self.hint_read(result, bucket),
             CaptureStep::Reserve => self.commits_reserved(result),
@@ -182,6 +191,7 @@ impl CaptureOutputsOperation {
             scope: Arc::new(scope),
             area,
             declared,
+            results: None,
             selections: Vec::new(),
             destinations: Vec::new(),
             buckets: VecDeque::new(),
@@ -208,15 +218,81 @@ impl CaptureOutputsOperation {
                 self.selections.push(output);
                 continue;
             }
-            let scope = self.scope.clone();
-            let request = ComputeRequest::ListOutputs {
-                pattern: output.container_path.clone(),
-                until_stop: scope.until_stop,
+            let control = self.scope.spec.tags.get(WORKFLOW_CONTROL_TAG);
+            return match control {
+                Some(control) if !output.container_path.starts_with(control.as_str()) => {
+                    self.open_control(output, "exit")
+                }
+                _ => self.list(output),
             };
-            let call = attempt_call(&scope.backend, &scope.fence, request);
-            return self.call(CaptureStep::Resolve(output), call);
         }
         self.plan()
+    }
+
+    fn list(&mut self, output: OutputSelection) -> CaptureNext {
+        let request = ComputeRequest::ListOutputs {
+            pattern: output.container_path.clone(),
+            until_stop: self.scope.until_stop,
+        };
+        let call = attempt_call(&self.scope.backend, &self.scope.fence, request);
+        self.call(CaptureStep::Resolve(output), call)
+    }
+
+    /// Opens a control file of a step before its work folder is listed: `exit` says whether the
+    /// step succeeded, and `manifest` then names its declared results.
+    fn open_control(&mut self, output: OutputSelection, name: &'static str) -> CaptureNext {
+        let scope = self.scope.clone();
+        let control = scope.spec.tags.get(WORKFLOW_CONTROL_TAG);
+        let request = ComputeRequest::FetchOutput {
+            path: format!("{}/{name}", control.ok_or(IoError::Unfinished)?),
+            until_stop: scope.until_stop,
+        };
+        let call = attempt_call(&scope.backend, &scope.fence, request);
+        self.call(CaptureStep::Control(output, name), call)
+    }
+
+    fn control_opened(
+        &mut self,
+        result: IoResult,
+        output: OutputSelection,
+        name: &'static str,
+    ) -> CaptureNext {
+        match compute_answer(result)? {
+            ComputeAnswer::Output(Ok(body)) if body.size <= CONTROL_LIMIT => {
+                let collect = BlobEffect::CollectStream {
+                    blob: body.bytes,
+                    limit: Some(CONTROL_LIMIT),
+                };
+                self.call(CaptureStep::Collect(output, name), IoCall::blob(collect))
+            }
+            ComputeAnswer::Output(Err(error)) if error.retryable() => {
+                Err(output_read_error(&error))
+            }
+            // Without this file nothing says that the step succeeded, so its whole folder counts.
+            ComputeAnswer::Output(_) => self.list(output),
+            ComputeAnswer::Stopped => Err(capture_cancelled()),
+            _ => Err(no_backend()),
+        }
+    }
+
+    fn control_read(
+        &mut self,
+        result: IoResult,
+        output: OutputSelection,
+        name: &'static str,
+    ) -> CaptureNext {
+        let BlobEvent::StreamCollected { bytes: Ok(bytes) } = result.blob()? else {
+            let message = format!("the control file `{name}` of the step could not be read");
+            return Err(JobError::retryable(message));
+        };
+        if name == "exit" && bytes.trim_ascii() == b"0" {
+            return self.open_control(output, "manifest");
+        }
+        if name == "manifest" {
+            let work = output.path_prefix.as_deref().unwrap_or_default();
+            self.results = Some(manifest_paths(&bytes, work));
+        }
+        self.list(output)
     }
 
     fn plan(&mut self) -> CaptureNext {
@@ -343,6 +419,10 @@ impl CaptureOutputsOperation {
             ComputeAnswer::Stopped => return Err(capture_cancelled()),
             _ => return Err(no_backend()),
         };
+        // A manifest names files and folders; what lies below a named folder belongs to it.
+        if let Some(results) = &self.results {
+            matched.retain(|path| Path::new(path).ancestors().any(|at| results.contains(at)));
+        }
         matched.sort();
         matched.dedup();
         debug!(
@@ -435,6 +515,9 @@ impl CaptureOutputsOperation {
 enum CaptureStep {
     /// The group's run area bucket on this node is created when it is missing.
     Area,
+    /// A control file of a step is opened and then read, before its work folder is listed.
+    Control(OutputSelection, &'static str),
+    Collect(OutputSelection, &'static str),
     Resolve(OutputSelection),
     Hint(String),
     Reserve,
@@ -875,6 +958,16 @@ enum PutStep {
     DeleteCopy,
     DeleteStage,
     Announce,
+}
+
+/// The files and folders below `work` that the manifest of a step's wrapper names. A result at an
+/// absolute path is copied below the control folder, so it is left out.
+fn manifest_paths(manifest: &[u8], work: &str) -> HashSet<PathBuf> {
+    (String::from_utf8_lossy(manifest).split('\n'))
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, path)| !path.starts_with('/'))
+        .filter_map(|(_, path)| normalize_container_path(&format!("{work}/{path}")).ok())
+        .collect()
 }
 
 fn no_backend() -> JobError {

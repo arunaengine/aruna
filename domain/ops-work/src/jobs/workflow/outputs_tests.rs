@@ -8,7 +8,8 @@ use aruna_core::compute::BackendError;
 use aruna_core::keyspaces::REPLICATION_OBLIGATION_KEYSPACE;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::job::input::{
-    InputMode, InputSelection, InputSource, OutputDestination, run_area_bucket,
+    InputMode, InputSelection, InputSource, OutputDestination, WORKFLOW_CONTROL_TAG,
+    run_area_bucket,
 };
 use aruna_core::structs::execution::job::local::{JobErrorKind, OutputCommitIntent};
 use aruna_core::structs::execution::workflow_run::{CacheScope, RunState};
@@ -304,6 +305,109 @@ fn captures_large_folder() {
     let excess = captured.excess.expect("the run wrote too many files");
     assert_eq!(excess.kind, JobErrorKind::Permanent);
     assert!(excess.message.contains("1029 output files"), "{excess:?}");
+}
+
+/// The capture of a workflow step's work folder.
+fn step_capture() -> CaptureOutputsOperation {
+    let mut work = output("/uwe/work/**", node());
+    work.path_prefix = Some("/uwe/work".to_string());
+    let mut spec = spec_with(work);
+    let control = "/uwe/control".to_string();
+    spec.tags.insert(WORKFLOW_CONTROL_TAG.to_string(), control);
+    CaptureOutputsOperation::new(scope_of(spec, false))
+}
+
+/// Answers the open and the read of the step's control file `name` with `text`.
+fn answer_control(capture: &mut CaptureOutputsOperation, text: &str) -> CaptureNext {
+    let body = OutputBody {
+        size: text.len() as u64,
+        bytes: BackendStream::empty(),
+        failure: OutputFailure::default(),
+    };
+    capture.next(compute(ComputeAnswer::Output(Ok(body))))?;
+    let bytes = Ok(text.as_bytes().to_vec());
+    let read = Event::Blob(Box::new(BlobEvent::StreamCollected { bytes }));
+    capture.next(IoResult::Event(Box::new(read)))
+}
+
+fn control_call(name: &str) -> CaptureNext {
+    let request = ComputeRequest::FetchOutput {
+        path: format!("/uwe/control/{name}"),
+        until_stop: false,
+    };
+    Ok(Next::Call(attempt_call("docker", &fence(), request)))
+}
+
+/// The paths a step saves of its results and of 1,100 temporary files.
+fn step_saves(capture: &mut CaptureOutputsOperation) -> Vec<String> {
+    let results = ["out.txt", "plots/deep/a.png", "sub/b.txt", "sub/b.txt.log"];
+    let files = results.into_iter().map(str::to_string);
+    let files = files.chain((0..1100).map(|index| format!("tmp/{index:04}")));
+    let listed = files.map(|name| format!("/uwe/work/{name}")).collect();
+    let next = capture.next(compute(ComputeAnswer::Outputs(Ok(listed))));
+    assert!(next.is_ok(), "{next:?}");
+    let saved = capture.selections.iter();
+    saved.map(|output| output.container_path.clone()).collect()
+}
+
+// A step that succeeded saves the files and folders its manifest names, never its other files.
+#[test]
+fn step_saves_results() {
+    let mut capture = step_capture();
+    assert_eq!(capture.first(), control_call("exit"));
+    assert_eq!(
+        answer_control(&mut capture, "0\n"),
+        control_call("manifest")
+    );
+    let manifest = "file out.txt\nfile sub//b.txt\ndirectory plots\nfile /data/x\nfile ../y\n";
+    answer_control(&mut capture, manifest).unwrap();
+    assert_eq!(
+        step_saves(&mut capture),
+        [
+            "/uwe/work/out.txt",
+            "/uwe/work/plots/deep/a.png",
+            "/uwe/work/sub/b.txt"
+        ]
+    );
+    assert_eq!(capture.captured.excess, None);
+
+    // A manifest that names the work folder itself names every file.
+    let mut whole = step_capture();
+    whole.first().unwrap();
+    answer_control(&mut whole, "0\n").unwrap();
+    answer_control(&mut whole, "directory .\n").unwrap();
+    assert_eq!(step_saves(&mut whole).len(), MAX_EXECUTION_OUTPUTS);
+    // One without a result saves nothing.
+    let mut none = step_capture();
+    none.first().unwrap();
+    answer_control(&mut none, "0\n").unwrap();
+    answer_control(&mut none, "").unwrap();
+    assert!(step_saves(&mut none).is_empty());
+}
+
+// A step that failed, or left no exit code, keeps the first files of its whole work folder.
+#[test]
+fn failed_step_kept() {
+    let missing = || BackendError::InvalidSpec("no such file".to_string());
+    for exit in [Some("3\n"), None] {
+        let mut capture = step_capture();
+        capture.first().unwrap();
+        match exit {
+            Some(code) => answer_control(&mut capture, code),
+            None => capture.next(compute(ComputeAnswer::Output(Err(missing())))),
+        }
+        .unwrap();
+        let saved = step_saves(&mut capture);
+        assert_eq!(saved.len(), MAX_EXECUTION_OUTPUTS);
+        assert_eq!(saved[4], "/uwe/work/tmp/0000");
+        let excess = capture.captured.excess.expect("some files are missing");
+        assert!(excess.message.contains("1104 output files"), "{excess:?}");
+    }
+    let lost = BackendError::Unavailable("lost".to_string());
+    let mut capture = step_capture();
+    capture.first().unwrap();
+    let answer = compute(ComputeAnswer::Output(Err(lost.clone())));
+    assert_eq!(capture.next(answer), Err(output_read_error(&lost)));
 }
 
 // A local destination's bucket is read for its hint; a remote one has none here.
