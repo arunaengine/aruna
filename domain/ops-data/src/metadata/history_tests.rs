@@ -13,7 +13,7 @@ use aruna_core::document::{
 use aruna_core::document_apply::ApplyError;
 use aruna_core::document_apply::create::CreateBatchPlan;
 use aruna_core::document_apply::events::{ApplyEventPlan, ApplyOutcome};
-use aruna_core::effects::Effect;
+use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
 use aruna_core::git::{CaptureMark, GitAnswer, GitNode};
@@ -21,8 +21,8 @@ use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     DOCUMENT_IRI_KEYSPACE, EVENT_JOURNAL_KEYSPACE, IRI_INDEX_KEYSPACE,
-    MATERIALIZATION_CAPTURE_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
-    SYNC_REVISION_KEYSPACE,
+    MATERIALIZATION_CAPTURE_KEYSPACE, PENDING_PROJECTION_KEYSPACE, SHARD_MANIFEST_KEYSPACE,
+    SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
@@ -32,7 +32,9 @@ use aruna_core::metadata::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW, SourceEvent};
 use aruna_core::row_plan::PlanOperation;
-use aruna_core::storage_entries::{iri_reference_key, shard_revision_read, shard_revision_value};
+use aruna_core::storage_entries::{
+    iri_reference_key, pending_projection_target, shard_revision_read, shard_revision_value,
+};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{
@@ -125,12 +127,16 @@ struct Holder {
     _files: tempfile::TempDir,
 }
 
-/// Runs an operation as if the clock were past every retry, on a node with a Git store.
+/// Runs an operation as if the clock were ahead by so many milliseconds, without its pauses and
+/// on a node with a Git store.
 #[derive(Debug, PartialEq)]
-struct Later<O>(O);
+struct Ahead<O>(O, u64);
 
-impl<O: Operation> Later<O> {
+impl<O: Operation> Ahead<O> {
     fn turn(&mut self, next: Next<O::Output>) -> Result<Next<O::Output>, O::Error> {
+        if let Next::Call(IoCall::Delay(_)) = &next {
+            return self.next(IoResult::Woke);
+        }
         if let Next::Call(IoCall::Effect(effect)) = &next
             && matches!(**effect, Effect::Git(_))
         {
@@ -141,7 +147,7 @@ impl<O: Operation> Later<O> {
     }
 }
 
-impl<O: Operation> Operation for Later<O> {
+impl<O: Operation> Operation for Ahead<O> {
     type Output = O::Output;
     type Error = O::Error;
 
@@ -150,7 +156,7 @@ impl<O: Operation> Operation for Later<O> {
     }
 
     fn stamp(&mut self, now_ms: u64) {
-        self.0.stamp(now_ms + LATER_MS);
+        self.0.stamp(now_ms + self.1);
     }
 
     fn first(&mut self) -> Result<Next<O::Output>, O::Error> {
@@ -281,9 +287,9 @@ impl Holder {
         drive(entry, &self.context).await.expect("a create");
     }
 
-    /// Changes a document or its visibility; a graph still behind refuses for a retry. Every
-    /// third change replaces the crate, so that references go.
-    async fn update(&self, document_id: Ulid, public: Option<bool>, number: usize) {
+    /// Changes a document or its visibility and tells whether that was accepted; a graph still
+    /// behind refuses for a retry. Every third change replaces the crate, so that references go.
+    async fn update(&self, document_id: Ulid, public: Option<bool>, number: usize) -> bool {
         let mutation = match number.is_multiple_of(3) {
             true => UpdateDocumentMutation::ReplaceRoCrate {
                 jsonld: crate_json(&format!("Replaced {number}"), "publicdomain/zero/1.0/"),
@@ -303,13 +309,13 @@ impl Holder {
             expected_revision: None,
         });
         let entry = UpdateEntryOperation::new(update, Some(self.node_id));
-        match drive(entry, &self.context).await {
-            Ok(_)
-            | Err(
+        match drive(Ahead(entry, 0), &self.context).await {
+            Ok(_) => true,
+            Err(
                 UpdateDocumentError::GraphPending { .. }
                 | UpdateDocumentError::GraphChanged
                 | UpdateDocumentError::MetadataError(MetadataError::GraphNotFound),
-            ) => {}
+            ) => false,
             Err(error) => panic!("the update of {document_id} failed: {error:?}"),
         }
     }
@@ -333,9 +339,13 @@ impl Holder {
     async fn work(&self) -> usize {
         self.project().await;
         let build = MaterializationBatchOperation::new(GitNode::default(), 4, false);
-        let built = drive(Later(build), &self.context).await.expect("a pass");
+        let built = drive(Ahead(build, LATER_MS), &self.context)
+            .await
+            .expect("a pass");
         let prune = PruneBatchOperation::new(self.context.node_scope());
-        drive(Later(prune), &self.context).await.expect("a prune");
+        drive(Ahead(prune, LATER_MS), &self.context)
+            .await
+            .expect("a prune");
         built.processed
     }
 
@@ -392,7 +402,7 @@ impl Holder {
                 message.events.extend(companions);
             }
         }
-        let effect = aruna_core::effects::StorageEffect::BatchDelete {
+        let effect = StorageEffect::BatchDelete {
             deletes,
             txn_id: None,
         };
@@ -765,7 +775,10 @@ async fn follow(seed: u64) {
             }
             (0..=4, Some(document_id)) => {
                 let public = [None, Some(true), Some(false)][below(&mut random, 3)];
-                holders[at].update(document_id, public, turn).await;
+                if !holders[at].update(document_id, public, turn).await {
+                    holders[at].work().await;
+                    holders[at].update(document_id, public, turn).await;
+                }
             }
             (5, Some(document_id)) => holders[at].delete(document_id).await,
             (6..=8, _) if !holders[at].inbox.is_empty() => {
@@ -863,7 +876,9 @@ async fn meet(work: Work, at: usize) -> bool {
     let holder = &holders[1];
     let one = async {
         match work {
-            Work::Update => holder.update(document_id, None, 2).await,
+            Work::Update => {
+                holder.update(document_id, None, 2).await;
+            }
             Work::Delete => holder.delete(document_id).await,
             Work::Project => holder.project().await,
             Work::Build => {
@@ -884,6 +899,65 @@ async fn meet(work: Work, at: usize) -> bool {
     holders[0].inbox.extend(messages);
     settle(&mut holders).await;
     true
+}
+
+// A crate that replaces another takes back all of it, also when the graph of the other one was not
+// built yet: a public revision must not show the words of the private one before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replaced_words_go() {
+    let mut holder = Holder::new(1).await;
+    holder.create(0, true).await;
+    holder.project().await;
+    holder.published().await;
+    let document_id = holder.live()[0];
+    assert!(
+        !holder.update(document_id, Some(false), 3).await,
+        "no graph"
+    );
+    holder.work().await;
+    assert!(holder.update(document_id, Some(false), 3).await);
+    if !holder.update(document_id, Some(true), 6).await {
+        holder.work().await;
+        assert!(holder.update(document_id, Some(true), 6).await);
+    }
+    holder.work().await;
+    // An export shows one name of several, so the graph itself is asked.
+    let graph_iri = MetadataRegistryRecord::graph_iri_for(document_id);
+    let snapshot = MetadataEffect::GraphSnapshot { graph_iri };
+    let snapshot = send_metadata_effect(&holder.context, snapshot).await;
+    let Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) = snapshot else {
+        panic!("the graph is there: {snapshot:?}");
+    };
+    let objects = snapshot.quads.iter().map(|quad| quad.object.0.as_str());
+    let names: Vec<&str> = objects.filter(|name| name.contains("Replaced")).collect();
+    assert_eq!(names, ["\"Replaced 6\""]);
+}
+
+// The marker of a create stays while no holder can open its topic. Its graph is there, so it holds
+// back no change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kept_marker_passes() {
+    let mut holder = Holder::new(1).await;
+    for (number, as_crate) in [(0, true), (1, false)] {
+        holder.create(number, as_crate).await;
+        let markers = holder.rows(PENDING_PROJECTION_KEYSPACE, &[]).await;
+        holder.work().await;
+        holder.published().await;
+        let (document_id, _) = pending_projection_target(&markers[0].0).unwrap();
+        let writes = markers.into_iter();
+        let writes =
+            writes.map(|(key, value)| (PENDING_PROJECTION_KEYSPACE, key.into(), value.into()));
+        let effect = StorageEffect::BatchWrite {
+            writes: writes.collect(),
+            txn_id: None,
+        };
+        (holder.context.storage_handle)
+            .send_storage_effect(effect)
+            .await;
+        assert!(holder.update(document_id, None, 3).await);
+        holder.work().await;
+        assert_eq!(holder.rows(PENDING_PROJECTION_KEYSPACE, &[]).await, []);
+    }
 }
 
 // Two writers of one row, at every storage call: neither loses what the other wrote.
