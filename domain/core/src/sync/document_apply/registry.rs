@@ -116,7 +116,8 @@ impl RowPlan for RegistryUpsertPlan {
         {
             return Ok(Planned::output(PlacementOutcome::Rejected));
         }
-        // A node with the graph lets new readers in once that graph shows the change itself.
+        // A node with the graph lets new readers in once that graph shows the change itself. One that
+        // handed the document over never gets that change and waits too, so it shows no older text.
         let status = materialization_status_key(record.document_id);
         let opens = record.public
             && existing.as_ref().is_some_and(|existing| !existing.public)
