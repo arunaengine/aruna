@@ -624,10 +624,16 @@ fn merge_moves_everything() {
     let mut operation = writer(config(a, b));
     let reads = cut_off(&mut operation, realm_bytes.clone());
     assert!(matches!(reads, Ok(Next::Call(IoCall::Read(_)))));
+    // The survivor is stored as active, although changes of its status contradict.
+    let path = format!("user.attributes.{DEACTIVATED_ATTRIBUTE}");
+    let mut contradicted = AdminDocumentState::new(AdminDocumentTarget::User { user_id: a });
+    let mut contradiction = aruna_core::testing::admin_conflict(&path, 13, 14);
+    contradiction.values[0].value = Some("true".to_string());
+    contradicted.conflicts.insert(path, contradiction);
     let scan = operation.next(read(vec![
         bytes(&survivor),
         bytes(&merged),
-        None,
+        Some(reducer_state_entry(&contradicted).unwrap().2),
         None,
         None,
         None,
@@ -675,6 +681,7 @@ fn merge_moves_everything() {
         .unwrap()
     };
     let (a_after, b_after, c_after) = (stored(a), stored(b), stored(c));
+    assert!(a_after.is_deactivated(), "the contradiction holds");
     assert!(a_after.subject_ids.iter().any(|item| item == "subject-b"));
     assert_eq!(a_after.merged_user_ids(), vec![b, c]);
     assert_eq!(

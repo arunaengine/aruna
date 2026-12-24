@@ -436,13 +436,18 @@ pub fn materialize_user_operation(
         }
         _ => {}
     }
-    // Contradicting changes never switch an account on, whichever change came last.
+    hold_account_status(&mut user, reducer_state);
+
+    user
+}
+
+/// Keeps `user` switched off while changes of its status contradict, whichever change came last.
+/// Everything that writes an account after a change applies this.
+pub fn hold_account_status(user: &mut User, reducer_state: &AdminDocumentState) {
     if let Some(status) = reducer_state.contradicted_status() {
         user.attributes
             .insert(DEACTIVATED_ATTRIBUTE.to_string(), status);
     }
-
-    user
 }
 
 fn overlay_group_roles(group: &mut Group, reducer_state: &AdminDocumentState) {

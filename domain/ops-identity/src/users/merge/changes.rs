@@ -10,6 +10,7 @@ use aruna_core::document::{DocumentChange, DocumentTarget};
 use aruna_core::errors::ConversionError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE};
+use aruna_core::reducer::overlay::hold_account_status;
 use aruna_core::storage_entries::{subject_index_key, subject_index_value, sync_revision_entry};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::identity::user::User;
@@ -202,6 +203,8 @@ impl MergeUsersOperation {
         for op in ops {
             change.apply(&actor, op, self.ids.mint(self.now_ms))?;
         }
+        let mut user = user.clone();
+        hold_account_status(&mut user, &change.state);
         let document = DocumentTarget::User { user_id };
         let placement = self.placement(config, &document);
         let previous = revision
