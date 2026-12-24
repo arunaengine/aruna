@@ -346,8 +346,8 @@ fn rewrites_nested_dirs() {
     );
 }
 
-// The task that made a file decides which of several outputs of equal content it is. Without one,
-// only a single output with that content counts, and none for an empty file.
+// The task that made a file decides which of several outputs of equal content it is. Without one
+// that made such a file, only a single output with that content counts, and none for an empty file.
 #[test]
 fn picks_known_output() {
     let dir = tempfile::tempdir().unwrap();
@@ -366,7 +366,7 @@ fn picks_known_output() {
         ("both", Some("b"), Some("at b")),
         ("both", None, None),
         ("one", None, Some("at a")),
-        ("one", Some("b"), None),
+        ("one", Some("b"), Some("at a")),
         ("", Some("a"), Some("at a")),
         ("", None, None),
         ("new", None, None),
@@ -375,6 +375,17 @@ fn picks_known_output() {
         let found = match_fetched(&file, maker.map(str::to_owned), &fetched);
         assert_eq!(found.as_deref(), known, "{text:?} of {maker:?}");
     }
+}
+
+// No upload carries such a file, so an output with its content is better than none.
+#[test]
+fn finds_large_outputs() {
+    let made = ["b", "a"].map(|maker| (maker.to_owned(), format!("at {maker}")));
+    let made = HashMap::from(made);
+    let limit = MAX_UPLOAD_BYTES as u64;
+    assert_eq!(pick_known(&made, None, limit), None);
+    let found = pick_known(&made, None, limit + 1);
+    assert_eq!(found.map(String::as_str), Some("at a"));
 }
 
 #[test]

@@ -14,7 +14,9 @@ use aruna_workflow_contract::message::{
     LogStream, ProgressCounts, RunFinishedPayload, RunStartPayload, TaskChange, TaskState,
 };
 use aruna_workflow_contract::preflight::check_path;
-use aruna_workflow_contract::{ContractError, HostRpcRequest, HostRpcResult, LiveWorkflowEvent};
+use aruna_workflow_contract::{
+    ContractError, HostRpcRequest, HostRpcResult, LiveWorkflowEvent, MAX_UPLOAD_BYTES,
+};
 use executor::MemoryJournal;
 use run_database::RunReader;
 use serde_json::{Value, json};
@@ -1125,8 +1127,7 @@ fn walk_output(
     Ok(())
 }
 
-/// The address of the downloaded task output that a local file is: the one of its maker. A file
-/// that no task made counts as a copy of the only output with its content, if there is one.
+/// The address of the downloaded task output that a local file is, if it is one.
 pub(crate) fn match_fetched(
     local: &Path,
     maker: Option<String>,
@@ -1135,16 +1136,25 @@ pub(crate) fn match_fetched(
     let key = file_digest(local).ok()?;
     let guard = fetched.lock().unwrap_or_else(PoisonError::into_inner);
     let made = guard.get(&key)?;
-    let known = match maker {
-        Some(maker) => made.get(&maker),
-        None if made.len() == 1 && key.0 > 0 => made.values().next(),
-        None => None,
-    };
+    let known = pick_known(made, maker.as_deref(), key.0);
     // An empty file holds nothing that a policy could protect.
     if known.is_none() && key.0 > 0 {
         tracing::warn!(file = %local.display(), "a file with the content of task outputs gets none of their placement policies");
     }
     known.cloned()
+}
+
+/// Picks among the outputs of one content the one of the `maker`. A file that none of their makers
+/// made counts as a copy of the only output with its content, if there is one.
+fn pick_known<'a>(
+    made: &'a HashMap<String, String>,
+    maker: Option<&str>,
+    size: u64,
+) -> Option<&'a String> {
+    let own = maker.and_then(|maker| made.get(maker));
+    // No upload carries a larger file, so then any of several is right.
+    let any = size > 0 && made.len() == 1 || size > MAX_UPLOAD_BYTES as u64;
+    own.or_else(|| made.values().min().filter(|_| any))
 }
 
 fn file_digest(path: &Path) -> std::io::Result<(u64, [u8; 32])> {
