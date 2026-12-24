@@ -54,7 +54,6 @@ pub struct ApptainerBackend {
 
 impl ApptainerBackend {
     pub fn with_config(config: ApptainerConfig) -> Result<Self, BackendError> {
-        check_bind_path(&config.state_root)?;
         let state = StateRoot::open(&config.state_root)?;
         std::fs::create_dir_all(&config.sif_cache).map_err(io_error)?;
         Ok(Self { config, state })
@@ -1263,12 +1262,30 @@ fn remove_staging_temps(directory: &Path) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// Removes a folder, also when a job took away the right to read one of the folders in it.
 fn remove_tree(path: &Path) -> Result<(), BackendError> {
-    match std::fs::remove_dir_all(path) {
+    let mut removed = std::fs::remove_dir_all(path);
+    if (removed.as_ref()).is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) {
+        open_folders(path).map_err(io_error)?;
+        removed = std::fs::remove_dir_all(path);
+    }
+    match removed {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_error(error)),
     }
+}
+
+/// Gives the owner access to `folder` and all folders in it. Links are not followed.
+fn open_folders(folder: &Path) -> std::io::Result<()> {
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            open_folders(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn remove_cgroup(path: &Path) -> Result<(), BackendError> {

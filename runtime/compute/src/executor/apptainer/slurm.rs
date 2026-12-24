@@ -22,9 +22,9 @@ use super::state::{
     AttemptRecord, BindMount, ControlGuard, StateRoot, read_json, read_optional, write_json,
 };
 use super::{
-    attempt_logs, check_bind_path, commit_attempt, declared_outputs, diskless, host_path, io_error,
-    list_workspace, output_error, process_identity, remove_staging_temps, remove_tree,
-    stage_attempt, stage_files, stream_file, validate_control, validate_spec,
+    attempt_logs, commit_attempt, declared_outputs, diskless, host_path, io_error, list_workspace,
+    output_error, process_identity, remove_staging_temps, remove_tree, stage_attempt, stage_files,
+    stream_file, validate_control, validate_spec,
 };
 use crate::executor::channel::ChannelStream;
 use crate::executor::config::SlurmConfig;
@@ -46,7 +46,6 @@ impl SlurmBackend {
         // Jobs run from their attempt directory, so a relative state root would break there.
         std::fs::create_dir_all(&config.state_root).map_err(io_error)?;
         config.state_root = config.state_root.canonicalize().map_err(io_error)?;
-        check_bind_path(&config.state_root)?;
         let state = StateRoot::open(&config.state_root)?;
         Ok(Self { config, state })
     }

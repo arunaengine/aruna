@@ -292,6 +292,22 @@ async fn missing_output_permanent() {
     }
 }
 
+#[test]
+fn removes_locked_folder() {
+    // A job may take away the right to read its own folders; its run must still be deletable.
+    let root = tempdir().unwrap();
+    let locked = root.path().join("workspace/out/locked");
+    std::fs::create_dir_all(locked.join("inner")).unwrap();
+    std::fs::write(locked.join("inner/data.txt"), b"data").unwrap();
+    for folder in [locked.join("inner"), locked] {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let workspace = root.path().join("workspace");
+    assert!(std::fs::remove_dir_all(&workspace).is_err());
+    remove_tree(&workspace).unwrap();
+    assert!(!workspace.exists());
+}
+
 #[tokio::test]
 async fn unreadable_folder_permanent() {
     // An unreadable folder or file in the task workspace fails permanently and names the path.
