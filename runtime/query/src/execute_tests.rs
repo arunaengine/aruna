@@ -675,6 +675,21 @@ async fn keeps_late_values() {
 }
 
 #[tokio::test]
+async fn counts_empty_columns() {
+    // A column that is empty in the whole table takes part in a calculation.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let files = [("sale/1.csv", "price,discount\n10,\n")];
+    let table = text_table(&worker, "sale", FileFormat::Csv, &files).await;
+
+    let text = "SELECT COALESCE(price - discount, price) AS net FROM sale";
+    let (_, rows) = json_rows(&worker, text, vec![table]).await;
+
+    assert_eq!(rows, serde_json::json!([{"net": 10}]));
+}
+
+#[tokio::test]
 async fn refuses_other_headers() {
     // CSV is read by position, so a file with its columns in another order would swap values.
     let spill = tempfile::tempdir().unwrap();

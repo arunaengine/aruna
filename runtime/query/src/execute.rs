@@ -389,10 +389,13 @@ pub(crate) async fn read_files(
             let options = options.file_compression_type(compression);
             check_headers(context, &urls, &options).await?;
             let mut schema = Schema::empty();
-            for url in &urls {
+            for (index, url) in urls.iter().enumerate() {
                 let (found, rows) = csv_schema(context, url, &options).await?;
                 if rows > 0 || schema.fields().is_empty() {
                     schema = found;
+                }
+                if rows == options.schema_infer_max_records || index + 1 < urls.len() {
+                    schema = text_nulls(&schema);
                 }
                 if rows > 0 {
                     break;
@@ -476,13 +479,17 @@ async fn csv_schema(
     let found = tokio::task::spawn_blocking(move || format.infer_schema(reader, records));
     let found = found.await.map_err(failed)?;
     let unreadable = |error| QueryError::Failed(format!("`{}`: {error}", url.prefix()));
-    let (schema, rows) = found.map_err(unreadable)?;
-    // A column without a value so far is text: as a null column it would lose the later ones.
+    found.map_err(unreadable)
+}
+
+/// `schema` with text for the columns that have no value so far: as null columns they would
+/// lose the values in the rows that are not read yet.
+fn text_nulls(schema: &Schema) -> Schema {
     let fields = schema.fields().iter().map(|field| match field.data_type() {
         DataType::Null => Field::new(field.name(), DataType::Utf8, true).into(),
         _ => field.clone(),
     });
-    Ok((Schema::new(fields.collect::<Fields>()), rows))
+    Schema::new(fields.collect::<Fields>())
 }
 
 /// The schema of the Arrow IPC file or stream at `url`: DataFusion assumes eight bytes after
