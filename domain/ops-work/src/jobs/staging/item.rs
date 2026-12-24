@@ -445,7 +445,7 @@ fn lasting_write(error: PutObjectError) -> bool {
         {
             true
         }
-        PutObjectError::UsageRebuilding => true,
+        PutObjectError::UsageRebuilding | PutObjectError::StorageError(_) => true,
         PutObjectError::IncompleteBody
         | PutObjectError::ChecksumMismatch(_)
         | PutObjectError::MissingExpectedChecksum(_)

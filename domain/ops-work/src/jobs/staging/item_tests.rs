@@ -181,7 +181,6 @@ fn copy_failures_map() {
     let passing = [
         source(StagingSourceError::StatError(reset())),
         Copy::Storage(StorageError::Timeout),
-        Copy::Write(StorageError::TransactionConflict.into()),
         Copy::Write(PutObjectError::WriteFailed(reset())),
         Copy::Write(PutObjectError::BlobWriteFailed(BlobError::WriteError(
             reset(),
@@ -192,6 +191,7 @@ fn copy_failures_map() {
         // These can leave the file in a linked folder, where a retry would add a second one.
         unconfirmed(BackendRef::Group(ulid::Ulid::from_bytes([8; 16]))),
         Copy::Write(PutObjectError::UsageRebuilding),
+        Copy::Write(StorageError::TransactionConflict.into()),
         source(StagingSourceError::AccessDenied),
         source(StagingSourceError::NotFound),
         Copy::Write(PutObjectError::QuotaExceeded { limit: 1, usage: 2 }),
@@ -203,8 +203,8 @@ fn copy_failures_map() {
             ensure_confined_path("Icon\r".as_ref()).unwrap_err().into(),
         )),
     ];
-    assert_eq!(passing.map(&retried), [true; 6]);
-    assert_eq!(lasting.map(&retried), [false; 9]);
+    assert_eq!(passing.map(&retried), [true; 5]);
+    assert_eq!(lasting.map(&retried), [false; 10]);
 }
 
 #[test]
