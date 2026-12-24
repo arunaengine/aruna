@@ -55,6 +55,7 @@ use commonstorage::backup::BackupError;
 use commonstorage::{Database, OpenOptions, Readable, Snapshot};
 use craqle::{Dot, VectorClock};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -192,6 +193,7 @@ impl Check {
             realm: self.config.realm_id.to_string(),
             node: node.to_string(),
             form: self.node.form(),
+            untouched: self.node.is_untouched(),
             realm_nodes: others.map(|other| other.node_id.clone()).collect(),
             holders: self.holders,
         }))?;
@@ -238,11 +240,12 @@ impl Check {
         let Some((_, config)) = config else {
             return Err(refused("the node holds no settings of a realm".to_string()));
         };
-        let config: RealmConfigDocument = decode(&config).map_err(|error| {
-            refused(format!(
-                "the settings of the realm have an unknown form: {error}"
-            ))
-        })?;
+        let config: RealmConfigDocument =
+            decode_short(&config, 6, node.is_untouched()).map_err(|error| {
+                refused(format!(
+                    "the settings of the realm have an unknown form: {error}"
+                ))
+            })?;
         let shards = config.strategies.iter().flat_map(|strategy| {
             (0..strategy.shard_count).map(|shard| PlacementRef {
                 strategy_id: strategy.strategy_id,
@@ -277,6 +280,10 @@ impl Check {
         // The graph store of this release makes keyspaces of its own, which no old node has.
         let is_own = self.node.form() == Form::New && name.starts_with(names::GRAPH_SPACE_PREFIX);
         let Some(kind) = kind_of(name).or(is_own.then_some(Kind::Absent)) else {
+            if self.node.is_untouched() {
+                self.find(Weight::Unchecked, OTHER_ROWS, name, "any of them");
+                return Ok(());
+            }
             let problem = format!("this command does not know the keyspace {name}");
             self.problems.push(problem);
             return Ok(());
@@ -298,7 +305,10 @@ impl Check {
                 }
             }
         }
-        if let Some(first) = first {
+        if let Some(first) = first.as_ref().filter(|_| self.node.is_untouched()) {
+            let found = (Weight::Unchecked, unreadable, first.clone());
+            self.findings.insert((OTHER_ROWS, name.to_string()), found);
+        } else if let Some(first) = first {
             self.problems.push(format!(
                 "{unreadable} rows of the keyspace {name} have an unknown form, the first one is \
                  {first}"
@@ -443,7 +453,10 @@ impl Check {
                 return self.add_copy(key, &decode(value)?);
             }
             names::BLOB_VERSIONS_KEYSPACE => return self.add_version(key, &decode(value)?),
-            names::BLOB_HEAD_KEYSPACE => return self.add_head(key, &decode(value)?),
+            names::BLOB_HEAD_KEYSPACE => {
+                let head = decode_short(value, 1, self.node.is_untouched())?;
+                return self.add_head(key, &head);
+            }
             names::CRAQLE_GRAPHS_KEYSPACE => return self.add_graph(key, value),
             names::CRAQLE_QUADS_KEYSPACE => {
                 let (graph, quad) = key.split_first_chunk().ok_or_else(too_short)?;
@@ -580,7 +593,8 @@ impl Check {
                 ("shown text", encoded(&shown)?)
             }
             names::ID_MAPPING_KEYSPACE => {
-                let mapping: PersistentIdMapping = decode(value)?;
+                let mapping: PersistentIdMapping =
+                    decode_short(value, 1, self.node.is_untouched())?;
                 let place = self.document_place(document);
                 let id = Ulid::from_bytes(document).to_string();
                 let held = self.entry("persistent id", &id, place);
@@ -1018,6 +1032,8 @@ impl Check {
 
 /// The finding that names each case, and that no migrated node may have.
 pub(super) const NO_DEFINITION: &str = "administrator roles without a recorded definition";
+/// Rows of a node without the first step, which brings them up to date.
+pub(super) const OTHER_ROWS: &str = "rows of an unknown form, which were not compared";
 /// The finding that only the old release can solve.
 pub(super) const OPEN_CHANGES: &str = "placement changes that are not finished";
 /// The findings that the option for another folder can solve.
@@ -1026,8 +1042,8 @@ pub(super) const NO_FOLDER: &str = "stored copies whose folder is not there, so 
 
 /// The databases of a stopped node, open only for reads and locked meanwhile.
 enum StoppedNode {
-    /// Release 3.0.0-alpha.159 after the first step of its migration.
-    Old(Box<OldNode>, [u8; 32]),
+    /// Release 3.0.0-alpha.159, and whether the first step of its migration never ran.
+    Old(Box<OldNode>, [u8; 32], bool),
     New(Database, Snapshot, [u8; 32]),
 }
 
@@ -1043,12 +1059,15 @@ impl StoppedNode {
             let (node, snapshot) = (node_id(&main)?, main.snapshot());
             return Ok(Self::New(main, snapshot, node));
         }
-        check_form(&main, root)?;
+        let is_untouched = stored_layout(&main)?.is_none();
+        if !is_untouched {
+            check_form(&main, root)?;
+        }
         let node = node_id(&main)?;
         let craqle = (request.craqle_path.clone()).unwrap_or_else(|| root.join("craqle"));
         let sync = (request.sync_path.clone()).unwrap_or_else(|| root.join("document-sync"));
         let old = OldNode::open(main, &sync, &craqle.join("store"))?;
-        Ok(Self::Old(Box::new(old), node))
+        Ok(Self::Old(Box::new(old), node, is_untouched))
     }
 
     fn form(&self) -> Form {
@@ -1060,20 +1079,24 @@ impl StoppedNode {
 
     fn id(&self) -> &[u8; 32] {
         match self {
-            Self::Old(_, node) | Self::New(_, _, node) => node,
+            Self::Old(_, node, _) | Self::New(_, _, node) => node,
         }
+    }
+
+    fn is_untouched(&self) -> bool {
+        matches!(self, Self::Old(_, _, true))
     }
 
     fn names(&self) -> Result<Vec<String>, BackupError> {
         match self {
-            Self::Old(old, _) => old.names(),
+            Self::Old(old, ..) => old.names(),
             Self::New(database, ..) => Ok(database.keyspace_names()?),
         }
     }
 
     fn get(&self, name: &str, key: &[u8]) -> Result<Option<ByteView>, BackupError> {
         match self {
-            Self::Old(old, _) => old.get(name, key),
+            Self::Old(old, ..) => old.get(name, key),
             Self::New(database, snapshot, _) => match database.existing_keyspace(name)? {
                 Some(rows) => Ok(snapshot.get(&rows, key)?),
                 None => Ok(None),
@@ -1084,7 +1107,7 @@ impl StoppedNode {
     /// The rows of the keyspace `name`, read from the database as the caller asks for them.
     fn rows<'a>(&'a self, name: &'a str) -> Result<NodeRows<'a>, BackupError> {
         Ok(match self {
-            Self::Old(old, _) => Box::new(old.rows(name)?),
+            Self::Old(old, ..) => Box::new(old.rows(name)?),
             Self::New(database, snapshot, _) => {
                 let rows = database.existing_keyspace(name)?;
                 let rows = rows.map(|rows| snapshot.iter(&rows));
@@ -1234,6 +1257,19 @@ fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<((u64, Ulid), Vec<
         content.extend_from_slice(payload);
     }
     Ok((revision, content))
+}
+
+/// Reads a row that the first step of the migration makes longer by `added` empty fields, if that
+/// step never ran.
+fn decode_short<T: DeserializeOwned>(
+    value: &[u8],
+    added: usize,
+    is_untouched: bool,
+) -> Result<T, RowError> {
+    decode(value).or_else(|error| match is_untouched {
+        true => decode(&[value, &vec![0; added]].concat()).map_err(|_| error),
+        false => Err(error),
+    })
 }
 
 /// The dots of a quad: a list as postcard writes it, or `D` and 40 bytes for each dot.

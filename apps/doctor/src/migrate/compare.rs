@@ -71,7 +71,7 @@ pub(super) struct Comparison {
     single: BTreeMap<String, u64>,
     /// How many differences each kind has.
     kinds: BTreeMap<String, u64>,
-    /// Whether some files were not checked.
+    /// Whether something was not checked.
     is_partial: bool,
     open: ShardSet,
 }
@@ -108,6 +108,13 @@ impl Comparison {
             if file.line.realm != first.line.realm {
                 return Err(refused(format!(
                     "{} and {} are of two realms",
+                    first.name, file.name
+                )));
+            }
+            if file.line.untouched != first.line.untouched {
+                return Err(refused(format!(
+                    "the first step of the migration ran only on one of {} and {}, and it changes \
+                     rows. Compare files from before it with each other",
                     first.name, file.name
                 )));
             }
@@ -415,7 +422,17 @@ impl Display for Comparison {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         writeln!(f, "Compared, realm {}:", self.nodes[0].line.realm)?;
         for Node { name, line } in &self.nodes {
-            writeln!(f, "- {name}: node {}, {}", short(&line.node), line.form)?;
+            let step = if line.untouched {
+                " and its first step"
+            } else {
+                ""
+            };
+            writeln!(
+                f,
+                "- {name}: node {}, {}{step}",
+                short(&line.node),
+                line.form
+            )?;
         }
         let single = self.single.iter();
         let single: Vec<_> = single
@@ -448,7 +465,8 @@ impl Display for Comparison {
             (true, false) => writeln!(f, "\nYES: nothing is missing, and nothing differs."),
             (true, true) => writeln!(
                 f,
-                "\nYES, but some files were not checked: nothing else is missing or differs."
+                "\nYES, but not everything was checked (see `To know`): nothing else is missing or \
+                 differs."
             ),
         }
     }
@@ -597,6 +615,8 @@ pub(super) struct NodeLine {
     pub(super) realm: String,
     pub(super) node: String,
     pub(super) form: Form,
+    /// Whether the first step of the migration never ran on this node.
+    pub(super) untouched: bool,
     /// The nodes that hold documents by the settings of the realm.
     pub(super) realm_nodes: Vec<String>,
     /// The shards of each node by the settings that this node has.
@@ -823,6 +843,7 @@ mod tests {
             realm: "realm".to_string(),
             node: id.to_string(),
             form,
+            untouched: false,
             realm_nodes: ["a", "b", "c"].map(String::from).to_vec(),
             holders: BTreeMap::from(holders),
         })
