@@ -481,6 +481,9 @@ fn secrets_keep_usage() {
     };
     let usage = taking("usage");
     assert!(usage.len() == 1 && has_wildcard(usage[0]), "{usage:?}");
+    // Kubernetes lists a pattern only when a declared one matches its text.
+    let itself = OutputMatcher::new(usage.iter().copied()).expect("a pattern");
+    assert!(itself.is_match(usage[0]), "{usage:?}");
     for name in ["stdout", "stderr"] {
         assert!(taking(name).is_empty(), "{name}");
     }

@@ -300,7 +300,7 @@ pub fn task_spec(
                         },
                     );
                     // A pattern may match nothing: the wrapper cannot always write this file.
-                    usage.container_path = format!("{control}/usag[e]");
+                    usage.container_path = format!("{control}/usage*");
                     files.push(usage);
                     files.push(folder_output(
                         &format!("{control}/root"),

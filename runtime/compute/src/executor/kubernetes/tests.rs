@@ -214,6 +214,26 @@ fn accepts_pattern_output() {
     assert!(validate_output(&job, "/out/a.csv").is_err());
 }
 
+#[test]
+fn lists_workflow_patterns() {
+    // A workflow task with secrets declares these patterns, and each is listed by its own text.
+    let patterns = [
+        "/uwe/control/usage*",
+        "/uwe/control/root/**",
+        "/uwe/work/**",
+    ];
+    let declared = serde_json::to_string(&patterns).expect("encodes");
+    let job: Job = serde_json::from_value(json!({
+        "apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"annotations": {"aruna-engine.org/output-paths": declared}}
+    }))
+    .expect("build job");
+    for pattern in patterns {
+        let checked = validate_output(&job, pattern);
+        assert!(checked.is_ok(), "{pattern}: {checked:?}");
+    }
+}
+
 fn listing(paths: &[&[u8]]) -> Vec<u8> {
     let mut listing = Vec::new();
     for path in paths {
