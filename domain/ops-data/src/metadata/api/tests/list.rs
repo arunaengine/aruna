@@ -394,6 +394,27 @@ fn anonymous_limit_clamped() {
     assert_eq!(effective_list_limit(Some(0), true), 1);
 }
 
+// A change that is not in the registry yet changes a listed document as its row will do: it closes
+// the document at once, opens it only with its graph, and lists none without a row.
+#[test]
+fn pending_holds_readers() {
+    let mut row = public_record(Ulid::generate(), Ulid::generate());
+    row.establishing_event_id = row.last_event_id;
+    let mut update = row.clone();
+    update.updated_at_ms += 1;
+    update.last_event_id = Ulid::generate();
+    for (before, after) in [(true, false), (false, true), (true, true)] {
+        (row.public, update.public) = (before, after);
+        let mut records = vec![row.clone()];
+        merge_pending_records(&mut records, vec![update.clone()]);
+        assert_eq!(records[0].last_event_id, update.last_event_id);
+        assert_eq!(records[0].public, before && after, "{before} to {after}");
+    }
+    let mut records = Vec::new();
+    merge_pending_records(&mut records, vec![update]);
+    assert!(records.is_empty());
+}
+
 #[test]
 fn policy_scope_limit() {
     let within = (0..REGISTRY_CANDIDATE_LIMIT)

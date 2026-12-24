@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::effects::Effect;
 use aruna_core::metadata::rank::SearchWatermark;
 use aruna_core::metadata::{
     MetadataEffect, MetadataError, MetadataEvent, MetadataSearchHit, REGISTRY_CANDIDATE_LIMIT,
@@ -22,15 +21,13 @@ use crate::metadata::iri_index::{MetadataIriError, ReferenceLookupOperation, Ref
 use crate::metadata::registry_cache::{Registry, RegistryReadOperation, cache_answer};
 use crate::metadata::search_cursor::{SEARCH_DEPTH, compare_hits, tie_order};
 use crate::metadata::span_timing::ReadTiming;
-use crate::metadata::visible_scope::{ReadScopeOperation, VisibleRecords};
+use crate::metadata::visible_scope::{
+    READ_REPEATS, ReadScopeOperation, VisibleRecords, checked_call,
+};
 
 type Turn = Result<Next<Vec<MetadataSearchHit>>, MetadataError>;
 
 type Matches = BTreeMap<Ulid, Vec<String>>;
-
-fn graph_call(effect: MetadataEffect) -> IoCall {
-    IoCall::Effect(Box::new(Effect::Metadata(effect)))
-}
 
 /// One batch of the documents whose postings name the reference, after `after`.
 fn lookup((predicate_iri, object_iri): &(String, String), after: Option<Ulid>) -> IoCall {
@@ -66,6 +63,7 @@ pub struct LocalSearchOperation {
     /// The readable documents of the reference batches scoped so far, and where the next starts.
     listed: (Vec<MetadataRegistryRecord>, Matches, Option<Ulid>),
     watermark: Option<SearchWatermark>,
+    repeats: u32,
     stage: SearchStage,
     timing: ReadTiming,
 }
@@ -87,6 +85,7 @@ impl LocalSearchOperation {
             reference,
             listed: (Vec::new(), Matches::new(), None),
             watermark: None,
+            repeats: 0,
             stage: SearchStage::Registry,
             timing: ReadTiming::default(),
         }
@@ -135,13 +134,14 @@ impl LocalSearchOperation {
             return Ok(Next::Call(self.describe(&visible, &matches)));
         }
         self.stage = SearchStage::Search;
-        Ok(Next::Call(graph_call(MetadataEffect::SearchScope {
-            records: visible,
+        let search = MetadataEffect::SearchScope {
+            records: visible.clone(),
             watermark: self.watermark.clone(),
             exact: !self.realm_wide(),
             query: self.query.clone(),
             limit: self.limit,
-        })))
+        };
+        Ok(Next::Call(checked_call(search, &visible)))
     }
 
     // Every listed subject scores the same, so the page is cut in tie order before describing.
@@ -172,7 +172,7 @@ impl LocalSearchOperation {
             .into_iter()
             .map(|(record, subject)| (record.clone(), subject.clone()))
             .collect();
-        graph_call(MetadataEffect::DescribeHits { targets, skipped })
+        checked_call(MetadataEffect::DescribeHits { targets, skipped }, visible)
     }
 }
 
@@ -218,7 +218,13 @@ impl Operation for LocalSearchOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Turn {
-        let turn = self.step(result);
+        let mut turn = self.step(result);
+        // A document closed while it was read, so the new list leaves it out.
+        if matches!(turn, Err(MetadataError::LocalUnavailable(_))) && self.repeats < READ_REPEATS {
+            self.repeats += 1;
+            self.stage = SearchStage::Registry;
+            turn = self.first();
+        }
         self.settle(&turn);
         turn
     }

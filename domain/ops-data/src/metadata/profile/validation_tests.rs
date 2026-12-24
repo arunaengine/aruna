@@ -336,6 +336,20 @@ fn raw_state(digest: [u8; 32]) -> RawRevisionState {
     }
 }
 
+// The status of a change after the one the caller may read says only that there is a later one.
+#[test]
+fn newer_status_hidden() {
+    let record = digest_record();
+    let mut stored = not_profiled_status(record.document_id);
+    stored.dataset_revision = record.last_event_id.increment().unwrap();
+    stored.profile_iri = Some("https://example.test/private".to_string());
+    let mut operation = ValidationStatusOperation::new(record.clone());
+    operation.first().unwrap();
+    let answered = operation.next(child(Ok::<_, MetadataError>(Some(stored))));
+    let stale = stale_status(record.document_id, "dataset_revision_changed");
+    assert_eq!(answered, Ok(Next::Done(stale)));
+}
+
 #[test]
 fn keys_status_digest() {
     // A merge can leave the displayed revision behind the newest event, so freshness
