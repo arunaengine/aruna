@@ -7,7 +7,7 @@ use super::rows::{Fate, OldNode, RowError, Run, decode};
 use crate::backup::create_graphs;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, GRAPH_SPACE_PREFIX,
+    DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, GRAPH_SPACE_PREFIX,
     MATERIALIZATION_STATUS_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::{
@@ -33,7 +33,7 @@ use ulid::Ulid;
 /// Writes each event of the log `name` anew, with the size row of the new form.
 pub(super) fn rewrite_events(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
     let old = run.old;
-    let (mut reader, mut renewed) = (EventReader::new(old), None);
+    let (mut reader, mut renewed, mut waiting) = (EventReader::new(old), None, 0_u64);
     run.each_row(name, |new, key, value| {
         let replaced = reader.replaced;
         let event = reader.read(key, value)?;
@@ -51,6 +51,13 @@ pub(super) fn rewrite_events(run: &mut Run<'_>, name: &str) -> Result<(), Backup
         // The checkpoints of the old node have their marks already.
         if let Some(mark) = checkpoint_entry(&event).filter(|_| reader.replaced > replaced) {
             new.write_entry(mark)?;
+            // The rows of an edit that did not reach its graph have the key of the event.
+            if old.get(PENDING_PROJECTION_KEYSPACE, key)?.is_some()
+                || old.get(DOCUMENT_JOB_KEYSPACE, key)?.is_some()
+                || old.get(DEAD_LETTER_KEYSPACE, key)?.is_some()
+            {
+                waiting += 1;
+            }
         }
         let document_id = Some(event.record.document_id);
         if renewed != document_id && is_overtaken(old, &event)? {
@@ -66,6 +73,14 @@ pub(super) fn rewrite_events(run: &mut Run<'_>, name: &str) -> Result<(), Backup
             "{} edits from before release 3.0.0-alpha.134 stand for the present state of their \
              documents now. Their own text is lost",
             reader.replaced
+        ));
+    }
+    if waiting > 0 {
+        run.problems.push(format!(
+            "{waiting} edits from before release 3.0.0-alpha.134 did not reach the graphs of their \
+             documents on this node, so they would get lost. Start all nodes of the old release \
+             again and keep them running until each of these edits or a newer one of its document \
+             went through"
         ));
     }
     Ok(())
@@ -267,6 +282,7 @@ fn read_graphs(old: &OldNode) -> Result<CraqleNode, BackupError> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::rows::NewRows;
     use super::super::tests::OldFolder;
     use super::*;
     use crate::bundle::tests::insert;
@@ -456,6 +472,33 @@ mod tests {
             assert!(snapshot.is_none_or(|snapshot| !snapshot.quads.is_empty()));
             let marker = (METADATA_CHECKPOINT_KEYSPACE.to_string(), key);
             assert_eq!(new.rows.get(&marker), Some(&Vec::new()));
+        }
+    }
+
+    /// The graph lacks an edit that still waits, or that failed and is tried again.
+    #[test]
+    fn waiting_edits_stop() {
+        let old = OldFolder::new(named_kind(), 1);
+        let (_, event) = first_create(&old);
+        let edits = [
+            PENDING_PROJECTION_KEYSPACE,
+            DOCUMENT_JOB_KEYSPACE,
+            DEAD_LETTER_KEYSPACE,
+        ];
+        for (later, waits_in) in (1..).zip(edits) {
+            let jsonld = "{}".to_string();
+            let key = add_edit(&old, &event, later, OldEdit::ReplaceRoCrate { jsonld });
+            let problems = || {
+                let old = old.open();
+                let mut run = Run::new(&old, NewRows::counted());
+                rewrite_events(&mut run, EVENT_LOG_KEYSPACE).unwrap();
+                run.problems
+            };
+            assert_eq!(problems().len(), usize::from(later > 1));
+            insert(&open_database(&old.from), waits_in, &key, b"");
+            let found = problems();
+            let count = format!("{later} edits from before");
+            assert!(found[0].starts_with(&count), "{waits_in}: {found:?}");
         }
     }
 
