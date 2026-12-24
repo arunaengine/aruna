@@ -200,7 +200,8 @@ pub enum Commands {
         dry_run: bool,
     },
     /// Read a stopped node of release 3.0.0-alpha.159 completely, before or after `migrate`, and
-    /// write what it holds into a file for `compare`. Refuses anything it does not know.
+    /// write what it holds into a file for `compare`. Refuses anything it does not know. It changes
+    /// no row, but the database can tidy its files when opened, such as its journal and lock.
     Check {
         /// Folder of the stopped node (`DATABASE_DIR`, formerly `STORAGE_PATH`).
         #[arg(long)]
@@ -226,7 +227,8 @@ pub enum Commands {
         hash_files: bool,
     },
     /// Compare the files that `check` wrote: of the nodes of one realm, or of one node before and
-    /// after `migrate`. Ends with 0 only if nothing is missing and nothing differs.
+    /// after `migrate`. Ends with 0 only if nothing is missing and nothing differs, with 1 if
+    /// something does, and with 3 if nothing does but not everything could be compared.
     Compare {
         #[arg(required = true)]
         files: Vec<PathBuf>,

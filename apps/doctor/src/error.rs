@@ -86,6 +86,8 @@ pub enum CliError {
          an existing node"
     )]
     MissingDatabase(String),
+    #[error("the comparison is not complete")]
+    NotCompared,
 }
 
 /// Backups, bundles and copies report one error type, so a store that does not open for them
