@@ -91,9 +91,12 @@ impl Operation for SyncIdentityOperation {
 impl SyncIdentityOperation {
     pub fn new(applet: &Applet, (node_id, realm_id): (NodeId, RealmId)) -> Self {
         let (account, role_id) = identity_ids(applet, realm_id);
+        // The versions that name an approver can be gone when only rights are taken away.
+        let granter =
+            (applet.granter()).or_else(|| (!applet.wants_account()).then_some(applet.created_by));
         Self {
             applet: applet.clone(),
-            actor: approver_actor(applet.granter(), (node_id, realm_id)),
+            actor: approver_actor(granter, (node_id, realm_id)),
             account,
             role_id,
             tasks: VecDeque::new(),

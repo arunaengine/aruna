@@ -148,7 +148,14 @@ async fn drafts_notices_caps() {
 
 #[tokio::test]
 async fn pause_without_approver() {
-    // A pause takes the applet's rights away also after its approver lost the admin role.
+    // A pause takes the applet's rights away also after its approver lost the admin role, and so
+    // does an upkeep when no approved version is left that names one.
+    for pruned in [false, true] {
+        rights_end(pruned).await;
+    }
+}
+
+async fn rights_end(pruned: bool) {
     let context =
         aruna_runner::testing::test_context(aruna_storage::storage::memory::MemoryStorage::open());
     let mut applet = applet();
@@ -164,7 +171,8 @@ async fn pause_without_approver() {
     let storage = &context.storage_handle;
     write_entries(storage, record_rows(&applet).unwrap()).await;
     let sync = SyncIdentityOperation::new(&applet, (node, realm));
-    let role_id = drive(sync, &context).await.unwrap().role_id.unwrap();
+    let mut synced = drive(sync, &context).await.unwrap();
+    let role_id = synced.role_id.unwrap();
 
     let admin = AuthContext::new(UserId::local(Ulid::from_bytes([6; 16]), realm), realm);
     let key = group.to_bytes().to_vec();
@@ -183,7 +191,17 @@ async fn pause_without_approver() {
 
     let target = (applet.applet_id, None);
     let pause = ChangeAppletOperation::new(&admin, target, AppletChange::Pause, node);
-    let paused = drive(pause, &context).await;
+    let paused = match pruned {
+        true => {
+            synced.lifecycle = Lifecycle::Paused;
+            synced.live = None;
+            synced.versions.clear();
+            write_entries(storage, record_rows(&synced).unwrap()).await;
+            let sync = SyncIdentityOperation::new(&synced, (node, realm));
+            drive(sync, &context).await
+        }
+        false => drive(pause, &context).await,
+    };
     assert_eq!(paused.map(|applet| applet.role_id), Ok(None));
     let row = read_value(storage, AUTH_KEYSPACE, key).await;
     let auth = GroupAuthorizationDocument::from_bytes(&row.unwrap()).unwrap();
