@@ -15,6 +15,8 @@ pub mod forward;
 pub mod join_request;
 pub mod list_groups;
 pub mod list_requests;
+#[cfg(test)]
+mod lost_rights_tests;
 pub mod remove_member;
 pub mod remove_role;
 pub mod routing;
@@ -24,8 +26,13 @@ pub mod storage_routing;
 pub mod update_group;
 
 use aruna_core::errors::ConversionError;
+use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+use aruna_core::types::GroupId;
+use aruna_core::user::id::UserId;
 use byteview::ByteView;
+
+use crate::auth::check_permissions::CheckPermissionsConfig;
 
 /// Reads the group authorization, its admin reducer state and the realm config.
 pub fn member_reads(
@@ -47,6 +54,16 @@ pub fn member_reads(
             ByteView::from(*realm_id.as_bytes()),
         ),
     ])
+}
+
+/// The permission `actor` needs to change the roles of `user_id` in a group.
+fn member_check(actor: &Actor, group_id: GroupId, user_id: UserId) -> CheckPermissionsConfig {
+    let realm_id = actor.realm_id;
+    CheckPermissionsConfig {
+        auth_context: AuthContext::from(actor),
+        path: format!("/{realm_id}/g/{group_id}/admin/users/{user_id}"),
+        required_permission: Permission::WRITE,
+    }
 }
 
 /// Presence refreshes, node-info heartbeats, placement timers and synced realm config write while

@@ -4,6 +4,7 @@
 
 pub mod bearer_token;
 pub mod check_permissions;
+pub mod checked_write;
 pub mod create_token;
 pub mod enforcement;
 pub mod epoch_due;

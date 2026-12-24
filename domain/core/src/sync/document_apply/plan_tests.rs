@@ -21,7 +21,7 @@ use super::quarantine::{CursorEvidencePlan, SupersededInfoPlan};
 use super::reads::{dependency_available, relay_allowed};
 use super::registry::{
     DeleteRegistryPlan, DocumentLifecyclePlan, GraphLifecyclePlan, PidMappingPlan,
-    PolicyDocumentPlan, RegistryUpsertPlan, Row,
+    PolicyDocumentPlan, RegistryUpsertPlan, Row, revision_entries,
 };
 use super::{ApplyError, PlacementOutcome};
 use crate::calls::{IoCall, IoResult, Next};
@@ -36,7 +36,8 @@ use crate::effects::{Effect, StorageEffect};
 use crate::events::{Event, StorageEvent};
 use crate::keyspaces::{
     APPLIED_OPS_KEYSPACE, APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE,
-    DOCUMENT_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    DOCUMENT_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
+    METADATA_INDEX_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::{
     GraphLifecycleRecord, MetadataBatchSource, MetadataDeleteRecord, MetadataEventPayload,
@@ -45,7 +46,8 @@ use crate::metadata::{
 use crate::operation::{Operation, TransactionMode};
 use crate::row_plan::{PlanOperation, PlanRows, RowPlan};
 use crate::storage_entries::{
-    document_lifecycle_key, registry_delete_entries, registry_write_entries, sync_revision_key,
+    document_lifecycle_key, materialization_status_key, metadata_registry_key,
+    registry_delete_entries, registry_write_entries, sync_revision_key,
 };
 use crate::structs::execution::job::identity::JobId;
 use crate::structs::identity::group_delete::{
@@ -397,6 +399,40 @@ fn upsert_clears_fenced() {
     assert_eq!(ran.deletes, registry_delete_entries(&record));
     assert!(ran.writes.is_empty());
     assert_eq!(ran.output(), PlacementOutcome::Accepted(()));
+}
+
+// The row of a change that opens a document may come before the change itself. A node whose graph
+// still shows the content before it keeps the row it has; a node without the graph takes the new one.
+#[test]
+fn opened_row_waits() {
+    let (create, stored) = accepted_create();
+    let mut private = create.record.record.clone();
+    private.public = false;
+    let row = registry_write_entries(&private).unwrap().remove(0);
+    let stored = with_row(stored, row);
+    let mut opened = create.record.record.clone();
+    opened.updated_at_ms += 10;
+    opened.last_event_id = opened.last_event_id.increment().unwrap();
+    let written = |stored: &Stored| {
+        let plan = RegistryUpsertPlan {
+            record: opened.clone(),
+            primary_bytes: postcard::to_allocvec(&opened).unwrap(),
+        };
+        let ran = run(plan, stored);
+        let (space, key) = (
+            METADATA_INDEX_KEYSPACE,
+            metadata_registry_key(private.group_id, private.document_id),
+        );
+        (ran.writes.iter()).any(|(written, at, _)| (*written, at) == (space, &key))
+    };
+    assert!(written(&stored));
+    let status = materialization_status_key(private.document_id);
+    let status = (
+        MATERIALIZATION_STATUS_KEYSPACE,
+        status,
+        Value::from(vec![1]),
+    );
+    assert!(!written(&with_row(stored, status)));
 }
 
 #[test]
@@ -908,6 +944,37 @@ fn accepted_update(create: &PendingCreateApply, actor_seq: u64) -> PendingCreate
         event_id: update.record.event_id,
     };
     update
+}
+
+// Two concurrent changes of a document in one pass leave the newer revision, in either order, as
+// two passes do.
+#[test]
+fn newer_revision_stays() {
+    let (create, stored) = accepted_create();
+    let document_id = create.record.record.document_id;
+    let placement = create.record.record.placement;
+    let update = |actor_seq: u64, generation: u64| {
+        let mut update = accepted_update(&create, actor_seq);
+        let mut revision = change(DocumentChangeKind::Upsert, placement);
+        revision.current.generation = generation;
+        update.record.event_id = Ulid::from_parts(8, u128::from(actor_seq));
+        update.record.record.last_event_id = update.record.event_id;
+        update.target = DocumentTarget::MetadataDocumentLifecycle { document_id };
+        update.lifecycle_revision = Some(revision);
+        update
+    };
+    let (older, newer) = (update(2, 5), update(3, 6));
+    for order in [[&older, &newer], [&newer, &older]] {
+        let pending = [&create].into_iter().chain(order).cloned().collect();
+        let plan = CreateBatchPlan::new(pending, Vec::new(), Vec::new()).unwrap();
+        let ran = run(plan, &stored);
+        let revision = newer.lifecycle_revision.unwrap();
+        for entry in revision_entries(&newer.target, &revision).unwrap() {
+            let mut rows = ran.writes.iter();
+            let row = rows.rfind(|(space, key, _)| (*space, key) == (entry.0, &entry.1));
+            assert_eq!(row, Some(&entry));
+        }
+    }
 }
 
 // Batches of one document that separate transactions accept are queued in that order under

@@ -492,6 +492,32 @@ fn deactivation_marks_due() {
 }
 
 #[test]
+fn contradicted_status_held() {
+    // Changes of the status contradict, and the account is stored as active. A new name switches
+    // it off here as on every other node, and marks encrypted buckets due.
+    use aruna_core::storage_entries::reducer_state_entry;
+    use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
+    let realm_id = RealmId::from_bytes([2u8; 32]);
+    let user_id = UserId::local(Ulid::from_bytes([3u8; 16]), realm_id);
+    let path = format!("user.attributes.{DEACTIVATED_ATTRIBUTE}");
+    let mut state = conflict_state(user_id);
+    let mut contradiction = conflict(&path, 13, 14);
+    contradiction.values[0].value = Some("true".to_string());
+    contradiction.values[1].value = None;
+    state.conflicts = BTreeMap::from([(path, contradiction)]);
+    let state = reducer_state_entry(&state).unwrap().2;
+
+    let stored = stored_user(user_id);
+    let request = input(realm_id, user_id, user_id);
+    let (mut operation, turn) = read_user(request, &stored, vec![Some(state), None, None]);
+    let written = User::from_bytes(row(&writes(turn), USER_KEYSPACE)).unwrap();
+    assert_eq!(written.name, "Alice Updated");
+    assert!(written.is_deactivated());
+    let marks = operation.next(IoResult::Done);
+    assert!(matches!(marks, Ok(Next::Call(IoCall::Page { .. }))));
+}
+
+#[test]
 fn reserved_needs_system() {
     // Account status and service ownership change only through their own operations.
     use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;

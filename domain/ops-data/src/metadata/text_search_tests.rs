@@ -44,13 +44,14 @@ fn scoped(operation: &mut LocalSearchOperation, visible: Vec<MetadataRegistryRec
 #[test]
 fn realm_search_sorts() {
     let mut realm_wide = search((None, None), "data");
-    let searched = graph_call(MetadataEffect::SearchScope {
+    let searched = MetadataEffect::SearchScope {
         records: vec![record(1), record(2)],
         exact: false,
         watermark: None,
         query: "data".to_string(),
         limit: 5,
-    });
+    };
+    let searched = checked_call(searched, &[record(1), record(2)]);
     let turn = scoped(&mut realm_wide, vec![record(1), record(2)]);
     assert_eq!(turn, Ok(Next::Call(searched)));
     let hits = vec![hit(&record(1), 0.2), hit(&record(2), 0.9)];
@@ -63,13 +64,14 @@ fn realm_search_sorts() {
 fn group_search_exact() {
     let mut grouped = search((None, Some(record(1).group_id)), "data");
     let turn = scoped(&mut grouped, vec![record(1)]);
-    let Ok(Next::Call(IoCall::Effect(effect))) = turn else {
-        panic!("expected the search effect, got {turn:?}");
+    let searched = MetadataEffect::SearchScope {
+        records: vec![record(1)],
+        exact: true,
+        watermark: None,
+        query: "data".to_string(),
+        limit: 5,
     };
-    let Effect::Metadata(MetadataEffect::SearchScope { exact, .. }) = *effect else {
-        panic!("expected a scoped search");
-    };
-    assert!(exact);
+    assert_eq!(turn, Ok(Next::Call(checked_call(searched, &[record(1)]))));
     let hits = vec![hit(&record(1), 0.2), hit(&record(1), 0.9)];
     let done = grouped.next(answer(MetadataEvent::SearchResult { hits: hits.clone() }));
     assert_eq!(done, Ok(Next::Done(hits)));
@@ -111,10 +113,8 @@ fn listing_keeps_subjects() {
     });
     let page = |targets: &[(MetadataRegistryRecord, String)], skipped| {
         let targets = targets.to_vec();
-        Ok(Next::Call(graph_call(MetadataEffect::DescribeHits {
-            targets,
-            skipped,
-        })))
+        let described = MetadataEffect::DescribeHits { targets, skipped };
+        Ok(Next::Call(checked_call(described, &[record(1)])))
     };
     assert_eq!(listed(5, None), page(&targets, 0));
     assert_eq!(listed(1, None), page(&targets[..1], 0));
@@ -145,8 +145,9 @@ fn reference_listing_describes() {
     assert!(runs_child(
         listing.next(child(Ok::<_, MetadataIriError>(found)))
     ));
+    let both = [first.clone(), second.clone()];
     let visible = child(Ok::<_, MetadataError>(VisibleRecords {
-        records: vec![first.clone(), second.clone()],
+        records: both.to_vec(),
         readable_groups: 0,
     }));
     let mut targets = vec![
@@ -160,10 +161,11 @@ fn reference_listing_describes() {
         )
     });
     targets.truncate(1);
-    let described = graph_call(MetadataEffect::DescribeHits {
+    let described = MetadataEffect::DescribeHits {
         targets,
         skipped: 0,
-    });
+    };
+    let described = checked_call(described, &both);
     assert_eq!(listing.next(visible), Ok(Next::Call(described)));
 }
 
@@ -219,7 +221,8 @@ fn reference_batches_continue() {
             },
         };
         let done = search.next(child(Ok::<_, MetadataError>(visible)));
-        assert_eq!(done, Ok(Next::Call(graph_call(expected))));
+        let expected = checked_call(expected, std::slice::from_ref(&wanted));
+        assert_eq!(done, Ok(Next::Call(expected)));
     }
 }
 
@@ -234,4 +237,23 @@ fn oversized_filter_fails() {
     let graphs = vec![String::new(); REGISTRY_CANDIDATE_LIMIT + 1];
     let mut oversized = search((Some(graphs), None), "data");
     assert!(matches!(oversized.first(), Err(MetadataError::Backend(_))));
+}
+
+// A search starts again after a document it read closed, a few times.
+#[test]
+fn closed_search_repeats() {
+    let mut searched = search((None, None), "data");
+    scoped(&mut searched, vec![record(1)]).unwrap();
+    let closed = || MetadataError::LocalUnavailable("closed".to_string());
+    let refused = || {
+        let (graph_iri, error) = (None, closed());
+        answer(MetadataEvent::Error { graph_iri, error })
+    };
+    for _ in 0..READ_REPEATS {
+        searched.stage = SearchStage::Search;
+        assert!(runs_child(searched.next(refused())));
+        assert_eq!(searched.stage, SearchStage::Registry);
+    }
+    searched.stage = SearchStage::Search;
+    assert_eq!(searched.next(refused()), Err(closed()));
 }

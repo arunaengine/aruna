@@ -11,7 +11,8 @@ use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::{DocumentChange, DocumentTarget};
 use crate::keyspaces::{
     CREATE_ACCEPTANCE_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE,
-    GRAPH_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, ID_MAPPING_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    GRAPH_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, ID_MAPPING_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::{
     GraphLifecycleRecord, GraphPruneRecord, MetadataDeleteRecord, MetadataEventRecord,
@@ -21,8 +22,9 @@ use crate::row_plan::{PlanRows, Planned, RowPlan};
 use crate::storage_entries::{
     commit_message_entry, create_acceptance_entry, create_acceptance_key,
     create_projection_entries, document_lifecycle_entry, document_lifecycle_key, event_log_key,
-    graph_lifecycle_entry, graph_lifecycle_key, graph_prune_entry, registry_delete_entries,
-    registry_write_entries, shard_manifest_entry, sync_revision_entry, sync_revision_key,
+    graph_lifecycle_entry, graph_lifecycle_key, graph_prune_entry, materialization_status_key,
+    registry_delete_entries, registry_write_entries, shard_manifest_entry, sync_revision_entry,
+    sync_revision_key,
 };
 use crate::structs::identity::group_delete::{GroupWriteError, check_group_write};
 use crate::structs::identity::realm::RealmId;
@@ -114,10 +116,17 @@ impl RowPlan for RegistryUpsertPlan {
         {
             return Ok(Planned::output(PlacementOutcome::Rejected));
         }
-        if let Some(existing) = existing
-            .as_ref()
-            .filter(|existing| delete_present || record.freshness() <= existing.freshness())
-        {
+        // A node with the graph lets new readers in once that graph shows the change itself. One that
+        // handed the document over never gets that change and waits too, so it shows no older text.
+        let status = materialization_status_key(record.document_id);
+        let opens = record.public
+            && existing.as_ref().is_some_and(|existing| !existing.public)
+            && rows
+                .read(MATERIALIZATION_STATUS_KEYSPACE, status)?
+                .is_some();
+        if let Some(existing) = existing.as_ref().filter(|existing| {
+            delete_present || opens || record.freshness() <= existing.freshness()
+        }) {
             let repairs = sidecar_repairs(rows, existing)?;
             return Ok(Planned::changes(accepted, Vec::new(), repairs));
         }
