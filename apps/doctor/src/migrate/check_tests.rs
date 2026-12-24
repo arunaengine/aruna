@@ -4,12 +4,15 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::compare::Comparison;
+use super::super::decide::tests::decided;
+use super::super::take::{TakeRequest, take_decision};
 use super::super::tests::OldFolder;
 use super::super::{MigrateRequest, migrate};
 use super::*;
 use crate::bundle::tests::insert;
 use crate::copy::tests::{NodeRows, database_rows, node_rows};
 use crate::tests::fixtures::{built_kinds, named_kind, open_database};
+use aruna_core::metadata::MetadataMergedRevision;
 use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
 use aruna_core::structs::placement::transition::TransitionStatus;
 use commonstorage::{DatabaseKind, KeyspaceOptions};
@@ -202,7 +205,12 @@ fn migrated_node_agrees() {
 
         assert_eq!(found.differences, Vec::<String>::new(), "node {number}");
         assert_eq!(of_kind(&found.expected, "metadata_holders: ").len(), 1);
-        assert!(found.to_string().contains("YES"), "{found}");
+        assert!(found.to_string().contains("\nYES: "), "{found}");
+        let waits = format!("after, this node, {NOT_READY}");
+        assert_eq!(
+            of_kind(&found.notes, "after, this node, not ready"),
+            [waits]
+        );
     }
 }
 
@@ -220,6 +228,15 @@ fn change_row(rows: &mut NodeRows, space: &str) {
     let mut found = rows.iter_mut().filter(|((name, _), _)| name == space);
     let (_, value) = found.next().unwrap();
     *value.last_mut().unwrap() ^= 1;
+}
+
+/// The row with the metadata of the first graph, whose policy begins with whether it is public.
+fn graph_row(rows: &mut NodeRows) -> (String, Vec<u8>) {
+    let mut keys = rows.keys();
+    let found = keys.find(|(space, key)| {
+        space == names::CRAQLE_GRAPHS_KEYSPACE && (key[0], key.len()) == (b'M', 17)
+    });
+    found.unwrap().clone()
 }
 
 /// Each case is a migration that went wrong, and what the operator reads then.
@@ -258,6 +275,60 @@ const DAMAGES: &[Damage] = &[
         "document",
         |rows| remove_row(rows, names::DOCUMENT_IRI_KEYSPACE),
         "links: ",
+    ),
+    (
+        "document",
+        |rows| {
+            let mut texts = rows.iter_mut();
+            let found = texts.find_map(|((space, _), value)| {
+                let is_text = space == names::RAW_REVISION_KEYSPACE;
+                let state = is_text.then(|| decode::<ShownState>(value).unwrap());
+                state.filter(|state| state.2.is_some()).zip(Some(value))
+            });
+            let (mut state, value) = found.unwrap();
+            // The edit that the owner still has to correct.
+            state.2.as_mut().unwrap().merged = Some(MetadataMergedRevision {
+                jsonld: "{}".to_string(),
+                findings: 1,
+            });
+            *value = encoded(&state).unwrap();
+        },
+        "another content of kept text (before against after)",
+    ),
+    (
+        "document",
+        |rows| {
+            let row = graph_row(rows);
+            rows.get_mut(&row).unwrap()[0] ^= 1;
+        },
+        "another content of graph rights (before against after)",
+    ),
+    (
+        "document",
+        |rows| {
+            let row = graph_row(rows);
+            rows.remove(&row);
+        },
+        "graph rights: 1 before, none after",
+    ),
+    (
+        "realm settings",
+        |rows| {
+            let mut found = (rows.iter_mut()).filter(|((name, _), _)| name == "realm_config");
+            let (_, value) = found.next().unwrap();
+            let mut config: RealmConfigDocument = decode(value).unwrap();
+            config.revocation_floor = 0;
+            *value = encoded(&config).unwrap();
+        },
+        "revocation floor: ",
+    ),
+    (
+        "after, metadata_raw_budgets",
+        |rows| {
+            let row = ("metadata_raw_budgets".to_string(), vec![1]);
+            rows.insert(row, vec![1]);
+        },
+        "rows with which this release does not start: 1,",
     ),
     (
         "persistent id",
@@ -419,6 +490,29 @@ fn leaves_node_alone() {
             };
             let error = write_result(inside).unwrap_err().to_string();
             assert!(error.contains("lies inside"), "{error}");
+            let beside = |path: PathBuf| CheckRequest {
+                database_path: node.dir.path().join("elsewhere"),
+                output: Some(path.join("result.json")),
+                ..CheckRequest::default()
+            };
+            let folder = folder.to_path_buf();
+            for inside in [
+                CheckRequest {
+                    craqle_path: Some(folder.clone()),
+                    ..beside(folder.clone())
+                },
+                CheckRequest {
+                    sync_path: Some(folder.clone()),
+                    ..beside(folder.clone())
+                },
+                CheckRequest {
+                    files_at: Some(folder.clone()),
+                    ..beside(folder.clone())
+                },
+            ] {
+                let error = write_result(inside).unwrap_err().to_string();
+                assert!(error.contains("lies inside"), "{error}");
+            }
         }
     }
 }
@@ -464,6 +558,181 @@ fn refuses_unknown_data() {
     ] {
         assert!(error.contains(text), "{error}");
     }
+}
+
+#[test]
+fn wants_own_settings() {
+    let node = Checked::new(named_kind(), 1);
+    let rows = node.new_rows();
+    let settings = |rows: &NodeRows| {
+        let mut found = rows.iter();
+        let found = found.find(|((space, _), _)| space == names::REALM_CONFIG_KEYSPACE);
+        let (row, value) = found.unwrap();
+        (row.clone(), value.clone())
+    };
+    let ((space, key), value) = settings(&rows);
+    let foreign = (space.clone(), vec![9; 32]);
+    let mut further = rows.clone();
+    further.insert(foreign.clone(), value.clone());
+    let mut moved = further.clone();
+    moved.remove(&(space, key));
+    for (name, rows, reason) in [
+        ("further", further, "not of the realm of this node"),
+        ("moved", moved, "holds no settings of its realm"),
+    ] {
+        let folder = node.dir.path().join(name);
+        write_rows(&folder, &rows);
+        let error = Check::read(node.request(&folder)).err().unwrap();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+/// The differences between the files `one` and `two` of the packed nodes 1 and 2.
+fn differences(files: [PathBuf; 2]) -> Vec<String> {
+    Comparison::read(&files).unwrap().differences
+}
+
+#[test]
+fn expects_own_cleanups() {
+    let [one, two] = [1, 2].map(|number| Checked::new(named_kind(), number));
+    let first = one.check(&one.old.from, "one.json");
+    let before = differences([first.clone(), two.check(&two.old.from, "two.json")]);
+    let rows = node_rows(&two.old.from);
+    let main = open_database(&two.old.from);
+    // The second node became a holder of all deleted documents only after they had gone.
+    let deletions = rows.iter().filter(|((space, _), value)| {
+        space == names::DOCUMENT_LIFECYCLE_KEYSPACE && value.first() == Some(&1)
+    });
+    let deleted: BTreeSet<_> = deletions.map(|((_, key), _)| &key[..16]).collect();
+    let events = main.keyspace(names::EVENT_LOG_KEYSPACE, KeyspaceOptions::default());
+    let events = events.unwrap();
+    let logged = rows
+        .keys()
+        .filter(|(space, key)| space == names::EVENT_LOG_KEYSPACE && deleted.contains(&key[..16]));
+    let logged: Vec<_> = logged.collect();
+    assert!(!logged.is_empty());
+    for (_, key) in logged {
+        events.remove(key.as_slice()).unwrap();
+    }
+    for ((space, key), value) in &rows {
+        match space.as_str() {
+            // It has cleared the ended moves away, and the maps that only those named.
+            names::REALM_CONFIG_KEYSPACE => {
+                let mut config: RealmConfigDocument = decode(value).unwrap();
+                assert!(!config.placement_transitions.is_empty());
+                let maps = config.candidate_maps.len();
+                config = lasting(&config);
+                assert!(config.candidate_maps.len() < maps);
+                insert(&main, space, key, &encoded(&config).unwrap());
+            }
+            names::USER_KEYSPACE => {
+                let mut user: User = decode(value).unwrap();
+                user.subject_ids.reverse();
+                insert(&main, space, key, &encoded(&user).unwrap());
+            }
+            _ => {}
+        }
+    }
+    drop((events, main));
+    let after = differences([first, two.check(&two.old.from, "two.json")]);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn compares_restated_edits() {
+    let nodes = [1, 2].map(|number| Checked::new(named_kind(), number));
+    let logs = nodes.each_ref().map(|node| node_rows(&node.old.from));
+    // A document with a graph on both nodes, which got an edit before release 3.0.0-alpha.134.
+    let has_document = |key: &[u8]| {
+        let index = (
+            names::DOCUMENT_INDEX_KEYSPACE.to_string(),
+            key[..16].to_vec(),
+        );
+        logs.iter().all(|rows| rows.contains_key(&index))
+    };
+    let create = logs[0].iter().find(|(row, value)| {
+        row.0 == names::EVENT_LOG_KEYSPACE
+            && logs[1].get(*row) == Some(value)
+            && has_document(&row.1)
+    });
+    let ((_, key), value) = create.unwrap();
+    type Head = (Ulid, MetadataRegistryRecord, UserId, NodeId);
+    let (head, _) = postcard::take_from_bytes::<Head>(value).unwrap();
+    let event_id = Ulid::from_parts(head.0.timestamp_ms() + 1, 1);
+    let replaced = (2_u8, "{}", 7_u64);
+    let edit = encoded(&((event_id, &head.1, head.2, head.3), replaced)).unwrap();
+    let key = [&key[..16], &event_id.to_bytes()].concat();
+    let row = (names::EVENT_LOG_KEYSPACE.to_string(), key);
+    let mut new = nodes.each_ref().map(|node| {
+        insert(&open_database(&node.old.from), &row.0, &row.1, &edit);
+        node.new_rows()
+    });
+    let mut checked = |name: &str, change: &dyn Fn(&mut GraphReplicaSnapshot)| {
+        type Restated = (Head, u8, Option<GraphReplicaSnapshot>, u64);
+        let value = new[1].get_mut(&row).unwrap();
+        let mut event: Restated = decode(value).unwrap();
+        change(event.2.as_mut().unwrap());
+        *value = encoded(&event).unwrap();
+        let folders = nodes.each_ref().map(|node| node.dir.path().join(name));
+        let files = std::array::from_fn::<_, 2, _>(|at| {
+            write_rows(&folders[at], &new[at]);
+            nodes[at].check(&folders[at], &format!("{name}-{at}.json"))
+        });
+        let mut found = differences(files.clone());
+        found.retain(|text| text.contains(GRAPH_STATES));
+        (files, found)
+    };
+    // The second node also knows an actor without a change.
+    let (files, found) = checked("same", &|state| {
+        state.clock.0.insert(craqle::ActorId([5; 32]), 0);
+    });
+    assert_eq!(found, Vec::<String>::new());
+    let old = nodes[0].check(&nodes[0].old.from, "old.json");
+    let [first, _] = files;
+    assert_eq!(differences([old, first]), Vec::<String>::new());
+    let (_, found) = checked("other", &|state| {
+        state.clock.0.insert(craqle::ActorId([5; 32]), 1);
+    });
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[tokio::test]
+async fn expects_the_decision() {
+    let (nodes, cut) = decided([1, 2, 3]);
+    let dir = tempfile::tempdir().unwrap();
+    let check = |folder: &Path, name: String| {
+        let path = dir.path().join(name);
+        let request = CheckRequest {
+            database_path: folder.to_path_buf(),
+            ..CheckRequest::default()
+        };
+        let check = Check::read(request).unwrap();
+        check.write(File::create(&path).unwrap()).unwrap();
+        path
+    };
+    let mut files = Vec::new();
+    for (number, (folder, _)) in nodes.iter().enumerate() {
+        files.push(check(&folder.from, format!("before-{number}")));
+        let database_path = folder.to.clone();
+        let cut = cut.clone();
+        take_decision(TakeRequest { database_path, cut })
+            .await
+            .unwrap();
+        files.push(check(&folder.to, format!("after-{number}")));
+    }
+
+    let found = Comparison::read(&files).unwrap();
+
+    // The nodes lacked these groups before. Nothing else changed, and the nodes agree now.
+    assert_eq!(of_kind(&found.expected, "group ").len(), 10);
+    let is_odd = |text: &&String| {
+        let changes = ["changed on", "is gone on", "is new on"];
+        let decided = ["group ", "user ", "realm ", "revoked "];
+        changes.iter().any(|change| text.contains(change))
+            || decided.iter().any(|kind| text.starts_with(kind)) && text.contains("after-")
+    };
+    let odd: Vec<_> = found.differences.iter().filter(is_odd).collect();
+    assert_eq!(odd, Vec::<&String>::new());
 }
 
 #[test]
