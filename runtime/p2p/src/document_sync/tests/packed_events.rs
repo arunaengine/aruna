@@ -653,3 +653,68 @@ async fn random_orders_agree() {
         }
     }
 }
+
+fn lifecycle_event(record: &MetadataEventRecord) -> DocumentEvent {
+    let lifecycle = MetadataLifecycleRecord::for_event(record.clone(), None);
+    let change = aruna_core::storage_entries::lifecycle_revision_change(
+        &lifecycle,
+        record.node_id,
+        record.record.placement,
+    );
+    DocumentEvent::Upsert {
+        event_id: record.event_id,
+        target: DocumentTarget::MetadataDocumentLifecycle {
+            document_id: record.record.document_id,
+        },
+        bytes: postcard::to_allocvec(&lifecycle).unwrap(),
+        change,
+    }
+}
+
+// A third holder receives a document but loses that history before its first apply.
+#[tokio::test]
+async fn relayed_eviction_applies() {
+    let topic = packed_topic(SHARDS[0]);
+    let nodes = [91, 92, 93].map(node);
+    let first = packed_node(91, &nodes[1..]).await.0;
+    let second = packed_node(92, &[nodes[0], nodes[2]]).await.0;
+    let (relay, storage) = packed_node(93, &nodes[..2]).await;
+    for service in [&first, &second] {
+        service.ensure_sync_topics(&[topic], Vec::new()).unwrap();
+    }
+    let genesis = |service: &DocumentSyncService| service.topic_genesis(topic).unwrap().unwrap();
+    let (winner, loser) = if genesis(&first) < genesis(&second) {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    let mut create = created(SHARDS[0], 1);
+    create.node_id = loser.local_node_id().unwrap();
+    let document = lifecycle_event(&create);
+    let event = loser
+        .publish_documents(vec![publishable(document.clone())], Vec::new())
+        .await;
+    assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+    exchange(loser, &relay, &[topic], || false);
+    assert_eq!(held_events(&relay, topic), vec![document.event_id()]);
+    exchange(winner, &relay, &[topic], || false);
+    let journal = relay.pending_evictions().await.unwrap();
+    assert_eq!(journal.len(), 1);
+    assert_eq!(journal[0].documents.len(), 1);
+    assert_eq!(journal[0].documents[0].event_id, document.event_id());
+    assert!(!journal[0].documents[0].allow_genesis);
+    relay.clear_eviction(journal[0].key).await.unwrap();
+    let event = relay
+        .publish_documents(vec![publishable(document)], Vec::new())
+        .await;
+    assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+    for _ in 0..2 {
+        relay.reconcile_document_topics([topic]).await.unwrap();
+    }
+    let covered = cursor_advanced(&relay, topic).await;
+    let present = row_of(&storage, &logged(&create)).await.is_some();
+    for service in [&first, &second, &relay] {
+        service.shutdown().await;
+    }
+    assert_eq!((covered, present), (true, true));
+}

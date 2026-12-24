@@ -46,9 +46,10 @@ pub(in crate::document_sync) struct EventRun {
 }
 
 /// A document event of a run: which signed event carries it at which position, the key of its
-/// note, its outbox row and its placement.
+/// note, its outbox row and its placement. This node has not applied a `relayed` one.
 pub(in crate::document_sync) struct RunDocument {
     pub(in crate::document_sync) place: (usize, u32),
+    pub(in crate::document_sync) relayed: bool,
     pub(in crate::document_sync) key: Vec<u8>,
     pub(in crate::document_sync) row: Option<(SettledRow, PlacementRef)>,
 }
@@ -92,14 +93,18 @@ impl DocumentSyncService {
             let chain = chains.entry(event.topic_id);
             (chain.or_insert_with(|| (event.genesis, Vec::new())).1).push(op);
         }
+        let mut relayed = BTreeSet::new();
         for document in &run.documents {
             let (event, position) = document.place;
             let op = (ops.get(event)).ok_or_else(|| failed("a document without its event"))?;
+            if document.relayed {
+                relayed.insert(op.id);
+            }
             let note = note_row((op.id, position));
             txn.insert(&self.published, document.key.as_slice(), note);
         }
         for (topic_id, (genesis, ops)) in &chains {
-            if let Some(mark) = self.moved_mark((*topic_id, *genesis), ops)? {
+            if let Some(mark) = self.moved_mark((*topic_id, *genesis), ops, &relayed)? {
                 txn.insert(&self.published, topic_id.as_bytes(), mark.row());
             }
         }
@@ -196,12 +201,13 @@ impl DocumentSyncService {
     }
 
     /// The mark of a topic after `ops`, the next own ops of this node, whose events applied before
-    /// they were published. Its applied sequence stays where an own event below them still waits
-    /// for a pass, as after a restore from a backup, since the node would skip it.
+    /// they were published. Its applied sequence stays before a `relayed` event, and where an own
+    /// event below `ops` still waits for a pass, as after a restore, since the node would skip it.
     fn moved_mark(
         &self,
         (topic_id, genesis): (TopicId, OpId),
         ops: &[&Op],
+        relayed: &BTreeSet<OpId>,
     ) -> Result<Option<OwnMark>> {
         let (Some(first), Some(last)) = (ops.first(), ops.last()) else {
             return Ok(None);
@@ -216,8 +222,11 @@ impl DocumentSyncService {
             let cursor = applied_cursor_clock(self.node.storage(), topic_id, genesis, stored)?;
             applied = applied.max(cursor.get(&first.actor_id));
         }
-        if self.follows_applied(topic_id, first, applied)? {
-            applied = last.signed.body.actor_seq;
+        let own = ops.iter().take_while(|op| !relayed.contains(&op.id)).last();
+        if let Some(own) = own
+            && self.follows_applied(topic_id, first, applied)?
+        {
+            applied = own.signed.body.actor_seq;
         }
         Ok(Some(OwnMark {
             seq: last.signed.body.actor_seq,
