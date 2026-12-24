@@ -205,10 +205,16 @@ impl DockerBackend {
         ))
     }
 
+    /// Whether the node shall keep this container, whose program ended with an error. One that
+    /// the node stopped itself, such as that of an ended session, is no failure.
     fn keep_container(&self, status: &AttemptStatus) -> bool {
-        self.config.keep_failed
-            && status.is_terminal()
-            && !matches!(status.phase, AttemptPhase::Exited { code: 0 })
+        let ended = matches!(
+            status.phase,
+            AttemptPhase::Exited {
+                code: 0 | 137 | 143
+            }
+        );
+        self.config.keep_failed && status.is_terminal() && !ended
     }
 
     async fn ensure_image(

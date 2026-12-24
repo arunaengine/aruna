@@ -1253,10 +1253,11 @@ async fn keep_daemon(
 
 #[tokio::test]
 async fn keeps_failed_container() {
-    // Cleanup and tombstone keep a failed container when keep_failed is set and remove a clean one.
+    // Cleanup and tombstone keep a failed container when keep_failed is set, and remove a clean one
+    // and one that the node stopped.
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    for (exit_code, kept) in [(1, true), (0, false)] {
+    for (exit_code, kept) in [(1, true), (0, false), (143, false)] {
         let root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
