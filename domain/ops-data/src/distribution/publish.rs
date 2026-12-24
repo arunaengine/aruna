@@ -17,11 +17,11 @@ use aruna_core::events::{Event, NetEvent, SnapshotSignEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    CATCH_UP_KEYSPACE, COMPUTE_DEPARTURE_KEYSPACE, DISTRIBUTION_ACCEPT_KEYSPACE,
-    DISTRIBUTION_KEYSPACE, DISTRIBUTION_LIFECYCLE_KEYSPACE, DISTRIBUTION_PUBLISHER_KEYSPACE,
-    DOCUMENT_STATE_KEYSPACE, NODE_STATS_KEYSPACE,
+    CATCH_UP_KEYSPACE, DISTRIBUTION_ACCEPT_KEYSPACE, DISTRIBUTION_KEYSPACE,
+    DISTRIBUTION_LIFECYCLE_KEYSPACE, DISTRIBUTION_PUBLISHER_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
+    NODE_STATS_KEYSPACE,
 };
-use aruna_core::node::state::{LAST_CONTACT_KEY, restored_row};
+use aruna_core::node::state::{behind_rows, is_behind};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::reducer::{AdminApplyStatus, AdminDocumentError, AdminDocumentState};
 use aruna_core::rows::values;
@@ -237,6 +237,7 @@ impl PublishOperation {
     fn read_state(&self) -> IoCall {
         let set_id = self.config.set_id;
         let document = self.config_target();
+        let [restored, contact] = behind_rows();
         IoCall::Read(vec![
             (DISTRIBUTION_KEYSPACE, set_id.to_bytes().to_vec().into()),
             (
@@ -245,8 +246,8 @@ impl PublishOperation {
             ),
             (document.storage_keyspace(), document.storage_key()),
             (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&self.target())),
-            restored_row(),
-            (COMPUTE_DEPARTURE_KEYSPACE, LAST_CONTACT_KEY.into()),
+            restored,
+            contact,
         ])
     }
 
@@ -263,11 +264,10 @@ impl PublishOperation {
             }
             return Ok(Next::Done(accepted.revision));
         }
-        // Both hold a time. Until the first contact after a restore, peers may have later revisions
-        // of this set, and another one of the same number would end it for good.
-        let behind =
-            restored.is_some_and(|restored| contact.is_none_or(|contact| contact < restored));
-        if behind && view.is_some() {
+        // Until the first contact after a restore, peers may have later revisions of this set, and
+        // another one of the same number would end it for good. Only a new set has none.
+        let creates = matches!(self.config.request, DistributionRequest::Create { .. });
+        if is_behind(restored, contact) && (view.is_some() || !creates) {
             return Err(PublishError::Behind);
         }
         self.stored = Stored {
