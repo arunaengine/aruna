@@ -33,6 +33,7 @@ use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, Outpu
 use crate::jobs::route::JobRouteError;
 use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::store::row_calls;
+use crate::jobs::workflow::outputs::CONTROL_LIMIT;
 use crate::workflows::CatalogError;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::NetEffect;
@@ -1090,7 +1091,21 @@ impl RunTaskOperation {
 
     /// The answer of an ended child, from the wrapper's control files where they exist and the
     /// child's own result where they do not.
-    fn collected(&mut self, summary: ChildSummary, files: BTreeMap<String, Vec<u8>>) -> TaskNext {
+    fn collected(
+        &mut self,
+        mut summary: ChildSummary,
+        files: BTreeMap<String, Vec<u8>>,
+    ) -> TaskNext {
+        // A list of results too long to read must never count as a step without results.
+        let control = self.request.folders.control.trim_end_matches('/');
+        let list = format!("{control}/manifest");
+        let unread = |file: &OutputObject| file.container_path == list && file.size > CONTROL_LIMIT;
+        if !summary.failed && summary.outputs.iter().any(unread) {
+            summary.failed = true;
+            summary.error = Some(format!(
+                "the list of the step's results is longer than {CONTROL_LIMIT} bytes"
+            ));
+        }
         let text = |name: &str| {
             files
                 .get(name)

@@ -112,8 +112,8 @@ pub struct Captured {
 
 type CaptureNext = Result<Next<Captured>, JobError>;
 
-/// The largest control file of a step that is read to find its results.
-const CONTROL_LIMIT: u64 = 4 * 1024 * 1024;
+/// The largest list of results that is read of a step, by its capture and by its run.
+pub(crate) const CONTROL_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Exports every declared file output under one write-ahead commit reservation, so an
 /// interrupted capture replays into the same versions.
