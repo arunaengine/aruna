@@ -50,9 +50,9 @@ pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
 - Deactivation also retires every other enrollment secret of the user that this management node
   holds, so none of them enrolls a device afterwards. Secrets another management node minted stay
   until they expire.
-- Reactivation lets the account sign in again. Tokens, credentials and share links cut off by the
-  deactivation stay invalid, including those made in the five minutes after it, and removed devices
-  stay removed.
+- Reactivation lets the account sign in again. Tokens, credentials and share links from before the
+  deactivation stay invalid, and so do tokens and credentials issued in the five minutes after it.
+  Share links made after the reactivation work. Removed devices stay removed.
 - Group memberships, roles and owned data stay as they are.
 - Deactivation writes the cutoff, then removes the devices, then writes the status. If a later step
   fails, old credentials stay cut off while the account still counts as active; repeating the

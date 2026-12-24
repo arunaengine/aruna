@@ -52,9 +52,9 @@ the link's group, who may manage the link.
   `result.stdout` and `result.stderr` stay empty. A succeeded job then carries `error` with
   kind `retryable` and the message `logs not collected: <reason>`; it is no failure. A failed
   job adds `; logs not collected: <reason>` to its failure message.
-- An execution that wrote more than 1024 output files, such as through a TES pattern or folder,
-  keeps the first 1024 in sorted order in `result.outputs` and is then `failed`; `error` names
-  the real number of files.
+- An execution whose program ended with exit code 0 but wrote more than 1024 output files, such as
+  through a TES pattern or folder, keeps the first 1024 in sorted order in `result.outputs` and is
+  then `failed`; `error` names the real number of files.
 - A distributed execution job carries a `family` block reduced from the replicated records: the
   request's `submission_id`, the currently canonical alias, the canonical execution and its exact
   output VersionIds, how many physical executions and duplicate successes are known, the projection
