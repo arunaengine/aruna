@@ -116,3 +116,59 @@ fn stored_state_stays() {
         assert!(ran.writes.is_empty());
     }
 }
+
+// The decided documents replace all the node had. What only an old one said goes too, such as the
+// claim to a login that the account lost on another node.
+#[test]
+fn decision_replaces_documents() {
+    let mut rows = Stored::new();
+    let mut gone = AdminDocumentState::new(AdminDocumentTarget::Group {
+        group_id: Ulid::from_parts(4, 4),
+    });
+    gone.applied_event_ids.insert(Ulid::from_parts(1, 1));
+    let (space, key, value) = reducer_state_entry(&gone).unwrap();
+    rows.insert((space, key.clone()), value);
+    for (space, key, value) in run(plan(user_state()), &Stored::new()).writes {
+        rows.insert((space, key), value);
+    }
+    let mut decided = user_state();
+    let actor = Actor {
+        node_id: node(),
+        user_id: account(),
+        realm_id: realm(),
+    };
+    let removals = [
+        AdminDocumentOperation::UserAliasRemoved { alias: alias() },
+        AdminDocumentOperation::SubjectIdRemoved {
+            subject_id: "login".to_string(),
+        },
+    ];
+    for (number, op) in removals.into_iter().enumerate() {
+        let event_id = Ulid::from_parts(number as u64 + 10, 1);
+        decided.apply_operation(&actor, op, event_id).unwrap();
+    }
+    let ran = run(
+        DecidedPlan {
+            events: vec![plan(decided.clone()).signed],
+            realm_id: realm(),
+            deletes: Vec::new(),
+            writes: Vec::new(),
+        },
+        &rows,
+    );
+    ran.output.unwrap();
+    rows.retain(|row, _| !ran.deletes.contains(row));
+    for (space, key, value) in ran.writes {
+        rows.insert((space, key), value);
+    }
+    let target = DocumentTarget::User { user_id: account() };
+    let user = &rows[&(target.storage_keyspace(), target.storage_key())];
+    assert_eq!(
+        User::from_bytes(user).unwrap(),
+        decided.whole_user(account())
+    );
+    let (space, key, value) = reducer_state_entry(&decided).unwrap();
+    assert_eq!(rows.get(&(space, key)), Some(&value));
+    // Only the account and its state are left.
+    assert_eq!(rows.len(), 2, "{:?}", rows.keys());
+}
