@@ -451,9 +451,17 @@ async fn download_follows_umask() {
     let folder = tempfile::tempdir().unwrap();
     let made = folder.path().join("made");
     std::fs::File::create(&made).unwrap();
-    let fetched = fetched_rights(&folder.path().join("fetched")).await;
+    // A link is replaced itself, so the rights of the file it names do not count.
+    let (hidden, link) = (folder.path().join("hidden"), folder.path().join("link"));
+    std::fs::File::create(&hidden).unwrap();
+    let open = std::os::unix::fs::PermissionsExt::from_mode(0o606);
+    std::fs::set_permissions(&hidden, open).unwrap();
+    std::os::unix::fs::symlink(&hidden, &link).unwrap();
     let expected = file_rights(&made);
-    assert_eq!(fetched, expected, "{fetched:o} instead of {expected:o}");
+    for dest in [folder.path().join("fetched"), link] {
+        let fetched = fetched_rights(&dest).await;
+        assert_eq!(fetched, expected, "{fetched:o} instead of {expected:o}");
+    }
 }
 
 #[cfg(unix)]

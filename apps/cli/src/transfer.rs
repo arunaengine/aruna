@@ -778,14 +778,19 @@ fn scratch_file(dest: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     #[cfg(unix)]
     {
         use std::fs::Permissions;
-        use std::os::unix::fs::PermissionsExt;
-        let replaced = std::fs::metadata(dest)
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // A link is replaced itself, so only a file passes its rights on.
+        let replaced = std::fs::symlink_metadata(dest)
             .ok()
-            .map(|old| Permissions::from_mode(old.permissions().mode() & 0o777));
-        let created = replaced.clone().unwrap_or(Permissions::from_mode(0o666));
-        let scratch = builder.permissions(created).tempfile_in(folder)?;
-        // The umask may have narrowed them; a mount that refuses the change keeps them narrow.
-        if let Some(rights) = replaced {
+            .filter(|old| old.is_file());
+        let created = if replaced.is_some() { 0o600 } else { 0o666 };
+        builder.permissions(Permissions::from_mode(created));
+        let scratch = builder.tempfile_in(folder)?;
+        if let Some(old) = replaced {
+            // Another group gets no rights; a mount that refuses the change keeps the file private.
+            let same_group = scratch.as_file().metadata()?.gid() == old.gid();
+            let shown = if same_group { 0o777 } else { 0o707 };
+            let rights = Permissions::from_mode(old.mode() & shown);
             let _ = scratch.as_file().set_permissions(rights);
         }
         Ok(scratch)
