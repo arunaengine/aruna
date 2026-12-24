@@ -1,9 +1,11 @@
-//! Tests that a node applies the documents it publishes for others.
+//! Tests that a node applies the documents it publishes for others, and those of a holder that
+//! learned of its shard first.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
 use aruna_core::id::NodeId;
+use std::collections::BTreeSet;
 
 const PLACEMENT: PlacementRef = PlacementRef {
     strategy_id: Ulid::from_parts(2_161, 1),
@@ -83,6 +85,14 @@ async fn publish_one(service: &DocumentSyncService, document: DocumentSyncPublis
     assert!(done, "{published:?}");
 }
 
+/// Brings `to` the whole history of `topic_id` from `from`.
+fn hand_over(from: &DocumentSyncService, to: &DocumentSyncService, topic_id: ::irokle::TopicId) {
+    let ops = ::irokle::oplog::topological(from.node().storage(), &topic_id).expect("ops read");
+    let data = SyncData { topic_id, ops };
+    let received = (to.node()).receive_sync_data_from_evicting(from.node().peer_id(), data);
+    received.expect("the history is taken");
+}
+
 async fn holds_event(storage: &StorageHandle, create: &MetadataEventRecord) -> bool {
     let key = event_log_key(create.record.document_id, create.event_id);
     let row = read_storage_value(storage, EVENT_LOG_KEYSPACE, key).await;
@@ -105,4 +115,48 @@ async fn foreign_document_applies() {
     let present = holds_event(&storage, &create).await;
     service.shutdown().await;
     assert!(present, "the node lacks the document it published");
+}
+
+/// A target of a moving shard learns first that it became a holder, and publishes. A node that
+/// still has it as a mere member must not refuse its document for good.
+#[tokio::test]
+async fn early_holder_waits() {
+    let nodes = [91, 92].map(node);
+    let (_early_dirs, _, early) = placed_node(91, &nodes[1..]).await;
+    let (_dirs, storage, service) = placed_node(92, &nodes[..1]).await;
+    let topic_id = aruna_core::document::shard_topic_id(service.realm_id, &PLACEMENT);
+    service
+        .ensure_sync_topics(&[topic_id], vec![nodes[0]])
+        .expect("topic genesis");
+    hand_over(&service, &early, topic_id);
+    let (create, document) = written_document(91);
+    publish_one(&early, document).await;
+    let install = async |publishers: &[NodeId]| {
+        let (none, verified) = (BTreeSet::new(), BTreeSet::from([topic_id]));
+        let (topics, members) = ([topic_id], nodes.to_vec());
+        let set = service.reconcile_shard_membership(
+            &topics,
+            members,
+            publishers.to_vec(),
+            &none,
+            &verified,
+        );
+        set.await.expect("the holder set installs");
+    };
+
+    install(&nodes[1..]).await;
+    hand_over(&early, &service, topic_id);
+    let pass = service.reconcile_document_topics([topic_id]).await;
+    pass.expect("the first pass runs");
+    let refused = quarantine_rows(&storage).await;
+    assert!(refused.is_empty(), "refused for good: {refused:?}");
+    assert!(!holds_event(&storage, &create).await);
+
+    install(&nodes).await;
+    let pass = service.reconcile_document_topics([topic_id]).await;
+    pass.expect("the second pass runs");
+    let present = holds_event(&storage, &create).await;
+    early.shutdown().await;
+    service.shutdown().await;
+    assert!(present, "the document of the new holder is missing");
 }

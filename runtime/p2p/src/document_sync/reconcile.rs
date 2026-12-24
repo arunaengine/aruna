@@ -311,6 +311,23 @@ impl DocumentSyncService {
 }
 
 impl DocumentSyncService {
+    /// The holder set of a shard topic with the topic's members. A member that the set does not name
+    /// may have learned first that it holds the shard, so what it publishes waits for the next set
+    /// instead of being refused for good.
+    fn holder_view(
+        &self,
+        topic_id: ::irokle::TopicId,
+    ) -> Result<Option<(ShardPublisherPolicy, BTreeSet<::irokle::ActorId>)>> {
+        let Some(policy) = self.shard_publishers.read().get(&topic_id).cloned() else {
+            return Ok(None);
+        };
+        let state = (self.node.storage().topic_state(&topic_id))
+            .map_err(|error| NetError::Bootstrap(error.to_string()))?;
+        let members = state.into_iter().flat_map(|state| state.members);
+        let actors = members.map(|peer| ::irokle::actor_id_for(topic_id, peer));
+        Ok(Some((policy, actors.collect())))
+    }
+
     /// Returns one bounded causal batch above a component-wise cursor.
     pub(in crate::document_sync) fn document_event_batch(
         &self,
@@ -322,6 +339,8 @@ impl DocumentSyncService {
         let topic_clock = storage
             .actor_clock(&topic_id)
             .map_err(|error| NetError::Bootstrap(error.to_string()))?;
+        let holders = self.holder_view(topic_id)?;
+        let mut held_back = false;
         let mut working_cursor = cursor.clone();
         let mut queued = BTreeSet::new();
         for (actor_id, actor_tip) in topic_clock.iter() {
@@ -351,6 +370,12 @@ impl DocumentSyncService {
                     NetError::Bootstrap("document sync actor sequence overflow".into())
                 })?;
             if actor_seq > topic_clock.get(&actor_id) {
+                continue;
+            }
+            if holders.as_ref().is_some_and(|(policy, members)| {
+                members.contains(&actor_id) && !policy.allows(&actor_id, actor_seq)
+            }) {
+                held_back = true;
                 continue;
             }
             let op_id = storage
@@ -475,7 +500,7 @@ impl DocumentSyncService {
         }
 
         if processed == 0 {
-            if !cursor.dominates(&topic_clock) {
+            if !held_back && !cursor.dominates(&topic_clock) {
                 return Err(NetError::Bootstrap(
                     "document sync causal replay made no progress".into(),
                 ));
