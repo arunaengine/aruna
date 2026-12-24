@@ -96,6 +96,7 @@ mod fanout;
 mod federated;
 mod git;
 mod group_targets;
+mod handover;
 mod lifecycle;
 mod links;
 mod publish_eviction;

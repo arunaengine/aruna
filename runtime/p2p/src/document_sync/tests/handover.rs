@@ -1,0 +1,108 @@
+//! Tests that a node applies the documents it publishes for others.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use super::*;
+use aruna_core::id::NodeId;
+
+const PLACEMENT: PlacementRef = PlacementRef {
+    strategy_id: Ulid::from_parts(2_161, 1),
+    shard: 4,
+};
+
+/// A node of the test realm whose config places the documents of these tests.
+async fn placed_node(
+    seed: u8,
+    peers: &[NodeId],
+) -> ([TempDir; 2], StorageHandle, DocumentSyncService) {
+    let (dir, storage) = test_storage();
+    let doc = tempfile::tempdir().expect("document sync dir");
+    let realm_id = RealmId::from_bytes([42; 32]);
+    let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 3);
+    config.ensure_node(node(seed), RealmNodeKind::Management);
+    config.strategies.push(PlacementStrategy {
+        strategy_id: PLACEMENT.strategy_id,
+        name: "handover".to_string(),
+        replica_count: Some(1),
+        distinct_locations: false,
+        affinity: Vec::new(),
+        shard_count: 64,
+    });
+    config.placement_bindings.push(PlacementBinding {
+        handle: PlacementHandle::new(METADATA_HANDLE).unwrap(),
+        scope: PlacementScope::Realm(realm_id),
+        document_class: DocumentClass::Metadata,
+        strategy_id: PLACEMENT.strategy_id,
+        allocator_range_id: None,
+        allocated_by: None,
+        allocated_at_ms: None,
+    });
+    let user_id = UserId::local(Ulid::from_parts(2_160, 1), realm_id);
+    let bytes = config.to_bytes(&test_actor(seed, user_id, realm_id));
+    let target = DocumentTarget::RealmConfig { realm_id };
+    let row = target_write_entry(target, bytes.expect("the config encodes").into());
+    batch_write_to(&storage, vec![row])
+        .await
+        .expect("the config is stored");
+    let (path, stored) = (doc.path().join("document-sync"), storage.clone());
+    let endpoint = test_endpoint(seed).await;
+    let options = sync_options();
+    let service =
+        DocumentSyncService::open_with_policy(endpoint, storage, path, peers, options, realm_id);
+    ([dir, doc], stored, service.expect("the service opens"))
+}
+
+/// The create event of a document that node `seed` wrote, and its publish.
+fn written_document(seed: u8) -> (MetadataEventRecord, DocumentSyncPublish) {
+    let handle = PlacementHandle::new(METADATA_HANDLE).unwrap();
+    let bucket = BucketId::new(PLACEMENT.shard as u16).unwrap();
+    let document_id = MetaResourceId::from_parts(2_162, handle, bucket, 1).unwrap();
+    let (group_id, event_id) = (Ulid::from_parts(2_163, 1), Ulid::from_parts(2_164, 1));
+    let mut create = metadata_create_event(group_id, document_id.as_ulid(), 100, event_id, seed);
+    create.record.placement = PLACEMENT;
+    let lifecycle = MetadataLifecycleRecord::for_event(create.clone(), None);
+    let publish = DocumentSyncPublish::Upsert {
+        event_id,
+        target: DocumentTarget::MetadataDocumentLifecycle {
+            document_id: create.record.document_id,
+        },
+        bytes: postcard::to_allocvec(&lifecycle).expect("the lifecycle encodes"),
+        change: aruna_core::storage_entries::lifecycle_revision_change(
+            &lifecycle,
+            create.node_id,
+            PLACEMENT,
+        ),
+        allow_genesis: false,
+    };
+    (create, publish)
+}
+
+async fn publish_one(service: &DocumentSyncService, document: DocumentSyncPublish) {
+    let published = service.publish_documents(vec![document], Vec::new()).await;
+    let done = matches!(published, DocumentNetEvent::DocumentsPublished { .. });
+    assert!(done, "{published:?}");
+}
+
+async fn holds_event(storage: &StorageHandle, create: &MetadataEventRecord) -> bool {
+    let key = event_log_key(create.record.document_id, create.event_id);
+    let row = read_storage_value(storage, EVENT_LOG_KEYSPACE, key).await;
+    row.is_some()
+}
+
+/// A tie-break hands a node the documents of all authors to publish again. It may never have
+/// applied the one of another node, so its next pass does.
+#[tokio::test]
+async fn foreign_document_applies() {
+    let (_dirs, storage, service) = placed_node(92, &[]).await;
+    let (create, document) = written_document(91);
+    let topic_id = aruna_core::document::shard_topic_id(service.realm_id, &PLACEMENT);
+    service
+        .ensure_sync_topics(&[topic_id], Vec::new())
+        .expect("topic genesis");
+    publish_one(&service, document).await;
+    let pass = service.reconcile_document_topics([topic_id]).await;
+    pass.expect("the pass runs");
+    let present = holds_event(&storage, &create).await;
+    service.shutdown().await;
+    assert!(present, "the node lacks the document it published");
+}
