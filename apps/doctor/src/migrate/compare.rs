@@ -21,6 +21,489 @@ use ulid::Ulid;
 /// The facts that tell who can announce an entry.
 pub(super) const NEWEST: &str = "newest event";
 pub(super) const AUTHOR: &str = "author";
+/// The kinds that the realm settles as a whole, so that no holder announces them.
+const SETTLED: [&str; 2] = ["group", "user"];
+
+/// What the operator has to do before the migration if the nodes still move shards.
+const SETTLE_PLACEMENT: &str = "All nodes of the old release have to run until their placement \
+                                changes are finished or aborted and their settings are equal";
+
+/// One `compare` invocation.
+#[derive(Clone, Debug)]
+pub struct CompareRequest {
+    pub files: Vec<PathBuf>,
+    /// The new file for the shards whose holders differ.
+    pub shards: Option<PathBuf>,
+}
+
+pub async fn compare_nodes(request: CompareRequest) -> Result<(), CliError> {
+    let compare = move || -> Result<Comparison, BackupError> {
+        if let Some(shards) = &request.shards
+            && shards.try_exists()?
+        {
+            let shards = shards.display();
+            return Err(refused(format!("{shards} exists already; name a new file")));
+        }
+        let comparison = Comparison::read(&request.files)?;
+        if let Some(shards) = &request.shards {
+            comparison.open_shards()?.write(shards)?;
+        }
+        Ok(comparison)
+    };
+    let comparison = tokio::task::spawn_blocking(compare).await??;
+    print!("{comparison}");
+    match comparison.differences.len() {
+        0 => Ok(()),
+        found => Err(refused(format!("the answer is no, with {found} differences")).into()),
+    }
+}
+
+/// What the files have in common and what not, in words.
+pub(super) struct Comparison {
+    nodes: Vec<Node>,
+    /// What must not be.
+    pub(super) differences: Vec<String>,
+    /// What the migration or the settings of the realm explain.
+    pub(super) expected: Vec<String>,
+    /// What the operator has to know, though it changes no answer.
+    pub(super) notes: Vec<String>,
+    /// How many entries of each kind only one node has by design.
+    single: BTreeMap<String, u64>,
+    /// How many differences each kind has.
+    kinds: BTreeMap<String, u64>,
+    /// Whether some files were not checked.
+    is_partial: bool,
+    open: ShardSet,
+}
+
+/// One file as the comparison names it.
+struct Node {
+    name: String,
+    line: NodeLine,
+}
+
+impl Comparison {
+    pub(super) fn read(files: &[PathBuf]) -> Result<Self, BackupError> {
+        let mut files: Vec<NodeFile> =
+            (files.iter().map(|path| NodeFile::open(path))).collect::<Result<_, _>>()?;
+        let mut comparison = Self::new(&files)?;
+        // The files have the same order, so one entry of each is enough.
+        while let Some(name) = files.iter().filter_map(NodeFile::name).min() {
+            let entries: Vec<_> =
+                (files.iter_mut().map(|file| file.take(&name))).collect::<Result<_, _>>()?;
+            comparison.add(&name, &entries);
+        }
+        for number in 0..files.len() {
+            comparison.add_findings(number, &files);
+        }
+        Ok(comparison)
+    }
+
+    /// Refuses files that say nothing about each other.
+    fn new(files: &[NodeFile]) -> Result<Self, BackupError> {
+        let [first, _, ..] = files else {
+            return Err(refused("name at least two files to compare".to_string()));
+        };
+        for (number, file) in files.iter().enumerate() {
+            if file.line.realm != first.line.realm {
+                return Err(refused(format!(
+                    "{} and {} are of two realms",
+                    first.name, file.name
+                )));
+            }
+            let is_same = |other: &&NodeFile| {
+                (&other.line.node, other.line.form) == (&file.line.node, file.line.form)
+            };
+            if let Some(other) = files[..number].iter().find(is_same) {
+                return Err(refused(format!(
+                    "{} and {} are of the same node at the same time",
+                    other.name, file.name
+                )));
+            }
+        }
+        let nodes = files.iter().map(|file| Node {
+            name: file.name.clone(),
+            line: file.line.clone(),
+        });
+        let mut comparison = Self {
+            nodes: nodes.collect(),
+            differences: Vec::new(),
+            expected: Vec::new(),
+            notes: Vec::new(),
+            single: BTreeMap::new(),
+            kinds: BTreeMap::new(),
+            is_partial: false,
+            open: ShardSet::default(),
+        };
+        for form in [Form::Old, Form::New] {
+            let present = comparison.of_form(form);
+            if present.len() < 2 {
+                continue;
+            }
+            let nodes = |number: &usize| &comparison.nodes[*number].line;
+            let absent = first.line.realm_nodes.iter();
+            let absent = absent.filter(|id| !present.iter().any(|one| nodes(one).node == **id));
+            let absent: Vec<_> = absent.map(|id| short(id)).collect();
+            if !absent.is_empty() {
+                comparison.notes.push(format!(
+                    "the realm has nodes whose files {form} are not here: {}",
+                    absent.join(", ")
+                ));
+            }
+        }
+        Ok(comparison)
+    }
+
+    /// Compares what each file holds of the entry `name`.
+    fn add(&mut self, name: &EntryName, entries: &[Option<Entry>]) {
+        for new in self.of_form(Form::New) {
+            if let Some(old) = self.before(new) {
+                self.compare_times(name, entries, old, new);
+            }
+        }
+        for form in [Form::Old, Form::New] {
+            let present = self.of_form(form);
+            if present.len() > 1 {
+                self.compare_holders(name, entries, &present);
+            }
+        }
+    }
+
+    /// Compares an entry of one node before and after its migration.
+    fn compare_times(
+        &mut self,
+        name: &EntryName,
+        entries: &[Option<Entry>],
+        old: usize,
+        new: usize,
+    ) {
+        let node = self.nodes[new].name.clone();
+        let found = (&entries[old], &entries[new]);
+        if name.kind == CHANGED_KEYSPACE {
+            let rows = |entry: &Option<Entry>| {
+                let rows = entry.as_ref().and_then(|entry| entry.own.get("rows"));
+                rows.cloned().unwrap_or_else(|| "0".to_string())
+            };
+            let (before, after) = (rows(found.0), rows(found.1));
+            if before != after {
+                self.expected.push(format!(
+                    "{}: {before} rows before and {after} on {node}, as this release keeps them \
+                     in another form or not at all",
+                    name.id
+                ));
+            }
+            return;
+        }
+        // A node that lacked something gets it from another one.
+        let is_known = entries[new].as_ref().is_some_and(|new| {
+            let mut others = self.of_form(Form::Old).into_iter();
+            others.any(|other| {
+                (entries[other].as_ref()).is_some_and(|other| other.facts == new.facts)
+            }) && !new.facts.is_empty()
+        });
+        match found {
+            (Some(_), None) => self.differ(name, format!("is gone on {node}")),
+            (None, Some(_)) if is_known => {
+                let text =
+                    format!("{name}: new on {node}, which lacked it, and as on another node");
+                self.expected.push(text);
+            }
+            (None, Some(_)) => self.differ(name, format!("is new on {node} and in no old file")),
+            (Some(old), Some(new)) => {
+                let has_own = old.own == new.own;
+                if old.facts != new.facts && is_known {
+                    let text = format!("{name}: changed on {node}, and now as on another node");
+                    self.expected.push(text);
+                }
+                let names = ["before".to_string(), "after".to_string()];
+                let mut changes = Vec::new();
+                if old.facts != new.facts && !is_known {
+                    changes = tell_facts(&names, &[&old.facts, &new.facts]);
+                }
+                if !has_own {
+                    changes.extend(tell_facts(&names, &[&old.own, &new.own]));
+                }
+                if !changes.is_empty() {
+                    self.differ(name, format!("changed on {node}: {}", changes.join("; ")));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Compares an entry on all nodes of `present` that have to hold it.
+    fn compare_holders(&mut self, name: &EntryName, entries: &[Option<Entry>], present: &[usize]) {
+        let Some(first) = present.iter().find_map(|node| entries[*node].as_ref()) else {
+            return;
+        };
+        let has_place = |node: &&usize| match &first.place {
+            Place::Everywhere => true,
+            Place::Shard(placement) => self.is_holder(**node, present, placement),
+            Place::Node => false,
+        };
+        let holders: Vec<usize> = present.iter().filter(has_place).copied().collect();
+        if first.place == Place::Node {
+            let number = present.iter().filter(|node| entries[**node].is_some());
+            *self.single.entry(name.kind.clone()).or_default() += number.count() as u64;
+            return;
+        }
+        let names = |nodes: &[usize]| {
+            let names = nodes.iter().map(|node| self.nodes[*node].name.clone());
+            names.collect::<Vec<_>>()
+        };
+        let (there, missing): (Vec<usize>, Vec<usize>) =
+            holders.iter().partition(|node| entries[**node].is_some());
+        let mut faults = Vec::new();
+        if !missing.is_empty() {
+            let other = present.iter().filter(|node| entries[**node].is_some());
+            let other: Vec<usize> = other.copied().collect();
+            faults.push(format!(
+                "missing on {}, there on {}",
+                joined(&names(&missing)),
+                joined(&names(&other))
+            ));
+        }
+        let facts: Vec<_> = (there.iter())
+            .filter_map(|node| entries[*node].as_ref().map(|entry| &entry.facts))
+            .collect();
+        faults.extend(tell_facts(&names(&there), &facts));
+        if name.kind == "realm settings" && faults.iter().any(|fault| fault.contains("placement")) {
+            faults.push(SETTLE_PLACEMENT.to_string());
+        }
+        if let Place::Shard(placement) = first.place
+            && !SETTLED.contains(&name.kind.as_str())
+        {
+            if !faults.is_empty() {
+                self.open.insert(placement);
+            }
+            faults.extend(self.silent_holders(entries, present, &placement));
+        }
+        faults.extend(self.silent_author(entries, present));
+        if !faults.is_empty() {
+            self.differ(name, faults.join("; "));
+        }
+    }
+
+    /// Whether `node` has to hold the shard by the settings of any node of `present`, since their
+    /// settings may differ.
+    fn is_holder(&self, node: usize, present: &[usize], placement: &PlacementRef) -> bool {
+        let id = &self.nodes[node].line.node;
+        (present.iter()).any(|teller| {
+            let held = self.nodes[*teller].line.holders.get(id);
+            held.is_some_and(|held| held.contains(placement))
+        })
+    }
+
+    /// Only a holder can announce an entry. Tells by whose settings no holder has it. A holder whose
+    /// file is not here may have it.
+    fn silent_holders(
+        &self,
+        entries: &[Option<Entry>],
+        present: &[usize],
+        placement: &PlacementRef,
+    ) -> Option<String> {
+        let lacks = |id: &String| {
+            let mut nodes = present.iter();
+            let node = nodes.find(|node| self.nodes[**node].line.node == *id);
+            node.is_some_and(|node| entries[*node].is_none())
+        };
+        let tellers = present.iter().map(|teller| &self.nodes[*teller]);
+        let tellers = tellers.filter(|teller| {
+            let holders = teller.line.holders.iter();
+            let mut holders = holders.filter(|(_, held)| held.contains(placement));
+            holders.all(|(id, _)| lacks(id))
+        });
+        let tellers: Vec<_> = tellers.map(|teller| teller.name.clone()).collect();
+        (!tellers.is_empty()).then(|| {
+            format!(
+                "nobody can announce it, as no holder of its shard has it by the settings of {}",
+                joined(&tellers)
+            )
+        })
+    }
+
+    /// Some entries count only from the node that wrote them. Tells if that one lacks the newest
+    /// event, since then nobody can announce it.
+    fn silent_author(&self, entries: &[Option<Entry>], present: &[usize]) -> Option<String> {
+        let event = |node: usize| entries[node].as_ref()?.facts.get(NEWEST);
+        let newest = (present.iter().copied()).max_by_key(|node| event(*node))?;
+        let author = entries[newest].as_ref()?.facts.get(AUTHOR)?;
+        let at = (present.iter()).find(|node| self.nodes[**node].line.node == *author);
+        let reason = match at {
+            Some(at) if event(*at) == event(newest) => return None,
+            Some(at) => format!("its author {} lacks it", self.nodes[*at].name),
+            None if self.nodes[newest].line.realm_nodes.contains(author) => return None,
+            None => format!("its author {} is no node of the realm", short(author)),
+        };
+        let event = event(newest)?;
+        Some(format!(
+            "nobody can announce its newest event {event}, since {reason}"
+        ))
+    }
+
+    /// Adds what `check` found on one node, unless the node was so before its migration.
+    fn add_findings(&mut self, number: usize, files: &[NodeFile]) {
+        let node = &self.nodes[number];
+        let is_before = |other: &Node| other.line.node == node.line.node;
+        if node.line.form == Form::Old
+            && self.nodes.iter().filter(|other| is_before(other)).count() > 1
+        {
+            return;
+        }
+        let before = self.before(number).map(|old| &files[old].findings);
+        for finding in &files[number].findings {
+            let known = before.and_then(|before| {
+                let mut same = before.iter();
+                same.find(|old| (&old.what, &old.at) == (&finding.what, &finding.at))
+            });
+            let mut text = format!("{}, {finding}", node.name);
+            let is_known = known.is_some_and(|old| old.number >= finding.number)
+                && finding.what != NO_DEFINITION;
+            if is_known {
+                text.push_str(". It was so before the migration");
+            } else if finding.what == OPEN_CHANGES {
+                text.push_str(&format!(". {SETTLE_PLACEMENT}"));
+            } else if [NO_FILE, NO_FOLDER].contains(&finding.what.as_str()) {
+                text.push_str(". If the files lie elsewhere, run `check` with --files-at");
+            }
+            // A backup holds no files, but a folder that was there before is lost.
+            let is_lost = finding.what == NO_FOLDER && before.is_some();
+            if (finding.weight == Weight::Lost || is_lost) && !is_known {
+                self.differences.push(text);
+                *self.kinds.entry("gap".to_string()).or_default() += 1;
+            } else {
+                self.is_partial |= finding.weight == Weight::Unchecked;
+                self.notes.push(text);
+            }
+        }
+    }
+
+    fn differ(&mut self, name: &EntryName, text: String) {
+        self.differences.push(format!("{name}: {text}"));
+        *self.kinds.entry(name.kind.clone()).or_default() += 1;
+    }
+
+    fn of_form(&self, form: Form) -> Vec<usize> {
+        let nodes = self.nodes.iter().enumerate();
+        let nodes = nodes.filter(|(_, node)| node.line.form == form);
+        nodes.map(|(number, _)| number).collect()
+    }
+
+    /// The file of the same node from before its migration.
+    fn before(&self, new: usize) -> Option<usize> {
+        let new = &self.nodes[new].line;
+        let is_old = |old: &Node| old.line.form == Form::Old && new.form == Form::New;
+        (self.nodes.iter()).position(|old| is_old(old) && old.line.node == new.node)
+    }
+
+    /// The shards whose holders differ, which only the files of several nodes tell.
+    fn open_shards(&self) -> Result<OpenShards, BackupError> {
+        let has_nodes = |form| self.of_form(form).len() > 1;
+        if !has_nodes(Form::Old) && !has_nodes(Form::New) {
+            return Err(refused(
+                "the shards need the files of several nodes".to_string(),
+            ));
+        }
+        Ok(OpenShards {
+            realm: self.nodes[0].line.realm.clone(),
+            shards: self.open.clone(),
+        })
+    }
+}
+
+impl Display for Comparison {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        writeln!(f, "Compared, realm {}:", self.nodes[0].line.realm)?;
+        for Node { name, line } in &self.nodes {
+            writeln!(f, "- {name}: node {}, {}", short(&line.node), line.form)?;
+        }
+        let single = self.single.iter();
+        let single: Vec<_> = single
+            .map(|(kind, number)| format!("{number} {kind}"))
+            .collect();
+        let single = (!single.is_empty()).then(|| {
+            let single = single.join(", ");
+            format!("each belongs to one node and was not compared with the others: {single}")
+        });
+        let expected: Vec<_> = self.expected.iter().chain(&single).collect();
+        let parts = [
+            ("Expected:", expected),
+            ("To know:", self.notes.iter().collect()),
+            ("Differences:", self.differences.iter().collect()),
+        ];
+        for (title, texts) in parts {
+            if !texts.is_empty() {
+                writeln!(f, "\n{title}")?;
+            }
+            for text in texts {
+                writeln!(f, "- {text}")?;
+            }
+        }
+        let kinds = self.kinds.iter();
+        let kinds: Vec<_> = kinds
+            .map(|(kind, number)| format!("{number} {kind}"))
+            .collect();
+        match (kinds.is_empty(), self.is_partial) {
+            (false, _) => writeln!(f, "\nNO: something differs ({}).", kinds.join(", ")),
+            (true, false) => writeln!(f, "\nYES: nothing is missing, and nothing differs."),
+            (true, true) => writeln!(
+                f,
+                "\nYES, but some files were not checked: nothing else is missing or differs."
+            ),
+        }
+    }
+}
+
+type Facts = BTreeMap<String, String>;
+
+/// Names the facts that differ, with the nodes or times of each value.
+fn tell_facts(names: &[String], facts: &[&Facts]) -> Vec<String> {
+    let mut all: Vec<_> = facts.iter().flat_map(|facts| facts.keys()).collect();
+    all.sort_unstable();
+    all.dedup();
+    let mut texts = Vec::new();
+    for fact in all {
+        let mut values: Vec<(Option<&String>, Vec<String>)> = Vec::new();
+        for (name, facts) in names.iter().zip(facts) {
+            let value = facts.get(fact);
+            match values.iter_mut().find(|(known, _)| *known == value) {
+                Some((_, names)) => names.push(name.clone()),
+                None => values.push((value, vec![name.clone()])),
+            }
+        }
+        if values.len() < 2 {
+            continue;
+        }
+        // Rows are a number and a sum, which tells nobody anything.
+        let number = |value: &Option<&String>| {
+            let value = value.map_or("none", |value| value.as_str());
+            value.split(' ').next().unwrap_or_default().to_string()
+        };
+        let mut numbers: Vec<_> = values.iter().map(|(value, _)| number(value)).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        let told = values.iter().map(|(value, names)| match numbers.len() {
+            1 => joined(names),
+            _ => format!("{} {}", number(value), joined(names)),
+        });
+        let told: Vec<_> = told.collect();
+        texts.push(match numbers.len() {
+            1 => format!("another content of {fact} ({})", told.join(" against ")),
+            _ => format!("{fact}: {}", told.join(", ")),
+        });
+    }
+    texts
+}
+
+fn joined(names: &[String]) -> String {
+    names.join(" and ")
+}
+
+/// The first characters of a node id, as the portal shows them.
+fn short(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
 /// A file of `check`, read entry by entry.
 struct NodeFile {
     name: String,
