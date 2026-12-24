@@ -84,10 +84,12 @@ impl CreateGate {
         state.release((2 * count * early).div_ceil(SLOW_MS));
     }
 
-    /// Notes that a create that went on stored no document, so no graph will follow.
+    /// Notes that a create that went on stored no document, so no graph will follow. The next one
+    /// takes its place.
     pub(crate) fn failed(&self) {
         let mut state = self.state();
         state.unbuilt = state.unbuilt.saturating_sub(1);
+        state.release(1);
     }
 
     fn state(&self) -> MutexGuard<'_, GateState> {
@@ -226,6 +228,22 @@ mod tests {
             assert_eq!(gate.enter(false, true).now_or_never(), Some(Ok(())));
             gate.failed();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failures_release_waiters() {
+        // Another node stores all of these documents, so no batch follows on this one.
+        let gate = gate(0);
+        for _ in 0..UNBUILT_CREATES {
+            assert_eq!(gate.enter(false, true).now_or_never(), Some(Ok(())));
+        }
+        let mut line = Line::waiting(&gate, 8);
+        gate.failed();
+        assert_eq!(line.passed(), [0]);
+        for _ in 0..UNBUILT_CREATES {
+            gate.failed();
+        }
+        assert_eq!(line.passed(), [1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[tokio::test(start_paused = true)]
