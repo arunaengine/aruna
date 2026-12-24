@@ -263,12 +263,23 @@ async fn redacts_internal_detail() {
 }
 
 #[test]
+fn logs_server_cause() {
+    let logs = aruna_test_harness::logs::logged(|| {
+        let error = ServerError::InternalError("hidden submit failure".into());
+        let response = TesError::from_server(error).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    });
+    assert!(logs.contains("hidden submit failure"), "{logs}");
+}
+
+#[test]
 fn maps_submit_errors() {
     // A TES client retries 500, so every non-retryable admission refusal
     // must keep the status the native submit surface answers with.
     use aruna_core::compute::quota::{QuotaDenied, QuotaDimension, QuotaScope};
     use aruna_core::job_request::SubmitJobError;
     use aruna_core::structs::execution::job::input::CompositionError;
+    use aruna_core::structs::identity::group_delete::GroupWriteError;
     use aruna_core::structured_id::clock_health::ClockHealthError;
 
     let cases = [
@@ -279,7 +290,6 @@ fn maps_submit_errors() {
             StatusCode::CONFLICT,
         ),
         (
-    use aruna_core::structs::identity::group_delete::GroupWriteError;
             SubmitJobError::QuotaDenied(QuotaDenied {
                 scope: QuotaScope::Group,
                 dimension: QuotaDimension::CpuCores,
@@ -320,16 +330,6 @@ fn maps_submit_errors() {
             }),
             StatusCode::SERVICE_UNAVAILABLE,
         ),
-    ];
-    for (error, expected) in cases {
-        assert_eq!(TesError::from_submit(error).status, expected);
-    }
-
-    // An input refusal names the input and the reason, so the caller can fix it.
-    let invalid = TesError::from_submit(SubmitJobError::InvalidWorkspace(
-        "s3://data/a.txt: input object not found".to_string(),
-    ));
-    assert_eq!(invalid.message, "s3://data/a.txt: input object not found");
         (
             SubmitJobError::TableBucket("lake".to_string()),
             StatusCode::CONFLICT,
@@ -343,13 +343,23 @@ fn maps_submit_errors() {
             SubmitJobError::GroupWrite(GroupWriteError::Deleted),
             StatusCode::CONFLICT,
         ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(TesError::from_submit(error).status, expected);
+    }
+    let frozen = SubmitJobError::GroupWrite(GroupWriteError::Frozen);
+    let native = ServerError::from(crate::jobs::JobRequestError::from_submit(frozen));
+    assert_eq!(native.status_code(), StatusCode::CONFLICT);
+
+    // An input refusal names the input and the reason, so the caller can fix it.
+    let invalid = TesError::from_submit(SubmitJobError::InvalidWorkspace(
+        "s3://data/a.txt: input object not found".to_string(),
+    ));
+    assert_eq!(invalid.message, "s3://data/a.txt: input object not found");
 
     // The 503 body carries the fixed reason, never a holder identity.
     let unavailable = TesError::from_submit(SubmitJobError::PlacementUnavailable(
         "node 7 idle".to_string(),
-    let frozen = SubmitJobError::GroupWrite(GroupWriteError::Frozen);
-    let native = ServerError::from(crate::jobs::JobRequestError::from_submit(frozen));
-    assert_eq!(native.status_code(), StatusCode::CONFLICT);
     ));
     assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(unavailable.message, "job_placement_unavailable");

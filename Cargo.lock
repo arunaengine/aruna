@@ -1946,6 +1946,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "ulid 3.0.0",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

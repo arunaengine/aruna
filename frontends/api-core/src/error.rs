@@ -417,9 +417,7 @@ impl From<StorageError> for ServerError {
 
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
-        if let ServerError::InternalError(source) = &self {
-            tracing::error!(error = %source, "internal server error");
-        }
+        self.log_internal();
         if let ServerError::FeatureOff(feature, resolved) = &self {
             let body = FeatureRefusal {
                 error: "feature_disabled".to_string(),
@@ -461,6 +459,13 @@ impl ServerError {
     /// A realm configuration write that lost to a concurrent one; the caller may retry.
     pub fn config_conflict() -> Self {
         Self::Conflict("concurrent realm configuration update conflict; retry".to_string())
+    }
+
+    /// Logs the cause of an internal error, which no answer shows.
+    pub fn log_internal(&self) {
+        if let ServerError::InternalError(source) = self {
+            tracing::error!(error = %source, "internal server error");
+        }
     }
 
     pub fn response_body(&self) -> ErrorResponse {
