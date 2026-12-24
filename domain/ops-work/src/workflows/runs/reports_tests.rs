@@ -10,7 +10,9 @@ use aruna_core::structs::execution::workflow_run::{
 use aruna_core::structs::storage::data::identity::content_id;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_runner::driver::drive;
-use aruna_workflow_contract::message::{CoordinatorMode, CoordinatorToHost, HostToCoordinator};
+use aruna_workflow_contract::message::{
+    CoordinatorMode, CoordinatorToHost, HostToCoordinator, LiveWorkflowEvent, TaskChange,
+};
 use aruna_workflow_contract::preflight::RunLogEntry;
 use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde_json::{Value, json};
@@ -26,7 +28,7 @@ use super::super::tests::{Runs, encrypt, runs, task};
 use super::super::{ChangeRunOperation, RunChange, RunTasksOperation};
 use super::{
     CompareRunsOperation, RunChangesOperation, RunReportOperation, RunTimeOperation,
-    TaskWhyOperation,
+    TaskWhyOperation, recorded_times,
 };
 use crate::workflows::CatalogError;
 use crate::workflows::tests::write;
@@ -281,7 +283,7 @@ async fn reports_time_changes() {
 
     let run = ended(&runs, json!({"message": "Hola"}), true).await;
     let spent = json!({"run": run.run_id.to_string(), "started": 1, "ended": 5, "tasks": 1,
-        "reused": 0, "ran": 3, "waited": 1, "busy": 3, "before": 1, "after": 0,
+        "reused": 0, "ran": 3, "waited": 0, "busy": 3, "before": 1, "after": 0,
         "critical_path": [], "steps": []});
     let recorded = json!({"run": {"id": run.run_id.to_string()},
         "images": [{"named": "debian:stable-slim", "ran": "debian@sha256:00"}]});
@@ -299,10 +301,9 @@ async fn reports_time_changes() {
     let time = drive(RunTimeOperation::new(&alice, run.run_id), context)
         .await
         .unwrap();
-    assert_eq!(
-        (time["source"].as_str(), time["ended"].as_u64()),
-        (Some("uwe"), Some(5))
-    );
+    let named = (&time["source"], &time["started"], &time["ended"]);
+    let recorded_run = (json!(run.created_at_ms), json!(run.finished_at_ms));
+    assert_eq!(named, (&json!("uwe"), &recorded_run.0, &recorded_run.1));
     let changes = drive(RunChangesOperation::new(&alice, run.run_id), context)
         .await
         .unwrap();
@@ -313,6 +314,42 @@ async fn reports_time_changes() {
     assert_eq!(html, "<html>uwe</html>");
     let hidden = RunReportOperation::new(&runs.fixture.stranger, run.run_id);
     assert_eq!(drive(hidden, context).await, Err(CatalogError::NotFound));
+}
+
+// uwe dates a run and its requests at the moment it reads the log, here 9,000,000 and 6 ms long;
+// with the recorded times the run is as long as the parts of its critical path.
+#[test]
+fn report_keeps_times() {
+    let ended = |task_id: u64, ended_ms: i64| {
+        let LiveWorkflowEvent::TaskChanged(change) = task(TaskState::Finished, Some(0)) else {
+            panic!("a task change");
+        };
+        let change = TaskChange {
+            task_id,
+            ended_ms: Some(ended_ms),
+            ..change
+        };
+        super::super::run::changed_task(Ulid::nil(), &change)
+    };
+    let step =
+        |task: u64, ran: u64| json!({"task": task, "gap": 9_000_000, "waited": 0, "ran": ran});
+    let report = json!({"started": 9_000_000, "ended": 9_000_006, "before": 1, "after": 8_990_000,
+        "ran": 2268, "critical_path": [step(1, 1200), step(2, 1068)]});
+    let recorded = json!({"started": 1000, "ended": 5000});
+    let tasks = [ended(1, 2500), ended(2, 4000)];
+    let time = recorded_times(report, &recorded, &tasks);
+    assert_eq!(
+        (&time["started"], &time["ended"]),
+        (&json!(1000), &json!(5000))
+    );
+    let path = &time["critical_path"];
+    let parts = [
+        &time["before"],
+        &path[0]["gap"],
+        &path[1]["gap"],
+        &time["after"],
+    ];
+    assert_eq!(parts, [&json!(300), &json!(0), &json!(432), &json!(1000)]);
 }
 
 fn by_id<'a>(document: &'a Value, id: &str) -> &'a Value {

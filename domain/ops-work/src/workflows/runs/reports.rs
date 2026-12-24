@@ -502,7 +502,8 @@ enum TimeStep {
     Access,
     Log(Box<WorkflowRunRecord>),
     Report(Box<WorkflowRunRecord>),
-    Tasks(Box<WorkflowRunRecord>),
+    /// Reads the tasks, whose times complete uwe's report when there is one.
+    Tasks(Box<WorkflowRunRecord>, Option<Value>),
 }
 
 /// Where the time of a run went, as uwe reads its run log; without a log, from the tasks.
@@ -524,8 +525,12 @@ impl RunTimeOperation {
         }
     }
 
-    fn tasks(&mut self, record: Box<WorkflowRunRecord>) -> Result<Next<Value>, CatalogError> {
-        self.step = TimeStep::Tasks(record);
+    fn tasks(
+        &mut self,
+        record: Box<WorkflowRunRecord>,
+        report: Option<Value>,
+    ) -> Result<Next<Value>, CatalogError> {
+        self.step = TimeStep::Tasks(record, report);
         Ok(Next::Call(IoCall::child(RunTasksOperation::new(
             self.run_id,
         ))))
@@ -557,7 +562,7 @@ impl Operation for RunTimeOperation {
             TimeStep::Log(record) => {
                 let log_pages = pages_answer(result)?;
                 if log_pages.is_empty() {
-                    return self.tasks(record);
+                    return self.tasks(record, None);
                 }
                 let kind = PreflightKind::ComputeTime {
                     run_id: self.run_id.to_string(),
@@ -572,14 +577,20 @@ impl Operation for RunTimeOperation {
                 }) => {
                     time["run_id"] = json!(self.run_id.to_string());
                     time["source"] = json!("uwe");
-                    Ok(Next::Done(time))
+                    self.tasks(record, Some(time))
                 }
-                Some(PreflightResult::ComputeTime { time_json: None }) | None => self.tasks(record),
+                Some(PreflightResult::ComputeTime { time_json: None }) | None => {
+                    self.tasks(record, None)
+                }
                 Some(_) => Err(crate::workflows::unexpected("PreflightResult::ComputeTime")),
             },
-            TimeStep::Tasks(record) => {
+            TimeStep::Tasks(record, report) => {
                 let tasks = tasks_answer(result)?;
-                Ok(Next::Done(time_json(&record, &tasks, self.now_ms)))
+                let recorded = time_json(&record, &tasks, self.now_ms);
+                Ok(Next::Done(match report {
+                    Some(report) => recorded_times(report, &recorded, &tasks),
+                    None => recorded,
+                }))
             }
         }
     }
@@ -628,6 +639,34 @@ pub fn time_json(record: &WorkflowRunRecord, tasks: &[WorkflowTaskRecord], now_m
         "steps": steps,
         "source": "record",
     })
+}
+
+/// uwe's time report with the times this node recorded. The run log holds no time of its own, so
+/// uwe dates the start, the end and every request of the run at the moment it reads the log.
+fn recorded_times(mut report: Value, recorded: &Value, tasks: &[WorkflowTaskRecord]) -> Value {
+    let (started, ended) = (&recorded["started"], &recorded["ended"]);
+    let mut reached = started.as_u64().unwrap_or_default();
+    let mut before = None;
+    let path = report["critical_path"].as_array_mut();
+    for step in path.into_iter().flatten() {
+        let task = tasks.iter().find(|task| step["task"] == task.task_id);
+        let Some(end) = task.and_then(|task| task.finished_at_ms) else {
+            continue;
+        };
+        let start = end.saturating_sub(step["ran"].as_u64().unwrap_or_default());
+        // What a task waited cannot be told from what came before its request.
+        let gap = start.saturating_sub(reached);
+        step["gap"] = json!(before.map_or(0, |_| gap));
+        before.get_or_insert(gap);
+        reached = reached.max(end);
+    }
+    let rest = (ended.as_u64().unwrap_or_default()).saturating_sub(reached);
+    let (before, after) = before.map_or((rest, 0), |before| (before, rest));
+    report["before"] = json!(before);
+    report["after"] = json!(after);
+    report["started"] = started.clone();
+    report["ended"] = ended.clone();
+    report
 }
 
 /// How long at least one task ran: the length of the union of the task intervals.
