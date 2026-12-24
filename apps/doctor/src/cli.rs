@@ -167,10 +167,9 @@ pub enum Commands {
         #[arg(long)]
         sync_path: Option<PathBuf>,
     },
-    /// Bring a stopped node of release 3.0.0-alpha.159 into a new folder in the form of this
-    /// release. Run `migrate` of the image built from a7e94a903a on the old folder first. Compares
-    /// every row before the new folder appears. The old folder keeps its rows, but its database
-    /// tidies its own files when it is opened, so do not compare their checksums.
+    /// Bring a stopped node of release 3.0.0-alpha.159 into a new folder and compare every row. Run
+    /// `migrate` of the image built from a7e94a903a on the old folder first. The old folder keeps
+    /// its rows, but not the checksums of its files, since its database tidies them when opened.
     Migrate {
         /// Folder of the stopped node (`DATABASE_DIR`, formerly `STORAGE_PATH`).
         #[arg(long)]
