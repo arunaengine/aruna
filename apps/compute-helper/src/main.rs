@@ -54,7 +54,8 @@ fn fetch_command(arguments: &[std::ffi::OsString]) -> Result<(), String> {
     let length = required_number(arguments, "--length")?;
     let fetched = fetch_range(&workspace, &path, offset, length, io::stdout().lock());
     if let Err(error) = &fetched
-        && error.kind() == io::ErrorKind::NotFound
+        && (error.kind() == io::ErrorKind::NotFound
+            || error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()))
     {
         eprintln!("fetch failed: {error}");
         std::process::exit(MISSING_OUTPUT);

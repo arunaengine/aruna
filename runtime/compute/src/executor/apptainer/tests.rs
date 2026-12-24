@@ -263,13 +263,19 @@ async fn missing_output_permanent() {
     };
     write_json(&directory.join("status.json"), &status).unwrap();
 
-    let fetched = backend.fetch_output(&context, "/out/result.txt").await;
+    let output = directory.join("workspace/root/out/result.txt");
+    for looped in [false, true] {
+        if looped {
+            std::os::unix::fs::symlink("result.txt", &output).unwrap();
+        }
+        let fetched = backend.fetch_output(&context, "/out/result.txt").await;
 
-    let error = fetched.unwrap_err();
-    assert!(
-        matches!(&error, BackendError::InvalidSpec(reason) if reason.contains("/out/result.txt")),
-        "{error}"
-    );
+        let error = fetched.unwrap_err();
+        assert!(
+            matches!(&error, BackendError::InvalidSpec(reason) if reason.contains("/out/result.txt")),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]

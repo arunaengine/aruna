@@ -1242,11 +1242,11 @@ fn io_error(error: std::io::Error) -> BackendError {
 
 /// The task has ended, so a later fetch finds the same workspace and a missing output is final.
 fn output_error(error: std::io::Error, path: &str) -> BackendError {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => {
-            BackendError::InvalidSpec(format!("output path `{path}` does not exist"))
-        }
-        _ => io_error(error),
+    // A link that points to itself never leads to a file either.
+    let looped = error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error());
+    match looped || error.kind() == std::io::ErrorKind::NotFound {
+        true => BackendError::InvalidSpec(format!("output path `{path}` does not exist")),
+        false => io_error(error),
     }
 }
 

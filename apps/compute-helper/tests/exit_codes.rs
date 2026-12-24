@@ -18,10 +18,12 @@ fn reports_missing_output() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(directory.path().join("out/folder")).unwrap();
     std::fs::write(directory.path().join("out/data"), b"data").unwrap();
+    std::os::unix::fs::symlink("looped", directory.path().join("out/looped")).unwrap();
 
     assert_eq!(fetch_code(directory.path(), "/out/data"), Some(0));
     assert_eq!(fetch_code(directory.path(), "/out/absent"), Some(3));
     assert_eq!(fetch_code(directory.path(), "/out/folder"), Some(3));
+    assert_eq!(fetch_code(directory.path(), "/out/looped"), Some(3));
     assert_eq!(
         fetch_code(&directory.path().join("lost"), "/out/data"),
         Some(1)
