@@ -23,6 +23,7 @@ use crate::id::NodeId;
 use crate::keyspaces::{ADMIN_WAITING_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE};
 use crate::operation::TransactionMode;
 use crate::reducer::AdminDocumentState;
+use crate::reducer::paths::{GROUP_OWNER_PATH, user_attribute_path};
 use crate::row_plan::{PlanRows, Planned, RowPlan};
 use crate::storage_entries::reducer_state_key;
 use crate::structs::identity::auth::Role;
@@ -31,7 +32,9 @@ use crate::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKin
 use crate::structs::identity::user::User;
 use crate::structs::placement::record::PlacementRef;
 use crate::types::{GroupId, Key, RoleId};
-use crate::user::validation::{MERGED_INTO_ATTRIBUTE, MERGED_PREFIX};
+use crate::user::validation::{
+    INSTALL_ATTRIBUTE, MERGED_INTO_ATTRIBUTE, MERGED_PREFIX, SERVICE_GROUP_ATTRIBUTE,
+};
 
 /// The realm config, its reducer state and that of the realm roles, read once for a batch of admin
 /// events. Decoding them per event would be quadratic, and a buffered run applies nothing.
@@ -248,16 +251,24 @@ pub fn validate_user_authority(
 
     // Merge pointers move logins between accounts, so only a management node's merge sets them,
     // never a self-service or other attribute change.
-    let merge_key = match &event.op {
+    let key = match &event.op {
         AdminDocumentOperation::UserAttributeSet { key, .. }
-        | AdminDocumentOperation::UserAttributeRemoved { key } => {
-            key == MERGED_INTO_ATTRIBUTE || key.starts_with(MERGED_PREFIX)
-        }
-        _ => false,
+        | AdminDocumentOperation::UserAttributeRemoved { key } => Some(key.as_str()),
+        _ => None,
     };
-    if merge_key && !management {
+    let merges = |key: &str| key == MERGED_INTO_ATTRIBUTE || key.starts_with(MERGED_PREFIX);
+    if key.is_some_and(merges) && !management {
         return Ok(AdminEventValidation::Rejected(
             "merge attributes come only from a management node's merge".to_string(),
+        ));
+    }
+    // The group that owns a service account and its install are set once, whoever sets them.
+    let once = key.filter(|key| [SERVICE_GROUP_ATTRIBUTE, INSTALL_ATTRIBUTE].contains(key));
+    if let (Some(key), Some(state)) = (once, previous_state)
+        && state.path_observed(&user_attribute_path(key), &event.observed)
+    {
+        return Ok(AdminEventValidation::Rejected(
+            "the owner of a service account never changes".to_string(),
         ));
     }
     if event.actor.user_id == user_id {
@@ -364,6 +375,13 @@ pub fn validate_group_authority(
         owner,
     } = &event.op
     {
+        if previous_state
+            .is_some_and(|state| state.path_observed(GROUP_OWNER_PATH, &event.observed))
+        {
+            return Ok(AdminEventValidation::Rejected(
+                "the group was already created".to_string(),
+            ));
+        }
         return Ok(match group {
             None => AdminEventValidation::Accepted,
             Some(group)
@@ -435,8 +453,8 @@ pub fn validate_group_authority(
                 "requester does not match actor or group".into(),
             ));
         }
-        let existing = state.request_known(request.request_id, &event.observed);
-        if existing.is_some_and(|existing| existing != *request) {
+        let path = crate::join_request::request_path(request.request_id);
+        if state.path_observed(&path, &event.observed) {
             return Ok(AdminEventValidation::Rejected(
                 "membership request identity is immutable".into(),
             ));
@@ -456,12 +474,7 @@ pub fn validate_group_authority(
             ));
         }
         let path = crate::join_request::decision_path(decision.request_id);
-        let conflict = state.conflicts.get(&path).into_iter();
-        let versions = conflict.flat_map(|conflict| conflict.values.iter().map(|value| value.dot));
-        let equal = state.equivalent_value_dots.get(&path).into_iter().flatten();
-        let versions = versions.chain(equal.copied());
-        let mut versions = versions.chain(state.user_subject_ids.get(&path).map(|live| live.dot));
-        if versions.any(|dot| event.observed.observes(&dot)) {
+        if state.path_observed(&path, &event.observed) {
             return Ok(AdminEventValidation::Rejected(
                 "membership request was already decided".into(),
             ));
