@@ -721,7 +721,11 @@ fn open_placement_stops() {
         );
         let found = Announced::of(&folder, None).problems;
         assert_eq!(found.len(), problems, "{found:?}");
-        assert!(found.iter().all(|problem| problem.contains("abort them")));
+        assert!(
+            found
+                .iter()
+                .all(|problem| problem.contains("counts no active transition"))
+        );
     }
 }
 
