@@ -697,6 +697,275 @@ impl Check {
         Ok(())
     }
 
+    /// Adds a stored copy and looks at its file.
+    fn add_copy(&mut self, key: &[u8], location: &BackendLocation) -> Result<(), RowError> {
+        let storage = location.backend.to_string();
+        let held = self.entry("stored copies", &storage, Place::Node);
+        held.count_own("copies", key, &encoded(location)?);
+        let copy = short_name(key);
+        self.copies.push(copy);
+        let is_local = matches!(location.backend, BackendRef::Node(_));
+        if !is_local || !Path::new(&location.root).is_absolute() {
+            let what = "stored copies in a remote storage, whose files were not checked";
+            self.find(Weight::Unchecked, what, &storage, &location.to_string());
+            return Ok(());
+        }
+        let is_default = location.backend == BackendRef::node_default();
+        let root = match &self.request.files_at {
+            Some(folder) if is_default => folder.clone(),
+            _ => PathBuf::from(&location.root),
+        };
+        let folder = self.folders.entry(root.clone());
+        if !*folder.or_insert_with(|| root.is_dir()) {
+            let at = root.display().to_string();
+            self.find(Weight::Unchecked, NO_FOLDER, &storage, &at);
+            return Ok(());
+        }
+        let file = root.join(location.get_storage_path().map_err(RowError::unreadable)?);
+        if let Some(fault) = self.file_fault(&file, location)? {
+            self.lost_copies.push(copy);
+            self.find(Weight::Lost, fault, &storage, &file.display().to_string());
+        }
+        Ok(())
+    }
+
+    /// What is wrong with the `file` of `location`, or nothing.
+    fn file_fault(
+        &mut self,
+        file: &Path,
+        location: &BackendLocation,
+    ) -> Result<Option<&'static str>, BackupError> {
+        let size = match std::fs::metadata(file) {
+            Ok(found) => found.len(),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Some(NO_FILE)),
+            Err(error) => return Err(error.into()),
+        };
+        if size != location.stored_size() {
+            return Ok(Some("stored copies whose file has another size"));
+        }
+        if !self.request.hash_files {
+            return Ok(None);
+        }
+        let layout = &location.format.layout;
+        if !matches!(layout, StoredLayout::Raw | StoredLayout::Plain(_)) {
+            let what = "compressed or encrypted copies, of which only the size was checked";
+            let storage = location.backend.to_string();
+            self.find(
+                Weight::Unchecked,
+                what,
+                &storage,
+                &file.display().to_string(),
+            );
+            return Ok(None);
+        }
+        let mut hasher = Hasher::new();
+        std::io::copy(&mut File::open(file)?, &mut hasher)?;
+        let is_same = location.get_blake3() == Some(&hasher.finalize().as_bytes()[..]);
+        Ok((!is_same).then_some("stored copies whose file has another content"))
+    }
+
+    fn add_version(&mut self, key: &[u8], version: &BlobVersion) -> Result<(), RowError> {
+        let name: VersionKey = decode(key)?;
+        self.versions.push(short_name(key));
+        let held = self.entry("bucket", &name.bucket, Place::Node);
+        held.count_own("versions", key, &encoded(version)?);
+        let copy = match &version.state {
+            BlobVersionState::Materialized {
+                blob_hash,
+                backend,
+                encoding,
+                ..
+            } => BlobLocationKey::new(*blob_hash, *encoding, backend.clone()).to_bytes(),
+            BlobVersionState::PendingContent { archive, .. } => archive.to_bytes(),
+            BlobVersionState::Reference { .. } | BlobVersionState::Deleted => return Ok(()),
+        };
+        let copy = short_name(&copy);
+        let what = if self.copies.binary_search(&copy).is_err() {
+            "versions without a stored copy"
+        } else if self.lost_copies.binary_search(&copy).is_ok() {
+            "versions whose file is gone or damaged"
+        } else {
+            return Ok(());
+        };
+        let first = format!("{}, version {}", name.key, name.version_id);
+        self.find(Weight::Lost, what, &name.bucket, &first);
+        Ok(())
+    }
+
+    fn add_head(&mut self, key: &[u8], head: &CurrentVersionPointer) -> Result<(), RowError> {
+        let name = BlobHeadKey::from_bytes(key)?;
+        let held = self.entry("bucket", &name.bucket, Place::Node);
+        held.count_own("current objects", key, &encoded(head)?);
+        let version = VersionKey::new(&name.bucket, &name.key, head.version_id).to_bytes()?;
+        if self.versions.binary_search(&short_name(&version)).is_err() {
+            let what = "objects without their current version";
+            self.find(Weight::Lost, what, &name.bucket, &name.key);
+        }
+        Ok(())
+    }
+
+    /// Adds the clock of a graph from a row that describes it.
+    fn add_graph(&mut self, key: &[u8], value: &[u8]) -> Result<(), RowError> {
+        let (kind, graph) = key.split_first().ok_or_else(too_short)?;
+        let Ok(graph) = <[u8; 16]>::try_from(graph) else {
+            return Ok(());
+        };
+        let clock = match kind {
+            b'K' => graph_clock(value).map_err(RowError::unreadable)?,
+            b'M' => {
+                let clock = [&b"K"[..], &graph].concat();
+                if (self.node.get(names::CRAQLE_GRAPHS_KEYSPACE, &clock)?).is_some() {
+                    return Ok(());
+                }
+                graph_meta(value).map_err(RowError::unreadable)?.clock
+            }
+            _ => return Ok(()),
+        };
+        self.add_clock(&graph, &clock)
+    }
+
+    fn add_clock(&mut self, graph: &[u8; 16], clock: &VectorClock) -> Result<(), RowError> {
+        // An actor without a change only tells which node made the graph.
+        let mut clock = clock.clone();
+        clock.0.retain(|_, counter| *counter > 0);
+        let clock = encoded(&clock)?;
+        if let Some(held) = self.graph(graph) {
+            held.count("graph clock", b"", &clock);
+        }
+        Ok(())
+    }
+
+    fn add_quad(
+        &mut self,
+        graph: &[u8; 16],
+        quad: &[u8],
+        mut dots: Vec<Dot>,
+    ) -> Result<(), RowError> {
+        dots.sort_unstable_by_key(|dot| (dot.actor.0, dot.counter));
+        let dots = encoded(&dots)?;
+        if let Some(held) = self.graph(graph) {
+            held.count("quads", quad, &dots);
+        }
+        Ok(())
+    }
+
+    /// The document of `graph`. The rows of a graph without one are left over.
+    fn graph(&mut self, graph: &[u8; 16]) -> Option<&mut Held> {
+        let Some(document) = self.graphs.get(graph).cloned() else {
+            let what = "rows of graphs without a document";
+            self.find(Weight::Left, what, "graph store", &hex::encode(graph));
+            return None;
+        };
+        self.entries.get_mut(&("document", document))
+    }
+
+    /// Counts a row that no other question is about.
+    fn add_other(&mut self, name: &str, kind: Kind, key: &[u8], value: &[u8]) {
+        let id = match name {
+            name if name.starts_with(names::GRAPH_SPACE_PREFIX) => "graph store",
+            name if name.starts_with(names::SYNC_SPACE_PREFIX) => "document sync",
+            name => name,
+        };
+        // The other rows only mark a root as checked.
+        let is_root = name == names::SOURCE_ROOT_KEYSPACE && key.len() == ROOT_KEY_BYTES;
+        match kind {
+            // An edit from before release 3.0.0-alpha.134 becomes a checkpoint.
+            Kind::Keep if name != names::METADATA_CHECKPOINT_KEYSPACE => {
+                let held = self.entry("keyspace", id, Place::Node);
+                held.count_own("rows", key, value);
+            }
+            Kind::Step(_) if SAME_NUMBER.contains(&name) || is_root => {
+                self.entry("keyspace", id, Place::Node).number("rows", 1);
+            }
+            // The realm writes the rows behind its rights and users anew, once it has decided.
+            Kind::Keep | Kind::Rights | Kind::Step(_) | Kind::Drop | Kind::Absent => {
+                let held = self.entry(CHANGED_KEYSPACE, id, Place::Node);
+                held.number("rows", 1);
+            }
+        }
+    }
+
+    /// Looks for references that lead nowhere, once every row was read.
+    fn find_gaps(&mut self) {
+        self.list_documents();
+        let lists = match self.node.form() {
+            Form::Old => 1,
+            Form::New => 4,
+        };
+        let mut found = Vec::new();
+        for ((kind, id), held) in &self.entries {
+            let has = |fact: &str| held.has(fact);
+            let is_held = match &held.place {
+                Place::Shard(placement) => self.held.contains(placement),
+                Place::Everywhere | Place::Node => true,
+            };
+            let has_record = has("record");
+            let faults = match *kind {
+                "group" => vec![
+                    (!has_record).then_some((Weight::Lost, "roles without their group")),
+                    (!has("rights")).then_some((Weight::Lost, "groups without roles")),
+                    (!has("owner")).then_some((Weight::Lost, "groups without an owner")),
+                ],
+                "bucket" => {
+                    vec![(!has_record).then_some((Weight::Lost, "versions without their bucket"))]
+                }
+                "document" if has_record => vec![
+                    (held.place == Place::Node)
+                        .then_some((Weight::Lost, "documents whose shard nobody knows")),
+                    (is_held && !has("events"))
+                        .then_some((Weight::Lost, "documents without an event")),
+                    (is_held && !held.is_open && !has("graph clock"))
+                        .then_some((Weight::Lost, "documents without a graph")),
+                    (held.listed > lists)
+                        .then_some((Weight::Left, "documents that a list names twice")),
+                ],
+                "document" => vec![
+                    (held.links > 0)
+                        .then_some((Weight::Left, "documents that are gone but have links")),
+                    (held.listed > 0 && !held.is_open)
+                        .then_some((Weight::Left, "documents that are gone but in a list")),
+                ],
+                _ => Vec::new(),
+            };
+            let faults = faults.into_iter().flatten();
+            found.extend(faults.map(|(weight, what)| (weight, what, id.clone())));
+        }
+        for (weight, what, id) in found {
+            self.find(weight, what, "this node", &id);
+        }
+    }
+
+    /// Names the newest event of each live document that its shard does not list, as the migration
+    /// and the next start of the node enter it.
+    fn list_documents(&mut self) {
+        let mut unlisted = Vec::new();
+        for ((kind, id), held) in &mut self.entries {
+            if *kind != "document" || held.has(NEWEST) || held.has("delete") {
+                continue;
+            }
+            let Some((_, event)) = held.newest else {
+                continue;
+            };
+            held.text(NEWEST, event.to_string());
+            let is_held = match &held.place {
+                Place::Shard(placement) => self.held.contains(placement),
+                Place::Everywhere | Place::Node => false,
+            };
+            if is_held && !held.is_open {
+                unlisted.push(id.clone());
+            }
+        }
+        // The migration enters them, so only a migrated node may not lack one.
+        let weight = match self.node.form() {
+            Form::Old => Weight::Left,
+            Form::New => Weight::Lost,
+        };
+        for id in unlisted {
+            let what = "documents that their shard does not list";
+            self.find(weight, what, "this node", &id);
+        }
+    }
+
     fn find(&mut self, weight: Weight, what: &'static str, at: &str, first: &str) {
         let found = self.findings.entry((what, at.to_string()));
         found.or_insert_with(|| (weight, 0, first.to_string())).1 += 1;
@@ -744,6 +1013,14 @@ impl Check {
         }
     }
 }
+
+/// The finding that names each case, and that no migrated node may have.
+pub(super) const NO_DEFINITION: &str = "administrator roles without a recorded definition";
+/// The finding that only the old release can solve.
+pub(super) const OPEN_CHANGES: &str = "placement changes that are not finished";
+/// The findings that the option for another folder can solve.
+pub(super) const NO_FILE: &str = "stored copies without their file";
+pub(super) const NO_FOLDER: &str = "stored copies whose folder is not there, so none was checked";
 
 /// The databases of a stopped node, open only for reads and locked meanwhile.
 enum StoppedNode {
@@ -957,6 +1234,31 @@ fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<((u64, Ulid), Vec<
     Ok((revision, content))
 }
 
+/// The dots of a quad: a list as postcard writes it, or `D` and 40 bytes for each dot.
+fn read_dots(value: &[u8]) -> Result<Vec<Dot>, RowError> {
+    let Some(dots) = value.strip_prefix(b"D") else {
+        return decode(value);
+    };
+    let (dots, []) = dots.as_chunks::<40>() else {
+        return Err(RowError::unreadable("its dots have an odd length"));
+    };
+    let dots = dots.iter().map(|dot| {
+        let (actor, counter) = dot.split_first_chunk::<32>().ok_or_else(too_short)?;
+        let counter = counter.first_chunk().ok_or_else(too_short)?;
+        Ok(Dot {
+            actor: craqle::ActorId(*actor),
+            counter: u64::from_be_bytes(*counter),
+        })
+    });
+    dots.collect()
+}
+
+/// The id that the graph store gives the graph `iri`.
+fn graph_key(iri: &str) -> [u8; 16] {
+    let text = format!("craqle-term/v1\0<{iri}>");
+    short_hash(Hasher::new().update(text.as_bytes()))
+}
+
 /// The value as this release writes it, which orders each map.
 fn encoded(value: &impl Serialize) -> Result<Vec<u8>, RowError> {
     Ok(postcard::to_allocvec(value)?)
@@ -969,6 +1271,12 @@ pub(super) fn row_hash(key: &[u8], value: &[u8]) -> u128 {
     hasher.update(key);
     hasher.update(value);
     u128::from_be_bytes(short_hash(&hasher))
+}
+
+/// Eight bytes for a key, so 20 million of them take 160 MB. That two of so many are the same and
+/// hide a gap happens once in 90,000 nodes of this size.
+fn short_name(key: &[u8]) -> u64 {
+    u64::from_be_bytes(short_hash(Hasher::new().update(key)))
 }
 
 fn short_hash<const BYTES: usize>(hasher: &Hasher) -> [u8; BYTES] {
