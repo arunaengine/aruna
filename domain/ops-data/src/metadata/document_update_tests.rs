@@ -717,10 +717,13 @@ fn update_moves_rows() {
     let mut commit = commit(&record, upsert());
     let rows = written(commit_rows(&mut commit, &record));
     let event = update_event(&rows, is_data_upsert);
-    let [(space, key, _), _] = aruna_core::storage_entries::registry_index_entries(&record);
-    assert!(!rows.iter().any(|(_, written, _)| *written == key));
+    let [group, recent, _] = aruna_core::storage_entries::registry_index_entries(&record);
+    let old = vec![(group.0, group.1), (recent.0, recent.1)];
+    for (_, key) in &old {
+        assert!(!rows.iter().any(|(_, written, _)| written == key));
+    }
     let stale = commit.next(IoResult::Done);
-    assert_eq!(stale, Ok(Next::Call(IoCall::Delete(vec![(space, key)]))));
+    assert_eq!(stale, Ok(Next::Call(IoCall::Delete(old))));
     assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(event.record)));
 }
 

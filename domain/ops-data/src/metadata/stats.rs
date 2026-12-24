@@ -31,10 +31,9 @@ enum PurposeStage {
     Runs,
 }
 
-/// Counts of one group's live metadata documents this node holds, those of the given shards only.
-/// The root RO-Crate entity of a document tells its purpose, which the graph store finds through
-/// its indexes, so only profiles and process runs are looked at. A document whose graph is not
-/// there yet counts as a dataset. `None` without a metadata subsystem.
+/// Counts of one group's live documents here, those of the given shards only, by the purpose their
+/// root entity tells. Indexes of the graph store find profiles and process runs; all others, also
+/// those without a graph yet, count as datasets. `None` without a metadata subsystem.
 #[derive(Debug, PartialEq)]
 pub struct GroupPurposeOperation {
     group_id: GroupId,

@@ -269,9 +269,9 @@ pub struct ListMetadataResponse {
     pub limit: usize,
     pub offset: usize,
     pub total_returned: usize,
-    /// Total of documents visible to the caller across all pages. Absent on targeted lookups,
-    /// on pages behind a cursor, and when the rights of the caller differ within a group, since
-    /// only a look at every document could tell then.
+    /// Total of documents visible to the caller across all pages. Absent on targeted lookups, on
+    /// pages behind a cursor, and when only a look at every document or at the rights of more than
+    /// 1,024 groups could tell.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_estimate: Option<usize>,
     /// Where the next page starts, as `cursor` of the next request. Absent on the last page. A

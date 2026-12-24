@@ -65,11 +65,9 @@ enum SearchStage {
     Recheck(Vec<MetadataSearchHit>),
 }
 
-/// One text search over the local graphs a caller may read, ordered by score and narrowed by a
-/// filter. Without a graph or reference filter the rights of the caller decide per graph the
-/// search touches, so it loads no list of them. A reference filter with an empty query lists each
-/// matching subject in tie order. The search starts again when a document changed who may read it
-/// meanwhile.
+/// One text search over the local graphs a caller may read, by score. Without a graph or reference
+/// filter the caller's rights decide per graph it touches; a reference filter with an empty query
+/// lists each match in tie order. A document that changed its readers meanwhile starts it again.
 #[derive(Debug, PartialEq)]
 pub struct LocalSearchOperation {
     realm_id: RealmId,
