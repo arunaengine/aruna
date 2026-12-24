@@ -9,10 +9,12 @@ use crate::metadata::api::read_types::metadata_read_request;
 use crate::metadata::forward::routed::export::ExportWithinOperation;
 use crate::metadata::registry_cache::RegistryReadOperation;
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataCrateRequest,
-    MetadataEffect, MetadataEvent, MetadataGraphPolicy, MetadataRequestDurability,
+    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataBatchSource,
+    MetadataCrateRequest, MetadataEffect, MetadataEvent, MetadataGraphPolicy,
+    MetadataRequestDurability,
 };
 use aruna_core::storage_entries::materialization_status_entry;
+use aruna_core::testing::batch_payload;
 use aruna_runner::driver::drive;
 
 fn raw_request(document_id: Ulid) -> ExportMetadataRequest {
@@ -114,8 +116,10 @@ async fn raw_follows_row() {
             r#"{{"@context":"https://w3id.org/ro/crate/1.1/context","@graph":[],"name":"{name}"}}"#
         )
     };
-    let authored = |name| MetadataEventPayload::RoCrate { jsonld: text(name) };
-    seed_raw_document(&test, &record, authored("open")).await;
+    let authored = MetadataEventPayload::RoCrate {
+        jsonld: text("open"),
+    };
+    seed_raw_document(&test, &record, authored).await;
     let mut closed = record.clone();
     closed.public = false;
     closed.updated_at_ms += 1;
@@ -125,7 +129,9 @@ async fn raw_follows_row() {
         record: closed,
         user_id: UserId::local(Ulid::generate(), TEST_REALM_ID),
         node_id: iroh::SecretKey::from_bytes(&[8u8; 32]).public(),
-        payload: authored("secret"),
+        payload: batch_payload(MetadataBatchSource::ReplaceRoCrate {
+            jsonld: text("secret"),
+        }),
         occurred_at_ms: 2,
     };
     let logged = aruna_core::storage_entries::create_event_entry(&received);
