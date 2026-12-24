@@ -331,9 +331,14 @@ pub(super) async fn upload_part(
         server_side_encryption: sse_header(stored_encrypted(&result.location.format)),
         ..Default::default()
     };
+    // A member may copy this part for a client, which needs its checksum for the completion.
+    let selection = match req.extensions.get::<DelegatedRequest>() {
+        Some(_) => ChecksumSelection::AllStored,
+        None => ChecksumSelection::Requested(checksum_request.response_algorithm),
+    };
     output.apply_checksums(encode_checksums(
         &result.location.hashes,
-        ChecksumSelection::Requested(checksum_request.response_algorithm),
+        selection,
         checksum_request.checksum_type,
         None,
     ));

@@ -909,7 +909,9 @@ async fn part_copy_paths() {
         copy.headers
             .insert("x-amz-copy-source", header.parse().unwrap());
         let output = node.service.upload_part_copy(copy).await.unwrap().output;
-        assert!(output.copy_part_result.is_some(), "{source}");
+        // The completion of an upload with a composite SHA256 has to name each part's checksum.
+        let part = output.copy_part_result.expect("a part result");
+        assert!(part.checksum_sha256.is_some(), "{source}");
     }
     assert_eq!(
         listed(&members, 0, key, &upload_id).await,
