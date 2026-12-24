@@ -812,6 +812,10 @@ pub enum MetadataTransportMessage {
         record: Box<JobRecordFrame>,
         attached: Vec<JobRecordFrame>,
     },
+    /// The faults for which a holder refused the crate of a forwarded create or update.
+    ForwardedValidation {
+        violations: Vec<super::MetadataValidationViolation>,
+    },
 }
 
 /// PKCS8 PEM of the realm signing key; Debug never prints it.
@@ -1253,6 +1257,7 @@ pub fn transport_message_kind(message: &MetadataTransportMessage) -> &'static st
         MetadataTransportMessage::ForwardedProfileValidation { .. } => {
             "forwarded_profile_validation"
         }
+        MetadataTransportMessage::ForwardedValidation { .. } => "forwarded_validation",
         MetadataTransportMessage::ForwardValidationStatus { .. } => {
             "forward_profile_validation_status"
         }

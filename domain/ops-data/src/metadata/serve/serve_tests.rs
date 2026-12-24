@@ -4,14 +4,14 @@
 
 use super::*;
 use crate::metadata::api::MetadataApiError;
-use crate::tests::calls::{caller_of, child, node, runs_child};
+use crate::tests::calls::{actor, caller_of, child, node, runs_child};
 use aruna_core::bucket_read::GetBucketError;
 use aruna_core::metadata::api::{ExportMetadataResult, MetadataRawView};
 use aruna_core::metadata::protocol::MetadataPathCandidate;
 use aruna_core::metadata::{
     MaterializationState, MetadataError, MetadataQueryResults, MetadataRawRevision,
 };
-use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::placement::record::{METADATA_HANDLE, PlacementRef};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -640,4 +640,155 @@ fn refused_document_told() {
         panic!("expected the query answer");
     };
     assert_eq!(result, Err(MetadataReadError::Refused));
+}
+
+/// Runs a forwarded write up to its last answer, `outcome`, and returns the reply.
+fn served_write(
+    request: MetadataTransportMessage,
+    checks: Vec<IoResult>,
+    outcome: IoResult,
+) -> MetadataTransportMessage {
+    use super::writes::WriteServeOperation;
+    use aruna_ops_identity::forward::authorize::ForwardAuthError;
+    let holders = holding(&[1, 3]);
+    let digest = holders.digest().unwrap();
+    let mut write = WriteServeOperation::new((node(3), local()), digest, request);
+    write.first().unwrap();
+    let caller: Result<AuthContext, ForwardAuthError> = Ok(caller_of(RealmId([1u8; 32])));
+    let start = [child(Ok::<_, GetConfigError>(holders)), child(caller)];
+    for answer in start.into_iter().chain(checks) {
+        assert!(runs_child(write.next(answer)));
+    }
+    let Ok(Next::Done(reply)) = write.next(outcome) else {
+        panic!("expected the write's reply");
+    };
+    reply
+}
+
+/// The caller of a write at a node that does not hold the document.
+fn origin() -> Actor {
+    Actor {
+        realm_id: RealmId([1u8; 32]),
+        ..actor(node(3))
+    }
+}
+
+fn unpublished() -> MetadataError {
+    MetadataError::Validation(vec![aruna_core::metadata::MetadataValidationViolation {
+        code: "missing_date_published".to_string(),
+        message: "the root has no datePublished".to_string(),
+        pointer: "/@graph/1".to_string(),
+        entity_id: Some("./".to_string()),
+    }])
+}
+
+#[test]
+fn faulty_update_listed() {
+    // The faults this holder finds in a crate reach the caller of the node that forwarded it.
+    use crate::metadata::forward::replay::HeldRecordError;
+    use crate::metadata::forward::routed::update::{DocumentUpdate, RouteUpdateOperation};
+    use crate::metadata::forward::write::MetadataWriteError;
+    use crate::metadata::update_document::UpdateDocumentError;
+    use aruna_core::metadata::api::UpdateDocumentMutation;
+    use aruna_ops_identity::auth::error::AuthorizeError;
+    use aruna_ops_identity::forward::routing::HolderWriteError;
+    let mutation = UpdateDocumentMutation::ReplaceRoCrate {
+        jsonld: "{}".to_string(),
+    };
+    let faulty = || UpdateDocumentError::MetadataError(unpublished());
+    let reply = served_write(
+        MetadataTransportMessage::ForwardUpdateDocument {
+            auth_token: None,
+            config_digest: digest(1),
+            document_id: profile_id(),
+            public: None,
+            mutation: mutation.clone(),
+            expected_revision: None,
+            commit_message: None,
+        },
+        vec![
+            child(Ok::<_, HeldRecordError>(held_record())),
+            child(Ok::<(), AuthorizeError>(())),
+        ],
+        child(Err::<MetadataRegistryRecord, _>(faulty())),
+    );
+    let update = DocumentUpdate {
+        public: None,
+        mutation,
+        expected_revision: None,
+        commit_message: None,
+    };
+    let document = (None, profile_id());
+    let mut route = RouteUpdateOperation::new((origin(), Some(node(3))), document, update, None);
+    route.first().unwrap();
+    let config = child(Ok::<_, GetConfigError>(holding(&[1, 3])));
+    assert!(matches!(
+        route.next(config),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let answered = route.next(child(Ok::<_, HolderWriteError>(reply)));
+    assert_eq!(answered, Err(MetadataWriteError::from(faulty())));
+}
+
+#[test]
+fn faulty_create_listed() {
+    use crate::metadata::create_document::{
+        CreateDocumentConfig, CreateDocumentError, CreateDocumentOperation, CreateDocumentResult,
+    };
+    use crate::metadata::forward::authorized_create::ForwardCreateOperation;
+    use crate::metadata::forward::replay::CreateRows;
+    use crate::metadata::forward::route_create::RouteCreateOperation;
+    use crate::metadata::forward::write::MetadataWriteError;
+    use aruna_core::metadata::api::CreateDocumentPayload;
+    use aruna_ops_identity::auth::error::AuthorizeError;
+    use aruna_ops_identity::forward::routing::HolderWriteError;
+    let config = CreateDocumentConfig {
+        actor: origin(),
+        group_id: ulid::Ulid::from_parts(2, 2),
+        document_id: profile_id(),
+        document_path: "profiles/example".to_string(),
+        public: false,
+        payload: CreateDocumentPayload::RoCrate {
+            jsonld: "{}".to_string(),
+        },
+    };
+    let faulty = || CreateDocumentError::MetadataError(unpublished());
+    let reply = served_write(
+        MetadataTransportMessage::ForwardCreateDocument {
+            auth_token: None,
+            config_digest: digest(1),
+            group_id: config.group_id,
+            document_id: config.document_id,
+            document_path: config.document_path.clone(),
+            public: config.public,
+            payload: config.payload.clone(),
+            commit_message: None,
+        },
+        vec![
+            child(Ok::<(), AuthorizeError>(())),
+            child(Ok::<Option<CreateRows>, IoError>(None)),
+        ],
+        child(Err::<CreateDocumentResult, _>(faulty())),
+    );
+
+    let origin = (Some(node(3)), holding(&[1, 3]));
+    let mut forward =
+        ForwardCreateOperation::new(origin, (config.clone(), Some(node(1))), (None, None));
+    forward.first().unwrap();
+    let forwarded = forward.next(child(Ok::<_, HolderWriteError>(reply.clone())));
+
+    let create = CreateDocumentOperation::new(config);
+    let mut route = RouteCreateOperation::new(create, Some(node(3)), None);
+    route.first().unwrap();
+    let elsewhere = Err::<CreateDocumentResult, _>(CreateDocumentError::HoldsNoBucket);
+    assert!(runs_child(route.next(child(elsewhere))));
+    let config = child(Ok::<_, GetConfigError>(holding(&[1, 3])));
+    assert!(matches!(
+        route.next(config),
+        Ok(Next::Call(IoCall::Effect(_)))
+    ));
+    let routed = route.next(crate::tests::peers::peer_answer(node(1), &reply));
+
+    let listed = || Err(MetadataWriteError::from(faulty()));
+    assert_eq!([forwarded, routed], [listed(), listed()]);
 }

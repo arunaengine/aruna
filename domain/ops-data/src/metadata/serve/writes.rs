@@ -127,6 +127,9 @@ impl Operation for WriteServeOperation {
                     Err(CreateDocumentError::MetadataError(MetadataError::ProfileValidation(
                         findings,
                     ))) => done(Message::ForwardedProfileValidation { findings }),
+                    Err(CreateDocumentError::MetadataError(MetadataError::Validation(
+                        violations,
+                    ))) => done(Message::ForwardedValidation { violations }),
                     Err(error) => {
                         done(reject(format!("forwarded metadata create failed: {error}")))
                     }
@@ -190,6 +193,9 @@ impl Operation for WriteServeOperation {
                     Err(UpdateDocumentError::MetadataError(MetadataError::ProfileValidation(
                         findings,
                     ))) => Message::ForwardedProfileValidation { findings },
+                    Err(UpdateDocumentError::MetadataError(MetadataError::Validation(
+                        violations,
+                    ))) => Message::ForwardedValidation { violations },
                     Err(error) => reject(format!("forwarded metadata update failed: {error}")),
                 },
             ),

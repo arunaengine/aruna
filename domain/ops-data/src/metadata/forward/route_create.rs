@@ -296,6 +296,9 @@ impl RouteCreateOperation {
                 CreateDocumentError::MetadataError(MetadataError::ProfileValidation(findings))
                     .into(),
             ),
+            MetadataTransportMessage::ForwardedValidation { violations } => Err(
+                CreateDocumentError::MetadataError(MetadataError::Validation(violations)).into(),
+            ),
             other => Err(unexpected_response(other)),
         }
     }
