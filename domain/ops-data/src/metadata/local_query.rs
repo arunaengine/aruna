@@ -155,10 +155,9 @@ impl LocalQueryOperation {
             self.timing.note("authorized_graphs", graphs.len() as u64);
         }
         self.key = key.bytes();
+        let cached = checked_call(MetadataEffect::QueryCacheGet { key: self.key }, &visible);
         self.stage = QueryStage::Cached(visible);
-        Ok(Next::Call(graph_call(MetadataEffect::QueryCacheGet {
-            key: self.key,
-        })))
+        Ok(Next::Call(cached))
     }
 
     fn query(&mut self, visible: &[MetadataRegistryRecord]) -> Turn {

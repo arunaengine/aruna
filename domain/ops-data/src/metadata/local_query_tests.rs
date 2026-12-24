@@ -82,7 +82,8 @@ fn filtered_query_caches() {
         ASK,
     )
     .bytes();
-    let get = graph_call(MetadataEffect::QueryCacheGet { key });
+    // Another reader may have stored what the document got after it closed.
+    let get = checked_call(MetadataEffect::QueryCacheGet { key }, &[record(1)]);
     assert_eq!(lookup, Ok(Next::Call(get)));
     let read = MetadataEffect::QueryScope {
         graph_iris: vec![graph_iri],
@@ -109,7 +110,7 @@ fn filtered_query_caches() {
 #[test]
 fn open_query_reads() {
     let (mut query, lookup) = looked_up(None, vec![record(1), record(2)]);
-    assert!(matches!(lookup, Ok(Next::Call(IoCall::Effect(_)))));
+    assert!(runs_child(lookup));
     let read = MetadataEffect::QueryScope {
         graph_iris: vec![record(1).graph_iri, record(2).graph_iri],
         exact: false,
