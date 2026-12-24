@@ -7,15 +7,18 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTa
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::handle::Handle;
-use aruna_core::metadata::{MetadataEventPayload, MetadataLifecycleRecord};
+use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload, MetadataLifecycleRecord};
 use aruna_core::placement::registry_placement;
-use aruna_core::storage_entries::{create_event_entry, pending_projection_key};
+use aruna_core::storage_entries::{
+    create_event_entry, pending_projection_key, registry_write_entries,
+};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{PlacementRef, PlacementStrategy};
 use aruna_core::task::TaskKey;
+use aruna_core::testing::batch_payload;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::write_entries;
+use aruna_runner::testing::{read_value, test_context, write_entries};
 use aruna_scheduler::{InboundTaskHandler, TaskHandle};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -48,6 +51,7 @@ async fn transactional_projection_write(
     let commit = ProjectionCommitOperation {
         writes,
         graph_iris,
+        held: Vec::new(),
         fence: fence.clone(),
     };
     drive(commit, context).await
@@ -191,6 +195,139 @@ async fn outbox_rows(storage: &StorageHandle) -> Vec<DocumentOutboxRecord> {
             .map(|(_, value)| postcard::from_bytes(&value).expect("outbox row decodes"))
             .collect(),
         other => panic!("unexpected storage event: {other:?}"),
+    }
+}
+
+/// A later change of the document `created` made, which closes it to the public.
+fn private_change(created: &MetadataEventRecord) -> MetadataEventRecord {
+    let event_id = Ulid::from_parts(created.event_id.timestamp_ms() + 1, 7);
+    MetadataEventRecord {
+        event_id,
+        record: MetadataRegistryRecord {
+            public: false,
+            updated_at_ms: 2_000,
+            last_event_id: event_id,
+            ..created.record.clone()
+        },
+        payload: batch_payload(MetadataBatchSource::UpsertDataEntity {
+            jsonld: "{}".to_string(),
+        }),
+        occurred_at_ms: 2_000,
+        ..created.clone()
+    }
+}
+
+/// Projects `one` and, right before its call `at`, all of `two`; answers whether `two` ran.
+#[derive(Debug, PartialEq)]
+struct BetweenOperation {
+    one: ProjectEventsOperation,
+    two: Option<ProjectEventsOperation>,
+    at: usize,
+    waiting: Option<IoCall>,
+}
+
+impl Operation for BetweenOperation {
+    type Output = bool;
+    type Error = MetadataProjectionError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.one.stamp(now_ms);
+    }
+
+    fn first(&mut self) -> Result<Next<bool>, MetadataProjectionError> {
+        let next = self.one.first()?;
+        self.pass(next)
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, MetadataProjectionError> {
+        if let Some(call) = self.waiting.take() {
+            result.child::<usize, MetadataProjectionError>()??;
+            return Ok(Next::Call(call));
+        }
+        let next = self.one.next(result)?;
+        self.pass(next)
+    }
+}
+
+impl BetweenOperation {
+    fn pass(&mut self, next: Next<usize>) -> Result<Next<bool>, MetadataProjectionError> {
+        let Next::Call(call) = next else {
+            return Ok(Next::Done(self.two.is_none()));
+        };
+        if let Some(left) = self.at.checked_sub(1) {
+            self.at = left;
+            return Ok(Next::Call(call));
+        }
+        let Some(two) = self.two.take() else {
+            return Ok(Next::Call(call));
+        };
+        self.waiting = Some(call);
+        Ok(Next::Call(IoCall::child(two)))
+    }
+}
+
+// A projection that read the registry before a newer event was projected never puts the older
+// record or its status back.
+#[tokio::test]
+async fn newer_event_stays() {
+    let created = create_event();
+    let updated = private_change(&created);
+    let document_id = created.record.document_id;
+    for at in 0.. {
+        let storage = MemoryStorage::open();
+        let between = BetweenOperation {
+            one: ProjectEventsOperation::new(vec![created.clone()], None),
+            two: Some(ProjectEventsOperation::new(vec![updated.clone()], None)),
+            at,
+            waiting: None,
+        };
+        let ran = drive(between, &test_context(storage.clone())).await;
+        if !ran.expect("both events are projected or skipped") {
+            assert!(at > 0, "the projection makes calls");
+            return;
+        }
+        let key = metadata_document_key(document_id).to_vec();
+        let stored = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+        let record: MetadataRegistryRecord = decode(&stored.expect("the record")).unwrap();
+        assert!(!record.public, "at call {at}");
+        assert_eq!(record.last_event_id, updated.event_id, "at call {at}");
+        let key = materialization_status_key(document_id).to_vec();
+        let status = read_value(&storage, MATERIALIZATION_STATUS_KEYSPACE, key).await;
+        let status: MaterializationStatusRecord = decode(&status.expect("a status")).unwrap();
+        assert_eq!(status.event_id, updated.event_id, "at call {at}");
+    }
+}
+
+// The entry travels on its own topic, so a newer one can be there before any event of its
+// document. An older event leaves it as it is, and one with other holders changes only these.
+#[tokio::test]
+async fn newer_entry_stays() {
+    let created = create_event();
+    let newer = private_change(&created).record;
+    let storage = MemoryStorage::open();
+    write_entries(&storage, registry_write_entries(&newer).unwrap()).await;
+    let context = test_context(storage.clone());
+    let stored = async || {
+        let key = metadata_document_key(newer.document_id).to_vec();
+        let stored = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+        decode::<MetadataRegistryRecord>(&stored.expect("the record")).unwrap()
+    };
+    project_create_event(&context, created.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(stored().await, newer);
+
+    let mut moved = created;
+    moved.record.holder_node_ids = vec![node(4)];
+    let expected = MetadataRegistryRecord {
+        holder_node_ids: vec![node(4)],
+        ..newer.clone()
+    };
+    for projected in [1, 0] {
+        let events = vec![moved.clone()];
+        let count = project_create_events(&context, events, None).await;
+        assert_eq!(count, Ok(projected));
+        assert_eq!(stored().await, expected);
     }
 }
 
@@ -1300,11 +1437,11 @@ fn received_create_projects() {
     // The graph lives, the registry holds no row yet.
     assert!(matches!(
         project.next(child(Ok::<_, GraphDeletedError>(false))),
-        Ok(Next::Call(IoCall::Child(_)))
+        Ok(Next::Call(IoCall::Read(_)))
     ));
     let message = author_message_read(&event);
-    let unregistered = Ok::<Option<MetadataRegistryRecord>, StorageReadError>(None);
-    assert_eq!(project.next(child(unregistered)), Ok(Next::Call(message)));
+    let unregistered = IoResult::Values(vec![None]);
+    assert_eq!(project.next(unregistered), Ok(Next::Call(message)));
     let lifecycle = read_row(
         DOCUMENT_LIFECYCLE_KEYSPACE,
         document_lifecycle_key(event.record.document_id),
@@ -1377,6 +1514,7 @@ fn deleted_graph_conflicts() {
     let mut commit = ProjectionCommitOperation {
         writes: aruna_core::storage_entries::registry_write_entries(&event.record).unwrap(),
         graph_iris: BTreeSet::from([event.record.graph_iri.clone()]),
+        held: Vec::new(),
         fence: WriteFence::default(),
     };
     assert_eq!(commit.transaction(), TransactionMode::Write);
