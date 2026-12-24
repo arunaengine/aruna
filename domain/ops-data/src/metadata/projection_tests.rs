@@ -1825,9 +1825,15 @@ async fn older_change_stays() {
         change
     };
     let (older, newer) = (change(1, 3), change(2, 2));
-    for event in [create.clone(), newer.clone(), older] {
+    for event in [create.clone(), newer.clone(), older.clone()] {
         project_create_event(&context, event, None).await.unwrap();
     }
+    let again = project_create_events(&context, vec![older], None).await;
+    assert_eq!(
+        again.unwrap(),
+        0,
+        "a change that came again is not planned again"
+    );
     let key = metadata_document_key(create.record.document_id).to_vec();
     let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
     let stored: MetadataRegistryRecord = decode(&row.unwrap()).unwrap();
