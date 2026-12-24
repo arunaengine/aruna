@@ -239,6 +239,40 @@ async fn joins_compressed_csv() {
 }
 
 #[tokio::test]
+async fn counts_late_values() {
+    // The first file names the types of the whole table; a column it leaves empty is still read.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let store = worker.store("data").unwrap();
+    let mut files = Vec::new();
+    for (key, text) in [
+        ("runs/a.csv", "id,note\n1,\n2,\n"),
+        ("runs/b.csv", "id,note\n3,late\n4,\n"),
+    ] {
+        store.put(&Path::from(key), text.into()).await.unwrap();
+        files.push(input(key, FileFormat::Csv, FileCompression::None));
+    }
+    let table = InputTable {
+        alias: "notes".to_string(),
+        files,
+        iceberg: None,
+    };
+    let text = "SELECT count(*) AS n, count(note) AS filled, max(note) AS note FROM notes";
+
+    let answer = run(&worker, &sql(text, vec![table], 1 << 20, None)).await;
+
+    let Ok(QueryOutput::Rows { data, .. }) = answer else {
+        panic!("expected rows, got {answer:?}")
+    };
+    let rows: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(
+        rows,
+        serde_json::json!([{"n": 4, "filled": 1, "note": "late"}])
+    );
+}
+
+#[tokio::test]
 async fn inline_cap_truncates() {
     // The answer never passes the cap, so the node decides the response before any header.
     let spill = tempfile::tempdir().unwrap();

@@ -263,6 +263,12 @@ impl ArunaS3Service {
                     outcome.key,
                     outcome.requested_version_id,
                 )),
+                Err(DeleteObjectError::PreconditionFailed) => errors.push(S3DeleteError {
+                    code: Some("PreconditionFailed".to_string()),
+                    key: Some(outcome.key),
+                    version_id: outcome.requested_version_id.map(|id| id.to_string()),
+                    message: Some("The ETag named for the object did not match.".to_string()),
+                }),
                 Err(err) => {
                     warn!(error = %err, key = %outcome.key, "DeleteObjects entry failed");
                     errors.push(internal_delete_error(
