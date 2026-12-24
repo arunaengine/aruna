@@ -362,16 +362,16 @@ utoipa-axum = "0.3.0"
 utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
 # Exact: the portal's wasm-bindgen-cli must match this version.
 wasm-bindgen = "=0.2.127"
-# Plugin runtime: wit-bindgen 0.63 and wasm-tools 0.263 match the component async ABI of wasmtime 51.
-wasm-encoder = "0.263.0"
-wasmparser = { version = "0.263.0", default-features = false, features = [
+# Plugin runtime: wit-bindgen 0.64 and wasm-tools 0.264 match the component async ABI of wasmtime 52.
+wasm-encoder = "0.264.0"
+wasmparser = { version = "0.264.0", default-features = false, features = [
     "component-model",
     "features",
     "simd",
     "std",
     "validate",
 ] }
-wasmtime = { version = "51.0.2", default-features = false, features = [
+wasmtime = { version = "52.0.1", default-features = false, features = [
     "async",
     "call-hook",
     "component-model",
@@ -379,12 +379,12 @@ wasmtime = { version = "51.0.2", default-features = false, features = [
     "runtime",
     "std",
 ] }
-wasmtime-wasi = { version = "51.0.2", default-features = false, features = ["p2"] }
-wasmtime-wasi-io = "51.0.2"
+wasmtime-wasi = { version = "52.0.1", default-features = false, features = ["p2"] }
+wasmtime-wasi-io = "52.0.1"
 webpki-roots = "1.0.12"
-wit-bindgen = "0.63.0"
-wit-component = "0.263.0"
-wit-parser = "0.263.0"
+wit-bindgen = "0.64.1"
+wit-component = "0.264.0"
+wit-parser = "0.264.0"
 windows = "0.101.0"
 windows-native-keyring-store = "1.1.0"
 windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem"] }

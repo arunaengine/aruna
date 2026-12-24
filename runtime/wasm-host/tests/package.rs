@@ -8,7 +8,7 @@ use aruna_plugin_contract::trigger::TriggerKind;
 use aruna_wasm_host::package::{BuildError, package};
 use wasm_encoder::{ComponentSection, CustomSection};
 use wasmparser::{Parser, Payload};
-use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
+use wit_component::{ComponentEncoder, IndexType, StringEncoding, embed_component_metadata};
 use wit_parser::{ManglingAndAbi, Resolve};
 
 const FIXTURE: &[u8] = include_bytes!("fixture.wasm");
@@ -82,7 +82,8 @@ fn dummy(wit: &str, world: &str) -> Vec<u8> {
     let mut resolve = Resolve::default();
     let package = resolve.push_str("test.wit", wit).unwrap();
     let world = resolve.select_world(&[package], Some(world)).unwrap();
-    let mut module = wit_component::dummy_module(&resolve, world, ManglingAndAbi::Standard32);
+    let mut module =
+        wit_component::dummy_module(&resolve, world, ManglingAndAbi::Standard32, IndexType::I32);
     embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8, false).unwrap();
     ComponentEncoder::default()
         .module(&module)
