@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use aruna_core::effects::{IterEnd, IterStart, StorageEffect};
-use aruna_core::events::Event;
-use aruna_core::handle::{CommitPart, StoragePort};
+use aruna_core::effects::{BlobEffect, Effect, IterEnd, IterStart, StorageEffect};
+use aruna_core::events::{BlobEvent, Event};
+use aruna_core::handle::{CommitPart, Handle, StoragePort};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     APPLIED_ORDER_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
@@ -36,7 +36,7 @@ use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
 use aruna_storage::storage::worker::FjallStorage;
 use aruna_test_harness::staging::create_test_bucket;
-use craqle::commonstorage::{self, Durability};
+use craqle::commonstorage::{self, Durability, ErrorKind, Failure};
 use tempfile::tempdir;
 use tokio::sync::oneshot;
 use ulid::Ulid;
@@ -561,4 +561,47 @@ async fn late_commit_refused() {
     }
     assert!(versions.is_empty());
     assert!(content_files(files.path()).is_empty());
+}
+
+// The sync of the commit fails, so after a restart the object can be there or not. Until then the
+// database answers reads without the object, and no clean-up takes that for a proof.
+#[tokio::test]
+async fn refused_database_keeps() {
+    let (rows, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let storage = FjallStorage::open_test(rows.path().to_str().unwrap()).unwrap();
+    let context = with_blob(&test_context(storage.clone()), files.path()).await;
+    create_test_bucket(&context, group(), owner(), BUCKET).await;
+    let (held, holding) = oneshot::channel();
+    let failing = DriverContext {
+        storage_handle: busy_lane(&storage, held),
+        ..context.clone()
+    };
+    let write = tokio::spawn(async move { drive(put(NEW), &failing).await.map(drop) });
+    let open = holding.await.unwrap();
+    let database = storage.database().unwrap();
+    let error = commonstorage::Error::new(ErrorKind::Io, "no disk");
+    database.fail_next(Failure::BeforeChange, error);
+    open.send(()).unwrap();
+    assert!(write.await.unwrap().is_err());
+    assert!(database.is_refused());
+    let written = content_files(files.path());
+    assert_eq!(written.len(), 1);
+
+    let node = CleanupNode {
+        routing: node_routing(&context),
+        has_blob: true,
+    };
+    let _ = drive(ProcessCleanupOperation::new(node), &context).await;
+    assert_eq!(content_files(files.path()), written);
+    // Every other clean-up deletes with this effect.
+    let work = scan_prefix(&storage, BLOB_CLEANUP_KEYSPACE, &[]).await;
+    let BlobCleanupWork::ReconcileReservation { location } =
+        BlobCleanupWork::from_bytes(&work[0].1).unwrap()
+    else {
+        panic!("the write left its reservation");
+    };
+    let delete = Effect::blob(BlobEffect::Delete { location });
+    let deleted = context.blob_handle.as_ref().unwrap().send_effect(delete);
+    assert!(matches!(deleted.await.into_blob(), Ok(BlobEvent::Error(_))));
+    assert_eq!(content_files(files.path()), written);
 }

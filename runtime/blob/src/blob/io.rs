@@ -578,11 +578,23 @@ impl BlobHandler {
         }
     }
 
+    /// After a failed sync a restart can bring the last commit back, so until then a missing row
+    /// does not prove that nothing owns the content.
+    fn check_rows(&self) -> Result<(), BlobError> {
+        match self.storage.database() {
+            Some(database) if database.is_refused() => Err(BlobError::DeleteError(
+                "the database refuses writes, so no content is deleted".to_string(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) async fn delete_path(
         &self,
         operator: &Operator,
         storage_path: &str,
     ) -> Result<(), BlobError> {
+        self.check_rows()?;
         match timeout(self.io_timeout(), operator.delete(storage_path)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) if error.kind() == ErrorKind::NotFound => Ok(()),
@@ -1926,6 +1938,9 @@ impl BlobHandler {
         // A path in the tenant's own folders is never Aruna's to delete.
         if location.is_external() {
             return BlobEvent::DeleteFinished;
+        }
+        if let Err(error) = self.check_rows() {
+            return BlobEvent::Error(error);
         }
         let operator = match self.operator_from_location(&location) {
             Ok(op) => op,
