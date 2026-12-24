@@ -737,6 +737,10 @@ async fn refuses_bound_buckets() {
         let (_storage_dir, state, auth, _) = test_state().await;
         let (mut head, _) = record(true);
         head.config.members[1].state = other;
+        if other == MemberState::Leaving {
+            // Its ranges move to the member that stays before a member leaves.
+            head.config.ranges[1].coordinator = head.config.members[0].member_id;
+        }
         let mut info = bucket_info(&state, bound).await.unwrap();
         info.distribution = Some(binding(&head, 1, 5));
         let set_id = head.set_id().to_bytes();
