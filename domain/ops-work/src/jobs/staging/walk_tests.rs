@@ -206,15 +206,19 @@ fn segment_of_ordinary() {
     assert_eq!(segment.stop.as_deref(), Some("src/m"));
 }
 
-// A queued folder with its own start page is skipped. The start folder and a folder listed in
-// part are asked again, so a maintenance page there never ends the job as done.
+// A queued folder with its own start page, or one that is refused, is skipped. The start folder
+// and a folder listed in part are asked again, so such an answer never ends the job as done.
 #[test]
 fn missing_index_skipped() {
     let listed = || Some(ListCursor::Walk("src/m".to_string()));
-    for (queue_row, cursor, skipped) in [
-        (Some(3), None, true),
-        (Some(3), listed(), false),
-        (None, None, false),
+    let page = || StagingSourceError::NoIndex("a start page".to_string());
+    for (queue_row, cursor, error, skipped) in [
+        (Some(3), None, page(), true),
+        (Some(3), listed(), page(), false),
+        (None, None, page(), false),
+        (Some(3), None, StagingSourceError::AccessDenied, true),
+        (Some(3), listed(), StagingSourceError::AccessDenied, false),
+        (None, None, StagingSourceError::AccessDenied, false),
     ] {
         let folder = StagingWalk {
             queue_row,
@@ -225,9 +229,9 @@ fn missing_index_skipped() {
         list.first().unwrap();
         list.next(child_answer(Ok::<_, AuthorizationError>(true)))
             .unwrap();
-        let page = StagingSourceError::NoIndex("a start page".to_string());
-        let answer = child_answer(Err::<ListStagingResult, _>(ListStagingError::from(page)));
-        let message = "List error: a start page".to_string();
+        let error = ListStagingError::from(error);
+        let message = error.to_string();
+        let answer = child_answer(Err::<ListStagingResult, _>(error));
         let expected = match skipped {
             true => ItemFailure::Stage(message),
             false => ItemFailure::System(message),

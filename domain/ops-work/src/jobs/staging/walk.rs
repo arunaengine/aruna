@@ -607,9 +607,11 @@ impl Operation for ListPageOperation {
                 let retry = self.walk.queue_row.is_none() || self.walk.cursor.is_some();
                 listed.map(Next::Done).map_err(|error| match error {
                     // Without its start folder, or the rest of a folder, no walk may end as done.
-                    ListStagingError::Staging(StagingSourceError::NoIndex(_)) if retry => {
-                        ItemFailure::System(error.to_string())
-                    }
+                    ListStagingError::Staging(
+                        StagingSourceError::NoIndex(_)
+                        | StagingSourceError::AccessDenied
+                        | StagingSourceError::EgressDenied(_),
+                    ) if retry => ItemFailure::System(error.to_string()),
                     error => list_failure(error),
                 })
             }
