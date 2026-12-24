@@ -463,9 +463,15 @@ impl ExtractToolsOperation {
             let (id, version, _) = named(&definition)?;
             let mut files = Vec::new();
             let address = definition["source"]["address"].as_str().map(str::to_owned);
-            if let Some(file) = address.as_deref().and_then(|address| source.file(address)) {
+            // A tool of a packed document names itself after a `#` behind the file.
+            let found = address.as_deref().and_then(|address| {
+                let (packed, _) = address.split_once('#').unwrap_or((address, ""));
+                let file = source.file(address).or_else(|| source.file(packed))?;
+                Some((file, &address[file.path.len()..]))
+            });
+            if let Some((file, name)) = found {
                 let path = format!("{id}/{version}/{}", file.path);
-                definition["source"]["address"] = Value::String(path.clone());
+                definition["source"]["address"] = Value::String(format!("{path}{name}"));
                 files.push(StoredFile {
                     path,
                     content: file.content.clone(),
