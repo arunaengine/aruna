@@ -244,7 +244,8 @@ async fn lost_right_refused() {
         let allowed = drive(batch(&first, &record), &unchanged).await.unwrap();
         let reasons = &allowed.rejections;
         assert!(reasons.is_empty(), "{name}: {reasons:?}");
-        assert_eq!(allowed.applied_targets, [record.target.clone()], "{name}");
+        let targets = std::slice::from_ref(&record.target);
+        assert_eq!(allowed.applied_targets, targets, "{name}");
 
         let accepted = (AdminEventValidation::Accepted, None::<Arc<ConfigSnapshot>>);
         let accepted = ChildOutcome::new(Ok::<_, ApplyError>(accepted));
@@ -280,7 +281,8 @@ async fn revocation_replays() {
     for pass in 1..=2 {
         let applied = drive(batch(&first, &record), &context).await;
         let applied = applied.expect("a stored revocation never fails its topic");
-        assert_eq!(applied.applied_targets, [record.target.clone()], "{pass}");
+        let targets = std::slice::from_ref(&record.target);
+        assert_eq!(applied.applied_targets, targets, "{pass}");
         set_nodes(&context, &first, |config| {
             config.nodes.retain(|node| node.node_id != node_id);
         })
