@@ -102,14 +102,25 @@ pub(in crate::migrate) fn stored_config(rows: &NodeRows, realm: RealmId) -> Real
     decode(&rows[&(REALM_CONFIG_KEYSPACE.to_string(), realm.as_bytes().to_vec())]).unwrap()
 }
 
-/// Enters `joining` as a server and starts the change that makes it a holder of every shard with
-/// documents, as an administrator does on the management node `node`. Answers the strategy of the
-/// shards and the number of the new map.
-pub(in crate::migrate) fn admit(node: &Peer, joining: NodeId, realm: RealmId) -> (Ulid, u64) {
+/// A strategy, the number of its new map and the shards that move to it.
+type Moving = (Ulid, u64, Vec<u32>);
+
+/// The strategy of the shards with documents. The empty list stands for all of its shards.
+fn listed_shards(node: &Peer) -> (Ulid, Vec<u32>) {
     let rows = node.rows();
     let (listed, _) = rows_of(&rows, SHARD_MANIFEST_KEYSPACE).next().unwrap();
-    let strategy_id = listed_placement(listed).unwrap().strategy_id;
-    let mut config = stored_config(&rows, realm);
+    (listed_placement(listed).unwrap().strategy_id, Vec::new())
+}
+
+/// Enters `joining` as a server and starts the change that makes it a holder of these `buckets`, as
+/// an administrator does on the management node `node`.
+pub(in crate::migrate) fn admit(
+    node: &Peer,
+    joining: NodeId,
+    realm: RealmId,
+    (strategy_id, buckets): (Ulid, Vec<u32>),
+) -> Moving {
+    let mut config = stored_config(&node.rows(), realm);
     let actor = Actor {
         node_id: node.net.node_id(),
         user_id: UserId::nil(realm),
@@ -155,7 +166,7 @@ pub(in crate::migrate) fn admit(node: &Peer, joining: NodeId, realm: RealmId) ->
         let request = TransitionRequest {
             transition_id: Ulid::from_parts(1, 1),
             strategy_id,
-            buckets: Vec::new(),
+            buckets,
             target_map_epoch: epoch,
             limits: TransitionLimits {
                 max_incomplete_buckets: 64,
@@ -165,17 +176,18 @@ pub(in crate::migrate) fn admit(node: &Peer, joining: NodeId, realm: RealmId) ->
             created_at_ms: 1,
         };
         let plan = plan_transition(&config, request).unwrap();
+        let shards = plan.buckets.iter().map(|plan| plan.bucket).collect();
         mutate(RealmPlacementMutation::StartTransition(plan)).await;
-        (strategy_id, epoch)
+        (strategy_id, epoch, shards)
     })
 }
 
-/// Runs rounds of the placement work of every node until each one has all shards of `strategy_id`
-/// on the map `epoch`: the new holder proved each of them.
+/// Runs rounds of the placement work of every node until each one has all moving `shards` on the map
+/// `epoch`: the new holder proved each of them.
 pub(in crate::migrate) fn hand_over(
     nodes: &[Peer],
     realm: RealmId,
-    (strategy_id, epoch): (Ulid, u64),
+    (strategy_id, epoch, shards): Moving,
 ) {
     let settings = DocumentTarget::RealmConfig { realm_id: realm };
     let settings = settings.sync_topic_id(realm, &PlacementRef::NIL);
@@ -193,12 +205,11 @@ pub(in crate::migrate) fn hand_over(
                 drive_sync_drain(node.context.clone()).await;
             });
             let config = stored_config(&node.rows(), realm);
-            let shards = config.strategy(&strategy_id).unwrap().shard_count;
-            let moved = (0..shards).filter(|shard| {
-                let activation = config.activation(&strategy_id, *shard);
+            let moved = shards.iter().filter(|shard| {
+                let activation = config.activation(&strategy_id, **shard);
                 activation.is_some_and(|activation| activation.candidate_map_epoch == epoch)
             });
-            open.push(shards as usize - moved.count());
+            open.push(shards.len() - moved.count());
         }
         open.iter()
             .any(|open| *open > 0)
@@ -239,7 +250,12 @@ fn joined_node_proves() {
     let is_management =
         |node: &&Peer| config.node_kind(&node.net.node_id()) == Some(&RealmNodeKind::Management);
     let management = nodes.iter().find(is_management).unwrap();
-    let change = admit(management, secret.public(), realm);
+    let change = admit(
+        management,
+        secret.public(),
+        realm,
+        listed_shards(management),
+    );
     // The rights and settings, which the enrollment brings a new node.
     let mut rights = management.rows();
     rights.retain(|(space, _), _| is_enrolled(space));

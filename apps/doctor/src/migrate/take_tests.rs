@@ -12,33 +12,38 @@ use crate::copy::tests::{NodeRows, node_rows};
 use crate::merge::peer_tests::Peer;
 use crate::tests::fixtures::named_kind;
 use aruna_core::admin_documents::AdminDocumentTarget;
+use aruna_core::document::DocumentTarget;
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEY, NODE_STATS_KEYSPACE,
-    OWNER_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    AUTH_KEYSPACE, DISTRIBUTION_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
+    FEDERATION_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEY, NODE_STATS_KEYSPACE, OWNER_INDEX_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
     USER_KEYSPACE,
 };
+use aruna_core::placement::target_placement_ref;
 use aruna_core::storage_entries::reducer_state_key;
-use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId, RealmNodeKind,
 };
 use aruna_core::structs::identity::user::User;
-use aruna_core::user::id::UserId;
-use aruna_ops_identity::placement::expand_placement::ExpandPlacementOperation;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeSet;
 use tokio::runtime::Runtime;
 
 /// The rows in which all nodes of a realm have to agree.
-const SHARED: [&str; 6] = [
+const SHARED: [&str; 11] = [
     DOCUMENT_STATE_KEYSPACE,
+    DOCUMENT_CONFLICT_KEYSPACE,
     AUTH_KEYSPACE,
     GROUP_KEYSPACE,
     REALM_CONFIG_KEYSPACE,
     SUBJECT_CLAIMS_KEYSPACE,
+    SUBJECT_INDEX_KEYSPACE,
+    OWNER_INDEX_KEYSPACE,
     USER_KEYSPACE,
+    DISTRIBUTION_KEYSPACE,
+    FEDERATION_KEYSPACE,
 ];
 
 #[tokio::test]
@@ -211,15 +216,19 @@ fn joined_node_learns() {
     let is_management =
         |node: &&Peer| config.node_kind(&node.net.node_id()) == Some(&RealmNodeKind::Management);
     let management = nodes.iter().find(is_management).unwrap();
-    let change = admit(management, secret.public(), realm);
-    // As an enrollment does, so that the new node also holds the groups and users.
-    let expand = ExpandPlacementOperation::new(&Actor {
-        node_id: management.net.node_id(),
-        user_id: UserId::nil(realm),
-        realm_id: realm,
-    });
-    let expand = drive(expand, management.context.as_ref());
-    management.runtime.block_on(expand).unwrap();
+    // The groups and users have shards of their own.
+    let decided = RealmCut::open(&cut).unwrap().events.into_iter();
+    let documents = decided.map(|event| event.payload.sync_target());
+    let shards = documents.filter(DocumentTarget::uses_shard_topic);
+    let shards = shards.map(|target| target_placement_ref(&config, &target, Default::default()));
+    let (strategies, shards): (BTreeSet<_>, BTreeSet<_>) = shards
+        .map(|placed| (placed.strategy_id, placed.shard))
+        .unzip();
+    let [strategy_id] = Vec::from_iter(strategies)[..] else {
+        panic!("one strategy places them");
+    };
+    let shards = (strategy_id, Vec::from_iter(shards));
+    let change = admit(management, secret.public(), realm, shards);
     let settings = reducer_state_key(&AdminDocumentTarget::RealmConfig { realm_id: realm });
     let mut rows = management.rows();
     rows.retain(|(space, key), _| {
@@ -238,10 +247,9 @@ fn joined_node_learns() {
     };
     wait_until(|| {
         let [held, learnt] = [&nodes[0], &nodes[3]].map(|node| settled(&node.rows()));
-        let open = held
-            .iter()
-            .filter(|(row, value)| learnt.get(*row) != Some(*value));
-        let open: BTreeSet<_> = open.map(|((space, _), _)| space).collect();
+        let open = held.keys().chain(learnt.keys());
+        let open = open.filter(|row| held.get(*row) != learnt.get(*row));
+        let open: BTreeSet<_> = open.map(|(space, _)| space).collect();
         (!open.is_empty()).then(|| format!("{open:?} differ"))
     });
     for (node, root) in nodes.into_iter().zip(&roots) {
