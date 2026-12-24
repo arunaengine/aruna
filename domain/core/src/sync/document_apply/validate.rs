@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::distribution::validate_distribution_authority;
-use super::reads::{group_authorization, realm_authorization, realm_config, reducer_state};
+use super::reads::{
+    group_authorization, realm_authorization, realm_config, reducer_state, shared_config,
+};
 use super::{ApplyError, Step, invalid};
 use crate::admin_checks::{
     AdminOperationFamily, family_matches_targets, foreign_actor_allowed, has_write_permission,
@@ -14,30 +16,43 @@ use crate::admin_checks::{
     validate_shape,
 };
 use crate::admin_documents::{
-    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
+    AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+    AdminRoleDefinition, KnownClocks,
 };
 use crate::config_authority::{AdminEventValidation, validate_config_authority};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::DocumentTarget;
-use crate::keyspaces::GROUP_KEYSPACE;
+use crate::keyspaces::{ADMIN_WAITING_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE};
 use crate::operation::TransactionMode;
 use crate::reducer::AdminDocumentState;
 use crate::row_plan::{PlanRows, Planned, RowPlan};
+use crate::storage_entries::reducer_state_key;
 use crate::structs::identity::auth::Role;
 use crate::structs::identity::group::{Group, GroupAuthorizationDocument};
 use crate::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use crate::structs::identity::user::User;
 use crate::structs::placement::record::PlacementRef;
-use crate::types::RoleId;
+use crate::types::{Key, RoleId};
 use crate::user::validation::{MERGED_INTO_ATTRIBUTE, MERGED_PREFIX};
 
-/// The realm config and its reducer state, read once for a batch of admin events. Decoding both
-/// per event would be quadratic, and a buffered run applies nothing.
-#[derive(Debug, PartialEq)]
+/// The realm config, its reducer state and that of the realm roles, read once for a batch of admin
+/// events. Decoding them per event would be quadratic, and a buffered run applies nothing.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ConfigSnapshot {
     realm_id: RealmId,
-    config: Option<RealmConfigDocument>,
-    state: Option<AdminDocumentState>,
+    config: Option<Arc<RealmConfigDocument>>,
+    state: Option<Arc<AdminDocumentState>>,
+    /// Read only for the changes that name their clock.
+    rights: Option<Option<Arc<AdminDocumentState>>>,
+}
+
+impl ConfigSnapshot {
+    /// Whether every event `known` names of the realm config and the realm roles was taken in.
+    fn covers(&self, known: &KnownClocks) -> bool {
+        let rights = self.rights.iter().flatten().next();
+        covered(self.state.as_deref(), &known.nodes)
+            && covered(rights.map(Arc::as_ref), &known.rights)
+    }
 }
 
 /// Decides one replicated admin event; the snapshot serves the next event of the batch.
@@ -49,6 +64,8 @@ pub struct ValidateAdminPlan {
     pub realm_id: RealmId,
     pub placement: PlacementRef,
     pub signature: iroh::Signature,
+    /// The checked events of the same document that apply together with this one.
+    pub ahead: AdminDocumentClock,
     pub cache: Option<Arc<ConfigSnapshot>>,
 }
 
@@ -72,6 +89,8 @@ impl RowPlan for ValidateAdminPlan {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckedPlan<P> {
     pub checks: Vec<ValidateAdminPlan>,
+    /// The rows in which these events waited; they go with the install.
+    pub waited: Vec<Key>,
     pub plan: P,
 }
 
@@ -88,7 +107,9 @@ impl<P: RowPlan<Error = ApplyError>> RowPlan for CheckedPlan<P> {
                 return Ok(Planned::output(Err(verdict)));
             }
         }
-        let planned = self.plan.plan(rows)?;
+        let mut planned = self.plan.plan(rows)?;
+        let waited = self.waited.iter().cloned();
+        (planned.deletes).extend(waited.map(|key| (ADMIN_WAITING_KEYSPACE, key)));
         let output = Ok(planned.output);
         Ok(Planned::changes(output, planned.deletes, planned.writes))
     }
@@ -635,20 +656,30 @@ pub fn validate_admin_event(
                 return reject("admin event target is not a realm config");
             };
             let snapshot = config_snapshot(rows, cache, event_realm_id)?;
-            if installed(snapshot.state.as_ref(), event) {
+            let state = snapshot.state.as_deref();
+            if installed(state, event) {
                 return Ok(AdminEventValidation::Accepted);
             }
-            let authorized =
-                validate_config_authority(snapshot.config.as_ref(), event, snapshot.state.as_ref());
+            if !observed_here(state, plan) {
+                return Ok(AdminEventValidation::Waiting);
+            }
+            let authorized = validate_config_authority(snapshot.config.as_deref(), event, state);
             if !matches!(authorized, AdminEventValidation::Accepted) {
                 return Ok(authorized);
             }
-            snapshot.state.clone()
+            state.cloned()
         }
         family => {
             let previous_state = reducer_state(rows, &event.target)?;
             if installed(previous_state.as_ref(), event) {
                 return Ok(AdminEventValidation::Accepted);
+            }
+            // Distribution snapshots have rules of their own for a publisher not known yet.
+            if family != AdminOperationFamily::Distribution {
+                let here = observed_here(previous_state.as_ref(), plan);
+                if !here || !realm_here(rows, cache, plan)? {
+                    return Ok(AdminEventValidation::Waiting);
+                }
             }
             let authorized = match family {
                 AdminOperationFamily::RealmAuthorization => {
@@ -696,7 +727,7 @@ fn validate_admin_envelope(plan: &ValidateAdminPlan) -> AdminEventValidation {
         ..
     } = plan;
     let (topic_id, realm_id) = (plan.topic_id, plan.realm_id);
-    let reject = |reason: &str| AdminEventValidation::Rejected(reason.to_string());
+    let reject = |reason: &str| AdminEventValidation::Invalid(reason.to_string());
 
     if target.sync_topic_id(realm_id, placement) != topic_id {
         return reject("document sync target does not belong to the reconciled topic");
@@ -734,15 +765,74 @@ fn config_snapshot(
     if let Some(snapshot) = cache.as_ref().filter(|cached| cached.realm_id == realm_id) {
         return Ok(snapshot.clone());
     }
-    let config = realm_config(rows, realm_id)?;
+    let config = shared_config(rows, realm_id)?;
     let state = reducer_state(rows, &AdminDocumentTarget::RealmConfig { realm_id })?;
     let snapshot = Arc::new(ConfigSnapshot {
         realm_id,
         config,
-        state,
+        state: state.map(Arc::new),
+        rights: None,
     });
     *cache = Some(snapshot.clone());
     Ok(snapshot)
+}
+
+/// The snapshot with the state of the realm roles. One that covers what an event names is good for
+/// its verdict even when it is old; else it is read again.
+fn realm_snapshot(
+    rows: &mut PlanRows,
+    cache: &mut Option<Arc<ConfigSnapshot>>,
+    realm_id: RealmId,
+    known: &KnownClocks,
+) -> Step<Arc<ConfigSnapshot>> {
+    if let Some(snapshot) = cache.as_ref().filter(|cached| cached.realm_id == realm_id)
+        && snapshot.rights.is_some()
+        && snapshot.covers(known)
+    {
+        return Ok(snapshot.clone());
+    }
+    let rights = AdminDocumentTarget::Realm { realm_id };
+    rows.want(DOCUMENT_STATE_KEYSPACE, reducer_state_key(&rights));
+    let mut fresh = None;
+    let config = config_snapshot(rows, &mut fresh, realm_id)?;
+    let rights = reducer_state(rows, &rights)?.map(Arc::new);
+    let snapshot = Arc::new(ConfigSnapshot {
+        rights: Some(rights),
+        ..(*config).clone()
+    });
+    *cache = Some(snapshot.clone());
+    Ok(snapshot)
+}
+
+/// Whether this node took in every event of the realm config and the realm roles that the event
+/// names, counted or refused.
+fn realm_here(
+    rows: &mut PlanRows,
+    cache: &mut Option<Arc<ConfigSnapshot>>,
+    plan: &ValidateAdminPlan,
+) -> Step<bool> {
+    let Some(known) = &plan.event.known_clocks else {
+        return Ok(true);
+    };
+    Ok(realm_snapshot(rows, cache, plan.realm_id, known)?.covers(known))
+}
+
+/// The same for the document the event changes, with the events that apply together with it.
+fn observed_here(state: Option<&AdminDocumentState>, plan: &ValidateAdminPlan) -> bool {
+    let missing = (plan.event.observed.origins.iter())
+        .filter(|(origin, number)| plan.ahead.sequence_for(origin) < **number)
+        .map(|(origin, number)| (*origin, *number));
+    let missing = AdminDocumentClock {
+        origins: missing.collect(),
+    };
+    covered(state, &missing)
+}
+
+fn covered(state: Option<&AdminDocumentState>, clock: &AdminDocumentClock) -> bool {
+    match state {
+        Some(state) => state.clock.covers(clock),
+        None => clock.origins.is_empty(),
+    }
 }
 
 /// Whether the event already counts here. A pass that lost its last commit reads its events again,

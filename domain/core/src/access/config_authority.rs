@@ -19,7 +19,12 @@ use crate::structs::placement::record::{
 #[derive(Debug, PartialEq, Eq)]
 pub enum AdminEventValidation {
     Accepted,
+    /// The event does not stand as one of its origin, so it says nothing about that node.
+    Invalid(String),
+    /// The origin made the event, but it counts on no node.
     Rejected(String),
+    /// The event names events that this node has not taken in yet.
+    Waiting,
     Deferred {
         dependency: Option<DocumentSyncDependency>,
         reason: String,
@@ -206,7 +211,8 @@ pub fn validate_config_authority(
         };
     }
 
-    let bootstrap = previous_state.is_none()
+    // A state without any counted event only holds the clock of refused ones.
+    let bootstrap = previous_state.is_none_or(|state| state.applied_event_ids.is_empty())
         && matches!(
             &event.op,
             AdminDocumentOperation::ConfigNodeEnsured {

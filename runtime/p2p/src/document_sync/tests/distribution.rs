@@ -162,7 +162,10 @@ async fn parked(storage: &StorageHandle) -> Option<u64> {
 }
 
 fn rejected(outcome: AdminEventValidation) -> bool {
-    matches!(outcome, AdminEventValidation::Rejected(_))
+    matches!(
+        outcome,
+        AdminEventValidation::Rejected(_) | AdminEventValidation::Invalid(_)
+    )
 }
 
 #[tokio::test]

@@ -1267,7 +1267,7 @@ fn check_refuses_topic() {
     let mut plan = check_plan(single_event(1));
     plan.topic_id = irokle::TopicId::from_bytes([9; 32]);
     let (validation, _) = run(plan, &nothing()).output();
-    assert!(matches!(validation, AdminEventValidation::Rejected(_)));
+    assert!(matches!(validation, AdminEventValidation::Invalid(_)));
 }
 
 #[test]
@@ -1277,7 +1277,7 @@ fn check_refuses_signature() {
     let (validation, _) = run(plan, &nothing()).output();
     assert_eq!(
         validation,
-        AdminEventValidation::Rejected("admin event is not signed by its origin node".to_string())
+        AdminEventValidation::Invalid("admin event is not signed by its origin node".to_string())
     );
 }
 

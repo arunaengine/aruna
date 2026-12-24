@@ -1314,7 +1314,7 @@ async fn rejects_forged_relay() {
         )
         .await
         .expect("validation runs"),
-        AdminEventValidation::Rejected(reason)
+        AdminEventValidation::Invalid(reason)
             if reason == "admin event is not signed by its origin node"
     ));
 }
@@ -1342,7 +1342,7 @@ async fn rejects_reshard_relay() {
         )
         .await
         .expect("validation runs"),
-        AdminEventValidation::Rejected(reason)
+        AdminEventValidation::Invalid(reason)
             if reason == "admin event is not signed by its origin node"
     ));
 }

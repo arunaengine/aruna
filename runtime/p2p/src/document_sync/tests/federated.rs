@@ -300,7 +300,10 @@ async fn keeps_foreigners_out() {
     let (realm_id, foreign) = (realm.realm_id, realm.foreign.user_id);
     let rejected = |outcome: AdminEventValidation| {
         assert!(
-            matches!(outcome, AdminEventValidation::Rejected(_)),
+            matches!(
+                outcome,
+                AdminEventValidation::Rejected(_) | AdminEventValidation::Invalid(_)
+            ),
             "{outcome:?}"
         );
     };
@@ -412,7 +415,10 @@ async fn linked_logins_replicate() {
     let (first, other) = (realm.owner.user_id, second.user_id);
     let rejected = |outcome: AdminEventValidation| {
         assert!(
-            matches!(outcome, AdminEventValidation::Rejected(_)),
+            matches!(
+                outcome,
+                AdminEventValidation::Rejected(_) | AdminEventValidation::Invalid(_)
+            ),
             "{outcome:?}"
         );
     };

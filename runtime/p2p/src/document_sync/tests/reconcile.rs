@@ -352,7 +352,7 @@ async fn publisher_impersonation_rejected() {
                 )
                 .await
                 .expect("storage succeeds"),
-                AdminEventValidation::Rejected(_)
+                AdminEventValidation::Invalid(_)
             ),
             "impersonation of the origin must be rejected for {target:?}"
         );

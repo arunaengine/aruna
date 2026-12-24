@@ -135,6 +135,7 @@ pub(super) fn check_plan(event: AdminDocumentEvent) -> ValidateAdminPlan {
         realm_id: realm(),
         placement: PlacementRef::NIL,
         signature: signature(),
+        ahead: Default::default(),
         cache: None,
     }
 }

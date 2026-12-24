@@ -12,6 +12,7 @@ use super::admin::AdminOperationPlan;
 use super::fixtures::realm;
 use super::plan_tests::{Stored, run};
 use super::validate::{CheckedPlan, ValidateAdminPlan};
+use super::waiting::RefusedPlan;
 use crate::admin_documents::{
     AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
     AdminRoleDefinition,
@@ -317,13 +318,26 @@ impl World {
             realm_id: realm(),
             placement,
             signature,
+            ahead: Default::default(),
             cache: None,
         };
         let target = self.target.clone();
+        let refusal = RefusedPlan {
+            events: vec![event.clone()],
+            evidence: Vec::new(),
+        };
         let plan = AdminOperationPlan { target, event };
         let checks = vec![check];
-        let ran = run(CheckedPlan { checks, plan }, &self.nodes[node].0);
+        let checked = CheckedPlan {
+            checks,
+            waited: Vec::new(),
+            plan,
+        };
+        let mut ran = run(checked, &self.nodes[node].0);
         let accepted = ran.output.unwrap().is_ok();
+        if !accepted {
+            ran.writes = run(refusal, &self.nodes[node].0).writes;
+        }
         if !lost {
             let (rows, seen) = &mut self.nodes[node];
             for row in ran.deletes {

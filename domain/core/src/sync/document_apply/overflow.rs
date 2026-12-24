@@ -286,6 +286,7 @@ impl ReplayOverflowOperation {
             realm_id,
             placement: item.placement,
             signature: item.signature,
+            ahead: Default::default(),
             cache: sweep.snapshot.clone(),
         };
         sweep.current = Some(item);

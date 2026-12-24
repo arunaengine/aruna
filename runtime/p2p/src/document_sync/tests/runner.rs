@@ -427,6 +427,7 @@ pub(crate) async fn validate_admin_event(
         realm_id,
         placement: *placement,
         signature: *signature,
+        ahead: Default::default(),
         cache: cache.snapshot.clone(),
     };
     let (validation, snapshot) = run_plan(storage, plan).await?;
