@@ -16,6 +16,7 @@ use aruna_core::document_apply::batch::ApplyBatchOperation;
 use aruna_core::document_apply::validate::ConfigSnapshot;
 use aruna_core::errors::AuthorizationError;
 use aruna_core::federation::{AcceptedRealms, RegistrationMode};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::realm_vault::RealmVaultKey;
@@ -51,13 +52,17 @@ use crate::realm::assign_role::{AssignRolesInput, AssignRolesOperation};
 use crate::realm::mutate_placement::{
     MutatePlacementConfig, MutatePlacementOperation, RealmPlacementMutation,
 };
+use crate::realm::node_name::{NameScope, NodeChange, NodeNameConfig, NodeNameOperation};
 use crate::realm::set_admin::{SetAdminConfig, SetAdminOperation};
+use crate::realm::set_compute::{SetComputeConfig, SetComputeOperation};
 use crate::realm::set_email::{SetEmailConfig, SetEmailOperation};
 use crate::realm::set_federation::{SetFederationConfig, SetFederationOperation};
 use crate::realm::set_policies::{SetPoliciesConfig, SetPoliciesOperation};
+use crate::realm::set_portal::{SetPortalConfig, SetPortalOperation};
 use crate::realm::set_provider::{ProviderChange, SetProviderConfig, SetProviderOperation};
 use crate::realm::set_quota::{SetQuotaConfig, SetQuotaOperation};
 use crate::sync::outbox::record::new_identified_record;
+use crate::users::merge::handoff::{HandoffConfig, HandoffOperation};
 
 /// Runs `operation` as if its first call, the check, had been answered before the right was lost.
 #[derive(Debug, PartialEq)]
@@ -446,7 +451,7 @@ async fn late_change_refused() {
 // The same for the settings of the realm: none of them changes once the author lost the right.
 #[tokio::test]
 async fn late_setting_refused() {
-    let (base, first, ..) = two_admins().await;
+    let (base, first, second, ..) = two_admins().await;
     let actor = Actor {
         user_id: UserId::local(Ulid::generate(), first.realm_id),
         ..first.clone()
@@ -515,6 +520,24 @@ async fn late_setting_refused() {
         quota: Default::default(),
         replicas: Default::default(),
     });
+    let portal = SetPortalOperation::new(SetPortalConfig {
+        actor: actor.clone(),
+        auth_context: auth_context.clone(),
+        features: Some(Default::default()),
+        policy: None,
+        expected_revision: None,
+    });
+    let compute = SetComputeOperation::new(SetComputeConfig {
+        actor: actor.clone(),
+        auth_context: auth_context.clone(),
+        compute: Default::default(),
+    });
+    let name = node_name(&actor, first.node_id, NameScope::RealmAdmin);
+    let coordinator = HandoffOperation::new(HandoffConfig {
+        actor,
+        auth_context,
+        node_id: second.node_id,
+    });
     let late = [
         ("provider", late_change(&base, provider).await),
         ("email", late_change(&base, email).await),
@@ -522,6 +545,10 @@ async fn late_setting_refused() {
         ("placement", late_change(&base, placement).await),
         ("placement rule", late_change(&base, rule).await),
         ("quota", late_change(&base, quota).await),
+        ("portal", late_change(&base, portal).await),
+        ("compute", late_change(&base, compute).await),
+        ("name", late_change(&base, name).await),
+        ("coordinator", late_change(&base, coordinator).await),
     ];
     let late = late.into_iter().filter(|(_, outcome)| outcome.is_some());
     assert_eq!(
@@ -529,4 +556,35 @@ async fn late_setting_refused() {
         Vec::new(),
         "written without a right"
     );
+}
+
+fn node_name(actor: &Actor, node_id: NodeId, scope: NameScope) -> NodeNameOperation {
+    NodeNameOperation::new(NodeNameConfig {
+        actor: actor.clone(),
+        auth_context: AuthContext::from(actor),
+        node_id,
+        change: NodeChange {
+            display_name: Some(Some("another".to_string())),
+            ..NodeChange::default()
+        },
+        scope,
+    })
+}
+
+// An owner names its own device without any right to the settings, also when the name is stored.
+#[tokio::test]
+async fn own_device_named() {
+    let (base, first, ..) = two_admins().await;
+    let owner = UserId::local(Ulid::generate(), first.realm_id);
+    let device = secret(3).public();
+    set_nodes(&base, &first, |config| {
+        config.ensure_node(device, RealmNodeKind::User { owner });
+    })
+    .await;
+    let actor = Actor {
+        user_id: owner,
+        ..first
+    };
+    let shown = drive(node_name(&actor, device, NameScope::Owner), &base).await;
+    assert_eq!(shown.unwrap().name.as_deref(), Some("another"));
 }

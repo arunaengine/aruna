@@ -20,6 +20,7 @@ use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::types::Value;
 
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::checked_write::CheckedWrite;
 use crate::realm::ensure_config::overlay_reducer_state;
 use crate::sync::outbox::record::schedule_drain_effect;
 use aruna_core::placement::target_placement_ref;
@@ -47,6 +48,14 @@ impl HandoffOperation {
             authorized: false,
         }
     }
+
+    fn check(&self) -> CheckPermissionsConfig {
+        CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: format!("/{}/admin/config", self.config.actor.realm_id),
+            required_permission: Permission::WRITE,
+        }
+    }
 }
 
 impl Operation for HandoffOperation {
@@ -54,25 +63,24 @@ impl Operation for HandoffOperation {
     type Error = MergeError;
 
     fn first(&mut self) -> Result<Next<()>, MergeError> {
-        let path = format!("/{}/admin/config", self.config.actor.realm_id);
         Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: self.config.auth_context.clone(),
-                path,
-                required_permission: Permission::WRITE,
-            },
+            self.check(),
         ))))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, MergeError> {
         if self.authorized {
-            return result.child::<(), MergeError>()?.map(Next::Done);
+            return result
+                .child::<Option<()>, MergeError>()??
+                .map(Next::Done)
+                .ok_or(MergeError::Unauthorized);
         }
         if !result.child::<bool, AuthorizationError>()?? {
             return Err(MergeError::Unauthorized);
         }
         self.authorized = true;
         let write = HandoffWrite::new(self.config.clone());
+        let write = CheckedWrite::new(Some(self.check()), write);
         Ok(Next::Call(IoCall::child(write)))
     }
 }
