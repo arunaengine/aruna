@@ -31,6 +31,7 @@ pub fn snakemake_start() -> RunStartPayload {
         prior_log_pages: Vec::new(),
         step_settings: BTreeMap::new(),
         output_prefix: Some("aruna://delivered".into()),
+        gathers_files: true,
     }
 }
 
@@ -207,6 +208,26 @@ async fn applies_step_settings() {
 }
 
 // A tool that ends with another code its task accepts keeps that code, which its outputs may read.
+// A file that lies on another node keeps its placement policies only when the node copies it, so
+// it goes by its address, unless the node is too old for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stages_away_files() {
+    for gathers_files in [true, false] {
+        let mut start = snakemake_start();
+        start.gathers_files = gathers_files;
+        let mut node = MockNode::new(TaskMode::Succeed);
+        node.away = true;
+        let node = finished_run("run-away", start, node).await;
+        let collect = (node.tasks.iter())
+            .find(|task| task.step_id == "collect")
+            .expect("collect");
+        let known = (collect.staged_files.iter())
+            .filter_map(|file| file.address.as_deref())
+            .filter(|address| address.contains("node=peer"));
+        assert_eq!(known.count(), if gathers_files { 2 } else { 0 });
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keeps_accepted_code() {
     let tool = r#"cwlVersion: v1.2

@@ -103,6 +103,7 @@ async fn prepare_and_run(
         workspace.scratch(),
         steps,
         placeholders.clone(),
+        payload.gathers_files,
     );
     let fetched = backend.fetched_files();
     let mut settings = workspace.settings(payload.language, &SecretValues::default())?;

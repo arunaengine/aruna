@@ -25,9 +25,6 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// The largest number of file bytes that one data frame carries, so that chunks stay far below
 /// `MAX_FRAME_BYTES` after base64 encoding.
 pub const DATA_CHUNK_BYTES: usize = 256 * 1024;
-/// The most bytes the host holds for one upload until its last chunk; a task gets a larger file by
-/// its address.
-pub const MAX_UPLOAD_BYTES: usize = 256 << 20;
 
 /// Why a request across the channel failed, in a form both sides can act on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

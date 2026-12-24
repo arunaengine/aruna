@@ -164,6 +164,8 @@ pub struct MockNode {
     pub mode: TaskMode,
     /// The code other than 0 that every tool ends with and its task accepts.
     pub accepted_code: Option<i32>,
+    /// Every output of a task lies on another node.
+    pub away: bool,
     pub files: HashMap<String, Vec<u8>>,
     uploads: HashMap<String, (String, Vec<u8>)>,
     pub log: Vec<RunLogEntry>,
@@ -186,6 +188,7 @@ impl MockNode {
         MockNode {
             mode,
             accepted_code: None,
+            away: false,
             files: HashMap::new(),
             uploads: HashMap::new(),
             log: Vec::new(),
@@ -415,7 +418,8 @@ impl MockNode {
             if expected.pattern == "cwl.output.json" {
                 continue;
             }
-            let address = format!("aruna://object/{}-{index}", task.name);
+            let query = if self.away { "?node=peer" } else { "" };
+            let address = format!("aruna://object/{}-{index}{query}", task.name);
             let content = format!("output {} of {}\n", expected.pattern, task.step_id);
             self.files
                 .insert(address.clone(), content.clone().into_bytes());

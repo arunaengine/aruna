@@ -469,6 +469,7 @@ fn host_messages_travel() {
             prior_log_pages: pages(),
             step_settings: BTreeMap::from([("upper".into(), settings())]),
             output_prefix: Some("aruna://results/run".into()),
+            gathers_files: true,
         }),
         HostToCoordinator::Cancel {
             reason: "the owner cancelled".into(),
