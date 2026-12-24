@@ -1501,6 +1501,42 @@ async fn replay_passes_skewed() {
     assert!(pending_marker_exists(&storage, marker.to_vec()).await);
 }
 
+// Events stamped too far ahead fill a page of the queue. The documents behind them are projected
+// all the same, and the drain comes back later for the markers that stay.
+#[test]
+fn drain_passes_skewed() {
+    let mut drain = DrainProjectionOperation::new(None);
+    drain.first().unwrap();
+    let marker = |number: u64| {
+        let id = Ulid::from_parts(number, 1);
+        (pending_projection_key(id, id), Value::from(Vec::new()))
+    };
+    let count = PROJECTION_PAGE_SIZE as u64;
+    let rows: Vec<_> = (1..=count).map(marker).collect();
+    let after = rows.last().unwrap().0.clone();
+    let next = Some(after.clone());
+    drain.next(IoResult::Page { rows, next }).unwrap();
+    let owned = || child(Ok::<_, IoError>(Owned::new()));
+    drain.next(owned()).unwrap();
+    let deferred = PROJECTION_PAGE_SIZE;
+    let skewed = || MetadataProjectionError::ClockSkewDeferred { deferred };
+    let turn = drain.next(child::<LoggedProjection, _>(Err(skewed())));
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Page { after: Some(key), .. })) if key == after
+    ));
+
+    let rows = vec![marker(count + 1)];
+    drain.next(IoResult::Page { rows, next: None }).unwrap();
+    drain.next(owned()).unwrap();
+    let logged = LoggedProjection {
+        projected: 1,
+        existing: 1,
+    };
+    let ended = drain.next(child(Ok::<_, MetadataProjectionError>(logged)));
+    assert_eq!(ended, Err(skewed()));
+}
+
 // The next page is not lost with it.
 #[test]
 fn skewed_page_ends() {

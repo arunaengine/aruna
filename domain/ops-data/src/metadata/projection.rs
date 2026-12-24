@@ -1190,6 +1190,8 @@ pub struct DrainProjectionOperation {
     after: Option<Key>,
     /// Markers left for the applied drain; they count as examined.
     deferred: usize,
+    /// Events that wait since they are stamped too far ahead.
+    skewed: usize,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1254,7 +1256,21 @@ impl Operation for DrainProjectionOperation {
                 self.project(targets)
             }
             DrainStage::Project => {
-                let logged = result.child::<LoggedProjection, MetadataProjectionError>()??;
+                let logged = match result.child::<LoggedProjection, MetadataProjectionError>()? {
+                    // These events wait for their time, but not the documents behind them.
+                    Err(MetadataProjectionError::ClockSkewDeferred { deferred })
+                        if self.has_more =>
+                    {
+                        self.skewed = self.skewed.saturating_add(deferred);
+                        return self.page();
+                    }
+                    logged => logged?,
+                };
+                // The error brings the drain back later for the markers that stay.
+                if self.skewed > 0 && !self.has_more {
+                    let deferred = self.skewed;
+                    return Err(MetadataProjectionError::ClockSkewDeferred { deferred });
+                }
                 Ok(Next::Done(PendingProjectionResult {
                     markers_examined: logged.existing.saturating_add(self.deferred),
                     projected: logged.projected,
@@ -1273,6 +1289,7 @@ impl DrainProjectionOperation {
             has_more: false,
             after: None,
             deferred: 0,
+            skewed: 0,
         }
     }
 
