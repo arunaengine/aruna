@@ -13,7 +13,7 @@ impl AdminDocumentState {
     ) -> Result<AdminApplyStatus, AdminDocumentError> {
         match &event.op {
             AdminDocumentOperation::RealmRoleAdded { role_id } => {
-                self.apply_realm_role(event, role_id, role_id.to_string());
+                self.apply_realm_role(event, role_id, self.added_role(event, *role_id));
             }
             AdminDocumentOperation::RealmRoleCreated { role } => {
                 self.apply_realm_role(event, &role.role_id, role_definition_value(role));

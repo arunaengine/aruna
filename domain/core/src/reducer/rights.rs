@@ -103,6 +103,13 @@ impl AdminDocumentState {
         }
     }
 
+    /// The value of a role that `event` only adds: its id, or for the first administrator role the
+    /// definition every group or realm begins with, so that no event can contradict that role.
+    pub(super) fn added_role(&self, event: &AdminDocumentEvent, role_id: RoleId) -> String {
+        (self.initial_definition(role_id, event.actor.realm_id))
+            .map_or_else(|| role_id.to_string(), |role| role_definition_value(&role))
+    }
+
     /// Who stays in an administrator role that lost all its users: of the removals no other one
     /// had seen, the user of the one with the greatest event id. Every node answers the same.
     pub(super) fn last_administrator(&self, role_id: RoleId, known: Known) -> Option<UserId> {

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::admin_documents::AdminRoleDefinition;
+use crate::structs::identity::group::GroupAuthorizationDocument;
 
 #[test]
 fn group_role_materialize() {
@@ -323,4 +325,67 @@ fn concurrent_realm_closed() {
             .any(|value| value.value.as_deref() == Some(expected_user_id.as_str()))
     );
     assert!(conflict.values.iter().any(|value| value.value.is_none()));
+}
+
+/// The administrator role a new group begins with.
+fn first_role() -> AdminRoleDefinition {
+    let document = GroupAuthorizationDocument::default_group_doc(user_id(), realm_id(), group_id());
+    let mut roles = document.roles.into_values();
+    AdminRoleDefinition::from(roles.find(|role| role.name == "admin").unwrap())
+}
+
+// No event removes the administrator role, changes it, or makes it vanish by contradicting it.
+#[test]
+fn administrator_role_stays() {
+    let role = first_role();
+    let role_id = role.role_id;
+    let mut state = group_state();
+    state.apply(&create_group_role(1, 1, role.clone())).unwrap();
+
+    state.apply(&add_group_role(2, 2, role_id)).unwrap();
+    let mut changed = role;
+    changed.permissions.clear();
+    for event in [
+        create_group_role(3, 3, changed),
+        remove_group_role(4, 4, role_id),
+    ] {
+        let refused = state.apply(&event);
+        assert_eq!(refused, Err(AdminDocumentError::AdministratorRole));
+    }
+    assert!(state.conflicts.is_empty());
+    assert_eq!(state.materialized_group_roles(), BTreeSet::from([role_id]));
+}
+
+// Two administrators remove each other after both removed a third one. The clock of the node that
+// made the first removal was ahead, so its event has the greatest id; its user stays removed.
+#[test]
+fn known_removal_loses() {
+    let role = first_role();
+    let role_id = role.role_id;
+    let users = [4, 5, 6].map(user_id_seed);
+    let mut state = group_state();
+    state.apply(&create_group_role(1, 1, role)).unwrap();
+    for (seed, user_id) in (2..).zip(users) {
+        let grant = assign_group_user(seed, seed, role_id, user_id);
+        state.apply(&grant).unwrap();
+    }
+    let remove = |state: &AdminDocumentState, seed, origin, user_id| {
+        let op = AdminDocumentOperation::GroupAssignmentRemoved { role_id, user_id };
+        let observed = state.clock.clone();
+        let seq = observed.sequence_for(&node(origin)) + 1;
+        group_event(seed, node(origin), seq, observed, op)
+    };
+    let first = remove(&state, 90, 1, users[0]);
+    state.apply(&first).unwrap();
+    let removals = [
+        remove(&state, 20, 2, users[1]),
+        remove(&state, 21, 3, users[2]),
+    ];
+    for removal in &removals {
+        state.apply(removal).unwrap();
+    }
+    assert_eq!(
+        state.materialized_group_assignments(),
+        BTreeMap::from([(role_id, BTreeSet::from([users[2]]))])
+    );
 }
