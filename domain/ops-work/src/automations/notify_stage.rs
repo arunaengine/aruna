@@ -10,7 +10,7 @@ use aruna_core::automation::scope::Audience;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, AUTOMATION_INTENTS_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE,
+    AUTH_KEYSPACE, AUTOMATION_INTENTS_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::plugin_runs::CallIntent;
@@ -20,6 +20,8 @@ use aruna_core::structs::execution::notification::{
 };
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::identity::user::User;
+use aruna_core::user::id::UserId;
 use byteview::ByteView;
 use ulid::Ulid;
 
@@ -33,6 +35,7 @@ use crate::plugins::rows::StoreError;
 enum NotifyStep {
     Begin,
     AuthDoc,
+    Users(BTreeSet<UserId>),
     Write(u32),
 }
 
@@ -140,7 +143,11 @@ impl Operation for NotifyStageOp {
                     let doc = GroupAuthorizationDocument::from_bytes(&bytes)?;
                     for role in doc.roles.values() {
                         for &user in &role.assigned_users {
-                            if user.is_nil() || self.auto.account == Some(user) {
+                            // Automations and applets act as an account that has their role's id.
+                            if user.is_nil()
+                                || self.auto.account == Some(user)
+                                || doc.roles.contains_key(&user.user_ulid)
+                            {
                                 continue;
                             }
                             let keep = match self.audience {
@@ -151,6 +158,21 @@ impl Operation for NotifyStageOp {
                                 recipients.insert(user);
                             }
                         }
+                    }
+                }
+                let keys = (recipients.iter())
+                    .map(|user| (USER_KEYSPACE, ByteView::from(user.to_bytes())))
+                    .collect();
+                self.step = NotifyStep::Users(recipients);
+                Ok(Next::Call(IoCall::Read(keys)))
+            }
+            NotifyStep::Users(mut recipients) => {
+                // Only a readable row marks a plugin's account; anyone else gets the notice.
+                for row in result.values().unwrap_or_default().into_iter().flatten() {
+                    if let Ok(user) = User::from_bytes(&row)
+                        && user.install().is_some()
+                    {
+                        recipients.remove(&user.user_id);
                     }
                 }
                 let count = recipients.len() as u32;
