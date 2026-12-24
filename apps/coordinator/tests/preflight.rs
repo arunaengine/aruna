@@ -406,6 +406,8 @@ async fn lowers_composed_workflows() {
     let site = lowering.step_settings["second"].placement.site.as_deref();
     assert_eq!(site, Some("giessen"));
     assert_eq!(lowering.graph.nodes.len(), 4);
+    let lines: Vec<_> = lowering.graph.nodes.iter().map(|node| node.line).collect();
+    assert_eq!(lines, [None, Some(12), Some(22), None]);
     assert!(lowering.check_json.is_some());
 
     let broken = COMPOSED
