@@ -491,6 +491,7 @@ async fn capture_outputs(
     under_lease(&driver, (record.job_id, token), cancel.clone(), capture)
         .await
         .expect("the run keeps its lease")
+        .map(|captured| captured.outputs)
 }
 
 async fn read_input(input: TaskInput) -> Vec<u8> {

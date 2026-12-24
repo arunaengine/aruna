@@ -118,11 +118,7 @@ pub(super) fn family_record(report: &FamilyReport) -> JobRecord {
                 .as_ref()
                 .and_then(|result| result.exit_code),
             workspace_bucket: report.job.workspace_bucket.clone(),
-            outputs: if report.job.state == JobState::Succeeded {
-                report.outputs.clone()
-            } else {
-                Vec::new()
-            },
+            outputs: report.outputs.clone(),
             stdout: result_tail(report, |result| result.stdout.as_ref()),
             stderr: result_tail(report, |result| result.stderr.as_ref()),
             output_digest: report
