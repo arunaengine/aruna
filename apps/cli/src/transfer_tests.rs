@@ -479,6 +479,37 @@ async fn replacement_keeps_rights() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn access_list_narrows() {
+    // Only one named person may read this file: its group bits limit the list, and the group
+    // itself has no rights. The list is not carried over, so nobody else may read the new file.
+    use rustix::fs::{XattrFlags, setxattr};
+    use std::os::unix::fs::MetadataExt;
+    let folder = tempfile::tempdir().unwrap();
+    let dest = folder.path().join("data");
+    let named = std::fs::File::create(&dest)
+        .unwrap()
+        .metadata()
+        .unwrap()
+        .uid();
+    let mut list = 2u32.to_le_bytes().to_vec();
+    for (tag, rights, id) in [
+        (0x01u16, 6u16, u32::MAX),
+        (0x02, 4, named),
+        (0x04, 0, u32::MAX),
+        (0x10, 4, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        list.extend([tag.to_le_bytes(), rights.to_le_bytes()].concat());
+        list.extend(id.to_le_bytes());
+    }
+    setxattr(&dest, "system.posix_acl_access", &list, XattrFlags::empty()).unwrap();
+    assert_eq!(file_rights(&dest), 0o640);
+    let fetched = fetched_rights(&dest).await;
+    assert_eq!(fetched, 0o600, "{fetched:o}");
+}
+
 #[cfg(unix)]
 #[test]
 fn new_group_narrows() {
