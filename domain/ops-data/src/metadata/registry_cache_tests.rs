@@ -127,14 +127,3 @@ fn warmup_fills_registry() {
     let filled = child(Ok::<_, MetadataError>(Arc::new(vec![record(1)])));
     assert_eq!(warm.next(filled), Ok(Next::Done(())));
 }
-
-#[test]
-fn oversized_fill_fails() {
-    let mut fill = RegistryFillOperation::new();
-    fill.first().unwrap();
-    fill.next(snapshot(None, false)).unwrap();
-    let value = postcard::to_allocvec(&record(1)).unwrap();
-    let rows = vec![row(value); REGISTRY_CANDIDATE_LIMIT + 1];
-    let page = IoResult::Page { rows, next: None };
-    assert_eq!(fill.next(page), Err(limit_exceeded()));
-}

@@ -9,6 +9,7 @@ use aruna_core::structs::synced_folder::{
     ActionKind, ActionOutcome, ActionScope, EntrySide, EntryState, FolderMode, FolderState,
     ReplaceReason, SyncActionRecord, SyncBase, SyncedFolder,
 };
+use aruna_ops_data::device::sync::actions::pending_version;
 use aruna_ops_data::device::sync::folders::FolderCounters;
 use aruna_ops_data::device::sync::repository::{SyncUpload, UploadState};
 
@@ -300,11 +301,15 @@ pub fn entry_view(path: String, base: SyncBase) -> FolderEntryView {
         EntryState::Error { reason } => (None, None, Some(reason.clone())),
         _ => (None, None, None),
     };
+    // A confirmed upload leaves the device's own version as the remote side. The owner still
+    // decides about the version the entry waits on, so no other one is shown.
+    let decides = pending_version(&base.entry);
+    let shown = |side: &&EntrySide| decides.is_none() || side.version_id == decides;
     FolderEntryView {
         path,
         state: state_name(&base.entry),
         local: base.local.as_ref().map(side_view),
-        remote: base.remote.as_ref().map(side_view),
+        remote: base.remote.as_ref().filter(shown).map(side_view),
         reason,
         conflicted_copy,
         message,
