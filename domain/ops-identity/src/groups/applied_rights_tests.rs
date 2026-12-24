@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use aruna_core::admin_documents::{
-    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, KnownClocks,
 };
 use aruna_core::auth::bearer_token_hash;
 use aruna_core::document::{
@@ -15,8 +15,10 @@ use aruna_core::document::{
 };
 use aruna_core::document_apply::batch::{ApplyBatchOperation, BatchOutcome};
 use aruna_core::id::NodeId;
+use aruna_core::id_mint::NewEvent;
 use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
 use aruna_core::node::state::author_series_row;
+use aruna_core::placement::target_placement_ref;
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::{reducer_state_entry, reducer_state_key};
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission, Role};
@@ -521,6 +523,41 @@ async fn restored_node_counts() {
     assert_eq!(state_of(&restored, &target).await, state);
     let members = group_admins(&peer, group_id).await;
     assert_eq!(group_admins(&restored, group_id).await, members);
+}
+
+// A management node may name a new account without a person behind it, also after a restore, where
+// its first number is a large one.
+#[tokio::test]
+async fn nameless_change_counts() {
+    let (base, first, ..) = two_nodes().await;
+    let realm_id = first.realm_id;
+    let nobody = Actor {
+        user_id: UserId::nil(realm_id),
+        ..first.clone()
+    };
+    let config = AdminDocumentTarget::RealmConfig { realm_id };
+    let rights = AdminDocumentTarget::Realm { realm_id };
+    let known = KnownClocks {
+        nodes: state_of(&base, &config).await.node_clock(),
+        rights: state_of(&base, &rights).await.clock,
+        group: None,
+    };
+    let config = drive(GetConfigOperation::new(realm_id), &base).await;
+    for series in [0, 7] {
+        let user_id = UserId::local(Ulid::generate(), realm_id);
+        let mut state = AdminDocumentState::new(AdminDocumentTarget::User { user_id });
+        let name = "somebody".to_string();
+        let id = Ulid::generate();
+        let op = AdminDocumentOperation::UserNameSet { name };
+        let event = state.apply_operation(&nobody, op, NewEvent { id, series });
+        let target = DocumentTarget::User { user_id };
+        let placement = target_placement_ref(config.as_ref().unwrap(), &target, Default::default());
+        let event = DocumentOutboxEvent::known_admin(event.unwrap(), &known);
+        let node_id = first.node_id;
+        let record = new_identified_record(id, node_id, target, Vec::new(), event, placement, true);
+        let applied = receive(&base, batch(realm_id, &[record], 1)).await;
+        assert!(applied.rejections.is_empty(), "series {series}");
+    }
 }
 
 // A revocation that expired before it was sent has a number like every change, and what comes after

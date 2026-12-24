@@ -272,7 +272,7 @@ pub fn validate_user_authority(
     let bootstrap = !alias
         && event.actor.user_id.is_nil_in(realm_id)
         && management
-        && event.origin_seq <= 2
+        && event.number() <= 2
         && event.observed.origins.keys().all(alone);
     if bootstrap {
         return Ok(AdminEventValidation::Accepted);
