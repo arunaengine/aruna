@@ -34,6 +34,8 @@ mod events;
 pub mod export;
 mod forms;
 mod graphs;
+#[cfg(test)]
+mod holder_tests;
 mod join;
 mod kinds;
 mod postings;

@@ -749,7 +749,7 @@ fn fitting(fits: bool) -> Result<(), String> {
 }
 
 /// The shard in the first bytes of a key of the shard manifest.
-fn listed_placement(key: &[u8]) -> Option<PlacementRef> {
+pub(super) fn listed_placement(key: &[u8]) -> Option<PlacementRef> {
     let strategy_id = Ulid::from_bytes(*key.first_chunk()?);
     let shard = u32::from_be_bytes(*key.get(24..)?.first_chunk()?);
     Some(PlacementRef { strategy_id, shard })

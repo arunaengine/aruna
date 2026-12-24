@@ -13,6 +13,11 @@ pub(in crate::migrate) fn exported(number: u8) -> (OldFolder, PathBuf) {
     let folder = OldFolder::new(named_kind(), number);
     let output = folder.run(false).unwrap();
     assert!(output.problems.is_empty(), "{:?}", output.problems);
+    states_of(folder)
+}
+
+/// The file of an old node that was migrated already.
+pub(in crate::migrate) fn states_of(folder: OldFolder) -> (OldFolder, PathBuf) {
     let file = folder.to.with_file_name("states");
     let request = ExportRequest {
         database_path: folder.to.clone(),
