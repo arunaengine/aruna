@@ -474,3 +474,53 @@ async fn partial_reads_fail() {
         "{answer:?}"
     );
 }
+
+const SPECIAL_KEY: &str = "runs/Übersicht [50%~#1].parquet";
+
+#[tokio::test]
+async fn reads_special_keys() {
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let rows = [batch(vec![1, 2])];
+    let file = encode_all(&rows[0].schema(), &rows, ResultFormat::Parquet).unwrap();
+    let store = worker.store("data").unwrap();
+    let path = Path::parse(SPECIAL_KEY).unwrap();
+    store.put(&path, file.into()).await.unwrap();
+    let task = QueryTask::Inspect {
+        file: input(SPECIAL_KEY, FileFormat::Parquet, FileCompression::None),
+        offset: 1,
+        rows: 1,
+    };
+
+    let answer = run(&worker, &task).await;
+
+    let Ok(QueryOutput::Inspected(report)) = answer else {
+        panic!("expected a report, got {answer:?}")
+    };
+    assert_eq!(report.row_count, Some(2));
+    assert_eq!(report.rows, [serde_json::json!({"id": 2, "name": "row 2"})]);
+}
+
+#[tokio::test]
+async fn stores_special_keys() {
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let target = ResultTarget {
+        bucket: "data".to_string(),
+        key: SPECIAL_KEY.to_string(),
+        format: ResultFormat::Parquet,
+    };
+    let task = sql("SELECT * FROM ids", vec![ids_table()], 10, Some(target));
+
+    let answer = run(&worker, &task).await;
+
+    assert!(
+        matches!(answer, Ok(QueryOutput::Stored { .. })),
+        "{answer:?}"
+    );
+    let store = worker.store("data").unwrap();
+    let stored = store.head(&Path::parse(SPECIAL_KEY).unwrap()).await;
+    assert!(stored.is_ok(), "{stored:?}");
+}

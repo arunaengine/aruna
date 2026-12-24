@@ -196,9 +196,10 @@ impl<'a> Worker<'a> {
                 Some(version) => self.pin(&file.bucket, version)?,
                 None => (file.bucket.clone(), self.store(&file.bucket)?),
             };
+            // `Path::from` would encode characters such as `[`, which names another object.
+            let path = Path::parse(&file.key).map_err(failed)?;
             // A URL naming no object lists as an empty folder, so a missing input would drop
             // its rows silently; every input must be found before the query runs.
-            let path = Path::from(file.key.as_str());
             let head = store.head(&path).await.map_err(|error| {
                 QueryError::Failed(format!("`{}` could not be read: {error}", file.key))
             })?;
@@ -274,7 +275,8 @@ impl<'a> Worker<'a> {
             Some(version) => self.pin(&file.bucket, version)?.1,
             None => self.store(&file.bucket)?,
         };
-        let reader = ParquetObjectReader::new(store, Path::from(file.key.as_str()));
+        let path = Path::parse(&file.key).map_err(failed)?;
+        let reader = ParquetObjectReader::new(store, path);
         let builder = ParquetRecordBatchStreamBuilder::new(reader)
             .await
             .map_err(failed)?;
@@ -307,7 +309,8 @@ impl<'a> Worker<'a> {
         let mut stream = frame.execute_stream().await.map_err(failed)?;
         let mut encoder = StreamEncoder::new(&schema, target.format)?;
         // Small results go up in one request, large ones as a multipart upload; both are fenced.
-        let mut upload = BufWriter::new(store, Path::from(target.key.as_str()));
+        let path = Path::parse(&target.key).map_err(failed)?;
+        let mut upload = BufWriter::new(store, path);
         let (mut row_count, mut size) = (0u64, 0u64);
         let streamed: Result<(), QueryError> = async {
             while let Some(batch) = stream.next().await {
