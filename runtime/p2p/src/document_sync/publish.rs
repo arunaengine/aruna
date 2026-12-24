@@ -386,7 +386,9 @@ impl DocumentSyncService {
             | DocumentSyncPublish::Delete { target, change, .. } => {
                 Some(self.lock_place(target.sync_topic_id(self.realm_id, &change.placement)))
             }
-            DocumentSyncPublish::AdminOperation { .. } => None,
+            DocumentSyncPublish::AdminOperation { .. } | DocumentSyncPublish::AdminState { .. } => {
+                None
+            }
         };
         let locks: Option<Vec<usize>> = match count {
             1 => None,
