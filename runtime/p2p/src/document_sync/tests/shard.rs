@@ -565,7 +565,7 @@ async fn old_rows_read() {
     publish(4).await;
     assert!(!cursor_advanced(&service, topic_id).await);
     let pass = service.reconcile_document_topics([topic_id]).await.unwrap();
-    assert_eq!(pass.targets, [own.target().clone()]);
+    assert_eq!(pass.targets, vec![own.target().clone(); 4]);
     assert!(cursor_advanced(&service, topic_id).await);
     service.shutdown().await;
 }

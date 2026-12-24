@@ -226,9 +226,9 @@ mod tests {
             vec![(cursor.as_slice(), b"cursor".to_vec())],
         );
         let marks = "sync/document-sync-published";
-        let (gone, stay) = (store.purged.as_bytes(), store.kept.as_bytes());
-        let mark = || b"mark".to_vec();
-        write(&store.path, marks, vec![(gone, mark()), (stay, mark())]);
+        let topics = [&store.purged, &store.kept];
+        let rows = topics.map(|topic| (topic.as_bytes().as_slice(), b"mark".to_vec()));
+        write(&store.path, marks, rows.to_vec());
 
         let output = run(&store, &store.purged.to_string(), true).unwrap();
 
