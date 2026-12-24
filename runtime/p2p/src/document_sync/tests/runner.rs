@@ -475,12 +475,16 @@ pub(crate) async fn store_document_lifecycle(
 
 pub(crate) async fn delete_registry_record(
     storage: &dyn StoragePort,
-    group_id: Ulid,
-    document_id: Ulid,
+    delete: &MetadataLifecycleRecord,
 ) -> Result<()> {
+    let MetadataLifecycleRecord::Delete { event } = delete else {
+        panic!("expected a delete, got {delete:?}");
+    };
     let build = || DeleteRegistryPlan {
-        group_id,
-        document_id,
+        realm_id: event.tombstone.realm_id,
+        group_id: event.tombstone.group_id,
+        document_id: event.tombstone.document_id,
+        change: metadata_lifecycle_change(delete, node(9)),
     };
     retry_plan(storage, build).await
 }

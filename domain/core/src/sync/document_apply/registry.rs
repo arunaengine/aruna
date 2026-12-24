@@ -297,11 +297,14 @@ impl RowPlan for PolicyDocumentPlan {
     }
 }
 
-/// Removes the registry row of a document whose stored delete covers it.
+/// Removes the registry row of a document whose stored delete covers it. Only holders get that
+/// delete, so another node goes by the time of `change` and marks the graph as deleted itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeleteRegistryPlan {
+    pub realm_id: RealmId,
     pub group_id: Ulid,
     pub document_id: Ulid,
+    pub change: DocumentChange,
 }
 
 impl RowPlan for DeleteRegistryPlan {
@@ -309,11 +312,35 @@ impl RowPlan for DeleteRegistryPlan {
     type Error = ApplyError;
 
     fn plan(&self, rows: &mut PlanRows) -> Step<Planned<()>> {
-        let Some(delete) = delete_record(rows, self.document_id)? else {
-            return Ok(Planned::output(()));
+        if let Some(delete) = delete_record(rows, self.document_id)? {
+            let deletes = registry_cleanup(rows, self.group_id, self.document_id, &delete)?;
+            return Ok(Planned::changes((), deletes, Vec::new()));
+        }
+        let current = self.change.current;
+        let target = DocumentTarget::MetadataRegistry {
+            group_id: self.group_id,
+            document_id: self.document_id,
         };
-        let deletes = registry_cleanup(rows, self.group_id, self.document_id, &delete)?;
-        Ok(Planned::changes((), deletes, Vec::new()))
+        let deletes = match rows.read(target.storage_keyspace(), target.storage_key())? {
+            Some(value) => {
+                let record: MetadataRegistryRecord =
+                    postcard::from_bytes(&value).map_err(invalid)?;
+                if record.freshness() > (current.generation, current.event_id) {
+                    return Ok(Planned::output(()));
+                }
+                registry_delete_entries(&record)
+            }
+            None => Vec::new(),
+        };
+        let mark = GraphLifecycleRecord::deleted(
+            MetadataRegistryRecord::graph_iri_for(self.document_id),
+            self.realm_id,
+            self.group_id,
+            self.document_id,
+            current.generation,
+        );
+        let mark = graph_lifecycle_entry(&mark).map_err(invalid)?;
+        Ok(Planned::changes((), deletes, vec![mark]))
     }
 }
 
