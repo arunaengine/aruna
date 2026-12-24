@@ -38,6 +38,16 @@ const TIMEOUT_EXEMPT_ROUTES: &[&str] = &[
     "/git/{repository}/{service}",
     "/shares/visit/uploads",
     "/data/vfs/smb/tunnel",
+    // Table work runs several workers in a row, each with its own deadline of up to 300 s;
+    // a cut between two of them leaves a table created, collected or committed in part.
+    "/data/buckets/{bucket}/tables/import/preview",
+    "/data/buckets/{bucket}/tables/{namespace}/{table}/import",
+    "/data/buckets/{bucket}/tables/{namespace}/{table}/collect",
+    "/data/buckets/{bucket}/tables/{namespace}/{table}/releases",
+    "/data/buckets/{bucket}/tables/{namespace}/{table}/ingest",
+    "/data/buckets/{bucket}/tables/{namespace}/{table}/compact",
+    "/data/sql/jobs",
+    "/{prefix}/namespaces/{namespace}/tables/{table}",
 ];
 
 #[derive(Clone, Debug)]
@@ -391,6 +401,24 @@ mod tests {
         assert!(is_exempt(Some("/api/v1/metadata/rocrate/uploads")));
         assert!(!is_exempt(Some("/api/v1/metadata/rocrate/imports")));
         assert!(!is_exempt(None));
+    }
+
+    #[test]
+    fn table_work_exempt() {
+        // The workers behind these routes may run 300 s each, and an import reads its upload.
+        for route in [
+            "/api/v1/data/buckets/{bucket}/tables/import/preview",
+            "/api/v1/data/buckets/{bucket}/tables/{namespace}/{table}/import",
+            "/api/v1/data/buckets/{bucket}/tables/{namespace}/{table}/collect",
+            "/api/v1/data/buckets/{bucket}/tables/{namespace}/{table}/releases",
+            "/api/v1/data/buckets/{bucket}/tables/{namespace}/{table}/ingest",
+            "/api/v1/data/buckets/{bucket}/tables/{namespace}/{table}/compact",
+            "/api/v1/data/sql/jobs",
+            "/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}",
+        ] {
+            assert!(is_exempt(Some(route)), "{route}");
+        }
+        assert!(!is_exempt(Some("/api/v1/data/buckets/{bucket}/sql")));
     }
 
     #[tokio::test]
