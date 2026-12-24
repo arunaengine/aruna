@@ -308,14 +308,9 @@ fn complete(
         return Ok(());
     };
     // This release would read a hidden compute page as a realm without runs.
-    let hidden = config.portal_features.get("compute") == Some(&false);
-    if hidden && !config.features.contains_key(&Feature::Runs) {
+    if hides_compute(&config) && !config.features.contains_key(&Feature::Runs) {
         let mut features = config.features;
-        let on = FeatureMode::Scoped {
-            default: true,
-            groups: BTreeMap::new(),
-        };
-        features.insert(Feature::Runs, on);
+        features.insert(Feature::Runs, KEPT_RUNS);
         let actor = Actor {
             node_id: decider,
             user_id: UserId::nil(config.realm_id),
@@ -331,6 +326,16 @@ fn complete(
         );
     }
     Ok(())
+}
+
+/// The policy that keeps the runs of a realm whose portal hides the compute page.
+pub(super) const KEPT_RUNS: FeatureMode = FeatureMode::Scoped {
+    default: true,
+    groups: BTreeMap::new(),
+};
+
+pub(super) fn hides_compute(config: &RealmConfigDocument) -> bool {
+    config.portal_features.get("compute") == Some(&false)
 }
 
 fn new_event() -> NewEvent {

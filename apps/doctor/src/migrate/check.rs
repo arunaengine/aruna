@@ -5,9 +5,10 @@
 
 use super::check_form;
 use super::compare::{
-    AUTHOR, Entry, Finding, Form, GRAPH_STATES, KindSum, Line, NEWEST, NodeLine, Place,
+    AUTHOR, Entry, FLOOR, Finding, Form, GRAPH_STATE, KindSum, Line, NEWEST, NodeLine, Place, RUNS,
     SETTLE_PLACEMENT, ShardSum, Weight, short,
 };
+use super::decide::{KEPT_RUNS, hides_compute};
 use super::kinds::{Kind, kind_of};
 use super::rows::{OldNode, RowError, decode};
 use crate::bundle::{check_target_path, node_id};
@@ -35,6 +36,7 @@ use aruna_core::storage_entries::{
 };
 use aruna_core::structs::execution::notification_watch::parse_watch_key;
 use aruna_core::structs::identity::auth::Role;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
 use aruna_core::structs::identity::node_state::PersistedNodeState;
@@ -508,10 +510,15 @@ impl Check {
 
     /// Adds each part of the settings and each revoked token.
     fn add_settings(&mut self) -> Result<(), RowError> {
-        let settings = serde_json::to_value(lasting(&self.config)).map_err(RowError::unreadable)?;
-        let floor = self.config.revocation_floor;
+        let mut settings = lasting(&self.config);
         let held = self.entry("realm settings", "all", Place::Everywhere);
-        held.number("revocation floor", floor);
+        held.number(FLOOR, settings.revocation_floor);
+        // `decide` adds this one policy, so it is a fact of its own.
+        if hides_compute(&settings) && settings.features.get(&Feature::Runs) == Some(&KEPT_RUNS) {
+            settings.features.remove(&Feature::Runs);
+            held.count(RUNS, b"", b"");
+        }
+        let settings = serde_json::to_value(settings).map_err(RowError::unreadable)?;
         for (part, value) in settings.as_object().into_iter().flatten() {
             // Every node moves the floor on its own, and the tokens follow.
             if part.starts_with("revo") {
@@ -540,8 +547,9 @@ impl Check {
                 Form::New => token.expires_at,
             };
             let id = token.token_hash.get(..16).unwrap_or(&token.token_hash);
-            self.entry("revoked token", id, Place::Everywhere)
-                .text("refused until", ends.to_string());
+            let held = self.entry("revoked token", id, Place::Everywhere);
+            held.text("refused until", ends.to_string());
+            held.count("token", token.token_hash.as_bytes(), b"");
         }
         Ok(())
     }
@@ -631,7 +639,8 @@ impl Check {
                 let held = self.document(document);
                 held.count("events", &revision.1.to_bytes(), &content);
                 if let Some(state) = state {
-                    held.count(GRAPH_STATES, &revision.1.to_bytes(), &state);
+                    let name = format!("{GRAPH_STATE}{}", revision.1);
+                    held.add_row(name.into(), false, b"", &state);
                 }
                 held.newest = held.newest.max(Some(revision));
                 return Ok(());
@@ -1333,7 +1342,7 @@ impl Held {
 type ReadEvent = ((u64, Ulid), Vec<u8>, Option<Vec<u8>>);
 
 /// The content of an event is the same for both forms: the new one gives the kinds of events other
-/// numbers. Only the new one has a state for each edit from before release 3.0.0-alpha.134.
+/// numbers. Only the new one has a state for an edit from before release 3.0.0-alpha.134.
 fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<ReadEvent, RowError> {
     type Head = (Ulid, MetadataRegistryRecord, UserId, NodeId);
     let (head, rest) = postcard::take_from_bytes::<Head>(value)?;
@@ -1359,10 +1368,10 @@ fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<ReadEvent, RowErro
         return Err(RowError::unreadable("its key names another event"));
     }
     let mut content = encoded(&(head, kind))?;
-    let state = match (kind, form) {
-        ("checkpoint", Form::New) => Some(read_state(payload)?),
+    let state = match (kind, form, number) {
+        ("checkpoint", Form::New, _) | (_, Form::Old, 6) => Some(read_state(payload)?),
         // The old node has the graph itself to compare.
-        ("checkpoint", Form::Old) => None,
+        ("checkpoint", Form::Old, _) => None,
         _ => {
             content.extend_from_slice(payload);
             None

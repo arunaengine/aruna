@@ -25,8 +25,13 @@ use ulid::Ulid;
 /// The facts that tell who can announce an entry.
 pub(super) const NEWEST: &str = "newest event";
 pub(super) const AUTHOR: &str = "author";
-/// The states that stand for edits from before release 3.0.0-alpha.134, which no old node has.
-pub(super) const GRAPH_STATES: &str = "graph states";
+/// The state in a checkpoint, with the id of its event. No old node has one for an edit from before
+/// release 3.0.0-alpha.134.
+pub(super) const GRAPH_STATE: &str = "graph state of ";
+/// The policy that `decide` adds where the compute page is hidden.
+pub(super) const RUNS: &str = "runs that stay on";
+/// The time up to which a node has cleared revocations away.
+pub(super) const FLOOR: &str = "revocation floor";
 /// The kinds that the realm settles as a whole, so that no holder announces them.
 const SETTLED: [&str; 2] = ["group", "user"];
 /// All kinds that the realm decides over.
@@ -46,9 +51,10 @@ const ONLY_COUNTED: &str = "Only counted, so that a change of their content stay
                             conflicts behind rights, users and settings, notifications, summaries \
                             of objects of several parts, unfinished key renewals, storages of \
                             groups, source folders, the queue of waiting jobs, links, sizes, \
-                            checkpoint marks and text jobs of documents, and terms and logs of \
-                            graphs. Files of stored copies count by their size alone, unless \
-                            `check` ran with --hash-files";
+                            checkpoint marks and text jobs of documents, terms and logs of graphs, \
+                            and after the decision the marks of replaced saves of vaults. Files of \
+                            stored copies count by their size alone, unless `check` ran with \
+                            --hash-files";
 
 /// What the operator has to do before the migration if the nodes still move shards.
 pub(super) const SETTLE_PLACEMENT: &str = "Keep all nodes of the old release running until GET \
@@ -186,25 +192,15 @@ impl Comparison {
             is_moving: false,
             open,
         };
+        // One node before and after its migration needs no other node.
+        let is_pair = matches!(files, [old, new] if old.line.node == new.line.node);
         for form in [Form::Old, Form::New] {
             let absent = comparison.absent_nodes(form);
-            if comparison.of_form(form).len() > 1 && !absent.is_empty() {
+            if !is_pair && !comparison.of_form(form).is_empty() && !absent.is_empty() {
                 let absent: Vec<_> = absent.iter().map(|id| short(id)).collect();
                 comparison.notes.push(format!(
                     "the realm has nodes whose files {form} are not here: {}",
                     absent.join(", ")
-                ));
-            }
-        }
-        for node in &comparison.nodes {
-            let is_peer = |other: &&Node| {
-                other.line.form == node.line.form || other.line.node == node.line.node
-            };
-            // Each file is a peer of itself.
-            if comparison.nodes.iter().filter(is_peer).count() < 2 {
-                comparison.notes.push(format!(
-                    "{} was compared with nothing: no other file is of its node or from {}",
-                    node.name, node.line.form
                 ));
             }
         }
@@ -250,13 +246,7 @@ impl Comparison {
         differed: bool,
     ) {
         let node = self.nodes[new].name.clone();
-        // No old node has the states that stand for old edits.
-        let after = entries[new].clone().map(|mut entry| {
-            entry.facts.remove(GRAPH_STATES);
-            entry.own.remove(GRAPH_STATES);
-            entry
-        });
-        let found = (&entries[old], &after);
+        let found = (&entries[old], &entries[new]);
         if name.kind == CHANGED_KEYSPACE {
             let rows = |entry: &Option<Entry>| {
                 let rows = entry.as_ref().and_then(|entry| entry.own.get("rows"));
@@ -278,14 +268,36 @@ impl Comparison {
         let is_decided = has_decided && differed;
         let others = self.of_form(Form::Old);
         let mut others = others.into_iter().map(|other| &entries[other]);
+        // Facts that the migration or the decision adds, unless an old node had them already.
+        let is_added = |fact: &str| {
+            let is_ours = fact.starts_with(GRAPH_STATE) || has_decided && fact == RUNS;
+            let has = |old: &Entry| old.facts.contains_key(fact) || old.own.contains_key(fact);
+            is_ours && !others.clone().flatten().any(has)
+        };
+        let after = entries[new].clone().map(|mut entry| {
+            entry.facts.retain(|fact, _| !is_added(fact));
+            entry.own.retain(|fact, _| !is_added(fact));
+            entry
+        });
         // A node that lacked something gets it from another one.
         let is_known = after.as_ref().is_some_and(|new| {
             let mut others = others.clone().flatten();
             others.any(|other| other.facts == new.facts) && !new.facts.is_empty()
         });
-        match found {
-            (Some(_), None) if is_decided && others.any(Option::is_none) => {
-                let text = format!("{name}: gone on {node}, and another node lacked it before");
+        // The decided placement may leave an entry to other nodes, which have it.
+        let present = self.of_form(Form::New);
+        let holds = |node, shard| self.is_holder(node, &present, shard);
+        let has_left = present.iter().any(|holder| {
+            match entries[*holder].as_ref().map(|entry| &entry.place) {
+                Some(Place::Shard(shard)) => holds(*holder, shard) && !holds(new, shard),
+                _ => false,
+            }
+        });
+        match (&entries[old], &after) {
+            (Some(_), None)
+                if has_decided && has_left || is_decided && others.any(Option::is_none) =>
+            {
+                let text = format!("{name}: gone on {node} by the decision of the realm");
                 self.expected.push(text);
             }
             (Some(_), None) => self.differ(name, format!("is gone on {node}")),
@@ -302,8 +314,9 @@ impl Comparison {
                     self.expected.push(text);
                     changes.clear();
                 }
-                // The decision moves the floor of the revocations and marks replaced saves.
-                if !has_decided {
+                // The decision marks replaced saves and moves the floor, but never back.
+                let floor = |entry: &Entry| entry.own.get(FLOOR)?.parse::<u64>().ok();
+                if !has_decided || floor(new) < floor(old) {
                     changes.extend(tell_facts(&names, &[&old.own, &new.own]));
                 }
                 if !changes.is_empty() {
@@ -1130,9 +1143,18 @@ mod tests {
         let stranger = file("stranger", node("b", Form::New));
         let text = shown(&[&old, &stranger]);
         assert!(
-            text.contains("stranger was compared with nothing"),
+            text.contains("before the migration are not here: b, c"),
             "{text}"
         );
+        assert!(
+            text.contains("after the migration are not here: a, c"),
+            "{text}"
+        );
+        assert!(text.contains("\nNOT COMPLETE: "), "{text}");
+
+        // Only one node of the realm was migrated yet.
+        let [second, third] = ["b", "c"].map(|id| file(id, node(id, Form::Old)));
+        let text = shown(&[&old, &second, &third, &new]);
         assert!(text.contains("\nNOT COMPLETE: "), "{text}");
         let request = CompareRequest {
             files: vec![old, stranger],
@@ -1190,6 +1212,28 @@ mod tests {
     }
 
     #[test]
+    fn floor_only_grows() {
+        let folder = Folder::new();
+        let compared = |old: &str, new: &str| {
+            let file = |name: &str, form, floor: &str| {
+                let settings = Entry {
+                    kind: "realm settings".to_string(),
+                    id: "all".to_string(),
+                    place: Place::Everywhere,
+                    facts: BTreeMap::new(),
+                    own: BTreeMap::from([("revocation floor".to_string(), floor.to_string())]),
+                };
+                folder.write(name, &[node("a", form), Line::Entry(settings), Line::End])
+            };
+            let files = [file("old", Form::Old, old), file("new", Form::New, new)];
+            Comparison::read(&files).unwrap().differences
+        };
+        // The numbers have another order as texts.
+        assert_eq!(compared("9", "10"), Vec::<String>::new());
+        assert_eq!(compared("10", "9").len(), 1);
+    }
+
+    #[test]
     fn compares_graph_states() {
         let folder = Folder::new();
         let file = |name: &str, line, state: &[(&str, &str)]| {
@@ -1197,13 +1241,14 @@ mod tests {
             let document = entry("document", "1", Place::Shard(shard(3)), &facts);
             folder.write(name, &[line, document, Line::End])
         };
+        let state = format!("{GRAPH_STATE}2");
         let old = file("old", node("b", Form::Old), &[]);
-        let one = file("one", node("b", Form::New), &[(GRAPH_STATES, "1 aa")]);
-        let two = file("two", node("c", Form::New), &[(GRAPH_STATES, "1 bb")]);
+        let one = file("one", node("b", Form::New), &[(&state, "1 aa")]);
+        let two = file("two", node("c", Form::New), &[(&state, "1 bb")]);
         let found = Comparison::read(&[old, one.clone()]).unwrap();
         assert_eq!(found.differences, Vec::<String>::new());
         let found = Comparison::read(&[one, two]).unwrap();
-        let expected = ["document 1: another content of graph states (one against two)"];
+        let expected = ["document 1: another content of graph state of 2 (one against two)"];
         assert_eq!(found.differences, expected);
     }
 
@@ -1321,7 +1366,7 @@ mod tests {
         let decided = [
             new,
             "2: changed on new by the decision of the realm",
-            "3: gone on new, and another node lacked it before",
+            "3: gone on new by the decision of the realm",
         ];
         let decided = decided.map(|text| format!("group {text}"));
         // A group that every node had must not go.

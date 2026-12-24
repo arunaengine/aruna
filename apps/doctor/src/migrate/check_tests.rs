@@ -347,6 +347,19 @@ const DAMAGES: &[Damage] = &[
         "refused until: ",
     ),
     (
+        "revoked token",
+        |rows| {
+            let mut found = (rows.iter_mut()).filter(|((name, _), _)| name == "realm_config");
+            let (_, value) = found.next().unwrap();
+            let mut config: RealmConfigDocument = decode(value).unwrap();
+            let token = &mut config.revoked_tokens[0].token_hash;
+            let last = if token.pop() == Some('0') { '1' } else { '0' };
+            token.push(last);
+            *value = encoded(&config).unwrap();
+        },
+        "another content of token (before against after)",
+    ),
+    (
         "bucket",
         |rows| remove_row(rows, names::BLOB_VERSIONS_KEYSPACE),
         "versions: ",
@@ -663,10 +676,29 @@ fn compares_restated_edits() {
     let edit = encoded(&((event_id, &head.1, head.2, head.3), replaced)).unwrap();
     let key = [&key[..16], &event_id.to_bytes()].concat();
     let row = (names::EVENT_LOG_KEYSPACE.to_string(), key);
+    // The old release wrote a checkpoint of its own later.
+    let later = Ulid::from_parts(head.0.timestamp_ms() + 2, 1);
+    let mut state = GraphReplicaSnapshot {
+        graph: craqle::GraphId::new(&head.1.graph_iri),
+        clock: VectorClock::new(),
+        quads: Vec::new(),
+    };
+    state.clock.0.insert(craqle::ActorId([5; 32]), 3);
+    let written = |number: u8, state: Option<&GraphReplicaSnapshot>| {
+        encoded(&((later, &head.1, head.2, head.3), number, state, 8_u64)).unwrap()
+    };
+    let own = [&row.1[..16], &later.to_bytes()].concat();
+    let own = (row.0.clone(), own);
     let mut new = nodes.each_ref().map(|node| {
-        insert(&open_database(&node.old.from), &row.0, &row.1, &edit);
+        let main = open_database(&node.old.from);
+        insert(&main, &row.0, &row.1, &edit);
+        insert(&main, &own.0, &own.1, &written(6, Some(&state)));
+        drop(main);
         node.new_rows()
     });
+    assert_eq!(new[0][&own], written(3, Some(&state)));
+    let mut lost = new[0].clone();
+    lost.insert(own, written(3, None));
     let mut checked = |name: &str, change: &dyn Fn(&mut GraphReplicaSnapshot)| {
         type Restated = (Head, u8, Option<GraphReplicaSnapshot>, u64);
         let value = new[1].get_mut(&row).unwrap();
@@ -679,7 +711,7 @@ fn compares_restated_edits() {
             nodes[at].check(&folders[at], &format!("{name}-{at}.json"))
         });
         let mut found = differences(files.clone());
-        found.retain(|text| text.contains(GRAPH_STATES));
+        found.retain(|text| text.contains(GRAPH_STATE));
         (files, found)
     };
     // The second node also knows an actor without a change.
@@ -689,7 +721,14 @@ fn compares_restated_edits() {
     assert_eq!(found, Vec::<String>::new());
     let old = nodes[0].check(&nodes[0].old.from, "old.json");
     let [first, _] = files;
-    assert_eq!(differences([old, first]), Vec::<String>::new());
+    assert_eq!(differences([old.clone(), first]), Vec::<String>::new());
+    let folder = nodes[0].dir.path().join("lost");
+    write_rows(&folder, &lost);
+    let found = differences([old, nodes[0].check(&folder, "lost.json")]);
+    assert!(
+        found.len() == 1 && found[0].contains(&later.to_string()),
+        "{found:?}"
+    );
     let (_, found) = checked("other", &|state| {
         state.clock.0.insert(craqle::ActorId([5; 32]), 1);
     });

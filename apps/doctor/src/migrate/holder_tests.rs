@@ -21,11 +21,11 @@ use aruna_core::admin_documents::{
 };
 use aruna_core::document::{DocumentTarget, ShardManifestEntry};
 use aruna_core::keyspaces::{
-    DOCUMENT_STATE_KEYSPACE, NODE_STATE_KEY, NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE,
-    SHARD_MANIFEST_KEYSPACE,
+    DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEY, NODE_STATE_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, SHARD_MANIFEST_KEYSPACE,
 };
-use aruna_core::placement::resolve_shard_holders;
 use aruna_core::placement::transition::{TransitionRequest, plan_transition};
+use aruna_core::placement::{resolve_shard_holders, target_placement_ref};
 use aruna_core::reducer::placement::overlay_placement;
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::reducer_state_key;
@@ -169,6 +169,78 @@ fn is_git(target: &DocumentTarget) -> bool {
     )
 }
 
+/// The keys of the nodes with these rows.
+fn node_keys(rows: &[NodeRows; 3]) -> [SecretKey; 3] {
+    rows.each_ref().map(|rows| {
+        let state = &rows[&(NODE_STATE_KEYSPACE.to_string(), NODE_STATE_KEY.to_vec())];
+        let state: PersistedNodeState = decode(state).unwrap();
+        SecretKey::from_bytes(&state.net_secret_key)
+    })
+}
+
+// All nodes agree: the shard of a group moved away from the first one, and the realm hides the
+// compute page. The decision takes the group from the first node and keeps the runs on.
+#[test]
+fn decided_moves_agree() {
+    let runtime = Runtime::new().unwrap();
+    let folders = [1, 2, 3].map(|number| OldFolder::new(named_kind(), number));
+    let rows = folders.each_ref().map(|folder| node_rows(&folder.from));
+    let keys = node_keys(&rows);
+    let mut groups = rows[0].keys().filter(|(space, _)| space == GROUP_KEYSPACE);
+    let group = groups.find(|row| rows.iter().all(|rows| rows.contains_key(*row)));
+    let group_id = Ulid::from_bytes(group.unwrap().1.as_slice().try_into().unwrap());
+
+    let [mut one, mut two, mut three] = rows.each_ref().map(Settings::of);
+    let target = DocumentTarget::Group { group_id };
+    let shard = target_placement_ref(&one.config, &target, Default::default());
+    let mut events = one.move_shard(shard, (&keys, [1, 2]));
+    let features = [("compute".to_string(), false)];
+    let hide = Op::ConfigPortalSet {
+        features: features.clone().into(),
+    };
+    let realm_id = one.config.realm_id;
+    let actor = Actor {
+        node_id: keys[0].public(),
+        user_id: UserId::nil(realm_id),
+        realm_id,
+    };
+    events.push((one.state.apply_operation(&actor, hide, Ulid::generate())).unwrap());
+    for event in &events {
+        two.apply(event);
+        three.apply(event);
+    }
+    for (mut settings, folder) in [one, two, three].into_iter().zip(&folders) {
+        settings.config.portal_features = features.clone().into();
+        settings.store(folder);
+    }
+
+    let (nodes, cut) = decided_by(folders.map(|folder| {
+        assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
+        states_of(folder)
+    }));
+    for (folder, _) in &nodes {
+        let request = TakeRequest {
+            database_path: folder.to.clone(),
+            cut: cut.clone(),
+        };
+        runtime.block_on(take_decision(request)).unwrap();
+    }
+    let files = nodes
+        .iter()
+        .flat_map(|(folder, _)| [&folder.from, &folder.to]);
+    let files: Vec<_> = files.map(|folder| check_folder(folder)).collect();
+    let found = Comparison::read(&files).unwrap();
+    let gone = format!("group {group_id}: gone on new by the decision of the realm");
+    assert!(found.expected.contains(&gone), "{found}");
+    let is_odd = |text: &&String| {
+        ["group ", "user ", "realm "]
+            .iter()
+            .any(|kind| text.starts_with(kind) && text.contains(" on new"))
+    };
+    let odd: Vec<_> = found.differences.iter().filter(is_odd).collect();
+    assert_eq!(odd, Vec::<&String>::new());
+}
+
 // Only the author of a Git history knows that its shard moved from itself to the third node, so
 // without the list no node announces it. The third node starts empty and gets it from the second.
 #[test]
@@ -176,11 +248,7 @@ fn new_holder_learns() {
     let (kind, runtime) = (named_kind(), Runtime::new().unwrap());
     let folders = [1, 2, 3].map(|number| OldFolder::new(kind, number));
     let rows = folders.each_ref().map(|folder| node_rows(&folder.from));
-    let keys = rows.each_ref().map(|rows| {
-        let state = &rows[&(NODE_STATE_KEYSPACE.to_string(), NODE_STATE_KEY.to_vec())];
-        let state: PersistedNodeState = decode(state).unwrap();
-        SecretKey::from_bytes(&state.net_secret_key)
-    });
+    let keys = node_keys(&rows);
     let compared = || {
         let files = folders.each_ref().map(|folder| check_folder(&folder.from));
         Comparison::read(&files).unwrap().open_shards().unwrap()
