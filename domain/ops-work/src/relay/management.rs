@@ -109,6 +109,8 @@ pub struct ManagementCall {
     pub headers: Vec<RawHeader>,
     pub body: Bytes,
     pub targets: Vec<String>,
+    /// How many management peers the realm names, also those that are no target.
+    pub named: usize,
 }
 
 impl std::fmt::Debug for ManagementCall {
@@ -222,7 +224,8 @@ impl ManagementRelayOperation {
         };
         let targets = self.call.targets.iter().take(limit);
         let Some(target) = targets.clone().nth(self.tried).cloned() else {
-            let unsure = ends_session && self.marks.iter().any(|mark| mark.failed);
+            let unasked = self.call.targets.len() < self.call.named;
+            let unsure = ends_session && (unasked || self.marks.iter().any(|mark| mark.failed));
             if let Some(body) = self.kept.take().filter(|_| !unsure) {
                 return self.read(body);
             }
