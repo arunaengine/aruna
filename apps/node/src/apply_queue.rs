@@ -205,6 +205,35 @@ mod tests {
         assert_eq!(sizes[..5], [1, 2, 4, 8, 16]);
     }
 
+    // Another writer always comes first on the rows of topic 77. All others apply meanwhile, and
+    // topic 77 is tried over and over, so it applies as soon as that writer leaves a gap.
+    #[test]
+    fn busy_topic_alone() {
+        let (mut queue, now) = (ApplyQueue::default(), Instant::now());
+        let busy = topics([77])[0];
+        queue.add(topics(0..200), now);
+        let (mut seen, mut passes, mut alone) = (BTreeSet::new(), 0, 0);
+        while seen.len() < 199 || alone < 10 {
+            let NextPass::Run(batch) = queue.next(now) else {
+                panic!("a topic waits after {passes} passes");
+            };
+            passes += 1;
+            assert!(passes < 60, "only {} topics applied", seen.len());
+            alone += usize::from(batch == [busy]);
+            let end = match batch.contains(&busy) {
+                true => PassEnd::Conflict,
+                false => applied(Vec::new(), Vec::new()),
+            };
+            if end != PassEnd::Conflict {
+                seen.extend(batch.iter().copied());
+            }
+            queue.finished(batch, end, now);
+        }
+        assert_eq!(queue.next(now), NextPass::Run(vec![busy]));
+        queue.finished(vec![busy], applied(Vec::new(), Vec::new()), now);
+        assert_eq!(queue.next(now), NextPass::Idle);
+    }
+
     // A topic that fails waits for its own time, and no other topic waits with it. New events of it
     // do not try it again before, and none that come while it runs are forgotten.
     #[test]

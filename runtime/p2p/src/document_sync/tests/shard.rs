@@ -5,6 +5,7 @@
 use super::super::{DocumentSyncService, FRAME_LEN_LIMIT, REPLAY_BATCH_LIMIT, node_to_peer};
 use super::whole_commits::proxied;
 use super::*;
+use crate::document_sync::cursor::applied_cursor_value;
 use crate::test_support::sync_options;
 use ::irokle::oplog::Oplog;
 use aruna_core::document::DocumentBatch;
@@ -506,6 +507,65 @@ async fn publish_spares_pass() {
     let pass = pass.expect("no publish voids the pass");
     assert_eq!(pass.targets, [remote_target]);
     assert_eq!(tries.load(Ordering::SeqCst), 1, "the pass had to try again");
+    assert!(cursor_advanced(&service, topic_id).await);
+    service.shutdown().await;
+}
+
+/// Earlier versions kept the own position in the cursor and none in the mark. The node reads it
+/// there, and own events that neither row holds wait for a pass, also after another publish.
+#[tokio::test]
+async fn old_rows_read() {
+    let (_dir, storage) = test_storage();
+    let service = DocumentSyncService::open_with_policy(
+        test_endpoint(88).await,
+        storage,
+        &[],
+        sync_options(),
+        restart_realm(),
+    )
+    .expect("document sync service opens");
+    let own = own_info(&service, 1);
+    let topic_id = own
+        .target()
+        .sync_topic_id(service.realm_id, &PlacementRef::NIL);
+    let publish = async |seed| {
+        let own = own_info(&service, seed);
+        let event = service.publish_documents(vec![own], Vec::new()).await;
+        assert!(
+            matches!(event, DocumentNetEvent::DocumentsPublished { .. }),
+            "{event:?}"
+        );
+    };
+    let shorten_mark = || {
+        let mark = service.published.get(topic_id.as_bytes()).unwrap();
+        let mark = mark.expect("the publish left a mark");
+        let old = &mark[..40];
+        service.published.insert(topic_id.as_bytes(), old).unwrap();
+    };
+    publish(1).await;
+    let clock = service.applied_test_clock(topic_id).await;
+    let genesis = service.topic_genesis(topic_id).unwrap().expect("a topic");
+    let cursor = applied_cursor_value(service.node().storage(), topic_id, genesis, &clock);
+    let write = service.storage_write(
+        APPLIED_OPS_KEYSPACE,
+        topic_cursor_key(topic_id),
+        cursor.unwrap(),
+    );
+    write.await.expect("the cursor is stored");
+    shorten_mark();
+    assert!(cursor_advanced(&service, topic_id).await);
+    let pass = service.reconcile_document_topics([topic_id]).await.unwrap();
+    assert!(pass.targets.is_empty(), "{:?}", pass.targets);
+    publish(2).await;
+    assert!(cursor_advanced(&service, topic_id).await);
+
+    reset_test_cursor(&service, topic_id).await;
+    publish(3).await;
+    shorten_mark();
+    publish(4).await;
+    assert!(!cursor_advanced(&service, topic_id).await);
+    let pass = service.reconcile_document_topics([topic_id]).await.unwrap();
+    assert_eq!(pass.targets, [own.target().clone()]);
     assert!(cursor_advanced(&service, topic_id).await);
     service.shutdown().await;
 }
