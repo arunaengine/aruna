@@ -758,6 +758,7 @@ async fn waiting_page_progresses() {
                 left = pass.left;
             }
             assert!(left.is_empty(), "the passes end");
+            assert_eq!(cursor_advanced(&service, topic).await, comes);
         }
         for number in 2..=1_024 {
             let row = row_of(&storage, &logged(&created(SHARDS[0], number))).await;
@@ -765,7 +766,6 @@ async fn waiting_page_progresses() {
         }
         assert_eq!(row_of(&storage, &logged(&create)).await.is_some(), comes);
         assert_eq!(row_of(&storage, &logged(&update)).await.is_some(), comes);
-        assert_eq!(cursor_advanced(&service, topic).await, comes);
         service.shutdown().await;
     }
 }

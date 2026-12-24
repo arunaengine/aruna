@@ -260,7 +260,8 @@ impl DocumentSyncService {
             // The page was applied before, so what still waits in it comes after what it waits for.
             page.events.splice(0..0, next.events);
             page.rejections.extend(next.rejections);
-            page.more = next.more;
+            // One more pass moves a cursor that this page let go, or reads nothing new and ends.
+            page.more = next.cursor != ahead;
             end = next.cursor;
         } else if !page.more {
             return Ok(());
