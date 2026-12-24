@@ -1150,3 +1150,51 @@ async fn later_parts_closed() {
         assert_eq!(code(ticket.unwrap_err()), "share_unavailable");
     }
 }
+
+// Saving a dataset turns the path beside a content hash into the version that is there by then.
+// The file keeps the content its id names: that version only when it holds it.
+#[tokio::test]
+async fn named_hash_decides() {
+    use super::dataset::{DatasetTicketRequest, dataset_ticket};
+    use crate::tests::distributed::distribute;
+    use aruna_core::structs::storage::data::identity::content_id;
+    use aruna_core::structs::storage::global_id::GlobalId;
+    use aruna_core::structs::storage::share::TicketBody;
+    use base64::Engine;
+    let test = crate::tests::metadata_state::setup_network_state().await;
+    let set_id = distribute(&test.state, test.group_id, "spire")
+        .await
+        .set_id();
+    let (replaced, current) = ([9; 32], [8; 32]);
+    let first = index_content(&test.state, set_id, replaced).await;
+    let twin = index_content(&test.state, set_id, current).await;
+    let later = index_content(&test.state, set_id, current).await;
+    let global = GlobalId::Version {
+        realm_id: test.auth.realm_id,
+        version_id: later,
+    }
+    .to_url();
+    let file =
+        |hash| serde_json::json!({"@id": content_id(hash), "@type": "File", "contentUrl": global});
+    let owner = (&test.state, &test.auth, test.group_id);
+    let files = vec![file(replaced), file(current)];
+    let describe = crate::tests::datasets::describe_entities(owner, "/shared", false, files);
+    let visit = dataset_visit(&test, describe.await).await;
+    for (hash, version) in [(replaced, first), (current, later)] {
+        let request = JsonBody(DatasetTicketRequest {
+            entity_id: content_id(hash),
+            name: None,
+        });
+        let ticket = dataset_ticket(State(test.state.clone()), visit.clone(), request).await;
+        let path = ticket.unwrap().0.path;
+        let (body, _) = path
+            .split_once("ticket=")
+            .unwrap()
+            .1
+            .split_once('.')
+            .unwrap();
+        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body);
+        let body: TicketBody = postcard::from_bytes(&body.unwrap()).unwrap();
+        assert_eq!(body.version_id, Some(version), "{twin} holds the same");
+    }
+}

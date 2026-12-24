@@ -114,8 +114,8 @@ pub struct DatasetTicketRequest {
   global version, by content hash or by another member's ARN; other members serve their keys.
 - Parts on other nodes, in other distributed buckets or outside Aruna stay in the metadata
   only.
-- A file named by content hash is served with that content only, also when its `s3://` path
-  holds other bytes now.
+- A file whose `@id` is a content hash is served with that content only, also when the path or
+  version beside it holds other bytes.
 - In buckets of other groups than the dataset's, only places and content the dataset named when
   the link was made are listed.
 - Files the creator can no longer read, and parts in buckets this node lacks, are left out."#,
@@ -286,10 +286,10 @@ pub(crate) async fn note_places(state: &ServerState, link: &mut ShareLink) -> Se
         let info = bucket_info(state, &bucket).await;
         if info.is_ok_and(|info| info.group_id != link.group_id) {
             // The key of a copy that only the hash led to is no place the dataset names.
-            if let FilePlace::Hash(hash, path) = &part.file.place {
+            if let FilePlace::Hash(hash, path, version) = &part.file.place {
                 contents.push(*hash);
                 let named = |path: &ObjectLocation| path.bucket == bucket && path.key == key;
-                if !path.as_ref().is_some_and(named) {
+                if !path.as_ref().is_some_and(named) && *version != part.version_id {
                     continue;
                 }
             }
@@ -347,7 +347,7 @@ impl LocalPart {
     /// The content hash the dataset names this file by.
     fn content(&self) -> Option<[u8; 32]> {
         match self.file.place {
-            FilePlace::Hash(hash, _) => Some(hash),
+            FilePlace::Hash(hash, ..) => Some(hash),
             _ => None,
         }
     }
@@ -396,8 +396,8 @@ async fn local_parts(
                 version_id,
             } => (bucket.clone(), key.clone(), *version_id, false),
             FilePlace::Prefix { bucket, prefix } => (bucket.clone(), prefix.clone(), None, true),
-            FilePlace::Hash(hash, path) => {
-                let held = held_content(state, link, *hash, path.as_ref()).await;
+            FilePlace::Hash(hash, path, version) => {
+                let held = held_content(state, link, *hash, (path.as_ref(), *version)).await;
                 let Some((bucket, key, version_id)) = held else {
                     continue;
                 };
@@ -510,12 +510,12 @@ async fn member_sets(state: &ServerState, named: NamedSets) -> Vec<MemberSet> {
 }
 
 /// A copy of `hash` that the link's creator may read: the current version at `path` when it holds
-/// that content, else the first one in a bucket of this node or in a set it is a member of.
+/// that content, else one on this node or in a set it is a member of, `version` before others.
 async fn held_content(
     state: &ServerState,
     link: &ShareLink,
     hash: [u8; 32],
-    path: Option<&ObjectLocation>,
+    (path, version): (Option<&ObjectLocation>, Option<Ulid>),
 ) -> Option<(String, String, Ulid)> {
     let context = state.get_ctx();
     if let Some(ObjectLocation { bucket, key }) = path {
@@ -535,9 +535,10 @@ async fn held_content(
     let mut copies = drive(ResolvePathsOperation::new(hash), &context)
         .await
         .unwrap_or_default();
-    // An older version at the path comes first, so the download keeps the file's name.
+    // The named version, then an older one at the path come first: the download keeps its name.
     copies.sort_by_key(|copy| {
-        !path.is_some_and(|path| path.bucket == copy.bucket && path.key == copy.key)
+        let at = |path: &ObjectLocation| path.bucket == copy.bucket && path.key == copy.key;
+        (Some(copy.version_id) != version, !path.is_some_and(at))
     });
     for copy in copies {
         let here = copy.realm_id == state.get_realm_id() && copy.node_id == state.get_node_id();
@@ -545,25 +546,33 @@ async fn held_content(
             return Some((copy.bucket, copy.key, copy.version_id));
         }
     }
-    member_content(state, link, hash).await
+    // The named version leads to its set, though other sets are many or out of reach.
+    if version.is_some()
+        && let Some(found) = member_content(state, link, hash, version).await
+    {
+        return Some(found);
+    }
+    member_content(state, link, hash, None).await
 }
 
 /// The first version of `hash` in a set this node is a bound member of that the link's
-/// creator may read, by the sets' content indexes; no other part needs to name that set.
+/// creator may read, by the sets' content indexes; `near` first, and then only in its sets.
 async fn member_content(
     state: &ServerState,
     link: &ShareLink,
     hash: [u8; 32],
+    near: Option<Ulid>,
 ) -> Option<(String, String, Ulid)> {
     let deadline = Instant::now() + RESOLVE_TIMEOUT;
-    let found = content_resolved(
+    let mut found = content_resolved(
         drive_until(
-            resolve_content(state.get_ctx().node_and_realm(), hash, RESOLVE_TIMEOUT),
+            resolve_content(state.get_ctx().node_and_realm(), hash, RESOLVE_TIMEOUT).near(near),
             &state.get_ctx(),
             deadline,
         )
         .await,
     );
+    (found.versions).sort_by_key(|found| Some(found.version_id) != near);
     for found in found.versions {
         let (bucket, key) = (found.bucket.as_str(), found.key.as_str());
         if bound_here(state, found.set_id, bucket).await
