@@ -872,10 +872,12 @@ impl ProjectEventsOperation {
             })
             .flatten();
         let audit = audit_record(&event, message.as_deref());
-        // A newer entry can arrive before its event; it keeps all but the holders.
+        // A newer entry can arrive before its event; it keeps all but the holders. While the graph
+        // of an older private change is built, it lets nobody new in either.
         let record = match &current.registry {
             Some(newer) if newer.freshness() > event.record.freshness() => MetadataRegistryRecord {
                 holder_node_ids: event.record.holder_node_ids.clone(),
+                public: newer.public && (event.record.public || !current.needs_materialization),
                 ..newer.clone()
             },
             stored => held_record(stored.as_ref(), &event.record),
