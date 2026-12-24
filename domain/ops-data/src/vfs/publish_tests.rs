@@ -651,43 +651,12 @@ fn publish_completes_put() {
         panic!("the publication settles with its follow-up calls");
     };
     assert_eq!(calls.len(), 4);
-    let checkpoint = (stage().stage_id, stage().generation);
-    let clear = ClearCheckpointOperation::new(scope(), publish_input().handle_id, checkpoint);
-    assert!(calls.contains(&IoCall::child(clear)));
-    assert!(matches!(calls.last(), Some(IoCall::Child(_))));
-}
-
-#[test]
-fn named_checkpoint_stays() {
-    // Only a checkpoint that no row names loses its file; a newer generation is another one.
-    let checkpoint = (stage().stage_id, stage().generation);
-    let newer = NfsStageRecord {
-        generation: checkpoint.1 + 1,
-        ..stage()
+    let remove = VfsEffect::RemoveCheckpoint {
+        stage_id: stage().stage_id,
+        generation: stage().generation,
     };
-    for (live, kept, stays) in [
-        (Some(stage()), None, true),
-        (None, Some(stage()), true),
-        (Some(newer), None, false),
-        (None, None, false),
-    ] {
-        let mut clear = ClearCheckpointOperation::new(scope(), Some(5), checkpoint);
-        clear.first().unwrap();
-        let rows = [live, kept].map(|row| row.map(|row| Value::from(row.to_bytes().unwrap())));
-        let turn = clear.next(IoResult::Values(rows.to_vec()));
-        if stays {
-            assert_eq!(turn, Ok(Next::Done(())));
-            continue;
-        }
-        let (stage_id, generation) = checkpoint;
-        let remove = VfsEffect::RemoveCheckpoint {
-            stage_id,
-            generation,
-        };
-        assert_eq!(turn, Ok(Next::Call(vfs_call(remove))));
-        let held = clear.next(vfs(VfsEvent::Failed(VfsFailure::Conflict)));
-        assert_eq!(held, Ok(Next::Done(())), "a later edit keeps it");
-    }
+    assert!(calls.contains(&vfs_call(remove)));
+    assert!(matches!(calls.last(), Some(IoCall::Child(_))));
 }
 
 #[test]

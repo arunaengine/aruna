@@ -1120,8 +1120,8 @@ impl ArunaNfsBackend {
             }
             // An unpublished file over a live destination replaces it with its staged image.
             HandleIdentity::File(FileIdentity::Unpublished { .. }) if target_exists => {
-                let size = instance.as_ref().map(|summary| summary.logical_size);
-                let size = size.or(stage_size).unwrap_or(0);
+                let image = instance.map(|summary| (summary.edit_generation, summary.logical_size));
+                let size = image.map(|(_, size)| size).or(stage_size).unwrap_or(0);
                 let read = ReadInput {
                     context: self.access_context(binding),
                     key: from.clone(),
@@ -1133,7 +1133,10 @@ impl ArunaNfsBackend {
                 };
                 let body = image_body(self.context.clone(), read, size);
                 let put = self.put_config(binding, &to, body, (size, true)).await?;
-                rename = rename.with_destination_put(put);
+                rename = match image {
+                    Some(image) => rename.with_staged_image(put, image),
+                    None => rename.with_destination_put(put),
+                };
             }
             HandleIdentity::Directory(DirectoryWitness::Marker { .. }) => {
                 rename = rename.with_destination_put(self.marker_put(binding, &to).await?);

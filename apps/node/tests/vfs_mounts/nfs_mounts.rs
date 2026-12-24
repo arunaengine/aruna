@@ -74,6 +74,17 @@ async fn lifecycle_steps(mounts: &Mounts) -> TestResult<()> {
     client.close(&file, &stateid).await?;
     assert_eq!(mounts.get("live.txt").await?, draft);
     assert!(mounts.missing("draft.txt").await, "the draft name is gone");
+
+    // An edit after such a rename is saved as well, and no checkpoint of either stays.
+    let (stateid, file) = client.open(&root, "draft.txt", CREATOR).await?;
+    client.write(&file, &stateid, &draft, UNSTABLE).await?;
+    client.commit(&file).await?;
+    client.rename(from, to).await?;
+    client.write(&file, &stateid, b"THE", UNSTABLE).await?;
+    client.commit(&file).await?;
+    client.close(&file, &stateid).await?;
+    let draft = [&b"THE"[..], &draft[3..]].concat();
+    assert_eq!(mounts.get("live.txt").await?, draft);
     let stage_dir = mounts.seed.vfs_stage.as_ref().ok_or("no stage folder")?;
     let left = checkpoints(stage_dir)?;
     assert!(left.is_empty(), "the saves leave their room free: {left:?}");

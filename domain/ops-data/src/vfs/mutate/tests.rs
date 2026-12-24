@@ -558,7 +558,8 @@ fn unpublished_publish_plan() {
 
 /// Runs [`replacing`] through admission and the permit up to its rows read.
 fn replace_admitted() -> VfsRenameOperation {
-    let mut operation = VfsRenameOperation::new(replacing()).with_destination_put(prepared("q/b"));
+    let rename = VfsRenameOperation::new(replacing());
+    let mut operation = rename.with_staged_image(prepared("q/b"), (3, 9));
     operation.first().unwrap();
     operation.next(granted()).unwrap();
     operation.next(granted()).unwrap();
@@ -601,6 +602,12 @@ fn unpublished_replaces_live() {
         reason: DetachReason::Displaced,
     });
     assert_eq!(calls.first(), Some(&detach));
+    // The version replaced the checkpoint, whose row went with the move.
+    let remove = vfs_call(VfsEffect::RemoveCheckpoint {
+        stage_id: dirty_stage().stage_id,
+        generation: dirty_stage().generation,
+    });
+    assert_eq!(calls.last(), Some(&remove));
 }
 
 #[test]

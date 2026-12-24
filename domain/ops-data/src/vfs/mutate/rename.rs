@@ -83,6 +83,8 @@ pub struct VfsRenameOperation {
     /// The move is one put: a committed source with its delete, or an unpublished source whose
     /// stage publishes over a live destination.
     pub(super) committed: bool,
+    /// The edit generation and size of the staged image that the destination write holds.
+    image: Option<(u64, u64)>,
     /// An NFS directory move replaces the empty directory marker at its destination.
     replacing: bool,
     /// The destination's handle the move displaced, detached once the move is settled.
@@ -243,6 +245,7 @@ impl VfsRenameOperation {
             now_ms: 0,
             destination: None,
             marker: None,
+            image: None,
             refused: false,
             committed: false,
             replacing: false,
@@ -258,6 +261,13 @@ impl VfsRenameOperation {
     pub fn with_destination_put(mut self, put: PutObjectConfig) -> Self {
         self.destination = Some(put);
         self
+    }
+
+    /// The write of an unpublished source as its stage stood at an edit generation, with the size.
+    /// The version then replaces the stage unless a later edit came.
+    pub fn with_staged_image(mut self, put: PutObjectConfig, image: (u64, u64)) -> Self {
+        self.image = Some(image);
+        self.with_destination_put(put)
     }
 
     /// The zero-length write of the source parent's marker `p/`, which a move out of an
@@ -681,7 +691,19 @@ impl VfsRenameOperation {
             }));
         }
         calls.extend(self.held.release());
+        // The row went with the move; a file that a later edit still rests on refuses to go.
+        if let Some(stage) = (self.input.stage.as_ref()).filter(|_| self.published().is_some()) {
+            calls.push(vfs_call(VfsEffect::RemoveCheckpoint {
+                stage_id: stage.stage_id,
+                generation: stage.generation,
+            }));
+        }
         Ok(calls)
+    }
+
+    /// The staged image that this move published as the destination's version.
+    fn published(&self) -> Option<(u64, u64)> {
+        self.image.filter(|_| self.committed)
     }
 
     fn finalize(&mut self) -> RenameTurn {
@@ -690,8 +712,8 @@ impl VfsRenameOperation {
             attempt_id: self.input.attempt_id,
             instance_id: self.input.instance_id,
             updates: std::mem::take(&mut self.updates),
-            logical_size: None,
-            expected_edit: None,
+            logical_size: self.published().map(|(_, size)| size),
+            expected_edit: self.published().map(|(edit, _)| edit),
         };
         self.call(
             RenameStep::Receipt,
