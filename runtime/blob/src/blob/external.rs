@@ -269,6 +269,12 @@ impl BlobHandler {
         if reservation(&metadata) {
             return Err(reserved());
         }
+        // The storage answered the stat, so a refused read is about this file alone, such as an
+        // archived one.
+        let open_error = |error: opendal::Error| match error.kind() {
+            opendal::ErrorKind::PermissionDenied => BlobError::Unreadable(error.to_string()),
+            _ => open_error(error),
+        };
         let version = backend_version(&operator, &metadata);
         let etag = metadata.etag().map(str::to_string);
         // Without a version the read names the stated ETag where the storage can, so the hash
@@ -287,12 +293,12 @@ impl BlobHandler {
         let mut stream = timeout(self.io_timeout(), reader.into_bytes_stream(..))
             .await
             .map_err(|_| read_error("timed out starting the object read"))?
-            .map_err(|error| read_error(&error.to_string()))?;
+            .map_err(open_error)?;
         // The ETag is the one of the response hashed; a storage that reports none has none.
         let (etag, marked) = match timeout(self.io_timeout(), stream.metadata()).await {
             Ok(Ok(read)) => (read.etag().map(str::to_string), reservation(&read)),
             Ok(Err(error)) if error.kind() == opendal::ErrorKind::Unsupported => (None, false),
-            Ok(Err(error)) => return Err(read_error(&error.to_string())),
+            Ok(Err(error)) => return Err(open_error(error)),
             Err(_) => return Err(read_error("timed out opening the object read")),
         };
         let mut stream = Box::pin(stream);

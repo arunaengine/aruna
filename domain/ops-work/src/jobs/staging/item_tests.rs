@@ -5,6 +5,10 @@
 use super::*;
 use crate::jobs::staging::pure_tests::{child_answer, test_bucket, test_run};
 use aruna_core::bucket_read::GetBucketError;
+use aruna_core::errors::{StagingSourceError, StorageError};
+use aruna_core::structs::storage::blob::ensure_confined_path;
+use aruna_core::structs::storage::distribution::route::RouteError;
+use aruna_ops_data::distribution::guard::GuardError;
 
 fn paths() -> (String, String) {
     ("src/a".to_string(), "copy/a".to_string())
@@ -126,4 +130,78 @@ fn item_failures_map() {
         run.next(lasting),
         Err(PageFailure::Permanent("gone".to_string()))
     );
+}
+
+fn written(strategy: StagingStrategy, answer: IoResult) -> ItemFailure {
+    let mut run = test_run();
+    std::sync::Arc::make_mut(&mut run.spec).strategy = strategy;
+    let mut stage = StageItemOperation::new(run, paths(), Vec::new(), 0);
+    stage.step = StageStep::Write;
+    stage.next(answer).expect_err("the write failed")
+}
+
+// An outage of the source or the storage replays the page; what stays wrong with the file
+// itself fails the file, so it never keeps the files after it from their import.
+#[test]
+fn copy_failures_map() {
+    use MaterializeSnapshotError as Copy;
+    let retried = |error: Copy| {
+        let answer = child_answer(Err::<MaterializeSnapshotResult, _>(error));
+        matches!(
+            written(StagingStrategy::Snapshot, answer),
+            ItemFailure::System(_)
+        )
+    };
+    let source = |error: StagingSourceError| Copy::Read(error.into());
+    let reset = || "connection reset".to_string();
+    let passing = [
+        source(StagingSourceError::StatError(reset())),
+        Copy::Storage(StorageError::Timeout),
+        Copy::Write(StorageError::TransactionConflict.into()),
+        Copy::Write(PutObjectError::WriteFailed(reset())),
+        Copy::Write(PutObjectError::BlobWriteFailed(BlobError::WriteError(
+            reset(),
+        ))),
+    ];
+    let lasting = [
+        source(StagingSourceError::AccessDenied),
+        source(StagingSourceError::NotFound),
+        Copy::Write(PutObjectError::QuotaExceeded { limit: 1, usage: 2 }),
+        Copy::Write(PutObjectError::ChecksumMismatch("SHA256")),
+        Copy::Write(PutObjectError::IncompleteBody),
+        Copy::Write(PutObjectError::BlobWriteFailed(BlobError::KeyTooLong)),
+        // Every storage refuses a name with a control character, such as `Icon\r`.
+        Copy::Write(PutObjectError::BlobWriteFailed(
+            ensure_confined_path("Icon\r".as_ref()).unwrap_err().into(),
+        )),
+    ];
+    assert_eq!(passing.map(&retried), [true; 5]);
+    assert_eq!(lasting.map(&retried), [false; 7]);
+}
+
+#[test]
+fn link_failures_map() {
+    use MaterializeReferenceError as Link;
+    let retried = |error: Link| {
+        let answer = child_answer(Err::<MaterializeReferenceResult, _>(error));
+        matches!(
+            written(StagingStrategy::Reference, answer),
+            ItemFailure::System(_)
+        )
+    };
+    let source = |error: StagingSourceError| Link::Head(error.into());
+    let passing = [
+        source(StagingSourceError::StatError("reset".to_string())),
+        Link::Storage(StorageError::TransactionConflict),
+        Link::Purge(PurgeFenceError::Suspended),
+    ];
+    let lasting = [
+        source(StagingSourceError::AccessDenied),
+        Link::Purge(PurgeFenceError::Invalid),
+        Link::PreconditionFailed,
+        // A key whose range moved is left to its new coordinator, which the item asks for.
+        Link::Distribution(GuardError::Route(RouteError::Moving(ulid::Ulid::nil()))),
+    ];
+    assert_eq!(passing.map(&retried), [true; 3]);
+    assert_eq!(lasting.map(&retried), [false; 4]);
 }

@@ -604,7 +604,14 @@ impl Operation for ListPageOperation {
             }
             ListPageStep::Listed => {
                 let listed = retried_result::<ListStagingResult, ListStagingError>(result)?;
-                listed.map(Next::Done).map_err(list_failure)
+                let retry = self.walk.queue_row.is_none() || self.walk.cursor.is_some();
+                listed.map(Next::Done).map_err(|error| match error {
+                    // Without its start folder, or the rest of a folder, no walk may end as done.
+                    ListStagingError::Staging(StagingSourceError::NoIndex(_)) if retry => {
+                        ItemFailure::System(error.to_string())
+                    }
+                    error => list_failure(error),
+                })
             }
         }
     }
@@ -877,7 +884,9 @@ fn list_failure(error: ListStagingError) -> ItemFailure {
 fn lasting_list(error: &ListStagingError) -> bool {
     match error {
         ListStagingError::Resolve(error) => lasting_resolution(error),
-        ListStagingError::Staging(StagingSourceError::InvalidListing(_)) => true,
+        ListStagingError::Staging(
+            StagingSourceError::InvalidListing(_) | StagingSourceError::NoIndex(_),
+        ) => true,
         ListStagingError::Staging(error) => lasting_source(error),
         _ => false,
     }
@@ -1134,12 +1143,12 @@ fn relative_entry_path(base: &str, entry: &str, nested: bool) -> Result<String, 
 }
 
 pub(super) fn canonical_walker_path(path: &str) -> Result<String, String> {
-    let mut path = path.trim();
+    let mut path = path;
     while let Some(stripped) = path.strip_prefix("./") {
         path = stripped;
     }
     let path = path.trim_end_matches('/');
-    if path.is_empty() {
+    if path.trim().is_empty() {
         return Err("source listing returned an empty entry path".to_string());
     }
     if path
@@ -1306,6 +1315,30 @@ mod pure_tests {
         };
         assert_eq!(directory.source_path, "refseq/");
         assert_eq!(directory.target_prefix, "copy/refseq");
+    }
+
+    // Names that differ only in the spaces at their ends are two files, not one twice.
+    #[test]
+    fn names_keep_spaces() {
+        for name in ["src/a.txt ", " src/a.txt", "src/Icon\r"] {
+            let base = name.split_inclusive('/').next().unwrap();
+            let mapped = map_source_entry(&walk(base), file(name), (true, true));
+            let Ok(MappedEntry::File(mapped)) = mapped else {
+                panic!("expected file")
+            };
+            assert_eq!(mapped.source_path, name);
+            assert_eq!(mapped.target_key, format!("copy/{}", &name[base.len()..]));
+        }
+        let folder = SourceEntry {
+            kind: SourceEntryKind::Directory,
+            ..file("src/run ")
+        };
+        let mapped = map_source_entry(&walk("src/"), folder, (false, true));
+        let Ok(MappedEntry::Directory(folder)) = mapped else {
+            panic!("expected directory")
+        };
+        assert_eq!(folder.source_path, "src/run /");
+        assert!(map_source_entry(&walk(""), file(" "), (true, true)).is_err());
     }
 
     // An NCBI index page gives a rounded size and a local minute: never an observation.

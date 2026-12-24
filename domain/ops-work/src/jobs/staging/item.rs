@@ -16,17 +16,21 @@ use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::blob::BucketInfo;
 use tracing::warn;
 
+use super::manifest::{lasting_head, lasting_read};
 use super::mirrors::ItemMirrorsOperation;
+use super::table::lasting_put;
 use super::walk::{
     authority_call, file_access, item_phase, local_ranges, record_failure, rules_call,
 };
 use super::{ItemFailure, PageFailure, StagingRun, pinned};
-use aruna_core::errors::AuthorizationError;
+use aruna_core::errors::{AuthorizationError, BlobError, ConversionError};
 use aruna_core::live_version::{LiveVersionInput, LiveVersionOperation};
+use aruna_ops_data::s3::object::put::PutObjectError;
 use aruna_ops_data::s3::object::reference::{
     MaterializeReferenceError, MaterializeReferenceInput, MaterializeReferenceOperation,
     MaterializeReferenceResult,
 };
+use aruna_ops_data::s3::purge_fence::PurgeFenceError;
 use aruna_ops_data::staging::snapshot::{
     MaterializeSnapshotError, MaterializeSnapshotInput, MaterializeSnapshotResult,
     StageSnapshotOperation,
@@ -98,13 +102,13 @@ impl Operation for StageItemOperation {
                     StagingStrategy::Reference => {
                         let written = result
                             .child::<MaterializeReferenceResult, MaterializeReferenceError>()?
-                            .map_err(|error| ItemFailure::Stage(error.to_string()))?;
+                            .map_err(link_failure)?;
                         (written.source_metadata.content_length, written.version_id)
                     }
                     _ => {
                         let written = result
                             .child::<MaterializeSnapshotResult, MaterializeSnapshotError>()?
-                            .map_err(|error| ItemFailure::Stage(error.to_string()))?;
+                            .map_err(copy_failure)?;
                         (written.location.blob_size, written.version_id)
                     }
                 };
@@ -392,6 +396,61 @@ impl RunItemOperation {
         let index = self.checkpoint.items_done;
         let stage = StageItemOperation::new(self.run.clone(), paths, Vec::new(), index);
         Next::Call(IoCall::child(stage))
+    }
+}
+
+fn link_failure(error: MaterializeReferenceError) -> ItemFailure {
+    let message = error.to_string();
+    let lasting = match error {
+        MaterializeReferenceError::Head(error) => lasting_head(&error),
+        MaterializeReferenceError::Purge(error) => lasting_write(error.into()),
+        MaterializeReferenceError::Distribution(error) => lasting_write(error.into()),
+        MaterializeReferenceError::Storage(_) | MaterializeReferenceError::Usage(_) => false,
+        MaterializeReferenceError::Conversion(_)
+        | MaterializeReferenceError::Policy(_)
+        | MaterializeReferenceError::PreconditionFailed => true,
+    };
+    write_failure(message, lasting)
+}
+
+fn copy_failure(error: MaterializeSnapshotError) -> ItemFailure {
+    let message = error.to_string();
+    let lasting = match error {
+        MaterializeSnapshotError::Read(error) => lasting_read(&error),
+        MaterializeSnapshotError::Write(error) => lasting_write(error),
+        MaterializeSnapshotError::Conversion(_) => true,
+        MaterializeSnapshotError::Storage(_)
+        | MaterializeSnapshotError::Routing(_)
+        | MaterializeSnapshotError::Gate(_) => false,
+    };
+    write_failure(message, lasting)
+}
+
+/// What stays wrong with a file fails the file. An outage of its source or storage replays the
+/// page, which finds the files it already copied.
+fn write_failure(message: String, lasting: bool) -> ItemFailure {
+    match lasting {
+        true => ItemFailure::Stage(message),
+        false => ItemFailure::System(message),
+    }
+}
+
+/// Whether the file is written no better the next time: its bytes do not match, its key does
+/// not fit, or its range moved to another coordinator.
+fn lasting_write(error: PutObjectError) -> bool {
+    match error {
+        PutObjectError::IncompleteBody
+        | PutObjectError::ChecksumMismatch(_)
+        | PutObjectError::MissingExpectedChecksum(_)
+        | PutObjectError::BlobWriteFailed(
+            BlobError::KeyTooLong
+            | BlobError::PathTaken
+            | BlobError::SizeLimitExceeded { .. }
+            | BlobError::ConversionError(ConversionError::UnsafePath(_)),
+        ) => true,
+        PutObjectError::Distribution(error)
+        | PutObjectError::PurgeFence(PurgeFenceError::Distribution(error)) => error.moved_away(),
+        error => lasting_put(&error),
     }
 }
 
