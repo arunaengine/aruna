@@ -1690,3 +1690,34 @@ async fn owned_recovery_waits() {
     let result = drain_projection_queue(&context).await.expect("drain runs");
     assert_eq!(result.projected, 1);
 }
+
+// Two holders change a document at the same time, and the older change arrives last with other
+// holders. The document that the newer change made private stays private.
+#[tokio::test]
+async fn private_row_stays() {
+    let storage = MemoryStorage::open();
+    let context = DriverContext::storage_only(storage.clone());
+    let create = create_event();
+    let change = |age: u64, holder: u8, public: bool| {
+        let mut change = create.clone();
+        change.event_id = Ulid::from_parts(create.event_id.timestamp_ms() + age, 7);
+        change.record.last_event_id = change.event_id;
+        change.record.updated_at_ms += age;
+        change.occurred_at_ms += age;
+        change.record.holder_node_ids = vec![node(holder)];
+        change.record.public = public;
+        change.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+            jsonld: "{}".to_string(),
+        });
+        change
+    };
+    let (older, newer) = (change(1, 3, true), change(2, 2, false));
+    for event in [create.clone(), newer.clone(), older] {
+        project_create_event(&context, event, None).await.unwrap();
+    }
+    let key = metadata_document_key(create.record.document_id).to_vec();
+    let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+    let stored: MetadataRegistryRecord = postcard::from_bytes(&row.unwrap()).unwrap();
+    assert!(!stored.public);
+    assert_eq!(stored.last_event_id, newer.event_id);
+}

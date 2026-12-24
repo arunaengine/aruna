@@ -232,7 +232,9 @@ impl RowPlan for CreateBatchPlan {
             match verdict {
                 Verdict::Accept { with_revision } => {
                     writes.extend(candidate.entries.iter().cloned());
+                    // Staged as well, so an older change of this pass does not replace it.
                     if with_revision {
+                        rows.stage(Vec::new(), candidate.revision.to_vec());
                         writes.extend(candidate.revision.iter().cloned());
                     }
                     if let Some((_, queued)) = &mut queued {
