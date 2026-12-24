@@ -78,6 +78,14 @@ const SAME_NUMBER: [&str; 7] = [
     names::SCHEDULE_INDEX_KEYSPACE,
 ];
 
+/// The keyspaces that keep their rows and get others from the event log: the checkpoints of edits
+/// from before release 3.0.0-alpha.134, and the jobs that make the text of a document anew.
+const MORE_ROWS: [&str; 3] = [
+    names::METADATA_CHECKPOINT_KEYSPACE,
+    names::DOCUMENT_JOB_KEYSPACE,
+    names::MATERIALIZATION_JOB_KEYSPACE,
+];
+
 /// The bytes of the key of a source root.
 const ROOT_KEY_BYTES: usize = 48;
 
@@ -871,8 +879,7 @@ impl Check {
         // The other rows only mark a root as checked.
         let is_root = name == names::SOURCE_ROOT_KEYSPACE && key.len() == ROOT_KEY_BYTES;
         match kind {
-            // An edit from before release 3.0.0-alpha.134 becomes a checkpoint.
-            Kind::Keep if name != names::METADATA_CHECKPOINT_KEYSPACE => {
+            Kind::Keep if !MORE_ROWS.contains(&name) => {
                 let held = self.entry("keyspace", id, Place::Node);
                 held.count_own("rows", key, value);
             }

@@ -31,7 +31,7 @@ thread_local! {
 pub(super) struct OldFolder {
     _dir: tempfile::TempDir,
     pub(super) from: PathBuf,
-    to: PathBuf,
+    pub(super) to: PathBuf,
 }
 
 impl OldFolder {
@@ -46,7 +46,7 @@ impl OldFolder {
         }
     }
 
-    fn run(&self, dry_run: bool) -> Result<MigrateOutput, BackupError> {
+    pub(super) fn run(&self, dry_run: bool) -> Result<MigrateOutput, BackupError> {
         let request = MigrateRequest {
             from: self.from.clone(),
             to: (!dry_run).then(|| self.to.clone()),

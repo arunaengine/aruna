@@ -8,10 +8,12 @@ use aruna::inbound::{IncomingFixture, initialize_incoming_fixture};
 use aruna::tasks::incoming::outbox::drive_sync_drain;
 use aruna::tasks::incoming::restore::start_task_queues;
 use aruna_clock::testing::poll_until;
+use aruna_core::keyspaces::RAW_REVISION_KEYSPACE;
 use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::placement::transition::{TransitionRequest, plan_transition};
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::placement::record::NodePlacementEntry;
+use aruna_ops_data::metadata::raw_events::RawRevisionState;
 use aruna_ops_identity::placement::mutation::PlacementMutationOperation;
 use aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation;
 use aruna_ops_identity::realm::ensure_config::{EnsureConfigOperation, EnsureConfigParams};
@@ -171,6 +173,16 @@ fn write_rows(root: &Path, kind: DatabaseKind, rows: &NodeRows) {
         }
         writer.finish().unwrap();
     }
+}
+
+/// The text that a node shows of each document with merged edits.
+fn merged_texts(rows: &NodeRows) -> BTreeMap<Vec<u8>, String> {
+    let states = rows_of(rows, RAW_REVISION_KEYSPACE).map(|(key, value)| {
+        let state: RawRevisionState = decode(value).unwrap();
+        (key.to_vec(), state.revision.filter(|_| state.merged))
+    });
+    let shown = states.filter_map(|(key, shown)| Some((key, shown?.jsonld)));
+    shown.collect()
 }
 
 /// Repeats `check` until it answers nothing. Until then it tells what is still open.
@@ -358,4 +370,27 @@ fn joined_node_proves() {
     for (node, root) in nodes.into_iter().zip(&roots) {
         node.stop(root, kind);
     }
+}
+
+// The old release left a late edit out of a text of the second node. Once migrated and started, that
+// node shows the same text as the first one, which it makes from its own graph.
+#[test]
+fn started_node_renews() {
+    let kind = named_kind();
+    let [first, second] = [1, 2].map(|number| OldFolder::new(kind, number));
+    for folder in [&first, &second] {
+        assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
+    }
+    let (texts, rows) = (merged_texts(&node_rows(&first.to)), node_rows(&second.to));
+    assert_eq!(texts.len(), 2);
+    assert_ne!(merged_texts(&rows), texts);
+    let state = &rows[&(NODE_STATE_KEYSPACE.to_string(), NODE_STATE_KEY.to_vec())];
+    let state: PersistedNodeState = decode(state).unwrap();
+    let secret = iroh::SecretKey::from_bytes(&state.net_secret_key);
+    let node = Node::start(&second.to, kind, &secret, state.realm_id);
+    wait_until(|| {
+        let shown = merged_texts(&node.rows());
+        (shown != texts).then(|| format!("{shown:?}"))
+    });
+    node.stop(&second.to, kind);
 }
