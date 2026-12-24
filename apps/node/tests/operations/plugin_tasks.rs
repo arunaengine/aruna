@@ -445,6 +445,7 @@ async fn resends_stored_request() -> TestResult<()> {
     let (realm, install) = installed().await?;
     let (work_id, holders) = foreign_work(&realm, &install, 0);
     for holder in &holders {
+        realm.limit_dials(*holder).await;
         let _ = realm.find(*holder).net.shutdown().await;
     }
     let row = sent(&realm, &install, work_id).await?;

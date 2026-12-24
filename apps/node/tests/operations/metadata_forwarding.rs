@@ -70,7 +70,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use ulid::Ulid;
 
 use crate::convergence::wait_for_convergence;
-use crate::topology::{TestNode, settle_replicas, spawn_replicas, write};
+use crate::topology::{TestNode, limit_dials, settle_replicas, spawn_replicas, write};
 use aruna_ops_identity::forward::token::ForwardRevokeOperation;
 
 // Every wait below polls to a condition; the ceiling only bounds a genuine hang.
@@ -658,6 +658,7 @@ async fn forwarded_create_idempotent() -> Result<(), Box<dyn std::error::Error>>
         .iter()
         .find(|node| node.net.node_id() == holders[0])
         .expect("rank-0 holder is a node");
+    limit_dials(nodes.iter().map(|node| &node.net), holders[0]).await;
     rank0.net.shutdown().await;
 
     let second = drive_forwarded_create(&realm, user_node, group_id, document_id).await?;

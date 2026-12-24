@@ -248,6 +248,7 @@ async fn holder_loss_unavailable() -> TestResult<()> {
 
     mint_routed(&realm, forwarder, document_id).await?;
     for holder in &holders {
+        realm.limit_dials(*holder).await;
         realm.find(*holder).net.shutdown().await;
     }
 
@@ -293,6 +294,7 @@ async fn authority_loss_unavailable() -> TestResult<()> {
         })
         .await?;
     }
+    realm.limit_dials(authority.node_id()).await;
     authority.net.shutdown().await;
 
     // Every node waits out its own dial to the stopped authority, so all of them ask at once.

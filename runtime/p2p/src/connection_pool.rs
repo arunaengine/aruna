@@ -86,6 +86,19 @@ impl ConnectionPool {
             .map_err(|_| ConnectionPoolError::Shutdown)
     }
 
+    /// Test hook: a dial to `node_id` gives up after `limit` instead of the connect timeout.
+    #[cfg(feature = "test-hooks")]
+    pub async fn limit_dials(
+        &self,
+        node_id: NodeId,
+        limit: Duration,
+    ) -> std::result::Result<(), ConnectionPoolError> {
+        self.tx
+            .send(ActorMessage::LimitDials { node_id, limit })
+            .await
+            .map_err(|_| ConnectionPoolError::Shutdown)
+    }
+
     pub async fn get_or_connect(
         &self,
         node_id: NodeId,
@@ -484,6 +497,11 @@ enum ActorMessage {
     ClearFailures {
         node_id: NodeId,
     },
+    #[cfg(feature = "test-hooks")]
+    LimitDials {
+        node_id: NodeId,
+        limit: Duration,
+    },
     #[cfg(test)]
     Barrier(oneshot::Sender<()>),
     #[cfg(test)]
@@ -499,6 +517,8 @@ struct Actor {
     connections: HashMap<ConnectionKey, Sender<RequestLease>>,
     idle: VecDeque<ConnectionKey>,
     failures: FailureCache,
+    #[cfg(feature = "test-hooks")]
+    dial_limits: HashMap<NodeId, Duration>,
     context: Arc<PoolContext>,
 }
 
@@ -530,6 +550,8 @@ impl Actor {
                 connections: HashMap::new(),
                 idle: VecDeque::new(),
                 failures,
+                #[cfg(feature = "test-hooks")]
+                dial_limits: HashMap::new(),
                 context,
             },
             tx,
@@ -548,6 +570,10 @@ impl Actor {
                 }
                 ActorMessage::ConnectionReady { key } => self.failures.clear(&key),
                 ActorMessage::ClearFailures { node_id } => self.failures.clear_node(node_id),
+                #[cfg(feature = "test-hooks")]
+                ActorMessage::LimitDials { node_id, limit } => {
+                    self.dial_limits.insert(node_id, limit);
+                }
                 #[cfg(test)]
                 ActorMessage::Barrier(done) => {
                     let _ = done.send(());
@@ -614,9 +640,14 @@ impl Actor {
         let (connection_tx, connection_rx) = mpsc::channel(CONNECTION_QUEUE_CAPACITY);
         self.connections.insert(key, connection_tx.clone());
 
+        let limit = self.context.options.connect_timeout;
+        #[cfg(feature = "test-hooks")]
+        let limit = self.dial_limits.get(&key.node_id).copied().unwrap_or(limit);
         let context = self.context.clone();
         tokio::spawn(async move {
-            context.run_connection_actor(key, connection_rx).await;
+            context
+                .run_connection_actor(key, limit, connection_rx)
+                .await;
         });
 
         if connection_tx.try_send(request).is_err() {
@@ -745,6 +776,7 @@ impl PoolContext {
     async fn run_connection_actor(
         self: Arc<Self>,
         key: ConnectionKey,
+        dial_limit: Duration,
         mut rx: Receiver<RequestLease>,
     ) {
         self.owner.counters.record_dial(key);
@@ -754,7 +786,7 @@ impl PoolContext {
                 .await
                 .map_err(|error| PoolConnectError::Connection(error.to_string()))
         };
-        let state = match tokio::time::timeout(self.options.connect_timeout, connect).await {
+        let state = match tokio::time::timeout(dial_limit, connect).await {
             Ok(result) => result,
             Err(_) => Err(PoolConnectError::Timeout),
         };

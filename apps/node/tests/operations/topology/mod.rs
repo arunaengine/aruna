@@ -253,6 +253,11 @@ impl Topology {
             .expect("node id belongs to this topology")
     }
 
+    /// Tells every node to give up early on `silent`, which the test is about to stop.
+    pub async fn limit_dials(&self, silent: NodeId) {
+        limit_dials(self.nodes.iter().map(|node| &node.net), silent).await;
+    }
+
     pub fn actor(&self, node: &TestNode) -> Actor {
         Actor {
             node_id: node.node_id(),
@@ -1941,6 +1946,17 @@ pub async fn stop_node(node: &TestNode) {
         let _ = task_handle.shutdown(convergence::NO_PROGRESS_TIMEOUT).await;
     }
     node.net.shutdown().await;
+}
+
+/// How long a node dials one that the test stopped. It never answers, so a short limit changes no
+/// result, whatever the speed of the machine.
+const SILENT_DIAL: Duration = Duration::from_millis(100);
+
+/// Tells every net to give up early on `silent`, which the test is about to stop.
+pub async fn limit_dials<'a>(nets: impl IntoIterator<Item = &'a NetHandle>, silent: NodeId) {
+    for net in nets {
+        net.limit_dials(silent, SILENT_DIAL).await;
+    }
 }
 
 /// Drains a held shutdown owner and the task queues first, then stops the net.
