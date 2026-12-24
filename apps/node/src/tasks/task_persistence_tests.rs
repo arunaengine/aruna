@@ -574,6 +574,7 @@ async fn rowless_changes_pass() {
         key: outbox.clone(),
         after: Duration::ZERO,
     };
+    let mut before = None;
     for (key, effect, waits) in [
         (&drain, reset(&drain), false),
         (&drain, shorten, false),
@@ -582,6 +583,7 @@ async fn rowless_changes_pass() {
         (&outbox, reset(&outbox), true),
         (&outbox, at_once, false),
     ] {
+        before = read_timer(&storage, key).await.expect("reads");
         let held = hold_timer(key).await;
         let change = change_timer(&storage, Some(&task_handle), effect.clone(), false);
         tokio::pin!(change);
@@ -598,8 +600,9 @@ async fn rowless_changes_pass() {
     let row = async |key| read_timer(&storage, key).await.expect("reads");
     assert_eq!(row(&drain).await, None);
     assert!(row(&stored).await.is_some());
-    // The wake at once left the deadline of the retry alone.
-    assert!(row(&outbox).await.is_some());
+    // The wake at once, the last change, left the deadline of the retry as it was.
+    assert!(before.is_some());
+    assert_eq!(row(&outbox).await, before);
 }
 
 /// Tells of each firing and holds its run until it is let go.
