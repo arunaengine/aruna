@@ -548,7 +548,7 @@ fn move_aside(folder: &Path) -> Result<PathBuf, BackupError> {
 }
 
 /// The free space of the file system that holds `folder`, as Irokle measures it for its writes.
-fn free_space(folder: &Path) -> Result<u64, BackupError> {
+pub(crate) fn free_space(folder: &Path) -> Result<u64, BackupError> {
     let scratch = tempfile::tempdir_in(folder)?;
     let database = Database::open(DatabaseKind::Fjall, scratch.path(), OpenOptions::new())?;
     let pressure = StoragePressure::default();
@@ -558,7 +558,7 @@ fn free_space(folder: &Path) -> Result<u64, BackupError> {
     Ok(measured.filesystem_available)
 }
 
-fn refused(message: String) -> BackupError {
+pub(crate) fn refused(message: String) -> BackupError {
     std::io::Error::other(message).into()
 }
 
