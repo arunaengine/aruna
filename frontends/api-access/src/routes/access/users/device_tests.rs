@@ -637,6 +637,42 @@ async fn revocation_removes_devices() {
 }
 
 #[tokio::test]
+async fn revocation_passes_cutoff() {
+    // The cutoff of a deactivation lies ahead, and what a user makes after a quick reactivation
+    // carries its time, so revoking everything must move past it.
+    use aruna_ops_identity::auth::bearer_token::UserCutoffOperation;
+    use aruna_ops_identity::users::revoke_all::{RevokeAllConfig, RevokeAllOperation};
+    let fixture = setup_devices().await;
+    store_account(&fixture, fixture.owner).await;
+    let admin = || UnrestrictedAuth(auth(fixture.admin));
+    let owner = fixture.owner.to_string();
+    for active in [false, true] {
+        let request = JsonBody(AccountStatusRequest { active });
+        let status = put_status(
+            State(fixture.state.clone()),
+            admin(),
+            Path(owner.clone()),
+            request,
+        );
+        assert_eq!(status.await.unwrap(), StatusCode::NO_CONTENT);
+    }
+    let context = fixture.state.get_ctx();
+    let cutoff = || UserCutoffOperation::new(fixture.state.get_realm_id(), &fixture.owner);
+    let ahead = drive(cutoff(), &context).await.unwrap();
+    let auth_context = auth(fixture.admin);
+    let config = RevokeAllConfig {
+        actor: crate::lookup::actor(&fixture.state, &auth_context),
+        auth_context,
+        target: fixture.owner,
+        now: aruna_clock::unix_timestamp_secs() + 10,
+    };
+    let revoked = drive(RevokeAllOperation::new(config), &context).await;
+    assert_eq!(revoked, Ok(()));
+    let moved = drive(cutoff(), &context).await.unwrap();
+    assert!(ahead.is_some() && moved > ahead, "{ahead:?} {moved:?}");
+}
+
+#[tokio::test]
 async fn deviceless_secret_retired() {
     // A user who holds only an unused enrollment secret loses it on the revocation of every
     // token and on deactivation, so it enrolls no device afterwards.
