@@ -215,13 +215,15 @@ impl ManagementRelayOperation {
 
     fn try_next(&mut self) -> RelayTurn {
         // One node holds the row of a session, so only an answer of every node says it is gone.
-        let limit = match self.call.route {
-            "/access/sessions/{session_id}" => usize::MAX,
-            _ => RELAY_TARGET_LIMIT,
+        let ends_session = self.call.route == "/access/sessions/{session_id}";
+        let limit = match ends_session {
+            true => usize::MAX,
+            false => RELAY_TARGET_LIMIT,
         };
         let targets = self.call.targets.iter().take(limit);
         let Some(target) = targets.clone().nth(self.tried).cloned() else {
-            if let Some(body) = self.kept.take() {
+            let unsure = ends_session && self.marks.iter().any(|mark| mark.failed);
+            if let Some(body) = self.kept.take().filter(|_| !unsure) {
                 return self.read(body);
             }
             warn!(

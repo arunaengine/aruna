@@ -211,6 +211,13 @@ fn session_asks_all() {
     sent(relay.first());
     let asked = [(); 3].map(|()| sent(relay.next(reply_of(404))).url);
     assert!(asked[2].starts_with("http://d/"), "{asked:?}");
+
+    // A node that was not reached may hold the row, so the others cannot say it is gone.
+    let mut relay = call(MemberMethod::Delete, ended, &targets[..2]);
+    sent(relay.first());
+    sent(relay.next(reply_of(404)));
+    let outcome = done(relay.next(answered(MemberAnswer::Silent)));
+    assert_eq!(outcome.end, RelayEnd::NoNode);
 }
 
 #[test]
