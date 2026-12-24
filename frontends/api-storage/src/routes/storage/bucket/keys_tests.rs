@@ -7,6 +7,7 @@ use crate::auth::UnrestrictedAuth;
 use crate::tests::routes::{seed_group_docs, seed_realm_auth, seed_realm_config, test_state};
 use aruna_blob::blob::BlobHandler;
 use aruna_core::effects::StorageEffect;
+use aruna_core::key_seal::{SealedSecret, SeedRng, open_sealed};
 use aruna_core::keyspaces::{
     BUCKET_ENCRYPTION_KEYSPACE, BUCKET_HOLDER_KEYSPACE, BUCKET_KEY_KEYSPACE, KEY_COPY_KEYSPACE,
     S3_BUCKET_KEYSPACE, USER_KEYSPACE,
@@ -16,8 +17,8 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BucketInfo};
 use aruna_core::structs::storage::encryption::{
-    BucketEncryption, BucketHolder, BucketKeyRecord, EncryptionMode, GrantState, SealedCopy,
-    public_key_of,
+    BucketEncryption, BucketHolder, BucketKeyRecord, CopyTarget, EncryptionMode, GrantState,
+    SealedCopy, copy_info, public_key_of, seal_copies,
 };
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::user::validation::MERGED_PREFIX;
@@ -334,9 +335,21 @@ async fn merged_holder_unlocks() {
         ..Default::default()
     };
     let key = BucketKeyRef::new(BUCKET_ID, 1);
-    let public = public_key_of(&SecretBytes::new(vec![5; 32])).unwrap();
+    let private = SecretBytes::new(vec![5; 32]);
+    let public = public_key_of(&private).unwrap();
     let record = BucketKeyRecord::new(key, Ulid::from_bytes([8; 16]), public, 1);
-    let sealed = copy(merged, 1);
+    let vault_key = [6; 32];
+    let target = CopyTarget {
+        user_id: merged,
+        key_record: Ulid::from_bytes([1; 16]),
+        key_id: "slot".to_string(),
+        public_key: public_key_of(&SecretBytes::new(vault_key.to_vec())).unwrap(),
+    };
+    let node_id = fixture.state.get_node_id();
+    let (origin, mut rng) = ((realm_id, node_id), SeedRng::new(&[7; 32]));
+    let sealed = seal_copies(key, &public, &private, origin, &[target], 1, &mut rng)
+        .unwrap()
+        .remove(0);
     let rows = [
         (
             S3_BUCKET_KEYSPACE,
@@ -354,7 +367,7 @@ async fn merged_holder_unlocks() {
     for (key_space, key, value) in rows {
         write_row(&fixture.state, key_space, key, value).await;
     }
-    let unlock = |auth: &AuthContext| {
+    let unlock = |auth: &AuthContext, opened: &[u8]| {
         unlock_bucket(
             State(fixture.state.clone()),
             UnrestrictedAuth(auth.clone()),
@@ -364,7 +377,7 @@ async fn merged_holder_unlocks() {
                 generation: 1,
                 duration_ms: None,
             }),
-            Bytes::from(vec![5; 32]),
+            Bytes::copy_from_slice(opened),
         )
     };
     // The group role moved with the merge, or an admin granted the key; a merge must be recorded.
@@ -385,7 +398,7 @@ async fn merged_holder_unlocks() {
             ..fixture.owner.clone()
         };
         assert!(matches!(
-            unlock(&auth).await,
+            unlock(&auth, private.expose()).await,
             Err(ServerError::Refused(StatusCode::CONFLICT, "no_copy", _))
         ));
         let user = User {
@@ -399,7 +412,7 @@ async fn merged_holder_unlocks() {
             )]),
         };
         let actor = Actor {
-            node_id: fixture.state.get_node_id(),
+            node_id,
             user_id: caller,
             realm_id,
         };
@@ -414,8 +427,23 @@ async fn merged_holder_unlocks() {
         .await
         .unwrap();
         assert_eq!(copies.copies.len(), 1);
+        // A client opens the copy with what the answer holds; its own id is not in the seal.
+        let answer = serde_json::to_value(&copies.copies[0]).unwrap();
+        let text = |field: &str| answer[field].as_str().expect(field);
+        let bytes = |field: &str| BASE64_STANDARD.decode(text(field)).unwrap();
+        let sealed = SealedSecret {
+            enc: bytes("enc").try_into().unwrap(),
+            ciphertext: bytes("ciphertext"),
+        };
+        let open = |user_id: UserId| {
+            let record = text("key_record").parse().unwrap();
+            let info = copy_info(realm_id, node_id, key, user_id, record);
+            open_sealed(&vault_key, &sealed, &info, &[])
+        };
+        assert!(open(caller).is_err());
+        let opened = open(text("user_id").parse().unwrap()).unwrap();
         let status = current_status(&fixture.state, BUCKET.into(), info.group_id, caller).await;
         assert!(status.unwrap().caller.ready_copy);
-        assert_eq!(unlock(&auth).await.unwrap().0.state, "unlocked");
+        assert_eq!(unlock(&auth, &opened).await.unwrap().0.state, "unlocked");
     }
 }
