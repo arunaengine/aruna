@@ -217,6 +217,11 @@ async fn renamed_steps(mounts: &Mounts) -> TestResult<()> {
     // The move inside the folder leaves it its new name, the moves out of it a marker.
     let folder = client.lookup(&root, "d").await?;
     client.rename((&folder, "a"), (&folder, "z")).await?;
+    // A lookup finds another file first now, and after the upload once more another one.
+    client.lookup(&root, "d").await?;
+    mounts.put("d/0", b"uploaded").await?;
+    client.lookup(&root, "d").await?;
+    client.remove(&folder, "0").await?;
     client.rename((&folder, "z"), (&root, "z")).await?;
     client.rename((&folder, "b"), (&root, "b")).await?;
     assert_eq!(client.listed(&folder).await?, Vec::new());

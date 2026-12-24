@@ -358,6 +358,8 @@ pub(crate) struct ClaimHandleOperation {
     step: ClaimStep,
     boot: VfsBootState,
     existing: Option<u64>,
+    /// The live row of a folder whose handle rests on another file than the claim.
+    resting: Option<LiveHandle>,
     allocated: Option<HandleAllocation>,
     now_ms: u64,
 }
@@ -366,6 +368,7 @@ pub(crate) struct ClaimHandleOperation {
 enum ClaimStep {
     Rows,
     Existing,
+    Proof,
     Written,
 }
 
@@ -391,6 +394,7 @@ impl Operation for ClaimHandleOperation {
         match self.step {
             ClaimStep::Rows => self.rows_read(result),
             ClaimStep::Existing => self.existing_read(result),
+            ClaimStep::Proof => self.proof_read(result),
             ClaimStep::Written => {
                 result.done()?;
                 self.allocated
@@ -414,6 +418,7 @@ impl ClaimHandleOperation {
             step: ClaimStep::Rows,
             boot: VfsBootState::default(),
             existing: None,
+            resting: None,
             allocated: None,
             now_ms,
         }
@@ -452,10 +457,38 @@ impl ClaimHandleOperation {
                     exclusive_create: live.exclusive_create,
                 }))
             }
+            Some(VfsHandleRow::Live(live))
+                if live.key == self.claim.key
+                    && live.identity.kind() == HandleKind::Directory
+                    && live.detached.is_none() =>
+            {
+                let proof = proof_key(&live.key, &live.identity);
+                self.resting = Some(live);
+                self.step = ClaimStep::Proof;
+                let reads = name_reads(&self.claim.scope.bucket, &proof)?;
+                Ok(Next::Call(IoCall::Read(reads)))
+            }
             // A row bound to an earlier identity is stale; it never names the new life.
             Some(VfsHandleRow::Live(_)) => self.allocate(Some(handle_id)),
             _ => self.allocate(None),
         }
+    }
+
+    /// A folder keeps its handle while the file it rests on lives, whichever file comes first.
+    fn proof_read(&mut self, result: IoResult) -> Result<Next<HandleAllocation>, VfsError> {
+        let [head, token] = aruna_core::rows::values::<2>(result)?;
+        let (head, token) = (head_of(head.as_ref())?, token_of(token.as_ref())?);
+        let (handle_id, live) =
+            (self.existing.zip(self.resting.take())).ok_or(VfsError::Conflict)?;
+        if !identity_holds(&live.identity, head.as_ref(), token) {
+            return self.allocate(Some(handle_id));
+        }
+        Ok(Next::Done(HandleAllocation {
+            handle_id,
+            cookie_id: live.cookie_id,
+            created: false,
+            exclusive_create: live.exclusive_create,
+        }))
     }
 
     fn allocate(&mut self, stale: Option<u64>) -> Result<Next<HandleAllocation>, VfsError> {
