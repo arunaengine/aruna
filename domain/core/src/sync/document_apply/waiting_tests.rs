@@ -198,16 +198,19 @@ fn check_answers_waiting() {
     ));
     assert_ne!(verdict(0, true, &rows(2)), AdminEventValidation::Waiting);
     assert_ne!(verdict(2, true, &rows(1)), AdminEventValidation::Waiting);
-    // A malformed event is refused only then too, or the clock would pass the missing one.
-    event.known_clocks = Some(KnownClocks::default());
-    let verdict = |rows: &Stored| {
+    // A malformed event is refused only then too, with all it names here as for the search. The clock
+    // would pass the missing ones otherwise.
+    event.known_clocks = Some(KnownClocks {
+        rights: clock(6),
+        ..KnownClocks::default()
+    });
+    let verdict = |own: u64, rights_number: u64| {
+        let rows = stored(&[(config(), clock(own)), (rights(), clock(rights_number))]);
         let mut check = check_plan(event.clone());
         check.signature = secret.sign(&event.signing_bytes(&PlacementRef::NIL).unwrap());
-        run(check, rows).output.unwrap().0
+        run(check, &rows).output.unwrap().0
     };
-    assert_eq!(verdict(&rows(1)), AdminEventValidation::Waiting);
-    assert!(matches!(
-        verdict(&rows(2)),
-        AdminEventValidation::Rejected(_)
-    ));
+    assert_eq!(verdict(1, 6), AdminEventValidation::Waiting);
+    assert_eq!(verdict(2, 5), AdminEventValidation::Waiting);
+    assert!(matches!(verdict(2, 6), AdminEventValidation::Rejected(_)));
 }

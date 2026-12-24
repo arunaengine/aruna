@@ -575,9 +575,12 @@ pub fn validate_admin_event(
         shape = Err("admin event does not name what its target is judged by".to_string());
     }
     if let Err(reason) = shape {
-        // The clock must not pass events that are not here yet.
+        // The clock must not pass events that are not here yet, and the search needs all of them.
         let state = reducer_state(rows, &event.target)?;
-        if family != AdminOperationFamily::Distribution && !observed_here(state.as_ref(), plan) {
+        let known = event.known_clocks.clone().unwrap_or_default();
+        let here = observed_here(state.as_ref(), plan)
+            && realm_snapshot(rows, &mut None, plan.realm_id, &known)?.covers(&known);
+        if family != AdminOperationFamily::Distribution && !here {
             return Ok(AdminEventValidation::Waiting);
         }
         return reject(&reason);

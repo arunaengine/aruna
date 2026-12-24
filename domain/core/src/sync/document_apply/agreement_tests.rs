@@ -366,7 +366,15 @@ impl World {
             return;
         }
         if lie.malformed {
-            known = known.is_none().then(KnownClocks::default);
+            let never = lie.ahead.is_some_and(|(.., never)| never);
+            let rights = match never {
+                true => AdminDocumentClock::default().with_observed(public(0), NEVER),
+                false => self.state(lie.view, Subject::Rights).clock,
+            };
+            known = known.is_none().then(|| KnownClocks {
+                rights,
+                ..KnownClocks::default()
+            });
         }
         let op = operation(change);
         let event = self.event(
