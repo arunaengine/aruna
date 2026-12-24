@@ -719,6 +719,20 @@ async fn relayed_eviction_applies() {
     assert_eq!((covered, present), (true, true));
 }
 
+// Installs the holder set of a topic whose history was compared with the other holders.
+async fn install_set(
+    service: &DocumentSyncService,
+    topic: ::irokle::TopicId,
+    (members, publishers): (&[NodeId], &[NodeId]),
+) {
+    let (none, topics) = (BTreeSet::new(), BTreeSet::from([topic]));
+    let (members, publishers) = (members.to_vec(), publishers.to_vec());
+    let set = service
+        .reconcile_shard_membership(&[topic], members, publishers, &none, &topics)
+        .await;
+    set.expect("the holder set installs");
+}
+
 // A target of a moving shard learns first that it became a holder, and publishes. A node that still
 // has it as a mere member must not refuse its document for good.
 #[tokio::test]
@@ -734,21 +748,17 @@ async fn early_holder_waits() {
     let document = publishable(lifecycle_event(&create));
     let event = early.publish_documents(vec![document], Vec::new()).await;
     assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
-    let install = async |publishers: &[NodeId]| {
-        let (none, verified) = (BTreeSet::new(), BTreeSet::from([topic]));
-        let (topics, members, publishers) = ([topic], nodes.to_vec(), publishers.to_vec());
-        let set =
-            service.reconcile_shard_membership(&topics, members, publishers, &none, &verified);
-        set.await.expect("the holder set installs");
-    };
+    // The same set installed again must not let the document in as history either.
+    for _ in 0..2 {
+        install_set(&service, topic, (&nodes, &nodes[1..])).await;
+        exchange(&early, &service, &[topic], || false);
+        service.reconcile_document_topics([topic]).await.unwrap();
+        assert!(refused(&storage).await.is_empty(), "refused for good");
+        let present = row_of(&storage, &logged(&create)).await.is_some();
+        assert!(!present, "let in too early");
+    }
 
-    install(&nodes[1..]).await;
-    exchange(&early, &service, &[topic], || false);
-    service.reconcile_document_topics([topic]).await.unwrap();
-    assert!(refused(&storage).await.is_empty(), "refused for good");
-    assert!(row_of(&storage, &logged(&create)).await.is_none());
-
-    install(&nodes).await;
+    install_set(&service, topic, (&nodes, &nodes)).await;
     service.reconcile_document_topics([topic]).await.unwrap();
     let present = row_of(&storage, &logged(&create)).await.is_some();
     early.shutdown().await;
