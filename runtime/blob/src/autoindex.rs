@@ -227,7 +227,7 @@ impl<'guard> HttpIndexClient<'guard> {
             StagingSourceError::ListError(format!("http request failed: {}", error.without_url()))
         })? {
             if body.len() + chunk.len() > MAX_INDEX_BYTES {
-                return Err(StagingSourceError::NoIndex(
+                return Err(StagingSourceError::ListError(
                     "directory index response exceeds the size limit".to_string(),
                 ));
             }

@@ -384,7 +384,7 @@ async fn index_size_bounded() {
     assert_eq!(entries.len(), 1);
     let error = list("over").await.unwrap_err();
     assert!(
-        matches!(&error, StagingSourceError::NoIndex(message) if message.contains("size limit")),
+        matches!(&error, StagingSourceError::ListError(message) if message.contains("size limit")),
         "{error:?}"
     );
 
