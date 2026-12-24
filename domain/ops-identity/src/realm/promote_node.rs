@@ -10,7 +10,8 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::PeerRequestError;
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
-use aruna_core::structs::identity::auth::Actor;
+use aruna_core::request_policy::PolicyRequestExtras;
+use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::realm::{
     METADATA_REPLICATION_FACTOR, RealmConfigDocument, RealmNodeKind,
 };
@@ -18,7 +19,12 @@ use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use thiserror::Error;
+use tracing::warn;
 
+use crate::auth::check_permissions::CheckPermissionsConfig;
+use crate::auth::checked_write::CheckedWrite;
+use crate::auth::error::AuthorizeError;
+use crate::auth::request_authorization::AuthorizeOperation;
 use crate::document_repository::{GetConfigError, GetConfigOperation};
 use crate::realm::ensure_config::{EnsureConfigError, EnsureConfigOperation, EnsureConfigParams};
 use crate::realm::mutate_placement::{is_management, node_kind};
@@ -31,6 +37,8 @@ use aruna_core::metadata::protocol::{
 pub struct PromoteNodeConfig {
     /// The serving management node and the realm admin calling it.
     pub actor: Actor,
+    /// The caller's own token context, so a path-restricted credential stays restricted.
+    pub auth_context: AuthContext,
     pub node_id: NodeId,
     pub realm_signing_key: SigningKey,
 }
@@ -59,6 +67,10 @@ pub enum PromoteNodeError {
     #[error("the realm key could not be encoded")]
     KeyEncoding,
     #[error(transparent)]
+    Authorize(#[from] AuthorizeError),
+    #[error("the caller lost the right to promote after the node got the realm key")]
+    NotRecorded,
+    #[error(transparent)]
     Ensure(#[from] EnsureConfigError),
 }
 
@@ -78,6 +90,7 @@ impl From<IoError> for PromoteNodeError {
 #[derive(Debug, PartialEq)]
 enum Stage {
     Config,
+    Authorize,
     Handoff,
     List { attempts: usize },
     Check,
@@ -86,9 +99,9 @@ enum Stage {
 
 type PromoteTurn = Result<Next<bool>, PromoteNodeError>;
 
-/// Hands the key first: an unreachable node leaves the realm unchanged and the call can be
-/// repeated. Only a confirmed hand-off marks the node as management. `true` means the node's
-/// own config lists it, so its next start applies the promotion.
+/// Hands the key first, so an unreachable node leaves the realm unchanged. Only a confirmed
+/// hand-off marks the node as management; both steps check the caller's right. `true` means the
+/// node's own config lists it, so its next start applies the promotion.
 #[derive(Debug, PartialEq)]
 pub struct PromoteNodeOperation {
     config: PromoteNodeConfig,
@@ -116,8 +129,29 @@ impl PromoteNodeOperation {
         Ok(peer_call(self.config.node_id, frame, self.remaining()))
     }
 
-    fn hand_key(&mut self, document: &RealmConfigDocument) -> PromoteTurn {
-        check_target(document, self.config.actor.node_id, self.config.node_id)?;
+    /// The right to promote a node, the same that allows a management onboarding secret.
+    fn permission(&self) -> CheckPermissionsConfig {
+        CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: format!("/{}/admin/onboarding", self.config.actor.realm_id),
+            required_permission: Permission::WRITE,
+        }
+    }
+
+    fn authorize(&mut self) -> PromoteTurn {
+        self.stage = Stage::Authorize;
+        let right = self.permission();
+        Ok(Next::Call(IoCall::child(AuthorizeOperation::new(
+            self.config.actor.realm_id,
+            &right.auth_context,
+            &right.path,
+            &right.required_permission,
+            PolicyRequestExtras::rest(),
+        ))))
+    }
+
+    /// Runs right after the check of the caller; no other call may stand between them.
+    fn hand_key(&mut self) -> PromoteTurn {
         let pem = (self.config.realm_signing_key)
             .to_pkcs8_pem(LineEnding::default())
             .map_err(|_| PromoteNodeError::KeyEncoding)?;
@@ -130,17 +164,26 @@ impl PromoteNodeOperation {
 
     fn list(&mut self, attempts: usize) -> PromoteTurn {
         self.stage = Stage::List { attempts };
-        Ok(Next::Call(IoCall::child(EnsureConfigOperation::new(
-            EnsureConfigParams {
-                actor: self.config.actor.clone(),
-                target_node_id: self.config.node_id,
-                target_node_kind: RealmNodeKind::Management,
-                metadata_replication_factor: METADATA_REPLICATION_FACTOR,
-                realm_description: String::new(),
-                create_if_missing: false,
-                reject_kind_mismatch: false,
-            },
-        ))))
+        let list = EnsureConfigOperation::new(EnsureConfigParams {
+            actor: self.config.actor.clone(),
+            target_node_id: self.config.node_id,
+            target_node_kind: RealmNodeKind::Management,
+            metadata_replication_factor: METADATA_REPLICATION_FACTOR,
+            realm_description: String::new(),
+            create_if_missing: false,
+            reject_kind_mismatch: false,
+        });
+        let list = CheckedWrite::new(Some(self.permission()), list);
+        Ok(Next::Call(IoCall::child(list)))
+    }
+
+    fn not_recorded(&self) -> PromoteTurn {
+        warn!(
+            node = %self.config.node_id,
+            user = %self.config.actor.user_id,
+            "The user lost the right to promote this node after it got the realm key; not recorded"
+        );
+        Err(PromoteNodeError::NotRecorded)
     }
 
     /// The config change reaches the node by replication, which may lag behind the local write.
@@ -184,7 +227,12 @@ impl Operation for PromoteNodeOperation {
                 let document = result
                     .child::<RealmConfigDocument, GetConfigError>()?
                     .map_err(|_| PromoteNodeError::ConfigMissing)?;
-                self.hand_key(&document)
+                check_target(&document, self.config.actor.node_id, self.config.node_id)?;
+                self.authorize()
+            }
+            Stage::Authorize => {
+                result.child::<(), AuthorizeError>()??;
+                self.hand_key()
             }
             Stage::Handoff => {
                 handoff_outcome(peer_reply(self.config.node_id, result)?)?;
@@ -193,16 +241,16 @@ impl Operation for PromoteNodeOperation {
             // Other writers of the realm configuration, such as a joining node's sync, can win
             // the commit; a refused commit wrote nothing, so the listing runs again.
             Stage::List { attempts } => {
-                match result.child::<RealmConfigDocument, EnsureConfigError>()? {
+                match result.child::<Option<RealmConfigDocument>, EnsureConfigError>()? {
                     Err(EnsureConfigError::StorageError(StorageError::TransactionConflict))
                         if attempts < LIST_ATTEMPTS =>
                     {
                         self.list(attempts + 1)
                     }
-                    listed => {
-                        listed?;
-                        self.check()
-                    }
+                    listed => match listed? {
+                        Some(_) => self.check(),
+                        None => self.not_recorded(),
+                    },
                 }
             }
             Stage::Check => match peer_reply(self.config.node_id, result)? {
@@ -279,8 +327,16 @@ mod tests {
     use aruna_core::calls::ChildOutcome;
     use aruna_core::effects::{Effect, NetEffect};
     use aruna_core::events::{Event, MetadataAnswer, NetEvent};
+    use aruna_core::keyspaces::AUTH_KEYSPACE;
     use aruna_core::metadata::protocol::decode_message;
-    use aruna_core::structs::identity::realm::RealmId;
+    use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
+    use aruna_core::types::{Key, KeySpace, Value};
+    use aruna_core::user::id::UserId;
+    use aruna_runner::driver::drive;
+    use aruna_runner::testing::memory_context;
+
+    use crate::realm::claim_admin::{ClaimInitialInput, ClaimInitialOperation};
+    use crate::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
 
     /// Node ids in ascending order of `rank`, so a test knows which one owns database requests.
     fn node(rank: u8) -> NodeId {
@@ -367,27 +423,37 @@ mod tests {
     const START_MS: u64 = 1_000_000;
 
     fn operation() -> (PromoteNodeOperation, RealmConfigDocument) {
-        let (key, realm_id, document) = realm();
-        let config = PromoteNodeConfig {
-            actor: Actor {
-                node_id: node(1),
-                user_id: aruna_core::user::id::UserId::nil(realm_id),
-                realm_id,
-            },
-            node_id: node(2),
-            realm_signing_key: key,
-        };
-        let mut operation = PromoteNodeOperation::new(config);
+        let (key, _, document) = realm();
+        let mut operation = PromoteNodeOperation::new(promotion(key));
         operation.stamp(START_MS);
         (operation, document)
+    }
+
+    fn promotion(realm_signing_key: SigningKey) -> PromoteNodeConfig {
+        let realm_id = RealmId::from_bytes(realm_signing_key.verifying_key().to_bytes());
+        let actor = Actor {
+            node_id: node(1),
+            user_id: UserId::local(ulid::Ulid::from_bytes([1; 16]), realm_id),
+            realm_id,
+        };
+        PromoteNodeConfig {
+            auth_context: AuthContext::from(&actor),
+            actor,
+            node_id: node(2),
+            realm_signing_key,
+        }
     }
 
     fn config_answer(document: RealmConfigDocument) -> IoResult {
         IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(document)))
     }
 
+    fn authorized(verdict: Result<(), AuthorizeError>) -> IoResult {
+        IoResult::Child(ChildOutcome::new(verdict))
+    }
+
     fn listed(result: Result<RealmConfigDocument, EnsureConfigError>) -> IoResult {
-        IoResult::Child(ChildOutcome::new(result))
+        IoResult::Child(ChildOutcome::new(result.map(Some)))
     }
 
     fn peer_says(message: &MetadataTransportMessage) -> IoResult {
@@ -422,7 +488,9 @@ mod tests {
     fn listed_operation() -> (PromoteNodeOperation, RealmConfigDocument) {
         let (mut operation, document) = operation();
         operation.first().unwrap();
-        let handed = sent(operation.next(config_answer(document.clone())));
+        let check = operation.next(config_answer(document.clone()));
+        assert!(matches!(check, Ok(Next::Call(IoCall::Child(_)))));
+        let handed = sent(operation.next(authorized(Ok(()))));
         assert!(matches!(
             handed.0,
             MetadataTransportMessage::HandRealmKey { .. }
@@ -431,6 +499,125 @@ mod tests {
         let turn = operation.next(peer_says(&stored()));
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
         (operation, document)
+    }
+
+    // The caller lost the right between the route's check and the sending. No message leaves.
+    #[test]
+    fn denied_sends_nothing() {
+        let (mut operation, document) = operation();
+        operation.first().unwrap();
+        let check = operation.next(config_answer(document));
+        assert!(matches!(check, Ok(Next::Call(IoCall::Child(_)))));
+        let denied = AuthorizeError::PermissionDenied;
+        assert_eq!(
+            operation.next(authorized(Err(denied))),
+            Err(PromoteNodeError::Authorize(
+                AuthorizeError::PermissionDenied
+            ))
+        );
+    }
+
+    /// Runs a promotion on a real storage and answers for the other node. `rows` of another
+    /// change are stored while the key is on its way.
+    #[derive(Debug, PartialEq)]
+    struct Answered {
+        operation: PromoteNodeOperation,
+        rows: Vec<(KeySpace, Key, Value)>,
+        handed: bool,
+    }
+
+    impl Answered {
+        fn turn(&mut self, turn: PromoteTurn) -> PromoteTurn {
+            if !matches!(turn, Ok(Next::Call(IoCall::Effect(_)))) {
+                return turn;
+            }
+            let (message, _) = sent(turn);
+            if message == MetadataTransportMessage::PromotionCheck {
+                return self.operation.next(peer_says(&ready(true)));
+            }
+            self.handed = true;
+            Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.rows))))
+        }
+    }
+
+    impl Operation for Answered {
+        type Output = bool;
+        type Error = PromoteNodeError;
+
+        fn stamp(&mut self, now_ms: u64) {
+            self.operation.stamp(now_ms);
+        }
+
+        fn first(&mut self) -> PromoteTurn {
+            let turn = self.operation.first();
+            self.turn(turn)
+        }
+
+        fn next(&mut self, result: IoResult) -> PromoteTurn {
+            let result = match std::mem::take(&mut self.handed) {
+                true => peer_says(&stored()),
+                false => result,
+            };
+            let turn = self.operation.next(result);
+            self.turn(turn)
+        }
+    }
+
+    /// Promotes a server of a new realm, and answers how the realm lists that node afterwards.
+    async fn promoted(withdrawn: bool) -> (Result<bool, PromoteNodeError>, Option<RealmNodeKind>) {
+        let context = memory_context();
+        let config = promotion(aruna_core::keys::generate_signing_key());
+        let (actor, node_id) = (config.actor.clone(), config.node_id);
+        let realm = CreateRealmOperation::new(CreateRealmConfig {
+            actor: actor.clone(),
+            realm_description: String::new(),
+            oidc_providers: Vec::new(),
+            node_location: None,
+            node_weight: None,
+            node_labels: Default::default(),
+        });
+        drive(realm, &context).await.unwrap();
+        let claim = ClaimInitialInput {
+            actor: actor.clone(),
+        };
+        drive(ClaimInitialOperation::new(claim), &context)
+            .await
+            .unwrap();
+        let server = EnsureConfigOperation::new(EnsureConfigParams {
+            actor: actor.clone(),
+            target_node_id: node_id,
+            target_node_kind: RealmNodeKind::Server,
+            metadata_replication_factor: METADATA_REPLICATION_FACTOR,
+            realm_description: String::new(),
+            create_if_missing: false,
+            reject_kind_mismatch: false,
+        });
+        drive(server, &context).await.unwrap();
+
+        let nobody = RealmAuthorizationDocument::default_realm_doc(actor.realm_id);
+        let key = Key::from(actor.realm_id.as_bytes().to_vec());
+        let row = (AUTH_KEYSPACE, key, nobody.to_bytes(&actor).unwrap().into());
+        let promotion = Answered {
+            operation: PromoteNodeOperation::new(config),
+            rows: Vec::from_iter(withdrawn.then_some(row)),
+            handed: false,
+        };
+        let result = drive(promotion, &context).await;
+        let document = drive(GetConfigOperation::new(actor.realm_id), &context).await;
+        (result, node_kind(&document.unwrap(), node_id))
+    }
+
+    #[tokio::test]
+    async fn right_records_node() {
+        let kind = Some(RealmNodeKind::Management);
+        assert_eq!(promoted(false).await, (Ok(true), kind));
+    }
+
+    // The right goes while the key is on its way. The realm does not list the node then.
+    #[tokio::test]
+    async fn lost_right_unrecorded() {
+        let refused = Err(PromoteNodeError::NotRecorded);
+        assert_eq!(promoted(true).await, (refused, Some(RealmNodeKind::Server)));
     }
 
     #[test]
