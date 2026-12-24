@@ -85,7 +85,7 @@ pub(super) type SourceRefusal = (SourceAuthorizationError, Option<GroupId>);
 
 type JobResult = Result<BlobJobOutcome, String>;
 
-type JobTurn = Turn<JobRun>;
+type JobTurn = Turn<JobResult>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobDrainResult {
@@ -268,7 +268,6 @@ pub struct ProcessBatchOperation<T> {
     job_count: usize,
     oldest_lag_ms: u64,
     singles: VecDeque<Job>,
-    relationships: Relationships,
     succeeded: usize,
     failed: usize,
 }
@@ -279,7 +278,7 @@ enum BatchStep {
     Bootstrap,
     Scan,
     Deliver,
-    Relationships,
+    Relationship(Box<Job>),
     Job(Box<Job>),
     Retired,
     Rescheduled,
@@ -328,17 +327,13 @@ impl<T: PageTransport> Operation for ProcessBatchOperation<T> {
                 let pages = result.child::<PageReport, BlobQueueError>()??;
                 self.delivered(pages)
             }
-            BatchStep::Relationships => {
-                self.relationships = result.child::<Relationships, BlobQueueError>()??;
-                self.next_job()
+            BatchStep::Relationship(job) => {
+                let found = result.child::<Relationships, BlobQueueError>()??;
+                self.run_job(*job, found.into_values().next())
             }
             BatchStep::Job(job) => {
-                let run = result.child::<JobRun, BlobQueueError>()?;
-                let run = run.unwrap_or_else(|error| JobRun {
-                    result: Err(error.to_string()),
-                    cached: None,
-                });
-                self.job_done(*job, run)
+                let run = result.child::<JobResult, BlobQueueError>()?;
+                self.job_done(*job, run.unwrap_or_else(|error| Err(error.to_string())))
             }
             BatchStep::Retired => {
                 result.child::<(), BlobQueueError>()??;
@@ -386,7 +381,6 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
             job_count: 0,
             oldest_lag_ms: 0,
             singles: VecDeque::new(),
-            relationships: HashMap::new(),
             succeeded: 0,
             failed: 0,
         }
@@ -447,19 +441,20 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
         }
         self.succeeded = pages.delivered;
         self.failed = pages.failed;
-        let read = JobRelationshipsOperation::new(self.singles.make_contiguous());
-        self.call(BatchStep::Relationships, IoCall::child(read))
+        self.next_job()
     }
 
     fn next_job(&mut self) -> BatchTurn {
-        let Some((key, job)) = self.singles.pop_front() else {
+        let Some(job) = self.singles.pop_front() else {
             let advance = AdvanceCursorOperation::new(std::mem::take(&mut self.next_cursor));
             return self.call(BatchStep::Cursor, IoCall::child(advance));
         };
-        let relationship = job.relationship_id.and_then(|relationship_id| {
-            let id = (job.input.bucket.clone(), relationship_id);
-            self.relationships.get(&id).cloned()
-        });
+        // Read again for each job: a pause while the last copy ran must stop this one.
+        let read = JobRelationshipsOperation::new(std::slice::from_ref(&job));
+        self.call(BatchStep::Relationship(Box::new(job)), IoCall::child(read))
+    }
+
+    fn run_job(&mut self, (key, job): Job, relationship: Option<SyncRelationship>) -> BatchTurn {
         let run = ProcessJobOperation::new(
             job.clone(),
             relationship,
@@ -482,15 +477,8 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
         self.call(BatchStep::Rescheduled, settle.into_call())
     }
 
-    fn job_done(&mut self, job: Job, run: JobRun) -> BatchTurn {
-        if let (Some(id), Some((relationship, stored))) = (job.1.relationship_id, run.cached) {
-            let key = (job.1.input.bucket.clone(), id);
-            match stored {
-                true => self.relationships.insert(key, relationship),
-                false => self.relationships.remove(&key),
-            };
-        }
-        match run.result {
+    fn job_done(&mut self, job: Job, run: JobResult) -> BatchTurn {
+        match run {
             Ok(outcome @ (BlobJobOutcome::Completed | BlobJobOutcome::Retired)) => {
                 self.succeeded = self.succeeded.saturating_add(1);
                 self.retire(job, &outcome)
@@ -1014,7 +1002,6 @@ struct ProcessJobOperation {
     operation: Option<ReplicateScopeOperation>,
     watch_group: Option<GroupId>,
     creator: Option<AuthContext>,
-    cached: Option<(SyncRelationship, bool)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1032,7 +1019,7 @@ enum JobStep {
 }
 
 impl Operation for ProcessJobOperation {
-    type Output = JobRun;
+    type Output = JobResult;
     type Error = BlobQueueError;
 
     fn stamp(&mut self, now_ms: u64) {
@@ -1134,7 +1121,6 @@ impl ProcessJobOperation {
             operation: None,
             watch_group: None,
             creator: None,
-            cached: None,
         }
     }
 
@@ -1144,10 +1130,7 @@ impl ProcessJobOperation {
     }
 
     fn finish(&mut self, result: JobResult) -> JobTurn {
-        Ok(Next::Done(JobRun {
-            result,
-            cached: self.cached.take(),
-        }))
+        Ok(Next::Done(result))
     }
 
     fn local_node(&self) -> Result<NodeId, String> {
@@ -1381,7 +1364,6 @@ impl ProcessJobOperation {
         let Some(relationship) = self.relationship.as_ref() else {
             return self.after_store(after);
         };
-        self.cached = Some((relationship.clone(), stored));
         let event = watch.filter(|_| stored).zip(self.watch_group).and_then(
             |((versions, error), group_id)| {
                 sync_event(
@@ -1453,11 +1435,24 @@ impl ProcessJobOperation {
         if result.failed == 0 {
             let outcome = AfterStore::Finish(Ok(BlobJobOutcome::Completed));
             if let Some(relationship) = self.relationship.as_mut() {
+                // Without a failure the text is the note on left out files, which only a run or
+                // a copy replaces.
+                let idle = matches!(self.job.input.target, ReplicateScopeTarget::Version { .. })
+                    && result.replicated == 0
+                    && relationship.status.counters.consecutive_failures == 0;
+                let note = relationship.status.last_error.take().filter(|_| idle);
                 mark_success(
                     relationship,
                     (result.replicated, result.replicated_bytes),
                     self.now_ms,
                 );
+                relationship.status.last_error = note;
+                if result.unverified > 0 {
+                    relationship.status.last_error = Some(format!(
+                        "linked files left out, their source gives nothing to verify them with: {}",
+                        result.unverified
+                    ));
+                }
             }
             return self.store(Some((result.replicated, None)), outcome);
         }
@@ -1525,13 +1520,6 @@ impl ProcessJobOperation {
         let watch = Some((0, Some(error.clone())));
         self.store(watch, AfterStore::Finish(Err(error)))
     }
-}
-
-/// How one job's run ended, and the relationship status it stored, with whether it was taken.
-#[derive(Debug, PartialEq)]
-struct JobRun {
-    result: JobResult,
-    cached: Option<(SyncRelationship, bool)>,
 }
 
 /// What follows a stored relationship status.
@@ -1818,7 +1806,7 @@ mod step_tests {
         let Ok(Next::Done(run)) = job.next(IoResult::Child(ChildOutcome::new(outcome))) else {
             panic!("the job run ends after its scope");
         };
-        run.result
+        run
     }
 
     #[test]

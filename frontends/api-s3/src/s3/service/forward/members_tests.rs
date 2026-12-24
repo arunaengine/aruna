@@ -1806,3 +1806,69 @@ async fn copy_read_marked() {
     let text = service.answer_text(answer.unwrap()).await.unwrap();
     assert_eq!(text, "k/1");
 }
+
+/// The errors of a replication rule from and to a bucket whose set has `count` members.
+async fn rule_errors(count: u8, boundaries: &[&str]) -> Vec<Option<String>> {
+    use aruna_core::structs::storage::replication::ArunaArn;
+    use s3s::dto::{
+        Destination, PutBucketReplicationInput, ReplicationConfiguration, ReplicationRule,
+        ReplicationRuleStatus,
+    };
+    let members = members(count, boundaries, 0).await;
+    let node = &members.nodes[0];
+    let bound = node.bucket().await;
+    let mut plain = bound.clone();
+    plain.distribution = None;
+    let create = aruna_ops_data::s3::bucket::create::CreateBucketOperation::new;
+    let create = create("plain".to_string(), plain.clone());
+    let created = aruna_runner::driver::drive(create, node.service.state.as_ref()).await;
+    created.unwrap();
+    let mut codes = Vec::new();
+    for (source, target, info) in [(BUCKET, "plain", bound), ("plain", BUCKET, plain)] {
+        let target = ArunaArn::s3_bucket(members.realm_id, node.node_id(), target).unwrap();
+        let rule = ReplicationRule {
+            delete_marker_replication: None,
+            destination: Destination {
+                access_control_translation: None,
+                account: None,
+                bucket: target.to_string(),
+                encryption_configuration: None,
+                metrics: None,
+                replication_time: None,
+                storage_class: None,
+            },
+            existing_object_replication: None,
+            filter: None,
+            id: None,
+            prefix: None,
+            priority: None,
+            source_selection_criteria: None,
+            status: ReplicationRuleStatus::from_static(ReplicationRuleStatus::ENABLED),
+        };
+        let input = PutBucketReplicationInput {
+            bucket: source.to_string(),
+            replication_configuration: ReplicationConfiguration {
+                role: "arn:aruna:replication-role".to_string(),
+                rules: vec![rule],
+            },
+            checksum_algorithm: None,
+            content_md5: None,
+            expected_bucket_owner: None,
+            token: None,
+        };
+        let put = request(input, Method::PUT, members.user_on(0), info);
+        let answer = node.service.put_bucket_replication(put).await;
+        codes.push(answer.err().map(|error| error.code().as_str().to_string()));
+    }
+    codes
+}
+
+// A bucket stored on several nodes is neither the source nor the target of a replication rule.
+// The only member of a set has every file, so its bucket is a source.
+#[tokio::test]
+async fn replication_refused() {
+    let refused = Some("InvalidRequest".to_string());
+    let several = rule_errors(2, &["h"]).await;
+    assert_eq!(several, [refused.clone(), refused.clone()]);
+    assert_eq!(rule_errors(1, &[]).await, [None, refused]);
+}

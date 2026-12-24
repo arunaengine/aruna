@@ -461,6 +461,44 @@ fn read_only_refused() {
 }
 
 #[test]
+fn bound_target_refused() {
+    // A bucket stored on several nodes takes no sync, which only a caller with WRITE learns.
+    use super::mirror::{MirrorRequest, MirrorServeOperation};
+    use crate::distribution::test_record::{binding, record};
+    use crate::s3::bucket::write_guard::BucketGuardError;
+    use aruna_ops_identity::auth::error::AuthorizeError;
+    let realm_id = RealmId([1u8; 32]);
+    let caller = caller_of(realm_id);
+    let mut stored = relationship("source");
+    stored.created_by = caller.user_id;
+    let mut bucket = super::mirror::sync_bucket(ulid::Ulid::from_bytes([4u8; 16]), &stored);
+    bucket.distribution = Some(binding(&record(true).0, 1, 5));
+    for (allowed, reason) in [
+        (Ok(()), "distributed_bucket"),
+        (Err(AuthorizeError::PermissionDenied), "access_denied"),
+    ] {
+        let request = MirrorRequest {
+            token: Some(aruna_core::metadata::AuthToken::Internal(caller.clone())),
+            relationship: stored.clone(),
+            source_group: Some(ulid::Ulid::from_bytes([4u8; 16])),
+            extras: Some(aruna_core::request_policy::PolicyRequestExtras::rest()),
+            delete: false,
+            rollback: false,
+        };
+        let mut mirror = MirrorServeOperation::new(node(1), Some((node(2), realm_id)), request);
+        assert!(runs_child(mirror.first()));
+        let accepted: Result<AuthContext, aruna_core::events::PeerAuthRefusal> = Ok(caller.clone());
+        assert!(runs_child(mirror.next(child(accepted))));
+        let guarded: Result<(), BucketGuardError> = Ok(());
+        assert!(runs_child(mirror.next(child(guarded))));
+        let found: Result<_, GetBucketError> = Ok(bucket.clone());
+        assert!(runs_child(mirror.next(child(found))));
+        let refused = MetadataTransportMessage::Reject(reason.to_string());
+        assert_eq!(mirror.next(child(allowed)), Ok(Next::Done(refused)));
+    }
+}
+
+#[test]
 fn refused_forward_prefixed() {
     use super::forwards::ForwardReply;
     let error = IoError::Unexpected {
