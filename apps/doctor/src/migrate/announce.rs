@@ -74,6 +74,23 @@ pub(super) fn announce_documents(run: &mut Run<'_>) -> Result<(), BackupError> {
              transition. That release has no way to abort one"
         ));
     }
+    // Until its report a former holder may be the only one with a change, and it announces none.
+    let node = announcer.node;
+    let owed = announcer.config.placement_transitions.iter().map(|change| {
+        let moved = change.completed.iter().map(|entry| entry.bucket);
+        moved
+            .filter(|bucket| change.departing_holders(*bucket).contains(&node))
+            .filter(|bucket| !change.drain_reported(*bucket, node))
+            .count()
+    });
+    let owed: usize = owed.sum();
+    if owed > 0 {
+        run.problems.push(format!(
+            "{owed} shards moved away from this node, and it has not reported yet that it sent all \
+             their changes. Start all nodes of the old release again and keep them running. The \
+             report comes on its own, at the earliest an hour after the end of the move"
+        ));
+    }
     announcer.announce_events(run)?;
     announcer.read_rows(run, SHARD_MANIFEST_KEYSPACE, Announcer::announce_listed)?;
     announcer.read_rows(run, SYNC_REVISION_KEYSPACE, Announcer::announce_watch)?;

@@ -29,6 +29,7 @@ use aruna_core::structs::execution::job::rows::ClaimGuard;
 use aruna_core::structs::execution::notification_watch::WatchSubscription;
 use aruna_core::structs::execution::offered_directory::OfferedDirectory;
 use aruna_core::structs::execution::source_connector::{SourceConnector, SourceConnectorSecret};
+use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::RealmAuthorizationDocument;
 use aruna_core::structs::identity::s3_session::S3Session;
@@ -48,7 +49,7 @@ use aruna_core::structs::storage::blob::{
     CurrentVersionPointer, ManagedCopyRecord, UserAccess,
 };
 use aruna_core::structs::storage::broken::StorageCheck;
-use aruna_core::structs::storage::bucket_metadata::BucketMetadata;
+use aruna_core::structs::storage::bucket_metadata::StoredMetadata;
 use aruna_core::structs::storage::cleanup::ReclaimCandidate;
 use aruna_core::structs::storage::data::link::LinkPosting;
 use aruna_core::structs::storage::delete_audit::BlobAuditRecord;
@@ -195,7 +196,7 @@ pub(super) fn read_row(
         | names::PROVIDER_OWNER_KEYSPACE => read::<BTreeSet<String>>(value)?,
         names::S3_SESSION_KEYSPACE => read::<S3Session>(value)?,
         names::S3_BUCKET_KEYSPACE => checked(value, BucketInfo::from_bytes)?,
-        names::BUCKET_METADATA_KEYSPACE => read::<BucketMetadata>(value)?,
+        names::BUCKET_METADATA_KEYSPACE => read::<StoredMetadata>(value)?,
         names::RELATIONSHIP_OUT_KEYSPACE | names::RELATIONSHIP_IN_KEYSPACE => {
             checked(value, SyncRelationship::from_bytes)?
         }
@@ -214,7 +215,8 @@ pub(super) fn read_row(
         names::BACKEND_IMPORT_KEYSPACE => read::<BackendImport>(value)?,
         names::IMPORTED_OBJECT_KEYSPACE => read::<ImportedObject>(value)?,
         names::IMPORT_INTENT_KEYSPACE => read::<WriteIntent>(value)?,
-        names::IMPORT_PATTERN_KEYSPACE => read::<DiscoveryRules>(value)?,
+        names::IMPORT_PATTERN_KEYSPACE => read::<Vec<String>>(value)?,
+        names::IMPORT_DISCOVERY_KEYSPACE => read::<DiscoveryRules>(value)?,
         names::OFFERED_DIRECTORY_KEYSPACE => read::<OfferedDirectory>(value)?,
         names::SOURCE_INDEX_KEYSPACE => read::<SourceConnector>(value)?,
         names::CONNECTOR_INDEX_KEYSPACE => read::<RepositoryConnector>(value)?,
@@ -231,7 +233,13 @@ pub(super) fn read_row(
         names::JOB_CLAIM_KEYSPACE => read::<ClaimGuard>(value)?,
         names::FAMILY_TOMBSTONE_KEYSPACE => read::<FamilyTombstone>(value)?,
         names::JOB_RESERVATION_KEYSPACE => read::<JobReservationRecord>(value)?,
-        names::KEY_WAIT_KEYSPACE => read::<Vec<KeyWait>>(value)?,
+        names::KEY_WAIT_KEYSPACE => match key.first() {
+            Some(b'j') => read::<Vec<KeyWait>>(value)?,
+            Some(b'k') => empty(value)?,
+            // Jobs of other nodes, with the user each one runs for.
+            Some(b'r' | b'd') => read::<AuthContext>(value)?,
+            _ => return Err(RowError::unreadable("its key names no waiting job")),
+        },
         names::FAMILY_RECORD_KEYSPACE | names::OUTPUT_RECORD_KEYSPACE => {
             read::<JobRecordEnvelope>(value)?
         }
@@ -303,6 +311,7 @@ mod tests {
     use super::super::tests::OldFolder;
     use super::*;
     use crate::tests::fixtures::named_kind;
+    use aruna_core::structs::identity::realm::RealmId;
 
     /// The old rows are read, and a byte after any value whose form is known is found.
     #[test]
@@ -327,6 +336,43 @@ mod tests {
             }
             assert!(odd.is_empty(), "node {number}: {odd:?}");
             assert!(known > 900, "{known}");
+        }
+    }
+
+    /// Forms that no packed realm holds, as the writers of release 3.0.0-alpha.159 stored them.
+    #[test]
+    fn written_forms_read() {
+        let folder = OldFolder::new(named_kind(), 1);
+        let old = folder.open();
+        let bytes = |value: Result<Vec<u8>, postcard::Error>| value.unwrap();
+        let metadata = StoredMetadata {
+            incarnation: 2,
+            metadata: Default::default(),
+        };
+        let metadata = bytes(postcard::to_allocvec(&metadata));
+        let patterns = bytes(postcard::to_allocvec(&["old/{id}"].to_vec()));
+        let rules = bytes(postcard::to_allocvec(&DiscoveryRules::default()));
+        let auth = AuthContext::new(UserId::nil(RealmId([1; 32])), RealmId([1; 32]));
+        let auth = bytes(postcard::to_allocvec(&auth));
+        let waits = bytes(postcard::to_allocvec(&Vec::<KeyWait>::new()));
+        let wait = |prefix, bytes| [&[prefix][..], &vec![0; bytes]].concat();
+        for (name, key, value) in [
+            (
+                names::BUCKET_METADATA_KEYSPACE,
+                b"bucket".to_vec(),
+                metadata,
+            ),
+            (names::IMPORT_PATTERN_KEYSPACE, vec![1; 16], patterns),
+            (names::IMPORT_DISCOVERY_KEYSPACE, vec![1; 32], rules),
+            (names::KEY_WAIT_KEYSPACE, wait(b'j', 16), waits),
+            (names::KEY_WAIT_KEYSPACE, wait(b'k', 40), Vec::new()),
+            (names::KEY_WAIT_KEYSPACE, wait(b'r', 72), auth.clone()),
+            (names::KEY_WAIT_KEYSPACE, wait(b'd', 72), auth),
+        ] {
+            let read = read_row(&old, name, &key, &value);
+            assert!(matches!(read, Ok(true)), "{name}: {read:?}");
+            let longer = [&value[..], &[0]].concat();
+            assert!(read_row(&old, name, &key, &longer).is_err(), "{name}");
         }
     }
 
