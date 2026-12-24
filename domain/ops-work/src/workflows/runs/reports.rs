@@ -9,7 +9,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::WORKFLOW_TASK_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow_run::{
-    RunState, WorkflowRunRecord, WorkflowTaskRecord, task_key,
+    WorkflowRunRecord, WorkflowTaskRecord, task_key,
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::BucketInfo;
@@ -18,7 +18,7 @@ use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
 use aruna_workflow_contract::message::{CoordinatorMode, CoordinatorToHost, HostToCoordinator};
-use aruna_workflow_contract::preflight::RunLogPage;
+use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
 use aruna_workflow_contract::{ContractError, PreflightKind, PreflightResult};
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -502,8 +502,7 @@ enum TimeStep {
     Access,
     Log(Box<WorkflowRunRecord>),
     Report(Box<WorkflowRunRecord>),
-    /// Reads the tasks, whose times complete uwe's report when there is one.
-    Tasks(Box<WorkflowRunRecord>, Option<Value>),
+    Tasks(Box<WorkflowRunRecord>),
 }
 
 /// Where the time of a run went, as uwe reads its run log; without a log, from the tasks.
@@ -525,12 +524,8 @@ impl RunTimeOperation {
         }
     }
 
-    fn tasks(
-        &mut self,
-        record: Box<WorkflowRunRecord>,
-        report: Option<Value>,
-    ) -> Result<Next<Value>, CatalogError> {
-        self.step = TimeStep::Tasks(record, report);
+    fn tasks(&mut self, record: Box<WorkflowRunRecord>) -> Result<Next<Value>, CatalogError> {
+        self.step = TimeStep::Tasks(record);
         Ok(Next::Call(IoCall::child(RunTasksOperation::new(
             self.run_id,
         ))))
@@ -555,14 +550,16 @@ impl Operation for RunTimeOperation {
             TimeStep::Access => {
                 let (record, _) = access_of(result)?;
                 self.step = TimeStep::Log(Box::new(record));
-                Ok(Next::Call(IoCall::child(LoadLogOperation::new(
-                    self.run_id,
-                ))))
+                let lineage = LineageLogOperation::new(self.run_id);
+                Ok(Next::Call(IoCall::child(lineage)))
             }
             TimeStep::Log(record) => {
                 let log_pages = pages_answer(result)?;
-                if log_pages.is_empty() {
-                    return self.tasks(record, None);
+                // uwe takes a run without a logged end, such as a stopped coordinator leaves, for
+                // one that goes on.
+                let goes_on = !record.state.is_terminal();
+                if log_pages.is_empty() || !(goes_on || logged_end(&log_pages)) {
+                    return self.tasks(record);
                 }
                 let kind = PreflightKind::ComputeTime {
                     run_id: self.run_id.to_string(),
@@ -577,19 +574,14 @@ impl Operation for RunTimeOperation {
                 }) => {
                     time["run_id"] = json!(self.run_id.to_string());
                     time["source"] = json!("uwe");
-                    self.tasks(record, Some(time))
+                    Ok(Next::Done(time))
                 }
-                Some(PreflightResult::ComputeTime { time_json: None }) | None => {
-                    self.tasks(record, None)
-                }
+                Some(PreflightResult::ComputeTime { time_json: None }) | None => self.tasks(record),
                 Some(_) => Err(crate::workflows::unexpected("PreflightResult::ComputeTime")),
             },
-            TimeStep::Tasks(record, report) => {
+            TimeStep::Tasks(record) => {
                 let tasks = tasks_answer(result)?;
-                Ok(Next::Done(match report {
-                    Some(report) => recorded_times(report, run_span(&record, self.now_ms), &tasks),
-                    None => time_json(&record, &tasks, self.now_ms),
-                }))
+                Ok(Next::Done(time_json(&record, &tasks, self.now_ms)))
             }
         }
     }
@@ -599,10 +591,20 @@ impl Operation for RunTimeOperation {
     }
 }
 
+/// Whether the last run in the pages has its end.
+fn logged_end(pages: &[RunLogPage]) -> bool {
+    let entries = pages.iter().flat_map(|page| &page.entries);
+    entries.fold(false, |ended, entry| match entry {
+        RunLogEntry::Begin { .. } => false,
+        RunLogEntry::Change { change_json, .. } => ended || change_json["change"] == "ended",
+    })
+}
+
 /// The time facet from the run's records, in the fields of uwe's time report; waits and the
 /// critical path are unknown without the run log.
 pub fn time_json(record: &WorkflowRunRecord, tasks: &[WorkflowTaskRecord], now_ms: u64) -> Value {
-    let (started, ended) = run_span(record, now_ms);
+    let started = record.started_at_ms.unwrap_or(record.created_at_ms);
+    let ended = record.finished_at_ms.unwrap_or(now_ms).max(started);
     let length = |task: &WorkflowTaskRecord| match (task.started_at_ms, task.finished_at_ms) {
         (Some(start), Some(end)) if !task.cached => end.saturating_sub(start),
         _ => 0,
@@ -637,51 +639,6 @@ pub fn time_json(record: &WorkflowRunRecord, tasks: &[WorkflowTaskRecord], now_m
         "steps": steps,
         "source": "record",
     })
-}
-
-/// When a run began to run, or was made, and when it ended, or now.
-fn run_span(record: &WorkflowRunRecord, now_ms: u64) -> (u64, u64) {
-    let started = record.started_at_ms.unwrap_or(record.created_at_ms);
-    let ended = record.finished_at_ms.unwrap_or(now_ms).max(started);
-    (started, ended)
-}
-
-/// uwe's time report with the times this node recorded. The run log holds no time of its own, so
-/// uwe dates the start, the end and every request of the run at the moment it reads the log.
-fn recorded_times(
-    mut report: Value,
-    (started, ended): (u64, u64),
-    tasks: &[WorkflowTaskRecord],
-) -> Value {
-    let mut reached = started;
-    let mut before = None;
-    let path = report["critical_path"].as_array_mut();
-    for step in path.into_iter().flatten() {
-        let Some(task) = tasks.iter().find(|task| step["task"] == task.task_id) else {
-            continue;
-        };
-        let ran = step["ran"].as_u64().unwrap_or_default();
-        // A task that goes on lasts until now, one that waits has not begun; both may still hold
-        // the times of an earlier attempt.
-        let (start, end) = match (task.state, task.finished_at_ms) {
-            (RunState::Running, _) => (task.started_at_ms.unwrap_or(ended).min(ended), ended),
-            (RunState::Queued, _) | (_, None) => (ended, ended),
-            (_, Some(end)) => (end.saturating_sub(ran), end),
-        };
-        step["ran"] = json!(end - start);
-        // What a task waited cannot be told from what came before its request.
-        let gap = start.saturating_sub(reached);
-        step["gap"] = json!(before.map_or(0, |_| gap));
-        before.get_or_insert(gap);
-        reached = reached.max(end);
-    }
-    let rest = ended.saturating_sub(reached);
-    let (before, after) = before.map_or((rest, 0), |before| (before, rest));
-    report["before"] = json!(before);
-    report["after"] = json!(after);
-    report["started"] = json!(started);
-    report["ended"] = json!(ended);
-    report
 }
 
 /// How long at least one task ran: the length of the union of the task intervals.
