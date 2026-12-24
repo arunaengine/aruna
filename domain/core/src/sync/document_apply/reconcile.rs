@@ -347,6 +347,10 @@ impl ReconcileTopicsOperation {
             for dependency in outcome.cross_topic {
                 self.defer(dependency, topic_id);
             }
+            // The pages behind the event may hold others that wait for nothing.
+            if self.unfinished.remove(&topic_id) {
+                self.result.left.push(topic_id);
+            }
             // Registry capacity limits retry discovery, not whether an unresolved topic is safe
             // to mark as applied.
             return self.next_topic();
