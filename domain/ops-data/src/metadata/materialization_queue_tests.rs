@@ -164,7 +164,8 @@ async fn newest_event_decides() {
                 "{case}: before the graph of {}",
                 event.event_id
             );
-            let job = MetadataMaterializationRecord::new(event, 1);
+            let job = read_document_job(&storage, document_id, event.event_id).await;
+            let job = job.unwrap().expect("the projection queued the build");
             let mut stored = CompletedMaterializationJob::without_rows(
                 materialization_job_key(&job).to_vec(),
                 document_job_key(document_id, event.event_id).to_vec(),
@@ -176,6 +177,7 @@ async fn newest_event_decides() {
             let expected = newest_open && event.event_id == newest.event_id;
             assert_eq!(open().await, expected, "{case}: after {}", event.event_id);
         }
+        assert!(!materialization_jobs_exist(&storage).await.unwrap());
     }
 }
 

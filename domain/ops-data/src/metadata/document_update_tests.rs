@@ -460,11 +460,12 @@ fn logged(event: &MetadataEventRecord) -> IoResult {
 fn logged_close_stays() {
     let mut stored = record(&actor());
     stored.public = true;
-    let mut closing = create_event(&stored);
-    closing.event_id = stored.last_event_id.increment().unwrap();
-    closing.record.last_event_id = closing.event_id;
-    closing.record.updated_at_ms += 1;
-    closing.record.public = false;
+    let mut close = commit(&stored, replace(&stored, "Closed"));
+    close.config.public = Some(false);
+    let rows = written(commit_rows(&mut close, &stored, first_budget(&stored)));
+    let closing = update_event(&rows, |payload| {
+        matches!(payload, MetadataEventPayload::ApplyBatch { .. })
+    });
     let edit = UpdateDocumentMutation::ApplyBatch {
         batch: Box::new(batch(&stored)),
         authored: MetadataBatchSource::RemoveDataEntity {
@@ -476,9 +477,14 @@ fn logged_close_stays() {
         update.config.public = None;
         update.snapshot = Some(None);
         update.first().unwrap();
-        update
-            .next(IoResult::Values(vec![encoded(&stored)]))
-            .unwrap();
+        let asked = update.next(IoResult::Values(vec![encoded(&stored)]));
+        let newest = StorageEffect::Last {
+            key_space: EVENT_LOG_KEYSPACE,
+            prefix: Some(event_log_prefix(stored.document_id)),
+            txn_id: None,
+        };
+        let newest = IoCall::Effect(Box::new(Effect::Storage(newest)));
+        assert_eq!(asked, Ok(Next::Call(newest)));
         update.next(logged(&closing)).unwrap();
         assert!(!update.update_event().unwrap().record.public);
     }

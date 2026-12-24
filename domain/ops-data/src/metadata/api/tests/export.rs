@@ -225,7 +225,10 @@ async fn judges_named_revision() {
     let logged = aruna_core::storage_entries::create_event_entry(&received);
     write_entry(&test, logged.expect("event entry encodes")).await;
     let later = drive(RevalidateOperation::new(None, record), &test.context).await;
-    assert!(later.is_err(), "judged a later revision: {later:?}");
+    let Err(MetadataError::Backend(reason)) = later else {
+        panic!("judged a later revision: {later:?}");
+    };
+    assert!(reason.contains("revision changed"), "{reason}");
 }
 
 // A change that breaks its Profile leaves the last valid text beside it. Whoever that change let in
