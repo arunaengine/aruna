@@ -21,7 +21,7 @@ use super::super::access::{child_results, children};
 use super::super::list::PendingRecordsOperation;
 use super::super::readable::RecordReadableOperation;
 use super::super::title::DocumentTitleOperation;
-use super::super::{MAX_PAGINATION_DEPTH, MetadataApiError, REGISTRY_CANDIDATE_LIMIT};
+use super::super::{MAX_PAGINATION_DEPTH, MetadataApiError};
 use super::{
     MAX_TARGET_VERSIONS, PREFLIGHT_BUDGET, add_location_iris, index_state, visible_prefix,
 };
@@ -194,7 +194,7 @@ impl Operation for LocalPreflightOperation {
                 let values = result.values()?;
                 let freshness = iri_freshness(&returned, values).map_err(unavailable)?;
                 self.stage = LocalStage::Pending(freshness);
-                let pending = PendingRecordsOperation::new(None, REGISTRY_CANDIDATE_LIMIT);
+                let pending = PendingRecordsOperation::new(None);
                 Ok(Next::Call(IoCall::child(pending)))
             }
             LocalStage::Pending(freshness) => {
