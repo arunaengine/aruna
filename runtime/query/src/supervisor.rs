@@ -17,7 +17,7 @@ use aruna_core::query::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{info, warn};
 
-use crate::confine::{confine, enforced};
+use crate::confine::{Confinement, confine, enforced};
 use crate::frames::{
     BUILD_ID, Hello, WorkerLimits, WorkerReply, WorkerRequest, read_frame, write_frame,
 };
@@ -30,6 +30,8 @@ const RESIDENT_HEADROOM: u64 = 256 * MIB;
 const STDERR_TAIL: usize = 8 * 1024;
 /// How long a worker that answered may take to exit before it is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// How long table work waits for a slot and memory: longer than the SQL that holds them may run.
+const ADMIT_WAIT: Duration = Duration::from_secs(60);
 
 /// Slots, deadline and DataFusion pool of one work class.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,21 +138,29 @@ impl QuerySupervisor {
         }
     }
 
-    /// The slot and the memory a task of `class` holds while its worker runs.
-    fn admit(
+    /// The slot and the memory a task of `class` holds while its worker runs. SQL is refused at
+    /// once when either is taken; table work waits for the SQL and the commits before it.
+    async fn admit(
         &self,
         class: WorkClass,
         limits: &ClassLimits,
     ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), QueryError> {
-        let slots = self.slots.get(&class).ok_or(QueryError::Busy)?;
-        let slot = slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| QueryError::Busy)?;
+        let slots = self.slots.get(&class).ok_or(QueryError::Busy)?.clone();
+        let budget = self.budget.clone();
         let mib = (limits.memory_bytes + self.config.headroom_bytes).div_ceil(MIB);
         let mib = u32::try_from(mib).map_err(|_| QueryError::Busy)?;
-        let memory = self.budget.clone().try_acquire_many_owned(mib);
-        Ok((slot, memory.map_err(|_| QueryError::Busy)?))
+        let permits = match class {
+            WorkClass::Interactive => (slots.try_acquire_owned().ok())
+                .and_then(|slot| Some((slot, budget.try_acquire_many_owned(mib).ok()?))),
+            WorkClass::Catalog | WorkClass::Maintenance => {
+                let permits = async {
+                    let slot = slots.acquire_owned().await.ok()?;
+                    Some((slot, budget.acquire_many_owned(mib).await.ok()?))
+                };
+                (tokio::time::timeout(ADMIT_WAIT, permits).await.ok()).flatten()
+            }
+        };
+        permits.ok_or(QueryError::Busy)
     }
 }
 
@@ -164,7 +174,7 @@ impl QueryRunner for QuerySupervisor {
     ) -> Result<QueryOutput, QueryError> {
         let limits = self.config.classes.get(&class).cloned();
         let limits = limits.ok_or(QueryError::Busy)?;
-        let _permits = self.admit(class, &limits)?;
+        let _permits = self.admit(class, &limits).await?;
         let unavailable = |error: std::io::Error| QueryError::Unavailable(error.to_string());
         std::fs::create_dir_all(&self.config.spill_root).map_err(unavailable)?;
         let mut spill = tempfile::Builder::new();
@@ -189,6 +199,24 @@ impl QueryRunner for QuerySupervisor {
         drop(lease);
         drop(spill);
         reply
+    }
+}
+
+/// A running worker. A caller that goes away drops it, which kills and collects the process
+/// before its confinement is removed; after a finished run it has ended already.
+struct Worker {
+    child: Arc<Mutex<Child>>,
+    confinement: Option<Confinement>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let (child, confinement) = (self.child.clone(), self.confinement.take());
+        // Waiting for the exit here would block the runtime thread the caller was dropped on.
+        let _ = std::thread::Builder::new().spawn(move || {
+            reap(&child, false);
+            drop(confinement);
+        });
     }
 }
 
@@ -221,7 +249,7 @@ async fn run_worker(
     // Rust opens every other descriptor close-on-exec, so the pipes are all the child inherits.
     let mut child = worker_command(executable).spawn().map_err(unavailable)?;
     // The worker is confined before it is sent anything; it holds no credential until then.
-    let _confinement = match confine(&child, request.limits.resident_bytes) {
+    let confinement = match confine(&child, request.limits.resident_bytes) {
         Ok(confinement) => confinement,
         Err(error) => {
             let _ = child.kill();
@@ -238,7 +266,10 @@ async fn run_worker(
             "the worker pipes are missing".to_string(),
         ));
     };
-    let child = Arc::new(Mutex::new(child));
+    let worker = Worker {
+        child: Arc::new(Mutex::new(child)),
+        confinement: Some(confinement),
+    };
     let stderr = std::thread::spawn(move || stderr_tail(errors));
     let exchange = tokio::task::spawn_blocking(move || exchange(input, output, &request));
     let reply = match tokio::time::timeout(deadline, exchange).await {
@@ -246,7 +277,7 @@ async fn run_worker(
         Ok(Err(error)) => Err(QueryError::Unavailable(error.to_string())),
         Err(_) => Err(QueryError::Deadline),
     };
-    let (reaped, grace) = (child.clone(), reply != Err(QueryError::Deadline));
+    let (reaped, grace) = (worker.child.clone(), reply != Err(QueryError::Deadline));
     let reap = tokio::task::spawn_blocking(move || reap(&reaped, grace));
     let _ = reap.await;
     if let Err(QueryError::Unavailable(reason)) = &reply {
