@@ -60,11 +60,14 @@ impl DocumentSyncService {
         &self,
         topics: impl Iterator<Item = ::irokle::TopicId>,
     ) -> Vec<parking_lot::MutexGuard<'_, ()>> {
-        let places: BTreeSet<usize> = topics
-            .map(|topic_id| usize::from(topic_id.as_bytes()[0]) % self.publish_locks.len())
-            .collect();
+        let places: BTreeSet<usize> = topics.map(|topic_id| self.lock_place(topic_id)).collect();
         let locks = places.into_iter().map(|place| &self.publish_locks[place]);
         locks.map(Mutex::lock).collect()
+    }
+
+    /// Which publish lock a topic takes. Topics that share one never publish side by side.
+    pub(in crate::document_sync) fn lock_place(&self, topic_id: ::irokle::TopicId) -> usize {
+        usize::from(topic_id.as_bytes()[0]) % self.publish_locks.len()
     }
 
     /// The lineage root `op` is stored on, read with its actor index entry from one snapshot;
@@ -126,7 +129,7 @@ impl DocumentSyncService {
         let Some(mark) = mark.and_then(|value| OwnMark::read(&value)) else {
             return Ok(None);
         };
-        let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+        let actor_id = self.node.own_actor(topic_id);
         let held = (self.node.storage()).actor_index(&topic_id, &actor_id, mark.seq);
         Ok((held.map_err(failed)? == Some(mark.op_id)).then_some(mark))
     }
@@ -140,7 +143,7 @@ impl DocumentSyncService {
     ) -> Result<::irokle::ActorClock> {
         let mut clock = applied_cursor_clock(self.node.storage(), topic_id, genesis, stored)?;
         if let Some(mark) = self.own_mark(topic_id)?.filter(|mark| mark.applied > 0) {
-            let own = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+            let own = self.node.own_actor(topic_id);
             clock.observe(own, mark.applied);
         }
         Ok(clock)
@@ -149,7 +152,7 @@ impl DocumentSyncService {
     /// Records the own ops after the mark: control ops, and events that peers brought back to a
     /// node restored from a backup. A mark the lineage lost reads from this node's first op again.
     pub(in crate::document_sync) fn record_tail(&self, topic_id: ::irokle::TopicId) -> Result<()> {
-        let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+        let actor_id = self.node.own_actor(topic_id);
         let storage = self.node.storage();
         let mark = self.own_mark(topic_id)?;
         let (mut after, applied) = mark.map_or((0, 0), |mark| (mark.seq, mark.applied));

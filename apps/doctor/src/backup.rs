@@ -12,9 +12,11 @@ use crate::repair::node_layout::{refuse_newer, stored_layout};
 use crate::storage::{STAGING_PREFIX, ensure_target_path, path_taken};
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::keyspaces::{
-    CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, NFS_STATE_KEYSPACE, S3_BUCKET_KEYSPACE,
-    STORAGE_CHECK_KEYSPACE, SYNC_SPACE_PREFIX,
+    CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, METADATA_ACTOR_KEYSPACE, NFS_STATE_KEYSPACE,
+    S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_SPACE_PREFIX,
 };
+use aruna_core::metadata::MetadataActor;
+use aruna_core::node::state::author_series_row;
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor, restored_row};
 use aruna_core::structs::storage::broken::StorageCheck;
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, STAGE_TAG, VfsRecord};
@@ -238,6 +240,7 @@ fn restore_into(
     refuse_newer_backup(&main)?;
     queue_checks(&main)?;
     mark_restored(&main)?;
+    start_series(&main)?;
     raise_floor(&main)?;
     main.sync(Durability::SyncAll)?;
     Ok(bundle)
@@ -281,6 +284,29 @@ fn mark_restored(main: &Database) -> Result<(), BackupError> {
     let (space, key) = restored_row();
     let rows = main.keyspace(space, KeyspaceOptions::default())?;
     rows.insert(&*key, aruna_clock::unix_timestamp_millis().to_be_bytes())?;
+    Ok(())
+}
+
+/// Lets the node count its events and graph changes in a new random series. Its peers ignore a
+/// number they know, and they may know later ones than the backup.
+fn start_series(main: &Database) -> Result<(), BackupError> {
+    let series = rand::random_range(1..=u32::MAX);
+    let (space, key) = author_series_row();
+    let rows = main.keyspace(space, KeyspaceOptions::default())?;
+    rows.insert(&*key, series.to_be_bytes())?;
+    let actors = main.keyspace(METADATA_ACTOR_KEYSPACE, KeyspaceOptions::default())?;
+    for entry in main.snapshot().iter(&actors) {
+        let (key, value) = entry.into_inner()?;
+        let own = postcard::from_bytes::<MetadataActor>(&value).map_err(std::io::Error::other)?;
+        let actor = irokle::ActorId::from_bytes(own.actor).in_series(series);
+        let own = MetadataActor {
+            actor: *actor.as_bytes(),
+            counter: 0,
+            ..own
+        };
+        let own = postcard::to_allocvec(&own).map_err(std::io::Error::other)?;
+        actors.insert(key, own)?;
+    }
     Ok(())
 }
 
@@ -388,13 +414,16 @@ mod tests {
     use crate::tests::fixtures::{open_database, open_graphs, open_sync};
     use aruna::backup::{BackupSources, write_backup};
     use aruna_core::keyspaces::{
-        CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE,
-        SYNC_SPACE_PREFIX,
+        CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, METADATA_ACTOR_KEYSPACE, S3_BUCKET_KEYSPACE,
+        STORAGE_CHECK_KEYSPACE, SYNC_SPACE_PREFIX,
     };
+    use aruna_core::metadata::MetadataActor;
+    use aruna_core::node::state::{author_series_row, decode_series};
     use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, METADATA_PREFIX, SYNC_PREFIX};
     use commonstorage::backup::{BackupReader, BackupRecord, BackupWriter};
     use commonstorage::{Database, KeyspaceOptions, Readable};
     use std::path::Path;
+    use ulid::Ulid;
 
     /// A backup of the node in [`open_source`] at second 11, written by the last release that had
     /// a stream format and databases of its own.
@@ -605,6 +634,47 @@ mod tests {
             .unwrap();
         rows.insert(HEARTBEAT_FLOOR_KEY, high).unwrap();
         assert_eq!(restored_floor("kept"), u64::MAX - 1);
+    }
+
+    // Peers may hold later numbers of this node than its backup, so it counts in a new series.
+    #[test]
+    fn restore_starts_series() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        let source = open_source(&root);
+        let own = MetadataActor {
+            document_id: Ulid::from_parts(1, 1),
+            actor: [4; 32],
+            counter: 9,
+            last_event_id: Ulid::from_parts(2, 1),
+            rejected: vec![([5; 32], 3)],
+        };
+        let rows = (source.main)
+            .keyspace(METADATA_ACTOR_KEYSPACE, KeyspaceOptions::default())
+            .unwrap();
+        rows.insert("own", postcard::to_allocvec(&own).unwrap())
+            .unwrap();
+        let file = dir.path().join("node.backup");
+        std::fs::write(&file, backup_bytes(&root, &source)).unwrap();
+        let target = dir.path().join("restored");
+        restore_backup(&file, &target, named_kind()).unwrap();
+
+        let main = open_database(&target);
+        let (space, key) = author_series_row();
+        let series = read_value(&main, space, std::str::from_utf8(&key).unwrap());
+        let series = decode_series(series.as_deref()).unwrap();
+        assert_ne!(series, 0);
+        let restored = read_value(&main, METADATA_ACTOR_KEYSPACE, "own").unwrap();
+        let actor = irokle::ActorId::from_bytes(own.actor).in_series(series);
+        let expected = MetadataActor {
+            actor: *actor.as_bytes(),
+            counter: 0,
+            ..own
+        };
+        assert_eq!(
+            postcard::from_bytes::<MetadataActor>(&restored).unwrap(),
+            expected
+        );
     }
 
     #[test]

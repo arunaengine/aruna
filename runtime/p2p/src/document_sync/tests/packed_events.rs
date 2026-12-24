@@ -8,12 +8,14 @@ use ::irokle::PeerId;
 use ::irokle::sync::SyncMessage;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
+use aruna_core::handle::StoragePort;
 use aruna_core::metadata::MetadataBatchSource;
 use aruna_core::storage_entries::logged_event_key;
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::testing::batch_payload;
 use aruna_core::types::Value;
 use bytes::Bytes;
+use commonstorage::KeyspaceOptions;
 
 const STRATEGY: Ulid = Ulid::from_parts(2_151, 1);
 const SHARDS: [u32; 3] = [4, 5, 6];
@@ -188,7 +190,14 @@ async fn store_strategy(service: &DocumentSyncService, storage: &StorageHandle) 
 
 /// A node of the test realm that knows `peers`, on a database in memory.
 async fn packed_node(seed: u8, peers: &[NodeId]) -> (DocumentSyncService, StorageHandle) {
-    let (_dir, storage) = test_storage();
+    packed_on(test_storage().1, seed, peers).await
+}
+
+async fn packed_on(
+    storage: StorageHandle,
+    seed: u8,
+    peers: &[NodeId],
+) -> (DocumentSyncService, StorageHandle) {
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(seed).await,
         storage.clone(),
@@ -651,5 +660,144 @@ async fn random_orders_agree() {
         for (service, _) in nodes.into_iter().chain([serial]) {
             service.shutdown().await;
         }
+    }
+}
+
+fn lifecycle_event(record: &MetadataEventRecord) -> DocumentEvent {
+    let lifecycle = MetadataLifecycleRecord::for_event(record.clone(), None);
+    let change = aruna_core::storage_entries::lifecycle_revision_change(
+        &lifecycle,
+        record.node_id,
+        record.record.placement,
+    );
+    DocumentEvent::Upsert {
+        event_id: record.event_id,
+        target: DocumentTarget::MetadataDocumentLifecycle {
+            document_id: record.record.document_id,
+        },
+        bytes: postcard::to_allocvec(&lifecycle).unwrap(),
+        change,
+    }
+}
+
+// One receiver applies the concurrent changes together, another between deliveries.
+#[tokio::test]
+async fn revision_survives_batching() {
+    use aruna_core::storage_entries::{shard_revision_read, shard_revision_value};
+
+    let topic = packed_topic(SHARDS[0]);
+    let nodes = [91, 92, 93, 94].map(node);
+    let first = packed_node(91, &nodes[1..]).await.0;
+    let second = packed_node(92, &[nodes[0], nodes[2], nodes[3]]).await.0;
+    let (together, batch_store) = packed_node(93, &nodes[..2]).await;
+    let (apart, serial_store) = packed_node(94, &nodes[..2]).await;
+    first.ensure_sync_topics(&[topic], Vec::new()).unwrap();
+    let create = created(SHARDS[0], 1);
+    let event = lifecycle_event(&create);
+    append_pack(&first, topic, vec![payload(&event)]);
+    for receiver in [&second, &together, &apart] {
+        exchange(&first, receiver, &[topic], || false);
+        receiver.reconcile_document_topics([topic]).await.unwrap();
+    }
+    let actor =
+        |service: &DocumentSyncService| ::irokle::actor_id_for(topic, service.node().peer_id());
+    let (early, late) = if actor(&first) < actor(&second) {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    for (writer, version) in [(early, 2), (late, 1)] {
+        let mut update = updated(&create, version);
+        update.node_id = writer.local_node_id().unwrap();
+        append_pack(writer, topic, vec![payload(&lifecycle_event(&update))]);
+        exchange(writer, &apart, &[topic], || false);
+        apart.reconcile_document_topics([topic]).await.unwrap();
+        exchange(writer, &together, &[topic], || false);
+    }
+    together.reconcile_document_topics([topic]).await.unwrap();
+    let (space, key) = shard_revision_read(event.target(), &create.record.placement);
+    let mut revisions = Vec::new();
+    for (service, storage) in [(&apart, serial_store), (&together, batch_store)] {
+        assert!(cursor_advanced(service, topic).await);
+        for version in [1, 2] {
+            assert!(
+                row_of(&storage, &logged(&updated(&create, version)))
+                    .await
+                    .is_some()
+            );
+        }
+        let bytes = read_storage_value(&storage, space, key.clone())
+            .await
+            .unwrap();
+        revisions.push(shard_revision_value(space, &bytes).unwrap().generation);
+        service.shutdown().await;
+    }
+    first.shutdown().await;
+    second.shutdown().await;
+    let newest = updated(&create, 2).record.updated_at_ms;
+    assert_eq!(revisions, [newest; 2]);
+}
+
+// A node restored from a backup goes on in a new series. Its peer applies the new event, gives back
+// the one that the backup lacks, and both nodes end with both.
+#[tokio::test]
+async fn restored_writer_converges() {
+    let topic = packed_topic(SHARDS[0]);
+    let nodes = [91, 92].map(node);
+    let (peer, peer_rows) = packed_node(92, &nodes[..1]).await;
+    peer.ensure_sync_topics(&[topic], Vec::new()).unwrap();
+    let (writer, _) = packed_node(91, &nodes[1..]).await;
+    let (restored, rows) = {
+        let (_, storage) = test_storage();
+        // As the doctor writes it, since a store in memory keeps other rows beside its database.
+        let (key_space, key) = aruna_core::node::state::author_series_row();
+        let database = StoragePort::database(&storage).unwrap();
+        let states = database.keyspace(key_space, KeyspaceOptions::default());
+        states.unwrap().insert(&*key, 7_u32.to_be_bytes()).unwrap();
+        packed_on(storage, 91, &nodes[1..]).await
+    };
+    // The backup holds the topic without the event that the writer publishes after it.
+    for service in [&writer, &restored] {
+        exchange(&peer, service, &[topic], || false);
+    }
+    let (before, after) = (created(SHARDS[0], 1), created(SHARDS[0], 2));
+    let publish = async |service: &DocumentSyncService, create: &MetadataEventRecord| {
+        let documents = vec![publishable(lifecycle_event(create))];
+        let event = service.publish_documents(documents, Vec::new()).await;
+        assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+    };
+    publish(&writer, &before).await;
+    exchange(&writer, &peer, &[topic], || false);
+    peer.reconcile_document_topics([topic]).await.unwrap();
+    writer.shutdown().await;
+
+    publish(&restored, &after).await;
+    // The peer accepts no publisher any more that it does not know.
+    let known = BTreeSet::from([topic]);
+    peer.reconcile_shard_membership(
+        &[topic],
+        nodes.to_vec(),
+        nodes.to_vec(),
+        &BTreeSet::new(),
+        &known,
+    )
+    .await
+    .unwrap();
+    exchange(&restored, &peer, &[topic], || false);
+    exchange(&peer, &restored, &[topic], || false);
+    for service in [&peer, &restored] {
+        service.reconcile_document_topics([topic]).await.unwrap();
+        let clock = peer.node().storage().actor_clock(&topic).unwrap();
+        assert!(service.applied_covers(topic, &[clock]).await.unwrap());
+        let mut held = held_events(service, topic);
+        held.sort_unstable();
+        assert_eq!(held, [before.event_id, after.event_id]);
+    }
+    assert!(row_of(&peer_rows, &logged(&after)).await.is_some());
+    assert!(row_of(&rows, &logged(&before)).await.is_some());
+    assert_eq!(refused(&peer_rows).await, []);
+    assert_eq!(refused(&rows).await, []);
+    for service in [peer, restored] {
+        service.shutdown().await;
     }
 }

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::commit::{EventRun, RunDocument, unknown_outcome};
+use super::commit::{EventRun, RunDocument, unknown_outcome, waited_out};
 use super::published::event_key;
 use super::{DocumentSyncService, PublishEventsOutcome, node_to_peer, persist_mode};
 use crate::error::{NetError, Result};
@@ -20,9 +20,14 @@ use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::telemetry::duration_ms;
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
+/// Parts of one publish that run side by side at most, each with its own commits.
+const PUBLISH_PARTS: usize = 4;
+/// Documents that are worth a part of their own.
+const PART_DOCUMENTS: usize = 128;
 /// Documents one chunk of a publish locks and appends together at most.
 const RUN_DOCUMENTS: usize = 2_048;
 /// Documents one signed event carries at most, so that a peer applies it within one batch.
@@ -110,6 +115,7 @@ impl DocumentSyncService {
                     .map(Box::new),
                 error: outcome
                     .retry_error
+                    .map(|(_, error)| error)
                     .unwrap_or_else(|| "Document sync topic not ready".to_string()),
             },
             Ok(outcome) => DocumentNetEvent::DocumentsPartiallyPublished {
@@ -118,6 +124,7 @@ impl DocumentSyncService {
                 retry_indices: outcome.retry_indices,
                 error: outcome
                     .retry_error
+                    .map(|(_, error)| error)
                     .unwrap_or_else(|| "Document sync topic not ready".to_string()),
                 settled: outcome.settled,
             },
@@ -151,9 +158,9 @@ impl DocumentSyncService {
                         error: error.to_string(),
                     };
                 }
-                let round = selection.round;
+                let turn = selection.turn();
                 let result = self.sync_topic(topic_id, selection).await;
-                if let Err(error) = self.advance_cursor(topic_id, round) {
+                if let Err(error) = self.advance_cursor(topic_id, turn) {
                     return DocumentNetEvent::Error {
                         target: None,
                         error: error.to_string(),
@@ -321,41 +328,111 @@ impl DocumentSyncService {
         if documents.is_empty() {
             return Ok(PublishEventsOutcome::default());
         }
+        let publish_started = Instant::now();
+        let document_count = documents.len();
         let sync_peers = self.sync_peers(peers);
         self.allow_sync_peers(&sync_peers)?;
-        let service = self.clone();
-        let (outcome, found) = tokio::task::spawn_blocking(move || {
-            service.publish_events_blocking(documents, &sync_peers, &bounds)
-        })
-        .await
-        .map_err(|error| NetError::Bootstrap(error.to_string()))??;
+        let sync_peers = Arc::new(sync_peers);
+        let parts = self.publish_parts(documents, bounds).into_iter();
+        let running: Vec<_> = parts
+            .map(|part| {
+                let places: Vec<usize> = part.iter().map(|document| document.index).collect();
+                let (service, sync_peers) = (self.clone(), sync_peers.clone());
+                let run = move || service.publish_part(part, &sync_peers);
+                (places, tokio::task::spawn_blocking(run))
+            })
+            .collect();
+        let parts = running.len();
+        let mut progress = PublishProgress::default();
+        for (places, run) in running {
+            let part = run.await;
+            let part = part.map_err(|error| NetError::Bootstrap(error.to_string()));
+            progress.join(part.flatten(), &places);
+        }
         // With `SyncAll` each op this call appended was synced by its own commit. An op found from
         // an earlier process may still wait for a sync.
-        if found || self.persist_policy == FjallPersistPolicy::Buffer {
+        if progress.found || self.persist_policy == FjallPersistPolicy::Buffer {
             self.flush_database()?;
         }
+        let outcome = progress.outcome;
+        let published_count = outcome.published_indices.len();
+        info!(
+            event = "pipeline.publish.summary",
+            documents = document_count,
+            published = published_count,
+            retry = outcome.retry_indices.len(),
+            existing = published_count.saturating_sub(progress.appended),
+            settled = outcome.settled.len(),
+            parts,
+            joined = progress.joined,
+            signed = progress.signed,
+            total_ms = duration_ms(publish_started.elapsed()),
+            "Document sync publish batch breakdown"
+        );
         Ok(outcome)
     }
 
-    /// Publishes the documents in their order; the flag tells whether an event was found that an
-    /// earlier publish had appended.
-    fn publish_events_blocking(
+    /// Splits a publish into parts that never wait for each other: the documents of topics that
+    /// share a publish lock stay together in their order. An admin origin keeps its order over all
+    /// of its topics, so a publish with an admin event stays whole.
+    pub(in crate::document_sync) fn publish_parts(
         &self,
         documents: Vec<DocumentSyncPublish>,
+        (expected, rows): PublishBounds,
+    ) -> Vec<Vec<PartDocument>> {
+        let count = (documents.len() / PART_DOCUMENTS).clamp(1, PUBLISH_PARTS);
+        let lock = |document: &DocumentSyncPublish| match document {
+            DocumentSyncPublish::Upsert { target, change, .. }
+            | DocumentSyncPublish::Delete { target, change, .. } => {
+                Some(self.lock_place(target.sync_topic_id(self.realm_id, &change.placement)))
+            }
+            DocumentSyncPublish::AdminOperation { .. } => None,
+        };
+        let locks: Option<Vec<usize>> = match count {
+            1 => None,
+            _ => documents.iter().map(lock).collect(),
+        };
+        let locks = locks.unwrap_or_default();
+        let mut weights: BTreeMap<usize, usize> = BTreeMap::new();
+        for lock in &locks {
+            *weights.entry(*lock).or_default() += 1;
+        }
+        // The lock with most documents first, each to the part that has the fewest so far.
+        let mut weights: Vec<_> = weights.into_iter().collect();
+        weights.sort_by_key(|(_, weight)| std::cmp::Reverse(*weight));
+        let (mut loads, mut owners) = (vec![0; count], BTreeMap::new());
+        for (lock, weight) in weights {
+            let lightest = (0..count).min_by_key(|part| loads[*part]).unwrap_or(0);
+            loads[lightest] += weight;
+            owners.insert(lock, lightest);
+        }
+        let (mut expected, mut rows) = (expected.into_iter(), rows.into_iter());
+        let mut parts: Vec<Vec<PartDocument>> = Vec::new();
+        parts.resize_with(count, Vec::new);
+        for (index, document) in documents.into_iter().enumerate() {
+            let part = locks.get(index).and_then(|lock| owners.get(lock));
+            parts[part.copied().unwrap_or(0)].push(PartDocument {
+                index,
+                document,
+                expected: expected.next().flatten(),
+                row: rows.next().flatten(),
+            });
+        }
+        parts.retain(|part| !part.is_empty());
+        parts
+    }
+
+    /// Publishes the documents of one part in their order.
+    fn publish_part(
+        &self,
+        documents: Vec<PartDocument>,
         sync_peers: &BTreeSet<PeerId>,
-        (expected, rows): &PublishBounds,
-    ) -> Result<(PublishEventsOutcome, bool)> {
-        let publish_started = Instant::now();
-        let document_count = documents.len();
+    ) -> Result<PublishProgress> {
         let mut progress = PublishProgress::default();
-        let mut documents = documents.into_iter().enumerate();
+        let mut documents = documents.into_iter();
         loop {
             let entries: Vec<PublishEntry> = (documents.by_ref().take(RUN_DOCUMENTS))
-                .map(|(index, document)| {
-                    let bound = expected.get(index).copied().flatten();
-                    let row = rows.get(index).cloned().flatten();
-                    self.publish_entry(document, (index, bound), row)
-                })
+                .map(|document| self.publish_entry(document))
                 .collect();
             if entries.is_empty() {
                 break;
@@ -365,46 +442,25 @@ impl DocumentSyncService {
             progress.recorded.clear();
             self.publish_entries(entries, sync_peers, &mut progress);
         }
-        let PublishProgress {
-            outcome,
-            topics,
-            appended,
-            joined,
-            signed,
-            found,
-            ..
-        } = progress;
-        self.delivery.note(&topics);
+        self.delivery.note(&progress.topics);
         // Member fan-out for admin publishes without explicit peers: the drain
         // sync stage pushes only to record peers, so publishing fans out itself.
         if sync_peers.is_empty() {
-            for topic_id in topics {
-                self.net.schedule_topic_recheck(topic_id)?;
+            for topic_id in &progress.topics {
+                self.net.schedule_topic_recheck(*topic_id)?;
             }
         }
-        let published_count = outcome.published_indices.len();
-        info!(
-            event = "pipeline.publish.summary",
-            documents = document_count,
-            published = published_count,
-            retry = outcome.retry_indices.len(),
-            existing = published_count.saturating_sub(appended),
-            settled = outcome.settled.len(),
-            joined,
-            signed,
-            total_ms = duration_ms(publish_started.elapsed()),
-            "Document sync publish batch breakdown"
-        );
-        Ok((outcome, found))
+        Ok(progress)
     }
 
-    /// The entry of the document at `index`, with its event encoded.
-    fn publish_entry(
-        &self,
-        document: DocumentSyncPublish,
-        (index, expected): (usize, Option<[u8; 32]>),
-        row: Option<SettledRow>,
-    ) -> PublishEntry {
+    /// The entry of `document`, with its event encoded.
+    fn publish_entry(&self, document: PartDocument) -> PublishEntry {
+        let PartDocument {
+            index,
+            document,
+            expected,
+            row,
+        } = document;
         let allow_genesis = document.allow_genesis();
         let mut origin = None;
         let event = match document {
@@ -601,7 +657,8 @@ impl DocumentSyncService {
                     }
                     return;
                 }
-                Err(error) if unknown_outcome(&error) => {
+                // One that waited too long would wait as long again for each entry alone.
+                Err(error) if unknown_outcome(&error) || waited_out(&error) => {
                     for entry in run.entries {
                         progress.retry(entry.place, &error);
                     }
@@ -623,7 +680,7 @@ impl DocumentSyncService {
         for pack in &run.packs {
             events.push(BoundEvent {
                 topic_id: pack.topic_id,
-                actor_id: ::irokle::actor_id_for(pack.topic_id, self.node.peer_id()),
+                actor_id: self.node.own_actor(pack.topic_id),
                 event: DocumentBatch::envelope(pack.payloads.clone())
                     .map_err(|error| NetError::Bootstrap(error.to_string()))?,
                 genesis: pack.genesis,
@@ -807,7 +864,7 @@ impl DocumentSyncService {
                     .filter(|peer| !state.members.contains(peer))
                     .collect::<Vec<_>>();
                 if !missing_peers.is_empty() {
-                    let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+                    let actor_id = self.node.own_actor(topic_id);
                     let oplog = self.node.oplog();
                     for peer in missing_peers {
                         oplog
@@ -830,7 +887,7 @@ impl DocumentSyncService {
                 return Err(NetError::TopicNotReady(topic_id.to_string()));
             }
 
-            let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+            let actor_id = self.node.own_actor(topic_id);
             let genesis = TopicGenesis {
                 event_type_id: DocumentBatch::TYPE_ID.to_string(),
                 initial_peers: self.eligible_peers(peers.iter().copied(), Some(topic_id)),
@@ -856,7 +913,15 @@ impl DocumentSyncService {
 }
 
 /// The lineage and the outbox row of each document, by its position.
-type PublishBounds = (Vec<Option<[u8; 32]>>, Vec<Option<SettledRow>>);
+pub(in crate::document_sync) type PublishBounds = (Vec<Option<[u8; 32]>>, Vec<Option<SettledRow>>);
+
+/// One document of a publish by its position there, with its lineage and outbox row.
+pub(in crate::document_sync) struct PartDocument {
+    pub(in crate::document_sync) index: usize,
+    pub(in crate::document_sync) document: DocumentSyncPublish,
+    expected: Option<[u8; 32]>,
+    row: Option<SettledRow>,
+}
 
 /// One document of a publish with its event, ready to append.
 struct PublishEntry {
@@ -963,6 +1028,32 @@ struct PublishProgress {
 }
 
 impl PublishProgress {
+    /// Takes in what a part with the documents at `places` left. One that broke off leaves them
+    /// for a later publish, and of several errors that of the first document is reported.
+    fn join(&mut self, part: Result<Self>, places: &[usize]) {
+        let part = part.unwrap_or_else(|error| {
+            let mut broken = Self::default();
+            broken.outcome.retry_indices = places.to_vec();
+            let first = places.first().copied().unwrap_or_default();
+            broken.outcome.retry_error = Some((first, error.to_string()));
+            broken
+        });
+        let (outcome, other) = (&mut self.outcome, part.outcome);
+        outcome.published_indices.extend(other.published_indices);
+        outcome.published_indices.sort_unstable();
+        outcome.settled.extend(other.settled);
+        outcome.settled.sort_unstable();
+        outcome.retry_indices.extend(other.retry_indices);
+        outcome.retry_indices.sort_unstable();
+        let errors = [outcome.retry_error.take(), other.retry_error].into_iter();
+        outcome.retry_error = errors.flatten().min_by_key(|(place, _)| *place);
+        outcome.lineages.extend(other.lineages);
+        self.appended += part.appended;
+        self.joined += part.joined;
+        self.signed += part.signed;
+        self.found |= part.found;
+    }
+
     fn confirm(&mut self, place: EntryPlace, lineage: [u8; 32]) {
         self.confirmed.entry(place.topic_id).or_insert(lineage);
         self.outcome.lineages.insert(place.index, lineage);
@@ -983,7 +1074,7 @@ impl PublishProgress {
     fn retry(&mut self, place: EntryPlace, error: &NetError) {
         self.outcome.retry_indices.push(place.index);
         let reason = &mut self.outcome.retry_error;
-        reason.get_or_insert_with(|| error.to_string());
+        reason.get_or_insert_with(|| (place.index, error.to_string()));
         self.held.hold(place.topic_id, place.origin);
     }
 }

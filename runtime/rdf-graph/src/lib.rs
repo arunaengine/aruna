@@ -140,8 +140,11 @@ impl GraphHandle {
             return Err(MetadataError::Backend(message.to_string()));
         };
         let kind = database.kind();
+        // Restored nodes count their graph changes in a new series too.
+        let series = (document_sync_node.as_ref()).map_or(0, |node| node.author_series());
+        let actor = irokle::ActorId::from_bytes(*node_id.as_bytes()).in_series(series);
         let craqle_options = CraqleOptions::new()
-            .with_actor(ActorId::from_bytes(*node_id.as_bytes()))
+            .with_actor(ActorId::from_bytes(*actor.as_bytes()))
             .with_search_storage(options.search_storage.into())
             .with_graph_store_persist_mode(persist_mode(options.sync_all));
         let craqle_options = match document_sync_node {

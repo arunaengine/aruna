@@ -71,11 +71,7 @@ impl DocumentSyncService {
                 .storage()
                 .topic_state(&topic_id)
                 .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-            let current = publisher_peers
-                .iter()
-                .copied()
-                .map(|peer| ::irokle::actor_id_for(topic_id, peer))
-                .collect();
+            let current = publisher_peers.clone();
             match state {
                 Some(state) => {
                     if state.event_type_id != DocumentBatch::TYPE_ID {
@@ -163,7 +159,7 @@ impl DocumentSyncService {
                 continue;
             }
 
-            let actor_id = ::irokle::actor_id_for(topic_id, local_peer);
+            let actor_id = self.node.own_actor(topic_id);
             for peer in missing_peers {
                 oplog
                     .create_control_op(
@@ -235,7 +231,7 @@ impl DocumentSyncService {
         topic_id: ::irokle::TopicId,
         mut batch: ReconcileBatch,
     ) -> Result<ReconcileBatch> {
-        let own = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+        let own = self.node.own_actor(topic_id);
         if batch.events.iter().all(|event| event.actor != own) {
             return Ok(batch);
         }
@@ -281,8 +277,7 @@ impl DocumentSyncService {
         let policy = policies.get(&topic_id);
         let events = (batch.events.into_iter())
             .map(|(event, identity)| BatchEvent {
-                publisher_allowed: policy
-                    .is_none_or(|policy| policy.allows(&identity.actor, identity.actor_seq)),
+                publisher_allowed: policy.is_none_or(|policy| policy.allows(&identity)),
                 event,
                 actor: identity.actor,
                 actor_seq: identity.actor_seq,

@@ -5,12 +5,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use aruna_core::effects::{BlobEffect, Effect, IterEnd, IterStart, StorageEffect};
+use aruna_core::events::{BlobEvent, Event};
+use aruna_core::handle::{CommitPart, Handle, StoragePort};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE,
-    BLOB_VERSIONS_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
+    APPLIED_ORDER_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
+    BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
 };
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::identity::realm::RealmId;
@@ -23,13 +27,18 @@ use aruna_core::structs::storage::routing::RoutingSnapshot;
 use aruna_core::structs::storage::usage::{
     BucketCounters, UsageCounters, usage_backend_keys, usage_bucket_key, usage_group_key,
 };
+use aruna_core::types::Key;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::explore::{Scenario, assert_sound};
 use aruna_runner::testing::{read_value, scan_prefix, test_context, with_blob};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
+use aruna_storage::storage::worker::FjallStorage;
 use aruna_test_harness::staging::create_test_bucket;
+use craqle::commonstorage::{self, Durability, ErrorKind, Failure};
+use tempfile::tempdir;
+use tokio::sync::oneshot;
 use ulid::Ulid;
 
 use super::delete::{DeleteObjectInput, DeleteObjectOperation};
@@ -414,4 +423,185 @@ async fn removing_survives_faults() {
 #[tokio::test]
 async fn restoring_survives_faults() {
     assert_sound(&Change::Restore).await;
+}
+
+/// Holds the storage thread at the end of a commit until the test lets it go on.
+struct Gate(oneshot::Sender<()>, mpsc::Receiver<()>);
+
+impl CommitPart for Gate {
+    fn durability(&self) -> Durability {
+        Durability::Buffer
+    }
+
+    fn publish(self: Box<Self>) {
+        let Self(reached, open) = *self;
+        let _ = reached.send(());
+        let _ = open.recv();
+    }
+
+    fn refuse(self: Box<Self>, _error: &commonstorage::Error) {}
+}
+
+/// Holds the storage thread, and gives what lets it go on.
+async fn hold_thread(storage: &StorageHandle) -> mpsc::Sender<()> {
+    let (reached, at_gate) = oneshot::channel();
+    let (open, gate) = mpsc::channel();
+    let txn = storage.database().unwrap().transaction().unwrap();
+    let owner = StoragePort::attach(storage, txn, Box::new(Gate(reached, gate)));
+    let mut owner = owner.unwrap();
+    let txn_id = owner.id().unwrap();
+    owner.finish();
+    let storage = storage.clone();
+    tokio::spawn(async move {
+        let commit = StorageEffect::CommitTransaction { txn_id };
+        storage.send_storage_effect(commit).await
+    });
+    at_gate.await.unwrap();
+    open
+}
+
+/// Queues reads on the bulk lane that keep the storage thread busy whenever nothing waits on the
+/// other lane, from a runtime of their own whose time never pauses.
+async fn fill_lane(storage: &StorageHandle) {
+    let (bulk, (queued, waiting)) = (storage.bulk(), oneshot::channel());
+    std::thread::spawn(move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_time().build().unwrap();
+        runtime.block_on(async {
+            let mut reads = tokio::task::JoinSet::new();
+            for _ in 0..2_000 {
+                let bulk = bulk.clone();
+                let read = StorageEffect::IterRange {
+                    key_space: APPLIED_ORDER_KEYSPACE,
+                    start: IterStart::At(Key::default()),
+                    end: IterEnd::Before(Key::from(&[0xff][..])),
+                    limit: usize::MAX,
+                    max_bytes: usize::MAX,
+                    txn_id: None,
+                };
+                reads.spawn(async move { bulk.send_storage_effect(read).await });
+            }
+            tokio::task::yield_now().await;
+            queued.send(()).unwrap();
+            reads.join_all().await;
+        });
+    });
+    waiting.await.unwrap();
+}
+
+/// The bulk lane of `real`, where the first commit waits behind many reads and a storage thread
+/// that stands still. `held` gets what lets the thread go on.
+fn busy_lane(real: &StorageHandle, held: oneshot::Sender<mpsc::Sender<()>>) -> StorageHandle {
+    let (lane, receivers) = real.proxy_channels();
+    drop(receivers.bulk);
+    let (real, runtime) = (real.clone(), tokio::runtime::Handle::current());
+    std::thread::spawn(move || {
+        let mut held = Some(held);
+        while let Ok((effect, response, _, _, in_flight)) = receivers.foreground.recv() {
+            let commits = matches!(effect, StorageEffect::CommitTransaction { .. });
+            let (real, held) = (real.clone(), held.take_if(|_| commits));
+            runtime.spawn(async move {
+                let bulk = real.bulk();
+                if let Some(held) = held {
+                    let open = hold_thread(&real).await;
+                    fill_lane(&real).await;
+                    held.send(open).unwrap();
+                }
+                let Event::Storage(event) = bulk.send_storage_effect(effect).await else {
+                    panic!("a storage call answers a storage event");
+                };
+                let _ = response.send(event);
+                drop(in_flight);
+            });
+        }
+    });
+    lane
+}
+
+// The commit of a write waits too long on the bulk lane, and the clean-up in the foreground
+// overtakes it. No version is listed whose content the clean-up deleted.
+#[tokio::test]
+async fn late_commit_refused() {
+    let (rows, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let storage = FjallStorage::open_test(rows.path().to_str().unwrap()).unwrap();
+    let context = with_blob(&test_context(storage.clone()), files.path()).await;
+    create_test_bucket(&context, group(), owner(), BUCKET).await;
+    // What the reads ahead of the commit read.
+    let writes = (0..2_000_u32).map(|row| {
+        let key = Key::from(&row.to_be_bytes()[..]);
+        (APPLIED_ORDER_KEYSPACE, key.clone(), key)
+    });
+    let writes = StorageEffect::BatchWrite {
+        writes: writes.collect(),
+        txn_id: None,
+    };
+    storage.send_storage_effect(writes).await;
+    let (held, holding) = oneshot::channel();
+    let late = DriverContext {
+        storage_handle: busy_lane(&storage, held),
+        ..context.clone()
+    };
+    let write = tokio::spawn(async move { drive(put(NEW), &late).await.map(drop) });
+    let open = holding.await.unwrap();
+    // Every wait for the thread that stands still ends at once.
+    tokio::time::pause();
+    let written = write.await.unwrap();
+    tokio::time::resume();
+    assert!(written.is_err(), "the write is refused");
+
+    open.send(()).unwrap();
+    Change::Store.recover(&context).await;
+    while storage.in_flight() > 0 {
+        tokio::task::yield_now().await;
+    }
+    let versions = scan_prefix(&storage, BLOB_VERSIONS_KEYSPACE, &[]).await;
+    for (key, _) in &versions {
+        let version_id = VersionKey::from_bytes(key).unwrap().version_id;
+        assert_eq!(served(&context, version_id).await, Ok(Some(NEW.to_vec())));
+    }
+    assert!(versions.is_empty());
+    assert!(content_files(files.path()).is_empty());
+}
+
+// The sync of the commit fails, so after a restart the object can be there or not. Until then the
+// database answers reads without the object, and no clean-up takes that for a proof.
+#[tokio::test]
+async fn refused_database_keeps() {
+    let (rows, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let storage = FjallStorage::open_test(rows.path().to_str().unwrap()).unwrap();
+    let context = with_blob(&test_context(storage.clone()), files.path()).await;
+    create_test_bucket(&context, group(), owner(), BUCKET).await;
+    let (held, holding) = oneshot::channel();
+    let failing = DriverContext {
+        storage_handle: busy_lane(&storage, held),
+        ..context.clone()
+    };
+    let write = tokio::spawn(async move { drive(put(NEW), &failing).await.map(drop) });
+    let open = holding.await.unwrap();
+    let database = storage.database().unwrap();
+    let error = commonstorage::Error::new(ErrorKind::Io, "no disk");
+    database.fail_next(Failure::BeforeChange, error);
+    open.send(()).unwrap();
+    assert!(write.await.unwrap().is_err());
+    assert!(database.is_refused());
+    let written = content_files(files.path());
+    assert_eq!(written.len(), 1);
+
+    let node = CleanupNode {
+        routing: node_routing(&context),
+        has_blob: true,
+    };
+    let _ = drive(ProcessCleanupOperation::new(node), &context).await;
+    assert_eq!(content_files(files.path()), written);
+    // Every other clean-up deletes with this effect.
+    let work = scan_prefix(&storage, BLOB_CLEANUP_KEYSPACE, &[]).await;
+    let BlobCleanupWork::ReconcileReservation { location } =
+        BlobCleanupWork::from_bytes(&work[0].1).unwrap()
+    else {
+        panic!("the write left its reservation");
+    };
+    let delete = Effect::blob(BlobEffect::Delete { location });
+    let deleted = context.blob_handle.as_ref().unwrap().send_effect(delete);
+    assert!(matches!(deleted.await.into_blob(), Ok(BlobEvent::Error(_))));
+    assert_eq!(content_files(files.path()), written);
 }

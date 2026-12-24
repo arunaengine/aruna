@@ -401,15 +401,21 @@ impl DrainPageOperation {
                 boundary_reached,
             };
         }
-        let topics: BTreeSet<TopicId> = (prepared.iter())
-            .filter(|(_, record, topic)| self.may_pull(record, topic))
-            .map(|(_, _, topic)| *topic)
-            .collect();
+        // The topic of a shard record names its placement, and a page has few of them, so each is
+        // looked up once.
+        let mut asked = BTreeMap::new();
+        for (_, record, topic) in &prepared {
+            asked
+                .entry(*topic)
+                .or_insert_with(|| self.may_pull(record, topic));
+        }
+        let asked = asked.into_iter().filter(|(_, pulls)| *pulls);
+        let topics: Vec<TopicId> = asked.map(|(topic, _)| topic).collect();
         self.records = prepared;
         if topics.is_empty() {
             return self.after_missing();
         }
-        self.existing(PageStep::Existing, topics.into_iter().collect())
+        self.existing(PageStep::Existing, topics)
     }
 
     /// Whether this node may pull a missing genesis for `record`: a shard record not deferred
@@ -432,7 +438,7 @@ impl DrainPageOperation {
         let local = self.serving.0;
         let mut missing = MissingTopics::new();
         for (_, record, topic) in &self.records {
-            if !self.may_pull(record, topic) || existing.contains(topic) {
+            if existing.contains(topic) || !self.may_pull(record, topic) {
                 continue;
             }
             let mut peers = record.peers.clone();
@@ -475,13 +481,18 @@ impl DrainPageOperation {
     fn after_missing(&mut self) -> PageTurn {
         if let Some(config) = self.config.clone() {
             let mut unknown = Vec::new();
+            let mut buckets = BTreeMap::new();
             for (_, record, topic) in &mut self.records {
                 if !record.target.uses_shard_topic() {
                     continue;
                 }
-                let bucket = bucket_membership(&config, &record.placement, self.now_ms);
-                if !resolve_shard_holders(&config, &record.placement).is_empty() {
-                    record.peers = bucket.receivers;
+                let (held, bucket) = buckets.entry(*topic).or_insert_with(|| {
+                    let holders = resolve_shard_holders(&config, &record.placement);
+                    let bucket = bucket_membership(&config, &record.placement, self.now_ms);
+                    (!holders.is_empty(), bucket)
+                });
+                if *held {
+                    record.peers.clone_from(&bucket.receivers);
                 } else if !bucket.members.is_empty() {
                     // Only nodes of a move are known, maybe just this one: the write waits.
                     unknown.push(*topic);
@@ -651,6 +662,7 @@ mod tests {
     use aruna_core::document::{
         DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentSyncRevision,
     };
+    use aruna_core::structs::placement::record::PlacementRef;
     use aruna_core::structs::placement::transition::TRANSITION_GRACE_MS;
     use aruna_ops_identity::sync::outbox::record::new_identified_record;
     use ulid::Ulid;
@@ -680,11 +692,8 @@ mod tests {
         assert!(page.invocation.read_failed);
     }
 
-    // A row waits for a former holder only within its grace. One that never reports drained would
-    // else keep the row, and with it the drain report of every later holder that wrote it.
-    #[test]
-    fn late_holder_skipped() {
-        let family = Family::new([74; 32]).moved(&[1, 2], &[3]);
+    /// A record of `placement` that was stamped with three peers.
+    fn stamped_record(placement: PlacementRef) -> DocumentOutboxRecord {
         let id = Ulid::from_parts(1, 1);
         let target = DocumentTarget::MetadataDocumentLifecycle { document_id: id };
         let change = DocumentChange {
@@ -696,12 +705,40 @@ mod tests {
                 updated_at_ms: 1,
             },
             kind: DocumentChangeKind::Delete,
-            placement: family.placement,
+            placement,
         };
         let event = DocumentOutboxEvent::Delete { change };
         let stamped = vec![node(1), node(2), node(3)];
-        let record =
-            new_identified_record(id, node(3), target, stamped, event, family.placement, false);
+        new_identified_record(id, node(3), target, stamped, event, placement, false)
+    }
+
+    // The records of a page share the lookup of their bucket, and each goes to the nodes of its own.
+    #[test]
+    fn buckets_stay_apart() {
+        let family = Family::new([74; 32]).moved(&[1, 2], &[3]);
+        let mut other = family.placement;
+        other.shard ^= 1;
+        let mut run = page();
+        run.config = Some(Arc::new(family.config.clone()));
+        run.now_ms = CUTOVER_MS + TRANSITION_GRACE_MS;
+        let placements = [family.placement, other, other, family.placement];
+        let records = placements.map(|placement| {
+            let shard = u8::try_from(placement.shard % 251).unwrap();
+            let topic = TopicId::from_bytes([shard; 32]);
+            (vec![shard], stamped_record(placement), topic)
+        });
+        run.records = records.to_vec();
+        run.after_missing().expect("the topics are looked up");
+        let peers = run.records.iter().map(|(_, record, _)| record.peers.len());
+        assert_eq!(peers.collect::<Vec<_>>(), [1, 4, 4, 1]);
+    }
+
+    // A row waits for a former holder only within its grace. One that never reports drained would
+    // else keep the row, and with it the drain report of every later holder that wrote it.
+    #[test]
+    fn late_holder_skipped() {
+        let family = Family::new([74; 32]).moved(&[1, 2], &[3]);
+        let record = stamped_record(family.placement);
         let topic = TopicId::from_bytes([4; 32]);
         let peers = |config: &RealmConfigDocument, now_ms| {
             let mut run = page();
