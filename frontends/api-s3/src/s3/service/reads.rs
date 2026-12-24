@@ -13,6 +13,7 @@ use super::response::{
 use super::view::InputView;
 use super::{ArunaS3Service, forward};
 use crate::object_key::ObjectKey;
+use crate::s3::auth::DelegatedRequest;
 use crate::s3::browse::wants_index;
 use crate::s3::checksum::{
     ApplyChecksums, ChecksumSelection, checksum_mode_enabled, encode_checksums,
@@ -139,6 +140,8 @@ pub(super) async fn get_object(
     // continues against the realm's holders instead of failing here.
     let restrictions = user_access.path_restrictions.clone();
     let token = adapter.token_read(&req.extensions);
+    let encrypted = req.extensions.get::<DelegatedRequest>().is_some()
+        && adapter.bucket_encrypted(&response_bucket).await?;
     let result = match req.extensions.get::<ObjectKey>() {
         Some(ObjectKey(Ok(Some(private)))) => {
             let (private, limits) = (private.clone(), &adapter.rocrate_limits);
@@ -254,8 +257,9 @@ pub(super) async fn get_object(
         true => S3Response::with_status(output, http::StatusCode::PARTIAL_CONTENT),
         false => S3Response::new(output),
     };
-    // A member copying this version through here keeps its placement refs.
-    if let Some(value) = forward::copy_policies(&req.extensions, &result.source_policies) {
+    // A member copying this version through here keeps its placement refs and encryption.
+    let kept = (&result.source_policies[..], encrypted);
+    if let Some(value) = forward::copy_policies(&req.extensions, kept) {
         (response.headers).insert(COPY_CONTEXT_HEADER, value);
     }
     forward::reads::mark_stale(&mut response.headers, stale.as_slice());

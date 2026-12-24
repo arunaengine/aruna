@@ -22,7 +22,7 @@ use aruna_ops_data::s3::object::get::{GetObjectInput, GetObjectResult};
 use aruna_ops_data::s3::object::member::read::Header;
 use aruna_ops_data::s3::object::member::write::CopyPath;
 use aruna_ops_data::s3::object::member::write::{
-    CopyPathError, CopyPathOperation, answered_metadata, answered_policies, copy_headers,
+    CopyPathError, CopyPathOperation, answered_context, answered_metadata, copy_headers,
     source_read,
 };
 use aruna_ops_data::transfer::copy::{CopySourceConditions, ReadCopyOperation, source_origin};
@@ -76,11 +76,9 @@ fn context_header(context: &CopyContext) -> S3Result<Option<(String, String)>> {
     Ok(Some((COPY_CONTEXT_HEADER.to_string(), encoded)))
 }
 
-/// The placement refs a holder answered a copy source read with.
-fn holder_policies(
-    response: &MemberBody,
-) -> S3Result<Vec<aruna_core::structs::placement::policy::PlacementPolicyRef>> {
-    answered_policies(response)
+/// What a holder answered a copy source read with for the copy to keep.
+fn holder_context(response: &MemberBody) -> S3Result<CopyContext> {
+    answered_context(response)
         .ok_or_else(|| s3_error!(ServiceUnavailable, "The holder named unreadable placement"))
 }
 
@@ -173,8 +171,8 @@ impl ArunaS3Service {
             job_id: VersionOrigin::copy_job(&user.access_key),
         });
         let context = CopyContext {
-            policies: holder_policies(&read)?,
             origin,
+            ..holder_context(&read)?
         };
         let mut headers = copy_headers(&metadata, length);
         headers.extend(conditions);
@@ -194,10 +192,7 @@ impl ArunaS3Service {
         let version = header(&read, "x-amz-version-id");
         let length = header(&read, "content-length")
             .ok_or_else(|| s3s::s3_error!(ServiceUnavailable, "The holder named no length"))?;
-        let context = CopyContext {
-            policies: holder_policies(&read)?,
-            origin: None,
-        };
+        let context = holder_context(&read)?;
         let mut headers = vec![("content-length".to_string(), length)];
         headers.extend(context_header(&context)?);
         self.send_part(user, forward, target, (headers, read.stream), version)
@@ -254,6 +249,7 @@ impl ArunaS3Service {
                 let job_id = VersionOrigin::copy_job(&user.access_key);
                 source_origin(local, (&name, &key_of), (id, job_id), distributed)
             }),
+            encrypted: self.bucket_encrypted(&name).await?,
         };
         headers.extend(context_header(&context)?);
         let version = version.map(|version| version.to_string());
@@ -307,6 +303,7 @@ impl ArunaS3Service {
         source: CopySource<'_>,
         token: Option<&aruna_ops_data::transfer::read::TokenRead>,
     ) -> S3Result<S3Response<UploadPartCopyOutput>> {
+        let encrypted = self.bucket_encrypted(&source.name).await?;
         let read = self.read_copy(source, &bucket, token).await?;
         let version = read.resolved_version_id.or(read.version_id);
         let length = (read.resolved_range.as_ref())
@@ -315,6 +312,7 @@ impl ArunaS3Service {
         let context = CopyContext {
             policies: read.source_policies.clone(),
             origin: None,
+            encrypted,
         };
         headers.extend(context_header(&context)?);
         let version = version.map(|version| version.to_string());

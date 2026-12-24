@@ -947,20 +947,11 @@ async fn part_copy_paths() {
     assert_eq!(*error.code(), s3s::S3ErrorCode::NoSuchUpload);
 }
 
-// A source of an encrypted bucket is streamed to the coordinator of an unencrypted one neither
-// whole nor as a part, as a copy on one node refuses it.
-#[tokio::test]
-async fn refuses_encrypted_source() {
-    use s3s::dto::{CopyObjectInput, CopySource, PutBucketEncryptionInput, UploadPartCopyInput};
+/// Encrypts `bucket` on node `on` alone.
+async fn seal_bucket(members: &Members, on: usize, bucket: &str) {
+    use s3s::dto::{PutBucketEncryptionInput, ServerSideEncryptionConfiguration};
     use s3s::dto::{ServerSideEncryption, ServerSideEncryptionByDefault, ServerSideEncryptionRule};
-    let members = members(2, &["h"], 0).await;
-    let (node, user) = (&members.nodes[0], members.user_on(0));
-    let owner = user.user_identity;
-    aruna_runner::testing::seed_bucket(&node.context, "sealed", members.group_id, owner, vec![])
-        .await;
-    let sealed = aruna_core::bucket_read::GetBucketOperation::new("sealed".to_string());
-    let sealed = aruna_runner::driver::drive(sealed, &node.context).await;
-    let sealed = sealed.unwrap();
+    let node = &members.nodes[on];
     let rule = ServerSideEncryptionRule {
         apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
             sse_algorithm: ServerSideEncryption::from_static(ServerSideEncryption::AES256),
@@ -969,27 +960,24 @@ async fn refuses_encrypted_source() {
         ..Default::default()
     };
     let input = PutBucketEncryptionInput::builder()
-        .bucket("sealed".to_string())
-        .server_side_encryption_configuration(s3s::dto::ServerSideEncryptionConfiguration {
+        .bucket(bucket.to_string())
+        .server_side_encryption_configuration(ServerSideEncryptionConfiguration {
             rules: vec![rule],
         })
         .build()
         .unwrap();
-    let enable = request(input, Method::PUT, user.clone(), sealed.clone());
+    let enable = request(input, Method::PUT, members.user_on(on), node.bucket().await);
     node.service.put_bucket_encryption(enable).await.unwrap();
-    let input = PutObjectInput {
-        bucket: "sealed".to_string(),
-        key: "src".to_string(),
-        content_length: Some(6),
-        body: Some(StreamingBlob::from(bytes::Bytes::from_static(b"secret"))),
-        ..Default::default()
-    };
-    let put = request(input, Method::PUT, user.clone(), sealed);
-    node.service.put_object(put).await.unwrap();
+}
 
+/// Copies `bucket/key` through node 0 to a key node 1 coordinates, whole and as a part, and
+/// returns whether each was refused for losing its encryption.
+async fn refused_copies(members: &Members, (bucket, key): (&str, &str)) -> [bool; 2] {
+    use s3s::dto::{CopyObjectInput, CopySource, UploadPartCopyInput};
+    let (node, user) = (&members.nodes[0], members.user_on(0));
     let source = || CopySource::Bucket {
-        bucket: "sealed".into(),
-        key: "src".into(),
+        bucket: bucket.into(),
+        key: key.into(),
         version_id: None,
     };
     let copy = CopyObjectInput::builder()
@@ -1005,17 +993,64 @@ async fn refuses_encrypted_source() {
         .key("k/parts".to_string())
         .copy_source(source())
         .part_number(1)
-        .upload_id(create_upload(&members, 0, "k/parts").await)
+        .upload_id(create_upload(members, 0, "k/parts").await)
         .build()
         .unwrap();
     let part = request(part, Method::PUT, user, node.bucket().await);
     let part = node.service.upload_part_copy(part).await.map(drop);
-    let refused = [whole, part].map(|answer| answer.err()?.message().map(str::to_string));
     let text = "Copying from an encrypted bucket into an unencrypted bucket is not allowed.";
-    assert_eq!(
-        refused,
-        [Some(text), Some(text)].map(|text| text.map(str::to_string))
-    );
+    [whole, part].map(|answer| match answer {
+        Ok(()) => false,
+        Err(error)
+            if error
+                .message()
+                .is_some_and(|message| message.contains(text)) =>
+        {
+            true
+        }
+        Err(error) => panic!("{bucket}/{key}: {error:?}"),
+    })
+}
+
+// A source of an encrypted bucket is streamed to the coordinator of an unencrypted one neither
+// whole nor as a part, as a copy on one node refuses it.
+#[tokio::test]
+async fn refuses_encrypted_source() {
+    let members = members(2, &["h"], 0).await;
+    let (node, user) = (&members.nodes[0], members.user_on(0));
+    let (owner, group) = (user.user_identity, members.group_id);
+    aruna_runner::testing::seed_bucket(&node.context, "sealed", group, owner, vec![]).await;
+    seal_bucket(&members, 0, "sealed").await;
+    let sealed = aruna_core::bucket_read::GetBucketOperation::new("sealed".to_string());
+    let sealed = aruna_runner::driver::drive(sealed, &node.context).await;
+    let input = PutObjectInput {
+        bucket: "sealed".to_string(),
+        key: "src".to_string(),
+        content_length: Some(6),
+        body: Some(StreamingBlob::from(bytes::Bytes::from_static(b"secret"))),
+        ..Default::default()
+    };
+    let put = request(input, Method::PUT, user, sealed.unwrap());
+    node.service.put_object(put).await.unwrap();
+    let refused = refused_copies(&members, ("sealed", "src")).await;
+    assert_eq!(refused, [true; 2]);
+}
+
+// Each member encrypts its bucket on its own: the one that reads the source and the one that
+// writes the copy decide, whatever the one between them knows.
+#[tokio::test]
+async fn reading_member_decides() {
+    let mut refused = Vec::new();
+    for (key, sealed) in [("a/src", &[0][..]), ("q/src", &[2]), ("q/src", &[1, 2])] {
+        let members = members(3, &["h", "p"], 0).await;
+        for on in sealed {
+            seal_bucket(&members, *on, BUCKET).await;
+        }
+        put(&members, 0, key, b"secret").await;
+        refused.push(refused_copies(&members, (BUCKET, key)).await);
+    }
+    // Streamed from the member asked, passed on from a holder, and into an encrypted bucket.
+    assert_eq!(refused, [[true; 2], [true; 2], [false; 2]]);
 }
 
 /// One merged object page through node `on`: keys, prefixes and the next token.

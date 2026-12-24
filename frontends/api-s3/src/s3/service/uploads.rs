@@ -263,7 +263,8 @@ pub(super) async fn upload_part(
     if let Some(copied) = forward::copy_context(&req.extensions, &req.headers)? {
         let upload = (adapter.realm_id, upload_id);
         let target = (req.input.bucket.as_str(), req.input.key.as_str());
-        let keep = KeepPoliciesOperation::new(upload, target, &copied.policies);
+        let kept = (copied.policies, copied.encrypted);
+        let keep = KeepPoliciesOperation::new(upload, target, kept);
         drive(keep, &adapter.state)
             .await
             .map_err(IntoS3Error::into_s3_error)?;
