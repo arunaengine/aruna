@@ -778,6 +778,36 @@ fn replaces_folder_inputs() {
 }
 
 #[test]
+fn keeps_hidden_inputs() {
+    // The scratch or session folder hides what the output folder around it shows, so an input
+    // there still needs its own mount.
+    let mut batch = TaskSpec::new(context().attempt, "registry.example/task:latest");
+    batch.workdir = Some("/work/run".to_string());
+    batch.output_paths.push("/work/result.txt".to_string());
+    batch
+        .inputs
+        .push(TaskInput::from_bytes("/work/run/start.sh", "echo"));
+    let mut session = session_spec();
+    session.output_paths.push("/work/result.txt".to_string());
+    session
+        .inputs
+        .push(TaskInput::from_bytes("/work/data/start.sh", "echo"));
+    for (spec, path) in [
+        (batch, "/work/run/start.sh"),
+        (session, "/work/data/start.sh"),
+    ] {
+        let layout = StageLayout::from_spec(&spec).unwrap();
+        let job = job_manifest(&context(), &spec, &config(), &layout).unwrap();
+        let pod = job.spec.unwrap().template.spec.unwrap();
+        let mounts = pod.containers[0].volume_mounts.clone().unwrap();
+        assert!(
+            mounts.iter().any(|mount| mount.mount_path == path),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn mounts_scratch_dir() {
     // Mounted jobs get a writable working directory instead of a workspace.
     let mut spec = TaskSpec::new(context().attempt, "registry.example/task:latest");
