@@ -76,7 +76,8 @@ pub async fn persist_task_effect(
     }
 }
 
-/// Whether a timer change has a durable row to write or delete.
+/// Whether a timer change has a durable row to write or delete. A wake of the outbox at once has
+/// none: the start finds the waiting records, and only the deadline of a retry has to be kept.
 pub fn timer_has_row(effect: &TaskEffect) -> bool {
     let changes_row = matches!(
         effect,
@@ -84,7 +85,11 @@ pub fn timer_has_row(effect: &TaskEffect) -> bool {
             | TaskEffect::ShortenTimer { .. }
             | TaskEffect::CancelTimer { .. }
     );
-    changes_row && !timer_is_restored(effect) && !timer_is_ephemeral(effect)
+    let outbox_wake = matches!(
+        effect,
+        TaskEffect::ResetTimer { key: TaskKey::DrainSyncOutbox, after } if after.is_zero()
+    );
+    changes_row && !outbox_wake && !timer_is_restored(effect) && !timer_is_ephemeral(effect)
 }
 
 /// Writes the row of the wake scheduler admission `admission` armed for `key`, due after

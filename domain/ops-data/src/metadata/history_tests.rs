@@ -33,7 +33,7 @@ use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW, SourceEvent};
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::storage_entries::{
-    iri_reference_key, pending_projection_target, shard_revision_read, shard_revision_value,
+    iri_reference_key, pending_projection_entry, shard_revision_read, shard_revision_value,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
@@ -1018,15 +1018,17 @@ async fn kept_marker_passes() {
     let mut holder = Holder::new(1).await;
     for (number, as_crate) in [(0, true), (1, false)] {
         holder.create(number, as_crate).await;
-        let markers = holder.rows(PENDING_PROJECTION_KEYSPACE, &[]).await;
+        let logged = holder.rows(EVENT_LOG_KEYSPACE, &[]).await;
+        let logged = logged
+            .iter()
+            .map(|(_, event)| postcard::from_bytes(event).unwrap());
+        let created = logged.filter(MetadataEventRecord::is_create);
+        let created = created.max_by_key(|event| event.event_id).unwrap();
         holder.work().await;
         holder.published().await;
-        let (document_id, _) = pending_projection_target(&markers[0].0).unwrap();
-        let writes = markers.into_iter();
-        let writes =
-            writes.map(|(key, value)| (PENDING_PROJECTION_KEYSPACE, key.into(), value.into()));
+        let document_id = created.record.document_id;
         let effect = StorageEffect::BatchWrite {
-            writes: writes.collect(),
+            writes: vec![pending_projection_entry(&created)],
             txn_id: None,
         };
         (holder.context.storage_handle)

@@ -559,6 +559,7 @@ async fn fired_wake_owns() {
 async fn rowless_changes_pass() {
     let (storage, task_handle) = (MemoryStorage::open(), TaskHandle::new());
     let (drain, stored) = (TaskKey::DrainProjectionQueue, TaskKey::PublishRegistration);
+    let outbox = TaskKey::DrainSyncOutbox;
     let after = Duration::from_secs(60);
     let reset = |key: &TaskKey| TaskEffect::ResetTimer {
         key: key.clone(),
@@ -569,11 +570,17 @@ async fn rowless_changes_pass() {
         after: after / 2,
     };
     let cancel = TaskEffect::CancelTimer { key: drain.clone() };
+    let at_once = TaskEffect::ResetTimer {
+        key: outbox.clone(),
+        after: Duration::ZERO,
+    };
     for (key, effect, waits) in [
         (&drain, reset(&drain), false),
         (&drain, shorten, false),
         (&drain, cancel, true),
         (&stored, reset(&stored), true),
+        (&outbox, reset(&outbox), true),
+        (&outbox, at_once, false),
     ] {
         let held = hold_timer(key).await;
         let change = change_timer(&storage, Some(&task_handle), effect.clone(), false);
@@ -591,6 +598,61 @@ async fn rowless_changes_pass() {
     let row = async |key| read_timer(&storage, key).await.expect("reads");
     assert_eq!(row(&drain).await, None);
     assert!(row(&stored).await.is_some());
+    // The wake at once left the deadline of the retry alone.
+    assert!(row(&outbox).await.is_some());
+}
+
+/// Tells of each firing and holds its run until it is let go.
+struct GatedRuns {
+    fired: tokio::sync::mpsc::UnboundedSender<TaskKey>,
+    gate: Arc<Notify>,
+}
+
+#[async_trait]
+impl InboundTaskHandler for GatedRuns {
+    async fn handle_timer(&self, key: TaskKey) {
+        self.fired.send(key).expect("the test listens");
+        self.gate.notified().await;
+    }
+}
+
+// Creates wake the outbox at once without a row. One that comes while the drain runs, maybe behind
+// its last read, starts one more run, and many of them start one, not one each.
+#[tokio::test(start_paused = true)]
+async fn outbox_wake_refires() {
+    let (storage, task_handle) = (MemoryStorage::open(), TaskHandle::new());
+    let (fired, mut firings) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(Notify::new());
+    let runs = GatedRuns {
+        fired,
+        gate: gate.clone(),
+    };
+    task_handle.set_inbound_handler(Arc::new(runs)).await;
+    let key = TaskKey::DrainSyncOutbox;
+    let wake = async || {
+        let effect = TaskEffect::ResetTimer {
+            key: key.clone(),
+            after: Duration::ZERO,
+        };
+        let event = change_timer(&storage, Some(&task_handle), effect, false).await;
+        assert!(matches!(
+            event,
+            Event::Task(TaskEvent::TimerScheduled { .. })
+        ));
+        assert_eq!(read_timer(&storage, &key).await.expect("reads"), None);
+    };
+    wake().await;
+    assert_eq!(firings.recv().await, Some(key.clone()));
+    for _ in 0..3 {
+        wake().await;
+    }
+    assert!(firings.try_recv().is_err(), "one run at a time");
+    gate.notify_one();
+    let second = tokio::time::timeout(Duration::from_secs(1), firings.recv()).await;
+    assert_eq!(second, Ok(Some(key.clone())));
+    gate.notify_one();
+    let third = tokio::time::timeout(Duration::from_secs(1), firings.recv()).await;
+    assert!(third.is_err(), "the wakes joined");
 }
 
 // A caller that goes away after its row write committed still leaves one live wake, owned by

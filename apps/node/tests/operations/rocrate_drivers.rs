@@ -204,7 +204,8 @@ async fn drivers_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
         })
     );
 
-    assert_eq!(replay_event_log(fixture.context.as_ref()).await?, 1);
+    // The create of the import wrote the rows of its document itself.
+    assert_eq!(replay_event_log(fixture.context.as_ref()).await?, 0);
     let materialized = process_materialization_batch(fixture.context.as_ref()).await?;
     assert_eq!(materialized.processed, 1);
 
@@ -277,7 +278,7 @@ async fn imports_eln_export() -> Result<(), Box<dyn std::error::Error>> {
         .len(),
         1
     );
-    assert_eq!(replay_event_log(fixture.context.as_ref()).await?, 1);
+    assert_eq!(replay_event_log(fixture.context.as_ref()).await?, 0);
     assert_eq!(
         process_materialization_batch(fixture.context.as_ref())
             .await?
@@ -313,7 +314,7 @@ async fn imports_nested_folders() -> Result<(), Box<dyn std::error::Error>> {
             .len(),
         1
     );
-    assert_eq!(replay_event_log(fixture.context.as_ref()).await?, 1);
+    assert_eq!(replay_event_log(fixture.context.as_ref()).await?, 0);
     assert_eq!(
         process_materialization_batch(fixture.context.as_ref())
             .await?
@@ -1035,7 +1036,7 @@ async fn local_denial_omits() -> Result<(), Box<dyn std::error::Error>> {
     ) {
         return Err("RO-Crate import did not succeed".into());
     }
-    assert_eq!(replay_event_log(fixture.context.as_ref()).await?, 1);
+    assert_eq!(replay_event_log(fixture.context.as_ref()).await?, 0);
     assert_eq!(
         process_materialization_batch(fixture.context.as_ref())
             .await?
