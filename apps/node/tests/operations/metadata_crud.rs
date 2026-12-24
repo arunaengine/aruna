@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,13 +12,14 @@ use aruna_core::document::DocumentTarget;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
-    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    AUTH_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, GROUP_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE, METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataEffect, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
+    MetadataQueryResults,
 };
 use aruna_core::operation::Operation;
 use aruna_core::placement::choose_origin_bucket;
@@ -29,6 +31,7 @@ use aruna_core::storage_entries::{
     metadata_document_key, metadata_registry_key, pending_projection_key, registry_write_entries,
 };
 use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -39,6 +42,7 @@ use aruna_ops_data::metadata::create_document::{
 use aruna_ops_data::metadata::delete_document::DeleteDocumentOperation;
 use aruna_ops_data::metadata::get_document::{GetDocumentError, GetDocumentOperation};
 use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
+use aruna_ops_data::metadata::local_query::LocalQueryOperation;
 use aruna_ops_data::metadata::registry_cache::RegistryReadOperation;
 use aruna_ops_data::metadata::update_document::{
     UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,
@@ -264,7 +268,7 @@ async fn metadata_roundtrip_works() -> Result<(), Box<dyn std::error::Error>> {
             actor: test.actor.clone(),
             group_id,
             document_id,
-            public: true,
+            public: Some(true),
             mutation: UpdateDocumentMutation::ReplaceRoCrate {
                 jsonld: updated_jsonld,
             },
@@ -382,7 +386,7 @@ async fn replace_crate(
         actor: test.actor.clone(),
         group_id: record.group_id,
         document_id: record.document_id,
-        public,
+        public: Some(public),
         mutation: UpdateDocumentMutation::ReplaceRoCrate { jsonld },
         expected_revision: None,
     });
@@ -430,8 +434,65 @@ async fn kept_marker_passes() -> Result<(), Box<dyn std::error::Error>> {
         value: ByteView::from(Vec::new()),
         txn_id: None,
     };
-    test.context.storage_handle.send_storage_effect(marker).await;
+    test.context
+        .storage_handle
+        .send_storage_effect(marker)
+        .await;
     replace_crate(&test, &record, (false, "Crate 1")).await?;
+    Ok(())
+}
+
+/// Stores the group, whose policies every read asks for.
+async fn seed_group(test: &TestContext, group_id: Ulid) -> Result<(), Box<dyn std::error::Error>> {
+    let Actor {
+        user_id, realm_id, ..
+    } = test.actor;
+    let rights = GroupAuthorizationDocument::default_group_doc(user_id, realm_id, group_id);
+    let group = Group {
+        display_name: "readers".to_string(),
+        group_id,
+        realm_id,
+        roles: rights.roles.keys().copied().collect(),
+        owner: user_id,
+    };
+    let key = ByteView::from(group_id.to_bytes());
+    let rows = vec![
+        (
+            GROUP_KEYSPACE,
+            key.clone(),
+            group.to_bytes(&test.actor)?.into(),
+        ),
+        (AUTH_KEYSPACE, key, rights.to_bytes(&test.actor)?.into()),
+    ];
+    aruna_runner::testing::write_entries(&test.context.storage_handle, rows).await;
+    Ok(())
+}
+
+/// The names of the crates that everybody may read.
+async fn open_names(test: &TestContext) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let sparql = "SELECT ?name WHERE { ?crate <http://schema.org/name> ?name }".to_string();
+    let query = LocalQueryOperation::new((test.actor.realm_id, None), None, sparql);
+    let MetadataQueryResults::Solutions(rows) = drive(query, test.context.as_ref()).await? else {
+        return Err("a selection answers with rows".into());
+    };
+    Ok(rows.into_iter().flat_map(BTreeMap::into_values).collect())
+}
+
+// A change that replaces the crate and opens the document lets everybody in once the new crate is
+// there, so nobody new reads the one before it.
+#[tokio::test]
+async fn readers_follow_content() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let record = built_document(&test, "datasets/opened").await?;
+    seed_group(&test, record.group_id).await?;
+
+    let updated = replace_crate(&test, &record, (true, "Crate 1")).await?;
+    assert!(updated.public, "the caller hears of the change it made");
+    let names = open_names(&test).await?;
+    assert!(names.is_empty(), "read before the new crate: {names:?}");
+
+    process_materialization_batch(test.context.as_ref()).await?;
+    assert_eq!(open_names(&test).await?, ["\"Crate 1\""]);
     Ok(())
 }
 

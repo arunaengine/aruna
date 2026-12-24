@@ -36,7 +36,8 @@ use crate::effects::{Effect, StorageEffect};
 use crate::events::{Event, StorageEvent};
 use crate::keyspaces::{
     APPLIED_OPS_KEYSPACE, APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE,
-    DOCUMENT_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    DOCUMENT_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
+    METADATA_INDEX_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::{
     GraphLifecycleRecord, MetadataBatchSource, MetadataDeleteRecord, MetadataEventPayload,
@@ -45,7 +46,8 @@ use crate::metadata::{
 use crate::operation::{Operation, TransactionMode};
 use crate::row_plan::{PlanOperation, PlanRows, RowPlan};
 use crate::storage_entries::{
-    document_lifecycle_key, registry_delete_entries, registry_write_entries, sync_revision_key,
+    document_lifecycle_key, materialization_status_key, metadata_registry_key,
+    registry_delete_entries, registry_write_entries, sync_revision_key,
 };
 use crate::structs::execution::job::identity::JobId;
 use crate::structs::identity::group_delete::{
@@ -397,6 +399,39 @@ fn upsert_clears_fenced() {
     assert_eq!(ran.deletes, registry_delete_entries(&record));
     assert!(ran.writes.is_empty());
     assert_eq!(ran.output(), PlacementOutcome::Accepted(()));
+}
+
+// The row of a change that opens a document may come before the change itself. A node whose graph
+// still shows the content before it keeps the row it has; a node without the graph takes the new one.
+#[test]
+fn opened_row_waits() {
+    let (create, stored) = accepted_create();
+    let mut private = create.record.record.clone();
+    private.public = false;
+    let row = registry_write_entries(&private).unwrap().remove(0);
+    let stored = with_row(stored, row);
+    let mut opened = create.record.record.clone();
+    opened.updated_at_ms += 10;
+    let written = |stored: &Stored| {
+        let plan = RegistryUpsertPlan {
+            record: opened.clone(),
+            primary_bytes: postcard::to_allocvec(&opened).unwrap(),
+        };
+        let ran = run(plan, stored);
+        let (space, key) = (
+            METADATA_INDEX_KEYSPACE,
+            metadata_registry_key(private.group_id, private.document_id),
+        );
+        (ran.writes.iter()).any(|(written, at, _)| (*written, at) == (space, &key))
+    };
+    assert!(written(&stored));
+    let status = materialization_status_key(private.document_id);
+    let status = (
+        MATERIALIZATION_STATUS_KEYSPACE,
+        status,
+        Value::from(vec![1]),
+    );
+    assert!(!written(&with_row(stored, status)));
 }
 
 #[test]

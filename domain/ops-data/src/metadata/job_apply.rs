@@ -563,6 +563,7 @@ impl MaterializationJobOperation {
             raw_state_write: Some(materialized.raw_state_write),
             validation_write: materialized.validation_write,
             merge: merges(event),
+            public: event.record.public,
             capture: self.capture.take(),
         };
         let elapsed = self.craqle_elapsed;

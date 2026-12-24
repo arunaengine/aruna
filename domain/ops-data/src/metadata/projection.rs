@@ -46,7 +46,7 @@ use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
 use crate::metadata::owned_events::{Owned, OwnedEventsOperation};
 use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::repository::{
-    create_materialization_entries, create_outbox_entries, create_outbox_record,
+    create_materialization_entries, create_outbox_entries, create_outbox_record, held_record,
     registry_outbox_record, schedule_materialization, schedule_projection,
 };
 use aruna_core::errors::StorageReadError;
@@ -828,11 +828,12 @@ impl ProjectEventsOperation {
             })
             .flatten();
         let audit = audit_record(&event, message.as_deref());
+        let record = held_record(current.registry.as_ref(), &event.record);
         if current.needs_materialization {
             let status = MaterializationStatusRecord::pending(&event, self.now_ms);
             let job = MetadataMaterializationRecord::new(&event, self.now_ms);
             self.writes.extend(create_materialization_entries(
-                &event.record,
+                &record,
                 &audit,
                 event.event_id,
                 outbox.as_ref(),
@@ -843,7 +844,7 @@ impl ProjectEventsOperation {
             self.status_cache.insert(document_id, Some(status));
         } else {
             self.writes.extend(create_outbox_entries(
-                &event.record,
+                &record,
                 &audit,
                 event.event_id,
                 outbox.as_ref(),
@@ -865,8 +866,8 @@ impl ProjectEventsOperation {
             )?);
         }
         self.registry_cache
-            .insert(document_id, Some(event.record.clone()));
-        self.projected_records.push(event.record);
+            .insert(document_id, Some(record.clone()));
+        self.projected_records.push(record);
         self.projected = self.projected.saturating_add(1);
         Ok(Flow::EventDone)
     }

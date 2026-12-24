@@ -8,8 +8,8 @@ use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE,
+    DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::{
     MaterializationState, MaterializationStatusRecord, MetadataEffect, MetadataError,
@@ -18,7 +18,8 @@ use aruna_core::metadata::{
 use aruna_core::operation::{HoldScope, Operation};
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
-    document_job_prefix, event_log_prefix, materialization_status_key, pending_projection_target,
+    document_job_prefix, event_log_prefix, materialization_status_key, metadata_document_key,
+    pending_projection_target,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::Key;
@@ -107,6 +108,8 @@ enum EntryStage {
     Validate,
     Generation,
     Update,
+    /// Reading the row the update left, which may hold back readers until its graph is there.
+    Row,
     Cache,
 }
 
@@ -140,6 +143,7 @@ impl Operation for HeldUpdateOperation {
             EntryStage::Validate => self.validated(result),
             EntryStage::Generation => self.generation_read(result),
             EntryStage::Update => self.updated(result),
+            EntryStage::Row => self.cache(result),
             EntryStage::Cache => {
                 // The row is committed; a cache that missed it refills from storage.
                 let _ = result.event();
@@ -234,14 +238,24 @@ impl HeldUpdateOperation {
 
     fn updated(&mut self, result: IoResult) -> EntryTurn {
         let updated = result.child::<MetadataRegistryRecord, UpdateDocumentError>()??;
-        let Some(generation) = self.generation else {
+        if self.generation.is_none() {
             return Ok(Next::Done(updated));
-        };
-        let cache = MetadataEffect::CacheRecords {
-            records: vec![updated.clone()],
-            generation: Some(generation),
-        };
+        }
+        let key = metadata_document_key(updated.document_id);
         self.updated = Some(updated);
+        self.stage = EntryStage::Row;
+        Ok(Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, key)))
+    }
+
+    /// Caches the row as it is stored; without it the cache refills from storage.
+    fn cache(&mut self, result: IoResult) -> EntryTurn {
+        let row = result.value().ok().flatten();
+        let cache = MetadataEffect::CacheRecords {
+            records: (row.iter())
+                .filter_map(|row| postcard::from_bytes(row).ok())
+                .collect(),
+            generation: self.generation,
+        };
         self.stage = EntryStage::Cache;
         Ok(Next::Call(metadata_call(cache)))
     }
@@ -665,7 +679,7 @@ mod tests {
             },
             group_id: Ulid::from_parts(2, 2),
             document_id: document(),
-            public: false,
+            public: Some(false),
             mutation,
             expected_revision,
         })
@@ -716,9 +730,20 @@ mod tests {
             entry.next(generation),
             Ok(Next::Call(IoCall::Child(_)))
         ));
-        let updated = child(Ok::<_, UpdateDocumentError>(record()));
+        // The caller hears of its public event; the cache takes the row, which still holds back
+        // the new readers.
+        let public = || MetadataRegistryRecord {
+            public: true,
+            ..record()
+        };
+        let key = metadata_document_key(document());
         assert_eq!(
-            entry.next(updated),
+            entry.next(child(Ok::<_, UpdateDocumentError>(public()))),
+            Ok(Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, key)))
+        );
+        let row = Some(postcard::to_allocvec(&record()).unwrap().into());
+        assert_eq!(
+            entry.next(IoResult::Values(vec![row])),
             Ok(Next::Call(metadata_call(MetadataEffect::CacheRecords {
                 records: vec![record()],
                 generation: Some(7),
@@ -727,7 +752,7 @@ mod tests {
         let cached = event(Event::Metadata(MetadataEvent::CacheGeneration {
             generation: 8,
         }));
-        assert_eq!(entry.next(cached), Ok(Next::Done(record())));
+        assert_eq!(entry.next(cached), Ok(Next::Done(public())));
     }
 
     #[test]
