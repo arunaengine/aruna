@@ -1180,11 +1180,14 @@ pub const MAX_RECORD_PAGE: usize = 64;
 /// Bytes of one opaque page cursor: it carries a holder's record key only.
 pub const MAX_CURSOR_BYTES: usize = 128;
 
-/// Encoded bytes of one immutable job-family record.
+/// Encoded bytes of one immutable job-family record other than an output record.
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
-/// Encoded bytes of one fetched record page.
-pub const JOB_PAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Encoded bytes of one output record, which names every result of its execution.
+pub const OUTPUT_RECORD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Encoded bytes of one fetched record page, enough for the largest record and others beside it.
+pub const JOB_PAGE_BYTES: usize = 2 * OUTPUT_RECORD_BYTES;
 
 /// Why a bounded policy-fetch or job-record frame was refused. Every bound holds
 /// at construction and again at decode, because a peer supplies bytes.
@@ -1198,7 +1201,10 @@ pub enum FrameBoundsError {
     PageLimit,
     #[error("page must carry at most {MAX_RECORD_PAGE} records")]
     RecordCount,
-    #[error("record must encode to at most {MAX_RECORD_BYTES} bytes")]
+    #[error(
+        "record must encode to at most {MAX_RECORD_BYTES} bytes, \
+         an output record to at most {OUTPUT_RECORD_BYTES}"
+    )]
     RecordBytes,
     #[error("frame must carry the one record kind it is defined for")]
     RecordKind,
@@ -1307,7 +1313,11 @@ pub struct JobRecordFrame(JobRecordEnvelope);
 
 impl JobRecordFrame {
     pub fn new(envelope: JobRecordEnvelope) -> Result<Self, FrameBoundsError> {
-        if encoded_len(&envelope)? > MAX_RECORD_BYTES {
+        let limit = match envelope.kind() {
+            JobRecordKind::Output => OUTPUT_RECORD_BYTES,
+            _ => MAX_RECORD_BYTES,
+        };
+        if encoded_len(&envelope)? > limit {
             return Err(FrameBoundsError::RecordBytes);
         }
         Ok(Self(envelope))
@@ -1639,7 +1649,13 @@ pub(crate) mod tests {
 
     #[test]
     fn rejects_large_record() {
-        let envelope = sized_envelope(1024, 1200);
+        // Only an output record may be larger than the other kinds.
+        assert!(JobRecordFrame::new(sized_envelope(1024, 1200)).is_ok());
+        assert_eq!(
+            JobRecordFrame::new(sized_launch(MAX_RECORD_BYTES)),
+            Err(FrameBoundsError::RecordBytes)
+        );
+        let envelope = sized_envelope(4096, 1200);
         assert_eq!(
             JobRecordFrame::new(envelope.clone()),
             Err(FrameBoundsError::RecordBytes)

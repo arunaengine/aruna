@@ -648,8 +648,17 @@ fn route_refusal(error: JobRouteError) -> JobResponse {
 mod pure_tests {
     use super::*;
     use crate::jobs::job::reads::tests::{auth_of, child, is_child, job_id, node, owner, realm};
+    use crate::tests::records::Family;
+    use aruna_core::effects::OUTPUT_RECORD_BYTES;
+    use aruna_core::metadata::protocol::MAX_MESSAGE_SIZE;
+    use aruna_core::structs::execution::job::family::{
+        MAX_EXECUTION_OUTPUTS, MAX_MESSAGE_BYTES, OutputSet,
+    };
     use aruna_core::structs::execution::job::identity::JobState;
-    use aruna_core::structs::execution::job::local::{JobProgress, WorkspaceMode};
+    use aruna_core::structs::execution::job::input::{JobPayload, run_area_bucket};
+    use aruna_core::structs::execution::job::local::{
+        JobProgress, JobRecord, JobResultPayload, OutputObject, WorkspaceMode,
+    };
     use ulid::Ulid;
 
     use aruna_core::jobs::JobKind;
@@ -923,5 +932,68 @@ mod pure_tests {
         };
         assert_eq!(job.result, Some(serde_json::json!({ "exit_code": 0 })));
         assert_eq!(run_crate.as_deref(), Some(r#"{"status":"pending"}"#));
+    }
+
+    // A job with as many results as it may keep, under the long names of a workflow step, fits one
+    // output record. Every answer that carries the job stays in one frame, also with the list twice.
+    #[test]
+    fn frames_hold_results() {
+        let family = Family::new([1; 32]);
+        let owner = family.target.public();
+        let bucket = run_area_bucket(family.spec().payload.group_id, owner);
+        let folder = format!("{}/tasks/align-reads-7-1/work", Ulid::from_bytes([3; 16]));
+        let outputs = (0..MAX_EXECUTION_OUTPUTS).map(|index| {
+            let name = format!("results/sample-{index:05}/sample-{index:05}.sorted.bam");
+            OutputObject {
+                node_id: owner,
+                bucket: bucket.clone(),
+                key: format!("{folder}/{name}"),
+                version_id: Ulid::from_bytes([7; 16]),
+                execution_id: Ulid::from_bytes([6; 16]),
+                container_path: format!("/uwe/work/{name}"),
+                size: u64::MAX,
+                digest: Some("0".repeat(64)),
+            }
+        });
+        let outputs = OutputSet::canonical(outputs.collect()).unwrap();
+        let listed = postcard::to_allocvec(&outputs).unwrap().len();
+        assert!(
+            listed < OUTPUT_RECORD_BYTES - 1024,
+            "the list takes {listed} bytes"
+        );
+
+        let payload = JobPayload::Execution(family.spec().payload);
+        let creator = family.spec().created_by;
+        let mut record = JobRecord::new(family.job_id, payload, creator, owner, 1, 1, None);
+        record.result = Some(JobResultPayload::Execution {
+            exit_code: Some(0),
+            workspace_bucket: None,
+            outputs: outputs.into_inner(),
+            stdout: "o".repeat(MAX_MESSAGE_BYTES),
+            stderr: "e".repeat(MAX_MESSAGE_BYTES),
+            output_digest: Some([1; 32]),
+        });
+        let job = JobStatusView::from(&record);
+        let answers = [
+            JobResponse::Status {
+                job: job.clone(),
+                run_crate: None,
+            },
+            JobResponse::Cancelled {
+                job,
+                terminal: true,
+            },
+            JobResponse::Record {
+                record: Box::new(record),
+                checkpoint: None,
+            },
+        ];
+        for answer in answers {
+            let bytes = postcard::to_allocvec(&answer).unwrap().len();
+            assert!(
+                2 * bytes < MAX_MESSAGE_SIZE,
+                "one answer takes {bytes} bytes"
+            );
+        }
     }
 }

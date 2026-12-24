@@ -88,16 +88,15 @@ belong to that group. Basic authentication takes the group from the credential a
   `aruna-engine.org/plugin-` (set only on plugin tasks), is refused with error code `reserved_tag`.
 - Input urls must be `s3://bucket/key` or a versioned object ARN, output urls `s3://bucket/key`;
   container paths must be absolute, canonical and
-  may not overlap between inputs and outputs; at most 1024 outputs, the same bound the immutable
-  output record carries.
+  may not overlap between inputs and outputs; at most 1024 declared outputs.
 - A `DIRECTORY` input names an `s3://bucket/prefix`; admission pins every object below the prefix
   at its current version and places it below the input path.
 - An output path with POSIX wildcards additionally requires `path_prefix`, the literal ancestor
   stripped from each match before it is appended to the destination url. Such outputs may share
   one url. A pattern that matches a directory captures every file below it, and a staged input it
   matches is never captured. A `DIRECTORY` output captures every file below its path under its url.
-  A task that leaves more than 1024 output files is not refused here: when its program ends with
-  exit code 0, it keeps the first 1024 in sorted order and then ends as `SYSTEM_ERROR`, and its
+  A task that leaves more than 10000 output files is not refused here: when its program ends with
+  exit code 0, it keeps the first 10000 in sorted order and then ends as `SYSTEM_ERROR`, and its
   system log names the real number.
   Within a pattern, brace alternatives such as `*.{bam,bai}` select each listed form and a `**`
   component spans any number of directories, as in Nextflow.

@@ -227,8 +227,8 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
   stay on the node that runs it, in the group's run area bucket there, which is named
   `runs-<group id>-<node prefix>` and created once when it is missing.
 - A task that succeeds keeps only its declared results, none of its temporary files. A task
-  that fails keeps its logs and its work folder. A task keeps at most 1024 files, control files
-  included: with more it keeps the first 1024 in sorted order, fails, and its `error` names the
+  that fails keeps its logs and its work folder. A task keeps at most 10000 files, control files
+  included: with more it keeps the first 10000 in sorted order, fails, and its `error` names the
   real number.
 - `placement.site` pins every task of the run to that site; a task never falls back to
   another site.
