@@ -11,7 +11,7 @@ use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE};
 use aruna_core::structs::execution::workflow::{
-    StoredWorkflowLanguage, ToolCuration, WorkflowVisibility,
+    StoredFile, StoredWorkflowLanguage, ToolCuration, ToolRecord, WorkflowVisibility,
 };
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
@@ -1082,17 +1082,34 @@ async fn tool_companions_kept() {
     }
 }
 
-// A request to lower a workflow holds the files of the tools it names only, however many tools the
-// group has.
+// A request to lower a workflow holds the files of the tools it names only, each in the versions
+// that the workflow may use, however many tools the group has.
 #[tokio::test]
 async fn unused_files_omitted() {
     let fixture = fixture().await;
     let tool = fixture.tool(&fixture.alice, fixture.group_a).await.unwrap();
-    let tools = [tool.record];
-    let (definitions, sent) = catalog_tools(&tools, COMPOSED).unwrap();
-    assert_eq!((definitions.len(), sent.files.len()), (1, 1));
-    let (definitions, sent) = catalog_tools(&tools, "steps: {}").unwrap();
-    assert_eq!((definitions.len(), sent.files.len()), (1, 0));
+    let version = |version: &str| ToolRecord {
+        version: version.into(),
+        files: vec![StoredFile {
+            path: format!("reverse/{version}/reverse.yaml"),
+            ..tool.record.files[0].clone()
+        }],
+        ..tool.record.clone()
+    };
+    let tools = [version("0.7"), version("0.8"), version("0.9")];
+    for (text, expected) in [
+        ("tool: reverse", &["0.9"][..]),
+        ("tool: reverse\n    version: \"0.7\"", &["0.7", "0.9"]),
+        ("tool: shout", &[]),
+    ] {
+        let (definitions, sent) = catalog_tools(&tools, text).unwrap();
+        assert_eq!(definitions.len(), 3);
+        let sent: Vec<_> = sent.files.iter().map(|file| file.path.as_str()).collect();
+        let expected = expected
+            .iter()
+            .map(|version| format!("reverse/{version}/reverse.yaml"));
+        assert_eq!(sent, expected.collect::<Vec<_>>(), "{text}");
+    }
 }
 
 #[tokio::test]

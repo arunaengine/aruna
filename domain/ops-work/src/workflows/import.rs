@@ -309,10 +309,13 @@ pub fn catalog_tools(
 ) -> Result<(Vec<Value>, WorkflowSource), CatalogError> {
     let mut definitions = Vec::with_capacity(tools.len());
     let mut files = Vec::new();
-    for tool in tools {
+    for (index, tool) in tools.iter().enumerate() {
         definitions.push(super::from_text(&tool.definition)?);
-        // The files of all tools of a group may not fit into one request.
-        if text.contains(&tool.tool_id) {
+        // The files of all tools of a group may not fit into one request. A step without a version
+        // takes the last one, as uwe does.
+        let mut later = tools[index + 1..].iter();
+        let last = later.all(|other| other.tool_id != tool.tool_id);
+        if text.contains(&tool.tool_id) && (last || text.contains(&tool.version)) {
             files.extend(tool.files.iter().map(StoredFile::contract));
         }
     }
