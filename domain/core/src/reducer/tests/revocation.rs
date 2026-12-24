@@ -101,7 +101,7 @@ fn repeated_revocations_bound() {
         state.applied_event_ids,
         BTreeSet::from([events[0].event_id])
     );
-    assert_eq!(state.clock.sequence_for(&node(8)), 1);
+    assert_eq!(state.clock.sequence_for(node(8)), 1);
 }
 
 #[test]

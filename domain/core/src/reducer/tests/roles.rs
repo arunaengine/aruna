@@ -372,7 +372,7 @@ fn known_removal_loses() {
     let remove = |state: &AdminDocumentState, seed, origin, user_id| {
         let op = AdminDocumentOperation::GroupAssignmentRemoved { role_id, user_id };
         let observed = state.clock.clone();
-        let seq = observed.sequence_for(&node(origin)) + 1;
+        let seq = observed.sequence_for(node(origin)) + 1;
         group_event(seed, node(origin), seq, observed, op)
     };
     let first = remove(&state, 90, 1, users[0]);

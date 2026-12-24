@@ -237,7 +237,7 @@ fn seeds_reducer_outbox() {
     for (index, event) in events.iter().enumerate() {
         assert_eq!(event.target, target);
         assert_eq!(event.origin_seq, index as u64 + 1);
-        assert_eq!(event.observed.sequence_for(&actor.node_id), index as u64);
+        assert_eq!(event.observed.sequence_for(actor.node_id), index as u64);
     }
     assert!(matches!(
         &events.last().unwrap().op,

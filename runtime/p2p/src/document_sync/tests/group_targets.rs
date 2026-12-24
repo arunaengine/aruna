@@ -936,7 +936,7 @@ async fn stale_user_recorded() {
         postcard::from_bytes(&reducer_state).expect("reducer state decodes");
     assert_eq!(reducer_state.applied_event_ids.len(), 2);
     assert!(reducer_state.applied_event_ids.contains(&older.event_id));
-    assert_eq!(reducer_state.clock.sequence_for(&older.origin_node_id), 2);
+    assert_eq!(reducer_state.clock.sequence_for(older.origin_node_id), 2);
 }
 
 #[tokio::test]

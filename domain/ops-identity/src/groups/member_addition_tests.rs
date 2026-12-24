@@ -234,7 +234,7 @@ fn seeds_missing_role() {
     ));
     assert_eq!(events[1].target, target);
     assert_eq!(events[1].origin_seq, 2);
-    assert_eq!(events[1].observed.sequence_for(&actor.node_id), 1);
+    assert_eq!(events[1].observed.sequence_for(actor.node_id), 1);
     assert!(matches!(
         &events[1].op,
         AdminDocumentOperation::GroupAssignmentAdded {

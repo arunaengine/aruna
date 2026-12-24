@@ -345,7 +345,7 @@ impl World {
                     None => &mut known.nodes,
                 },
             };
-            let number = to(clock.sequence_for(&public(origin)));
+            let number = to(clock.sequence_for(public(origin)));
             clock.origins.insert(public(origin).into(), number);
         };
         if let Some((clock, origin, by)) = lie.less {
@@ -363,7 +363,7 @@ impl World {
         }
         for origin in 0..NODES {
             for clock in std::iter::once(&mut own).chain(known.iter_mut().flat_map(clocks_of)) {
-                if clock.sequence_for(&public(origin)) == 0 {
+                if clock.sequence_for(public(origin)) == 0 {
                     clock.origins.remove(&public(origin).into());
                 }
             }
@@ -373,7 +373,7 @@ impl World {
             own.origins.insert(public(DISHONEST).into(), last);
         }
         // Who founds a realm is first come, first served: a node without a config believes anyone.
-        let founds = own.sequence_for(&public(0)) == 0;
+        let founds = own.sequence_for(public(0)) == 0;
         if founds && change == Change::Node(DISHONEST, Some(true)) {
             return;
         }

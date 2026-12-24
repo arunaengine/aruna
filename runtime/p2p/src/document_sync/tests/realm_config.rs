@@ -1732,8 +1732,8 @@ async fn redundant_persists_clock() {
         .await
         .expect("reducer state reads")
         .expect("reducer state exists");
-    assert_eq!(state.clock.sequence_for(&actor_a.node_id), 1);
-    assert_eq!(state.clock.sequence_for(&actor_b.node_id), 1);
+    assert_eq!(state.clock.sequence_for(actor_a.node_id), 1);
+    assert_eq!(state.clock.sequence_for(actor_b.node_id), 1);
     assert_eq!(state.applied_event_ids.len(), 1);
     assert_eq!(
         state.materialized_revoked_tokens(),
@@ -2613,7 +2613,7 @@ async fn keeps_stale_config() {
         .await
         .expect("reducer state reads")
         .expect("reducer state exists");
-    assert_eq!(state.clock.sequence_for(&actor.node_id), 2);
+    assert_eq!(state.clock.sequence_for(actor.node_id), 2);
     assert_eq!(
         state.materialized_realm_description().as_deref(),
         Some("new")
