@@ -648,15 +648,16 @@ pub async fn replace_metadata_rocrate(
     path = "/metadata/{document_id}/rocrate/entities/data",
     tag = "metadata/rocrate",
     summary = "Upsert an RO-Crate data entity",
-    description = r#"Adds or replaces one root-linked data entity in a document's RO-Crate.
+    description = r#"Adds or updates one root-linked data entity in a document's RO-Crate.
 
 **Authentication**: realm bearer token with WRITE on the document's permission path. A node that
 does not hold the document forwards the write to a holder that re-runs that check under the
 caller's own token.
 
 **Behavior**
-- The entity is matched by its `@id`: an existing data entity with that id is replaced, otherwise
-  it is added and linked from the crate's root dataset.
+- The entity is matched by its `@id`: the properties sent replace the stored ones of an existing
+  data entity with that id, and omitted properties stay. A property sent as `null` or `[]` is
+  removed. An entity with a new id is added and linked from the crate's root dataset.
 - The rest of the crate, including its RO-Crate 1.2 or 1.3 version, is left untouched, and the
   document's visibility is unchanged.
 - Acceptance is durable but asynchronous: the revision may not be materialized, queryable,
@@ -863,15 +864,16 @@ pub async fn remove_data_entity(
     path = "/metadata/{document_id}/rocrate/entities/contextual",
     tag = "metadata/rocrate",
     summary = "Upsert an RO-Crate contextual entity",
-    description = r#"Adds or replaces one contextual entity in a document's RO-Crate.
+    description = r#"Adds or updates one contextual entity in a document's RO-Crate.
 
 **Authentication**: realm bearer token with WRITE on the document's permission path. A node that
 does not hold the document forwards the write to a holder that re-runs that check under the
 caller's own token.
 
 **Behavior**
-- The entity is matched by its `@id`: an existing contextual entity with that id is replaced,
-  otherwise it is added.
+- The entity is matched by its `@id`: the properties sent replace the stored ones of an existing
+  contextual entity with that id, and omitted properties stay. A property sent as `null` or `[]`
+  is removed. An entity with a new id is added.
 - Contextual entities describe people, organizations, licenses and the like and are not linked
   from the root dataset as parts.
 - The surrounding crate retains its RO-Crate 1.2 or 1.3 version.
