@@ -14,9 +14,7 @@ use aruna_workflow_contract::message::{
     LogStream, ProgressCounts, RunFinishedPayload, RunStartPayload, TaskChange, TaskState,
 };
 use aruna_workflow_contract::preflight::check_path;
-use aruna_workflow_contract::{
-    ContractError, HostRpcRequest, HostRpcResult, LiveWorkflowEvent, MAX_UPLOAD_BYTES,
-};
+use aruna_workflow_contract::{ContractError, HostRpcRequest, HostRpcResult, LiveWorkflowEvent};
 use executor::MemoryJournal;
 use run_database::RunReader;
 use serde_json::{Value, json};
@@ -681,7 +679,8 @@ async fn deliver_outputs(
         let maker = store.maker(run_id, None, &item.local);
         let source_ref = match item.remote_hint {
             Some(remote) => remote,
-            None => match match_fetched(&item.local, maker, fetched) {
+            // An upload would count a second time against the storage of the group.
+            None => match match_fetched(&item.local, maker, fetched, 0) {
                 Some(remote) => remote,
                 None => {
                     let staging = format!("{STAGING_SCHEME}deliveries/{index}");
@@ -1127,16 +1126,18 @@ fn walk_output(
     Ok(())
 }
 
-/// The address of the downloaded task output that a local file is, if it is one.
+/// The address of the downloaded task output that a local file is, if it is one. Up to `upload`
+/// bytes a file rather goes up again than gets the address of a wrong one.
 pub(crate) fn match_fetched(
     local: &Path,
     maker: Option<String>,
     fetched: &FetchedFiles,
+    upload: usize,
 ) -> Option<String> {
     let key = file_digest(local).ok()?;
     let guard = fetched.lock().unwrap_or_else(PoisonError::into_inner);
     let made = guard.get(&key)?;
-    let known = pick_known(made, maker.as_deref(), key.0);
+    let known = pick_known(made, maker.as_deref(), key.0, upload as u64);
     // An empty file holds nothing that a policy could protect.
     if known.is_none() && key.0 > 0 {
         tracing::warn!(file = %local.display(), "a file with the content of task outputs gets none of their placement policies");
@@ -1150,10 +1151,10 @@ fn pick_known<'a>(
     made: &'a HashMap<String, String>,
     maker: Option<&str>,
     size: u64,
+    upload: u64,
 ) -> Option<&'a String> {
     let own = maker.and_then(|maker| made.get(maker));
-    // No upload carries a larger file, so then any of several is right.
-    let any = size > 0 && made.len() == 1 || size > MAX_UPLOAD_BYTES as u64;
+    let any = size > 0 && made.len() == 1 || size > upload;
     own.or_else(|| made.values().min().filter(|_| any))
 }
 

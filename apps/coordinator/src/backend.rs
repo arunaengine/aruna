@@ -12,7 +12,7 @@ use aruna_workflow_contract::host::{
     TaskFinished, TaskFolders, TaskOutput, TaskResources,
 };
 use aruna_workflow_contract::settings::ArunaStepSettings;
-use aruna_workflow_contract::{ContractError, HostRpcRequest, HostRpcResult};
+use aruna_workflow_contract::{ContractError, HostRpcRequest, HostRpcResult, MAX_UPLOAD_BYTES};
 use executor::manifest::Collected;
 use executor::wrapper::{self, Folders};
 use executor::{
@@ -257,7 +257,7 @@ impl CoordinatorBackend {
             let size = std::fs::metadata(&source)?.len();
             // The nodes still have what an earlier task of the run made, with its policies.
             let maker = task.and_then(|_| self.store.maker(&self.run, task, Path::new(&path)));
-            let known = match_fetched(&source, maker, &self.fetched)
+            let known = match_fetched(&source, maker, &self.fetched, MAX_UPLOAD_BYTES)
                 .filter(|address| self.gathers || !storage::names_node(address));
             let address = match known {
                 Some(address) => address,
