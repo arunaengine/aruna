@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicU64;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::Effect;
+use aruna_core::errors::{BlobError, SourceResolutionError, StagingSourceError};
 use aruna_core::events::Event;
 use aruna_core::jobs::{JobEffect, JobEvent, JobReport};
 use aruna_core::operation::Operation;
@@ -25,6 +26,7 @@ use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
 use aruna_ops_data::s3::object::put::PutObjectError;
+use aruna_ops_data::s3::purge_fence::PurgeFenceError;
 use aruna_ops_data::transfer::copy::{
     CopyObjectError, CopyObjectInput, CopyObjectOperation, CopyReferences, CopyResultData,
     CopySourceConditions,
@@ -252,12 +254,35 @@ impl Operation for CopyJobOperation {
     }
 }
 
-/// Storage, routing and gate failures are the node's, so the job retries;
+/// Failures of the node and a source or storage that is away can pass, so the job retries;
 /// anything else names the source or destination and is final.
 pub fn copy_error(error: CopyObjectError) -> JobError {
     match &error {
-        CopyObjectError::Get(GetObjectError::StorageError(_))
-        | CopyObjectError::Put(PutObjectError::StorageError(_))
+        CopyObjectError::Get(
+            GetObjectError::StorageError(_)
+            | GetObjectError::ResolveReferenceError(SourceResolutionError::StorageError(_))
+            | GetObjectError::StagingSourceError(
+                StagingSourceError::StatError(_)
+                | StagingSourceError::ReadError(_)
+                | StagingSourceError::SourceUnstable,
+            )
+            | GetObjectError::ReferenceSourceChanged
+            | GetObjectError::HoldersUnavailable
+            | GetObjectError::SpoolBudgetExhausted
+            | GetObjectError::GetObjectFailed,
+        )
+        | CopyObjectError::Put(
+            PutObjectError::StorageError(_)
+            | PutObjectError::WriteFailed(_)
+            | PutObjectError::BlobWriteFailed(
+                BlobError::WriteError(_)
+                | BlobError::WriteCleanup { .. }
+                | BlobError::ConnectionFailed(_)
+                | BlobError::SpoolBudgetExhausted { .. },
+            )
+            | PutObjectError::PurgeFence(PurgeFenceError::Suspended | PurgeFenceError::Storage(_))
+            | PutObjectError::UsageRebuilding,
+        )
         | CopyObjectError::Routing(_)
         | CopyObjectError::Gate(_) => JobError::retryable(error.to_string()),
         CopyObjectError::Get(_)
