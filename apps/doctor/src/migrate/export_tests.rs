@@ -5,6 +5,8 @@
 use super::super::tests::OldFolder;
 use super::*;
 use crate::tests::fixtures::named_kind;
+use aruna_core::storage_entries::reducer_state_entry;
+use commonstorage::KeyspaceOptions;
 
 /// The file of the old node `number` after its migration.
 pub(in crate::migrate) fn exported(number: u8) -> (OldFolder, PathBuf) {
@@ -59,6 +61,40 @@ fn refuses_other_nodes() {
     };
     assert!(export_from(&folder.from).contains("does not wait for a decision"));
     assert!(!output.exists());
+}
+
+// The realm decides over states only, so a document without a written one would go away unseen.
+#[test]
+fn refuses_bare_documents() {
+    let (folder, file) = exported(1);
+    let known = NodeStates::open(&file).unwrap();
+    let mut targets = known.states.iter().map(|state| state.target.clone());
+    let is_group =
+        |target: &AdminDocumentTarget| matches!(target, AdminDocumentTarget::Group { .. });
+    let group = targets.find(is_group).unwrap();
+    let node = open_stopped(&folder.to, OpenOptions::new()).unwrap();
+    let rows = |name| node.keyspace(name, KeyspaceOptions::default()).unwrap();
+    let refusal = || NodeStates::read(&node).unwrap_err().to_string();
+    let states = rows(DOCUMENT_STATE_KEYSPACE);
+    let key = reducer_state_key(&group);
+    let written = states.get(&*key).unwrap().unwrap();
+    let empty = AdminDocumentState::new(group.clone());
+    let (_, _, empty) = reducer_state_entry(&empty).unwrap();
+    states.insert(&*key, &*empty).unwrap();
+    let named = format!("{group:?} has no recorded state");
+    assert!(refusal().contains(&named), "{}", refusal());
+    states.insert(&*key, &*written).unwrap();
+    assert_eq!(NodeStates::read(&node).unwrap(), known);
+
+    let other = Ulid::from_bytes([9; 16]).to_bytes();
+    for (space, key) in [
+        (GROUP_KEYSPACE, &other[..]),
+        (REALM_CONFIG_KEYSPACE, &[9; 32]),
+    ] {
+        rows(space).insert(key, b"row").unwrap();
+        assert!(refusal().contains("has no recorded state"), "{space}");
+        rows(space).remove(key).unwrap();
+    }
 }
 
 #[test]

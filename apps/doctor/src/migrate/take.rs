@@ -62,7 +62,7 @@ async fn take(request: &TakeRequest) -> Result<usize, BackupError> {
         .find(|(node_id, _)| *node_id == node.node_id);
     match part {
         None => return Err(refused("this node had no part in the decision".to_string())),
-        Some((_, sum)) if *sum != node.sum() => {
+        Some((_, sum)) if *sum != node.sum()? => {
             return Err(refused(
                 "this node changed after its export, so the realm has to decide again".to_string(),
             ));

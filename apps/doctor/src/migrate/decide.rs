@@ -96,10 +96,16 @@ fn decide(request: &DecideRequest) -> Result<usize, BackupError> {
     let nodes = read_nodes(&request.files)?;
     let decision = Decision::new(&nodes, decider)?;
     let events = decision.sign(&key, nodes[0].realm_id)?;
+    let sum = |node: &NodeStates| Ok((node.node_id, node.sum()?));
+    let members: Vec<_> = nodes.iter().map(sum).collect::<Result<_, BackupError>>()?;
     if !decision.differences.is_empty() {
         let list = decision.differences.to_string();
         print!("{list}");
-        let code = blake3::hash(list.as_bytes()).to_hex()[..8].to_string();
+        // It also names the files, since not all that they hold is in the list.
+        let mut sums: Vec<_> = members.iter().map(|(_, sum)| *sum).collect();
+        sums.sort_unstable();
+        let code = blake3::hash(&[list.as_bytes(), sums.as_flattened()].concat());
+        let code = code.to_hex()[..8].to_string();
         if request.confirm.as_ref() != Some(&code) {
             return Err(refused(format!(
                 "nothing was written, since somebody has to agree to this list first. If it is \
@@ -112,9 +118,7 @@ fn decide(request: &DecideRequest) -> Result<usize, BackupError> {
     }
     let cut = RealmCut {
         realm_id: nodes[0].realm_id,
-        nodes: (nodes.iter())
-            .map(|node| (node.node_id, node.sum()))
-            .collect(),
+        nodes: members,
         events,
     };
     cut.write(&request.output)?;

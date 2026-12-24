@@ -95,7 +95,7 @@ async fn refuses_other_nodes() {
     let mut other = RealmCut::open(&cut).unwrap();
     other
         .nodes
-        .retain(|(_, sum)| *sum != NodeStates::open(&nodes[0].1).unwrap().sum());
+        .retain(|(_, sum)| *sum != NodeStates::open(&nodes[0].1).unwrap().sum().unwrap());
     other.write(&without).unwrap();
     let refused = refusal(nodes[0].0.to.clone(), without).await;
     assert!(refused.contains("had no part"), "{refused}");

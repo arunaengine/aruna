@@ -12,8 +12,8 @@ use crate::repair::node_state;
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE,
-    USER_KEYSPACE,
+    AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::reducer_state_key;
@@ -106,12 +106,17 @@ impl NodeStates {
             roles,
             open_changes: serde_json::from_slice(&open).map_err(std::io::Error::from)?,
         };
-        let configs = rows(REALM_CONFIG_KEYSPACE)?.into_iter().map(|_| {
-            let realm_id = state.realm_id;
-            AdminDocumentTarget::RealmConfig { realm_id }
-        });
-        let mut documents: Vec<_> = configs.collect();
-        documents.extend(node.roles.iter().map(|(target, _)| target.clone()));
+        let mut documents: Vec<_> = (node.roles.iter())
+            .map(|(target, _)| target.clone())
+            .collect();
+        for (key, _) in rows(REALM_CONFIG_KEYSPACE)? {
+            let realm_id = RealmId::from_bytes(key.as_slice().try_into().map_err(unreadable)?);
+            documents.push(AdminDocumentTarget::RealmConfig { realm_id });
+        }
+        for (key, _) in rows(GROUP_KEYSPACE)? {
+            let group_id = Ulid::from_bytes(key.as_slice().try_into().map_err(unreadable)?);
+            documents.push(AdminDocumentTarget::Group { group_id });
+        }
         for (key, _) in rows(USER_KEYSPACE)? {
             let user_id = UserId::from_storage_key(&key).map_err(unreadable)?;
             documents.push(AdminDocumentTarget::User { user_id });
@@ -128,18 +133,16 @@ impl NodeStates {
         read_checked(path, STATES_FORM)
     }
 
-    /// Names what this node held, so that `realm take` sees whether it still holds the same.
-    pub(super) fn sum(&self) -> [u8; 32] {
-        let bytes = postcard::to_allocvec(&self.states).unwrap_or_default();
-        *blake3::hash(&bytes).as_bytes()
+    /// Names all that this node held, so that `realm take` sees whether it still holds the same.
+    pub(super) fn sum(&self) -> Result<[u8; 32], BackupError> {
+        let bytes = postcard::to_allocvec(self).map_err(std::io::Error::other)?;
+        Ok(*blake3::hash(&bytes).as_bytes())
     }
 
-    /// A document without its state could not be decided, and nobody would see that.
+    /// A document without a written state could not be decided, and nobody would see that.
     fn check_whole(&self, documents: &[AdminDocumentTarget]) -> Result<(), BackupError> {
-        let states = self
-            .states
-            .iter()
-            .map(|state| reducer_state_key(&state.target));
+        let states = self.states.iter().filter(|state| !state.unwritten());
+        let states = states.map(|state| reducer_state_key(&state.target));
         let states: std::collections::BTreeSet<_> = states.collect();
         let bare = |target: &&AdminDocumentTarget| !states.contains(&reducer_state_key(target));
         match documents.iter().find(bare) {
