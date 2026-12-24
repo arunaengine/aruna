@@ -177,7 +177,7 @@ async fn arrived_account_stays() {
     let created = service_account(&case.actor, &case, "first");
     drive(created, &unwritten).await.unwrap();
     let clock = state_of(&unwritten, &target).await.clock;
-    assert_eq!(clock.sequence_for(&first.node_id), 3);
+    assert_eq!(clock.sequence_for(first.node_id), 3);
 }
 
 // Another node has heard that the author lost every role and that its node left the realm. The
