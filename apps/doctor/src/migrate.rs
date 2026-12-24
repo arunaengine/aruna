@@ -26,6 +26,7 @@ mod admin_events;
 mod announce;
 pub mod check;
 pub mod compare;
+pub mod decide;
 mod documents;
 mod earlier_rows;
 mod events;
