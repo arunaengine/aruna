@@ -163,10 +163,11 @@ async fn deleted_saves_stay() {
         };
         assert_eq!(heads(&rows), expected, "node {number}");
         let gone = [&first, &second].map(|save| save.target().storage_key().to_vec());
-        // The first node never had the second one.
-        for key in &gone[..number.min(2)] {
+        // The first node marks only the save that it had, and never knew of the second one.
+        for (at, key) in gone.iter().enumerate() {
             let marker = (VAULT_RETIRED_KEYSPACE.to_string(), key.clone());
-            assert!(rows.contains_key(&marker), "node {number}");
+            let is_marked = number > 1 || at == 0;
+            assert_eq!(rows.contains_key(&marker), is_marked, "node {number}");
         }
         let told = rows
             .iter()
