@@ -113,7 +113,7 @@ impl DocumentSyncService {
     /// Of more peers than one node syncs a topic with, the rest gets the events from those peers.
     fn first_unconfirmed(&self, topic_id: TopicId) -> Result<Option<(usize, u64)>> {
         let storage = self.node.storage();
-        let own = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+        let own = self.node.own_actor(topic_id);
         let made = storage.actor_clock(&topic_id).map_err(failed)?.get(&own);
         let state = storage.topic_state(&topic_id).map_err(failed)?;
         let Some(state) =
@@ -143,7 +143,7 @@ impl DocumentSyncService {
     /// When the first document of this node's event of that number was made; none for an event
     /// without documents.
     fn made_at(&self, topic_id: TopicId, number: u64) -> Result<Option<u64>> {
-        let own = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+        let own = self.node.own_actor(topic_id);
         let storage = self.node.storage();
         let op_id = storage.actor_index(&topic_id, &own, number);
         let Some(op_id) = op_id.map_err(failed)? else {

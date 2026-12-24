@@ -9,14 +9,20 @@ use crate::error::CliError;
 use crate::explorer::ExplorerError;
 use crate::repair::floor_repair::clock_floor;
 use crate::repair::node_layout::{refuse_newer, stored_layout};
+use crate::repair::node_state;
 use crate::storage::{STAGING_PREFIX, ensure_target_path, path_taken};
+use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::keyspaces::{
-    CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, NFS_STATE_KEYSPACE, S3_BUCKET_KEYSPACE,
-    STORAGE_CHECK_KEYSPACE, SYNC_SPACE_PREFIX,
+    CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, METADATA_ACTOR_KEYSPACE, NFS_STATE_KEYSPACE,
+    NODE_INFO_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    SYNC_SPACE_PREFIX,
 };
+use aruna_core::metadata::MetadataActor;
+use aruna_core::node::state::author_series_row;
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor, restored_row};
 use aruna_core::structs::storage::broken::StorageCheck;
+use aruna_core::structs::storage::node_info::{NodeInfoDocument, node_info_key};
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, STAGE_TAG, VfsRecord};
 use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, METADATA_PREFIX, SYNC_PREFIX};
 use commonstorage::backup::{BackupError, BackupReader, BackupRecord, BackupStats, RowWriter};
@@ -238,7 +244,9 @@ fn restore_into(
     refuse_newer_backup(&main)?;
     queue_checks(&main)?;
     mark_restored(&main)?;
+    start_series(&main)?;
     raise_floor(&main)?;
+    raise_announcement(&main)?;
     main.sync(Durability::SyncAll)?;
     Ok(bundle)
 }
@@ -284,6 +292,29 @@ fn mark_restored(main: &Database) -> Result<(), BackupError> {
     Ok(())
 }
 
+/// Lets the node count its events and graph changes in a new random series. Its peers ignore a
+/// number they know, and they may know later ones than the backup.
+fn start_series(main: &Database) -> Result<(), BackupError> {
+    let series = rand::random_range(1..=u32::MAX);
+    let (space, key) = author_series_row();
+    let rows = main.keyspace(space, KeyspaceOptions::default())?;
+    rows.insert(&*key, series.to_be_bytes())?;
+    let actors = main.keyspace(METADATA_ACTOR_KEYSPACE, KeyspaceOptions::default())?;
+    for entry in main.snapshot().iter(&actors) {
+        let (key, value) = entry.into_inner()?;
+        let own = postcard::from_bytes::<MetadataActor>(&value).map_err(std::io::Error::other)?;
+        let actor = irokle::ActorId::from_bytes(own.actor).in_series(series);
+        let own = MetadataActor {
+            actor: *actor.as_bytes(),
+            counter: 0,
+            ..own
+        };
+        let own = postcard::to_allocvec(&own).map_err(std::io::Error::other)?;
+        actors.insert(key, own)?;
+    }
+    Ok(())
+}
+
 /// Raises the heartbeat floor to the wall-clock floor, as peers hold heartbeats sent after the
 /// backup above the restored floor; a larger readable floor stays.
 fn raise_floor(main: &Database) -> Result<(), BackupError> {
@@ -293,6 +324,37 @@ fn raise_floor(main: &Database) -> Result<(), BackupError> {
     let floor = clock_floor(aruna_clock::unix_timestamp_secs());
     let floor = floor.max(stored.unwrap_or(0));
     rows.insert(HEARTBEAT_FLOOR_KEY, encode_floor(floor))?;
+    Ok(())
+}
+
+/// Raises the number of this node's info document, since peers may hold a later one. Without its
+/// drain the document differs from the one of the fenced start, which therefore publishes it. An
+/// info that still waits in the outbox could offer compute, so it goes.
+fn raise_announcement(main: &Database) -> Result<(), BackupError> {
+    let state = node_state(main).map_err(std::io::Error::other)?;
+    let Some(state) = state else { return Ok(()) };
+    let node_id = iroh::SecretKey::from_bytes(&state.net_secret_key).public();
+    let target = DocumentTarget::NodeInfo {
+        realm_id: state.realm_id,
+        node_id,
+    };
+    let outbox = main.keyspace(SYNC_OUTBOX_KEYSPACE, KeyspaceOptions::default())?;
+    for entry in main.snapshot().iter(&outbox) {
+        let (key, row) = entry.into_inner()?;
+        let record = postcard::from_bytes::<DocumentOutboxRecord>(&row);
+        if record.is_ok_and(|record| record.target == target) {
+            outbox.remove(key)?;
+        }
+    }
+    let rows = main.keyspace(NODE_INFO_KEYSPACE, KeyspaceOptions::default())?;
+    let stored = rows.get(node_info_key(node_id))?;
+    if let Some(mut own) = stored.and_then(|row| NodeInfoDocument::from_bytes(&row).ok()) {
+        let number = &mut own.epoch.publisher_generation;
+        *number = (*number).max(aruna_clock::unix_timestamp_millis());
+        own.compute_draining = false;
+        let row = own.to_bytes().map_err(std::io::Error::other)?;
+        rows.insert(node_info_key(node_id), row)?;
+    }
     Ok(())
 }
 
@@ -383,18 +445,34 @@ mod tests {
         COMPUTE_DEPARTURE_KEYSPACE, HEARTBEAT_FLOOR_KEY, clock_floor, decode_floor, encode_floor,
     };
     use super::{DatabaseKind, restore_backup};
+    use crate::bundle::tests::identity;
     use crate::merge::tests::assert_old_graphs;
     use crate::tests::fixtures::{OLD_GRAPHS, built_kinds, named_kind};
     use crate::tests::fixtures::{open_database, open_graphs, open_sync};
     use aruna::backup::{BackupSources, write_backup};
+    use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
+    use aruna_core::id::NodeId;
     use aruna_core::keyspaces::{
-        CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE,
+        CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, METADATA_ACTOR_KEYSPACE, NODE_STATE_KEY,
+        NODE_STATE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
         SYNC_SPACE_PREFIX,
     };
+    use aruna_core::metadata::MetadataActor;
+    use aruna_core::node::state::{SetDrainOperation, author_series_row, decode_series};
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::node_state::PersistedNodeState;
+    use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
+    use aruna_core::structs::storage::node_info::{NodeInfoDocument, NodeUrls};
+    use aruna_core::user::id::UserId;
+    use aruna_ops_work::jobs::fence::RaiseFenceOperation;
+    use aruna_ops_work::node::info::flows::{RefreshInfoOperation, SeedInfoOperation};
+    use aruna_runner::driver::{DriverContext, drive, node_facts};
     use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, METADATA_PREFIX, SYNC_PREFIX};
+    use aruna_storage::storage::worker::FjallStorage;
     use commonstorage::backup::{BackupReader, BackupRecord, BackupWriter};
     use commonstorage::{Database, KeyspaceOptions, Readable};
     use std::path::Path;
+    use ulid::Ulid;
 
     /// A backup of the node in [`open_source`] at second 11, written by the last release that had
     /// a stream format and databases of its own.
@@ -605,6 +683,156 @@ mod tests {
             .unwrap();
         rows.insert(HEARTBEAT_FLOOR_KEY, high).unwrap();
         assert_eq!(restored_floor("kept"), u64::MAX - 1);
+    }
+
+    /// What a start of the node writes about itself, and what its first heartbeat then publishes.
+    async fn start_info(context: &DriverContext, node_id: NodeId, realm_id: RealmId) {
+        let (api, s3) = (None, None);
+        let (urls, facts) = (NodeUrls { api, s3 }, node_facts(context));
+        let seed = SeedInfoOperation::new(realm_id, node_id, urls, facts.clone(), false);
+        drive(seed, context).await.unwrap();
+        let refresh = RefreshInfoOperation::new(realm_id, node_id, 1, None, facts);
+        drive(refresh, context).await.unwrap();
+    }
+
+    /// The node info documents that wait in the outbox of `main`, the newest one last.
+    fn queued_infos(main: &Database) -> Vec<NodeInfoDocument> {
+        let outbox = main.keyspace(SYNC_OUTBOX_KEYSPACE, KeyspaceOptions::default());
+        let rows = main.snapshot().iter(outbox.unwrap());
+        let mut infos: Vec<_> = rows
+            .filter_map(|row| {
+                let record = postcard::from_bytes::<DocumentOutboxRecord>(&row.value().unwrap());
+                let record = record.unwrap();
+                match record.event {
+                    DocumentOutboxEvent::Upsert { bytes, .. }
+                        if matches!(record.target, DocumentTarget::NodeInfo { .. }) =>
+                    {
+                        Some(NodeInfoDocument::from_bytes(&bytes).unwrap())
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        infos.sort_by_key(|info| info.epoch.publisher_generation);
+        infos
+    }
+
+    // Peers may hold a later announcement than the backup and send jobs here until a newer one.
+    #[tokio::test]
+    async fn restore_raises_announcement() {
+        let state: PersistedNodeState = postcard::from_bytes(&identity()).unwrap();
+        let node_id = iroh::SecretKey::from_bytes(&state.net_secret_key).public();
+        let realm_id = state.realm_id;
+        for draining in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("source");
+            let main = open_source(&root).main;
+            let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+            config.seed_default_placement();
+            config.ensure_node(node_id, RealmNodeKind::Server);
+            let actor = Actor {
+                node_id,
+                user_id: UserId::nil(realm_id),
+                realm_id,
+            };
+            let target = DocumentTarget::RealmConfig { realm_id };
+            for (space, key, value) in [
+                (NODE_STATE_KEYSPACE, NODE_STATE_KEY.to_vec(), identity()),
+                (
+                    target.storage_keyspace(),
+                    target.storage_key().to_vec(),
+                    config.to_bytes(&actor).unwrap(),
+                ),
+            ] {
+                let rows = main.keyspace(space, KeyspaceOptions::default()).unwrap();
+                rows.insert(key, value).unwrap();
+            }
+            drop(main);
+            let open = |folder: &Path| FjallStorage::open_test(folder.to_str().unwrap()).unwrap();
+            let context = DriverContext::storage_and_tasks(open(&root));
+            for drain in [!draining, draining] {
+                let drain = SetDrainOperation::new(drain);
+                drive(drain, &context).await.unwrap();
+                start_info(&context, node_id, realm_id).await;
+            }
+            let main = context.storage_handle.database().unwrap();
+            let mut peer = queued_infos(&main).pop().unwrap();
+            assert_eq!(peer.epoch.publisher_generation, 2);
+            assert_eq!(peer.compute_draining, draining);
+            peer.epoch.publisher_generation = 3;
+            // What waits for another document stays in the outbox.
+            let outbox = main.keyspace(SYNC_OUTBOX_KEYSPACE, KeyspaceOptions::default());
+            let outbox = outbox.unwrap();
+            let queued = main.snapshot().iter(&outbox).next().unwrap();
+            let mut other: DocumentOutboxRecord =
+                postcard::from_bytes(&queued.value().unwrap()).unwrap();
+            other.target = DocumentTarget::WatchInterest { realm_id, node_id };
+            let other = postcard::to_allocvec(&other).unwrap();
+            outbox.insert("other", other).unwrap();
+
+            let file = dir.path().join("node.backup");
+            std::fs::write(&file, backup_bytes(&root, &Source { main })).unwrap();
+            let mut last = peer;
+            for name in ["first", "second"] {
+                let target = dir.path().join(name);
+                restore_backup(&file, &target, named_kind()).unwrap();
+                let context = DriverContext::storage_and_tasks(open(&target));
+                let fence = RaiseFenceOperation::new(node_id, realm_id);
+                drive(fence, &context).await.unwrap();
+                start_info(&context, node_id, realm_id).await;
+                let main = context.storage_handle.database().unwrap();
+                assert!(read_value(&main, SYNC_OUTBOX_KEYSPACE, "other").is_some());
+                let mut queued = queued_infos(&main);
+                let takes_jobs = queued.iter().any(|info| !info.compute_draining);
+                assert!(!takes_jobs, "{name}, draining {draining}: an old one waits");
+                let published = queued.pop().unwrap();
+                assert!(published.supersedes(&last), "{name}, draining {draining}");
+                assert_eq!(published.demand.epoch, published.epoch);
+                assert_eq!(published.reservation.epoch, published.epoch);
+                last = published;
+            }
+        }
+    }
+
+    // Peers may hold later numbers of this node than its backup, so it counts in a new series.
+    #[test]
+    fn restore_starts_series() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        let source = open_source(&root);
+        let own = MetadataActor {
+            document_id: Ulid::from_parts(1, 1),
+            actor: [4; 32],
+            counter: 9,
+            last_event_id: Ulid::from_parts(2, 1),
+            rejected: vec![([5; 32], 3)],
+        };
+        let rows = (source.main)
+            .keyspace(METADATA_ACTOR_KEYSPACE, KeyspaceOptions::default())
+            .unwrap();
+        rows.insert("own", postcard::to_allocvec(&own).unwrap())
+            .unwrap();
+        let file = dir.path().join("node.backup");
+        std::fs::write(&file, backup_bytes(&root, &source)).unwrap();
+        let target = dir.path().join("restored");
+        restore_backup(&file, &target, named_kind()).unwrap();
+
+        let main = open_database(&target);
+        let (space, key) = author_series_row();
+        let series = read_value(&main, space, std::str::from_utf8(&key).unwrap());
+        let series = decode_series(series.as_deref()).unwrap();
+        assert_ne!(series, 0);
+        let restored = read_value(&main, METADATA_ACTOR_KEYSPACE, "own").unwrap();
+        let actor = irokle::ActorId::from_bytes(own.actor).in_series(series);
+        let expected = MetadataActor {
+            actor: *actor.as_bytes(),
+            counter: 0,
+            ..own
+        };
+        assert_eq!(
+            postcard::from_bytes::<MetadataActor>(&restored).unwrap(),
+            expected
+        );
     }
 
     #[test]

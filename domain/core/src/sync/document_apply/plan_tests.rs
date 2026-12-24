@@ -51,6 +51,9 @@ use crate::storage_entries::{
     sync_revision_key,
 };
 use crate::structs::execution::job::identity::JobId;
+use crate::structs::execution::notification_watch::{
+    WatchEventKind, WatchEventMask, WatchInterestDigest, interest_dirty_key,
+};
 use crate::structs::identity::group_delete::{
     GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
 };
@@ -65,6 +68,7 @@ use crate::structs::placement::policy::document::{
 use crate::structs::placement::policy::{PlacementPolicy, PlacementSelector, VerifiedPolicy};
 use crate::structs::placement::record::{LabelMatch, METADATA_HANDLE, PlacementRef};
 use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
+use crate::structs::storage::usage::{NodeUsageSnapshot, UsageCounters, dirty_group_key};
 use crate::structs::sync_quarantine::{
     QUARANTINE_MAX_RECORDS, SyncQuarantineIdentity, SyncQuarantineRecord, SyncQuarantineUsage,
     SyncRejection, quarantine_row_entry, quarantine_usage_entry,
@@ -575,6 +579,117 @@ fn watch_applies_once() {
     let ran = run(delete, &stored);
     let row = (target.storage_keyspace(), target.storage_key());
     assert_eq!(ran.deletes, vec![row]);
+}
+
+// A restored node publishes in a new series, so an event from before its restore may arrive after a
+// newer one. An equal number keeps the order of arrival, and a row without a number takes any event.
+#[test]
+fn delayed_snapshot_skipped() {
+    let (realm_id, node_id) = (realm(), node());
+    let mask = WatchEventMask::from_kinds([WatchEventKind::MetadataCreated]);
+    let digest = |path: &str| {
+        let watches = [(path.to_string(), mask)];
+        let digest = WatchInterestDigest::from_subscriptions(node_id, watches);
+        digest.to_bytes().unwrap()
+    };
+    let usage = |objects| {
+        let snapshot = NodeUsageSnapshot {
+            node_id,
+            counters: UsageCounters {
+                objects,
+                ..UsageCounters::default()
+            },
+            replicas: UsageCounters::default(),
+            revisions: BTreeMap::new(),
+        };
+        snapshot.to_bytes().unwrap()
+    };
+    let usage_target = DocumentTarget::NodeUsage {
+        realm_id,
+        node_id,
+        group_id: Some(group_id()),
+    };
+    let interest = DocumentTarget::WatchInterest { realm_id, node_id };
+    let digests = ["/today/**", "/new/**", "/old/**"].map(digest);
+    let dirty_group = dirty_group_key(group_id());
+    let cases = [
+        (interest, digests, interest_dirty_key(realm_id)),
+        (usage_target, [1, 3, 2].map(usage), dirty_group),
+    ];
+    for (target, [today, new, old], dirty) in cases {
+        let topic_id = target.sync_topic_id(realm_id, &PlacementRef::NIL);
+        let peer = irokle::PeerId::from_bytes(*node_id.as_bytes());
+        let row = (target.storage_keyspace(), target.storage_key());
+        let mut stored = with_row(nothing(), (row.0, row.1.clone(), today.clone().into()));
+        for (series, number, bytes, expected) in [
+            (7, 20, &new, &new),
+            (0, 19, &old, &new),
+            (7, 20, &today, &today),
+        ] {
+            let actor_id = irokle::actor_id_for(topic_id, peer).in_series(series);
+            let mut change = change(DocumentChangeKind::Upsert, PlacementRef::NIL);
+            change.current.generation = number;
+            let plan = ApplyEventPlan {
+                topic_id,
+                actor_id,
+                realm_id,
+                identity: SyncQuarantineIdentity {
+                    topic: topic_id,
+                    actor: actor_id,
+                    ..identity()
+                },
+                event: DocumentEvent::Upsert {
+                    event_id: change.current.event_id,
+                    target: target.clone(),
+                    bytes: bytes.clone(),
+                    change,
+                },
+            };
+            if series == 0 {
+                // The node itself gets it back with a number above its own. It publishes again unless
+                // it holds the same content already, or its own announcement would never settle.
+                change.current.generation = number - 1;
+                let local = with_row(stored.clone(), revision_row(&target, &change));
+                let same = with_row(local.clone(), (row.0, row.1.clone(), old.clone().into()));
+                let replay = QueuedApply {
+                    node: FollowUpNode {
+                        node_id,
+                        realm_id,
+                        from: AppliedStep::Metadata,
+                    },
+                    identity: plan.identity,
+                    plan: plan.clone(),
+                };
+                for (local, publishes) in [(local, true), (same, false)] {
+                    let returned = run(replay.clone(), &local);
+                    let marked = returned.writes.iter().any(|(_, key, _)| **key == *dirty);
+                    assert_eq!(marked, publishes, "{target:?}");
+                    returned.output.unwrap();
+                    if !publishes {
+                        continue;
+                    }
+                    // Built again, but not announced yet: the same event a second time leaves
+                    // another marker, as the first one goes with that announcement.
+                    let mut rebuilt = returned.writes.into_iter().fold(local, with_row);
+                    rebuilt.insert(row.clone(), new.clone().into());
+                    let again = run(replay.clone(), &rebuilt);
+                    again.output.unwrap();
+                    let after = again.writes.into_iter().fold(rebuilt.clone(), with_row);
+                    let marker = (row.0, dirty.clone().into());
+                    assert_eq!(after[&row].as_ref(), old.as_slice(), "{target:?}");
+                    assert_ne!(after[&marker], rebuilt[&marker], "{target:?}");
+                }
+            }
+            let ran = run(plan, &stored);
+            stored = ran.writes.into_iter().fold(stored, with_row);
+            ran.output.unwrap();
+            assert_eq!(
+                stored[&row].as_ref(),
+                expected.as_slice(),
+                "{target:?} {number}"
+            );
+        }
+    }
 }
 
 #[test]

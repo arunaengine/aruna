@@ -9,11 +9,14 @@ use aruna_core::document::{
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::SYNC_REVISION_KEYSPACE;
 use aruna_core::metadata::{GraphLifecycleRecord, MetadataEventRecord, MetadataLifecycleRecord};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::repository::link::RepositoryLink;
-use aruna_core::rows::{read_row, values};
-use aruna_core::storage_entries::lifecycle_revision_change;
+use aruna_core::rows::values;
+use aruna_core::storage_entries::{
+    lifecycle_revision_change, sync_revision_entry, sync_revision_key,
+};
 use aruna_core::structs::identity::user::vault::{UserKeyRecord, VaultRevision};
 use aruna_core::structs::persistent_id::{PersistentIdMapping, persistent_id_change};
 use aruna_core::structs::placement::policy::document::{
@@ -135,11 +138,12 @@ impl Operation for WriteAnnounceOperation {
     }
 
     fn first(&mut self) -> Result<Next<bool>, AnnounceTopicError> {
-        let read = read_row(
+        let document = (
             self.document.storage_keyspace(),
             self.document.storage_key(),
         );
-        Ok(Next::Call(read))
+        let last = (SYNC_REVISION_KEYSPACE, sync_revision_key(&self.document));
+        Ok(Next::Call(IoCall::Read(vec![document, last])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, AnnounceTopicError> {
@@ -147,9 +151,9 @@ impl Operation for WriteAnnounceOperation {
             result.done()?;
             return Ok(Next::Done(true));
         }
-        match values::<1>(result)? {
-            [Some(bytes)] => self.write_outbox(bytes),
-            [None] => Ok(Next::Done(false)),
+        match values::<2>(result)? {
+            [Some(bytes), last] => self.write_outbox(bytes, last),
+            [None, _] => Ok(Next::Done(false)),
         }
     }
 
@@ -159,13 +163,30 @@ impl Operation for WriteAnnounceOperation {
 }
 
 impl WriteAnnounceOperation {
-    fn write_outbox(&mut self, bytes: Value) -> Result<Next<bool>, AnnounceTopicError> {
+    fn write_outbox(
+        &mut self,
+        bytes: Value,
+        last: Option<Value>,
+    ) -> Result<Next<bool>, AnnounceTopicError> {
         let bytes = bytes.to_vec();
-        let change = self.document_upsert_change(&self.document, &bytes)?;
+        let mut change = self.document_upsert_change(&self.document, &bytes)?;
+        let mut outbox_id = self.derived_id(b"outbox", &bytes);
+        let mut rows = Vec::new();
+        if let DocumentTarget::NodeUsage { .. } | DocumentTarget::WatchInterest { .. } =
+            self.document
+        {
+            // Peers skip a lower number, so a clock that was set back must not lower it.
+            let last = last.and_then(|row| postcard::from_bytes::<DocumentChange>(&row).ok());
+            let next = last.map_or(0, |last| last.current.generation.saturating_add(1));
+            change.current.generation = change.current.generation.max(next);
+            // The time may stand still, and the publisher takes an id it knows for done.
+            outbox_id = self.derived_id(&change.current.generation.to_be_bytes(), &bytes);
+            rows.push(sync_revision_entry(&self.document, &change)?);
+        }
         // Announce only ever emits Upsert here, so the record mirrors the
         // change's placement; the admin fallback is unused.
         let record = new_identified_record(
-            self.derived_id(b"outbox", &bytes),
+            outbox_id,
             self.local_node_id,
             self.document.clone(),
             self.peers.clone(),
@@ -173,9 +194,9 @@ impl WriteAnnounceOperation {
             PlacementRef::NIL,
             self.allow_genesis,
         );
-        let row = outbox_write_entry(&record).map_err(ConversionError::from)?;
+        rows.push(outbox_write_entry(&record).map_err(ConversionError::from)?);
         self.writing = true;
-        Ok(Next::Call(IoCall::Write(vec![row])))
+        Ok(Next::Call(IoCall::Write(rows)))
     }
 
     /// An id from the run's time and a hash of `kind`, this node, the document and its bytes:
@@ -392,13 +413,22 @@ fn unexpected(got: &'static str) -> AnnounceTopicError {
 mod pure_tests {
     use super::*;
 
-    use aruna_core::document::DocumentOutboxRecord;
+    use aruna_core::document::{DocumentEvent, DocumentOutboxRecord};
+    use aruna_core::document_apply::events::ApplyEventPlan;
     use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
+    use aruna_core::row_plan::PlanOperation;
+    use aruna_core::structs::execution::notification_watch::{
+        WatchEventKind, WatchEventMask, WatchInterestDigest,
+    };
     use aruna_core::structs::identity::realm::RealmId;
+    use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
     use aruna_core::types::GroupId;
     use aruna_core::user::id::UserId;
-    use aruna_runner::driver::drive_retry;
-    use aruna_runner::testing::{run_between, scan_prefix, test_context, write_entries};
+    use aruna_runner::driver::{drive, drive_retry};
+    use aruna_runner::testing::{
+        read_value, run_between, scan_prefix, test_context, write_entries,
+    };
+    use aruna_storage::storage::handle::StorageHandle;
     use aruna_storage::storage::memory::MemoryStorage;
     use std::time::Duration;
 
@@ -407,7 +437,7 @@ mod pure_tests {
     }
 
     fn read(value: Option<Vec<u8>>) -> IoResult {
-        IoResult::Values(vec![value.map(Value::from)])
+        IoResult::Values(vec![value.map(Value::from), None])
     }
 
     fn announce(
@@ -462,7 +492,9 @@ mod pure_tests {
                 placement,
                 allow_genesis,
             );
-            let call = read_row(document.storage_keyspace(), document.storage_key());
+            let row = (document.storage_keyspace(), document.storage_key());
+            let last = (SYNC_REVISION_KEYSPACE, sync_revision_key(&document));
+            let call = IoCall::Read(vec![row, last]);
             assert_eq!(operation.first(), Ok(Next::Call(call)));
             let record = written_record(operation.next(read(Some(bytes.clone()))));
             assert_eq!(record.target, document);
@@ -605,6 +637,130 @@ mod pure_tests {
             operation().next(IoResult::Done),
             Err(AnnounceTopicError::Io(IoError::Unexpected { .. }))
         ));
+    }
+
+    /// The two digests a node announces at 2,000 and, after its clock was set back, at 1,000.
+    async fn announce_digests(storage: &StorageHandle) -> [(Vec<u8>, DocumentChange); 2] {
+        let mut announced = Vec::new();
+        for (now_ms, path) in [(2_000, "/first/**"), (1_000, "/second/**")] {
+            let (target, bytes) = (interest_target(), digest(path));
+            let row = (target.storage_keyspace(), target.storage_key());
+            write_entries(storage, vec![(row.0, row.1, bytes.clone().into())]).await;
+            let placement = PlacementRef::NIL;
+            let mut operation = announce(target, local_node_id(), Vec::new(), placement, false);
+            operation.stamp(now_ms);
+            let Ok(Next::Call(IoCall::Read(keys))) = operation.first() else {
+                panic!("the announcement reads its document");
+            };
+            let mut values = Vec::new();
+            for (space, key) in keys {
+                values.push(read_value(storage, space, key.to_vec()).await);
+            }
+            let Ok(Next::Call(IoCall::Write(rows))) = operation.next(IoResult::Values(values))
+            else {
+                panic!("the announcement writes its rows");
+            };
+            let queued = (rows.iter()).find(|(space, ..)| *space == SYNC_OUTBOX_KEYSPACE);
+            let record: DocumentOutboxRecord = postcard::from_bytes(&queued.unwrap().2).unwrap();
+            let DocumentOutboxEvent::Upsert { change, .. } = record.event else {
+                panic!("expected revisioned upsert");
+            };
+            write_entries(storage, rows).await;
+            announced.push((bytes, change));
+        }
+        announced.try_into().unwrap()
+    }
+
+    fn interest_target() -> DocumentTarget {
+        DocumentTarget::WatchInterest {
+            realm_id: RealmId::from_bytes([2u8; 32]),
+            node_id: local_node_id(),
+        }
+    }
+
+    fn digest(path: &str) -> Vec<u8> {
+        let mask = WatchEventMask::from_kinds([WatchEventKind::MetadataCreated]);
+        let watches = [(path.to_string(), mask)];
+        let digest = WatchInterestDigest::from_subscriptions(local_node_id(), watches);
+        digest.to_bytes().unwrap()
+    }
+
+    /// Applies an event of the announcing node, and answers the digest stored then.
+    async fn stored_after(
+        storage: &StorageHandle,
+        (bytes, change): (Vec<u8>, DocumentChange),
+    ) -> Vec<u8> {
+        let (target, realm_id) = (interest_target(), RealmId::from_bytes([2u8; 32]));
+        let topic_id = target.sync_topic_id(realm_id, &PlacementRef::NIL);
+        let peer = irokle::PeerId::from_bytes(*local_node_id().as_bytes());
+        let actor_id = irokle::actor_id_for(topic_id, peer);
+        let row = (target.storage_keyspace(), target.storage_key().to_vec());
+        let plan = ApplyEventPlan {
+            topic_id,
+            actor_id,
+            realm_id,
+            identity: SyncQuarantineIdentity {
+                topic: topic_id,
+                actor: actor_id,
+                actor_seq: 1,
+                position: 0,
+            },
+            event: DocumentEvent::Upsert {
+                event_id: change.current.event_id,
+                target,
+                bytes,
+                change,
+            },
+        };
+        let context = test_context(storage.clone());
+        drive(PlanOperation::new(plan), &context).await.unwrap();
+        let stored = read_value(storage, row.0, row.1).await;
+        stored.unwrap().to_vec()
+    }
+
+    // A peer brings back what the node published before its restore. The node keeps its newer one.
+    #[tokio::test]
+    async fn own_digest_stays() {
+        let storage = MemoryStorage::open();
+        let [_, (second, mut change)] = announce_digests(&storage).await;
+        change.current.generation = 1_500;
+        let kept = stored_after(&storage, (digest("/before/**"), change)).await;
+        assert_eq!(kept, second);
+    }
+
+    // The newer digest of a node whose clock was set back must not look older to its peers.
+    #[tokio::test]
+    async fn set_back_accepted() {
+        let [first, second] = announce_digests(&MemoryStorage::open()).await;
+        assert!(second.1.current.generation > first.1.current.generation);
+        let peer = MemoryStorage::open();
+        for announced in [first, second] {
+            let expected = announced.0.clone();
+            assert_eq!(stored_after(&peer, announced).await, expected);
+        }
+    }
+
+    // The publisher takes an outbox id it knows for done, so the same content announced again under
+    // a clock that stands still needs another one.
+    #[test]
+    fn repeated_digest_advances() {
+        let (mut last, mut ids) = (None, Vec::new());
+        for path in ["/same/**", "/other/**", "/same/**"] {
+            let (target, placement) = (interest_target(), PlacementRef::NIL);
+            let mut operation = announce(target, local_node_id(), Vec::new(), placement, false);
+            operation.stamp(2_000);
+            operation.first().unwrap();
+            let read = IoResult::Values(vec![Some(digest(path).into()), last]);
+            let Ok(Next::Call(IoCall::Write(rows))) = operation.next(read) else {
+                panic!("the announcement writes its rows");
+            };
+            let row = |space| rows.iter().find(|row| row.0 == space).unwrap().2.clone();
+            last = Some(row(SYNC_REVISION_KEYSPACE));
+            let record: DocumentOutboxRecord =
+                postcard::from_bytes(&row(SYNC_OUTBOX_KEYSPACE)).unwrap();
+            ids.push(record.outbox_id);
+        }
+        assert_ne!(ids[0], ids[2]);
     }
 
     // A document that changes while it is announced goes out as it is now, never as it was with

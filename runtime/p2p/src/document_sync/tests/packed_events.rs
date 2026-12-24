@@ -8,12 +8,14 @@ use ::irokle::PeerId;
 use ::irokle::sync::SyncMessage;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
+use aruna_core::handle::StoragePort;
 use aruna_core::metadata::MetadataBatchSource;
 use aruna_core::storage_entries::logged_event_key;
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::testing::batch_payload;
 use aruna_core::types::Value;
 use bytes::Bytes;
+use commonstorage::KeyspaceOptions;
 
 const STRATEGY: Ulid = Ulid::from_parts(2_151, 1);
 const SHARDS: [u32; 3] = [4, 5, 6];
@@ -188,7 +190,14 @@ async fn store_strategy(service: &DocumentSyncService, storage: &StorageHandle) 
 
 /// A node of the test realm that knows `peers`, on a database in memory.
 async fn packed_node(seed: u8, peers: &[NodeId]) -> (DocumentSyncService, StorageHandle) {
-    let (_dir, storage) = test_storage();
+    packed_on(test_storage().1, seed, peers).await
+}
+
+async fn packed_on(
+    storage: StorageHandle,
+    seed: u8,
+    peers: &[NodeId],
+) -> (DocumentSyncService, StorageHandle) {
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(seed).await,
         storage.clone(),
@@ -729,6 +738,73 @@ async fn revision_survives_batching() {
     assert_eq!(revisions, [newest; 2]);
 }
 
+/// [`packed_node`] after a restore, which gave it a new series.
+async fn restored_node(seed: u8, peers: &[NodeId]) -> (DocumentSyncService, StorageHandle) {
+    let (_, storage) = test_storage();
+    // As the doctor writes it, since a store in memory keeps other rows beside its database.
+    let (key_space, key) = aruna_core::node::state::author_series_row();
+    let database = StoragePort::database(&storage).unwrap();
+    let states = database.keyspace(key_space, KeyspaceOptions::default());
+    states.unwrap().insert(&*key, 7_u32.to_be_bytes()).unwrap();
+    packed_on(storage, seed, peers).await
+}
+
+// A node restored from a backup goes on in a new series. Its peer applies the new event, gives back
+// the one that the backup lacks, and both nodes end with both.
+#[tokio::test]
+async fn restored_writer_converges() {
+    let topic = packed_topic(SHARDS[0]);
+    let nodes = [91, 92].map(node);
+    let (peer, peer_rows) = packed_node(92, &nodes[..1]).await;
+    peer.ensure_sync_topics(&[topic], Vec::new()).unwrap();
+    let (writer, _) = packed_node(91, &nodes[1..]).await;
+    let (restored, rows) = restored_node(91, &nodes[1..]).await;
+    // The backup holds the topic without the event that the writer publishes after it.
+    for service in [&writer, &restored] {
+        exchange(&peer, service, &[topic], || false);
+    }
+    let (before, after) = (created(SHARDS[0], 1), created(SHARDS[0], 2));
+    let publish = async |service: &DocumentSyncService, create: &MetadataEventRecord| {
+        let documents = vec![publishable(lifecycle_event(create))];
+        let event = service.publish_documents(documents, Vec::new()).await;
+        assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+    };
+    publish(&writer, &before).await;
+    exchange(&writer, &peer, &[topic], || false);
+    peer.reconcile_document_topics([topic]).await.unwrap();
+    writer.shutdown().await;
+
+    publish(&restored, &after).await;
+    // The peer accepts no publisher any more that it does not know.
+    let known = BTreeSet::from([topic]);
+    peer.reconcile_shard_membership(
+        &[topic],
+        nodes.to_vec(),
+        nodes.to_vec(),
+        &BTreeSet::new(),
+        &known,
+    )
+    .await
+    .unwrap();
+    exchange(&restored, &peer, &[topic], || false);
+    exchange(&peer, &restored, &[topic], || false);
+    for service in [&peer, &restored] {
+        service.reconcile_document_topics([topic]).await.unwrap();
+        let clock = peer.node().storage().actor_clock(&topic).unwrap();
+        assert!(service.applied_covers(topic, &[clock]).await.unwrap());
+        let mut held = held_events(service, topic);
+        held.sort_unstable();
+        assert_eq!(held, [before.event_id, after.event_id]);
+    }
+    assert!(row_of(&peer_rows, &logged(&after)).await.is_some());
+    assert!(row_of(&rows, &logged(&before)).await.is_some());
+    assert_eq!(refused(&peer_rows).await, []);
+    assert_eq!(refused(&rows).await, []);
+    for service in [peer, restored] {
+        service.shutdown().await;
+    }
+}
+
 // A third holder receives a document but loses that history before its first apply.
 #[tokio::test]
 async fn relayed_eviction_applies() {
@@ -792,36 +868,42 @@ async fn install_set(
 }
 
 // A target of a moving shard learns first that it became a holder, and publishes. A node that still
-// has it as a mere member must not refuse its document for good.
+// has it as a mere member must not refuse its document for good, also not after a restore.
 #[tokio::test]
 async fn early_holder_waits() {
-    let topic = packed_topic(SHARDS[0]);
-    let nodes = [91, 92].map(node);
-    let early = packed_node(91, &nodes[1..]).await.0;
-    let (service, storage) = packed_node(92, &nodes[..1]).await;
-    let peers = vec![nodes[0]];
-    service.ensure_sync_topics(&[topic], peers).unwrap();
-    exchange(&service, &early, &[topic], || false);
-    let create = created(SHARDS[0], 1);
-    let document = publishable(lifecycle_event(&create));
-    let event = early.publish_documents(vec![document], Vec::new()).await;
-    assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
-    // The same set installed again must not let the document in as history either.
-    for _ in 0..2 {
-        install_set(&service, topic, (&nodes, &nodes[1..])).await;
-        exchange(&early, &service, &[topic], || false);
-        service.reconcile_document_topics([topic]).await.unwrap();
-        assert!(refused(&storage).await.is_empty(), "refused for good");
-        let present = row_of(&storage, &logged(&create)).await.is_some();
-        assert!(!present, "let in too early");
-    }
+    for restored in [false, true] {
+        let topic = packed_topic(SHARDS[0]);
+        let nodes = [91, 92].map(node);
+        let early = match restored {
+            true => restored_node(91, &nodes[1..]).await.0,
+            false => packed_node(91, &nodes[1..]).await.0,
+        };
+        assert_eq!(early.node().author_series(), 7 * u32::from(restored));
+        let (service, storage) = packed_node(92, &nodes[..1]).await;
+        let peers = vec![nodes[0]];
+        service.ensure_sync_topics(&[topic], peers).unwrap();
+        exchange(&service, &early, &[topic], || false);
+        let create = created(SHARDS[0], 1);
+        let document = publishable(lifecycle_event(&create));
+        let event = early.publish_documents(vec![document], Vec::new()).await;
+        assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+        // The same set installed again must not let the document in as history either.
+        for _ in 0..2 {
+            install_set(&service, topic, (&nodes, &nodes[1..])).await;
+            exchange(&early, &service, &[topic], || false);
+            service.reconcile_document_topics([topic]).await.unwrap();
+            assert!(refused(&storage).await.is_empty(), "refused for good");
+            let present = row_of(&storage, &logged(&create)).await.is_some();
+            assert!(!present, "let in too early");
+        }
 
-    install_set(&service, topic, (&nodes, &nodes)).await;
-    service.reconcile_document_topics([topic]).await.unwrap();
-    let present = row_of(&storage, &logged(&create)).await.is_some();
-    early.shutdown().await;
-    service.shutdown().await;
-    assert!(present, "the document of the new holder is missing");
+        install_set(&service, topic, (&nodes, &nodes)).await;
+        service.reconcile_document_topics([topic]).await.unwrap();
+        let present = row_of(&storage, &logged(&create)).await.is_some();
+        early.shutdown().await;
+        service.shutdown().await;
+        assert!(present, "the document of the new holder is missing");
+    }
 }
 
 // Only the documents of a mere member wait. A peer that it adds counts at once, since what the
@@ -895,40 +977,62 @@ async fn waiting_page_progresses() {
 // itself between two passes changes nothing.
 #[tokio::test]
 async fn retries_middle_page() {
-    let topic = packed_topic(SHARDS[0]);
-    let sender = packed_node(91, &[node(92)]).await.0;
-    let (service, storage) = packed_node(92, &[node(91)]).await;
-    sender.ensure_sync_topics(&[topic], Vec::new()).unwrap();
-    let create = created(SHARDS[0], 1);
-    let update = updated(&create, 1);
-    let waiting = updated(&created(SHARDS[0], 2), 1);
-    for (page, first) in (1..).zip([&waiting, &update, &create]) {
-        let others = (1..=512).map(|number| created(SHARDS[0], page * 1_000 + number));
-        let records = std::iter::once(first.clone()).chain(others);
-        let payloads = records.map(|record| payload(&lifecycle_event(&record)));
-        append_pack(&sender, topic, payloads.collect());
-    }
-    exchange(&sender, &service, &[topic], || false);
-    sender.shutdown().await;
-    for restarted in [false, true] {
-        let mut left = vec![topic];
-        for pass in 0..5 {
-            // A scan that has not reached the end yet goes on.
-            if pass < 3 {
-                service.restart_scans();
-            }
-            left = service.reconcile_document_topics(left).await.unwrap().left;
-            let mut own = created(SHARDS[0], 10 + pass + 5 * u64::from(restarted));
-            own.node_id = service.local_node_id().unwrap();
-            let own = vec![publishable(lifecycle_event(&own))];
-            let event = service.publish_documents(own, Vec::new()).await;
-            assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+    for receiver_restored in [false, true] {
+        let topic = packed_topic(SHARDS[0]);
+        let sender = packed_node(91, &[node(92)]).await.0;
+        let (service, storage) = match receiver_restored {
+            true => restored_node(92, &[node(91)]).await,
+            false => packed_node(92, &[node(91)]).await,
+        };
+        sender.ensure_sync_topics(&[topic], Vec::new()).unwrap();
+        let create = created(SHARDS[0], 1);
+        let update = updated(&create, 1);
+        let waiting = updated(&created(SHARDS[0], 2), 1);
+        for (page, first) in (1..).zip([&waiting, &update, &create]) {
+            let others = (1..=512).map(|number| created(SHARDS[0], page * 1_000 + number));
+            let records = std::iter::once(first.clone()).chain(others);
+            let payloads = records.map(|record| payload(&lifecycle_event(&record)));
+            append_pack(&sender, topic, payloads.collect());
         }
-        assert!(left.is_empty(), "the passes end");
-        assert!(row_of(&storage, &logged(&create)).await.is_some());
-        let applied = row_of(&storage, &logged(&update)).await.is_some();
-        assert_eq!(applied, restarted, "the update on the second page");
-        assert!(!cursor_advanced(&service, topic).await);
+        // What the receiver wrote before its restore comes back behind the page that waits.
+        let mut before = created(SHARDS[0], 3);
+        before.node_id = service.local_node_id().unwrap();
+        if receiver_restored {
+            let writer = packed_node(92, &[node(91)]).await.0;
+            exchange(&sender, &writer, &[topic], || false);
+            let documents = vec![publishable(lifecycle_event(&before))];
+            let event = writer.publish_documents(documents, Vec::new()).await;
+            assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+            exchange(&writer, &sender, &[topic], || false);
+            writer.shutdown().await;
+        }
+        exchange(&sender, &service, &[topic], || false);
+        sender.shutdown().await;
+        for restarted in [false, true] {
+            let mut left = vec![topic];
+            for pass in 0..5 {
+                // A scan that has not reached the end yet goes on.
+                if pass < 3 {
+                    service.restart_scans();
+                }
+                left = service.reconcile_document_topics(left).await.unwrap().left;
+                let mut own = created(SHARDS[0], 10 + pass + 5 * u64::from(restarted));
+                own.node_id = service.local_node_id().unwrap();
+                let own = vec![publishable(lifecycle_event(&own))];
+                let event = service.publish_documents(own, Vec::new()).await;
+                assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+            }
+            assert!(
+                left.is_empty(),
+                "the passes end, restored {receiver_restored}"
+            );
+            assert!(row_of(&storage, &logged(&create)).await.is_some());
+            let returned = row_of(&storage, &logged(&before)).await.is_some();
+            assert_eq!(returned, receiver_restored, "what it wrote before");
+            let applied = row_of(&storage, &logged(&update)).await.is_some();
+            assert_eq!(applied, restarted, "the update on the second page");
+            assert!(!cursor_advanced(&service, topic).await);
+        }
+        service.shutdown().await;
     }
-    service.shutdown().await;
 }

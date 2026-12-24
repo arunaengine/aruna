@@ -71,11 +71,7 @@ impl DocumentSyncService {
                 .storage()
                 .topic_state(&topic_id)
                 .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-            let current = publisher_peers
-                .iter()
-                .copied()
-                .map(|peer| ::irokle::actor_id_for(topic_id, peer))
-                .collect();
+            let current = publisher_peers.clone();
             match state {
                 Some(state) => {
                     if state.event_type_id != DocumentBatch::TYPE_ID {
@@ -157,7 +153,7 @@ impl DocumentSyncService {
                 continue;
             }
 
-            let actor_id = ::irokle::actor_id_for(topic_id, local_peer);
+            let actor_id = self.node.own_actor(topic_id);
             for peer in missing_peers {
                 oplog
                     .create_control_op(
@@ -229,7 +225,7 @@ impl DocumentSyncService {
         topic_id: ::irokle::TopicId,
         mut batch: ReconcileBatch,
     ) -> Result<ReconcileBatch> {
-        let own = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+        let own = self.node.own_actor(topic_id);
         if batch.events.iter().all(|event| event.actor != own) {
             return Ok(batch);
         }
@@ -248,7 +244,7 @@ impl DocumentSyncService {
     ) -> Result<()> {
         // Own events are applied, so a publish between two passes must not end the scan.
         let mut others = cursor.clone();
-        others.set(::irokle::actor_id_for(topic_id, self.node.peer_id()), 0);
+        others.set(self.node.own_actor(topic_id), 0);
         let start = applied_cursor_value(self.node.storage(), topic_id, genesis, &others)?;
         let mut topics = self.read_ahead.lock();
         let read = topics.remove(&topic_id).filter(|(from, ..)| *from == start);
@@ -313,8 +309,7 @@ impl DocumentSyncService {
         let policy = policies.get(&topic_id);
         let events = (batch.events.into_iter())
             .map(|(event, identity)| BatchEvent {
-                publisher_allowed: policy
-                    .is_none_or(|policy| policy.allows(&identity.actor, identity.actor_seq)),
+                publisher_allowed: policy.is_none_or(|policy| policy.allows(&identity)),
                 event,
                 actor: identity.actor,
                 actor_seq: identity.actor_seq,
@@ -383,7 +378,8 @@ impl DocumentSyncService {
         };
         let mut cutoff = ::irokle::ActorClock::default();
         for (actor_id, actor_seq) in clock.iter() {
-            let kept = match current.contains(actor_id) {
+            let mut holders = current.iter();
+            let kept = match holders.any(|peer| actor_id.belongs_to(topic_id, *peer)) {
                 true => *actor_seq,
                 false => before.get(actor_id).min(*actor_seq),
             };
@@ -398,15 +394,14 @@ impl DocumentSyncService {
     fn holder_view(
         &self,
         topic_id: ::irokle::TopicId,
-    ) -> Result<Option<(ShardPublisherPolicy, BTreeSet<::irokle::ActorId>)>> {
+    ) -> Result<Option<(ShardPublisherPolicy, BTreeSet<PeerId>)>> {
         let Some(policy) = self.shard_publishers.read().get(&topic_id).cloned() else {
             return Ok(None);
         };
         let state = (self.node.storage().topic_state(&topic_id))
             .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-        let members = state.into_iter().flat_map(|state| state.members);
-        let actors = members.map(|peer| ::irokle::actor_id_for(topic_id, peer));
-        Ok(Some((policy, actors.collect())))
+        let members = state.map(|state| state.members).unwrap_or_default();
+        Ok(Some((policy, members)))
     }
 
     /// Returns one bounded causal batch above a component-wise cursor. It holds whole signed events
@@ -523,11 +518,19 @@ impl DocumentSyncService {
                     "document sync operation exceeds replay frame limit".into(),
                 ));
             }
+            let mut identity = SyncQuarantineIdentity {
+                topic: topic_id,
+                actor: actor_id,
+                actor_seq,
+                position: 0,
+            };
             let envelope = match &op.signed.body.payload {
                 // Only documents wait: what the holders publish may build on a change of members.
                 TopicPayload::Event(_)
                     if holders.as_ref().is_some_and(|(policy, members)| {
-                        members.contains(&actor_id) && !policy.allows(&actor_id, actor_seq)
+                        let mut members = members.iter();
+                        !policy.allows(&identity)
+                            && members.any(|peer| actor_id.belongs_to(topic_id, *peer))
                     }) =>
                 {
                     held_back = true;
@@ -546,12 +549,6 @@ impl DocumentSyncService {
             {
                 break;
             }
-            let mut identity = SyncQuarantineIdentity {
-                topic: topic_id,
-                actor: actor_id,
-                actor_seq,
-                position: 0,
-            };
             // An undecodable payload is permanent: it becomes raw evidence and the cursor advances
             // instead of replaying forever. The other documents of its event apply.
             let undecodable = |identity, (type_id, payload): (&str, &[u8]), error: String| {

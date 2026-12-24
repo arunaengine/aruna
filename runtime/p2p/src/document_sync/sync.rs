@@ -99,7 +99,7 @@ impl DocumentSyncService {
                 continue;
             }
 
-            let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+            let actor_id = self.node.own_actor(topic_id);
             let oplog = self.node.oplog();
             for peer in missing_peers {
                 oplog
@@ -425,7 +425,7 @@ impl DocumentSyncService {
     ) -> Result<Vec<::irokle::TopicId>> {
         let mut unapplied = Vec::new();
         for topic_id in topic_ids {
-            let own = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+            let own = self.node.own_actor(topic_id);
             let tip = (self.node.storage().actor_tip(&topic_id, &own))
                 .map_err(|error| NetError::Bootstrap(error.to_string()))?;
             let applied = self.own_mark(topic_id)?.map_or(0, |mark| mark.applied);
