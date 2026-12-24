@@ -20,7 +20,7 @@ use aruna_core::git::{CaptureMark, GitAnswer, GitNode};
 use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    DOCUMENT_IRI_KEYSPACE, EVENT_JOURNAL_KEYSPACE, IRI_INDEX_KEYSPACE,
+    DOCUMENT_IRI_KEYSPACE, EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE, IRI_INDEX_KEYSPACE,
     MATERIALIZATION_CAPTURE_KEYSPACE, PENDING_PROJECTION_KEYSPACE, SHARD_MANIFEST_KEYSPACE,
     SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
@@ -600,6 +600,7 @@ impl Holder {
         assert_eq!(drive(window, &self.context).await, Ok(most));
 
         let last = events.last().unwrap().event_id;
+        assert_eq!(last, newest.event_id, "the times are in another order");
         let ready = drive(ReadyBaseOperation::new(document_id, last), &self.context).await;
         assert_eq!(ready, Ok(()));
         let wrong = ReadyBaseOperation::new(document_id, Ulid::nil());
@@ -843,6 +844,18 @@ async fn settle(holders: &mut [Holder; 2]) -> usize {
     listed
 }
 
+/// Two holders that both know document 0.
+async fn sharing() -> ([Holder; 2], Ulid) {
+    let mut holders = [Holder::new(1).await, Holder::new(2).await];
+    holders[0].create(0, true).await;
+    holders[0].work().await;
+    for message in holders[0].published().await {
+        holders[1].take(&message, false).await;
+    }
+    let document_id = holders[0].live()[0];
+    (holders, document_id)
+}
+
 /// What a holder does while a change of the other holder arrives.
 #[derive(Clone, Copy, Debug)]
 enum Work {
@@ -855,13 +868,7 @@ enum Work {
 /// Lets a change arrive right before storage call `at` of `work`, which writes the same revision,
 /// audit, journal and posting rows. Answers whether `work` has that call.
 async fn meet(work: Work, at: usize) -> bool {
-    let mut holders = [Holder::new(1).await, Holder::new(2).await];
-    holders[0].create(0, true).await;
-    holders[0].work().await;
-    for message in holders[0].published().await {
-        holders[1].take(&message, false).await;
-    }
-    let document_id = holders[0].live()[0];
+    let (mut holders, document_id) = sharing().await;
     if !matches!(work, Work::Project) {
         holders[1].work().await;
     }
@@ -898,6 +905,78 @@ async fn meet(work: Work, at: usize) -> bool {
     holders[0].inbox.extend(messages);
     settle(&mut holders).await;
     true
+}
+
+/// How far a change of the other holder comes while a holder makes its own.
+#[derive(Clone, Copy, Debug)]
+enum Arrival {
+    Underway,
+    Logged,
+    Projected,
+}
+
+/// Lets the other holder make a whole change right before storage call `at` of a change that began
+/// earlier. Answers whether that one has the call before it is stored.
+async fn overtake(arrival: Arrival, at: usize) -> bool {
+    let (mut holders, document_id) = sharing().await;
+    holders[1].work().await;
+    let [other, holder] = &mut holders;
+    let mut overtaking = Vec::new();
+    let two = async {
+        if holder.rows(EVENT_LOG_KEYSPACE, &[]).await.len() > 1 {
+            return;
+        }
+        assert!(other.update(document_id, None, 1).await);
+        overtaking = other.published().await;
+        let follow_up = matches!(arrival, Arrival::Projected);
+        if !matches!(arrival, Arrival::Underway) {
+            let received = holder.receive(&overtaking[0], follow_up).await;
+            assert_eq!(received, Received::Accepted);
+        }
+    };
+    let one = holder.update(document_id, None, 2);
+    let storage = holder.context.storage_handle.clone();
+    let changed = run_between(&storage, at, one, two).await;
+    let (Some(changed), Some(change)) = (changed, overtaking.pop()) else {
+        return false;
+    };
+    match arrival {
+        Arrival::Underway => holder.inbox.push(change),
+        _ => holder.accept(&change),
+    }
+    if !changed {
+        holder.work().await;
+        assert!(holder.update(document_id, None, 2).await);
+    }
+    let messages = holder.published().await;
+    other.inbox.extend(messages);
+    settle(&mut holders).await;
+    true
+}
+
+/// A change that began earlier commits after a whole change of the other holder. On both holders
+/// the same event is the last one of the log and the one that the document shows.
+async fn overtaken_settles(arrival: Arrival) {
+    let mut at = 0;
+    while overtake(arrival, at).await {
+        at += 1;
+    }
+    assert!(at > 5, "the change makes too few calls");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overtaken_underway_settles() {
+    overtaken_settles(Arrival::Underway).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overtaken_logged_settles() {
+    overtaken_settles(Arrival::Logged).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overtaken_projected_settles() {
+    overtaken_settles(Arrival::Projected).await;
 }
 
 // A crate that replaces another takes back all of it, also when the graph of the other one was not

@@ -1016,6 +1016,10 @@ impl UpdateCommitOperation {
         {
             return Err(UpdateDocumentError::RevisionConflict { expected, current });
         }
+        // A later event came since the change was planned, which then has to follow that one.
+        if self.event_id <= current {
+            return Err(IoError::Conflict.into());
+        }
         match self.config.mutation {
             // The checkpoint is the first event of the window it opens.
             UpdateDocumentMutation::Checkpoint => {
