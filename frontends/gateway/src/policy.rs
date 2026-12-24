@@ -91,7 +91,8 @@ pub fn caching(path: &str, shared: bool) -> &'static str {
     }
 }
 
-/// Whether the file name carries a content hash, as bundlers write `index-B2x9cQ4f.js`.
+/// Whether the file name carries a content hash as Vite writes it, `index-B2x9cQ4f.js`. Words,
+/// dates and numbers name files that change, so any other name is checked again on each load.
 fn hashed(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or_default();
     let Some((stem, _)) = name.rsplit_once('.') else {
@@ -100,12 +101,12 @@ fn hashed(path: &str) -> bool {
     let Some((_, hash)) = stem.rsplit_once(['-', '.']) else {
         return false;
     };
-    let mixed = hash
-        .bytes()
-        .any(|b| b.is_ascii_digit() || b.is_ascii_uppercase());
-    (8..=32).contains(&hash.len())
-        && mixed
+    // A capital only in front is a word such as `Figure12`.
+    hash.len() == 8
         && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && hash.bytes().any(|b| b.is_ascii_digit())
+        && hash.bytes().any(|b| b.is_ascii_lowercase())
+        && hash.bytes().skip(1).any(|b| b.is_ascii_uppercase())
 }
 
 #[cfg(test)]
@@ -176,5 +177,15 @@ mod tests {
         assert_eq!(caching("/index.html", true), "public, no-cache");
         assert_eq!(caching("/assets/logo-dark.svg", true), "public, no-cache");
         assert_eq!(caching("/data.json", false), "private, no-cache");
+        for named in [
+            "data-20261224.json",
+            "data-20261224T120000Z.json",
+            "data-24Dec2026.json",
+            "data-sample01.csv",
+            "plot-Figure12.png",
+            "page-Overview.html",
+        ] {
+            assert_eq!(caching(named, true), "public, no-cache", "{named}");
+        }
     }
 }
