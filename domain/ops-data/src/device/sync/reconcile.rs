@@ -990,6 +990,7 @@ pub(super) mod pure_tests {
     fn choice_survives_pass() {
         let (chosen, edit) = (Ulid::from_bytes([3; 16]), Ulid::from_bytes([4; 16]));
         let mut queued = failed_upload(&observed("5-0-0-0"), "", true);
+        queued.blake3 = head(edit, false).blake3;
         let downloads = |queued| {
             let (local, base) = (observed("5-1-1-1"), base("5-1-1-1", Some(chosen)));
             let (operation, base) = operation(Some(local), Some(base), Some(head(edit, false)));
