@@ -367,11 +367,10 @@ fn waiting_readers_kept() {
         update.first().unwrap();
         let mut turn = update.next(IoResult::Values(vec![encoded(&stored)]));
         if asked.is_none() {
-            let reads = logged_event_reads(stored.document_id, stored.last_event_id);
-            assert_eq!(turn, Ok(Next::Call(IoCall::Read(reads.to_vec()))));
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
             let mut event = create_event(&stored);
             event.record.public = newest;
-            turn = update.next(IoResult::Values(vec![None, encoded(&event)]));
+            turn = update.next(logged(&event));
         }
         assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
         update.next(page(Vec::new(), None)).unwrap();
@@ -396,6 +395,36 @@ fn waiting_readers_kept() {
     let row = values_in(&rows, DOCUMENT_INDEX_KEYSPACE)[0];
     let row: MetadataRegistryRecord = postcard::from_bytes(row).unwrap();
     assert!(!row.public);
+}
+
+/// The answer that `event` is the newest of its document's log.
+fn logged(event: &MetadataEventRecord) -> IoResult {
+    let key = aruna_core::storage_entries::logged_event_key(event);
+    page(vec![(key, encoded(event).unwrap())], None)
+}
+
+// A change that closed a document may be logged before the row says so. A checkpoint and the edit
+// of a device name no visibility, so they keep the document closed.
+#[test]
+fn logged_close_stays() {
+    let mut stored = record(&actor());
+    stored.public = true;
+    let (closing, _) = closed_document(&mut stored, 2);
+    let edit = UpdateDocumentMutation::ApplyBatch {
+        batch: Box::new(batch(&stored)),
+        authored: batch_source(&upsert()).unwrap(),
+    };
+    for mutation in [UpdateDocumentMutation::Checkpoint, edit] {
+        let mut update = commit(&stored, mutation);
+        update.config.public = None;
+        update.snapshot = Some(None);
+        update.first().unwrap();
+        update
+            .next(IoResult::Values(vec![encoded(&stored)]))
+            .unwrap();
+        update.next(logged(&closing)).unwrap();
+        assert!(!update.update_event().unwrap().record.public);
+    }
 }
 
 #[test]
@@ -1049,37 +1078,46 @@ fn retry_follows_log() {
     }
 }
 
-// A holder with a clock ahead closed the document, and that event waits here for its projection.
-// The edit of a device must neither open the document again nor take the time of the event.
-#[tokio::test]
-async fn retry_keeps_private() {
-    use crate::metadata::projection::store_clock_skew;
+/// The event at `closed_ms` with which another holder closed the public document `stored`, and the
+/// rows of a node that logged it and did not project it yet.
+fn closed_document(
+    stored: &mut MetadataRegistryRecord,
+    closed_ms: u64,
+) -> (MetadataEventRecord, Rows) {
     use aruna_core::storage_entries as entries;
+    let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    stored.holder_node_ids.push(peer);
+    sort_node_ids(&mut stored.holder_node_ids);
+    let create = create_event(stored);
+    let mut closing = create.clone();
+    closing.node_id = peer;
+    closing.event_id = Ulid::from_parts(closed_ms, 1);
+    closing.record.last_event_id = closing.event_id;
+    (closing.record.updated_at_ms, closing.occurred_at_ms) = (closed_ms, closed_ms);
+    closing.record.public = false;
+    closing.payload = MetadataEventPayload::ApplyBatch {
+        batch: batch(stored),
+        authored: batch_source(&upsert()).unwrap(),
+    };
+    let mut rows = entries::registry_write_entries(stored).unwrap();
+    rows.extend(entries::logged_event_entries(&create).unwrap());
+    rows.extend(entries::create_projection_entries(&closing).unwrap());
+    (closing, rows)
+}
+
+/// Lets a device edit the public document, whose closing event at `closed_ms` is only logged.
+async fn edit_closed(
+    closed_ms: u64,
+    skew_ms: u64,
+) -> (Ulid, Result<MetadataRegistryRecord, UpdateDocumentError>) {
+    use crate::metadata::projection::store_clock_skew;
     use aruna_runner::driver::{drive, drive_retry};
     use aruna_runner::testing::{test_context, write_entries};
     use aruna_storage::storage::memory::MemoryStorage;
 
     let mut stored = record(&actor());
     stored.public = true;
-    let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
-    stored.holder_node_ids.push(peer);
-    sort_node_ids(&mut stored.holder_node_ids);
-    let create = create_event(&stored);
-    let ahead_ms = 1u64 << 42;
-    let mut closing = create.clone();
-    closing.node_id = peer;
-    closing.event_id = Ulid::from_parts(ahead_ms, 1);
-    closing.record.last_event_id = closing.event_id;
-    (closing.record.updated_at_ms, closing.occurred_at_ms) = (ahead_ms, ahead_ms);
-    closing.record.public = false;
-    closing.payload = MetadataEventPayload::ApplyBatch {
-        batch: batch(&stored),
-        authored: batch_source(&upsert()).unwrap(),
-    };
-    let mut rows = entries::registry_write_entries(&stored).unwrap();
-    rows.extend(entries::logged_event_entries(&create).unwrap());
-    rows.extend(entries::create_projection_entries(&closing).unwrap());
-
+    let (closing, rows) = closed_document(&mut stored, closed_ms);
     let mut edit = batch(&stored);
     edit.actor = [8; 32];
     let mutation = UpdateDocumentMutation::ApplyBatch {
@@ -1088,14 +1126,30 @@ async fn retry_keeps_private() {
     };
     let mut input = config(actor(), &stored, mutation);
     input.public = None;
+    let storage = MemoryStorage::open();
+    write_entries(&storage, rows).await;
+    let context = test_context(storage);
+    drive(store_clock_skew(skew_ms), &context).await.unwrap();
+    let build = || UpdateDocumentOperation::new(input.clone());
+    let edited = drive_retry(build, &context, b"closed").await;
+    (closing.event_id, edited)
+}
+
+// The clock here is past the closing event, so the edit of a device is accepted at its first try.
+#[tokio::test]
+async fn edit_keeps_closed() {
+    let (closing, edited) = edit_closed(fixed_ms(), 0).await;
+    let row = edited.expect("the edit is accepted");
+    assert!(row.last_event_id > closing);
+    assert!(!row.public, "the edit opened the document again");
+}
+
+// A holder with a clock ahead closed the document, and that event waits here for its projection.
+// The edit of a device must neither open the document again nor take the time of the event.
+#[tokio::test]
+async fn retry_keeps_private() {
     for skew_ms in [u64::MAX, 0] {
-        let storage = MemoryStorage::open();
-        write_entries(&storage, rows.clone()).await;
-        let context = test_context(storage);
-        drive(store_clock_skew(skew_ms), &context).await.unwrap();
-        let build = || UpdateDocumentOperation::new(input.clone());
-        let edited = drive_retry(build, &context, b"private").await;
-        let expected = closing.event_id;
+        let (expected, edited) = edit_closed(1 << 42, skew_ms).await;
         assert_eq!(edited, Err(UpdateDocumentError::GraphPending { expected }));
     }
 }

@@ -22,9 +22,8 @@ use aruna_core::operation::{AfterConflict, Operation, TransactionMode};
 use aruna_core::plugin_runs::{SourceEvent, SourceKind, audited_entries};
 use aruna_core::storage_entries::{
     commit_message_entry, create_event_key, document_event_key, event_log_prefix,
-    logged_event_reads, logged_event_value, metadata_actor_entry, metadata_actor_key,
-    metadata_registry_key, pending_projection_key, pending_projection_target,
-    profile_validation_entry, shard_revision_entry, stale_index_deletes,
+    metadata_actor_entry, metadata_actor_key, metadata_registry_key, pending_projection_key,
+    pending_projection_target, profile_validation_entry, shard_revision_entry, stale_index_deletes,
 };
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -526,7 +525,7 @@ pub struct UpdateCommitOperation {
 enum CommitStage {
     /// Re-reading the registry row inside the transaction.
     Registry,
-    /// Reading the newest event of a document whose readers wait for its graph.
+    /// Reading the newest event of a document, for a change that names no visibility.
     Newest,
     /// Reading the latest checkpoint, which opens the current history window.
     Window,
@@ -912,24 +911,30 @@ impl UpdateCommitOperation {
             .ok_or(UpdateDocumentError::DocumentNotFound)?;
         let record: MetadataRegistryRecord =
             postcard::from_bytes(&bytes).map_err(ConversionError::from)?;
-        if let Some(public) = self.config.public.or(record.public.then_some(true)) {
+        if let Some(public) = self.config.public {
             return self.open_window(record, public);
         }
-        // The row may only hold back readers until the graph of the newest event is there.
-        let newest = logged_event_reads(record.document_id, record.last_event_id);
+        // The row may hold back readers until its graph is there, or lack a change logged already.
         self.stored = Some(record);
         self.stage = CommitStage::Newest;
-        Ok(Next::Call(IoCall::Read(newest.to_vec())))
+        let last = StorageEffect::Last {
+            key_space: EVENT_LOG_KEYSPACE,
+            prefix: Some(event_log_prefix(self.config.document_id)),
+            txn_id: None,
+        };
+        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(last)))))
     }
 
     fn newest_read(&mut self, result: IoResult) -> CommitTurn {
         let stored = (self.stored.take()).ok_or(UpdateDocumentError::DocumentNotFound)?;
-        let mut values = result.values()?.into_iter();
-        let newest = (logged_event_value(stored.last_event_id, &mut values).as_deref())
-            .map(postcard::from_bytes::<MetadataEventRecord>)
+        let (rows, _) = result.page()?;
+        let newest = (rows.first())
+            .map(|(_, event)| postcard::from_bytes::<MetadataEventRecord>(event))
             .transpose()
             .map_err(ConversionError::from)?;
-        self.open_window(stored, newest.is_some_and(|event| event.record.public))
+        let known = newest.filter(|event| event.record.freshness() >= stored.freshness());
+        let public = known.map_or(stored.public, |event| event.record.public);
+        self.open_window(stored, public)
     }
 
     /// Prepares the event on `stored` and reads the checkpoint that opens its history window.
