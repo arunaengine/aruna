@@ -540,6 +540,13 @@ impl VfsPublishOperation {
         };
         self.step = PublishStep::Finalized;
         let mut calls = self.held.release();
+        // The version replaces the checkpoint; one that a later edit still rests on refuses to go.
+        if let Some(stage) = &self.input.stage {
+            calls.push(vfs_call(VfsEffect::RemoveCheckpoint {
+                stage_id: stage.stage_id,
+                generation: stage.generation,
+            }));
+        }
         calls.push(self.completion(version_id)?);
         Ok(Next::Then { output, calls })
     }

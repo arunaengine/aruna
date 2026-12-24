@@ -637,7 +637,7 @@ fn returned_writer_refused() {
 
 #[test]
 fn publish_completes_put() {
-    // A settled publication runs the ordinary post-PUT completion after its releases.
+    // A settled publication drops its checkpoint and runs the ordinary post-PUT completion.
     let mut operation = publishing();
     operation.next(vfs(VfsEvent::Done)).unwrap();
     let turn = operation.next(put_done(Ok(stored())));
@@ -650,7 +650,12 @@ fn publish_completes_put() {
     let Ok(Next::Then { calls, .. }) = operation.next(child(settled)) else {
         panic!("the publication settles with its follow-up calls");
     };
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 4);
+    let remove = VfsEffect::RemoveCheckpoint {
+        stage_id: stage().stage_id,
+        generation: stage().generation,
+    };
+    assert!(calls.contains(&vfs_call(remove)));
     assert!(matches!(calls.last(), Some(IoCall::Child(_))));
 }
 

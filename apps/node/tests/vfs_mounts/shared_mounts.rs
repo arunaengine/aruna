@@ -934,6 +934,30 @@ async fn lost_edit_steps(mounts: &Mounts, last: bool, kept: bool) -> TestResult<
     Ok(())
 }
 
+#[tokio::test]
+async fn saved_checkpoint_removed() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = saved_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// A stable NFS write leaves a checkpoint of the open file. The version that the close publishes
+/// replaces it, so its room is free for the next file.
+async fn saved_steps(mounts: &Mounts) -> TestResult<()> {
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    mounts.put("shared.txt", b"first version").await?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let context = mounts.seed.context.clone();
+    let writer = nfs_writer(mounts, context, &mount, Some(b"saved")).await?;
+    let (nfs, caller, object, owner) = writer;
+    assert_eq!(checkpoints(&stage_dir)?.len(), 1, "the write is stable");
+    assert_eq!(nfs.close(&caller, object, &owner).await, Ok(()));
+    assert_eq!(mounts.get("shared.txt").await?, b"saved version");
+    assert!(checkpoints(&stage_dir)?.is_empty(), "its room is not free");
+    Ok(())
+}
+
 /// The NFS backend, its caller and the open `shared.txt` of a writer, which saves `data`.
 async fn nfs_writer(
     mounts: &Mounts,
