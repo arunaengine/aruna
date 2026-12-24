@@ -877,6 +877,77 @@ async fn part_copy_paths() {
     assert_eq!(*error.code(), s3s::S3ErrorCode::NoSuchUpload);
 }
 
+// A source of an encrypted bucket is streamed to the coordinator of an unencrypted one neither
+// whole nor as a part, as a copy on one node refuses it.
+#[tokio::test]
+async fn refuses_encrypted_source() {
+    use s3s::dto::{CopyObjectInput, CopySource, PutBucketEncryptionInput, UploadPartCopyInput};
+    use s3s::dto::{ServerSideEncryption, ServerSideEncryptionByDefault, ServerSideEncryptionRule};
+    let members = members(2, &["h"], 0).await;
+    let (node, user) = (&members.nodes[0], members.user_on(0));
+    let owner = user.user_identity;
+    aruna_runner::testing::seed_bucket(&node.context, "sealed", members.group_id, owner, vec![])
+        .await;
+    let sealed = aruna_core::bucket_read::GetBucketOperation::new("sealed".to_string());
+    let sealed = aruna_runner::driver::drive(sealed, &node.context).await;
+    let sealed = sealed.unwrap();
+    let rule = ServerSideEncryptionRule {
+        apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
+            sse_algorithm: ServerSideEncryption::from_static(ServerSideEncryption::AES256),
+            kms_master_key_id: None,
+        }),
+        ..Default::default()
+    };
+    let input = PutBucketEncryptionInput::builder()
+        .bucket("sealed".to_string())
+        .server_side_encryption_configuration(s3s::dto::ServerSideEncryptionConfiguration {
+            rules: vec![rule],
+        })
+        .build()
+        .unwrap();
+    let enable = request(input, Method::PUT, user.clone(), sealed.clone());
+    node.service.put_bucket_encryption(enable).await.unwrap();
+    let input = PutObjectInput {
+        bucket: "sealed".to_string(),
+        key: "src".to_string(),
+        content_length: Some(6),
+        body: Some(StreamingBlob::from(bytes::Bytes::from_static(b"secret"))),
+        ..Default::default()
+    };
+    let put = request(input, Method::PUT, user.clone(), sealed);
+    node.service.put_object(put).await.unwrap();
+
+    let source = || CopySource::Bucket {
+        bucket: "sealed".into(),
+        key: "src".into(),
+        version_id: None,
+    };
+    let copy = CopyObjectInput::builder()
+        .bucket(BUCKET.to_string())
+        .key("k/whole".to_string())
+        .copy_source(source())
+        .build()
+        .unwrap();
+    let copy = request(copy, Method::PUT, user.clone(), node.bucket().await);
+    let whole = node.service.copy_object(copy).await.map(drop);
+    let part = UploadPartCopyInput::builder()
+        .bucket(BUCKET.to_string())
+        .key("k/parts".to_string())
+        .copy_source(source())
+        .part_number(1)
+        .upload_id(create_upload(&members, 0, "k/parts").await)
+        .build()
+        .unwrap();
+    let part = request(part, Method::PUT, user, node.bucket().await);
+    let part = node.service.upload_part_copy(part).await.map(drop);
+    let refused = [whole, part].map(|answer| answer.err()?.message().map(str::to_string));
+    let text = "Copying from an encrypted bucket into an unencrypted bucket is not allowed.";
+    assert_eq!(
+        refused,
+        [Some(text), Some(text)].map(|text| text.map(str::to_string))
+    );
+}
+
 /// One merged object page through node `on`: keys, prefixes and the next token.
 async fn page(
     members: &Members,

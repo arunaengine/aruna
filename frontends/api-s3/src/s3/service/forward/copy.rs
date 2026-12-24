@@ -209,6 +209,7 @@ impl ArunaS3Service {
     async fn read_copy(
         &self,
         source: CopySource<'_>,
+        dest_bucket: &str,
         token: Option<&aruna_ops_data::transfer::read::TokenRead>,
     ) -> S3Result<GetObjectResult> {
         let input = GetObjectInput {
@@ -223,7 +224,8 @@ impl ArunaS3Service {
         };
         let restrictions = source.auth.path_restrictions.clone();
         let conditions = source.conditions;
-        let read = ReadCopyOperation::new(input, restrictions, conditions, token.cloned());
+        let token = token.cloned();
+        let read = ReadCopyOperation::new(input, dest_bucket, restrictions, conditions, token);
         drive(read, &self.state)
             .await
             .map_err(IntoS3Error::into_s3_error)
@@ -241,7 +243,7 @@ impl ArunaS3Service {
     ) -> S3Result<S3Response<CopyObjectOutput>> {
         let (name, key_of) = (source.name.clone(), source.key.clone());
         let distributed = source.bucket.distribution.is_some();
-        let read = self.read_copy(source, token).await?;
+        let read = self.read_copy(source, &bucket, token).await?;
         let version = read.resolved_version_id.or(read.version_id);
         let mut headers = copy_headers(metadata.as_ref().unwrap_or(&read.metadata), read.info.size);
         headers.extend(conditions);
@@ -305,7 +307,7 @@ impl ArunaS3Service {
         source: CopySource<'_>,
         token: Option<&aruna_ops_data::transfer::read::TokenRead>,
     ) -> S3Result<S3Response<UploadPartCopyOutput>> {
-        let read = self.read_copy(source, token).await?;
+        let read = self.read_copy(source, &bucket, token).await?;
         let version = read.resolved_version_id.or(read.version_id);
         let length = (read.resolved_range.as_ref())
             .map_or(read.info.size, |range| range.range.end - range.range.start);
