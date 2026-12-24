@@ -46,8 +46,8 @@ use super::credential::RunIdentity;
 use super::workspace::{
     bucket_lookup_error, capture_cancelled, destination_of, distinct_selections, expand_selection,
     gate_error, gate_stopped, output_metadata, output_object, output_read_error,
-    output_replication_error, output_stage_bucket, put_object_error, routing_error,
-    write_check_error,
+    output_replication_error, output_stage_bucket, put_object_error, reserved_version,
+    routing_error, write_check_error,
 };
 use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::store::job_calls::reserve_output_commits;
@@ -430,9 +430,7 @@ impl CaptureOutputsOperation {
         let Some((output, (node, bucket, key))) = self.queue.pop_front() else {
             return Ok(Next::Done(std::mem::take(&mut self.captured)));
         };
-        let version_id = (control.output_commits.iter())
-            .find(|commit| commit.node_id == node && commit.bucket == bucket && commit.key == key)
-            .map(|commit| commit.version_id)
+        let version_id = reserved_version(control, node, &bucket, &key)
             .ok_or_else(|| JobError::retryable("output commit reservation lost"))?;
         let put = PutOutputOperation::new(
             self.scope.clone(),
