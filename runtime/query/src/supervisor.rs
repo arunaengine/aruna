@@ -17,7 +17,7 @@ use aruna_core::query::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{info, warn};
 
-use crate::confine::{confine, enforced};
+use crate::confine::{Confinement, confine, enforced};
 use crate::frames::{
     BUILD_ID, Hello, WorkerLimits, WorkerReply, WorkerRequest, read_frame, write_frame,
 };
@@ -202,6 +202,24 @@ impl QueryRunner for QuerySupervisor {
     }
 }
 
+/// A running worker. A caller that goes away drops it, which kills and collects the process
+/// before its confinement is removed; after a finished run it has ended already.
+struct Worker {
+    child: Arc<Mutex<Child>>,
+    confinement: Option<Confinement>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let (child, confinement) = (self.child.clone(), self.confinement.take());
+        // Waiting for the exit here would block the runtime thread the caller was dropped on.
+        let _ = std::thread::Builder::new().spawn(move || {
+            reap(&child, false);
+            drop(confinement);
+        });
+    }
+}
+
 /// A worker's process with only the control pipe and stderr; no variable of the node reaches it.
 fn worker_command(executable: &PathBuf) -> Command {
     let mut command = Command::new(executable);
@@ -231,7 +249,7 @@ async fn run_worker(
     // Rust opens every other descriptor close-on-exec, so the pipes are all the child inherits.
     let mut child = worker_command(executable).spawn().map_err(unavailable)?;
     // The worker is confined before it is sent anything; it holds no credential until then.
-    let _confinement = match confine(&child, request.limits.resident_bytes) {
+    let confinement = match confine(&child, request.limits.resident_bytes) {
         Ok(confinement) => confinement,
         Err(error) => {
             let _ = child.kill();
@@ -248,7 +266,10 @@ async fn run_worker(
             "the worker pipes are missing".to_string(),
         ));
     };
-    let child = Arc::new(Mutex::new(child));
+    let worker = Worker {
+        child: Arc::new(Mutex::new(child)),
+        confinement: Some(confinement),
+    };
     let stderr = std::thread::spawn(move || stderr_tail(errors));
     let exchange = tokio::task::spawn_blocking(move || exchange(input, output, &request));
     let reply = match tokio::time::timeout(deadline, exchange).await {
@@ -256,7 +277,7 @@ async fn run_worker(
         Ok(Err(error)) => Err(QueryError::Unavailable(error.to_string())),
         Err(_) => Err(QueryError::Deadline),
     };
-    let (reaped, grace) = (child.clone(), reply != Err(QueryError::Deadline));
+    let (reaped, grace) = (worker.child.clone(), reply != Err(QueryError::Deadline));
     let reap = tokio::task::spawn_blocking(move || reap(&reaped, grace));
     let _ = reap.await;
     if let Err(QueryError::Unavailable(reason)) = &reply {

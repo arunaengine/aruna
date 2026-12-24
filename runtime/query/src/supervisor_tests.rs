@@ -196,3 +196,36 @@ async fn queries_delay_commits() {
 
     assert_eq!((on_server, on_desktop), (vec![], vec![]));
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn abandoned_worker_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pid");
+    let body = format!("echo $$ > {}; exec /bin/sleep 30", file.display());
+    let supervisor = node_supervisor(&dir, &body, SupervisorConfig::server);
+    let started = async {
+        loop {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            if let Some(pid) = text.strip_suffix('\n') {
+                break PathBuf::from("/proc").join(pid);
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+
+    // The caller goes away while its worker runs.
+    let process = tokio::select! {
+        answer = supervisor.run(WorkClass::Interactive, grant(), task()) => panic!("{answer:?}"),
+        process = started => process,
+    };
+
+    let ended = async {
+        while process.exists() {
+            tokio::task::yield_now().await;
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+    let state = std::fs::read_to_string(process.join("stat"));
+    assert!(ended.is_ok(), "the worker is still there: {state:?}");
+}
