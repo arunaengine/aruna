@@ -47,7 +47,7 @@ use super::tools::{
 use super::versions::{GetVersionOperation, ListVersionsOperation};
 
 const CWL: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n";
-const COMPOSED: &str = "uwe_version: \"1\"\nsteps:\n  first:\n    tool: reverse\n";
+pub(super) const COMPOSED: &str = "uwe_version: \"1\"\nsteps:\n  first:\n    tool: reverse\n";
 
 /// A coordinator that answers from the request alone and counts what it was asked.
 #[derive(Default)]
@@ -370,7 +370,7 @@ impl Fixture {
             .collect()
     }
 
-    async fn tool(
+    pub(super) async fn tool(
         &self,
         auth: &AuthContext,
         group_id: Ulid,

@@ -8,13 +8,14 @@ use std::path::Path;
 
 use aruna_workflow_contract::preflight::{
     ComposedLowering, Diagnostic, DiagnosticPointer, EdgePointer, GraphEdge, GraphNode, NodeKind,
-    Severity, WorkflowGraph,
+    Severity, SourceFile, WorkflowGraph,
 };
 use aruna_workflow_contract::settings::{ArunaStepSettings, SETTINGS_KEY};
 use serde_json::Value;
+use task_model::Digest;
 use tool_definition::{Definition, Fit};
 use uwe::tools::composed::{ComposedWorkflow, from_json};
-use uwe::tools::{LoweringError, ToolLibrary, lower};
+use uwe::tools::{Lowered, LoweringError, ToolLibrary, lower};
 use wir::{Content, Document, Kind, Op, Type, TypeDef};
 
 /// A composed workflow without its `aruna` keys, and what they held.
@@ -191,6 +192,7 @@ pub fn lower_composed(text: &str, catalog: &[Value], folder: &Path) -> ComposedL
     let generated = folder.join("generated");
     match lower(&workflow, &library, (folder, &generated)) {
         Ok(mut lowered) => {
+            lowering.files = wrapper_files(folder, &mut lowered);
             let default_errors = prepare_file_defaults(text, &workflow, &mut lowered.document);
             if !default_errors.is_empty() {
                 lowering.diagnostics.extend(default_errors);
@@ -226,6 +228,31 @@ pub fn lower_composed(text: &str, catalog: &[Value], folder: &Path) -> ComposedL
         }
     }
     lowering
+}
+
+/// The scripts that lowering made around tools, named from the folder of the wir, as are the tools
+/// inside them: a run writes both beside the wir, while `folder` is gone by then.
+fn wrapper_files(folder: &Path, lowered: &mut Lowered) -> Vec<SourceFile> {
+    let inside = format!("{}/", folder.display());
+    let mut files = Vec::with_capacity(lowered.files.len());
+    for (path, script) in &lowered.files {
+        let content = script.replace(&inside, "../").into_bytes();
+        let digest = Digest::sha256(&content);
+        let ending = path.extension().unwrap_or_default().display();
+        let named = format!("generated/{}.{ending}", &digest.hex()[..12]);
+        for source in &mut lowered.document.sources {
+            if Path::new(&source.location) == path {
+                source.location = named.clone();
+                source.digest = Some(digest.to_string());
+            }
+        }
+        files.push(SourceFile {
+            path: named,
+            content,
+            executable: false,
+        });
+    }
+    files
 }
 
 fn stripped_errors(lowering: &ComposedLowering) -> bool {

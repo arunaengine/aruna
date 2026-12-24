@@ -29,7 +29,7 @@ use aruna_workflow_contract::message::{
     RunStartPayload, TaskChange, TaskState,
 };
 use aruna_workflow_contract::preflight::{
-    ComposedLowering, RunLogEntry, RunLogPage, SourceFile, WorkflowLanguage, WorkflowSource,
+    ComposedLowering, RunLogEntry, RunLogPage, WorkflowLanguage, WorkflowSource,
 };
 use aruna_workflow_contract::settings::ArunaStepSettings;
 use aruna_workflow_contract::{ContractError, PreflightKind, PreflightResult};
@@ -49,10 +49,10 @@ use super::tasks::{DirPageOperation, RunTaskOperation, StopTasksOperation};
 use super::{RunChange, change_call, changed, creator_auth};
 use crate::jobs::fence::{FENCE_RECHECK, fence_read, fence_up};
 use crate::jobs::lifecycle::submit_external::IngressNode;
-use crate::workflows::import::{COMPOSED_ENTRY, WIR_ENTRY, catalog_tools};
+use crate::workflows::import::{COMPOSED_ENTRY, WIR_ENTRY, catalog_tools, lowered_source};
 use crate::workflows::versions::{GetVersionOperation, VersionView};
 use crate::workflows::{
-    CatalogError, ScanOperation, preflight_answer, preflight_call, refused, scan_answer, to_text,
+    CatalogError, ScanOperation, preflight_answer, preflight_call, refused, scan_answer,
 };
 
 /// Child submissions one run keeps in flight, below the bound of one demand snapshot.
@@ -208,8 +208,10 @@ impl Operation for PrepareRunOperation {
                 Err(error) => Err(error),
             },
             PrepareStep::Tools(view) => self.lower_composed(view, result),
-            PrepareStep::Lower(view) => match preflight_answer(result)? {
-                Ok(PreflightResult::LowerComposed(lowering)) => self.lowered(*view, lowering),
+            PrepareStep::Lower(view, tool_files) => match preflight_answer(result)? {
+                Ok(PreflightResult::LowerComposed(lowering)) => {
+                    self.lowered(*view, tool_files, lowering)
+                }
                 Ok(_) => Err(crate::workflows::unexpected(
                     "PreflightResult::LowerComposed",
                 )),
@@ -361,7 +363,7 @@ impl PrepareRunOperation {
         let Some(uwe_yaml) = text else {
             return self.fail("the composed workflow has no .uwe.yaml text".into());
         };
-        self.step = PrepareStep::Lower(view);
+        self.step = PrepareStep::Lower(view, tool_files.clone());
         Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
             uwe_yaml,
             catalog_tools,
@@ -369,8 +371,13 @@ impl PrepareRunOperation {
         })?))
     }
 
-    fn lowered(&mut self, view: VersionView, lowering: ComposedLowering) -> PrepareNext {
-        let Some(wir) = lowering.wir_json else {
+    fn lowered(
+        &mut self,
+        view: VersionView,
+        tool_files: WorkflowSource,
+        lowering: ComposedLowering,
+    ) -> PrepareNext {
+        let Some(source) = lowered_source(&lowering, tool_files)? else {
             let problems: Vec<String> = (lowering.diagnostics.iter())
                 .map(|diagnostic| diagnostic.message.clone())
                 .collect();
@@ -392,13 +399,7 @@ impl PrepareRunOperation {
         self.used_tools.sort();
         self.used_tools.dedup();
         let start = Start {
-            source: WorkflowSource {
-                files: vec![SourceFile {
-                    path: WIR_ENTRY.into(),
-                    content: to_text(&wir)?.into_bytes(),
-                    executable: false,
-                }],
-            },
+            source,
             entrypoint: WIR_ENTRY.into(),
             language: Some(WorkflowLanguage::Wir),
             step_settings: lowering.step_settings,
@@ -563,7 +564,7 @@ enum PrepareStep {
     Begin,
     Version,
     Tools(Box<VersionView>),
-    Lower(Box<VersionView>),
+    Lower(Box<VersionView>, WorkflowSource),
     Lineage(Box<Start>),
     Log {
         start: Box<Start>,
