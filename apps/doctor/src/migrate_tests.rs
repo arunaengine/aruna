@@ -12,7 +12,7 @@ use crate::copy::tests::{NodeRows, database_rows, node_rows};
 use crate::repair::node_layout::open_stopped;
 use crate::tests::fixtures::{built_kinds, named_kind, open_database, write_realm_node};
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, JOB_KEYSPACE, NODE_STATE_KEYSPACE, RECENT_INDEX_KEYSPACE,
+    AUTH_KEYSPACE, JOB_KEYSPACE, NODE_STATE_KEYSPACE, RECENT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, MIGRATION_ROW, encode_layout};
 use commonstorage::backup::BackupError;
@@ -85,11 +85,11 @@ impl OldFolder {
         }
     }
 
-    /// The problems of a dry run and of a real one, which leaves nothing behind.
+    /// The problems of a dry run and of a real one, which leaves nothing behind if it has any.
     fn problems(&self) -> Vec<String> {
         let found = self.run(true).unwrap().problems;
         assert_eq!(self.run(false).unwrap().problems, found);
-        assert!(!self.to.exists());
+        assert_eq!(self.to.exists(), found.is_empty());
         assert!(!leftovers(self.from.parent().unwrap()));
         found
     }
@@ -126,7 +126,10 @@ fn knows_old_nodes() {
     for number in 1..=6 {
         let old = OldFolder::new(named_kind(), number);
         let mut odd = old.problems();
-        odd.retain(|problem| !problem.contains("this build cannot"));
+        // The nodes of the second realm were stopped while shards moved.
+        let is_moving = |problem: &String| problem.contains("placement changes are not finished");
+        assert_eq!(odd.iter().any(is_moving), number > 3, "node {number}");
+        odd.retain(|problem| !is_moving(problem));
         assert_eq!(odd, Vec::<String>::new(), "node {number}");
     }
 }
@@ -147,7 +150,10 @@ fn keeps_named_rows() {
         assert!(kept.keys().any(|(name, _)| name == AUTH_KEYSPACE));
         let open = (NODE_STATE_KEYSPACE.to_string(), MIGRATION_ROW.to_vec());
         kept.insert(open, b"[]".to_vec());
-        assert_eq!(node_rows(&old.to), kept);
+        // The node announces its own usage, info and watch interest.
+        let mut written = node_rows(&old.to);
+        written.retain(|(name, _), _| name != SYNC_OUTBOX_KEYSPACE);
+        assert_eq!(written, kept);
         assert!(!leftovers(old.from.parent().unwrap()));
     }
 }
