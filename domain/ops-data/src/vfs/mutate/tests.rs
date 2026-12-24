@@ -6,6 +6,7 @@
 use super::super::handles_tests::{
     asked, child, context, denied, granted, head, id, instance, no_open, scope, user, vfs,
 };
+use super::super::policy::{VfsAccess, VfsRequest, authorize_call};
 use super::super::recovery::ReceiptOutcome;
 use super::super::{VfsError, head_key, state_key, vfs_call};
 use super::*;
@@ -399,6 +400,28 @@ fn copied_file_moves() {
     let turn = operation.next(staged_none());
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
     assert!(!rolls_back(&operation.abort()), "the put owns the bytes");
+}
+
+#[test]
+fn copy_renews_time() {
+    // A key that expires during a long copy is refused, since the second check asks as of now.
+    let mut operation =
+        VfsRenameOperation::new(moving(HandleKind::File)).with_destination_put(sized("q/b"));
+    operation.first().unwrap();
+    let turn = permit_taken(&mut operation);
+    shared(&mut operation, turn);
+    let read = IoResult::Values(rows(HandleKind::File));
+    operation.next(read).unwrap();
+    operation.next(staged_none()).unwrap();
+    let turn = operation.next(vfs(VfsEvent::Done));
+    operation.stamp(90);
+    let turn = store_bytes(turn, |result| operation.next(result));
+    let later = VfsAccessContext {
+        now_ms: 90,
+        ..context()
+    };
+    let request = VfsRequest::new(VfsAccess::Delete, "bucket", Some("p/a"));
+    assert_eq!(turn, Ok(Next::Call(authorize_call(&later, request))));
 }
 
 #[test]

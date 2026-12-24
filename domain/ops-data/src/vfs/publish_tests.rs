@@ -243,6 +243,24 @@ fn assert_cleans(calls: &[IoCall]) {
 }
 
 #[test]
+fn copy_renews_time() {
+    // A key that expires during a long copy is refused, since the second check asks as of now.
+    let mut operation = guarded(publish_input(), sized("p/a"));
+    let turn = operation.next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }));
+    let turn = answer_rows(&mut operation, turn);
+    let turn = attempted(&mut operation, turn);
+    operation.stamp(90);
+    let turn = store_bytes(turn, |result| operation.next(result));
+    let later = VfsAccessContext {
+        now_ms: 90,
+        ..context()
+    };
+    let mut request = VfsRequest::new(VfsAccess::Put, "bucket", Some("p/a"));
+    request.length = Some(publish_input().logical_size);
+    assert_eq!(turn, Ok(Next::Call(authorize_call(&later, request))));
+}
+
+#[test]
 fn refused_bytes_removed() {
     // A file that lost its name while its bytes were written refuses the version.
     let mut operation = bytes_written();

@@ -347,7 +347,10 @@ impl VfsPublishOperation {
         let call = put.write_ahead(result, (self.now_ms, &mut self.ids));
         match call.map_err(unwritten)? {
             Some(call) => self.call(PublishStep::Write, call),
-            None => self.first(),
+            None => {
+                self.input.context.now_ms = self.now_ms;
+                self.first()
+            }
         }
     }
 

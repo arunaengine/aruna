@@ -658,6 +658,7 @@ impl VfsRenameOperation {
             Some(call) => self.call(RenameStep::Copy, call),
             None => {
                 self.committed = false;
+                self.input.context.now_ms = self.now_ms;
                 self.first()
             }
         }
