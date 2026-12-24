@@ -90,7 +90,8 @@ pub(crate) struct MockState {
     /// A list cursor whose page fails with a temporary backend error.
     pub failing_page: Option<String>,
     pub adopted: Vec<u64>,
-    /// A path whose lookup and close wait for `gate` after notifying `reached`.
+    /// A path whose lookup and close, or an access key whose admission, wait for `gate` after
+    /// notifying `reached`.
     pub gated: Option<String>,
 }
 
@@ -227,6 +228,7 @@ impl SmbBackend for MockBackend {
     }
 
     async fn admit(&self, credential: &Credential) -> Result<(), BackendError> {
+        self.pause(&credential.access_key).await;
         if self.state.lock().revoked.contains(&credential.access_key) {
             return Err(BackendError::Revoked);
         }

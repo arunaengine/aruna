@@ -833,6 +833,47 @@ async fn close_failure_retains() {
     let _ = second;
 }
 
+// A server that stops while a CLOSE waits for its admission still closes the file.
+#[tokio::test]
+async fn stopped_close_ends() {
+    stop_during(crate::testing::ACCESS_KEY, Command::Close).await;
+}
+
+// A server that stops between two opens of a tree disconnect still closes both.
+#[tokio::test]
+async fn stopped_disconnect_ends() {
+    stop_during("a.txt", Command::TreeDisconnect).await;
+}
+
+/// Opens a file twice, stops the server once `command` waits at `gated` and checks that every
+/// open the command took out of its table is closed.
+async fn stop_during(gated: &str, command: Command) {
+    let (mut client, harness, backend) = logged_in().await;
+    backend.put("a.txt", ObjectKind::File, b"abc");
+    let file = open(&mut client, "a.txt", FILE_READ_DATA).await;
+    open(&mut client, "a.txt", FILE_READ_DATA).await;
+    let (body, left) = match command {
+        Command::Close => (close_body(file, 0), 1),
+        _ => (vec![4, 0, 0, 0], 0),
+    };
+    backend.state.lock().gated = Some(gated.to_owned());
+    let header = client.header(command, 1);
+    let request = TestClient::message(&header, &body);
+    client.send_sealed(&request).await;
+    backend.reached.notified().await;
+    harness.abort.cancel();
+    harness.task.await.expect("the connection ends");
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    let closed = async {
+        while backend.state.lock().handles.len() > left {
+            tokio::task::yield_now().await;
+        }
+    };
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(60), closed).await;
+    assert!(closed.is_ok(), "{command:?} left an open behind");
+}
+
 /// Offsets and lengths around zero, i64::MAX and u64::MAX.
 fn edge_u64() -> impl Strategy<Value = u64> {
     let signed = i64::MAX as u64;

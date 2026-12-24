@@ -460,7 +460,7 @@ impl<B: SmbBackend> Connection<B> {
         }
     }
 
-    async fn revoked(&self, revocation: Option<Revocation>) {
+    async fn revoked(self: &Arc<Self>, revocation: Option<Revocation>) {
         match revocation {
             Some(revocation) => {
                 let opens = self.state.lock().expire_key(&revocation.access_key);
