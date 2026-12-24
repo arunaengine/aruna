@@ -137,6 +137,32 @@ async fn head_through_holder() {
     assert_eq!(output.version_id.as_deref(), Some(version.as_str()));
 }
 
+// The AWS command line asks for the tags of a file before it copies it in parts: a version a
+// HEAD describes has none, here and through the member that holds it.
+#[tokio::test]
+async fn empty_tag_set() {
+    let members = members(3, &["h", "p"], 0).await;
+    let version = put(&members, 1, "q/far", b"held").await;
+    for on in [2, 0] {
+        let node = &members.nodes[on];
+        let tags = async |key: &str| {
+            let input = s3s::dto::GetObjectTaggingInput {
+                bucket: BUCKET.to_string(),
+                key: key.to_string(),
+                ..Default::default()
+            };
+            let get = request(input, Method::GET, members.user_on(on), node.bucket().await);
+            let answer = node.service.get_object_tagging(at(get, key, "tagging"));
+            answer.await.map(|response| response.output)
+        };
+        let output = tags("q/far").await.unwrap();
+        assert!(output.tag_set.is_empty());
+        assert_eq!(output.version_id.as_deref(), Some(version.as_str()));
+        let missing = tags("q/none").await.unwrap_err();
+        assert_eq!(missing.status_code(), Some(http::StatusCode::NOT_FOUND));
+    }
+}
+
 // A delete of a key another member coordinates sets its marker there, and a bulk delete
 // keeps local keys and exact versions here while each foreign key goes to its coordinator.
 #[tokio::test]
