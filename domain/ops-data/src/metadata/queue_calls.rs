@@ -20,9 +20,10 @@ use super::{
     GroupJobsOperation, JobGroupOperation, JobMode, JobSetOperation, MATERIALIZATION_PAGE_SIZE,
     MaterializationBatchOperation, MaterializationGroupOutcome, MaterializationTurn, Member,
     MetadataDrainResult, MetadataMaterializationError, NextTimerOperation, Opened,
-    ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, SetOutcome, SetPart, ask_store,
+    ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, SetOutcome, SetPart, ask_store, event_policy,
     finished_document_id, graph_call, lifecycle_read, record_read, sidecar_read, status_read,
 };
+use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::raw_events::RawRevisionState;
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, GroupForm};
@@ -1226,6 +1227,51 @@ fn staged_job_asks() {
         read,
     ];
     assert_eq!(kinds(&job), merge);
+}
+
+// A read may hold the graph as it is between the two calls of a merge that runs on its own. It must
+// not find the old content under the further readers of the new one.
+#[test]
+fn readers_follow_content() {
+    for public in [true, false] {
+        let mut event = event();
+        event.payload = MetadataEventPayload::Checkpoint { snapshot: None };
+        event.record.public = public;
+        let graph_iri = event.record.graph_iri.clone();
+        let mut run = job_run(None);
+        let mut row = event.record.clone();
+        row.public = !public;
+        (run.row, run.event) = (Some(row), Some(event.clone()));
+        let answered = |event| IoResult::Event(Box::new(Event::Metadata(event)));
+        let readers = (
+            MetadataEffect::SetGraphPolicy {
+                graph_iri: graph_iri.clone(),
+                policy: event_policy(&event),
+            },
+            answered(MetadataEvent::GraphPolicySet {
+                graph_iri: graph_iri.clone(),
+            }),
+        );
+        let content = (
+            graph_materialization_effect(&event),
+            answered(MetadataEvent::SnapshotInstalled {
+                graph_iri: graph_iri.clone(),
+                applied: true,
+            }),
+        );
+        let changes = if public {
+            [content, readers]
+        } else {
+            [readers, content]
+        };
+        let mut turn = run.apply();
+        for (change, answer) in changes {
+            same_call(turn, Ok(Next::Call(metadata_call(change))));
+            turn = run.next(answer);
+        }
+        let export = MetadataEffect::ExportRoCrate { graph_iri };
+        same_call(turn, Ok(Next::Call(metadata_call(export))));
+    }
 }
 
 // A merge whose readers were refused must not leave its quads in the commit that fails the job.

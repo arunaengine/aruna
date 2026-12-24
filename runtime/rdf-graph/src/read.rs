@@ -32,9 +32,12 @@ const ENRICH_TASKS: usize = 8;
 pub enum ReadScope {
     /// Exactly these graphs; a query fails when one of them is missing.
     Graphs(Vec<String>),
-    /// Every graph the check accepts, asked per graph while craqle evaluates.
-    Visible(Arc<dyn Fn(&str) -> bool + Send + Sync>),
+    /// Every graph the check accepts, asked per graph while craqle evaluates, with the policy
+    /// that the graph has where the read finds it.
+    Visible(Arc<VisibleCheck>),
 }
+
+type VisibleCheck = dyn Fn(&str, &GraphPolicy) -> bool + Send + Sync;
 
 /// Properties of one described subject, as predicate IRI and object term.
 pub type Properties = Vec<(String, Term)>;
@@ -48,22 +51,22 @@ impl ReadScope {
     }
 }
 
-// Craqle's stored policy is ignored on purpose: the caller's scope is authoritative.
+// Craqle's stored policy decides nothing: the caller's scope is authoritative.
 enum ScopeAuthorizer {
     Graphs(HashSet<String>),
-    Visible(Arc<dyn Fn(&str) -> bool + Send + Sync>),
+    Visible(Arc<VisibleCheck>),
 }
 
 impl CraqleAuthorizer for ScopeAuthorizer {
     fn authorize(
         &self,
         graph: &GraphId,
-        _policy: &GraphPolicy,
+        policy: &GraphPolicy,
         action: CraqleAction,
     ) -> Result<(), CraqleAuthError> {
         let visible = match self {
             Self::Graphs(graphs) => graphs.contains(graph.as_str()),
-            Self::Visible(visible) => visible(graph.as_str()),
+            Self::Visible(visible) => visible(graph.as_str(), policy),
         };
         if matches!(action, CraqleAction::Read) && visible {
             return Ok(());
