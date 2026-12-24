@@ -192,20 +192,40 @@ pub enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Read a migrated node completely, before its first start, and write what it holds into a file
-    /// for `compare`. Refuses anything it does not know.
+    /// Read a stopped node of release 3.0.0-alpha.159 completely, before or after `migrate`, and
+    /// write what it holds into a file for `compare`. Refuses anything it does not know.
     Check {
-        /// Folder of the stopped node (`DATABASE_DIR`).
+        /// Folder of the stopped node (`DATABASE_DIR`, formerly `STORAGE_PATH`).
         #[arg(long)]
         database_path: PathBuf,
+        /// Metadata folder (`CRAQLE_STORAGE_PATH`) before `migrate`; defaults to
+        /// `<database_path>/craqle`.
+        #[arg(long)]
+        craqle_path: Option<PathBuf>,
+        /// Document sync database (`DOCUMENT_SYNC_STORAGE_PATH`) before `migrate`; defaults to
+        /// `<database_path>/document-sync`.
+        #[arg(long)]
+        sync_path: Option<PathBuf>,
         /// New file for the result; without it the result is printed.
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Folder with the files of the default storage, if they are not at the path their rows
+        /// name, as for a copy or a restored backup.
+        #[arg(long)]
+        files_at: Option<PathBuf>,
+        /// Compare the hash of each stored file too. It reads all data, which takes about two hours
+        /// per terabyte at 150 MB/s.
+        #[arg(long)]
+        hash_files: bool,
     },
-    /// Compare the files that `check` wrote on the nodes of one realm.
+    /// Compare the files that `check` wrote: of the nodes of one realm, or of one node before and
+    /// after `migrate`. Ends with 0 only if nothing is missing and nothing differs.
     Compare {
         #[arg(required = true)]
         files: Vec<PathBuf>,
+        /// New file for the shards whose holders differ, which `migrate` reads on each node.
+        #[arg(long)]
+        shards: Option<PathBuf>,
     },
     Iroh {
         #[command(subcommand)]

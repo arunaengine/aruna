@@ -22,7 +22,7 @@ use crate::info::print_info;
 use crate::iroh_check::print_iroh_check;
 use crate::merge::{MergeRequest, merge_databases};
 use crate::migrate::check::{CheckRequest, check_node};
-use crate::migrate::compare::compare_nodes;
+use crate::migrate::compare::{CompareRequest, compare_nodes};
 use crate::migrate::{MigrateRequest, migrate_node};
 use crate::portal::update_portal;
 use crate::raw_export::{RawExport, export_raw};
@@ -242,15 +242,25 @@ async fn run_command() -> Result<(), CliError> {
         }
         Commands::Check {
             database_path,
+            craqle_path,
+            sync_path,
             output,
+            files_at,
+            hash_files,
         } => {
             check_node(CheckRequest {
                 database_path,
+                craqle_path,
+                sync_path,
                 output,
+                files_at,
+                hash_files,
             })
             .await?
         }
-        Commands::Compare { files } => compare_nodes(files).await?,
+        Commands::Compare { files, shards } => {
+            compare_nodes(CompareRequest { files, shards }).await?
+        }
         Commands::Iroh { command } => match command {
             IrohCommands::Check {
                 info_url,
