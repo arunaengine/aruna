@@ -164,3 +164,32 @@ async fn early_holder_waits() {
     service.shutdown().await;
     assert!(present, "the document of the new holder is missing");
 }
+
+/// Only the documents of a mere member wait. A peer that it adds counts at once, since what the
+/// holders publish afterwards builds on it.
+#[tokio::test]
+async fn member_change_passes() {
+    let nodes = [91, 92].map(node);
+    let (_early_dirs, _, early) = placed_node(91, &nodes[1..]).await;
+    let (_dirs, storage, service) = placed_node(92, &nodes[..1]).await;
+    let topic_id = aruna_core::document::shard_topic_id(service.realm_id, &PLACEMENT);
+    service
+        .ensure_sync_topics(&[topic_id], vec![nodes[0]])
+        .expect("topic genesis");
+    hand_over(&service, &early, topic_id);
+    install_set(&service, topic_id, (&nodes, &nodes[1..])).await;
+    early
+        .allow_topic_peers(&[topic_id], vec![node(93)])
+        .expect("a peer is added");
+    hand_over(&early, &service, topic_id);
+    let clock = service.node().storage().actor_clock(&topic_id);
+    let actor = ::irokle::actor_id_for(topic_id, early.node().peer_id());
+    assert_eq!(clock.expect("the clock reads").get(&actor), 1);
+
+    let pass = service.reconcile_document_topics([topic_id]).await;
+    pass.expect("the pass runs");
+    let caught_up = cursor_advanced(&service, &storage, topic_id).await;
+    early.shutdown().await;
+    service.shutdown().await;
+    assert!(caught_up, "a change of members holds the cursor back");
+}
