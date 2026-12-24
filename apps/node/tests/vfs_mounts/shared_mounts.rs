@@ -387,7 +387,7 @@ async fn cold_start_recovery() -> TestResult<()> {
 }
 
 /// The checkpoint files `chk-<stage>-<generation>.bin` in `stage_dir` and their stage ids.
-fn checkpoints(stage_dir: &Path) -> TestResult<Vec<(PathBuf, Ulid)>> {
+pub(super) fn checkpoints(stage_dir: &Path) -> TestResult<Vec<(PathBuf, Ulid)>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(stage_dir)? {
         let path = entry?.path();

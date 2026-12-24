@@ -13,6 +13,7 @@ use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
 use super::nfs_client::{self, CREATOR, NfsClient, UNSTABLE};
+use super::shared_mounts::checkpoints;
 use super::{HostKey, Mounts, drop_publishing, loopback_tls, server_tls, start_nfs};
 use crate::shared::{TestResult, WAIT_CAP, wait_until};
 
@@ -73,6 +74,9 @@ async fn lifecycle_steps(mounts: &Mounts) -> TestResult<()> {
     client.close(&file, &stateid).await?;
     assert_eq!(mounts.get("live.txt").await?, draft);
     assert!(mounts.missing("draft.txt").await, "the draft name is gone");
+    let stage_dir = mounts.seed.vfs_stage.as_ref().ok_or("no stage folder")?;
+    let left = checkpoints(stage_dir)?;
+    assert!(left.is_empty(), "the saves leave their room free: {left:?}");
     assert_eq!(client.read_file(&root, "live.txt").await?, draft);
 
     client.remove(&dest, "hello.txt").await?;

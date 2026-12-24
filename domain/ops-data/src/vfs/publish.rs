@@ -117,6 +117,8 @@ pub struct VfsPublishOperation {
     input: PublishInput,
     put: Option<PutObjectConfig>,
     step: PublishStep,
+    /// The checkpoint the open file rests on, which the version replaces.
+    checkpoint: Option<(Ulid, u64)>,
     grant: Option<VfsGrant>,
     held: Held,
     guards: Vec<(&'static str, aruna_core::types::Key, Option<Value>)>,
@@ -221,7 +223,9 @@ impl VfsPublishOperation {
     /// `put` is the prepared write: its routing, quota ceiling and the stage image as its body
     /// stream, which the frontend reads in bounded chunks outside the namespace permit.
     pub fn new(input: PublishInput, put: PutObjectConfig) -> Self {
+        let stage = input.stage.as_ref();
         Self {
+            checkpoint: stage.map(|stage| (stage.stage_id, stage.generation)),
             input,
             put: Some(put),
             step: PublishStep::Authorize,
@@ -364,6 +368,8 @@ impl VfsPublishOperation {
         if edited || written {
             return Err(VfsError::Conflict);
         }
+        let named = summary.stage_id.map(|id| (id, summary.generation));
+        self.checkpoint = named.or(self.checkpoint);
         // A save whose caller went away may have published these same edits while this one waited.
         if self.input.expected_edit.is_some()
             && !summary.dirty
@@ -540,12 +546,11 @@ impl VfsPublishOperation {
         };
         self.step = PublishStep::Finalized;
         let mut calls = self.held.release();
-        // The version replaces the checkpoint; one that a later edit still rests on refuses to go.
-        if let Some(stage) = &self.input.stage {
-            calls.push(vfs_call(VfsEffect::RemoveCheckpoint {
-                stage_id: stage.stage_id,
-                generation: stage.generation,
-            }));
+        // The version replaces the checkpoint, also one whose row went when a rename published it.
+        if let Some(checkpoint) = self.checkpoint {
+            let scope = self.scope()?;
+            let clear = ClearCheckpointOperation::new(scope, self.input.handle_id, checkpoint);
+            calls.push(IoCall::child(clear));
         }
         calls.push(self.completion(version_id)?);
         Ok(Next::Then { output, calls })
@@ -590,6 +595,64 @@ pub(crate) fn refusal(error: &PutObjectError) -> Option<VfsError> {
             text if text.to_ascii_lowercase().contains("quarantin") => Some(VfsError::Quarantined),
             text => Some(VfsError::Storage(text)),
         },
+    }
+}
+
+/// Removes the file of a published checkpoint unless a live or retained row still names it. One
+/// that a later edit rests on stays too, as the runtime refuses to remove it.
+#[derive(Debug, PartialEq)]
+struct ClearCheckpointOperation {
+    scope: BucketScope,
+    handle_id: Option<u64>,
+    checkpoint: (Ulid, u64),
+    read: bool,
+}
+
+impl ClearCheckpointOperation {
+    fn new(scope: BucketScope, handle_id: Option<u64>, checkpoint: (Ulid, u64)) -> Self {
+        Self {
+            scope,
+            handle_id,
+            checkpoint,
+            read: false,
+        }
+    }
+}
+
+impl Operation for ClearCheckpointOperation {
+    type Output = ();
+    type Error = VfsError;
+
+    fn first(&mut self) -> Result<Next<()>, VfsError> {
+        let retained = VfsKey::RetainedStage(self.scope.clone(), self.checkpoint.0);
+        let live = (self.handle_id).map(|id| VfsKey::LiveStage(self.scope.clone(), id));
+        let keys: Vec<_> = live.into_iter().chain([retained]).collect();
+        Ok(Next::Call(state_read(&keys)?))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, VfsError> {
+        let (stage_id, generation) = self.checkpoint;
+        if std::mem::replace(&mut self.read, true) {
+            return match vfs_event(result) {
+                Ok(_) | Err(VfsError::Conflict) => Ok(Next::Done(())),
+                Err(error) => Err(error),
+            };
+        }
+        for row in result.values()? {
+            let row = record_of::<NfsStageRecord>(row.as_ref())?;
+            if row.is_some_and(|row| (row.stage_id, row.generation) == self.checkpoint) {
+                return Ok(Next::Done(()));
+            }
+        }
+        let remove = VfsEffect::RemoveCheckpoint {
+            stage_id,
+            generation,
+        };
+        Ok(Next::Call(vfs_call(remove)))
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::None
     }
 }
 
