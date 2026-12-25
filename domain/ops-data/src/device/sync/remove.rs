@@ -1,5 +1,5 @@
-//! Moves one synced file into its folder's trash. Its sync rows go first, so that a stop in between
-//! never reads as a file its owner deleted everywhere.
+//! Moves one synced file into its folder's trash. Its synced bytes are forgotten first, so that a
+//! stop in between never reads as a file its owner deleted everywhere.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -10,14 +10,14 @@ use aruna_core::events::{Event, LocalFileEvent, LocalFileRefusal};
 use aruna_core::keyspaces::{SYNC_BASE_KEYSPACE, SYNC_UPLOAD_KEYSPACE};
 use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::structs::synced_folder::{
-    ActionOutcome, SyncActionRecord, SyncedFolder, WriteGuard,
+    ActionOutcome, SyncActionRecord, SyncBase, SyncedFolder, WriteGuard,
 };
 use aruna_core::types::{Key, Value};
 
 use super::actions::ActionError;
 use super::folder_scope;
 use super::materialize::CommitMaterialize;
-use super::repository::{action_entry, base_key};
+use super::repository::{action_entry, base_entry, base_key};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum RemoveStep {
@@ -27,16 +27,16 @@ enum RemoveStep {
     Commit,
 }
 
-/// Drops the base row and the waiting upload of one file, moves it into the folder's trash outside
-/// any transaction, and writes the audit row. The file is never unlinked. After a stop in between
-/// the next pass takes a file that is still there as synced, and a moved one as never synced.
+/// Forgets the synced bytes and the waiting upload of one file, moves it into the folder's trash,
+/// and drops its base row with the audit row. The file is never unlinked. After a stop in between
+/// the entry still waits for its owner if it did before, and a moved file counts as never synced.
 #[derive(Debug, PartialEq)]
 pub struct RemoveEntryOperation {
     folder: SyncedFolder,
     relative: String,
     guard: WriteGuard,
     record: SyncActionRecord,
-    /// The dropped rows, which a refused move puts back.
+    /// The rows as they were, which a move that did not happen puts back.
     taken: Vec<(&'static str, Key, Value)>,
     step: RemoveStep,
 }
@@ -68,7 +68,8 @@ impl RemoveEntryOperation {
         ]
     }
 
-    /// Drops the rows that were read, with an audit row that holds until the move is recorded.
+    /// Forgets the synced bytes in the rows that were read, with an audit row that holds until the
+    /// move is recorded.
     fn take(&mut self, values: Vec<Option<Value>>) -> Result<CommitMaterialize, ActionError> {
         let rows = self.keys().into_iter().zip(values);
         self.taken = rows
@@ -80,19 +81,27 @@ impl RemoveEntryOperation {
             },
             ..self.record.clone()
         };
-        let row = action_entry(&started).map_err(|_| ActionError::Unavailable)?;
-        Ok(CommitMaterialize {
-            writes: vec![row],
-            deletes: self.keys(),
-        })
+        let mut writes = vec![action_entry(&started).map_err(|_| ActionError::Unavailable)?];
+        let mut deletes = self.keys();
+        let base = (self.taken.iter()).find(|(space, ..)| *space == SYNC_BASE_KEYSPACE);
+        if let Some(base) = base.and_then(|(.., row)| SyncBase::from_bytes(row).ok()) {
+            let forgotten = SyncBase {
+                synced: None,
+                ..base
+            };
+            let row = base_entry(self.folder.folder_id, &self.relative, &forgotten);
+            writes.push(row.map_err(|_| ActionError::Unavailable)?);
+            deletes.retain(|(space, _)| *space != SYNC_BASE_KEYSPACE);
+        }
+        Ok(CommitMaterialize { writes, deletes })
     }
 
-    /// Records what the move did. A refused move puts the rows of the entry back as they were.
+    /// Records what the move did. Without a move the rows of the entry come back as they were.
     fn moved(&mut self, event: Event) -> Result<CommitMaterialize, ActionError> {
         let Event::LocalFile(event) = event else {
             return Err(ActionError::Unavailable);
         };
-        let refused = matches!(event, LocalFileEvent::Refused { .. });
+        let moved = matches!(event, LocalFileEvent::Moved { .. });
         self.record = match event {
             // The trash path is the evidence the bytes still exist.
             LocalFileEvent::Moved { to } => SyncActionRecord {
@@ -109,19 +118,22 @@ impl RemoveEntryOperation {
                 },
                 ..self.record.clone()
             },
+            LocalFileEvent::Error { message } => SyncActionRecord {
+                outcome: ActionOutcome::Failed { reason: message },
+                ..self.record.clone()
+            },
             other => {
                 let label = Event::LocalFile(other).label().to_string();
                 return Err(ActionError::Storage(StorageError::WriteError(label)));
             }
         };
         let mut writes = vec![action_entry(&self.record).map_err(|_| ActionError::Unavailable)?];
-        if refused {
-            writes.append(&mut self.taken);
+        let mut deletes = Vec::new();
+        match moved {
+            true => deletes = self.keys(),
+            false => writes.append(&mut self.taken),
         }
-        Ok(CommitMaterialize {
-            writes,
-            deletes: Vec::new(),
-        })
+        Ok(CommitMaterialize { writes, deletes })
     }
 }
 
@@ -180,7 +192,9 @@ mod tests {
     use crate::device::sync::reconcile::pure_tests::folder;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::identity::realm::RealmId;
-    use aruna_core::structs::synced_folder::{ActionKind, ActionScope};
+    use aruna_core::structs::synced_folder::{
+        ActionKind, ActionScope, EntryState, PendingMark, SyncedBytes,
+    };
     use aruna_core::user::id::UserId;
     use ulid::Ulid;
 
@@ -219,9 +233,34 @@ mod tests {
         IoResult::Child(ChildOutcome::new(Ok::<(), IoError>(())))
     }
 
+    /// An entry that waits for its owner because the realm deleted the file.
+    fn base() -> SyncBase {
+        let version = Ulid::from_bytes([4u8; 16]);
+        SyncBase {
+            synced: Some(SyncedBytes {
+                fingerprint: "4-1".to_string(),
+                blake3: [7; 32],
+                size: 4,
+                remote_version_id: version,
+            }),
+            local_version_id: None,
+            synced_at_ms: 1,
+            entry: EntryState::RemoteDeleted {
+                remote_version: version,
+            },
+            pending_at: Some(PendingMark {
+                fingerprint: Some("4-1".to_string()),
+                remote_version: Some(Ulid::from_bytes([5u8; 16])),
+            }),
+            local: None,
+            remote: None,
+        }
+    }
+
     /// The rows of the entry as a read answers them, only the base.
     fn rows() -> IoResult {
-        IoResult::Values(vec![Some(Value::from(vec![1])), None])
+        let base = Value::from(base().to_bytes().unwrap());
+        IoResult::Values(vec![Some(base), None])
     }
 
     fn commit(result: Result<CommitMaterialize, ActionError>) -> Vec<IoCall> {
@@ -237,10 +276,11 @@ mod tests {
         calls
     }
 
-    // The rows are gone for good before the file moves, so a stop at any point leaves no base that
-    // reads as a file its owner deleted; the move is recorded last.
+    // The synced bytes are gone for good before the file moves, so a stop at any point leaves no
+    // base that reads as a file its owner deleted. The entry itself still waits for its owner, and
+    // goes only with the record of the move.
     #[test]
-    fn rows_go_first() {
+    fn synced_goes_first() {
         let mut remove = remove();
         assert_eq!(remove.transaction(), TransactionMode::None);
         let scope = super::super::folder_scope(folder().folder_id);
@@ -254,8 +294,13 @@ mod tests {
             ..record()
         };
         let taken = commit(super::tests::remove().take(rows().values().unwrap()));
-        let audit = IoCall::Write(vec![action_entry(&started).unwrap()]);
-        assert_eq!(taken, [audit, IoCall::Delete(keys)]);
+        let forgotten = SyncBase {
+            synced: None,
+            ..base()
+        };
+        let waiting = base_entry(folder().folder_id, "a.txt", &forgotten).unwrap();
+        let writes = IoCall::Write(vec![action_entry(&started).unwrap(), waiting]);
+        assert_eq!(taken, [writes, IoCall::Delete(vec![keys[1].clone()])]);
         assert!(matches!(
             remove.next(rows()),
             Ok(Next::Call(IoCall::Child(_)))
@@ -268,27 +313,44 @@ mod tests {
             trashed_to: Some(".trash/a.txt".to_string()),
             ..record()
         };
-        let moved = LocalFileEvent::Moved {
+        let moved = || LocalFileEvent::Moved {
             to: ".trash/a.txt".to_string(),
         };
-        remove.next(answer(moved)).unwrap();
-        assert_eq!(remove.next(committed()), Ok(Next::Done(applied)));
+        remove.next(answer(moved())).unwrap();
+        assert_eq!(remove.next(committed()), Ok(Next::Done(applied.clone())));
+        let recorded = commit(remove.moved(Event::LocalFile(moved())));
+        let audit = IoCall::Write(vec![action_entry(&applied).unwrap()]);
+        assert_eq!(recorded, [audit, IoCall::Delete(keys)]);
     }
 
-    // A refused move puts the rows back and records why.
+    // A move that did not happen, refused or failed, puts the rows back and records why.
     #[test]
-    fn refused_keeps_rows() {
-        let mut remove = remove();
-        remove.first().unwrap();
-        remove.take(rows().values().unwrap()).unwrap();
-        let base = remove.taken.clone();
-        assert_eq!(base.len(), 1);
-        let written = commit(remove.moved(Event::LocalFile(LocalFileEvent::Refused {
-            reason: LocalFileRefusal::Drifted,
-        })));
-        assert_eq!(remove.record.outcome, ActionOutcome::Stale);
-        let mut rows = vec![action_entry(&remove.record).unwrap()];
-        rows.extend(base);
-        assert_eq!(written, [IoCall::Write(rows)]);
+    fn unmoved_keeps_rows() {
+        let failed = ActionOutcome::Failed {
+            reason: "no space".to_string(),
+        };
+        for (event, outcome) in [
+            (
+                LocalFileEvent::Refused {
+                    reason: LocalFileRefusal::Drifted,
+                },
+                ActionOutcome::Stale,
+            ),
+            (
+                LocalFileEvent::Error {
+                    message: "no space".to_string(),
+                },
+                failed,
+            ),
+        ] {
+            let mut remove = remove();
+            remove.first().unwrap();
+            remove.take(rows().values().unwrap()).unwrap();
+            let written = commit(remove.moved(Event::LocalFile(event)));
+            assert_eq!(remove.record.outcome, outcome);
+            let audit = action_entry(&remove.record).unwrap();
+            let kept = base_entry(folder().folder_id, "a.txt", &base()).unwrap();
+            assert_eq!(written, [IoCall::Write(vec![audit, kept])]);
+        }
     }
 }
