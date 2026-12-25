@@ -206,6 +206,8 @@ async fn run_node_owned(
     signals: &mut SignalTasks,
 ) -> Result<ProcessOutcome, Box<dyn std::error::Error>> {
     let stop_token = signals.stop();
+    // A second signal ends the process at once, also while the node still starts.
+    signals.arm_escalation();
 
     // One acquired owner stays whole through realm preparation, listener
     // binding, and background startup. Every failure and accepted cancellation

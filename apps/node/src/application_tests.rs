@@ -214,6 +214,24 @@ async fn escalation_completes() {
     assert!(signals.escalation_action.is_none());
 }
 
+// A second signal ends the node at once also while it still starts, before any drain began.
+#[tokio::test]
+async fn startup_arms_escalation() {
+    let (signal, fire) = ControlledSignal::new(Arc::new(AtomicBool::new(false)));
+    let mut escalation = ControlledEscalation::new();
+    let action = escalation.action();
+    let mut signals = SignalTasks::with_signals(signal, action);
+    fire.send(())
+        .expect("the bridge is waiting for the first signal");
+    signals.stop().cancelled().await;
+
+    let outcome = run_node_owned(&mut signals).await;
+
+    assert!(matches!(outcome, Ok(ProcessOutcome::StartupCancelled)));
+    assert!(signals.escalation.is_some());
+    signals.finish().await;
+}
+
 fn startup_settings(path: &str) -> aruna_config::settings::Settings {
     let map: std::collections::BTreeMap<String, String> = [
         ("DATABASE_DIR".to_string(), path.to_string()),
