@@ -502,7 +502,7 @@ impl WitnessRoundOperation {
         facts.explain = Some(explain);
         match deferral {
             // An accepted launch is no temporary answer; its target stays declined.
-            _ if expired && received => self.decline(target),
+            _ if received => self.decline(target),
             None if expired => {
                 let kind = answer.unwrap_or(DeferKind::Silent);
                 let entry = DeferredTarget {

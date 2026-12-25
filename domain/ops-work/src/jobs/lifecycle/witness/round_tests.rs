@@ -667,3 +667,18 @@ fn fresh_family_scheduled() {
     assert!(matches!(next, Ok(Next::Call(IoCall::Effect(_)))));
     assert_eq!(fresh.step, RoundStep::BudgetSigned);
 }
+
+// A receipted launch that failed inside the window declines its target instead of reoffering.
+#[test]
+fn failed_launch_declines() {
+    let fixture = Family::new([35u8; 32]);
+    let (mut operation, launch) = launched(&fixture, 1_000);
+    let receipt = JobFamilyRecord::Receipt(Box::new(fixture.receipt(&launch, 1)));
+    let facts = operation.facts().unwrap();
+    facts.records.push(fixture.sign(&fixture.target, receipt));
+    let base_ms = facts.base_ms;
+    facts.window_ms = base_ms + 300_000;
+    operation.now_ms = 1_000 + base_ms;
+    assert!(is_child(&operation.explained(None)));
+    assert_eq!(operation.step, RoundStep::AmendRead);
+}
