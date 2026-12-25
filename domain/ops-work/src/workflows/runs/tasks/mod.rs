@@ -406,6 +406,7 @@ impl RunTaskOperation {
             self.use_job_name(&marked);
             self.key_origin = None;
             self.prior_times = None;
+            self.placed = None;
             (self.taken, self.started) = (false, false);
             let task = self.record(RunState::Queued);
             self.step = TaskStep::Queued;
