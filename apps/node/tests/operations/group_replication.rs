@@ -16,7 +16,7 @@ use aruna_runner::driver::drive;
 use ulid::Ulid;
 
 use crate::convergence::wait_for_convergence;
-use crate::topology::{TestNode, install_replica_config, spawn_replicas};
+use crate::topology::{TestNode, install_replica_config, spawn_replicas, stop_node};
 
 #[tokio::test]
 async fn creation_replicates_globally() -> Result<(), Box<dyn std::error::Error>> {
@@ -84,6 +84,34 @@ async fn unheld_group_replicates() -> Result<(), Box<dyn std::error::Error>> {
         assert!(holders.contains(&node.net.node_id()));
     }
 
+    shutdown_nodes(nodes).await;
+    Ok(())
+}
+
+/// Every node holds the bucket of every group. While one of them is off, the others still get all
+/// groups that a node creates, also those on other topics than the first one.
+#[tokio::test]
+async fn outage_spares_groups() -> Result<(), Box<dyn std::error::Error>> {
+    let realm_id = RealmId([35u8; 32]);
+    let (mut nodes, _config) = build_realm_nodes(&realm_id, 3).await?;
+    let away = nodes.pop().ok_or("three nodes were built")?;
+    stop_node(&away).await;
+    let creator = Actor {
+        node_id: nodes[0].net.node_id(),
+        user_id: aruna_core::user::id::UserId::local(Ulid::generate(), realm_id),
+        realm_id,
+    };
+    for number in 0..2 {
+        let config = CreateGroupConfig {
+            actor: creator.clone(),
+            display_name: format!("group {number} during the outage"),
+            owner_cap: None,
+        };
+        let create = CreateGroupOperation::new(config);
+        let (group, auth) = drive(create, nodes[0].context.as_ref()).await?;
+        let arrived = wait_group_convergence(&nodes, group.group_id, &group, &auth).await;
+        arrived.map_err(|error| format!("group {number}: {error}"))?;
+    }
     shutdown_nodes(nodes).await;
     Ok(())
 }
