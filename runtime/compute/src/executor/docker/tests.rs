@@ -1172,7 +1172,7 @@ fn dead_without_code() {
     assert_eq!(status.phase, AttemptPhase::Exited { code: 0 });
 }
 
-// An OOM kill is a backend failure, not the exit code the kernel left behind.
+// An OOM kill never counts as a success, also when the container ended with zero.
 #[test]
 fn oom_is_failed() {
     let status = inspect_to_status(inspect_with(bollard::models::ContainerState {
@@ -1186,6 +1186,19 @@ fn oom_is_failed() {
         "oom-killed must be Failed, got {:?}",
         status.phase
     );
+}
+
+// A non-zero exit code on OOM, such as 137, stays visible for TES clients.
+#[test]
+fn oom_keeps_code() {
+    let status = inspect_to_status(inspect_with(bollard::models::ContainerState {
+        status: Some(ContainerStateStatusEnum::EXITED),
+        exit_code: Some(137),
+        oom_killed: Some(true),
+        ..Default::default()
+    }));
+    assert_eq!(status.phase, AttemptPhase::Exited { code: 137 });
+    assert_eq!(status.detail.as_deref(), Some("OOMKilled"));
 }
 
 #[test]
