@@ -1410,8 +1410,13 @@ async fn change_keeps_runs() {
         assert_eq!(drive(upkeep(), &env.ctx).await.unwrap().repaired, 0);
         assert_eq!(deliver_result(&env, &run).await, Ok(()), "still open");
 
+        if paused {
+            env.empty_role(id).await;
+        }
         end_firing(&env, firing.clone()).await;
         assert_eq!(drive(upkeep(), &env.ctx).await.unwrap().repaired, 1);
+        let members = &env.group_auth().await.roles[&id].assigned_users;
+        assert_eq!(members.is_empty(), paused, "taken out by an administrator");
         let refused = Err(CatalogError::Forbidden);
         assert_eq!(deliver_result(&env, &run).await, refused, "ended");
         let auto = drive(get(&env), &env.ctx).await.unwrap();

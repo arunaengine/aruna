@@ -191,6 +191,16 @@ impl Env {
         GroupAuthorizationDocument::from_bytes(&row.unwrap()).unwrap()
     }
 
+    /// Takes every member out of a role, as an administrator can.
+    pub(super) async fn empty_role(&self, role_id: Ulid) {
+        let mut auth = self.group_auth().await;
+        let role = auth.roles.get_mut(&role_id).unwrap();
+        role.assigned_users.clear();
+        let row = auth.to_bytes(&self.actor()).unwrap();
+        self.write_row(AUTH_KEYSPACE, self.group.to_bytes().to_vec(), row)
+            .await;
+    }
+
     /// Makes `admins` the group's only administrators in place of `owner`; a role takes the
     /// admin path away from `denied`.
     pub(super) async fn replace_admins(&self, admins: &[UserId], denied: UserId) {

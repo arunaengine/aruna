@@ -38,8 +38,9 @@ pub struct SyncIdentityOperation {
     auto: Automation,
     /// The record is in step or a pause holds the role, so rights are only taken away.
     trims: bool,
-    /// The paths of the role as it is stored, then as it shall be.
+    /// The paths of the role as it is stored, then as it shall be, and likewise its members.
     paths: Paths,
+    members: HashSet<UserId>,
     step: Step,
     actor: Option<Actor>,
     account: UserId,
@@ -88,7 +89,9 @@ impl Operation for SyncIdentityOperation {
                 let group = result.child::<Option<GroupAuthorizationDocument>, AccountError>()?;
                 let role = (group.map_err(storage)?)
                     .and_then(|mut group| group.roles.remove(&self.role_id));
-                self.paths = role.map(|role| role.permissions).unwrap_or_default();
+                if let Some(role) = role {
+                    (self.paths, self.members) = (role.permissions, role.assigned_users);
+                }
                 self.step = Step::Active(Vec::new());
                 return Ok(Next::Call(active_page(None)));
             }
@@ -137,6 +140,7 @@ impl SyncIdentityOperation {
             auto: auto.clone(),
             trims: auto.wants_account() && !auto.needs_identity_sync(),
             paths: Paths::new(),
+            members: HashSet::new(),
             step: Step::Role,
             actor: approver_actor(auto.granter(), (node_id, realm_id)),
             account,
@@ -171,22 +175,23 @@ impl SyncIdentityOperation {
         if self.trims && self.paths == stored {
             return Ok(Next::Done(self.auto.clone()));
         }
-        // A change that adds no right needs no approver either, so any administrator of the group
-        // may finish it after the approver has left.
+        // A change that adds no right needs no approver, so any administrator of the group may
+        // finish it after the approver has left.
         let covered = |(path, wanted): (&String, &Permission)| {
             (stored.get(path)).is_some_and(|held| held == wanted || *held == Permission::WRITE)
         };
         let known = self.auto.account.is_some() && self.auto.role_id.is_some();
-        self.trims |= self.auto.wants_account() && known && own.iter().all(covered);
+        let narrows = known && own.iter().all(covered);
         if !self.trims {
             widen(&mut self.paths, own);
+            self.members = HashSet::from([self.account]);
         }
         self.step = Step::Standing;
         Ok(Next::Call(IoCall::child(AccountStanding {
             account: self.account,
             group_id: self.auto.group_id,
             approver: self.actor.clone(),
-            wanted: self.auto.wants_account() && !self.trims,
+            wanted: self.auto.wants_account() && !self.trims && !narrows,
             asking: None,
         })))
     }
@@ -250,7 +255,7 @@ impl SyncIdentityOperation {
                     role_id: self.role_id,
                     name: format!("automation {}", self.auto.name),
                     permissions: self.paths.clone(),
-                    assigned_users: HashSet::from([self.account]),
+                    assigned_users: self.members.clone(),
                 };
                 step(AddRoleOperation::new(AddRoleConfig {
                     auth_context: auth,
