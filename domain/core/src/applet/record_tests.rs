@@ -114,6 +114,22 @@ fn feature_pause_separate() {
     assert_eq!(applet.resume(), Err(TransitionError::NotPaused));
 }
 
+// Without a live version there is nothing to resume; a rollback brings one back first.
+#[test]
+fn resume_needs_live() {
+    let mut applet = applet();
+    applet.versions.push(version(2, VersionState::Approved));
+    applet.request_approval(request(1)).unwrap();
+    applet.approve(1, user(2)).unwrap();
+    applet.take_down(Some(1)).unwrap();
+    let refused = applet.resume().map_err(|error| error.to_string());
+    assert!(refused.is_err_and(|reason| reason.contains("roll back")));
+    assert_eq!(applet.lifecycle, Lifecycle::Paused);
+    applet.rollback(2).unwrap();
+    applet.resume().unwrap();
+    assert_eq!(applet.serving(true, true), Serving::Live { version: 2 });
+}
+
 #[test]
 fn rollback_needs_approved() {
     let mut applet = applet();

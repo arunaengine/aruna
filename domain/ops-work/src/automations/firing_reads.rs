@@ -37,6 +37,7 @@ pub struct GetFiringOperation {
     auth: AuthContext,
     firing_id: Ulid,
     local: NodeId,
+    need: Need,
     step: GetStep,
 }
 
@@ -46,8 +47,15 @@ impl GetFiringOperation {
             auth: auth.clone(),
             firing_id,
             local,
+            need: Need::Read,
             step: GetStep::Index,
         }
+    }
+
+    /// Also answers a run of a removed automation, for a caller that only shows it.
+    pub fn history(mut self) -> Self {
+        self.need = Need::History;
+        self
     }
 }
 
@@ -69,7 +77,7 @@ impl Operation for GetFiringOperation {
                 let auto_id = decode_ulid(&bytes).ok_or(AutomationError::NotFound)?;
                 self.step = GetStep::Access;
                 let check =
-                    AutomationAccessOperation::new(&self.auth, auto_id, self.local, Need::Read);
+                    AutomationAccessOperation::new(&self.auth, auto_id, self.local, self.need);
                 Ok(Next::Call(IoCall::child(check)))
             }
             GetStep::Access => {
