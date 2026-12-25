@@ -201,6 +201,10 @@ impl Check {
                 "this node cannot be checked:\n- {problems}"
             )));
         }
+        let own = *check.node.id();
+        if (check.node.get(names::NODE_INFO_KEYSPACE, &own)?).is_none() {
+            check.find(Weight::Left, NO_FACTS, "this node", &hex::encode(own));
+        }
         check.find_gaps();
         Ok(check)
     }
@@ -482,8 +486,8 @@ impl Check {
                 let step = String::from_utf8_lossy(value);
                 self.find(Weight::Left, NOT_READY, "this node", &step);
             }
-            // Before the first step of the migration they have an even older form.
-            names::NODE_INFO_KEYSPACE if !self.node.is_untouched() => {
+            // Before the first step they have an even older form. Those of others stay behind.
+            names::NODE_INFO_KEYSPACE if !self.node.is_untouched() && key == self.node.id() => {
                 let facts = match self.node.form() {
                     Form::Old => read_facts(value)?,
                     Form::New => decode(value)?,
@@ -1189,6 +1193,9 @@ pub(super) const NO_DEFINITION: &str = "administrator roles without a recorded d
 /// The state of every node between `migrate` and the decision of its realm.
 pub(super) const NOT_READY: &str = "not ready to start, since the realm has not decided yet \
                                     (`realm export`, `realm decide` and `realm take`)";
+/// The first step deletes the facts of a node that name executors or open jobs.
+pub(super) const NO_FACTS: &str = "no facts about the node itself (addresses, executors, labels), \
+                                   which its next start makes anew";
 /// Rows of a node without the first step, which brings them up to date.
 pub(super) const OTHER_ROWS: &str = "rows of an unknown form, which were not compared";
 /// The finding that only the old release can solve.

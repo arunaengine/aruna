@@ -13,6 +13,7 @@ use aruna_core::keyspaces::RAW_REVISION_KEYSPACE;
 use aruna_core::placement::transition::{TransitionRequest, plan_transition};
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::placement::record::NodePlacementEntry;
+use aruna_core::structs::storage::node_info::{NodeInfoDocument, NodeUrls};
 use aruna_ops_data::metadata::raw_events::RawRevisionState;
 use aruna_ops_identity::placement::mutation::PlacementMutationOperation;
 use aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation;
@@ -21,7 +22,8 @@ use aruna_ops_identity::realm::mutate_placement::{MutatePlacementConfig, RealmPl
 use aruna_ops_identity::shard::restore::RestoreTopicsOperation;
 use aruna_ops_identity::shard::verify::VerifyHeldOperation;
 use aruna_ops_identity::sync::reconcile::SyncTopicsOperation;
-use aruna_runner::driver::drive_retry;
+use aruna_ops_work::node::info::flows::{RefreshInfoOperation, SeedInfoOperation};
+use aruna_runner::driver::{drive_retry, node_facts};
 use commonstorage::backup::RowWriter;
 use commonstorage::{DatabaseKind, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -217,6 +219,79 @@ pub(in crate::migrate) fn hand_over(
     });
 }
 
+/// Writes the migrated rows of `folder` and its announcements to `root`, and opens the node there.
+fn open_migrated(folder: &OldFolder, root: &Path) -> (Peer, RealmId) {
+    let old = node_rows(&folder.from);
+    let state = &old[&(NODE_STATE_KEYSPACE.to_string(), NODE_STATE_KEY.to_vec())];
+    let state: PersistedNodeState = decode(state).unwrap();
+    let mut rows = migrated(folder);
+    for record in &Announced::of(folder, None).records {
+        let (space, key, value) = outbox_write_entry(record).unwrap();
+        rows.insert((space.to_string(), key.to_vec()), value.to_vec());
+    }
+    write_rows(root, named_kind(), &rows);
+    let secret = iroh::SecretKey::from_bytes(&state.net_secret_key);
+    let node = Peer::open(root, named_kind(), secret, state.realm_id);
+    (node, state.realm_id)
+}
+
+/// Waits until each of `nodes` has the first facts that every one of them published.
+fn wait_first_facts(nodes: &[Peer]) {
+    let ids = nodes
+        .iter()
+        .map(|node| node.net.node_id().as_bytes().to_vec());
+    let expected: BTreeMap<_, _> = ids.map(|id| (id, 1)).collect();
+    wait_until(|| {
+        let held = nodes.iter().map(|node| {
+            let rows = node.rows();
+            let facts = rows_of(&rows, NODE_INFO_KEYSPACE).map(|(key, value)| {
+                let facts: NodeInfoDocument = decode(value).unwrap();
+                (key.to_vec(), facts.epoch.publisher_generation)
+            });
+            facts.collect::<BTreeMap<_, _>>()
+        });
+        let held: Vec<_> = held.collect();
+        let is_open = held.iter().any(|held| *held != expected);
+        is_open.then(|| format!("{held:?}"))
+    });
+}
+
+// The first step deleted the facts of these nodes about themselves, so each one numbers them from 1
+// again. The others had later ones, and still take these, also a node that starts last.
+#[test]
+fn first_facts_arrive() {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = ["one", "two", "three"].map(|name| dir.path().join(name));
+    let publish = |node: &Peer, realm| {
+        let (id, context) = (node.net.node_id(), node.context.as_ref());
+        let (urls, facts) = (
+            NodeUrls {
+                api: None,
+                s3: None,
+            },
+            node_facts(context),
+        );
+        node.runtime.block_on(async {
+            let seed = SeedInfoOperation::new(realm, id, urls, facts.clone(), false);
+            drive(seed, context).await.unwrap();
+            let refresh = RefreshInfoOperation::new(realm, id, 1, None, facts);
+            drive(refresh, context).await.unwrap();
+        });
+    };
+    let [one, two, last] = old_nodes();
+    let (node, realm) = open_migrated(&one, &roots[0]);
+    let mut nodes = vec![node, open_migrated(&two, &roots[1]).0];
+    nodes.iter().for_each(|node| publish(node, realm));
+    // The new topics begin only with all nodes of the realm, so everything waits for the last one.
+    nodes.push(open_migrated(&last, &roots[2]).0);
+    publish(&nodes[2], realm);
+    meet(&nodes, realm);
+    wait_first_facts(&nodes);
+    for (node, root) in nodes.into_iter().zip(&roots) {
+        node.stop(root, named_kind());
+    }
+}
+
 // Three migrated nodes start with an empty history and lack documents of each other. All get all of
 // them. A fourth node then joins, becomes a holder of every shard and proves each one.
 #[test]
@@ -225,20 +300,11 @@ fn joined_node_proves() {
     let dir = tempfile::tempdir().unwrap();
     let (mut nodes, mut roots, mut realm) = (Vec::new(), Vec::new(), None);
     for (number, folder) in old_nodes().iter().enumerate() {
-        let old = node_rows(&folder.from);
-        let state = &old[&(NODE_STATE_KEYSPACE.to_string(), NODE_STATE_KEY.to_vec())];
-        let state: PersistedNodeState = decode(state).unwrap();
-        let mut rows = migrated(folder);
-        for record in &Announced::of(folder, None).records {
-            let (space, key, value) = outbox_write_entry(record).unwrap();
-            rows.insert((space.to_string(), key.to_vec()), value.to_vec());
-        }
         let root = dir.path().join(format!("node-{number}"));
-        write_rows(&root, kind, &rows);
-        let secret = iroh::SecretKey::from_bytes(&state.net_secret_key);
-        nodes.push(Peer::open(&root, kind, secret.clone(), state.realm_id));
+        let (node, of) = open_migrated(folder, &root);
+        nodes.push(node);
         roots.push(root);
-        realm = Some(state.realm_id);
+        realm = Some(of);
     }
     let realm = realm.unwrap();
     meet(&nodes, realm);

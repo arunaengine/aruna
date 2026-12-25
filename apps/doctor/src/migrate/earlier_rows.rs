@@ -220,9 +220,15 @@ pub(super) fn read_link(link: &[u8]) -> Result<ShareLink, RowError> {
     decode(&[&postcard::to_allocvec(&(id, group_id, target))?[..], rest].concat())
 }
 
-/// The facts of a node lose the open jobs of its groups, see [`read_facts`].
+/// Keeps only the node's own facts, without the open jobs of its groups, see [`read_facts`]. If the
+/// first step deleted the own row of another node, that one numbers its facts from 1 again, and an
+/// older row here would refuse them. Each node announces its own.
 pub(super) fn renew_facts(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
-    renew(run, name, |_, value| {
+    let own = run.old.node;
+    renew(run, name, |key, value| {
+        if key != own.as_bytes() {
+            return Ok(Renewed::Gone);
+        }
         let facts = read_facts(value)?.to_bytes()?;
         Ok(match facts == value {
             true => Renewed::Same,

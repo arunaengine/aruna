@@ -884,7 +884,7 @@ fn narrows_dataset_links() {
 }
 
 // The old release stored the open jobs of a group in another form. A node counts them anew at its
-// start, but needs what else its row tells, and the rows of others stay until those publish again.
+// start, but needs what else its row tells. The facts of others come from their own nodes.
 #[test]
 fn drops_old_demand() {
     let node = Checked::new(named_kind(), 1);
@@ -936,11 +936,15 @@ fn drops_old_demand() {
         expected.insert(row(node_id), facts.to_bytes().unwrap());
     }
 
-    let (rows, _, _) = whole_way(node);
+    let (rows, _, found) = whole_way(node);
 
-    for (row, facts) in &expected {
-        assert_eq!(rows[row], *facts);
-    }
+    expected.retain(|(_, key), _| key == own.as_bytes());
+    let mut kept = rows.clone();
+    kept.retain(|(name, _), _| name == space);
+    assert_eq!(kept, expected);
+    let told = "node_info: 3 rows before and 0 on after";
+    assert_eq!(of_kind(&found.expected, told).len(), 1, "{found}");
+    assert!(!found.to_string().contains(NO_FACTS), "{found}");
     let announced = rows.iter().filter_map(|((name, _), value)| {
         let is_outbox = name == names::SYNC_OUTBOX_KEYSPACE;
         is_outbox.then(|| decode::<DocumentOutboxRecord>(value).unwrap())
@@ -951,6 +955,16 @@ fn drops_old_demand() {
         _ => None,
     });
     assert_eq!(told.collect::<Vec<_>>(), [own]);
+}
+
+// The first step of the migration deleted the facts of this node, since they named open jobs.
+#[test]
+fn tells_missing_facts() {
+    let node = Checked::new(named_kind(), 1);
+    node.settle();
+    let (_, _, found) = whole_way(node);
+    let told = format!("after, this node, {NO_FACTS}. It was so before the migration");
+    assert!(found.notes.contains(&told), "{found}");
 }
 
 #[test]
