@@ -4665,14 +4665,20 @@ async fn tool_policy_start() {
     let name_rule = mcp_deny("operation.startsWith('mcp:') && path.endsWith('/shared/dir')");
     seed_shared_policy(&runs, vec![name_rule]).await;
     let named = start(dir_req(), Some("mcp:start_workflow_run".into())).await;
-    let named = named.unwrap().record;
-    assert_eq!(named.directory_pins.len(), 2);
-    // Nor when the run is repeated with the folder it kept.
-    let again = StartRunOperation::new(alice, runs.serving(), dir_req())
-        .for_tool(Some("mcp:rerun_workflow".into()))
-        .with_directories(named.directory_pins, named.directory_roots);
-    let again = drive(again, context).await.unwrap().record;
-    assert_eq!(again.directory_pins.len(), 2);
+    assert_eq!(named.unwrap().record.directory_pins.len(), 2);
+    // Nor when the run is repeated with the folder it kept, however its name was spelled.
+    let bare_req = || runs.request(None, json!({"dir": "s3://shared/dir"}));
+    for (request, spelled) in [(dir_req(), "/shared/dir"), (bare_req(), "/shared/dir/")] {
+        let rule = format!("operation.startsWith('mcp:') && path.endsWith('{spelled}')");
+        seed_shared_policy(&runs, vec![mcp_deny(&rule)]).await;
+        let first = start(request.clone(), Some("mcp:start_workflow_run".into())).await;
+        let first = first.unwrap().record;
+        let again = StartRunOperation::new(alice, runs.serving(), request)
+            .for_tool(Some("mcp:rerun_workflow".into()))
+            .with_directories(first.directory_pins, first.directory_roots);
+        let again = drive(again, context).await.unwrap().record;
+        assert_eq!(again.directory_pins.len(), 2, "{spelled}");
+    }
 }
 
 // A link in a bucket that allows assistants does not lead one into a group that forbids them, as a
