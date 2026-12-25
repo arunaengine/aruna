@@ -12,7 +12,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     DEVICE_FENCE_KEYSPACE, DEVICE_INTAKE_KEYSPACE, DEVICE_REPLICA_KEYSPACE,
 };
-use aruna_core::metadata::{AuthToken, MetadataActor, MetadataError};
+use aruna_core::metadata::{AuthToken, MetadataActor, MetadataError, ProfileValidationFinding};
 use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::{outside_answer, outside_call, read_row, values};
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
@@ -636,15 +636,23 @@ fn queue_rows(result: IoResult) -> Result<QueueRows, IoError> {
 
 /// Authorization, target and payload verdicts do not improve by waiting.
 fn permanent(error: &MetadataWriteError) -> bool {
-    matches!(
-        error,
+    match error {
         MetadataWriteError::Unauthorized
-            | MetadataWriteError::Forbidden
-            | MetadataWriteError::NotFound
-            | MetadataWriteError::Update(UpdateDocumentError::MetadataError(
-                MetadataError::InvalidInput(_)
-            ))
-    )
+        | MetadataWriteError::Forbidden
+        | MetadataWriteError::NotFound => true,
+        MetadataWriteError::Create(CreateDocumentError::MetadataError(error))
+        | MetadataWriteError::Update(UpdateDocumentError::MetadataError(error)) => match error {
+            MetadataError::InvalidInput(_) | MetadataError::Validation(_) => true,
+            // The record of a new Profile may still be on its way to the holder.
+            MetadataError::ProfileValidation(findings) => {
+                let waits =
+                    |finding: &ProfileValidationFinding| finding.code == "profile_not_registered";
+                !error.is_transient() && !findings.iter().any(waits)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Backoff before the entry is minted: nothing has been forwarded yet.
@@ -1075,5 +1083,66 @@ mod tests {
             next: None,
         };
         assert_eq!(pending.next(page), Ok(Next::Done(false)));
+    }
+
+    #[test]
+    fn invalid_create_fails() {
+        // Structural and Profile rejections fail permanently; a Profile that may still arrive is waited for.
+        use aruna_core::metadata::{
+            MetadataValidationViolation, ProfileValidationCompleteness, ProfileValidationSeverity,
+        };
+        let violation = MetadataValidationViolation {
+            code: "missing_root".to_string(),
+            message: "root dataset missing".to_string(),
+            pointer: "/@graph".to_string(),
+            entity_id: None,
+        };
+        let validation: MetadataWriteError =
+            CreateDocumentError::MetadataError(MetadataError::Validation(vec![violation])).into();
+        let finding = |code: &str| ProfileValidationFinding {
+            code: code.to_string(),
+            severity: ProfileValidationSeverity::Violation,
+            focus_node: None,
+            path: None,
+            rule: "sh:minCount".to_string(),
+            message: "missing".to_string(),
+            profile_revision: None,
+            completeness: ProfileValidationCompleteness::Complete,
+        };
+        let profile: MetadataWriteError = CreateDocumentError::MetadataError(
+            MetadataError::ProfileValidation(vec![finding("constraint_violation")]),
+        )
+        .into();
+        let waiting = ["profile_unavailable", "profile_not_registered"].map(|code| {
+            let findings = MetadataError::ProfileValidation(vec![finding(code)]);
+            MetadataWriteError::from(CreateDocumentError::MetadataError(findings))
+        });
+        assert!(permanent(&validation));
+        let address = MetadataError::ProfileValidation(vec![finding("profile_iri_invalid")]);
+        assert!(permanent(&profile));
+        assert!(permanent(
+            &CreateDocumentError::MetadataError(address).into()
+        ));
+        assert!(!waiting.iter().any(permanent));
+
+        let mut draft = entry();
+        let document_id = Ulid::from_bytes([4; 16]);
+        draft.state = PublishState::Publishing {
+            document_id,
+            due_at_ms: 1,
+            attempts: 1,
+        };
+        let failed = entry_with_state(
+            &draft,
+            PublishState::Failed {
+                reason: validation.to_string(),
+                retryable: false,
+                document_id: None,
+            },
+        );
+        let expected = outside_call(IoCall::Write(vec![publish_entry(&failed).unwrap()]));
+        let mut forward = forwarding(draft);
+        forward.document_id = document_id;
+        assert_eq!(forward.created(Err(validation)), Ok(Next::Call(expected)));
     }
 }

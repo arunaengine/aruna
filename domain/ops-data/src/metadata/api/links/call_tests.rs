@@ -157,3 +157,37 @@ fn links_merge_pages() {
     assert_eq!(page.nodes_failed, 1);
     assert!(!page.complete);
 }
+
+#[test]
+fn preview_keeps_limit() {
+    // Merging multiple nodes must still enforce the requested preview limit.
+    let set_id = Ulid::from_parts(4, 4);
+    let mut preview = set_preview_distributed((realm(), node(1)), None, None, (set_id, 2));
+    assert!(matches!(preview.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let document = |seed| aruna_core::metadata::api::LinkDocument {
+        document_id: Ulid::from_parts(seed, 1),
+        group_id: String::new(),
+        document_path: String::new(),
+        graph_iri: String::new(),
+        title: None,
+        links: Vec::new(),
+    };
+    let part = |first, second| SetPreviewPage {
+        page: LinkNodePage {
+            documents: vec![document(first), document(second)],
+            ..LinkNodePage::default()
+        },
+        ..SetPreviewPage::default()
+    };
+    let stats = MetadataFanoutStats {
+        nodes_queried: 2,
+        ..MetadataFanoutStats::default()
+    };
+    let parts = vec![(node(1), part(1, 2)), (node(2), part(3, 4))];
+    let answer: Result<FanoutParts<SetPreviewPage>, MetadataApiError> = Ok((parts, stats));
+    let Ok(Next::Done(merged)) = preview.next(IoResult::Child(ChildOutcome::new(answer))) else {
+        panic!("expected the merged preview");
+    };
+    assert_eq!(merged.documents.len(), 2);
+    assert!(merged.more && !merged.complete());
+}

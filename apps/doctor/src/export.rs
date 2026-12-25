@@ -15,9 +15,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use tempfile::NamedTempFile;
 
 /// Columns of every record file; the import names them in its `record` rows.
 pub const RECORD_HEADER: &str =
@@ -64,7 +64,8 @@ fn export_rows(
         bucket: bucket.to_string(),
         ..Default::default()
     };
-    let mut files: BTreeMap<String, BufWriter<File>> = BTreeMap::new();
+    // Each file is readable for its owner only and gets its name once it is complete.
+    let mut files: BTreeMap<String, BufWriter<NamedTempFile>> = BTreeMap::new();
     let prefix = BlobHeadKey::bucket_prefix(bucket).map_err(decode)?;
     for entry in read.prefix(&heads, prefix) {
         let (key, value) = entry.into_inner()?;
@@ -86,8 +87,7 @@ fn export_rows(
         let file = match files.entry(name.clone()) {
             std::collections::btree_map::Entry::Occupied(file) => file.into_mut(),
             std::collections::btree_map::Entry::Vacant(slot) => {
-                let path = Path::new(target).join(format!("{name}.tsv"));
-                let mut file = BufWriter::new(File::create(path)?);
+                let mut file = BufWriter::new(NamedTempFile::new_in(target)?);
                 file.write_all(RECORD_HEADER.as_bytes())?;
                 slot.insert(file)
             }
@@ -95,8 +95,10 @@ fn export_rows(
         file.write_all(line.as_bytes())?;
         *output.files.entry(name).or_default() += 1;
     }
-    for file in files.values_mut() {
-        file.flush()?;
+    for (name, file) in files {
+        let file = file.into_inner().map_err(|error| error.into_error())?;
+        let path = Path::new(target).join(format!("{name}.tsv"));
+        file.persist(path).map_err(|error| error.error)?;
     }
     Ok(output)
 }

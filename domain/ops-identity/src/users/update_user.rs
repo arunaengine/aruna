@@ -47,6 +47,7 @@ use crate::sync::outbox::record::{
 use crate::users::merge::{Coordinator, coordinator};
 use aruna_core::placement::fence::WriteFence;
 use aruna_core::placement::target_placement_ref;
+use aruna_core::plugin_installs::InstallGuard;
 
 const MAX_USER_LEN: usize = 256;
 
@@ -181,7 +182,7 @@ pub type UserWritten = (User, bool);
 pub struct UpdateUserOperation {
     input: UpdateUserInput,
     audit: Option<AdminAuditRecord>,
-    guard: Option<aruna_core::plugin_installs::InstallGuard>,
+    guard: Option<InstallGuard>,
     step: Step,
     user: Option<User>,
 }
@@ -257,7 +258,7 @@ impl UpdateUserOperation {
     }
 
     /// Changes the user only while the install record is still at the guard's revision.
-    pub fn guarded(mut self, guard: Option<aruna_core::plugin_installs::InstallGuard>) -> Self {
+    pub fn guarded(mut self, guard: Option<InstallGuard>) -> Self {
         self.guard = guard;
         self
     }
@@ -317,7 +318,7 @@ pub struct UserWrite {
     input: UpdateUserInput,
     target_user_id: UserId,
     audit: Option<AdminAuditRecord>,
-    guard: Option<aruna_core::plugin_installs::InstallGuard>,
+    guard: Option<InstallGuard>,
     stage: Stage,
     /// Bucket the user's rows publish onto, read inside the write transaction.
     fence: WriteFence,
@@ -479,6 +480,10 @@ impl UserWrite {
             .map(RealmConfigDocument::from_bytes)
             .transpose()?;
         if (self.guard).is_some_and(|guard| !guard.admits(realm_config.as_ref())) {
+            return Err(UpdateUserError::Superseded);
+        }
+        let repairs = matches!(self.guard, Some(InstallGuard::Repair { .. }));
+        if repairs && user.is_deactivated() && !user.stopped_by_install() {
             return Err(UpdateUserError::Superseded);
         }
         if let Some(AliasChange::Add {

@@ -40,7 +40,8 @@ use env::{
     hang_limits_env, load_oidc_providers, load_sync_config, mcp_env, number_env,
     optional_nonempty_env, optional_public_url, parse_list_env, parse_node_labels, parse_number,
     persist_policy_env, positive_u64_env, query_image_env, rate_limits_env, registry_url_env,
-    required_var, rocrate_limits_env, search_storage_env, trusted_proxies_env,
+    required_nonempty_env, required_var, rocrate_limits_env, search_storage_env,
+    trusted_proxies_env,
 };
 use https::https_env;
 use portal::portal_config_env;
@@ -192,9 +193,8 @@ pub fn read_settings() -> Result<Settings, SetupError> {
 
 /// Parses one explicit operator-input source.
 pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError> {
-    let storage_path = required_var(env, "DATABASE_DIR")?;
-    let metadata_storage_path = env
-        .var("CRAQLE_STORAGE_PATH")
+    let storage_path = required_nonempty_env(env, "DATABASE_DIR")?;
+    let metadata_storage_path = optional_nonempty_env(env, "CRAQLE_STORAGE_PATH")?
         .unwrap_or_else(|| format!("{storage_path}/craqle"));
     let metadata_search_storage = search_storage_env(env)?;
     let fjall_persist_policy = persist_policy_env(env)?;
@@ -203,17 +203,14 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
     let slow_call_ms = duration_ms(SLOW_CALL);
     let slow_call_ms = positive_u64_env(env, "ARUNA_FJALL_SLOW_CALL_MS", slow_call_ms)?;
     let fjall_slow_call = Duration::from_millis(slow_call_ms);
-    let sync_storage_path = env
-        .var("DOCUMENT_SYNC_STORAGE_PATH")
+    let sync_storage_path = optional_nonempty_env(env, "DOCUMENT_SYNC_STORAGE_PATH")?
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("{storage_path}/document-sync")));
     let document_sync_runtime = load_sync_config(env)?;
-    let spool_path = env
-        .var("SPOOL_PATH")
+    let spool_path = optional_nonempty_env(env, "SPOOL_PATH")?
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("{storage_path}/spool")));
-    let blob_root = env
-        .var("CONTENT_DIR")
+    let blob_root = optional_nonempty_env(env, "CONTENT_DIR")?
         .unwrap_or_else(|| format!("{storage_path}/blobstore"));
     let blob_bucket_prefix = env.var("BLOB_BUCKET_PREFIX");
 

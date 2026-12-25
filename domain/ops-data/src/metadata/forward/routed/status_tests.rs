@@ -87,7 +87,7 @@ fn forwarded(
 
 #[test]
 fn document_not_found() {
-    let mut status = RoutedStatusOperation::new((Some(node(1)), realm()), request(), None, false);
+    let mut status = RoutedStatusOperation::new((None, realm()), request(), None, false);
     assert!(matches!(status.first(), Ok(Next::Call(IoCall::Child(_)))));
     let missing = child(Ok::<Option<MetadataRegistryRecord>, LiveRecordsError>(None));
     assert_eq!(status.next(missing), Err(MetadataApiError::NotFound));
@@ -159,4 +159,26 @@ fn failed_status_unavailable() {
         local.next(failed),
         Err(MetadataApiError::ServiceUnavailable)
     );
+}
+
+#[test]
+fn missing_record_routes() {
+    // A node without a local registry row still routes validation status to holders.
+    let mut routed = RoutedStatusOperation::new((Some(node(1)), realm()), request(), None, false);
+    routed.first().unwrap();
+    let missing = child(Ok::<Option<MetadataRegistryRecord>, LiveRecordsError>(None));
+    assert!(matches!(
+        routed.next(missing),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert_eq!(routed.stage, RoutedStage::Config);
+    // Without a local revision, the newer revision among holders wins.
+    routed.holders = vec![node(2), node(3)];
+    let older = status(Ulid::from_parts(1, 1));
+    let newer = status(Ulid::from_parts(2, 2));
+    let results = vec![
+        forwarded(node(2), Ok(older)),
+        forwarded(node(3), Ok(newer.clone())),
+    ];
+    assert_eq!(routed.collect(results), Ok(Next::Done(newer)));
 }

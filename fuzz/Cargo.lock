@@ -317,6 +317,7 @@ dependencies = [
  "aruna-runner",
  "axum",
  "base64 0.23.1",
+ "blake3",
  "bytes",
  "chrono",
  "ed25519-dalek",
