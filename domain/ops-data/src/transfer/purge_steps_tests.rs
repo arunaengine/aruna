@@ -277,3 +277,86 @@ fn absent_resume_stops() {
     drop.first().unwrap();
     assert_eq!(drop.next(no_row()), Ok(Next::Done(())));
 }
+
+#[tokio::test]
+async fn drop_copy_outboard() {
+    use crate::blob::cleanup::{CleanupNode, ProcessCleanupOperation};
+    use aruna_core::keyspaces::BLOB_OUTBOARD_KEYSPACE;
+    use aruna_core::structs::checksum::HASH_BLAKE3;
+    use aruna_core::structs::storage::blob::{BackendRef, HIDDEN_BLOB_PREFIX};
+    use aruna_core::structs::storage::format::StoredFormat;
+    use aruna_core::structs::storage::outboard::{
+        OUTBOARD_CHUNK_LOG, OUTBOARD_MIN_SIZE, outboard_key, outboard_prefix,
+    };
+    use aruna_runner::driver::{drive, node_routing};
+    use aruna_runner::testing::{memory_context, write_value};
+    use aruna_storage::scan::iter_prefix_page;
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+
+    let hash = [6u8; 32];
+    let location = BackendLocation {
+        backend: BackendRef::node_default(),
+        storage_class: None,
+        root: "/data".to_string(),
+        storage_bucket: "hidden".to_string(),
+        backend_path: format!("{HIDDEN_BLOB_PREFIX}/{}/kept", Ulid::from_bytes([1; 16])),
+        ulid: Ulid::from_bytes([2; 16]),
+        format: StoredFormat::default(),
+        created_by: Default::default(),
+        created_at: SystemTime::UNIX_EPOCH,
+        staging: false,
+        partial: false,
+        blob_size: OUTBOARD_MIN_SIZE,
+        hashes: HashMap::from([(HASH_BLAKE3.to_string(), hash.to_vec())]),
+    };
+
+    // Normal drop deletes the hidden copy first, then queues outboard cleanup and wakes drain.
+    let mut drop_op = DropCopyOperation::new(location.clone());
+    assert!(matches!(drop_op.first(), Ok(Next::Call(IoCall::Effect(_)))));
+    let deleted = IoResult::Event(Box::new(Event::blob(BlobEvent::HiddenDeleted)));
+    assert!(matches!(
+        drop_op.next(deleted),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let queued = child(Ok::<IoResult, IoError>(IoResult::Done));
+    let Ok(Next::Then { calls, .. }) = drop_op.next(queued) else {
+        panic!("expected cleanup wake after queuing")
+    };
+    assert_eq!(calls.len(), 1);
+
+    // An outboard-only drop (for a read-held evicted cache copy) drains its outboard rows.
+    let context = memory_context();
+    let prefix = outboard_prefix(hash, OUTBOARD_MIN_SIZE, OUTBOARD_CHUNK_LOG);
+    let key = outboard_key(&prefix, 0).to_vec();
+    write_value(
+        &context.storage_handle,
+        BLOB_OUTBOARD_KEYSPACE,
+        key,
+        vec![9; 40],
+    )
+    .await;
+    drive(DropCopyOperation::outboard_only(location), &context)
+        .await
+        .unwrap();
+    let node = CleanupNode {
+        routing: node_routing(&context),
+        has_blob: false,
+    };
+    for _ in 0..2 {
+        drive(ProcessCleanupOperation::new(node.clone()), &context)
+            .await
+            .unwrap();
+    }
+    let (left, _) = iter_prefix_page(
+        &context.storage_handle,
+        BLOB_OUTBOARD_KEYSPACE,
+        Some(prefix.into()),
+        None,
+        10,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(left.is_empty());
+}
