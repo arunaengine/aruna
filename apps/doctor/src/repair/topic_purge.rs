@@ -462,6 +462,25 @@ mod tests {
         }
     }
 
+    // A migrated node has announcements to send and no sync rows before its first start.
+    #[test]
+    fn refuses_empty_sync() {
+        let store = two_topics();
+        let db = open_database(&store.path);
+        for name in ["sync/records", APPLIED_OPS_KEYSPACE] {
+            let rows = db.existing_keyspace(name).unwrap().unwrap();
+            rows.clear().unwrap();
+        }
+        drop(db);
+        let queued = read(&store.path, SYNC_OUTBOX_KEYSPACE);
+        for apply in [false, true] {
+            let error = run(&store, &store.purged.to_string(), apply).unwrap_err();
+            assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        }
+        assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE), queued);
+        assert!(read(&store.path, "sync/records").is_empty());
+    }
+
     // Without the sync rows nobody can tell whether the topic itself goes, so its rows stay.
     #[test]
     fn needs_sync_rows() {

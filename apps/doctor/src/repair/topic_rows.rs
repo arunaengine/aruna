@@ -117,8 +117,10 @@ pub(super) fn open_sync(db: &Database) -> Result<DatabaseStorage, ExplorerError>
         refuse_old_stores(folder, &folder.join("craqle"))?;
     }
     refuse_retired(db)?;
-    // Opening them creates the keyspace, and an inspection writes nothing.
-    if !db.keyspace_exists(&format!("{SYNC_SPACE_PREFIX}records"))? {
+    // Opening them writes rows, and an inspection writes none. A migrated node has no such row
+    // before its first start.
+    let records = db.existing_keyspace(&format!("{SYNC_SPACE_PREFIX}records"))?;
+    if records.map_or(Ok(true), |records| records.is_empty())? {
         let reason = "the node never stored any document sync rows";
         return Err(ExplorerError::Refused(reason.to_string()));
     }
