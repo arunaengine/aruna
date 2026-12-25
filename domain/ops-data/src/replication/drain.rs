@@ -272,9 +272,13 @@ pub struct ProcessBatchOperation<T> {
     job_count: usize,
     oldest_lag_ms: u64,
     batch: SingleBatch,
-    /// Window member index of the ticking delay or the running further round.
+    /// Window member index of the ticking delay, of the running further round, and of the write
+    /// that moves the cursor back to the start for the due jobs a round left out.
     delay: Option<usize>,
     round: Option<usize>,
+    rewind: Option<usize>,
+    left_out: bool,
+    generation: u64,
     failure: Option<BlobQueueError>,
     succeeded: usize,
     failed: usize,
@@ -334,6 +338,9 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
             batch: SingleBatch::default(),
             delay: None,
             round: None,
+            rewind: None,
+            left_out: false,
+            generation: 0,
             failure: None,
             succeeded: 0,
             failed: 0,
@@ -407,6 +414,8 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
             .saturating_add(output.repair.processed);
         self.repair.queued = self.repair.queued.saturating_add(output.repair.queued);
         self.repair.has_more |= output.repair.has_more;
+        self.left_out |= output.left_out;
+        self.generation = output.generation;
         self.bootstrap = output.bootstrap;
         self.catch_up = output.catch_up;
         self.job_count = self.job_count.saturating_add(output.jobs);
@@ -456,6 +465,11 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
                 Ok(output) => self.absorb_round(output, true),
                 Err(error) => self.record_failure(error),
             }
+        } else if self.rewind == Some(index) {
+            self.rewind = None;
+            if let Err(error) = child_result::<()>(result)? {
+                self.failure.get_or_insert(error);
+            }
         } else {
             self.batch.finish(index)?;
             match child_result::<SingleDone>(result)? {
@@ -467,7 +481,7 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
         let mut members = self.job_members(ready);
         // Nothing waits here once no job runs: what is free was just started.
         if self.batch.active() == 0 && self.round.is_none() {
-            return self.after_window();
+            return self.close_window();
         }
         if self.batch.active() > 0 && self.delay.is_none() && self.round.is_none() {
             if start_round {
@@ -488,10 +502,30 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
         Ok(Next::Call(self.window_call(members)))
     }
 
+    /// Ends the drain, once the next scan starts where it finds every due job that was left out.
+    fn close_window(&mut self) -> BatchTurn {
+        if self.rewind.is_some() {
+            return Ok(Next::Wait);
+        }
+        if !std::mem::take(&mut self.left_out) {
+            return self.after_window();
+        }
+        let start = AdvanceCursorOperation::new(ReplicationScanCursor {
+            generation: self.generation.saturating_add(1),
+            ..ReplicationScanCursor::default()
+        });
+        self.rewind = Some(self.batch.next_index());
+        let member = Effect::SubOperation(boxed_suboperation(start, |result| {
+            Event::Child(ChildOutcome::new(result))
+        }));
+        Ok(Next::Call(self.window_call(vec![member])))
+    }
+
     /// Leaves the waiting jobs queued. While a long copy runs, a later round tries them again.
     fn record_failure(&mut self, error: BlobQueueError) {
         warn!(%error, "A blob replication job or round could not be settled");
         self.batch.waiting.clear();
+        self.left_out = true;
         self.failure.get_or_insert(error);
     }
 
@@ -1538,6 +1572,9 @@ struct RepairRow {
 #[derive(Debug, Default, PartialEq)]
 struct RoundOutput {
     singles: Vec<Job>,
+    /// A due job stays queued behind the cursor, whose generation follows.
+    left_out: bool,
+    generation: u64,
     repair: LiveRepairResult,
     bootstrap: bool,
     catch_up: CatchUpCursors,
@@ -1562,7 +1599,6 @@ struct DrainRoundOperation<T> {
     now_ms: u64,
     started_ms: u64,
     step: RoundStep,
-    started_after: bool,
     generation: u64,
     next_cursor: ReplicationScanCursor,
     out: RoundOutput,
@@ -1572,7 +1608,6 @@ struct DrainRoundOperation<T> {
 enum RoundStep {
     Repair,
     Bootstrap,
-    CursorRead,
     Scan,
     Deliver,
     CursorWrite,
@@ -1613,13 +1648,6 @@ impl<T: PageTransport> Operation for DrainRoundOperation<T> {
                         true
                     }
                 };
-                self.call(RoundStep::CursorRead, cursor_read())
-            }
-            RoundStep::CursorRead => {
-                let cursor: ReplicationScanCursor = (result.value()?)
-                    .and_then(|value| postcard::from_bytes(value.as_ref()).ok())
-                    .unwrap_or_default();
-                self.started_after = cursor.after.is_some();
                 let scan = ScanJobsOperation::new(self.now_ms, PAGE_RECORDS);
                 self.call(RoundStep::Scan, IoCall::child(scan))
             }
@@ -1655,7 +1683,6 @@ impl<T: PageTransport> DrainRoundOperation<T> {
             now_ms,
             started_ms: 0,
             step: RoundStep::Repair,
-            started_after: false,
             generation: 0,
             next_cursor: ReplicationScanCursor::default(),
             out: RoundOutput {
@@ -1682,8 +1709,6 @@ impl<T: PageTransport> DrainRoundOperation<T> {
         let now_ms = self.started_ms.max(self.now_ms);
         self.out.scan_ms = now_ms.saturating_sub(self.started_ms);
         self.out.next_due_ms = scan.next_due_ms;
-        // A scan that started mid-queue and reached its end wraps to the start next.
-        let wrapped = self.started_after && scan.next_cursor.after.is_none();
         self.generation = scan.generation;
         self.next_cursor = scan.next_cursor;
         let scanned = scan.jobs.len();
@@ -1691,7 +1716,8 @@ impl<T: PageTransport> DrainRoundOperation<T> {
             .filter(|(_, job)| !self.is_busy(job))
             .collect();
         let skipped = jobs.len() < scanned;
-        self.out.has_more_due = self.out.repair.has_more || scan.has_more_due || wrapped || skipped;
+        self.out.left_out = skipped;
+        self.out.has_more_due = self.out.repair.has_more || scan.has_more_due || skipped;
         self.out.jobs = jobs.len();
         // Lag counts from the obligation, which a version's id dates, not from a retry's due
         // time.
@@ -1721,8 +1747,8 @@ impl<T: PageTransport> DrainRoundOperation<T> {
         let mut singles = std::mem::take(&mut self.out.singles);
         singles.extend(pages.single);
         singles.sort_by(|left, right| left.0.cmp(&right.0));
-        // Singles past the room stay due; the cursor stops at the last one taken, or wraps
-        // around when no room is left so later pages still run and skipped singles return.
+        // Singles past the room stay due; the cursor stops at the last one taken. Without any room
+        // it goes on, so that later pages still run.
         let dropped = singles.len().saturating_sub(self.single_room);
         if dropped > 0 {
             self.out.jobs = self.out.jobs.saturating_sub(dropped);
@@ -1731,11 +1757,13 @@ impl<T: PageTransport> DrainRoundOperation<T> {
                 self.next_cursor.generation = self.generation;
                 self.next_cursor.after = Some(last.clone());
             }
+            self.out.left_out |= singles.is_empty();
             self.out.has_more_due = true;
         }
         self.out.singles = singles;
         self.out.succeeded = pages.delivered;
         self.out.failed = pages.failed;
+        self.out.generation = self.next_cursor.generation;
         // Move the scan cursor before singles start so further rounds scan past this slice.
         let advance = AdvanceCursorOperation::new(std::mem::take(&mut self.next_cursor));
         self.call(RoundStep::CursorWrite, IoCall::child(advance))
@@ -2463,6 +2491,15 @@ mod step_tests {
             );
         }
 
+        /// Ends the last copy, after which the cursor goes back for the jobs that were left out.
+        fn last(&mut self, key: &str) -> Result<BlobDrainResult, BlobQueueError> {
+            assert_eq!(self.copied(key), None);
+            let rewind = self.batch.rewind.expect("the cursor goes back");
+            let moved = ChildOutcome::new(Ok::<_, BlobQueueError>(()));
+            self.member(rewind, Event::Child(moved))
+                .expect("the drain ends")
+        }
+
         fn running(&self) -> Vec<String> {
             let scopes = self
                 .batch
@@ -2553,8 +2590,9 @@ mod step_tests {
         assert_eq!(window.copied("late"), None);
         window.round(vec![long]);
         assert_eq!(window.running(), ["long"]);
-        let ended = window.copied("long").unwrap().unwrap();
+        let ended = window.last("long").unwrap();
         assert_eq!((ended.processed, ended.succeeded), (2, 2));
+        assert!(ended.has_more_due);
     }
 
     // When the first of two long copies ends, the next file of its sync starts beside the other.
@@ -2582,7 +2620,7 @@ mod step_tests {
         window.round(vec![long, copy_job(Some(3), 4, "late")]);
         assert_eq!(window.running(), ["late", "long"]);
         assert_eq!(window.copied("late"), None);
-        assert!(window.copied("long").unwrap().is_err());
+        assert!(window.last("long").is_err());
     }
 
     // What a round leaves out stays due: a clash, and what has no room behind the cursor.
@@ -2592,7 +2630,11 @@ mod step_tests {
         let busy = vec![JobLock::of(&rows[0].1)];
         let (found, _) = scan_round(busy, 64, rows.clone());
         assert_eq!((found.jobs, copy_key(&found.singles[0].1)), (1, "b"));
-        assert!(found.has_more_due);
+        assert!(found.has_more_due && found.left_out);
+
+        // A scan that finds nothing due rests, also at the end of a long queue.
+        let (found, _) = scan_round(Vec::new(), 64, Vec::new());
+        assert!(!found.has_more_due && !found.left_out);
 
         let moves = |generation, after| {
             let cursor = ReplicationScanCursor {
@@ -2605,10 +2647,11 @@ mod step_tests {
         let (found, moved) = scan_round(Vec::new(), 1, rows.clone());
         assert_eq!((found.jobs, found.singles.len()), (1, 1));
         assert_eq!(moved, moves(3, Some(found.singles[0].0.clone())));
-        assert!(found.has_more_due);
+        assert!(found.has_more_due && !found.left_out);
 
         let (found, moved) = scan_round(Vec::new(), 0, rows);
         assert_eq!((found.jobs, found.singles.len()), (0, 0));
-        assert_eq!((found.has_more_due, moved), (true, moves(4, None)));
+        assert!(found.has_more_due && found.left_out);
+        assert_eq!(moved, moves(4, None));
     }
 }
