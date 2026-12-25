@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::shutdown::MIN_SHUTDOWN_GRACE;
-use crate::startup::layout::{merge_command, old_stores};
+use crate::startup::layout::old_stores;
 use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
@@ -545,12 +545,6 @@ async fn old_stores_hold() {
         let graphs = temp.path().join("graphs");
         settings.metadata_storage_path = graphs.to_str().expect("utf8 path").to_string();
         assert_eq!(find(&settings), moved);
-        let (root, command) = (temp.path().display(), merge_command(&settings));
-        let named = format!(
-            "aruna-doctor merge-databases --database-path {root} --craqle-path {root}/graphs \
-             --sync-path {root}/moved"
-        );
-        assert_eq!(command, named);
 
         let storage = super::open_storage(&settings).expect("the node database opens");
         let acquired = Acquired::new(storage, TaskHandle::new());
@@ -559,8 +553,7 @@ async fn old_stores_hold() {
         let stop = tokio_util::sync::CancellationToken::new();
         let mut drained = false;
         let mut on_drain = || drained = true;
-        let held = (&moved[..], &*command);
-        let held = hold_start(listener, held, acquired, &stop, &mut on_drain);
+        let held = hold_start(listener, &moved, acquired, &stop, &mut on_drain);
         let probe = async {
             let answer = reqwest::get(health).await.expect("the ops server answers");
             let status = answer.status().as_u16();
@@ -570,10 +563,7 @@ async fn old_stores_hold() {
         };
         let (held, (status, reason)) = tokio::join!(held, probe);
         assert_eq!(status, 503);
-        for part in [
-            "Start the earlier release again",
-            "aruna-doctor merge-databases",
-        ] {
+        for part in ["3.0.0-alpha.159", "aruna-doctor migrate"] {
             assert!(reason.contains(part), "{part:?} is missing in {reason}");
         }
         assert!(matches!(held, Ok(None)) && drained);

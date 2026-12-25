@@ -217,13 +217,10 @@ pub(crate) async fn acquire(
     // The node runtime always exists here; a missing one is a concrete startup
     // error, never a scheduler-less handle that only looks started.
     let task_handle = TaskHandle::try_new().map_err(std::io::Error::other)?;
-    let unfinished = super::layout::merge_unfinished(&storage_handle);
-    if !old_stores.is_empty() || unfinished.map_err(ResolveError::from)? {
+    if !old_stores.is_empty() {
         let listener = TcpListener::bind(settings.ops_socket_addr).await?;
         let acquired = Acquired::new(storage_handle, task_handle);
-        let command = super::layout::merge_command(&settings);
-        let held = (&old_stores[..], &*command);
-        return hold_start(listener, held, acquired, stop, on_drain).await;
+        return hold_start(listener, &old_stores, acquired, stop, on_drain).await;
     }
     acquire_with_storage(
         settings,
@@ -237,10 +234,10 @@ pub(crate) async fn acquire(
 }
 
 /// Keeps a node up that must not start without the rows in `folders`, so that its health check
-/// tells why and its log names the `command` to run, until `stop`. Only the ops server runs.
+/// tells why and its log names them, until `stop`. Only the ops server runs.
 async fn hold_start(
     listener: TcpListener,
-    (folders, command): (&[std::path::PathBuf], &str),
+    folders: &[std::path::PathBuf],
     mut acquired: Acquired,
     stop: &tokio_util::sync::CancellationToken,
     on_drain: &mut impl FnMut(),
@@ -250,7 +247,6 @@ async fn hold_start(
     error!(
         event = "startup.old_stores",
         ?folders,
-        command,
         "{}",
         StorageFault::OldStores
     );

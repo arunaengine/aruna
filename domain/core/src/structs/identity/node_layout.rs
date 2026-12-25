@@ -9,27 +9,9 @@ pub const LAYOUT_NUMBER: u32 = 3;
 /// The row of the node state keyspace that holds the layout number. No sync path reads it.
 pub const LAYOUT_ROW: &[u8] = b"layout_number";
 
-/// What the keys begin with of the rows of the node state keyspace that tell how far a database of
-/// an earlier release was merged into this one. The prefix of its keyspaces here follows.
-pub const MERGE_ROWS: &[u8] = b"merged_store/";
-
 /// The row of the node state keyspace that `aruna-doctor migrate` leaves until the realm has decided
 /// over its rights, users and settings. Its value names what is open.
 pub const MIGRATION_ROW: &[u8] = b"open_migration";
-
-/// The row of [`MERGE_ROWS`] for the keyspaces that begin with `prefix`.
-pub fn merge_row(prefix: &str) -> Vec<u8> {
-    [MERGE_ROWS, prefix.as_bytes()].concat()
-}
-
-/// How far a database of an earlier release was merged into the node database.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum StoreMerge {
-    /// Its rows here may be incomplete, so nobody may use them.
-    Begun,
-    /// Every row is here. The hash is that of its rows as they were merged.
-    Done([u8; 32]),
-}
 
 /// Exit status of a node that refused its database for another layout number, so a supervisor
 /// tells "use the release that wrote the data" apart from a crash (1).

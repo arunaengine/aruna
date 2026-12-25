@@ -116,9 +116,9 @@ pub enum StorageFault {
     WorkerStuck(Duration),
     #[error(
         "the node does not start: an earlier release kept its document sync state or its metadata \
-         graphs in a database of its own, and this release would lose them. Start the earlier \
-         release again, or stop the node and run `aruna-doctor merge-databases` of this release; \
-         the log names the whole command"
+         graphs in a database of its own, and this release would lose them. Only data of release \
+         3.0.0-alpha.159 can be brought here, with `aruna-doctor migrate`. For any other, start the \
+         release that wrote the data; the log names the folders"
     )]
     OldStores,
 }

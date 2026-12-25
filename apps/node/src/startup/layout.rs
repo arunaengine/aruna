@@ -9,13 +9,11 @@ use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::{
     METADATA_INDEX_KEYSPACE, NODE_STATE_KEYSPACE, RECENT_INDEX_KEYSPACE, RETIRED_KEYSPACES,
 };
-use aruna_core::structs::identity::node_layout::{
-    LAYOUT_NUMBER, MERGE_ROWS, MIGRATION_ROW, REFUSED_EXIT_CODE, StoreMerge,
-};
+use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, MIGRATION_ROW, REFUSED_EXIT_CODE};
 use aruna_ops_identity::node_layout::{CheckLayoutOperation, LayoutError, LayoutStart};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::handle::StorageHandle;
-use commonstorage::{DatabaseKind, KeyspaceOptions, Readable};
+use commonstorage::{DatabaseKind, KeyspaceOptions};
 use std::path::{Path, PathBuf};
 use tracing::{error, info};
 
@@ -60,38 +58,6 @@ pub(crate) fn old_stores(settings: &Settings) -> Result<Vec<PathBuf>, DatabaseRe
         }
     }
     Ok(held)
-}
-
-/// Whether the doctor began to bring the [`old_stores`] into this database and did not end, so
-/// that rows are missing here even if their old folder is gone.
-pub(crate) fn merge_unfinished(storage: &StorageHandle) -> Result<bool, DatabaseRefused> {
-    let Some(database) = storage.database() else {
-        return Ok(false);
-    };
-    let Some(states) = database.existing_keyspace(NODE_STATE_KEYSPACE)? else {
-        return Ok(false);
-    };
-    for row in database.snapshot().prefix(&states, MERGE_ROWS) {
-        let (_, value) = row.into_inner()?;
-        if !matches!(postcard::from_bytes(&value), Ok(StoreMerge::Done(_))) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// The doctor command that brings the [`old_stores`] of a stopped node into its database.
-pub(crate) fn merge_command(settings: &Settings) -> String {
-    let main = Path::new(&settings.storage_path);
-    let mut command = format!(
-        "aruna-doctor merge-databases --database-path {}",
-        word(main)
-    );
-    push_metadata(&mut command, settings);
-    if let Some(folder) = &settings.old_sync_path {
-        command.push_str(&format!(" --sync-path {}", word(folder)));
-    }
-    command
 }
 
 /// Checks the layout number of the store at `database_path` before the node reads its rows
@@ -522,33 +488,6 @@ mod tests {
         );
         assert_eq!(refused.exit_code(), 1);
         assert_eq!(layout_row(&storage).await, None);
-    }
-
-    // Rows of a merge that did not end are incomplete, whether or not the old folder is there.
-    #[tokio::test]
-    async fn finds_unfinished_merge() {
-        use aruna_core::structs::identity::node_layout::merge_row;
-        let begun = postcard::to_allocvec(&StoreMerge::Begun).expect("a state encodes");
-        let done = postcard::to_allocvec(&StoreMerge::Done([7; 32])).expect("a state encodes");
-        for (rows, unfinished) in [
-            (vec![], false),
-            (
-                vec![("sync/", done.clone()), ("graph/", done.clone())],
-                false,
-            ),
-            (vec![("sync/", done), ("graph/", begun)], true),
-            (vec![("graph/", b"unreadable".to_vec())], true),
-        ] {
-            let temp = tempdir().expect("temp dir");
-            let rows: Vec<_> = (rows.into_iter())
-                .map(|(prefix, state)| (merge_row(prefix), state))
-                .collect();
-            let rows: Vec<_> = (rows.iter())
-                .map(|(key, state)| (&key[..], state.clone()))
-                .collect();
-            let storage = store_with(&temp, &rows).await;
-            assert_eq!(merge_unfinished(&storage).expect("rows read"), unfinished);
-        }
     }
 
     #[test]
