@@ -146,7 +146,9 @@ pub struct ImportPreview {
         (status = 403, description = "No WRITE on the tables, or the bucket is vault locked", body = ErrorResponse),
         (status = 404, description = "No such bucket", body = ErrorResponse),
         (status = 413, description = "The file is larger than 32 MiB", body = ErrorResponse),
-        (status = 503, description = "Every query worker slot is busy, or none is available", body = ErrorResponse)
+        (status = 422, description = "The file could not be read (`query_failed`)", body = ErrorResponse),
+        (status = 503, description = "Every query worker slot is busy, or none is available", body = ErrorResponse),
+        (status = 504, description = "The preview exceeded the query time limit (`query_deadline`)", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

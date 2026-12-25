@@ -623,7 +623,7 @@ async fn session_refusal_explains() {
     let body = denied_body(refused, "a non-member cannot start a session");
     let message = body["error"].as_str().unwrap_or_default();
     assert!(
-        message.contains("write permission on the group and on the workspace bucket"),
+        message.contains("write permission on the group, on the workspace bucket"),
         "{message}"
     );
     assert!(!message.contains("own that job"), "{message}");

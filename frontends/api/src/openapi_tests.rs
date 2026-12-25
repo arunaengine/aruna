@@ -1307,6 +1307,11 @@ fn documents_query_refusals() {
         ),
         ("/data/buckets/{bucket}/sql", "post", &["409", "504"][..]),
         (
+            "/data/buckets/{bucket}/tables/import/preview",
+            "post",
+            &["422", "504"][..],
+        ),
+        (
             "/data/buckets/{bucket}/tables/{namespace}/{table}/inspect",
             "get",
             &["422", "504"][..],

@@ -975,8 +975,9 @@ path.
 - `truncated` says more entries may follow; `next_cursor` is then set and passed back as `cursor`
   with the same `path` to read the next page. A page can be short or even empty while more follow.
 - S3 sources read a level as the keys below it and continue after the last key read, so a page
-  passing through a large subdirectory can hold few entries. Sources without a provider cursor (`http`,
-  `webdav`) re-list from the start and skip; `webdav` refuses to continue past 250000 entries with 400."#,
+  passing through a large subdirectory can hold few entries. Sources without a provider cursor
+  (`http`, `webdav`) re-list from the start and skip. `webdav` reads the whole folder for each
+  page, so a folder with more than 250000 entries is refused with 400, also on the first page."#,
     params(
         ("group_id" = String, Path, description = "Group that owns the connector, as a 26-character ULID"),
         ("connector_id" = String, Path, description = "Connector to browse, as a 26-character ULID"),

@@ -243,8 +243,8 @@ pub struct ImportRenamesResponse {
   `prefix` = `key_prefix` does. Files already in a linked folder stay where they are. While a
   move of the bucket with another prefix is unfinished, the rule is not created (409).
 - Deleting an object in Aruna only removes Aruna's record and leaves imported bytes on the backend.
-  Only a purge job with `delete_storage_files` and `organize/duplicates` delete linked files, each
-  at its exact recorded backend version once nothing else reads it.
+  Three jobs do remove linked files: a purge with `delete_storage_files`, `organize/duplicates`,
+  and a rename of linked files, which takes the old name away.
 - The rule is node-local.
 - On a backend without a fixed bucket the first folder of `backend_prefix` and of the write folder
   names a bucket. Each such bucket is found or created and tested with a write and a delete

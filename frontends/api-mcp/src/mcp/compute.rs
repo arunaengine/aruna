@@ -1048,7 +1048,8 @@ fn submit_error(error: crate::error::ServerError) -> CallToolResult {
         ),
         crate::error::ServerError::Forbidden => explained(
             error,
-            "the caller needs write permission on the group and on the workspace bucket",
+            "the caller needs write permission on the group, on the workspace bucket and on each \
+             mounted folder",
         ),
         error => server_error(error),
     }
