@@ -1358,6 +1358,22 @@ async fn old_edit_waits() {
         snapshot: Some(snapshot),
     };
     assert!(edit.restates());
+    // An old edit that closed the document keeps it closed when its shard leaves and comes back.
+    let mut private = edit.clone();
+    private.record.public = false;
+    let placement = private.record.placement;
+    let (node, realm) = revised_node(&revisions(&[true])).await;
+    let private = [Change::Event(private)];
+    node.receive(&private).await;
+    assert!(node.follow_up(&private).await);
+    node.materialize(true).await;
+    assert!(!is_open(&node));
+    move_aside(&node, document(1)).await;
+    let enter = ShardRecordsOperation::new(REALM, placement);
+    drive(enter, &node.context).await.unwrap();
+    assert!(!is_open(&node), "nobody opened the document again");
+    assert!(open_names(&node, realm).await.is_empty());
+
     let mut changes = revisions(&[true]);
     changes.push(Change::Event(edit));
     for as_set in [true, false] {
