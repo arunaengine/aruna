@@ -163,6 +163,7 @@ pub(crate) fn empty_extras(tool: &str) -> aruna_core::request_policy::PolicyRequ
         params: BTreeMap::new(),
         headers: BTreeMap::new(),
         body: None,
+        session_narrows: false,
     }
 }
 
@@ -190,6 +191,7 @@ pub(crate) fn tool_extras<T: serde::Serialize>(
         params,
         headers: BTreeMap::new(),
         body: None,
+        session_narrows: false,
     })
 }
 

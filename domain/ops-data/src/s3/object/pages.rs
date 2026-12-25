@@ -868,6 +868,7 @@ impl<O: PageObject> LocalPartOperation<O> {
             caller: LinkCaller {
                 auth,
                 credential: (String::new(), self.group_id, expiry),
+                session_narrows: false,
             },
             realm_id: node.realm_id,
             node: LinkNode {
