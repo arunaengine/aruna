@@ -5,9 +5,10 @@
 use crate::git::{command, exchange};
 use aruna_core::git::{GitSnapshot, LfsObject, LinkedObject, MAX_GIT_BYTES, MergeOutcome, Refs};
 use aruna_core::repo_layout::{
-    ARUNA_FILE, CRATE_FILE, INVESTIGATION, Layout, metadata_layout, metadata_text,
+    ARUNA_FILE, CRATE_FILE, INVESTIGATION, Layout, is_file, metadata_layout, metadata_text,
 };
 use aruna_core::structs::checksum::{HASH_SHA256, Hasher};
+use aruna_core::structs::storage::data::identity::{DataIdentity, text_values};
 use aruna_core::structs::storage::dataset_location::DatasetLocation;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -455,6 +456,13 @@ fn entities(value: &Value) -> Vec<String> {
     graph
 }
 
+/// Whether a file entity of a Git copy still names an Aruna object: those in the copy name a path.
+fn names_object(entity: &Value) -> bool {
+    let locations = text_values(entity.get("contentUrl"));
+    let names = |id: &str| DataIdentity::read(id, &locations).is_aruna();
+    is_file(entity) && entity["@id"].as_str().is_some_and(names)
+}
+
 /// Brings graph changes onto a client-edited main without replacing equivalent client files.
 /// Workbooks change only when their ISA meaning differs from the graph's generated ARC.
 /// A file main still holds as the `previous` snapshot wrote it is no client file.
@@ -570,6 +578,20 @@ async fn reconcile(
             if placed.contains(&object.oid) && !files.contains_key(&path) {
                 removed.push(path);
             }
+        }
+    }
+    // A file taken out of the dataset leaves main too, unless a client changed it. An entity still
+    // naming a stored object is one nobody could read now, so nothing counts as taken out then.
+    let unread = (derived["@graph"].as_array().into_iter().flatten()).any(names_object);
+    for (path, object) in written.iter().filter(|_| !unread) {
+        if files.contains_key(path) || removed.contains(path) {
+            continue;
+        }
+        let existing = command(directory, &["show", &format!("{main}:{path}")])
+            .await
+            .ok();
+        if existing.as_deref().map(content).as_ref() == Some(object) {
+            removed.push(path.clone());
         }
     }
     if overlay.is_empty() && removed.is_empty() {

@@ -367,6 +367,59 @@ async fn follows_replaced_files() {
     assert_eq!(size, large.len().to_string());
 }
 
+// A linked file removed in Aruna leaves main when untouched, and stays if a client changed it.
+#[tokio::test]
+async fn removes_unlinked_files() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path();
+    git(path, &["init", "-q", "--initial-branch=main"]).await;
+    let (live, linked) = stored();
+    let mut refs = Refs::new();
+    let advance = async |live: &Value, objects: Vec<LinkedObject>, refs: &mut Refs| {
+        let mut source = snapshot(live.to_string());
+        source.objects = objects;
+        let (aruna, main) = crate::arc::generate(path, source, refs)
+            .await
+            .expect("generate runs")
+            .expect("plain snapshot");
+        let main = main.expect("main follows");
+        git(path, &["reset", "-q", "--hard", &main]).await;
+        refs.insert("refs/heads/aruna".into(), aruna);
+        refs.insert("refs/heads/main".into(), main);
+    };
+    advance(&live, vec![linked.clone()], &mut refs).await;
+    let pushed = commit(path, &[("notes.txt", "kept\n")], &[]).await;
+    refs.insert("refs/heads/main".into(), pushed);
+    // The dataset still names the file, but its object cannot be read now: main keeps it.
+    advance(&live, Vec::new(), &mut refs).await;
+    let listing = tree(path, &refs["refs/heads/main"]).await;
+    assert!(
+        listing.iter().any(|name| name == "data/c.csv"),
+        "{listing:?}"
+    );
+    advance(&live, vec![linked.clone()], &mut refs).await;
+    let empty = document(json!([]), Vec::new());
+    advance(&empty, Vec::new(), &mut refs).await;
+    let listing = tree(path, &refs["refs/heads/main"]).await;
+    assert!(
+        !listing.iter().any(|name| name == "data/c.csv"),
+        "{listing:?}"
+    );
+    assert!(
+        listing.iter().any(|name| name == "notes.txt"),
+        "{listing:?}"
+    );
+
+    // Re-link, let a client replace the file on main, then remove it in Aruna: client's stays.
+    advance(&live, vec![linked], &mut refs).await;
+    let client = pointer(&"c".repeat(64));
+    let pushed = commit(path, &[("data/c.csv", client.as_str())], &[]).await;
+    refs.insert("refs/heads/main".into(), pushed);
+    advance(&empty, Vec::new(), &mut refs).await;
+    let file = format!("{}:data/c.csv", refs["refs/heads/main"]);
+    assert_eq!(git(path, &["show", &file]).await, client.trim_end());
+}
+
 // A linked LICENSE is a file like any other here, and a file a client made executable stays so.
 #[cfg(unix)]
 #[tokio::test]
