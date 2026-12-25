@@ -1426,6 +1426,42 @@ async fn publish_consumes_markers() {
     assert_eq!(group.counters.logical_bytes, 10);
 }
 
+// The full publish of a start waits before one of its calls while a change of the counters comes and
+// is published too. Whoever writes last, the snapshot shows the newer counters.
+#[tokio::test(start_paused = true)]
+async fn newest_reading_stays() {
+    for at in 0.. {
+        let ctx = memory_context();
+        let group_id = Ulid::from_bytes([5; 16]);
+        write_counters(&ctx, usage_group_key(group_id), logical(3)).await;
+        let publish = |full| publish_usage_snapshots(&ctx, node(1), RealmId([4; 32]), full);
+        let pause = MemoryStorage::pause(&ctx.storage_handle, at);
+        let mut start = std::pin::pin!(publish(true));
+        tokio::select! {
+            biased;
+            _ = &mut start => {
+                assert!(at > 5, "the publish makes too few calls");
+                break;
+            }
+            () = pause.reached() => {}
+        }
+        write_counters(&ctx, usage_group_key(group_id), logical(7)).await;
+        write_node_stat(&ctx, dirty_group_key(group_id), vec![1]).await;
+        let mut change = std::pin::pin!(publish(false));
+        // Paused time passes only when nothing can go on, so by then this one has ended or waits.
+        let second = std::time::Duration::from_secs(1);
+        let ended = tokio::time::timeout(second, &mut change).await;
+        pause.resume();
+        start.await.unwrap();
+        if ended.is_err() {
+            change.await.unwrap();
+        }
+        let snapshot = read_node_stat(&ctx, usage_snapshot_key(group_id, node(1))).await;
+        let snapshot = NodeUsageSnapshot::from_bytes(&snapshot.unwrap()).unwrap();
+        assert_eq!(snapshot.counters.logical_bytes, 7, "call {at}");
+    }
+}
+
 /// The usage snapshot of the group announced last, as the outbox holds it.
 async fn announced_usage(ctx: &DriverContext) -> (Vec<u8>, DocumentChange) {
     let rows = scan_prefix(&ctx.storage_handle, SYNC_OUTBOX_KEYSPACE, b"").await;
