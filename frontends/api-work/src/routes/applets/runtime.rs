@@ -83,6 +83,9 @@ pub struct SessionBody {
     pub can_run: bool,
     /// The most bytes one upload may hold.
     pub upload_bytes: Option<u64>,
+    /// Days after which this guest's files are deleted; left out for a signed-in visitor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiry_days: Option<u32>,
     pub caps: CapsBody,
 }
 
@@ -190,7 +193,8 @@ are allowed.
 **Behavior**
 - The pseudonym is a keyed hash of the account or guest id; the raw guest id is never stored.
 - A group members applet needs a visitor who reads the group's data; a private applet and a
-  preview need the creator or an approver."#,
+  preview need the creator or an approver.
+- `expiry_days` tells a guest after how many days their files are deleted."#,
     params(("applet_id" = String, Path, description = "Applet id; an unparseable id is 404")),
     responses(
         (status = 200, description = "The visitor and what the page may do", body = SessionBody),
@@ -219,6 +223,9 @@ pub async fn session(
         (Some(policy), true) => Some(policy.file_bytes),
         _ => applet.grants.limits.upload_bytes,
     };
+    let expiry_days = (applet.guests.as_ref())
+        .map(|policy| policy.expiry_days)
+        .filter(|days| caller.visit.guest && *days > 0);
     Ok(Json(SessionBody {
         applet_id: applet.applet_id.to_string(),
         pseudonym: caller.visit.pseudonym,
@@ -228,6 +235,7 @@ pub async fn session(
         can_submit,
         can_run,
         upload_bytes,
+        expiry_days,
         caps: CapsBody {
             hourly: caps.hourly,
             daily: caps.daily,
@@ -700,7 +708,8 @@ mod tests {
     use aruna_api::server::{Server, ServerConfig};
     use aruna_compute::registry::ExecutorRegistry;
     use aruna_core::applet::record::{
-        Embedding, Folder, Grants, GuestPolicy, Lifecycle, applet_key,
+        Embedding, Folder, Grants, GuestPolicy, Lifecycle, SubmissionReceipt, applet_key,
+        submission_key,
     };
     use aruna_core::applet::settings::{AppletSettings, HostingSettings};
     use aruna_core::effects::StorageEffect;
@@ -713,10 +722,12 @@ mod tests {
     use aruna_core::user::id::UserId;
     use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowHost};
     use aruna_ops_work::applets::AppletError;
+    use aruna_ops_work::applets::expiry::ExpireGuestsOperation;
+    use aruna_runner::testing::read_value;
     use tower::ServiceExt;
 
     use super::*;
-    use crate::routes::applets::realm_config;
+    use crate::routes::applets::{applet_body, realm_config};
     use crate::tests::distributed::{BUCKET, node_state, write};
     use crate::tests::realms::admin_state;
     use crate::tests::routes::test_state;
@@ -815,9 +826,9 @@ mod tests {
         }
     }
 
-    /// What the REST server answers a guest who uploads `size` bytes to a public applet that
-    /// takes files of at most 3 MiB, in a group with `quota` bytes.
-    async fn guest_upload(size: usize, quota: Option<u64>) -> (StatusCode, serde_json::Value) {
+    /// A REST server with a public applet that takes files of at most 3 MiB from guests and keeps
+    /// them for a day, in a group with `quota` bytes.
+    async fn guest_server(quota: Option<u64>) -> (Arc<ServerState>, axum::Router, Applet) {
         let node = node_state().await;
         let (realm_id, node_id) = (node.owner.realm_id, node.state.get_node_id());
         let user_node = NodeCapabilities::user_node(realm_id).unwrap();
@@ -879,21 +890,76 @@ mod tests {
             max_body_size: MAX_BODY_SIZE,
             cors: Default::default(),
         };
-        let applet_id = applet.applet_id;
-        let uri = format!("/api/v1/edge/v1/applets/{applet_id}/uploads?name=reads.fasta");
-        let request = axum::http::Request::post(uri)
+        let state = Arc::new(state);
+        let router = Server::new(state.clone(), config).build_router();
+        (state, router, applet)
+    }
+
+    /// The status and body `router` answers a guest at `path` of the applet.
+    async fn guest_call(
+        router: axum::Router,
+        applet: &Applet,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> (StatusCode, serde_json::Value) {
+        let uri = format!("/api/v1/edge/v1/applets/{}/{path}", applet.applet_id);
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let body = body.unwrap_or_default();
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
             .header("x-aruna-edge-key", "edge-secret")
             .header("x-aruna-guest", "guest")
-            .header(axum::http::header::CONTENT_LENGTH, size)
-            .body(axum::body::Body::from(vec![7; size]))
+            .header(axum::http::header::CONTENT_LENGTH, body.len())
+            .body(axum::body::Body::from(body))
             .unwrap();
-        let router = Server::new(Arc::new(state), config).build_router();
         let response = router.oneshot(request).await.unwrap();
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
         let text = String::from_utf8(body.unwrap().to_vec()).unwrap();
         let body = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
         (status, body)
+    }
+
+    async fn guest_upload(size: usize, quota: Option<u64>) -> (StatusCode, serde_json::Value) {
+        let (_state, router, applet) = guest_server(quota).await;
+        let body = Some(vec![7; size]);
+        guest_call(router, &applet, "uploads?name=reads.fasta", body).await
+    }
+
+    // A plain upload of a guest leaves a receipt, the proof that its expiry needs.
+    #[tokio::test]
+    async fn guest_upload_receipted() {
+        let (state, router, applet) = guest_server(None).await;
+        let body = Some(vec![7; 10]);
+        let (status, body) = guest_call(router, &applet, "uploads?name=a.fasta", body).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let version_id = Ulid::from_string(body["version_id"].as_str().unwrap()).unwrap();
+        let key = submission_key(applet.applet_id, version_id).to_vec();
+        let row = read_value(&state.get_ctx().storage_handle, APPLETS_KEYSPACE, key).await;
+        let receipt = SubmissionReceipt::from_bytes(&row.expect("a receipt")).unwrap();
+        assert!(receipt.guest && receipt.files.is_empty());
+        assert_eq!(receipt.key, body["key"].as_str().unwrap());
+    }
+
+    // The visitor's page gets the number of days, the applet the first moment of a deletion.
+    #[tokio::test]
+    async fn answers_name_days() {
+        let (state, router, mut applet) = guest_server(None).await;
+        let (status, body) = guest_call(router, &applet, "session", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["expiry_days"], 1);
+        let before = applet_body(&state, &applet).await.unwrap();
+        assert_eq!(before.guest_deletion_at, None);
+        let first_pass = ExpireGuestsOperation::new(&applet, state.get_realm_id(), 1_000);
+        drive(first_pass, &state.get_ctx()).await.unwrap();
+        applet.guests = None;
+        let after = applet_body(&state, &applet).await.unwrap();
+        let first = Some("1970-01-02T00:00:01+00:00".to_string());
+        assert_eq!(after.guest_deletion_at, first);
+        applet.lifecycle = Lifecycle::TakenDown;
+        let ended = applet_body(&state, &applet).await.unwrap();
+        assert_eq!(ended.guest_deletion_at, None);
     }
 
     // The applet's own file size decides, never the general body limit of the REST server.

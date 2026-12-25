@@ -105,6 +105,7 @@ pub struct GuestBody {
     pub file_bytes: u64,
     pub hourly: u32,
     pub daily: u32,
+    /// Days after which the files of guests are deleted.
     pub expiry_days: u32,
 }
 
@@ -174,6 +175,10 @@ pub struct AppletBody {
     pub grants: GrantsBody,
     pub embedding: EmbeddingBody,
     pub guests: Option<GuestBody>,
+    /// The first moment at which files of guests may be deleted, also after guests were switched
+    /// off; left out when guests were never on and by nodes that do not host the applet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_deletion_at: Option<String>,
     pub domains: Vec<DomainBody>,
     pub pending: Option<PendingBody>,
     pub account: Option<String>,
@@ -504,8 +509,9 @@ fn pending_body(request: &ApprovalRequest) -> PendingBody {
 }
 
 impl AppletBody {
-    /// The record as callers see it, with the serving state of this moment.
-    pub fn new(applet: &Applet, serving: Serving) -> Self {
+    /// The record as callers see it, with the serving state of this moment and the first moment
+    /// a file of a guest may go.
+    pub fn new(applet: &Applet, serving: Serving, guest_deletion_ms: Option<u64>) -> Self {
         Self {
             applet_id: applet.applet_id.to_string(),
             group_id: applet.group_id.to_string(),
@@ -525,6 +531,7 @@ impl AppletBody {
                 origins: applet.embedding.origins.clone(),
             },
             guests: applet.guests.as_ref().map(GuestBody::from),
+            guest_deletion_at: guest_deletion_ms.map(rfc3339),
             domains: applet.domains.iter().map(domain_body).collect(),
             pending: applet.pending.as_ref().map(pending_body),
             account: applet.account.map(|account| account.to_string()),
