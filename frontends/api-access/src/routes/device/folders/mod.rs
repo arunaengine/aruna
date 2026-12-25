@@ -851,6 +851,7 @@ for.
         (status = 400, description = "Malformed body, malformed ids or hashes", body = ErrorResponse),
         (status = 403, description = "The caller is not the user this device is enrolled for", body = ErrorResponse),
         (status = 404, description = "No such folder or entry, or this node is not a user node", body = ErrorResponse),
+        (status = 409, description = "The device refused the file action, for example because the file is missing or not a regular file; the entry is unchanged and the attempt is audited", body = ErrorResponse),
         (status = 412, description = "The bytes changed since the owner saw them, or `expected` is missing for a replacement; the file is preserved and the attempt is audited", body = ErrorResponse),
         (status = 503, description = "The remote version or the device store is unavailable", body = ErrorResponse)
     ),
@@ -896,10 +897,18 @@ async fn act_on_entry(
         },
     );
     let record = drive(action, &context).await.map_err(ServerError::from)?;
-    if record.outcome == ActionOutcome::Stale {
-        return Err(ServerError::PreconditionFailed(
-            "the file changed since the owner saw it".to_string(),
-        ));
+    match record.outcome {
+        ActionOutcome::Applied => {}
+        ActionOutcome::Stale => {
+            return Err(ServerError::PreconditionFailed(
+                "the file changed since the owner saw it".to_string(),
+            ));
+        }
+        ActionOutcome::Failed { reason } => {
+            return Err(ServerError::Conflict(format!(
+                "the device could not do this: {reason}"
+            )));
+        }
     }
     // The entry of a file that is in the trash is gone, so the answer tells what became of it.
     if record.trashed_to.is_some() {

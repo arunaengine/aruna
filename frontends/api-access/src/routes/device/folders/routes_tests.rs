@@ -886,6 +886,37 @@ async fn removal_reports_success() {
     assert_eq!(std::fs::read(trashed).unwrap(), b"local");
 }
 
+// A removal the device refuses leaves the entry alone and answers an error, never 200.
+#[tokio::test]
+async fn refused_remove_errors() {
+    let (fixture, _fired) = local_setup().await;
+    let root = tempfile::tempdir().unwrap();
+    let id = Ulid::from_bytes([33u8; 16]);
+    let path = root.path().to_str().unwrap();
+    let folder = sample_folder(id, &fixture, path, FolderState::Active);
+    seed_row(&fixture.state, folder_entry(&folder).unwrap()).await;
+    let base = base_entry(id, "missing.txt", &sample_base()).unwrap();
+    seed_row(&fixture.state, base).await;
+    let expected = ExpectedBytes {
+        fingerprint: "fp".to_string(),
+        blake3: hex_hash(&[1u8; 32]),
+        remote_version: None,
+    };
+    let error = act_on_entry(
+        State(fixture.state.clone()),
+        OwnerAuth(owner_auth(&fixture)),
+        Path((id.to_string(), "missing.txt".to_string())),
+        JsonBody(EntryActionRequest {
+            action: EntryAction::RemoveLocal,
+            expected: Some(expected),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::CONFLICT);
+    assert!(error.to_string().contains("Missing"), "{error}");
+}
+
 #[tokio::test]
 async fn folder_action_guard() {
     let fixture = setup().await;
