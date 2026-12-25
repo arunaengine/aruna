@@ -966,10 +966,10 @@ At its end the command prints the rows and the checksum of each keyspace and the
   were written to.
 - The command names the entries of the old folder that it did not copy. Move `blobstore/` into the
   new folder when `CONTENT_DIR` is not set. `spool/` and other temporary folders are created again.
-- Folders outside the old one that settings name, such as `ARUNA_VFS_STAGE_DIR`, are not copied. Keep
-  them and their settings.
 - If `CRAQLE_STORAGE_PATH` is set, name that folder with `--craqle-path`. The copy holds it in
   `craqle/`. Move it to a new folder and change the setting, or remove the setting.
+- Other folders outside the old one that settings name, such as `ARUNA_VFS_STAGE_DIR`, are not
+  copied. Keep them and their settings as they are.
 
 > [!CAUTION]
 > Once the node has started on the copy, never start the old folder again as this node. Both would

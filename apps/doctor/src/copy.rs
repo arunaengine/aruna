@@ -175,8 +175,8 @@ fn next_steps(request: &CopyRequest, output: &CopyOutput) -> Vec<String> {
         ));
     }
     steps.push(format!(
-        "Folders outside {from} that settings name, such as ARUNA_VFS_STAGE_DIR, were not copied. \
-         Keep them and the settings as they are."
+        "Other folders outside {from} that settings name, such as ARUNA_VFS_STAGE_DIR, were not \
+         copied. Keep them and their settings as they are."
     ));
     steps.push(format!(
         "Set ARUNA_DATABASE={} and start the node.",
