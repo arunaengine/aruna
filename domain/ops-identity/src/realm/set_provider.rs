@@ -341,7 +341,7 @@ impl ProviderWrite {
                 AdminDocumentOperation::ConfigFederationSet {
                     settings: Box::new(settings),
                 },
-                self.write.ids.mint(self.write.now_ms),
+                self.write.ids.mint_event(self.write.now_ms),
             )?);
             apply_reducer_federation(&mut document, &reducer_state);
             self.federation_changed = true;
