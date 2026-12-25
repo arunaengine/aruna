@@ -726,6 +726,9 @@ async fn opening_checks_window() -> Result<(), Box<dyn std::error::Error>> {
         kinds,
         ["scaffold", "apply_batch", "apply_batch", "checkpoint"]
     );
+    let checkpoint = events.last().map(|event| &event.payload);
+    let expected = MetadataEventPayload::Checkpoint { snapshot: None };
+    assert!(checkpoint == Some(&expected), "it was still closed");
     assert!(!window_due(3).await?, "a checkpoint asks for no other one");
     let opened = format!("\"{}\"", text("b", 12));
     let early = open_names(&test).await?;
@@ -820,37 +823,44 @@ async fn closed_change_waits() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-// The checkpoint that follows a closing arrives before it. An open document shows none of the new
-// words until the closing is there, and then it closes.
+// The checkpoint that follows a closing arrives before it, together with the change that opened the
+// document or after it. Nobody reads the private words, and the closing still counts.
 #[tokio::test]
 async fn checkpoint_before_closing() -> Result<(), Box<dyn std::error::Error>> {
-    let source = build_offline_context().await?;
-    let reader = build_offline_context().await?;
-    let record = built_document(&source, "datasets/early-checkpoint").await?;
-    seed_group(&reader, record.group_id).await?;
-    replace_crate(&source, &record, (true, "Open words")).await?;
-    process_materialization_batch(&source.context).await?;
-    let events = read_create_events(&source, record.document_id).await?;
-    deliver_changes(&reader.context, events).await;
-    assert_eq!(open_names(&reader).await?, ["\"Open words\""]);
+    for opened in [true, false] {
+        let source = build_offline_context().await?;
+        let reader = build_offline_context().await?;
+        let record = built_document(&source, "datasets/early-checkpoint").await?;
+        seed_group(&reader, record.group_id).await?;
+        replace_crate(&source, &record, (true, "Open words")).await?;
+        process_materialization_batch(&source.context).await?;
+        let mut events = read_create_events(&source, record.document_id).await?;
+        let mut together = Vec::new();
+        if !opened {
+            together.extend(events.pop());
+        }
+        deliver_changes(&reader.context, events).await;
+        assert_eq!(open_names(&reader).await?.len(), usize::from(opened));
 
-    let closed = replace_crate(&source, &record, (false, "Private words")).await?;
-    process_materialization_batch(&source.context).await?;
-    let graph_iri = record.graph_iri.clone();
-    let read = MetadataEffect::GraphSnapshot { graph_iri };
-    let read = aruna_runner::testing::send_metadata_effect(&source.context, read).await;
-    let Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) = read else {
-        panic!("the graph is read");
-    };
-    let events = read_create_events(&source, record.document_id).await?;
-    let closing = events.last().ok_or("the logged closing")?.clone();
-    let mut checkpoint = later(closing.clone(), &closed);
-    let snapshot = Some(snapshot);
-    checkpoint.payload = MetadataEventPayload::Checkpoint { snapshot };
-    deliver_changes(&reader.context, vec![checkpoint]).await;
-    assert_eq!(open_names(&reader).await?, ["\"Open words\""]);
-    deliver_changes(&reader.context, vec![closing]).await;
-    assert!(open_names(&reader).await?.is_empty());
+        let closed = replace_crate(&source, &record, (false, "Private words")).await?;
+        process_materialization_batch(&source.context).await?;
+        let graph_iri = record.graph_iri.clone();
+        let read = MetadataEffect::GraphSnapshot { graph_iri };
+        let read = aruna_runner::testing::send_metadata_effect(&source.context, read).await;
+        let Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) = read else {
+            panic!("the graph is read");
+        };
+        let events = read_create_events(&source, record.document_id).await?;
+        let closing = events.last().ok_or("the logged closing")?.clone();
+        let mut checkpoint = later(closing.clone(), &closed);
+        let snapshot = Some(snapshot);
+        checkpoint.payload = MetadataEventPayload::Checkpoint { snapshot };
+        together.push(checkpoint);
+        deliver_changes(&reader.context, together).await;
+        assert_eq!(open_names(&reader).await?, ["\"Open words\""]);
+        deliver_changes(&reader.context, vec![closing]).await;
+        assert!(open_names(&reader).await?.is_empty());
+    }
     Ok(())
 }
 

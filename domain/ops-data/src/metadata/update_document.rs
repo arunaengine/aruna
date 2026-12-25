@@ -600,6 +600,9 @@ impl UpdateCommitOperation {
                 )
                 .into());
             };
+            // The graph of a closed document stays here, also while an opening is still built.
+            let open = self.stored.as_ref().is_some_and(|stored| stored.public);
+            let snapshot = snapshot.filter(|_| open);
             return Ok(MetadataEventPayload::Checkpoint { snapshot });
         }
         let (Some(batch), Some(authored)) = (

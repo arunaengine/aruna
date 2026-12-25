@@ -1582,6 +1582,29 @@ fn device_revision_advances() {
     }
 }
 
+// A checkpoint carries the graph only if everybody may read the document already. One that is made
+// while the change that opens the document is built names it as public, but the graph stays here.
+#[test]
+fn closed_checkpoint_empty() {
+    for open in [true, false] {
+        let mut record = record(&actor());
+        record.public = open;
+        let mut commit = commit(&record, UpdateDocumentMutation::Checkpoint);
+        commit.snapshot = Some(Some(Box::new(craqle::GraphReplicaSnapshot {
+            graph: craqle::GraphId::new(&record.graph_iri),
+            clock: craqle::VectorClock::default(),
+            quads: Vec::new(),
+        })));
+        to_sidecars(&mut commit, &record).unwrap();
+        let event = commit.update_event().unwrap();
+        assert!(event.record.public);
+        let MetadataEventPayload::Checkpoint { snapshot } = &event.payload else {
+            panic!("expected a checkpoint, got {:?}", event.payload);
+        };
+        assert_eq!(snapshot.is_some(), open);
+    }
+}
+
 // An event that came since the change was planned is the newest of the log, so the change is
 // planned again after it.
 #[test]

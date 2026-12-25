@@ -161,8 +161,6 @@ pub(super) enum JobStage {
     Deleted,
     Removed,
     Policy,
-    /// Reading whether everybody may read the document that a private checkpoint joins.
-    Joined,
     /// Merging the change, or only its place in the order with the reason its content is left out.
     Change(Option<String>),
     /// Reading whether this merge opens the document.
@@ -419,33 +417,11 @@ impl MaterializationJobOperation {
         match stage {
             JobStage::Policy => match graph_event(result)? {
                 MetadataEvent::GraphPolicySet { .. } => {
-                    let checkpoint =
-                        matches!(event.payload, MetadataEventPayload::Checkpoint { .. });
-                    if checkpoint && !event.record.public {
-                        self.stage = JobStage::Joined;
-                        let key = metadata_document_key(event.record.document_id);
-                        return Ok(Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, key)));
-                    }
                     self.stage = JobStage::Change(None);
                     Ok(graph_call(graph_materialization_effect(event, None, false)))
                 }
                 other => Err(unexpected(other)),
             },
-            // The closing behind this checkpoint may still be on its way. It closes the document
-            // only if its content is new here, so the checkpoint brings none.
-            JobStage::Joined => {
-                let row = result.value()?.map(|row| postcard::from_bytes(&row));
-                let row: Option<MetadataRegistryRecord> =
-                    row.transpose().map_err(ConversionError::from)?;
-                let mut event = event.clone();
-                if row.is_some_and(|row| row.public) {
-                    event.payload = MetadataEventPayload::Checkpoint { snapshot: None };
-                }
-                self.stage = JobStage::Change(None);
-                Ok(graph_call(graph_materialization_effect(
-                    &event, None, false,
-                )))
-            }
             JobStage::Change(left_out) => match graph_event(result) {
                 Ok(MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. }) => {
                     if let Some(reason) = left_out {
@@ -750,10 +726,11 @@ pub(super) fn graph_materialization_effect(
             graph_iri: event.record.graph_iri.clone(),
             batch: batch.clone(),
         },
-        // A checkpoint without graph state joins an empty snapshot, which changes nothing.
+        // A checkpoint without graph state joins an empty snapshot, which changes nothing. So does
+        // one of a closed document, since it may arrive before the change that closed it.
         MetadataEventPayload::Checkpoint { snapshot } => MetadataEffect::InstallSnapshot {
             graph_iri: event.record.graph_iri.clone(),
-            snapshot: snapshot.clone().unwrap_or_else(|| {
+            snapshot: (snapshot.clone().filter(|_| event.record.public)).unwrap_or_else(|| {
                 Box::new(craqle::GraphReplicaSnapshot {
                     graph: craqle::GraphId::new(&event.record.graph_iri),
                     clock: craqle::VectorClock::default(),
