@@ -242,7 +242,7 @@ pub async fn list_events(
 
 **Authentication**: unrestricted realm bearer token with WRITE on the automation's group.
 
-**Limits**: returns 429 when rate or active-firing limits are reached."#,
+**Limits**: stops and returns the started firings when a later event is refused or hits a limit; returns 409 or 429 only when none started."#,
     params(("automation_id" = String, Path, description = "Automation ULID")),
     request_body = StartEventsRequest,
     responses(

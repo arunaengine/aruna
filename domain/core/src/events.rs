@@ -1095,6 +1095,21 @@ impl JobRecordPage {
         Ok(Self(records))
     }
 
+    /// The first of `records`, in their order, that fit one page together.
+    pub fn leading(mut records: Vec<JobRecordFrame>) -> Result<Self, FrameBoundsError> {
+        let mut bytes = encoded_len(&records.len())?;
+        let mut kept = 0;
+        for record in &records {
+            bytes += encoded_len(record)?;
+            if bytes > JOB_PAGE_BYTES {
+                break;
+            }
+            kept += 1;
+        }
+        records.truncate(kept);
+        Self::new(records)
+    }
+
     /// Rejects an oversized frame before it is decoded, so a peer cannot force
     /// the allocation of a page it is not allowed to send.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FrameBoundsError> {
@@ -1366,14 +1381,14 @@ mod tests {
     fn rejects_decoded_record() {
         // A page frame may not smuggle a record past the per-record byte bound.
         let encoded =
-            postcard::to_allocvec(&vec![sized_envelope(1024, 1200)]).expect("records encode");
+            postcard::to_allocvec(&vec![sized_envelope(4096, 1200)]).expect("records encode");
         assert!(JobRecordPage::from_bytes(&encoded).is_err());
     }
 
     #[test]
     fn rejects_heavy_page() {
         // A record count within the page bound still cannot exceed the byte bound.
-        let records = vec![frame(1024, 800); 5];
+        let records = vec![frame(1024, 800); 10];
         assert_eq!(
             JobRecordPage::new(records),
             Err(FrameBoundsError::PageBytes)

@@ -16,6 +16,7 @@ use aruna_core::structs::execution::workflow_run::{
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::workflow::WorkflowError;
+use aruna_workflow_contract::host::encode_key;
 use serde_json::Value;
 use ulid::Ulid;
 
@@ -582,6 +583,7 @@ fn template_values(firing: &Firing) -> BTreeMap<String, Value> {
         }
         for (idx, file) in stage.receipt.outputs.iter().enumerate() {
             if let (Some(bucket), Some(key)) = (&file.bucket, &file.key) {
+                let key = encode_key(key);
                 let addr = match &file.version_id {
                     Some(ver) => format!("aruna://{bucket}/{key}?version={ver}"),
                     None => format!("aruna://{bucket}/{key}"),
@@ -767,5 +769,66 @@ mod tests {
         let text = refused.to_string();
         let result = IoResult::Child(ChildOutcome::new(Err::<AdmittedRun, _>(refused)));
         assert_eq!(start.next(result), Err(AutomationError::Conflict(text)));
+    }
+
+    // A step reads back the exact file an earlier step wrote, whatever its name holds.
+    #[test]
+    fn encodes_output_address() {
+        use crate::workflows::runs::data::parse_address;
+        use aruna_core::structs::execution::workflow_run::RunFile;
+        use aruna_core::user::id::UserId;
+
+        let wf_id = Ulid::from_bytes([64; 16]);
+        let ver = Ulid::from_bytes([65; 16]);
+        let spec = Spec {
+            triggers: vec![Trigger::Manual { form_json: None }],
+            conditions: Default::default(),
+            stages: vec![Stage {
+                name: "run".into(),
+                needs: Some(vec![]),
+                when: When::Passed,
+                kind: StageKind::Run {
+                    workflow_id: wf_id,
+                    version: 1,
+                    values_json: "{}".into(),
+                    inputs_json: None,
+                    output_bucket: None,
+                    output_prefix: None,
+                    placement_site: None,
+                    secrets: BTreeMap::new(),
+                    provenance_crate: false,
+                },
+            }],
+            scope: Scope::default(),
+        };
+        let trigger = TriggerPayload::Manual {
+            values_json: "{}".into(),
+            actor: UserId::default(),
+        };
+        let mut firing = Firing::new(
+            Ulid::from_bytes([66; 16]),
+            Ulid::from_bytes([67; 16]),
+            Ulid::from_bytes([68; 16]),
+            1,
+            &spec,
+            trigger,
+            10,
+        );
+        for (key, version) in [("a/97%.txt", Some(ver)), ("a/b%20?q#1.txt", None)] {
+            firing.stages[0].receipt.outputs = vec![RunFile {
+                name: "out.txt".into(),
+                bucket: Some("out".into()),
+                key: Some(key.into()),
+                version_id: version.map(|id| id.to_string()),
+                node_id: None,
+                size: Some(4),
+                digest: None,
+            }];
+            let addr = render_text("{{stages.run.first_output}}", &firing);
+            assert_eq!(
+                parse_address(&addr),
+                Ok(("out".into(), key.into(), version, None))
+            );
+        }
     }
 }

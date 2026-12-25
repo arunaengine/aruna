@@ -14,7 +14,9 @@ use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowRu
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_ops_work::jobs::lifecycle::submit_external::IngressNode;
 use aruna_ops_work::jobs::node_inputs::ingress_node;
-use aruna_ops_work::workflows::runs::recover::{InterruptRunOperation, interrupt_outcome};
+use aruna_ops_work::workflows::runs::recover::{
+    InterruptRunOperation, Interrupted, interrupt_outcome,
+};
 use aruna_ops_work::workflows::runs::replica::ReplicateLogOperation;
 use aruna_ops_work::workflows::runs::run::{
     AnswerCallOperation, ApplyEventOperation, CANCEL_GRACE, CallNode, Chunk, FinalizeRunOperation,
@@ -50,7 +52,7 @@ pub(crate) async fn run_workflow(ctx: &JobContext, spec: &WorkflowRunSpec) -> Jo
             Err(outcome) => outcome,
         },
         // The run waits for the next attempt, or becomes unknown on the last one.
-        Err(error) => Session::interrupt(ctx, spec.run_id, error.to_string()).await,
+        Err(error) => Session::interrupt(ctx, spec.run_id, None, error.to_string()).await,
     };
     if !matches!(
         outcome,
@@ -162,10 +164,14 @@ impl<'a> Session<'a> {
                             break outcome;
                         }
                     }
-                    Some(Err(reason)) => break Self::interrupt(self.ctx, self.run.run_id, reason).await,
+                    Some(Err(reason)) => {
+                        let (run, begun) = (self.run.run_id, Some(&self.run));
+                        break Self::interrupt(self.ctx, run, begun, reason).await;
+                    }
                     None => {
                         let reason = "the coordinator channel closed".to_owned();
-                        break Self::interrupt(self.ctx, self.run.run_id, reason).await;
+                        let (run, begun) = (self.run.run_id, Some(&self.run));
+                        break Self::interrupt(self.ctx, run, begun, reason).await;
                     }
                 },
                 Some(_) = self.calls.join_next() => {}
@@ -315,10 +321,22 @@ impl<'a> Session<'a> {
     }
 
     /// The coordinator broke off: another attempt replays the run, or the last one leaves it
-    /// unknown without a verdict.
-    async fn interrupt(ctx: &JobContext, run_id: Ulid, reason: String) -> JobRunOutcome {
+    /// unknown without a verdict. Work finished since `begun` starts a new count of attempts.
+    async fn interrupt(
+        ctx: &JobContext,
+        run_id: Ulid,
+        begun: Option<&WorkflowRunRecord>,
+        reason: String,
+    ) -> JobRunOutcome {
         let interrupt = InterruptRunOperation::new(run_id, ctx.final_attempt, reason.clone());
-        let result = drive(interrupt, &ctx.driver).await;
+        let result = drive(interrupt.since(begun), &ctx.driver).await;
+        if matches!(result, Ok(Interrupted::Progressed)) {
+            ctx.progress.checkpoint();
+        }
         interrupt_outcome(run_id, result, reason)
     }
 }
+
+#[cfg(test)]
+#[path = "coordinator_tests.rs"]
+mod tests;

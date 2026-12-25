@@ -8,7 +8,7 @@ use std::path::Path as FilePath;
 use aruna_core::compute::{
     directory_pattern, has_wildcard, literal_prefix, output_glob, output_suffix, paths_overlap,
 };
-use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
+use aruna_core::structs::execution::job::family::MAX_DECLARED_OUTPUTS;
 use aruna_core::structs::execution::job::input::{
     ComputeResources, ExecutionSpec, InputMode, InputSelection, InputSource, OutputDestination,
     OutputSelection,
@@ -266,7 +266,7 @@ fn map_task_outputs(
     task: &TesTask,
     inputs: &[InputSelection],
 ) -> Result<Vec<OutputSelection>, TesError> {
-    if task.outputs.len() > MAX_EXECUTION_OUTPUTS {
+    if task.outputs.len() > MAX_DECLARED_OUTPUTS {
         return Err(TesError::bad_request("too many task outputs"));
     }
     let mut file_outputs: Vec<OutputSelection> = Vec::with_capacity(task.outputs.len());
