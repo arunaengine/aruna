@@ -526,3 +526,18 @@ fn reoffer_needs_screening() {
     document.compute_draining = false;
     assert!(!gone.ready(documents(&document)));
 }
+
+// Planning keeps the job's stored session so session-scoped request policies see it.
+#[test]
+fn planner_keeps_session() {
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+    let family = Family::new([6u8; 32]);
+    let mut spec = family.spec();
+    spec.session = Some(SessionRef {
+        sid: "sess-1".to_string(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    });
+    assert_eq!(submitter(&spec).session, spec.session);
+}
