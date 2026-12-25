@@ -1096,7 +1096,8 @@ impl BlobHandler {
                 backend,
                 path,
                 version_id,
-            } => Box::pin(self.drop_reservation(backend, path, version_id)).await,
+                older,
+            } => Box::pin(self.drop_reservation(backend, path, (version_id, older))).await,
             BlobEffect::DeletePlain {
                 location,
                 version,

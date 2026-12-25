@@ -541,7 +541,7 @@ async fn rename_reuses_reservation() {
     assert_eq!(read_back(&handler, location).await, b"renamed bytes");
     // A non-empty file is never removed as a reservation.
     let backend = resolved.backend.clone();
-    let dropped = handler.drop_reservation(backend, "raw/a.bin".to_string(), version);
+    let dropped = handler.drop_reservation(backend, "raw/a.bin".to_string(), (version, false));
     assert!(matches!(dropped.await, BlobEvent::DeleteFinished));
     assert!(body(&fake, "tenant/raw/a.bin").is_some());
 }

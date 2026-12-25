@@ -1013,6 +1013,7 @@ impl PinnedOperation {
 struct SettleRowOperation {
     stat: Option<BlobEffect>,
     reservation: Option<BlobEffect>,
+    purged: bool,
     drop: Option<DropRowOperation>,
 }
 
@@ -1037,8 +1038,10 @@ impl Operation for SettleRowOperation {
                 ..
             }) => self.drop_row(Some(left.blob_size)),
             Ok(BlobEvent::ExternalStat { .. }) => self.free_path(),
-            // Without an answer to the stat the release looks again later.
-            _ if self.reservation.is_some() => Ok(Next::Done(false)),
+            Ok(BlobEvent::DeleteFinished) => self.drop_row(None),
+            // Without an answer the release of a purged file looks again later. That of a renamed
+            // one does not come again, so its row goes.
+            _ if self.purged => Ok(Next::Done(false)),
             _ => self.drop_row(None),
         }
     }
@@ -1060,7 +1063,9 @@ impl SettleRowOperation {
                 backend: file.location.backend.clone(),
                 path: file.location.backend_path.clone(),
                 version_id: file.version_id,
+                older: true,
             }),
+            purged: file.purged,
             drop: Some(DropRowOperation::new(file, observed, counted)),
         }
     }

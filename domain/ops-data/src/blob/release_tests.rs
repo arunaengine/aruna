@@ -217,25 +217,30 @@ fn purged_row_waits() {
         }
     }
     // Under the deleted version of a purged or renamed file may lie the empty reservation of
-    // its write, which goes too; the row follows whatever the provider answers.
+    // its write, which goes too. A purged file waits for that, a renamed one does not.
     let reservation = || {
         IoCall::from(Effect::blob(BlobEffect::DropReservation {
             backend: old().backend,
             path: old().backend_path,
             version_id: VERSION,
+            older: true,
         }))
     };
     let answer = |event| IoResult::Event(Box::new(Event::blob(event)));
-    for answered in [BlobEvent::DeleteFinished, failed()] {
+    for (event, dropped) in [(BlobEvent::DeleteFinished, true), (failed(), false)] {
         let mut settle = SettleRowOperation::new(&purged, vec![2], true);
         settle.first().unwrap();
         let turn = settle.next(answer(stat(None)));
         assert_eq!(turn, Ok(Next::Call(reservation())));
-        let turn = settle.next(answer(answered));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        match settle.next(answer(event)) {
+            Ok(Next::Call(IoCall::Child(_))) => assert!(dropped),
+            turn => assert_eq!((turn, dropped), (Ok(Next::Done(false)), false)),
+        }
     }
     let mut renamed = SettleRowOperation::new(&file(), vec![2], true);
     assert_eq!(renamed.first(), Ok(Next::Call(reservation())));
+    let turn = renamed.next(answer(failed()));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
     // The row of a folder goes without a look at its path.
     let mut folder = purged;
     folder.location.backend_path = "raw/".to_string();
