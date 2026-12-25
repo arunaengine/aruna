@@ -18,8 +18,8 @@ use super::cache::{
     CacheEntry, CacheHit, LookupCacheOperation, StoreCacheOperation, deterministic, task_scope,
 };
 use super::data::{
-    ObjectAccessOperation, Target, WriteBody, WriteObjectOperation, address_of, address_on,
-    area_of, bucket_answer, file_address, resolve,
+    ObjectAccessOperation, STAGING_SCHEME, Target, WriteBody, WriteObjectOperation, address_of,
+    address_on, area_of, bucket_answer, file_address, resolve,
 };
 use super::{RunChange, change_call, changed, creator_auth};
 use crate::jobs::lifecycle::admit::here::AcceptedSubmission;
@@ -64,8 +64,8 @@ use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::Key;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
-use aruna_workflow_contract::HostRpcResult;
 use aruna_workflow_contract::host::{DirectoryFile, StartTask, TaskFinished, TaskOutput};
+use aruna_workflow_contract::{ContractError, HostRpcResult};
 use byteview::ByteView;
 use pages::{StoredDirPage, page_dir_files};
 use spec::{attempt_folder, work_in_bucket, work_prefix};
@@ -115,6 +115,8 @@ enum TaskStep {
     Members,
     /// The members' heartbeats; the fresh ones are the view the next submission judges with.
     Demand,
+    /// The copy of the staged file of this place in the request from another node.
+    Gather(usize),
     CheckAccess(Box<ExecutionSpec>, Vec<(String, String)>),
     CheckWrite(Box<ExecutionSpec>, Vec<(String, String)>),
     CheckEncryption(Box<ExecutionSpec>),
@@ -186,8 +188,9 @@ impl Operation for RunTaskOperation {
                 if !matches!(result, IoResult::Woke) {
                     changed(result)?;
                 }
-                self.submit()
+                self.gather()
             }
+            TaskStep::Gather(index) => self.gathered(index, result),
             TaskStep::Quota => match result {
                 IoResult::Woke => self.read_members(),
                 other => Err(IoError::Unexpected {
@@ -252,7 +255,7 @@ impl Operation for RunTaskOperation {
             TaskStep::Manifest(parts) => {
                 result.done()?;
                 let (task, finished) = *parts;
-                if finished.exit_code == Some(0) {
+                if finished.accepted_code.is_none() {
                     return self.keep(task, finished);
                 }
                 self.change(task, TaskStep::Finished(Box::new(finished)))
@@ -493,6 +496,49 @@ impl RunTaskOperation {
             ..TaskFinished::default()
         };
         self.change(task, TaskStep::Finished(Box::new(finished)))
+    }
+
+    /// Copies the next staged file that lies on another node here before the child is submitted,
+    /// which reads there only with a grant that the run took when it started.
+    fn gather(&mut self) -> TaskNext {
+        let run = &self.run;
+        let away = (self.request.staged_files.iter().enumerate()).find_map(|(index, file)| {
+            let source = resolve(run, file.address.as_deref()?).ok()?;
+            source.remote(run.node_id).map(|_| (index, source))
+        });
+        let Some((index, source)) = away else {
+            return self.submit();
+        };
+        let place = format!("{STAGING_SCHEME}{}/away-{index}", self.request.name);
+        let target = match resolve(run, &place) {
+            Ok(target) => target,
+            Err(error) => return self.refuse(error.to_string(), false),
+        };
+        let write = WriteObjectOperation::new(
+            (run.clone(), run.node_id),
+            self.routing.clone(),
+            target,
+            WriteBody::Copy(source),
+        );
+        self.step = TaskStep::Gather(index);
+        Ok(Next::Call(IoCall::child(write)))
+    }
+
+    fn gathered(&mut self, index: usize, result: IoResult) -> TaskNext {
+        match result.child::<HostRpcResult, CatalogError>()?? {
+            HostRpcResult::UploadAck {
+                receipt: Some(receipt),
+                ..
+            } => {
+                self.request.staged_files[index].address = Some(receipt.address);
+                self.gather()
+            }
+            HostRpcResult::Failed(error) => {
+                let retryable = matches!(error, ContractError::Internal { .. });
+                self.refuse(error.to_string(), retryable)
+            }
+            _ => Err(crate::workflows::unexpected("HostRpcResult::UploadAck")),
+        }
     }
 
     fn submit(&mut self) -> TaskNext {
@@ -1111,9 +1157,19 @@ impl RunTaskOperation {
                 .get(name)
                 .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
         };
-        let exit_code = text("exit")
+        let mut exit_code = text("exit")
             .and_then(|code| code.parse().ok())
             .or(summary.exit_code);
+        let usage = text("usage").unwrap_or_default();
+        let noted = |name: &str| -> Option<i32> {
+            (usage.lines()).find_map(|line| line.strip_prefix(name)?.parse().ok())
+        };
+        // The wrapper reports 0 for another code that the task accepts, and notes that one here.
+        let mut accepted_code = noted("exit_code ");
+        // After a kill for lack of memory the result may lack a part, so no code is accepted.
+        if accepted_code.is_some() && noted("oom_kills ") > Some(0) {
+            (exit_code, accepted_code) = (Some(137), None);
+        }
         let has_secrets = !self.request.secret_placeholders.is_empty();
         let tail = |name: &str, fallback: Option<&String>| match (has_secrets, files.get(name)) {
             (true, _) => Vec::new(),
@@ -1166,6 +1222,7 @@ impl RunTaskOperation {
         let seconds = |name: &str| text(name).and_then(|value| value.parse::<f64>().ok());
         let finished = TaskFinished {
             exit_code,
+            accepted_code,
             error: None,
             retryable: false,
             cancelled: false,
@@ -1195,7 +1252,7 @@ impl RunTaskOperation {
             return Ok(Next::Call(IoCall::Write(manifest_writes)));
         }
         // Only a result with exit code 0 is kept; another one is never reused.
-        if exit_code == Some(0) {
+        if exit_code == Some(0) && accepted_code.is_none() {
             return self.keep(task, finished);
         }
         self.change(task, TaskStep::Finished(Box::new(finished)))

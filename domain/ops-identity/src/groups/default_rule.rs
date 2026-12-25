@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::auth::check_permissions::CheckPermissionsConfig;
+use crate::auth::checked_write::CheckedWrite;
 use crate::groups::backends::{backend_key, record_writes};
 use crate::groups::fence::group_fence_key;
 use crate::groups::storage_routing::{GroupInputsOperation, PutGroupError, routing_key};
@@ -51,6 +53,7 @@ pub struct PutDefaultOperation {
     limits: Option<BucketLimits>,
     updated_by: UserId,
     updated_at: SystemTime,
+    check: Option<CheckPermissionsConfig>,
     imports: Vec<BackendImport>,
     /// The bucket the record gets, and whether Aruna created it.
     checked: Option<(String, Option<bool>)>,
@@ -96,9 +99,9 @@ impl Operation for PutDefaultOperation {
                 self.read_backend(value)
             }
             DefaultState::EnsureBucket => self.ensured(result.event()?),
-            DefaultState::Write => result
-                .child::<GroupStorageRouting, PutGroupError>()?
-                .map(Next::Done),
+            DefaultState::Write => (result.child::<Option<_>, PutGroupError>()??)
+                .map(Next::Done)
+                .ok_or(PutGroupError::Unauthorized),
         }
     }
 }
@@ -119,10 +122,17 @@ impl PutDefaultOperation {
             limits: None,
             updated_by,
             updated_at,
+            check: None,
             imports: Vec::new(),
             checked: None,
             state: DefaultState::LoadInputs,
         }
+    }
+
+    /// Writes only while `check` allows it in the transaction of the write.
+    pub fn with_check(mut self, check: CheckPermissionsConfig) -> Self {
+        self.check = Some(check);
+        self
     }
 
     /// Gives each new bucket its own provider bucket from `template`, or clears it when empty.
@@ -228,7 +238,8 @@ impl PutDefaultOperation {
 
     fn begin(&mut self) -> Next<GroupStorageRouting> {
         self.state = DefaultState::Write;
-        Next::Call(IoCall::child(self.write()))
+        let write = CheckedWrite::new(self.check.clone(), self.write());
+        Next::Call(IoCall::child(write))
     }
 
     /// The write transaction of the checked bucket and template.

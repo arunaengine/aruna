@@ -10,6 +10,8 @@ use aruna_core::errors::StorageError;
 use aruna_core::realm_vault::RealmVaultKey;
 use aruna_core::secrets::SecretRecord;
 use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities};
+use aruna_core::structs::placement::policy::document::policy_admin_path;
+use aruna_ops_identity::auth::checked_write::CheckedWrite;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::secrets::SecretChange;
 use aruna_ops_identity::secrets::realm::{RealmChange, RealmSecretError, RealmSecretOperation};
@@ -24,7 +26,7 @@ use utoipa_axum::routes;
 use super::{
     CreateSecretRequest, ReplaceSecretRequest, RotateSecretRequest, SecretListQuery, SecretPage,
     SecretView, change_error, create_change, delete_change, expected, manager, page, parse_name,
-    replace_change, rotate_change, stored_view, view,
+    replace_change, rotate_change, stored_view, view, write_check,
 };
 use crate::auth::UnrestrictedAuth;
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
@@ -303,7 +305,7 @@ async fn records(state: &Arc<ServerState>) -> ServerResult<Vec<SecretRecord>> {
     Ok(config.secrets)
 }
 
-async fn change(
+pub(super) async fn change(
     state: &Arc<ServerState>,
     auth: &AuthContext,
     change: SecretChange,
@@ -322,9 +324,10 @@ async fn change(
         now_ms: unix_timestamp_millis(),
         write_id: Ulid::generate(),
     };
-    drive(RealmSecretOperation::new(input), &state.get_ctx())
-        .await
-        .map_err(realm_error)
+    let check = write_check(auth, policy_admin_path(state.get_realm_id()));
+    let write = CheckedWrite::new(Some(check), RealmSecretOperation::new(input));
+    let stored = drive(write, &state.get_ctx()).await.map_err(realm_error)?;
+    stored.ok_or(ServerError::Forbidden)
 }
 
 fn realm_error(error: RealmSecretError) -> ServerError {

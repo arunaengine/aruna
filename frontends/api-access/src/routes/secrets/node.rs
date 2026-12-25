@@ -7,6 +7,8 @@ use std::sync::Arc;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::secrets::SecretRecord;
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::placement::policy::document::policy_admin_path;
+use aruna_ops_identity::auth::checked_write::CheckedWrite;
 use aruna_ops_identity::secrets::SecretChange;
 use aruna_ops_identity::secrets::node::{
     NodeChange, NodeSecretError, NodeSecretOperation, NodeSecretsOperation,
@@ -22,7 +24,7 @@ use utoipa_axum::routes;
 use super::{
     CreateSecretRequest, ReplaceSecretRequest, RotateSecretRequest, SecretListQuery, SecretPage,
     SecretView, change_error, create_change, delete_change, expected, manager, page, parse_name,
-    replace_change, rotate_change, stored_view, view,
+    replace_change, rotate_change, stored_view, view, write_check,
 };
 use crate::auth::UnrestrictedAuth;
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
@@ -39,7 +41,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(rotate_node_secret))
 }
 
-async fn change(
+pub(super) async fn change(
     state: &Arc<ServerState>,
     auth: &AuthContext,
     change: SecretChange,
@@ -52,9 +54,10 @@ async fn change(
         now_ms: unix_timestamp_millis(),
         write_id: Ulid::generate(),
     };
-    drive(NodeSecretOperation::new(input), &state.get_ctx())
-        .await
-        .map_err(node_error)
+    let check = write_check(auth, policy_admin_path(state.get_realm_id()));
+    let write = CheckedWrite::new(Some(check), NodeSecretOperation::new(input));
+    let stored = drive(write, &state.get_ctx()).await.map_err(node_error)?;
+    stored.ok_or(ServerError::Forbidden)
 }
 
 fn node_error(error: NodeSecretError) -> ServerError {

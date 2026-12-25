@@ -388,11 +388,17 @@ impl ForwardEntryOperation {
         publishing_retry(self.now_ms, self.document_id, self.attempts, reason)
     }
 
-    /// Waits for another try. Without an answer of the realm the entry is not at fault: it then
-    /// waits longer each time, but is never parked.
+    /// Waits for another try. Without an answer of the realm, or with a busy holder, the entry is
+    /// not at fault: it then waits longer each time, but is never parked.
     fn failed(&mut self, error: MetadataWriteError) -> ForwardTurn {
-        let unreachable = matches!(error, MetadataWriteError::Unreachable(_));
-        let limit = MAX_PUBLISH_ATTEMPTS - u32::from(unreachable);
+        let blameless = matches!(
+            error,
+            MetadataWriteError::Unreachable(_)
+                | MetadataWriteError::Create(CreateDocumentError::MetadataError(
+                    MetadataError::NodeBusy
+                ))
+        );
+        let limit = MAX_PUBLISH_ATTEMPTS - u32::from(blameless);
         self.attempts = self.attempts.min(limit);
         let state = self.retry(error.to_string());
         self.store(state)
@@ -423,7 +429,7 @@ impl ForwardEntryOperation {
             let actor = read_actor(self.document_id);
             return Ok(Next::Call(IoCall::child(actor)));
         }
-        let create = CreateDocumentOperation::new_generated_id(CreateDocumentConfig {
+        let mut create = CreateDocumentOperation::new_generated_id(CreateDocumentConfig {
             actor: self.actor(),
             group_id: self.entry.group_id,
             document_id: self.document_id,
@@ -433,6 +439,7 @@ impl ForwardEntryOperation {
                 jsonld: self.entry.jsonld.clone(),
             },
         });
+        create.refusable = true;
         let route = RouteCreateOperation::new(create, Some(self.node_id), Some(token));
         self.step = ForwardStep::Create;
         Ok(Next::Call(IoCall::child(route)))
@@ -755,6 +762,32 @@ mod tests {
             drive(drain_publish_queue(context.node_and_realm()), &context).await,
             Ok(DrainOutcome::Deferred)
         );
+    }
+
+    #[test]
+    fn busy_uses_nothing() {
+        // However often the holder is busy, the device keeps the document and asks again.
+        let mut entry = entry();
+        let document_id = Ulid::from_bytes([4; 16]);
+        entry.state = PublishState::Publishing {
+            document_id,
+            due_at_ms: 1,
+            attempts: MAX_PUBLISH_ATTEMPTS - 1,
+        };
+        let mut forward = forwarding(entry);
+        forward.document_id = document_id;
+        let busy = CreateDocumentError::MetadataError(MetadataError::NodeBusy);
+        let Ok(Next::Call(IoCall::Child(_) | IoCall::Write(_) | IoCall::Effect(_))) =
+            forward.created(Err(busy.into()))
+        else {
+            panic!("expected the stored entry");
+        };
+        let next = forward.retry("busy".to_string());
+        assert!(matches!(
+            next,
+            PublishState::Publishing { document_id: kept, attempts, .. }
+                if kept == document_id && attempts == MAX_PUBLISH_ATTEMPTS - 1
+        ));
     }
 
     #[test]

@@ -862,6 +862,61 @@ async fn data_entity_removal() {
 }
 
 #[tokio::test]
+async fn unbuildable_entity_refused() {
+    // A change that no node could build is answered with 400 and the value, and the document
+    // stays readable.
+    let test = setup_state().await;
+    let (group, auth) = (test.group_id, test.auth.clone());
+    let document_id =
+        create_linking_doc(&test, auth, group, "datasets/terms", "Terms", true, &[]).await;
+    drain_metadata_background(test.state.as_ref()).await;
+    let file = |id: &str| json!({"@id": id, "@type": "File", "name": "a"});
+    let person = |field: &str, value: Value| {
+        let mut entity = json!({"@id": "#a", "@type": "Person", "name": "a"});
+        entity[field] = value;
+        entity
+    };
+    for (data, entity, named) in [
+        (true, file("./data/my file.txt"), "./data/my file.txt"),
+        (
+            true,
+            file("s3://bucket/my file.txt"),
+            "s3://bucket/my file.txt",
+        ),
+        (false, person("@id", json!("#a b")), "#a b"),
+        (false, person("@type", json!("My Type")), "My Type"),
+        (false, person("my field", json!("x")), "my field"),
+        (false, person("author", json!({"@id": "#c d"})), "#c d"),
+        (
+            false,
+            person("headline", json!({"@value": "x", "@language": "de_DE"})),
+            "de_DE",
+        ),
+    ] {
+        let (state, auth) = (State(test.state.clone()), RealmAuth(test.auth.clone()));
+        let (bearer, path) = (Extension(None), Path(document_id.clone()));
+        let answer = match data {
+            true => add_data_entity(state, auth, bearer, path, JsonBody(entity)).await,
+            false => add_contextual_entity(state, auth, bearer, path, JsonBody(entity)).await,
+        };
+        let Err(ServerError::BadRequestReason(reason)) = answer else {
+            panic!("{named} is not refused by its terms: {answer:?}");
+        };
+        assert!(reason.contains(named), "{named}: {reason}");
+    }
+    drain_metadata_background(test.state.as_ref()).await;
+    let exported = export_metadata_rocrate(
+        State(test.state),
+        Extension(None),
+        Extension(None),
+        Path(document_id),
+        Query(RoCrateExportParams::default()),
+    )
+    .await;
+    assert!(exported.is_ok(), "{:?}", exported.err());
+}
+
+#[tokio::test]
 async fn stale_removal_conflicts() {
     // A removal based on an older revision answers 412, also when its entity is already gone.
     let test = setup_state().await;

@@ -5,10 +5,11 @@
 
 use std::time::Duration;
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::metadata::MetadataError;
+use aruna_core::metadata::{MetadataEffect, MetadataError, MetadataEvent};
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -17,7 +18,9 @@ use aruna_core::types::GroupId;
 
 use crate::metadata::create_document::{
     CreateDocumentError, CreateDocumentOperation, CreateDocumentResult, mint_document_for,
+    unexpected,
 };
+use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::profile::rules::not_profiled_status;
 use crate::metadata::profile::validation::{
     MetadataProfilePreview, ProfileAssessOperation, submission_verdict,
@@ -116,18 +119,21 @@ fn config_error(error: GetConfigError) -> CreateDocumentError {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum EntryStage {
     Mint,
+    Wait,
     Validate,
     Create,
+    Failed,
 }
 
 /// A metadata document create from its entry: only a local create with the nil id mints one
-/// here, supplied and forwarded ids persist. The Profile verdict is enforced before the create
-/// runs, retried after lost conflicts, and the projection and materialization drains wake after.
+/// here, supplied and forwarded ids persist. It waits on a busy node. The Profile verdict is
+/// enforced before the create runs, retried after lost conflicts, and the drains wake after.
 #[derive(Debug, PartialEq)]
 pub struct CreateEntryOperation {
     template: Option<CreateDocumentOperation>,
     local_node: Option<NodeId>,
     stage: EntryStage,
+    failed: Option<CreateDocumentError>,
 }
 
 type EntryTurn = Result<Next<CreateDocumentResult>, CreateDocumentError>;
@@ -139,6 +145,7 @@ impl CreateEntryOperation {
             template: Some(template),
             local_node,
             stage: EntryStage::Mint,
+            failed: None,
         }
     }
 
@@ -151,7 +158,17 @@ impl CreateEntryOperation {
     fn minted(&mut self, result: IoResult) -> EntryTurn {
         let document_id = result.child::<MetaResourceId, CreateDocumentError>()??;
         self.template()?.config.document_id = document_id.as_ulid();
-        self.validate()
+        self.wait()
+    }
+
+    fn wait(&mut self) -> EntryTurn {
+        let template = self.template()?;
+        let wait = MetadataEffect::AwaitCreate {
+            forwarded: template.forwarded,
+            refusable: template.refusable,
+        };
+        self.stage = EntryStage::Wait;
+        Ok(Next::Call(metadata_call(wait)))
     }
 
     fn validate(&mut self) -> EntryTurn {
@@ -207,7 +224,7 @@ impl Operation for CreateEntryOperation {
     fn first(&mut self) -> EntryTurn {
         let template = self.template()?;
         if template.forwarded || !template.config.document_id.is_nil() {
-            return self.validate();
+            return self.wait();
         }
         let mint = DocumentMintOperation::local(
             template.config.actor.clone(),
@@ -218,21 +235,37 @@ impl Operation for CreateEntryOperation {
     }
 
     fn next(&mut self, result: IoResult) -> EntryTurn {
-        match self.stage {
-            EntryStage::Mint => self.minted(result),
-            EntryStage::Validate => self.validated(result),
-            EntryStage::Create => {
-                let created = result.child::<CreateDocumentResult, CreateDocumentError>()??;
-                Ok(Next::Then {
-                    output: created,
-                    calls: vec![
-                        IoCall::Effect(Box::new(schedule_projection(Duration::ZERO))),
-                        IoCall::Effect(Box::new(schedule_materialization())),
-                    ],
-                })
+        let turn = match self.stage {
+            EntryStage::Mint => return self.minted(result),
+            EntryStage::Wait => {
+                return match result.event()? {
+                    Event::Metadata(MetadataEvent::CreateNoted) => self.validate(),
+                    Event::Metadata(MetadataEvent::Error { error, .. }) => Err(error.into()),
+                    other => Err(unexpected("the end of the wait", &other)),
+                };
             }
-        }
+            EntryStage::Validate => self.validated(result),
+            EntryStage::Create => created(result),
+            EntryStage::Failed => return Err(self.failed.take().ok_or(IoError::Unfinished)?),
+        };
+        // A create that stored nothing gives its place back, also one another node will store.
+        turn.or_else(|error| {
+            self.failed = Some(error);
+            self.stage = EntryStage::Failed;
+            Ok(Next::Call(metadata_call(MetadataEffect::CreateFailed)))
+        })
     }
+}
+
+fn created(result: IoResult) -> EntryTurn {
+    let created = result.child::<CreateDocumentResult, CreateDocumentError>()??;
+    Ok(Next::Then {
+        output: created,
+        calls: vec![
+            IoCall::Effect(Box::new(schedule_projection(Duration::ZERO))),
+            IoCall::Effect(Box::new(schedule_materialization())),
+        ],
+    })
 }
 
 #[cfg(test)]
@@ -308,6 +341,72 @@ mod tests {
         }
     }
 
+    fn noted() -> IoResult {
+        IoResult::Event(Box::new(Event::Metadata(MetadataEvent::CreateNoted)))
+    }
+
+    /// The first step of `entry` after its wait.
+    fn waited(entry: &mut CreateEntryOperation) -> EntryTurn {
+        let wait = MetadataEffect::AwaitCreate {
+            forwarded: false,
+            refusable: false,
+        };
+        assert_eq!(entry.first(), Ok(Next::Call(metadata_call(wait))));
+        entry.next(noted())
+    }
+
+    #[test]
+    fn busy_node_first() {
+        // The wait comes before any check of the crate, and a refused create checks nothing.
+        let payload = CreateDocumentPayload::RoCrate {
+            jsonld: "no crate at all".to_string(),
+        };
+        let mut template = CreateDocumentOperation::new(config(Ulid::from_parts(9, 9), payload));
+        template.refusable = true;
+        let mut entry = CreateEntryOperation::new(template, None);
+        let wait = MetadataEffect::AwaitCreate {
+            forwarded: false,
+            refusable: true,
+        };
+        assert_eq!(entry.first(), Ok(Next::Call(metadata_call(wait))));
+        let busy = MetadataEvent::Error {
+            graph_iri: None,
+            error: MetadataError::NodeBusy,
+        };
+        assert_eq!(
+            entry.next(IoResult::Event(Box::new(Event::Metadata(busy)))),
+            Err(MetadataError::NodeBusy.into())
+        );
+    }
+
+    #[test]
+    fn other_event_refused() {
+        let template = CreateDocumentOperation::new(config(Ulid::from_parts(9, 9), scaffold()));
+        let mut entry = CreateEntryOperation::new(template, None);
+        entry.first().unwrap();
+        let other = Event::Metadata(MetadataEvent::IndexesReady);
+        assert!(matches!(
+            entry.next(IoResult::Event(Box::new(other))),
+            Err(CreateDocumentError::Io(IoError::Unexpected { .. }))
+        ));
+    }
+
+    #[test]
+    fn outsider_returns_place() {
+        // A node without the bucket stores nothing: another node creates the document.
+        let template = CreateDocumentOperation::new(config(Ulid::from_parts(9, 9), scaffold()));
+        let mut entry = CreateEntryOperation::new(template, None);
+        waited(&mut entry).unwrap();
+        let elsewhere = child(Err::<CreateDocumentResult, _>(
+            CreateDocumentError::HoldsNoBucket,
+        ));
+        assert_eq!(
+            entry.next(elsewhere),
+            Ok(Next::Call(metadata_call(MetadataEffect::CreateFailed)))
+        );
+        assert_eq!(entry.next(noted()), Err(CreateDocumentError::HoldsNoBucket));
+    }
+
     #[test]
     fn nil_id_mints() {
         let template = CreateDocumentOperation::new(config(Ulid::nil(), scaffold()));
@@ -323,7 +422,10 @@ mod tests {
         let document_id = Ulid::from_parts(9, 9);
         let template = CreateDocumentOperation::new(config(document_id, scaffold()));
         let mut entry = CreateEntryOperation::new(template, None);
-        assert!(matches!(entry.first(), Ok(Next::Call(IoCall::Child(_)))));
+        assert!(matches!(
+            waited(&mut entry),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
         assert_eq!(entry.stage, EntryStage::Create);
         let done = child(Ok::<_, CreateDocumentError>(created(document_id)));
         assert_eq!(
@@ -346,7 +448,10 @@ mod tests {
         };
         let template = CreateDocumentOperation::new(config(document_id, payload));
         let mut entry = CreateEntryOperation::new(template, None);
-        assert!(matches!(entry.first(), Ok(Next::Call(IoCall::Child(_)))));
+        assert!(matches!(
+            waited(&mut entry),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
         assert_eq!(entry.stage, EntryStage::Validate);
         let mut status = not_profiled_status(document_id);
         status.state = ProfileValidationState::Invalid;
@@ -364,9 +469,10 @@ mod tests {
             status,
             structural_violations: Vec::new(),
         };
-        let refused = entry.next(child(Ok::<_, MetadataError>(preview)));
+        let failed = Ok(Next::Call(metadata_call(MetadataEffect::CreateFailed)));
+        assert_eq!(entry.next(child(Ok::<_, MetadataError>(preview))), failed);
         assert!(matches!(
-            refused,
+            entry.next(noted()),
             Err(CreateDocumentError::MetadataError(
                 MetadataError::ProfileValidation(_)
             ))
