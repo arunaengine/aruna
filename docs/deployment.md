@@ -122,8 +122,9 @@ when `slowest_ms` reaches seconds, or when `Storage effects waited longer than t
 appears often: look for other load on the disk, then move `DATABASE_DIR` to an SSD.
 
 If you are setting up an internal test or pre-production realm with public URLs and do not want it
-listed in `https://registry.aruna-engine.org`, set `FEDERATION_REGISTRY_URL=` (empty) before the
-first start. See [Realm registry](#realm-registry) for details.
+listed in `https://registry.aruna-engine.org`, set `FEDERATION_REGISTRY_URL=` (empty) on every
+management node before its first start, and leave it there. See [Realm registry](#realm-registry) for
+details.
 
 ## Networking: built-in HTTPS or a reverse proxy
 
@@ -228,11 +229,11 @@ from the node to:
 - external S3 storage, Zenodo or InvenioRDM (if used), and the global realm registry (if enabled)
 
 Outbound requests that pass the node's egress screen are refused when they resolve to a loopback,
-private or platform-internal address. Two destinations do not pass that screen, because only the
-node operator or a realm administrator can set them: the OIDC provider endpoints (discovery and
-token) and the SMTP host of the realm email profile. Both may point at internal addresses, for
-example a mail relay on the same network. Give the realm administrator role only to people you
-trust with that reach.
+private or platform-internal address. Some destinations do not pass that screen, because only the
+node operator or a realm administrator can set them: the endpoints of the OIDC provider, the SMTP
+host of the realm email profile, the storage backends in `backends.toml`, and the addresses that the
+realm publishes for its own nodes. They may point at internal addresses, for example a mail relay on
+the same network. Give the realm administrator role only to people you trust with that reach.
 
 ### Private CAs for outgoing connections
 
@@ -241,8 +242,9 @@ external S3 storage, Zenodo or InvenioRDM, other nodes of the realm and the SMTP
 email profile. It trusts the system CA list, which is the Debian list in the image. Mail and the iroh
 relays use a list built into the node instead. `HTTPS_CA_PATH` changes neither list; it only completes
 the chain of the node's own certificate. When one of these servers has a certificate from a private
-CA, the connection fails. For the OIDC provider, every sign-in is rejected with `401` and the node logs
-`invalid peer certificate: UnknownIssuer`.
+CA, the connection fails. If the node cannot load the discovery document or the signing keys of the
+OIDC provider for this reason, it rejects sign-ins with `401`, unless it still has the keys. Its log
+does not name the certificate.
 
 To trust your own root as well, create `/srv/aruna/ca`, put the root certificate in it as a PEM
 file, and add these lines to the `aruna` service in `compose.yaml`:
@@ -961,7 +963,9 @@ the number the database holds, and then it ends with an error because no node an
 is expected. `recover-admin`, `view-token` and `create-token --bootstrap-secret` refuse a database
 of another layout in the same way as the node. They work only on a node that has started once:
 they refuse a folder without a node database, such as an empty one, and write nothing there. Check
-`DATABASE_DIR` when they report that no node database was found. `topic purge`,
+`DATABASE_DIR` when they report that no node database was found. With an OIDC provider in the
+settings, `create-token --bootstrap-secret` asks the running node instead and reads no database.
+`topic purge`,
 `metadata repair-cursor` and `reclaim seed` refuse a database that a newer release wrote.
 `heartbeat repair-floor` refuses it too; it replaces an unreadable heartbeat floor row, which stops
 the node's heartbeats, with a value from the wall clock that is safe when the host clock is about
@@ -1467,13 +1471,19 @@ in builder previews.
 ### Realm registry
 
 Public realms register themselves in `https://registry.aruna-engine.org` every 6 hours unless opted
-out. The signed payload carries only public realm metadata (realm ID, name, description,
-`API_PUBLIC_URL`, `PORTAL_PUBLIC_URL`) and three counts (datasets, groups, configured nodes).
+out. The signed payloads carry what the federation settings of the realm hold: its ID, name and
+description, the addresses of its API and portal, and the contact address and login providers chosen
+there. The number of configured nodes goes with them, and the numbers of datasets and groups if the
+node knows them. After a successful registration the number and total size of the objects may follow;
+objects of nodes that do not report can be missing. All these numbers count what is private too, but
+name none of it.
 
-When a management node boots with no federation settings yet and public HTTP/HTTPS URLs, registration
-enables automatically (loopback/private addresses and local `just` clusters are skipped). To keep a
-deployment private, set `FEDERATION_REGISTRY_URL=` (empty) before its very first boot, or provide
-your own registry URL. Later, realm admins can update or withdraw registration via
+When a realm is created, or its management node with the lowest ID starts again, with no federation
+settings yet and public HTTPS URLs, registration enables automatically (plain HTTP, loopback/private
+addresses and local `just` clusters are skipped). To keep a deployment private, set `FEDERATION_REGISTRY_URL=` (empty) on every
+management node before its first start and leave it there, or name your own registry. The realm does
+not remember an empty setting: a management node that starts later without it can register the realm.
+Later, realm admins can update or withdraw registration via
 `PUT /api/v1/system/realm/federation`: disabling registration sends up to three withdrawal notices,
 and clearing the registry URL lets the entry expire after 72 hours.
 
@@ -1518,7 +1528,8 @@ Verify before inviting users:
       VPN, NFS TLS certificates exist, and `ARUNA_VFS_STAGE_DIR` sits on persistent local disk.
 - [ ] OIDC client is public, uses PKCE `S256`, sets matching `aud`, and lists portal plus optional
       `aruna://auth/callback` redirect URIs.
-- [ ] `FEDERATION_REGISTRY_URL` is empty if keeping a private or pilot deployment unlisted.
+- [ ] `FEDERATION_REGISTRY_URL` is empty on every management node if keeping a private or pilot
+      deployment unlisted.
 - [ ] If you added a `backends.toml` to a node that already stored files, its local backend is still
       named `default`, and `aruna-doctor explore locations` lists no files.
 - [ ] The first realm admin has signed in and verified portal login plus an S3 upload/download.
