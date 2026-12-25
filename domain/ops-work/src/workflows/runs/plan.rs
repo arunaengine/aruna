@@ -574,7 +574,7 @@ impl PlanRunOperation {
         let Some((key, spec)) = self.previews.pop_front() else {
             return self.next_seed();
         };
-        let preview = PreviewPlanOperation::new(self.node.clone(), spec, self.auth.user_id)
+        let preview = PreviewPlanOperation::new(self.node.clone(), spec, self.auth.clone())
             .with_token(self.token.clone());
         self.step = PlanStep::Preview(key);
         Ok(Next::Call(IoCall::child(preview)))

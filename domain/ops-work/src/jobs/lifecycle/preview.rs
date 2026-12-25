@@ -13,10 +13,10 @@ use aruna_core::structs::execution::job::family::{
 };
 use aruna_core::structs::execution::job::identity::{JobId, RETENTION_MS};
 use aruna_core::structs::execution::job::input::ExecutionSpec;
+use aruna_core::structs::identity::auth::{AuthContext, SessionRef};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structured_id::{BucketId, FieldError, PlacementHandle};
-use aruna_core::user::id::UserId;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use thiserror::Error;
 use ulid::Ulid;
@@ -51,13 +51,13 @@ enum PreviewStep {
     Plan,
 }
 
-/// Resolves the inputs of `spec` for `created_by` and plans it once, as a launch of the same
+/// Resolves the inputs of `spec` for the caller and plans it once, as a launch of the same
 /// spec would; it admits nothing and stores nothing.
 #[derive(Debug, PartialEq)]
 pub struct PreviewPlanOperation {
     node: IngressNode,
     spec: ExecutionSpec,
-    created_by: UserId,
+    auth: AuthContext,
     token: Option<AuthToken>,
     step: PreviewStep,
 }
@@ -65,11 +65,11 @@ pub struct PreviewPlanOperation {
 type PreviewNext = Result<Next<ExecutionPlan>, PreviewError>;
 
 impl PreviewPlanOperation {
-    pub fn new(node: IngressNode, spec: ExecutionSpec, created_by: UserId) -> Self {
+    pub fn new(node: IngressNode, spec: ExecutionSpec, auth: AuthContext) -> Self {
         Self {
             node,
             spec,
-            created_by,
+            auth,
             token: None,
             step: PreviewStep::Config,
         }
@@ -91,7 +91,7 @@ impl PreviewPlanOperation {
         let bucket = BucketId::new(0).map_err(invalid)?;
         let job_id = JobId::from_parts(node.now_ms, handle, bucket, 0).map_err(invalid)?;
         let scope = SubmissionScope::Unkeyed(Ulid::nil());
-        let submission_id = job_request::submission_of(self.created_by, &scope);
+        let submission_id = job_request::submission_of(self.auth.user_id, &scope);
         Ok(LogicalJobSpec {
             submission_id,
             job_id,
@@ -99,7 +99,7 @@ impl PreviewPlanOperation {
             ingress_node_id: node.local,
             realm_id: node.realm_id,
             group_id: payload.group_id,
-            created_by: self.created_by,
+            created_by: self.auth.user_id,
             created_at_ms: node.now_ms,
             payload,
             request_digest: [0; 32],
@@ -126,7 +126,7 @@ impl PreviewPlanOperation {
                 strategy_id: Ulid::nil(),
                 shard: 0,
             },
-            session: None,
+            session: self.auth.session.as_ref().map(SessionRef::id_and_kind),
         })
     }
 }
@@ -147,8 +147,9 @@ impl Operation for PreviewPlanOperation {
                 let config = config.map_err(|error| PreviewError::Config(error.to_string()))?;
                 let scope = SubmissionScope::Unkeyed(Ulid::nil());
                 let resolve_scope = (self.node)
-                    .resolve_scope(self.created_by, &scope, RETENTION_MS, self.token.clone())
-                    .with_config(&config);
+                    .resolve_scope(self.auth.user_id, &scope, RETENTION_MS, self.token.clone())
+                    .with_config(&config)
+                    .with_submitter(&self.auth);
                 let resolve = ResolveInputsOperation::new(&self.spec, resolve_scope);
                 self.step = PreviewStep::Resolve(Box::new(config));
                 Ok(Next::Call(IoCall::child(resolve)))
