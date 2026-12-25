@@ -6,6 +6,7 @@ use crate::error::{ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::bucket_read::GetBucketOperation;
 use aruna_core::operation::Operation;
+use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_ops_identity::document_repository::{GetGroupConfig, GetGroupError, GetGroupOperation};
 use aruna_ops_work::applets::{self, AppletAccessOperation};
@@ -14,7 +15,7 @@ use aruna_ops_work::automations::{self, AutomationAccessOperation};
 use aruna_ops_work::workflows::runs::RunAccessOperation;
 use aruna_ops_work::workflows::{self, WorkflowAccessOperation};
 use aruna_runner::driver::{DriverContext, drive};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use ulid::Ulid;
 
 /// Where the policies of the groups apply that the input of a tool names, or that own what it
@@ -23,9 +24,9 @@ use ulid::Ulid;
 pub(super) async fn named_scopes(
     state: &ServerState,
     auth: &AuthContext,
-    params: &BTreeMap<String, String>,
+    extras: &PolicyRequestExtras,
 ) -> ServerResult<BTreeSet<String>> {
-    let (context, node) = (state.get_ctx(), state.get_node_id());
+    let (context, node, params) = (state.get_ctx(), state.get_node_id(), &extras.params);
     let body = params.get("body").map(|body| serde_json::from_str(body));
     let body: serde_json::Value = body.and_then(Result::ok).unwrap_or_default();
     let named = |field: &str| {
@@ -55,7 +56,12 @@ pub(super) async fn named_scopes(
         groups.extend(visible(&context, read).await?.map(|found| found.0.group_id));
     }
     for id in named("automation_id") {
-        let read = AutomationAccessOperation::new(auth, id, node, automations::Need::History);
+        // Only the list of runs still finds an automation that was removed.
+        let need = match extras.operation.as_str() {
+            "mcp:automation_list_firings" => automations::Need::History,
+            _ => automations::Need::Read,
+        };
+        let read = AutomationAccessOperation::new(auth, id, node, need);
         groups.extend(visible(&context, read).await?.map(|found| found.group_id));
     }
     for id in named("firing_id") {

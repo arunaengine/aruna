@@ -683,6 +683,13 @@ async fn job_policy_stops() {
     .await;
     let refused = Some(json!("Forbidden"));
     assert_eq!(answers().await, [refused.clone(), refused]);
+    // A job that is no session is not found by the tools of a session, whatever the policies say.
+    let input = crate::mcp::compute::SessionInput {
+        id: job_id.to_string(),
+    };
+    let parts = Extension(parts_with(Some(fixture.auth.clone())));
+    let ended = fixture.server.end_session(parts, Parameters(input)).await;
+    assert_eq!(denied_body(ended, "no session to end")["code"], "Not found");
 }
 
 #[tokio::test]

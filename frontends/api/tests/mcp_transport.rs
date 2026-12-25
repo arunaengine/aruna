@@ -1627,6 +1627,31 @@ async fn write_owned(fixture: &Fixture, (group_id, created_by): (Ulid, UserId), 
     }
 }
 
+/// Marks the automation `id` as removed, as its deletion does.
+async fn remove_automation(fixture: &Fixture, id: Ulid) {
+    use aruna_core::automation::keys::record_key;
+    use aruna_core::automation::record::{Automation, Lifecycle};
+    use aruna_core::keyspaces::AUTOMATIONS_KEYSPACE;
+    let read = StorageEffect::Read {
+        key_space: AUTOMATIONS_KEYSPACE,
+        key: ByteView::from(record_key(id).to_vec()),
+        txn_id: None,
+    };
+    let context = fixture.state.get_ctx();
+    let event = context.storage_handle.send_storage_effect(read).await;
+    let Event::Storage(StorageEvent::ReadResult {
+        value: Some(row), ..
+    }) = event
+    else {
+        panic!("the automation is stored");
+    };
+    let mut automation = Automation::from_bytes(&row).unwrap();
+    automation.lifecycle = Lifecycle::Removed;
+    let row = automation.to_bytes().unwrap();
+    let key = record_key(id).to_vec();
+    write_value(&fixture.state, AUTOMATIONS_KEYSPACE, key, row).await;
+}
+
 // The policies of a group reach each tool that names the group or something it owns. What the
 // caller cannot see is not found, whatever its group's policies say.
 #[tokio::test]
@@ -1676,6 +1701,11 @@ async fn owner_policy_stops() {
     }
     write_rules(&fixture, own, tools()).await;
     assert_eq!(forbidden(&client, &calls).await, names);
+    // Nobody can read an automation that was removed, so the policies do not answer for it.
+    remove_automation(&fixture, Ulid::from_bytes([53u8; 16])).await;
+    let removed = json!({ "automation_id": Ulid::from_bytes([53u8; 16]) });
+    let removed = code(&call(&client, "automation_get", removed).await);
+    assert_eq!(removed, "Not found");
 
     client.cancel().await.unwrap();
     shutdown.cancel();

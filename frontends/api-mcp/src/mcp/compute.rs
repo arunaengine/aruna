@@ -436,9 +436,9 @@ impl McpServer {
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<RunCellInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
         let auth = request_auth(&parts)?;
-        job_probe(
+        session_probe(
             self,
-            (&parts, &auth),
+            &auth,
             Permission::WRITE,
             tool_extras("run_cell", &input)?,
         )
@@ -474,9 +474,9 @@ impl McpServer {
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<ReadOutputsInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
         let auth = request_auth(&parts)?;
-        job_probe(
+        session_probe(
             self,
-            (&parts, &auth),
+            &auth,
             Permission::READ,
             tool_extras("read_cell_outputs", &input)?,
         )
@@ -513,9 +513,9 @@ impl McpServer {
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<SessionInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
         let auth = request_auth(&parts)?;
-        job_probe(
+        session_probe(
             self,
-            (&parts, &auth),
+            &auth,
             Permission::WRITE,
             tool_extras("interrupt_session", &input)?,
         )
@@ -545,9 +545,9 @@ impl McpServer {
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<SessionInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
         let auth = request_auth(&parts)?;
-        job_probe(
+        session_probe(
             self,
-            (&parts, &auth),
+            &auth,
             Permission::WRITE,
             tool_extras("end_session", &input)?,
         )
@@ -1085,6 +1085,32 @@ async fn job_probe(
     let read = read_job_routed(&server.state.get_ctx(), auth, job_id, token).await;
     let read = read.map_err(crate::jobs::map_job_route);
     let Some(group_id) = read.map_err(job_error)?.job.group_id else {
+        return Ok(());
+    };
+    let group = format!("g/{group_id}");
+    super::ask_policies(&server.state, auth, group, &permission, extras)
+        .await
+        .map_err(server_error)
+}
+
+/// As `job_probe`, for the tools of a session: what is no session of the caller on this node
+/// names no group here, so the tool itself answers for it.
+async fn session_probe(
+    server: &McpServer,
+    auth: &aruna_core::structs::identity::auth::AuthContext,
+    permission: Permission,
+    extras: aruna_core::request_policy::PolicyRequestExtras,
+) -> Result<(), CallToolResult> {
+    use crate::jobs::JobRequestError::{BadRequest, BadRequestMessage, NotFound};
+    compute_probe(server, auth, permission.clone(), extras.clone()).await?;
+    let id = extras.params.get("id").map(String::as_str);
+    let record =
+        match crate::jobs::owned_session_job(&server.state, auth, id.unwrap_or_default()).await {
+            Ok((record, _)) => record,
+            Err(NotFound | BadRequest | BadRequestMessage(_)) => return Ok(()),
+            Err(error) => return Err(job_error(error.into())),
+        };
+    let Some(group_id) = record.payload.owner_group() else {
         return Ok(());
     };
     let group = format!("g/{group_id}");
