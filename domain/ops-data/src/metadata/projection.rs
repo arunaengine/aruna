@@ -248,7 +248,6 @@ struct Current {
     event: MetadataEventRecord,
     step: Step,
     registry: Option<MetadataRegistryRecord>,
-    moved: Option<MetadataRegistryRecord>,
     needs_materialization: bool,
     needs_projection: bool,
     mint_pending: bool,
@@ -620,7 +619,6 @@ impl ProjectEventsOperation {
             event,
             step: Step::Lifecycle,
             registry: None,
-            moved: None,
             needs_materialization: false,
             needs_projection: false,
             mint_pending: false,
@@ -757,7 +755,7 @@ impl ProjectEventsOperation {
         current: &mut Current,
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
-        if current.registry.is_none() && !current.event.is_create() {
+        if current.registry.is_none() {
             let record = &current.event.record;
             let key = left_record_key(&record.placement, record.document_id);
             let row = (LEFT_RECORD_KEYSPACE, key);
@@ -766,7 +764,7 @@ impl ProjectEventsOperation {
             };
             let moved = self.held_value(row, result)?;
             let moved = moved.map(|bytes| decode::<MetadataRegistryRecord>(&bytes));
-            current.moved = moved.transpose()?;
+            current.registry = moved.transpose()?;
         }
         current.step = Step::Status;
         Ok(Flow::Continue)
@@ -1075,7 +1073,7 @@ impl ProjectEventsOperation {
                 public: newer.public && !(event.closes() && current.needs_materialization),
                 ..newer.clone()
             },
-            stored => event_record(stored.as_ref().or(current.moved.as_ref()), &event),
+            stored => event_record(stored.as_ref(), &event),
         };
         self.drop_stale(current, &record);
         if current.needs_materialization {
@@ -1903,6 +1901,10 @@ fn event_rows(event: &MetadataEventRecord, now_ms: u64) -> Vec<Row> {
             materialization_status_key(document_id),
         ),
         (
+        (
+            LEFT_RECORD_KEYSPACE,
+            left_record_key(&event.record.placement, document_id),
+        ),
             COMMIT_MESSAGE_KEYSPACE,
             document_event_key(document_id, event.event_id),
         ),
