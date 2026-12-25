@@ -15,8 +15,10 @@ mod warehouse;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Extension, FromRequestParts, Path, Query, State};
+use axum::extract::{Extension, FromRequestParts, Path, Query, Request, State};
+use axum::http::StatusCode;
 use axum::http::request::Parts;
+use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
@@ -27,7 +29,7 @@ use aruna_ops_data::s3::bucket::table::ReadTableOperation;
 use aruna_runner::driver::drive;
 
 use crate::auth::{RealmAuth, ValidatedBearer};
-use crate::error::{ServerError, ServerResult};
+use crate::error::{ServerError, ServerResult, shape_rejection};
 use crate::routes::storage::query::caller_token;
 use crate::server::state::ServerState;
 use error::{Answer, IcebergError, internal};
@@ -157,4 +159,68 @@ pub fn routes() -> Router<Arc<ServerState>> {
                 .post(tables::commit)
                 .delete(tables::drop),
         )
+        .layer(from_fn(catalog_rejections))
+}
+
+/// Answers what the extractors refuse, a missing token too, with the error object of the catalog.
+async fn catalog_rejections(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        return IcebergError::from(ServerError::Unauthorized).into_response();
+    }
+    let shape = |status, text| IcebergError::new(status, "BadRequestException", text);
+    shape_rejection(response, |status, text| shape(status, text).into_response()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::distributed::node_state;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, header};
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    // Catalog clients read the message, type and code of every error from one object.
+    #[tokio::test]
+    async fn rejections_name_type() {
+        let node = node_state().await;
+        let send = async |auth: Option<&AuthContext>,
+                          uri: &str,
+                          content_type: &str,
+                          body: &'static str| {
+            let router = routes()
+                .layer(Extension(auth.cloned()))
+                .with_state(node.state.clone());
+            let method = if body.is_empty() { "GET" } else { "POST" };
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            assert_eq!(answer["error"]["code"], status, "{answer}");
+            assert!(answer["error"]["message"].is_string(), "{answer}");
+            (
+                status,
+                answer["error"]["type"].as_str().unwrap().to_string(),
+            )
+        };
+        let (json, owner) = ("application/json", Some(&node.owner));
+        let bad = |status| (status, "BadRequestException".to_string());
+        let create = "/lake/namespaces";
+        let (flat, whole) = (r#"{"name":"lab"}"#, r#"{"namespace":["lab"]}"#);
+        assert_eq!(send(owner, create, json, flat).await, bad(400));
+        assert_eq!(send(owner, create, "text/plain", whole).await, bad(415));
+        assert_eq!(
+            send(owner, "/lake/namespaces?pageSize=abc", json, "").await,
+            bad(400)
+        );
+        let unknown = (401, "NotAuthorizedException".to_string());
+        assert_eq!(send(None, create, json, whole).await, unknown);
+    }
 }

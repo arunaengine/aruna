@@ -17,8 +17,20 @@ use std::path::{Path, PathBuf};
 const MIB: u64 = 1024 * 1024;
 
 pub async fn copy(context: &mut Context<'_>, args: CopyArgs) -> Result<(), CliError> {
+    let copied = copy_file(context, args).await?;
+    if context.out.json {
+        return context.out.json(&copied);
+    }
+    print_copied(context, &copied)
+}
+
+/// Copies one file without printing the result.
+pub(super) async fn copy_file(
+    context: &mut Context<'_>,
+    args: CopyArgs,
+) -> Result<Copied, CliError> {
     let part_size = args.part_size * MIB;
-    let copied = match is_upload(&args.source, &args.target)? {
+    match is_upload(&args.source, &args.target)? {
         true => {
             let local = PathBuf::from(&args.source);
             if !local.is_file() {
@@ -35,7 +47,7 @@ pub async fn copy(context: &mut Context<'_>, args: CopyArgs) -> Result<(), CliEr
             let mut bucket = Bucket::open(context, &target.bucket, false).await?;
             let copied = upload_one(&mut bucket, &local, &target.key, part_size).await;
             bucket.close().await;
-            copied?
+            copied
         }
         false => {
             let source = RemotePath::parse(&args.source)?;
@@ -52,12 +64,12 @@ pub async fn copy(context: &mut Context<'_>, args: CopyArgs) -> Result<(), CliEr
             let mut bucket = Bucket::open(context, &source.bucket, true).await?;
             let copied = download_one(&mut bucket, &source, &dest).await;
             bucket.close().await;
-            copied?
+            copied
         }
-    };
-    if context.out.json {
-        return context.out.json(&copied);
     }
+}
+
+pub(super) fn print_copied(context: &mut Context<'_>, copied: &Copied) -> Result<(), CliError> {
     let arrow = match copied.direction {
         Direction::Upload => format!("{} -> {}/{}", copied.local, copied.bucket, copied.key),
         Direction::Download => format!("{}/{} -> {}", copied.bucket, copied.key, copied.local),
@@ -265,7 +277,7 @@ impl Bucket {
 }
 
 #[derive(Debug, Serialize)]
-struct Copied {
+pub(super) struct Copied {
     direction: Direction,
     local: String,
     bucket: String,

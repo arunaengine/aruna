@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use aruna_core::compute::{AttemptPhase, BackendError};
 use nix::unistd::{Pid as NixPid, setpgid, setsid};
+use rustix::fs::{FallocateFlags, fallocate};
+use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use super::state::{
@@ -18,7 +20,8 @@ use super::state::{
 };
 use aruna_clock::unix_timestamp_millis;
 
-const LOG_FILE_LIMIT: u64 = 64 * 1024 * 1024;
+pub(super) const LOG_FILE_LIMIT: u64 = 64 * 1024 * 1024;
+const LOG_PUNCH_STEP: u64 = 16 * 1024 * 1024;
 
 pub fn supervisor(attempt_dir: &Path) -> Result<(), BackendError> {
     setsid().map_err(runtime_error)?;
@@ -75,10 +78,17 @@ pub fn supervisor(attempt_dir: &Path) -> Result<(), BackendError> {
     let started = Instant::now();
     let mut cancelled = false;
     let mut timed_out = false;
-    let mut log_limited = false;
+    let mut log_failure;
+    let mut log_punched = [None; 2];
     let status = loop {
-        if log_limit_exceeded(attempt_dir)? {
-            log_limited = true;
+        let trimmed = trim_logs(
+            attempt_dir,
+            &mut log_punched,
+            LOG_FILE_LIMIT,
+            LOG_PUNCH_STEP,
+        );
+        log_failure = trim_failure(trimmed);
+        if log_failure.is_some() {
             terminate(
                 &launch.cgroup,
                 Some(&read_json(&attempt_dir.join("payload.json"))?),
@@ -117,13 +127,7 @@ pub fn supervisor(attempt_dir: &Path) -> Result<(), BackendError> {
         kill_cgroup(&launch.cgroup)?;
         wait_empty(&launch.cgroup, Duration::from_secs(5))?;
     }
-    let phase = if log_limited {
-        AttemptPhase::Failed {
-            reason: "log limit exceeded".to_string(),
-        }
-    } else {
-        exit_phase(status, cancelled, timed_out)
-    };
+    let phase = log_failure.unwrap_or_else(|| exit_phase(status, cancelled, timed_out));
     write_json(
         &attempt_dir.join("status.json"),
         &StatusRecord {
@@ -375,20 +379,70 @@ fn exit_phase(status: ExitStatus, cancelled: bool, timed_out: bool) -> AttemptPh
     }
 }
 
-fn log_limit_exceeded(attempt_dir: &Path) -> Result<bool, BackendError> {
-    for name in ["stdout", "stderr"] {
-        if attempt_dir
-            .join("logs")
-            .join(name)
-            .metadata()
-            .map_err(io_error)?
-            .len()
-            > LOG_FILE_LIMIT
-        {
+/// How a job ends whose logs cannot be kept within their limit; `None` while they can.
+pub(super) fn trim_failure(trimmed: Result<bool, BackendError>) -> Option<AttemptPhase> {
+    match trimmed {
+        Ok(false) => None,
+        Ok(true) => Some(AttemptPhase::Failed {
+            reason: "log limit exceeded".to_string(),
+        }),
+        Err(error) => Some(AttemptPhase::SystemError {
+            reason: format!("the job logs could not be trimmed: {error}"),
+        }),
+    }
+}
+
+/// Punches holes in older bytes of `stdout` and `stderr` beyond `limit`.
+/// Returns `true` only when the filesystem does not support hole punching.
+fn trim_logs(
+    attempt_dir: &Path,
+    punched: &mut [Option<u64>; 2],
+    limit: u64,
+    step: u64,
+) -> Result<bool, BackendError> {
+    for (name, last_cut) in ["stdout", "stderr"].into_iter().zip(punched.iter_mut()) {
+        if trim_log(&attempt_dir.join("logs").join(name), last_cut, limit, step)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+pub(super) fn trim_log(
+    path: &Path,
+    last_cut: &mut Option<u64>,
+    limit: u64,
+    step: u64,
+) -> Result<bool, BackendError> {
+    let len = path.metadata().map_err(io_error)?.len();
+    if len <= limit {
+        return Ok(false);
+    }
+    let cut = len - limit;
+    if let Some(previous) = *last_cut
+        && cut >= previous
+        && cut - previous < step
+    {
+        return Ok(false);
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(io_error)?;
+    let flags = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+    let unsupported = punch_result(retry_on_intr(|| fallocate(&file, flags, 0, cut)))?;
+    if !unsupported {
+        *last_cut = Some(cut);
+    }
+    Ok(unsupported)
+}
+
+fn punch_result(result: rustix::io::Result<()>) -> Result<bool, BackendError> {
+    match result {
+        Ok(()) => Ok(false),
+        Err(Errno::OPNOTSUPP | Errno::NOSYS) => Ok(true),
+        Err(error) => Err(io_error(error.into())),
+    }
 }
 
 fn remove_socket(path: &Path) -> Result<(), BackendError> {
@@ -424,14 +478,64 @@ mod tests {
     }
 
     #[test]
-    fn detects_log_limit() {
+    fn punches_old_logs() {
+        use std::os::unix::fs::MetadataExt;
+
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("logs")).unwrap();
-        File::create(root.path().join("logs/stdout")).unwrap();
-        let stderr = File::create(root.path().join("logs/stderr")).unwrap();
-        assert!(!log_limit_exceeded(root.path()).unwrap());
+        let stdout_path = root.path().join("logs/stdout");
+        File::create(root.path().join("logs/stderr")).unwrap();
+        let limit = 64 * 1024u64;
+        let step = 64 * 1024u64;
 
-        stderr.set_len(LOG_FILE_LIMIT + 1).unwrap();
-        assert!(log_limit_exceeded(root.path()).unwrap());
+        let mut payload = vec![b'a'; 192 * 1024];
+        let mut tail = vec![b'b'; 64 * 1024];
+        tail[0] = b'S';
+        *tail.last_mut().unwrap() = b'E';
+        payload.extend_from_slice(&tail);
+        let mut stdout = File::create(&stdout_path).unwrap();
+        stdout.write_all(&payload).unwrap();
+        stdout.sync_all().unwrap();
+        let before_blocks = stdout_path.metadata().unwrap().blocks();
+
+        let mut punched = [None; 2];
+        assert!(!trim_logs(root.path(), &mut punched, limit, step).unwrap());
+        assert_eq!(punched, [Some(192 * 1024), None]);
+
+        let after_meta = stdout_path.metadata().unwrap();
+        assert_eq!(after_meta.len(), 256 * 1024);
+        assert!(after_meta.blocks() < before_blocks);
+        let bytes = std::fs::read(&stdout_path).unwrap();
+        assert!(bytes[..192 * 1024].iter().all(|&byte| byte == 0));
+        assert_eq!(&bytes[192 * 1024..], tail.as_slice());
+
+        // Less than `step` new bytes skips punching; reaching `step` punches to len - limit.
+        let mut extra_one = vec![b'm'; 32 * 1024];
+        extra_one[0] = b'M';
+        stdout.write_all(&extra_one).unwrap();
+        assert!(!trim_logs(root.path(), &mut punched, limit, step).unwrap());
+        assert_eq!(punched[0], Some(192 * 1024));
+        assert_eq!(std::fs::read(&stdout_path).unwrap()[192 * 1024], b'S');
+
+        let mut extra_two = vec![b'n'; 32 * 1024];
+        *extra_two.last_mut().unwrap() = b'N';
+        stdout.write_all(&extra_two).unwrap();
+        assert!(!trim_logs(root.path(), &mut punched, limit, step).unwrap());
+        assert_eq!(punched[0], Some(256 * 1024));
+
+        let updated = std::fs::read(&stdout_path).unwrap();
+        assert_eq!(updated.len(), 320 * 1024);
+        assert!(updated[..256 * 1024].iter().all(|&byte| byte == 0));
+        let mut newest = extra_one;
+        newest.extend_from_slice(&extra_two);
+        assert_eq!(&updated[256 * 1024..], newest.as_slice());
+    }
+
+    #[test]
+    fn maps_punch_errors() {
+        assert!(!punch_result(Ok(())).unwrap());
+        assert!(punch_result(Err(Errno::OPNOTSUPP)).unwrap());
+        assert!(punch_result(Err(Errno::NOSYS)).unwrap());
+        assert!(punch_result(Err(Errno::IO)).is_err());
     }
 }

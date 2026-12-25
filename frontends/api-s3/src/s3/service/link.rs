@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::structs::execution::job::local::credential_job_id;
-use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::execution::staging::VersionSourceBinding;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::backend_import::WritePrecondition;
@@ -12,6 +11,7 @@ use aruna_core::structs::storage::blob::UserAccess;
 use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::structs::storage::listing::{ListVersionsItem, ListVersionsResult};
 use aruna_core::structs::storage::read_grant::READ_OPERATION;
+use aruna_ops_data::s3::object::get::LinkedVersion;
 use aruna_ops_data::s3::object::link::{
     AuthorizeTargetOperation, CreateLinkOperation, HeadTargetOperation, LinkCaller, LinkError,
     LinkNode, LinkSource, ReadTargetOperation, TargetVisibleOperation,
@@ -22,7 +22,6 @@ use aruna_runner::driver::drive;
 use aruna_runner::position::seal_cursor;
 use s3s::dto::{ETag, ETagCondition, GetObjectOutput, StreamingBlob};
 use s3s::{S3Response, S3Result, s3_error};
-use std::collections::HashMap;
 
 use super::ArunaS3Service;
 use super::object::object_range_request;
@@ -101,15 +100,11 @@ impl ArunaS3Service {
         &self,
         (access, admitted): (&UserAccess, Option<&AuthContext>),
         bucket: &str,
-        linked: &(
-            VersionSourceBinding,
-            SourceMetadata,
-            HashMap<String, String>,
-        ),
+        linked: &LinkedVersion,
         (range, conditions): (Option<s3s::dto::Range>, ReadConditions),
     ) -> S3Result<S3Response<GetObjectOutput>> {
-        let (binding, recorded, metadata) = linked;
-        let target = LinkTarget::of(binding, self.realm_id)
+        let recorded = &linked.recorded;
+        let target = LinkTarget::of(&linked.source, self.realm_id)
             .ok_or_else(|| s3_error!(InternalError, "The link record is malformed"))?;
         let caller = self.link_caller(access, bucket, admitted).await;
         let conditional = matches!(conditions.if_match, Some(ETagCondition::ETag(_)));
@@ -148,15 +143,17 @@ impl ArunaS3Service {
         let blob = drive(read, &self.state).await.map_err(link_error)?;
         let e_tag =
             (recorded.etag.as_ref()).map(|etag| ETag::Strong(etag.trim_matches('"').to_string()));
+        // As on HEAD, what is set on the link itself wins over what its target recorded.
+        let metadata = Some(&linked.metadata);
+        let (refreshed, created) = (Some(linked.last_refresh), Some(linked.created_at));
+        let fields =
+            self.build_response_fields(None, None, metadata, Some(recorded), refreshed, created);
         // If-Match held above; the other validators decide once the target admitted the read.
-        conditions.check(|_| true, e_tag.as_ref(), None)?;
+        conditions.check(|_| true, e_tag.as_ref(), fields.last_modified.as_ref())?;
         let length = match &resolved {
             Some(resolved) => resolved.content_length,
             None => i64::try_from(recorded.content_length).unwrap_or(i64::MAX),
         };
-        // As on HEAD, what is set on the link itself wins over what its target recorded.
-        let fields =
-            self.build_response_fields(None, None, Some(metadata), Some(recorded), None, None);
         let output = GetObjectOutput {
             body: Some(StreamingBlob::wrap(blob)),
             accept_ranges: Some("bytes".to_string()),
@@ -166,6 +163,8 @@ impl ArunaS3Service {
                 .map(|resolved| resolved.content_range.clone()),
             content_type: fields.content_type,
             e_tag,
+            version_id: Some(linked.version_id.to_string()),
+            last_modified: fields.last_modified,
             metadata: fields.metadata,
             ..Default::default()
         };

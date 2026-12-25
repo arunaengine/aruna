@@ -240,6 +240,44 @@ async fn exclusive_steps(mounts: &Mounts) -> TestResult<()> {
     result
 }
 
+// A retried exclusive create reopens its own file, still open or closed. Once that file is
+// removed or renamed, nothing of the create is left and the name is free for a new file.
+#[tokio::test]
+async fn nfs_exclusive_again() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = repeated_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn repeated_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let mut client = nfs_client::plain(address).await?;
+    let root = client.export_root(&mount.mount_id).await?;
+    let (first, file) = client.create_exclusive(&root, "a.tmp", [1; 8]).await?;
+    let (second, replayed) = client.create_exclusive(&root, "a.tmp", [1; 8]).await?;
+    assert_eq!(replayed, file, "the retry reopens the open file");
+    client.close(&file, &first).await?;
+    client.close(&file, &second).await?;
+    let (stateid, replayed) = client.create_exclusive(&root, "a.tmp", [1; 8]).await?;
+    assert_eq!(replayed, file, "the retry reopens the closed file");
+    client.close(&file, &stateid).await?;
+    let other = client.create_exclusive(&root, "a.tmp", [2; 8]).await;
+    let error = other.err().ok_or("another create refuses the taken name")?;
+    assert!(error.to_string().contains("status 17"), "{error}");
+
+    client.remove(&root, "a.tmp").await?;
+    let (stateid, again) = client.create_exclusive(&root, "a.tmp", [1; 8]).await?;
+    assert_ne!(again, file, "the name of a removed file takes a new one");
+    client.close(&again, &stateid).await?;
+    client.rename((&root, "a.tmp"), (&root, "b.tmp")).await?;
+    let (stateid, third) = client.create_exclusive(&root, "a.tmp", [1; 8]).await?;
+    assert_ne!(third, again, "the name of a renamed file takes a new one");
+    client.close(&third, &stateid).await?;
+    Ok(())
+}
+
 // A folder uploaded over S3 has no marker, so its open handle rests on its first file. The
 // handle and those of the folders above it keep working after that file is removed or renamed.
 #[tokio::test]

@@ -23,9 +23,7 @@ use aruna_runner::testing::{memory_context, write_value};
 
 use super::admit::host_allows;
 use super::exports::{holds, resume_after, root_key};
-use super::writes::{
-    covers, lock_check, owner_number, replay_matches, replay_reads, replayed_create, stage_owner,
-};
+use super::writes::{covers, lock_check, owner_number, replay_reads, replayed_create, stage_owner};
 use super::*;
 use crate::backend::{ReadSource, ReplayAccess, ReplayCheck};
 use crate::rpc::RpcPrincipal;
@@ -311,32 +309,7 @@ async fn views_refuse_writes() {
     );
 }
 
-#[test]
-fn exclusive_rejects_replacement() {
-    let created = ObjectRef {
-        mount_id: Ulid(1),
-        object_id: 5,
-    };
-    let replacement = ObjectRef {
-        object_id: 6,
-        ..created
-    };
-    assert_eq!(replay_matches(created, Ok(created)), Ok(()));
-    assert_eq!(
-        replay_matches(created, Ok(replacement)),
-        Err(NfsStat4::Exist)
-    );
-    assert_eq!(
-        replay_matches(created, Err(VfsError::NotFound)),
-        Err(NfsStat4::NoEntry)
-    );
-    assert_eq!(
-        replay_matches(created, Err(VfsError::Denied)),
-        Err(NfsStat4::Access)
-    );
-}
-
-// After a restart the handle row alone decides: the create it keeps must be the same binding
+// The handle row alone decides: the create it keeps must be the same binding
 // and verifier, so a file deleted and created again refuses the retried create.
 #[test]
 fn row_decides_replay() {
@@ -372,6 +345,8 @@ fn row_decides_replay() {
     assert_eq!(directory, Err(NfsStat4::Exist));
     let gone = replayed_create(created, Err(VfsError::NotFound));
     assert_eq!(gone, Err(NfsStat4::NoEntry));
+    let denied = replayed_create(created, Err(VfsError::Denied));
+    assert_eq!(denied, Err(NfsStat4::Access));
 }
 
 #[tokio::test]
@@ -587,6 +562,27 @@ async fn revoked_mount_releases() {
     assert!(backend.tables.lock().closing.is_empty());
     let again = backend.unlock(&caller, object, &owner, range).await;
     assert_eq!(again, Err(NfsStat4::Stale));
+}
+
+// A lock released in pieces is gone with its last piece, also one up to the end of the file.
+#[test]
+fn unlock_cuts_ranges() {
+    let backend = backend();
+    let object = ObjectRef {
+        mount_id: Ulid::from_parts(2, 1),
+        object_id: 5,
+    };
+    let owner = client_owner(b"owner");
+    let range = |offset, length| LockRange { offset, length };
+    for (held, rest) in [
+        (range(0, 100), range(50, 50)),
+        (LockRange::ALL, range(50, u64::MAX)),
+    ] {
+        backend.remember_lock(object, &owner, held);
+        assert!(backend.forget_lock(object, &owner, range(10, 40)));
+        assert!(backend.forget_lock(object, &owner, rest));
+        assert!(!backend.forget_lock(object, &owner, range(0, 10)));
+    }
 }
 
 // A worker pool host mounts the per-attempt binding of another owner; any other host only its
@@ -1016,4 +1012,156 @@ fn hidden_pages_skipped() {
     assert_eq!(next, Ok(Some(ListResume::After("c".to_string()))));
     let stuck = resume_after(ListNext::After("b".to_string()), &before);
     assert_eq!(stuck, Err(NfsStat4::ServerFault));
+}
+
+#[tokio::test]
+async fn scoped_bucket_mounts() {
+    use std::time::SystemTime;
+
+    use aruna_core::credential_encryption::{CredentialEncryptionKey, EncryptedS3Secret};
+    use aruna_core::document::DocumentTarget;
+    use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, USER_ACCESS_KEYSPACE};
+    use aruna_core::structs::identity::auth::{Actor, PathRestriction, Permission};
+    use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
+    use aruna_core::structs::identity::realm::{
+        RealmAuthorizationDocument, RealmConfigDocument, RealmNodeKind,
+    };
+    use aruna_core::structs::storage::blob::{
+        BucketInfo, UserAccess, bucket_permission_path, never_expiry,
+    };
+    use aruna_core::vfs_effects::VfsProtocol;
+    use aruna_ops_data::vfs::{CreateMountOperation, MountInput, VfsAccessContext};
+
+    let backend = backend();
+    let storage = &backend.context.storage_handle;
+    let group_id = Ulid::from_parts(4, 1);
+    let actor = Actor {
+        node_id: backend.node_id,
+        user_id: owner(),
+        realm_id: backend.realm_id,
+    };
+    let mut config = RealmConfigDocument::new(backend.realm_id, Vec::new(), 1);
+    config.ensure_node(backend.node_id, RealmNodeKind::Management);
+    let target = DocumentTarget::RealmConfig {
+        realm_id: backend.realm_id,
+    };
+    write_value(
+        storage,
+        target.storage_keyspace(),
+        target.storage_key().to_vec(),
+        config.to_bytes(&actor).expect("config encodes"),
+    )
+    .await;
+    let realm_auth = RealmAuthorizationDocument::default_realm_doc(backend.realm_id);
+    write_value(
+        storage,
+        AUTH_KEYSPACE,
+        backend.realm_id.as_bytes().to_vec(),
+        realm_auth.to_bytes(&actor).expect("realm auth encodes"),
+    )
+    .await;
+    let group = Group {
+        display_name: "team".to_string(),
+        group_id,
+        realm_id: backend.realm_id,
+        roles: Default::default(),
+        owner: owner(),
+    };
+    write_value(
+        storage,
+        GROUP_KEYSPACE,
+        group_id.to_bytes().to_vec(),
+        group.to_bytes(&actor).expect("group encodes"),
+    )
+    .await;
+    let group_auth =
+        GroupAuthorizationDocument::default_group_doc(owner(), backend.realm_id, group_id);
+    write_value(
+        storage,
+        AUTH_KEYSPACE,
+        group_id.to_bytes().to_vec(),
+        group_auth.to_bytes(&actor).expect("group auth encodes"),
+    )
+    .await;
+    let bucket = BucketInfo {
+        group_id,
+        created_at: SystemTime::UNIX_EPOCH,
+        created_by: owner(),
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    write_value(
+        storage,
+        S3_BUCKET_KEYSPACE,
+        b"shared".to_vec(),
+        bucket.to_bytes().expect("bucket encodes"),
+    )
+    .await;
+    let root = bucket_permission_path(backend.realm_id, group_id, backend.node_id, "shared");
+    let access_key = Ulid::from_parts(9, 1).to_string();
+    let mut access = UserAccess {
+        access_key: access_key.clone(),
+        user_identity: owner(),
+        group_id,
+        secret: EncryptedS3Secret::empty(),
+        expiry: never_expiry(),
+        path_restrictions: Some(vec![PathRestriction {
+            pattern: format!("{root}/**"),
+            permission: Permission::READ,
+        }]),
+        issued_by: *backend.node_id.as_bytes(),
+        revoked_at: None,
+        session: None,
+    };
+    let seal_key = CredentialEncryptionKey::random();
+    access
+        .encrypt_secret(&seal_key, "secret", [3u8; 24])
+        .expect("secret seals");
+    write_value(
+        storage,
+        USER_ACCESS_KEYSPACE,
+        access_key.as_bytes().to_vec(),
+        access.to_bytes().expect("access encodes"),
+    )
+    .await;
+    let host = enroll_host(&backend, 7, &["10.1.0.0/16"]).await;
+    let scope = NfsMountTarget::for_bucket("shared", 0).expect("bucket target");
+    let mount = CreateMountOperation::new(MountInput {
+        context: VfsAccessContext {
+            realm_id: backend.realm_id,
+            node_id: backend.node_id,
+            access_key,
+            protocol: VfsProtocol::Nfs,
+            target: scope,
+            read_only: true,
+            now_ms: aruna_clock::unix_timestamp_millis(),
+        },
+        caller: owner(),
+        host_id: host.host_id,
+        group_id,
+        bucket: "shared".to_string(),
+        prefix: None,
+        job_id: None,
+        read_only: true,
+        allowed_networks: Vec::new(),
+        display_uid: 1000,
+        display_gid: 1000,
+        mode: 0o755,
+    });
+    let created = drive(mount, &backend.context)
+        .await
+        .expect("mount creation admits a bucket/** credential");
+    let identity = HostIdentity {
+        host_id: host.host_id,
+        owner: host.owner,
+        fingerprint: Some([7; 32]),
+    };
+    let mounted = backend
+        .mount_export(&identity, peer(4), created.mount_id)
+        .await;
+    assert!(mounted.is_ok(), "mount failed to admit: {mounted:?}");
 }

@@ -204,6 +204,7 @@ impl Challenge {
         Ok(Verified {
             session_key,
             mic_present,
+            key_exchange: auth.flags & KEY_EXCHANGE != 0,
         })
     }
 }
@@ -230,6 +231,8 @@ pub struct Authenticate {
 pub struct Verified {
     pub session_key: Zeroizing<[u8; 16]>,
     pub mic_present: bool,
+    /// Whether the client used key exchange, without which no checksum is encrypted.
+    pub key_exchange: bool,
 }
 
 impl std::fmt::Debug for Verified {
@@ -241,26 +244,28 @@ impl std::fmt::Debug for Verified {
     }
 }
 
-/// NTLM session security with extended session security and key exchange, used only for
-/// the SPNEGO mechListMIC of each direction.
+/// NTLM session security with extended session security, used only for the SPNEGO mechListMIC
+/// of each direction. Without key exchange a checksum is not encrypted (MS-NLMP 3.4.4.2).
 pub struct SessionSecurity {
     client_sign: Zeroizing<[u8; 16]>,
     server_sign: Zeroizing<[u8; 16]>,
-    client_seal: Rc4,
-    server_seal: Rc4,
+    client_seal: Option<Rc4>,
+    server_seal: Option<Rc4>,
 }
 
 impl SessionSecurity {
-    pub fn new(session_key: &[u8; 16]) -> Result<Self, NtlmError> {
-        let client_key = magic_key(session_key, CLIENT_SEALING);
-        let server_key = magic_key(session_key, SERVER_SEALING);
+    pub fn new(session_key: &[u8; 16], key_exchange: bool) -> Result<Self, NtlmError> {
+        let seal = |magic| {
+            let key = magic_key(session_key, magic);
+            let cipher = <Rc4 as rc4::KeyInit>::new_from_slice(key.as_slice());
+            let cipher = key_exchange.then_some(cipher).transpose();
+            cipher.map_err(|_| NtlmError::KeyLength)
+        };
         Ok(Self {
             client_sign: magic_key(session_key, CLIENT_SIGNING),
             server_sign: magic_key(session_key, SERVER_SIGNING),
-            client_seal: <Rc4 as rc4::KeyInit>::new_from_slice(client_key.as_slice())
-                .map_err(|_| NtlmError::KeyLength)?,
-            server_seal: <Rc4 as rc4::KeyInit>::new_from_slice(server_key.as_slice())
-                .map_err(|_| NtlmError::KeyLength)?,
+            client_seal: seal(CLIENT_SEALING)?,
+            server_seal: seal(SERVER_SEALING)?,
         })
     }
 
@@ -442,14 +447,16 @@ fn magic_key(session_key: &[u8; 16], magic: &[u8]) -> Zeroizing<[u8; 16]> {
 
 fn seal_mac(
     sign: &[u8; 16],
-    seal: &mut Rc4,
+    seal: &mut Option<Rc4>,
     sequence: u32,
     message: &[u8],
 ) -> Result<[u8; 16], NtlmError> {
     let digest = hmac_md5(sign, &[&sequence.to_le_bytes(), message])?;
     let mut checksum = [0u8; 8];
     checksum.copy_from_slice(&digest[..8]);
-    seal.apply_keystream(&mut checksum);
+    if let Some(seal) = seal {
+        seal.apply_keystream(&mut checksum);
+    }
     let mut out = [0u8; 16];
     out[..4].copy_from_slice(&1u32.to_le_bytes());
     out[4..12].copy_from_slice(&checksum);

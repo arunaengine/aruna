@@ -521,6 +521,15 @@ impl BlobHandler {
         }
     }
 
+    async fn occupied(&self, operator: &opendal::Operator, path: &str) -> Result<bool, BlobError> {
+        let found = timeout(self.io_timeout(), operator.stat(path)).await;
+        match found.map_err(|_| BlobError::ReadError("timed out looking at the path".into()))? {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(BlobError::ReadError(error.to_string())),
+        }
+    }
+
     async fn finish_upload(
         &self,
         upload: &BackendUpload,
@@ -589,7 +598,12 @@ impl BlobHandler {
             };
             let condition = match reserved {
                 Ok(true) => Ok((false, Some(reserved_for.as_str()))),
-                // A storage without conditional writes completes as it did before.
+                // A storage without conditional writes completes only where no file lies yet.
+                Err(BlobError::ConditionalUnsupported)
+                    if self.occupied(&operator, &path).await? =>
+                {
+                    Err(BlobError::PathTaken)
+                }
                 Ok(false) | Err(BlobError::ConditionalUnsupported) => Ok((if_not_exists, None)),
                 Err(error) => Err(error),
             };
@@ -608,6 +622,13 @@ impl BlobHandler {
                     etag = tag;
                 }
                 Err(error) => {
+                    // An upload that is still open left nothing at a tenant path: a file with the
+                    // same parts there is another writer's.
+                    if upload.location.is_external()
+                        && native.is_open(&path, &upload.upload_id).await
+                    {
+                        return Err(error);
+                    }
                     // A completion whose answer was lost leaves the object. Only the ETag of
                     // exactly these parts proves it is this selection, not an earlier one.
                     let expected = multipart_etag(&etags);
