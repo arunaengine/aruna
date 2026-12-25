@@ -8,13 +8,12 @@ use crate::distribution::guard::{GuardError, authority_reads, write_epoch};
 use crate::distribution::inventory::{
     AddedVersion, entry_of, stamp_head, stamp_version, version_written,
 };
-use crate::s3::abe_copies::{CopyEnvelopeOperation, copy_row};
+use crate::s3::abe_copies::{CopyEnvelopeOperation, RekeyProgress, copy_row};
 use crate::s3::object::put::abe::keyed;
 use crate::s3::purge_fence::{PurgeFenceError, check_fence_row, fence_key};
 use crate::s3::usage::{
     QuotaGate, QuotaGateError, RowChange, UsageCounterUpdate, UsageUpdateError,
 };
-use crate::transfer::abe_rekey::RekeyProgress;
 use aruna_core::blob_records::HeadAliasContext;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::DocumentTarget;

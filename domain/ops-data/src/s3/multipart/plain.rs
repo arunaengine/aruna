@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{CompleteUploadError, CompleteUploadOperation, CompleteUploadState, Turn};
-use crate::s3::object::head::{HeadMatch, match_head, match_location};
+use crate::s3::object::head::{HeadMatch, match_live, match_location};
 use crate::s3::object::put::fenced::{Fenced, FencedWrite};
 use crate::s3::object::put::plain::{
     PlainRecord, added_file, intent_keys, intent_rows, opening_wake, pick_place, places_call,
@@ -107,21 +107,14 @@ impl CompleteUploadOperation {
     }
 
     pub(super) fn create_liveness_read(&mut self, value: Option<Value>) -> Turn {
-        let head = value.and_then(|bytes| BlobVersion::from_bytes(bytes.as_ref()).ok());
-        let live = head.as_ref().is_some_and(|version| !version.is_deleted());
-        if self.create_only && live {
-            return Err(CompleteUploadError::ObjectExists);
-        }
-        if let Some(expected) = self.if_match.as_ref() {
-            match match_head(head.as_ref(), expected) {
-                HeadMatch::Matched => {}
-                HeadMatch::Refused => return Err(CompleteUploadError::PreconditionFailed),
-                HeadMatch::Read(call) => {
-                    return self.call(CompleteUploadState::CheckCreateLocation, call);
-                }
+        match match_live(value, self.create_only, self.if_match.as_ref()) {
+            None => Err(CompleteUploadError::ObjectExists),
+            Some(HeadMatch::Matched) => self.continue_plain(),
+            Some(HeadMatch::Refused) => Err(CompleteUploadError::PreconditionFailed),
+            Some(HeadMatch::Read(call)) => {
+                self.call(CompleteUploadState::CheckCreateLocation, call)
             }
         }
-        self.continue_plain()
     }
 
     pub(super) fn create_location_read(&mut self, value: Option<Value>) -> Turn {

@@ -6,10 +6,9 @@ use super::{
     CapturedDefault, MintState, MintSuccessorOperation, SuccessorError, SuccessorMint,
     SuccessorOutcome, SuccessorPlan, successor_version,
 };
-use crate::s3::abe_copies::copy_row as envelope_row;
+use crate::s3::abe_copies::{RekeyProgress, copy_row as envelope_row};
 use crate::s3::purge_fence::PurgeFenceError;
 use crate::s3::usage::QuotaGate;
-use crate::transfer::abe_rekey::RekeyProgress;
 use aruna_core::blob_records::HeadAliasContext;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::compute::SecretBytes;
