@@ -120,13 +120,17 @@ impl BlobHandler {
     /// A tenant path may hold other files and uploads, so only its own empty reservation and its
     /// row go.
     pub(super) async fn discard_target(&self, location: &BackendLocation) -> Result<(), BlobError> {
-        let path = self.object_path(location)?;
         if location.is_external() {
-            if let Some(native) = self.native_for(location)? {
-                native.unreserve(&path, &location.ulid.to_string()).await?;
+            // Tried once more; the row goes in any case, or it would hold up the storage's removal.
+            if let (Ok(path), Ok(Some(native))) =
+                (self.object_path(location), self.native_for(location))
+                && let Err(error) = native.unreserve(&path, &location.ulid.to_string()).await
+            {
+                tracing::warn!(%error, "The reservation of an unfinished upload stays");
             }
             return self.release_reservation(location).await;
         }
+        let path = self.object_path(location)?;
         let operator = self.operator_from_location(location)?;
         self.drop_unfinished(&operator, location, &path).await?;
         self.release_reservation(location).await

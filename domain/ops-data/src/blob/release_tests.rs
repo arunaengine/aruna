@@ -241,6 +241,13 @@ fn purged_row_waits() {
     assert_eq!(renamed.first(), Ok(Next::Call(reservation())));
     let turn = renamed.next(answer(failed()));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    // A file without a row, as in a write folder of its own, leaves no reservation either.
+    let mut bare = ReleaseClaimedOperation::new(purged.clone(), purged.claim().unwrap());
+    bare.step = ClaimedStep::TombstoneSynced;
+    let turn = bare.next(IoResult::Done);
+    assert_eq!(turn, Ok(Next::Call(reservation())));
+    let turn = bare.next(answer(failed()));
+    assert_eq!(turn, Ok(Next::Done(Released::Deleted)));
     // The row of a folder goes without a look at its path.
     let mut folder = purged;
     folder.location.backend_path = "raw/".to_string();

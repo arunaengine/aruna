@@ -96,6 +96,19 @@ impl ReleaseFile {
         };
         Effect::blob(delete).into()
     }
+
+    /// Removes the empty reservation below the deleted version. Without backend versions the
+    /// delete leaves nothing at the path, and a folder has none.
+    fn reservation(&self) -> Option<BlobEffect> {
+        let path = self.location.backend_path.clone();
+        (!self.version.is_empty() && !path.ends_with('/')).then(|| BlobEffect::DropReservation {
+            backend: self.location.backend.clone(),
+            path,
+            // The newest of the two: an upload that was opened first may be completed last.
+            version_id: self.version_id.max(self.location.ulid),
+            older: true,
+        })
+    }
 }
 
 /// Deletes the old file of a rename at its recorded backend version, then the import row naming
@@ -549,6 +562,7 @@ enum ClaimedStep {
     Tombstone,
     TombstoneSynced,
     Dropped,
+    Freed,
     Cleared,
 }
 
@@ -629,6 +643,10 @@ impl Operation for ReleaseClaimedOperation {
                 true => self.clear_claim(),
                 false => Ok(Next::Done(Released::Retry)),
             },
+            ClaimedStep::Freed => {
+                result.event()?;
+                self.clear_claim()
+            }
             ClaimedStep::Cleared => {
                 result.done()?;
                 Ok(Next::Done(Released::Deleted))
@@ -721,7 +739,13 @@ impl ReleaseClaimedOperation {
                 let drop = SettleRowOperation::new(&self.file, observed.to_vec(), self.counted);
                 self.call(ClaimedStep::Dropped, IoCall::child(drop))
             }
-            None => self.clear_claim(),
+            // A write folder of its own has no rows.
+            None => match self.file.reservation() {
+                Some(reservation) => {
+                    self.call(ClaimedStep::Freed, Effect::blob(reservation).into())
+                }
+                None => self.clear_claim(),
+            },
         }
     }
 
@@ -1059,13 +1083,7 @@ impl SettleRowOperation {
                 path: file.location.backend_path.clone(),
                 created_by: file.location.created_by,
             }),
-            reservation: versioned.then(|| BlobEffect::DropReservation {
-                backend: file.location.backend.clone(),
-                path: file.location.backend_path.clone(),
-                // The newest of the two: an upload that was opened first may be completed last.
-                version_id: file.version_id.max(file.location.ulid),
-                older: true,
-            }),
+            reservation: file.reservation(),
             purged: file.purged,
             drop: Some(DropRowOperation::new(file, observed, counted)),
         }
