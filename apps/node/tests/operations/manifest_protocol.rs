@@ -23,6 +23,7 @@ use crate::topology::{
 };
 use aruna_ops_identity::shard::AssembleManifestOperation;
 use aruna_ops_identity::shard::client::FetchManifestOperation;
+use aruna_ops_identity::shard::recovery::RecoveryStop;
 use aruna_ops_identity::shard::verify::ShardVerifiedOperation;
 use aruna_ops_identity::shard::verify::VerifyHeldOperation;
 
@@ -188,6 +189,15 @@ async fn new_holder_verifies() -> Result<(), Box<dyn std::error::Error>> {
     let expected = (nodes[0].net.node_id(), placement);
     assert_eq!((remote.holder, remote.placement), expected);
     assert!(remote.entry_count > 0, "the document is held");
+
+    // A node that stops compares no shard any more, although the other holder answers.
+    let stopped = VerifyHeldOperation::new(nodes[1].net.node_id(), realm_id)
+        .stopped_by(RecoveryStop::new(|| true));
+    let stopped = drive(stopped, &nodes[1].context).await.unwrap_or_default();
+    assert_eq!(
+        (stopped.newly_verified, stopped.unverified),
+        (0, stopped.held)
+    );
 
     let summary = drive(
         VerifyHeldOperation::new(nodes[1].net.node_id(), realm_id),
