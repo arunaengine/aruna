@@ -502,6 +502,8 @@ pub fn replay_pages(
                 *count += 1;
                 skipped = *count != kept_start(&start.id, pages);
                 if skipped {
+                    // Its end is no end of the run replayed before it.
+                    run = run.filter(|run| *run == start.id);
                     continue;
                 }
                 store
@@ -582,6 +584,31 @@ mod tests {
         RunLogPage {
             entries: entries.collect(),
         }
+    }
+
+    // The end of a start that does not count ends its own run, also when it comes last, and never
+    // the run that was replayed before.
+    #[test]
+    fn ends_own_run() {
+        let begin = |id: &str| RunLogEntry::Begin {
+            run_start_json: json!({
+                "id": id, "workflow": "w", "language": Language::Snakemake, "arguments": [],
+                "parameters": [], "executor": "e", "simulated": false, "time": 1,
+            }),
+        };
+        let end = |seq, stopped: bool| RunLogEntry::Change {
+            seq,
+            change_json: json!({ "change": "ended", "error": null, "stopped": stopped }),
+        };
+        let first = [begin("run-0"), end(1, false)];
+        let states = |own: Vec<RunLogEntry>| {
+            let store = MemoryStore::new().expect("a store");
+            let entries = first.iter().cloned().chain(own).collect();
+            replay_pages(&store, &[RunLogPage { entries }], None).expect("replays");
+            ["run-0", "run-1"].map(|id| store.run(id).unwrap().expect("the run").state)
+        };
+        let stopped_first = vec![begin("run-1"), end(1, true), begin("run-1"), end(2, false)];
+        assert_eq!(states(stopped_first), ["succeeded", "succeeded"]);
     }
 
     // A later start that broke off or was stopped early hides nothing of an earlier one, and the
