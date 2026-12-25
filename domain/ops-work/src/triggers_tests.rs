@@ -6,7 +6,9 @@ use super::*;
 use crate::jobs::drain::{DrainError, JobDrainResult};
 use crate::jobs::lifecycle::LifecycleError;
 use crate::jobs::prune::JobPruneOutcome;
+use crate::jobs::workflow::fixtures::claimed;
 use aruna_core::native_reference::NativeAuthority;
+use aruna_core::structs::execution::job::identity::JobState;
 use aruna_ops_data::blob::hidden::HiddenSweepOutcome;
 use aruna_ops_data::blob::migration::drain::MigrationRun;
 use aruna_ops_data::blob::migration::shared::MigrationError;
@@ -63,8 +65,14 @@ fn job_drain_plans() {
     let plan = DrainJobsOperation::rearm(Ok(stopped)).unwrap();
     assert_eq!(plan.after, Some(DRAIN_RETRY_AFTER));
     let due = Some(Duration::from_secs(9));
+    let ended = |state: JobState| {
+        let mut job = claimed();
+        job.state = state;
+        job
+    };
     let later = JobDrainResult {
         next_due_after: due,
+        terminal: vec![ended(JobState::Cancelled), ended(JobState::Indeterminate)],
         ..JobDrainResult::default()
     };
     let plan = DrainJobsOperation::rearm(Ok(later)).unwrap();
@@ -72,6 +80,7 @@ fn job_drain_plans() {
     let handed = TimerHandoff::StartJobs {
         claimed: Vec::new(),
         lost_attempts: Vec::new(),
+        given_up: vec![ended(JobState::Indeterminate)],
     };
     assert_eq!(plan.handoff, handed);
     let failed = DrainJobsOperation::rearm(Err(DrainError("boom".to_string())));
