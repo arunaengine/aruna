@@ -290,10 +290,11 @@ impl StartRunOperation {
         }
         for root in &roots {
             if root.source_node_id.is_none() {
+                // Asked with its slash, as the first run named it.
                 self.pending.push(PinnedInput {
                     name: String::new(),
                     bucket: root.bucket.clone(),
-                    key: root.prefix.trim_end_matches('/').to_owned(),
+                    key: root.prefix.clone(),
                     version_id: root.version_id.unwrap_or_else(Ulid::nil),
                     source_node_id: None,
                 });
