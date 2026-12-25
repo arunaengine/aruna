@@ -28,10 +28,10 @@ use aruna_core::keyspaces::{
     MATERIALIZATION_JOB_KEYSPACE,
 };
 use aruna_core::metadata::{
-    ApplyRoCrateRequest, MaterializationState, MaterializationStatusRecord, MetadataCrateRequest,
-    MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
-    MetadataMaterializationRecord, MetadataRawRevision, MetadataRequestDurability,
-    ProfileValidationStatus, deterministic_materialization_actor,
+    ApplyRoCrateRequest, MaterializationState, MaterializationStatusRecord, MetadataBatch,
+    MetadataBatchSource, MetadataCrateRequest, MetadataEffect, MetadataError, MetadataEvent,
+    MetadataEventPayload, MetadataEventRecord, MetadataMaterializationRecord, MetadataRawRevision,
+    MetadataRequestDurability, ProfileValidationStatus, deterministic_materialization_actor,
 };
 use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
@@ -159,7 +159,8 @@ pub(super) enum JobStage {
     Deleted,
     Removed,
     Policy,
-    Change,
+    /// Merging the change, or only its place in the order with the reason its content is left out.
+    Change(Option<String>),
     /// Reading whether this merge opens the document.
     Held,
     /// Looking for an earlier change that is set aside until its next try.
@@ -410,13 +411,22 @@ impl MaterializationJobOperation {
         match stage {
             JobStage::Policy => match graph_event(result)? {
                 MetadataEvent::GraphPolicySet { .. } => {
-                    self.stage = JobStage::Change;
+                    self.stage = JobStage::Change(None);
                     Ok(graph_call(graph_materialization_effect(event, None, false)))
                 }
                 other => Err(unexpected(other)),
             },
-            JobStage::Change => match graph_event(result)? {
-                MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. } => {
+            JobStage::Change(left_out) => match graph_event(result) {
+                Ok(MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. }) => {
+                    if let Some(reason) = left_out {
+                        warn!(
+                            event = "materialization.change.left_out",
+                            document_id = %event.record.document_id,
+                            event_id = %event.event_id,
+                            %reason,
+                            "Left out the content of a metadata change that no node can build"
+                        );
+                    }
                     if event.record.public {
                         self.stage = JobStage::Held;
                         let key = metadata_document_key(event.record.document_id);
@@ -424,7 +434,18 @@ impl MaterializationJobOperation {
                     }
                     self.export(graph_iri)
                 }
-                other => Err(unexpected(other)),
+                // Every node rejects this content for good, but later changes build on its place.
+                Err(MetadataMaterializationError::Metadata(MetadataError::InvalidInput(
+                    reason,
+                ))) if left_out.is_none() => {
+                    let Some(batch) = without_content(event) else {
+                        return Err(MetadataError::Backend(reason).into());
+                    };
+                    self.stage = JobStage::Change(Some(reason));
+                    Ok(graph_call(MetadataEffect::MergeBatch { graph_iri, batch }))
+                }
+                Ok(other) => Err(unexpected(other)),
+                Err(error) => Err(error),
             },
             JobStage::Held => {
                 let row = result.value()?.map(|row| postcard::from_bytes(&row));
@@ -616,6 +637,19 @@ impl MaterializationJobOperation {
         let elapsed = self.craqle_elapsed;
         self.finish(ProcessedMaterializationJob::completed(completed, elapsed))
     }
+}
+
+/// The place of a change in the order without its content. A save of the whole document has none
+/// if it is public: only such a save can open a document, and what it takes back must not show.
+fn without_content(event: &MetadataEventRecord) -> Option<MetadataBatch> {
+    let MetadataEventPayload::ApplyBatch { batch, authored } = &event.payload else {
+        return None;
+    };
+    let whole = matches!(authored, MetadataBatchSource::ReplaceRoCrate { .. });
+    (!(event.record.public && whole)).then(|| MetadataBatch {
+        ops: Vec::new(),
+        ..batch.clone()
+    })
 }
 
 pub(super) fn graph_materialization_effect(
