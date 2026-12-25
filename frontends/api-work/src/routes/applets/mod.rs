@@ -402,4 +402,81 @@ mod tests {
             "expected FeatureOff for Applets, got {err:?}"
         );
     }
+
+    // Verifying a custom domain on a non-host replica must refuse with Elsewhere (409).
+    #[tokio::test]
+    async fn refuses_replica_verify() {
+        use aruna_core::applet::record::{CustomDomain, DomainState, applet_key};
+        use aruna_core::keyspaces::APPLETS_KEYSPACE;
+        use aruna_runner::testing::{seed_access, write_value};
+
+        let (_dir, base, admin) = admin_state().await;
+        let state = Arc::new((*base).clone().with_applets(AppletSettings {
+            hosting: Some(sample_hosting()),
+            building: None,
+        }));
+        let group = Ulid::generate();
+        let host = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        assert_ne!(host, state.get_node_id());
+        let auth = seed_access(
+            &state.get_ctx(),
+            (state.get_realm_id(), group, host),
+            "/none",
+        )
+        .await;
+        let mut config = realm_config(&state).await.unwrap();
+        config.features.insert(Feature::Applets, applets_on());
+        save_realm(&state, admin, &config).await;
+
+        let applet = Applet {
+            applet_id: Ulid::generate(),
+            group_id: group,
+            name: "Bakta".into(),
+            slug: "bakta".into(),
+            host: "bakta.apps.example.net".into(),
+            repository: None,
+            host_node: host,
+            lifecycle: Lifecycle::Live,
+            access: Access::Public,
+            live: Some(1),
+            versions: Vec::new(),
+            drafts: Vec::new(),
+            grants: Grants::default(),
+            embedding: Embedding::default(),
+            guests: None,
+            domains: vec![CustomDomain {
+                host: "bakta.lab.example.org".into(),
+                nonce: "00".into(),
+                state: DomainState::Pending,
+                failures: 0,
+                checked_at_ms: 0,
+            }],
+            pending: None,
+            account: None,
+            role_id: None,
+            visitor_salt: [0; 32],
+            created_by: auth.user_id,
+            created_at_ms: 0,
+            revision: 5,
+            automations: Vec::new(),
+        };
+        write_value(
+            &state.get_ctx().storage_handle,
+            APPLETS_KEYSPACE,
+            applet_key(applet.applet_id),
+            applet.to_bytes().unwrap(),
+        )
+        .await;
+
+        let answer = domains::verify_domain(
+            State(state),
+            UnrestrictedAuth(auth),
+            Path((applet.applet_id.to_string(), "bakta.lab.example.org".into())),
+        )
+        .await;
+        assert!(
+            matches!(answer, Err(ServerError::Conflict(ref text)) if text.contains(&host.to_string())),
+            "{answer:?}"
+        );
+    }
 }
