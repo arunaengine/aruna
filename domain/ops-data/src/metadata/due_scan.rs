@@ -108,9 +108,14 @@ impl Operation for JobsExistOperation {
                 let mut values = result.values()?.into_iter();
                 let status = values.next().flatten();
                 let event = logged_event_value(job.event_id, &mut values);
+                // The scan of the queue passes over such a document as well.
+                let Ok(status) = decode_status(status) else {
+                    return self.advance();
+                };
                 let live = match logged_event(job.document_id, job.event_id, event) {
-                    Ok(event) => !(decode_status(status)?)
-                        .is_some_and(|status| job_superseded(&status, &job, merges(&event))),
+                    Ok(event) => {
+                        !status.is_some_and(|status| job_superseded(&status, &job, merges(&event)))
+                    }
                     Err(MetadataMaterializationError::CreateEventMissing { .. }) => false,
                     Err(error) => return Err(error),
                 };

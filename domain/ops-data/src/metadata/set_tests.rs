@@ -1368,6 +1368,19 @@ async fn old_edit_waits() {
         let graph = node.graph(document(1)).await.expect("the graph is there");
         assert!(graph.contains("open 2"), "as a set: {as_set}");
     }
+    // The edit can also be here, and its turn come, before the create has arrived at all.
+    let edit = changes.split_off(1);
+    for as_set in [true, false] {
+        let node = Node::new();
+        node.receive(&edit).await;
+        assert!(node.follow_up(&edit).await);
+        let _ = drive(Pass::new(as_set), &node.context).await.unwrap();
+        node.receive(&changes).await;
+        assert!(node.follow_up(&changes).await);
+        node.materialize(as_set).await;
+        let graph = node.graph(document(1)).await.expect("the graph is there");
+        assert!(graph.contains("open 2"), "edit first, as a set: {as_set}");
+    }
 }
 
 // The queue goes on past a document whose status cannot be read.
@@ -1382,6 +1395,9 @@ async fn unreadable_status_passed() {
     write_entries(&node.storage, vec![broken]).await;
     let _ = drive(Pass::new(true), &node.context).await;
     assert!(node.graph(document(2)).await.is_some());
+    // Nothing else waits, so the queue does not look again every second.
+    let waiting = drive(JobsExistOperation::new(), &node.context).await;
+    assert!(!waiting.unwrap());
 }
 
 // A change that a device made and a checkpoint come after the last event too, also with a clock

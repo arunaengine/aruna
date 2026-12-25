@@ -646,13 +646,15 @@ impl MaterializationJobOperation {
         self.waits = public && !open;
         event.record.public &= open || event.is_create() || may_open(&event);
         self.event = Some(event);
-        // A create takes away what it does not hold, so the graph of an old edit comes after it.
-        let event = self.event()?;
-        if event.restates() && self.unbuilt.contains(&event.record.establishing_event_id) {
-            let reason = "the create of the document is not built yet".to_string();
-            return self.defer(&MetadataError::MissingDependencies(reason).into());
-        }
         if !deleted {
+            // A create takes away what it does not hold, so the graph of an old edit comes after it.
+            let (event, status) = (self.event()?, self.status.as_ref());
+            let create = event.record.establishing_event_id;
+            let is_absent = status.is_none_or(|status| status.event_id < create);
+            if event.restates() && (is_absent || self.unbuilt.contains(&create)) {
+                let reason = "the create of the document is not built yet".to_string();
+                return self.defer(&MetadataError::MissingDependencies(reason).into());
+            }
             return self.apply();
         }
         let message = "metadata graph was deleted before materialization".to_string();
