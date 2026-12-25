@@ -15,8 +15,8 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::compute::SecretBytes;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    ABE_COPY_KEYSPACE, ABE_REKEY_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
-    COPY_OWNER_KEYSPACE, MANAGED_COPY_KEYSPACE,
+    ABE_COPY_KEYSPACE, ABE_REKEY_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
+    BLOB_VERSIONS_KEYSPACE, COPY_OWNER_KEYSPACE, MANAGED_COPY_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::structs::checksum::HASH_BLAKE3;
@@ -1017,14 +1017,11 @@ fn sealed_keeps_envelope() {
     );
     let version = VersionKey::new(BUCKET, OBJECT, head().version_id);
     let registered = ManagedCopyState::Registered;
-    let record = ManagedCopyRecord::new(
-        version,
-        node_id(),
-        sealed.clone(),
-        Vec::new(),
-        7,
-        registered,
-    );
+    // The registration still names the archive from before a rewrite.
+    let mut former = sealed.clone();
+    former.ulid = Ulid::from_bytes([8; 16]);
+    former.backend_path = "objects/former".to_string();
+    let record = ManagedCopyRecord::new(version, node_id(), former, Vec::new(), 7, registered);
     let record = record.expect("record builds");
     let row: (Key, Value) = (
         record.key().to_bytes().expect("key encodes").into(),
@@ -1037,7 +1034,13 @@ fn sealed_keeps_envelope() {
     let mint = &mut operation.mint;
     mint.plan.resolved = resolution(&policy);
     drive_to_copy(mint, &predecessor).expect("copy scan follows");
-    let reads = first_effect(mint.step_calls(copies(vec![row])).expect("scan decides"));
+    let located = first_effect(mint.step_calls(copies(vec![row])).expect("scan decides"));
+    assert!(matches!(located, IoCall::Read(rows) if rows[0].0 == BLOB_LOCATIONS_KEYSPACE));
+    let current = sealed.to_bytes().expect("location encodes");
+    let reads = first_effect(
+        mint.step_calls(read(Some(current)))
+            .expect("the archive is known"),
+    );
     assert!(matches!(reads, IoCall::Read(rows) if rows.len() == 3));
 
     let pass = RekeyProgress {
