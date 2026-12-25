@@ -102,7 +102,13 @@ fn crate_date(value: &str) -> Option<String> {
     if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(value) {
         return Some(instant.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
     }
-    let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+    // The check wants a whole day, so a year or a month stands for its first one.
+    let day = match value.len() {
+        4 => format!("{value}-01-01"),
+        7 => format!("{value}-01"),
+        _ => value.to_string(),
+    };
+    let date = chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d").ok()?;
     (0..=9999).contains(&date.year()).then(|| date.to_string())
 }
 
@@ -422,6 +428,16 @@ mod pure_tests {
             .dc
             .push(("date".to_string(), "2020-05-06".to_string()));
         assert_eq!(root(&dc_to_jsonld(&record))["datePublished"], "2020-05-06");
+    }
+
+    // A year or a month alone is kept as its first day, not replaced by the date of the header.
+    #[test]
+    fn partial_dates_kept() {
+        for (date, published) in [("2019", "2019-01-01"), ("1955-03", "1955-03-01")] {
+            let mut record = record();
+            record.dc.push(("date".to_string(), date.to_string()));
+            assert_eq!(root(&dc_to_jsonld(&record))["datePublished"], published);
+        }
     }
 
     // Dates before 1970 stay as datePublished and pass the crate check.
