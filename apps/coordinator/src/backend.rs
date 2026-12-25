@@ -118,6 +118,8 @@ impl CoordinatorBackend {
         if cancel.is_cancelled() {
             return Err(ExecutorError::Cancelled);
         }
+        let mut expected = request.expected_outputs.iter();
+        let prints = expected.any(|output| output.pattern == STDOUT_FILE);
         let started = self.rpc.call(HostRpcRequest::StartTask(Box::new(request)));
         // The start is polled first and so sent first: the host never cancels an unknown task.
         let answer = tokio::select! {
@@ -148,7 +150,7 @@ impl CoordinatorBackend {
                 (false, Some(_)) => finished.stderr_tail.extend(format!("{error}\n").bytes()),
             }
         }
-        self.collect(job.name, finished).await
+        self.collect(job.name, finished, prints).await
     }
 
     /// The call that runs an attempt: wrapper, inputs by address, uploads of local inputs,
@@ -284,7 +286,13 @@ impl CoordinatorBackend {
 
     /// The scratch folder of a finished attempt: the wrapper's control files and the outputs,
     /// read from the node, where uwe expects them.
-    async fn collect(&self, name: &str, finished: TaskFinished) -> Result<Finished, ExecutorError> {
+    /// `prints` tells that the task keeps a long standard output as `STDOUT_FILE`.
+    async fn collect(
+        &self,
+        name: &str,
+        finished: TaskFinished,
+        prints: bool,
+    ) -> Result<Finished, ExecutorError> {
         let root = tempfile::Builder::new()
             .prefix(&format!("{}-", segment(name)))
             .tempdir_in(&self.scratch)?
@@ -309,7 +317,7 @@ impl CoordinatorBackend {
         if finished.exit_code == Some(0) {
             for output in &finished.outputs {
                 self.fetch_output(&root, output).await?;
-                if output.path == STDOUT_FILE && !output.directory {
+                if prints && output.path == STDOUT_FILE {
                     let whole = root.join(WORK).join(STDOUT_FILE);
                     std::fs::rename(whole, control.join(wrapper::STDOUT))?;
                     continue;
@@ -733,12 +741,12 @@ done < "$control/manifest" 2>> "$control/stderr" || lost=1
 
 /// Keeps a standard output of `TAIL_BYTES` or more as `STDOUT_FILE`, as the node answers only its
 /// end. One byte more than the 16 MiB that uwe takes lets uwe refuse the rest with its reason.
-const KEEP_STDOUT: &str = r#"if [ "$status" -eq 0 ]; then
+const KEEP_STDOUT: &str = r#"if [ "$status" -eq 0 ] && [ -s "$control/stdout" ]; then
     size=$(wc -c < "$control/stdout") || size=65536
     if [ "$size" -ge 65536 ]; then
-        rm -rf -- "$work/.command.out"
-        head -c 16777217 "$control/stdout" > "$work/.command.out" \
-            && echo "file .command.out" >> "$control/manifest" || {
+        rm -rf -- "$work/.aruna-stdout"
+        head -c 16777217 "$control/stdout" > "$work/.aruna-stdout" \
+            && echo "file .aruna-stdout" >> "$control/manifest" || {
             echo "the standard output of the task could not be kept" >&2
             echo 1 > "$control/exit" || exit 1
         }
@@ -1131,13 +1139,13 @@ mod tests {
             (65_536, Some(65_536)),
             (LIMIT + 5, Some(LIMIT + 1)),
         ] {
-            let tool = format!("ln -s inputs/x.bam .command.out; head -c {printed} /dev/zero");
+            let tool = format!("ln -s inputs/x.bam .aruna-stdout; head -c {printed} /dev/zero");
             let root = run_script(&tool, &["none*"]);
             let read = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
             assert_eq!(read("exit").expect("a code"), "0\n");
-            let listed = kept.map_or("", |_| "file .command.out\n");
+            let listed = kept.map_or("", |_| "file .aruna-stdout\n");
             assert_eq!(read("manifest").expect("a manifest"), listed, "{printed}");
-            let file = std::fs::read(root.path().join("work/.command.out")).expect("a file");
+            let file = std::fs::read(root.path().join("work/.aruna-stdout")).expect("a file");
             assert_eq!(file.len(), kept.unwrap_or("reads".len()), "{printed}");
             let input = std::fs::read(root.path().join("work/inputs/x.bam")).expect("a file");
             assert_eq!(input, b"reads");

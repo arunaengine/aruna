@@ -212,8 +212,8 @@ pub enum HostRpcResult {
 /// The most bytes of `TaskFinished::stdout_tail` and `TaskFinished::stderr_tail`.
 pub const TAIL_BYTES: u64 = 64 * 1024;
 /// The output with the whole standard output of a Nextflow task when that has at least
-/// `TAIL_BYTES`. Nextflow gives the file this name too.
-pub const STDOUT_FILE: &str = ".command.out";
+/// `TAIL_BYTES`.
+pub const STDOUT_FILE: &str = ".aruna-stdout";
 
 /// How an attempt ended, with what the wrapper left in its control folder.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
