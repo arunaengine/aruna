@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use aruna_core::automation::firing::Firing;
 use aruna_core::automation::keys::firing_key;
-use aruna_core::automation::record::Automation;
+use aruna_core::automation::record::{ACCOUNT_OFF, Automation, Lifecycle, PauseReason};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::AUTOMATION_RUNS_KEYSPACE;
@@ -27,7 +27,7 @@ use super::change::{AutomationChange, WriteAutoOperation};
 use super::firing_reads::decode_ulid;
 use super::{AutomationError, active_page};
 use crate::plugins::account::{
-    AccountError, AccountStanding, ReadGroupAuth, approver_actor, remove_role, step,
+    AccountError, AccountStanding, ReadGroupAuth, Standing, approver_actor, remove_role, step,
 };
 
 /// The permission of each path of a role.
@@ -40,6 +40,8 @@ pub struct SyncIdentityOperation {
     auto: Automation,
     /// The record is in step or a pause holds the role, so rights are only taken away.
     trims: bool,
+    /// A person starts the automation, which alone switches on an account that a person stopped.
+    starts: bool,
     /// The paths of the role as it is stored, then as it shall be, and likewise its members.
     paths: Paths,
     members: HashSet<UserId>,
@@ -60,11 +62,15 @@ enum Step {
     Scopes,
     /// Whether the account stays and gains no right, so the approver need not be there any more.
     Standing(bool),
+    /// The role is as it shall be, so only the account is looked at.
+    Settled,
     Tasks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Task {
+    /// The account was switched off by a person, so the automation stops and says why.
+    Pause,
     Create,
     Activate,
     Deactivate,
@@ -113,20 +119,32 @@ impl Operation for SyncIdentityOperation {
             }
             Step::Scopes => return self.settle(result.values()?),
             Step::Standing(narrows) => {
-                let standing = result.child::<(Option<bool>, Option<Actor>), AccountError>()?;
-                let (active, actor) = standing.map_err(storage)?;
+                let standing = result.child::<Standing, AccountError>()?;
+                let standing = standing.map_err(storage)?;
                 // Only the approver's own authority switches the account on again.
-                if !narrows || active == Some(true) {
-                    self.actor = actor;
+                if !narrows || standing.active == Some(true) {
+                    self.actor = standing.actor;
                 }
-                self.tasks = self.plan(active);
+                self.tasks = match standing.by_hand && self.stops() {
+                    true => VecDeque::from([Task::Pause]),
+                    false => self.plan(standing.active),
+                };
+                return self.next_task();
+            }
+            Step::Settled => {
+                let standing = result.child::<Standing, AccountError>()?;
+                if standing.map_err(storage)?.by_hand {
+                    self.tasks = VecDeque::from([Task::Pause]);
+                }
                 return self.next_task();
             }
             Step::Tasks => {}
         }
         let done = self.tasks.pop_front().ok_or(IoError::Unfinished)?;
         match done {
-            Task::Record => self.auto = result.child::<Automation, AutomationError>()??,
+            Task::Record | Task::Pause => {
+                self.auto = result.child::<Automation, AutomationError>()??;
+            }
             _ => result.child::<(), String>()?.map_err(|reason| {
                 AutomationError::Storage(format!("automation account sync failed: {reason}"))
             })?,
@@ -145,6 +163,7 @@ impl SyncIdentityOperation {
         Self {
             auto: auto.clone(),
             trims: auto.wants_account() && !auto.needs_identity_sync(),
+            starts: false,
             paths: Paths::new(),
             members: HashSet::new(),
             step: Step::Role,
@@ -155,6 +174,17 @@ impl SyncIdentityOperation {
             target: (None, None),
             now_secs: 0,
         }
+    }
+
+    /// Marks the sync as part of a start that a person asked for.
+    pub fn starting(mut self, starts: bool) -> Self {
+        self.starts = starts;
+        self
+    }
+
+    /// Whether an account that a person switched off stops the automation now.
+    fn stops(&self) -> bool {
+        self.auto.lifecycle == Lifecycle::Active && !self.starts
     }
 
     /// Decides the paths of the role. A firing that goes on keeps what the role still holds of the
@@ -179,7 +209,11 @@ impl SyncIdentityOperation {
             needed.contains_key(path)
         });
         if self.trims && self.paths == stored {
-            return Ok(Next::Done(self.auto.clone()));
+            if !self.stops() {
+                return Ok(Next::Done(self.auto.clone()));
+            }
+            self.step = Step::Settled;
+            return Ok(Next::Call(self.standing(true)));
         }
         // A change that adds no right needs no approver, so any administrator of the group may
         // finish it after the approver has left.
@@ -195,13 +229,17 @@ impl SyncIdentityOperation {
             self.members = HashSet::from([self.account]);
         }
         self.step = Step::Standing(narrows);
-        Ok(Next::Call(IoCall::child(AccountStanding {
+        Ok(Next::Call(self.standing(keeps && !narrows)))
+    }
+
+    fn standing(&self, wanted: bool) -> IoCall {
+        IoCall::child(AccountStanding {
             account: self.account,
             group_id: self.auto.group_id,
             approver: self.actor.clone(),
-            wanted: keeps && !narrows,
+            wanted,
             asking: None,
-        })))
+        })
     }
 
     fn plan(&mut self, active: Option<bool>) -> VecDeque<Task> {
@@ -239,15 +277,25 @@ impl SyncIdentityOperation {
         let auth = AuthContext::from(actor);
         let group_id = self.auto.group_id;
         let status = |active| {
-            step(AccountStatusOperation::new(AccountStatusConfig {
+            let status = AccountStatusOperation::new(AccountStatusConfig {
                 actor: actor.clone(),
                 auth_context: auth.clone(),
                 target: self.account,
                 active,
                 now: self.now_secs,
-            }))
+            });
+            step(status.by_install())
+        };
+        let write = |change| {
+            let id = self.auto.automation_id;
+            let write = WriteAutoOperation::node(id, change, actor.user_id, actor.realm_id);
+            IoCall::retry(write, &id.to_bytes())
         };
         match task {
+            Task::Pause => {
+                let reason = PauseReason::Error(ACCOUNT_OFF.to_string());
+                write(AutomationChange::Pause(reason))
+            }
             Task::Create => step(CreateServiceOperation::new(CreateServiceConfig {
                 actor: actor.clone(),
                 auth_context: auth.clone(),
@@ -282,18 +330,11 @@ impl SyncIdentityOperation {
             }),
             Task::Record => {
                 let (account, role_id) = self.target;
-                let id = self.auto.automation_id;
-                let write = WriteAutoOperation::node(
-                    id,
-                    AutomationChange::Identity {
-                        account,
-                        role_id,
-                        synced_revision: self.auto.revision,
-                    },
-                    actor.user_id,
-                    actor.realm_id,
-                );
-                IoCall::retry(write, &id.to_bytes())
+                write(AutomationChange::Identity {
+                    account,
+                    role_id,
+                    synced_revision: self.auto.revision,
+                })
             }
         }
     }

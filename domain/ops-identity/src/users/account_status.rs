@@ -94,7 +94,7 @@ pub struct AccountStatusOperation {
     /// The group owning a service account target, whose administrators may read its audit row.
     owner_group: Option<GroupId>,
     guard: Option<aruna_core::plugin_installs::InstallGuard>,
-    /// Marks a deactivation as the plugin install's own, not an administrator's.
+    /// Marks a deactivation as one of the account's owner, not of a person.
     by_install: bool,
     now_ms: u64,
     ids: IdMint,
@@ -198,7 +198,8 @@ impl AccountStatusOperation {
         }
     }
 
-    /// Records the deactivation as the account's own plugin install stopping it.
+    /// Records the deactivation as the account's own plugin install, applet or automation
+    /// stopping it.
     pub fn by_install(mut self) -> Self {
         self.by_install = true;
         self

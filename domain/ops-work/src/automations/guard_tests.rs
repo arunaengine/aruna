@@ -8,7 +8,8 @@ use aruna_core::applet::record::{Access, Applet, SubmissionFile, applet_key};
 use aruna_core::automation::firing::{Firing, FiringState, StageState, TriggerPayload};
 use aruna_core::automation::keys::{active_key, kept_key};
 use aruna_core::automation::record::{
-    Automation, KeptEvent, PauseReason, Spec, Stage, StageKind, Trigger, When,
+    ACCOUNT_OFF, Automation, KeptEvent, Lifecycle, PauseReason, Spec, Stage, StageKind, Trigger,
+    When,
 };
 use aruna_core::automation::scope::{Audience, Scope};
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
@@ -16,7 +17,7 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::job_request::SubmitJobError;
 use aruna_core::keyspaces::{
     APPLETS_KEYSPACE, AUTOMATION_INTENTS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, AUTOMATIONS_KEYSPACE,
-    REALM_CONFIG_KEYSPACE, RUN_IDEMPOTENCY_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, RUN_IDEMPOTENCY_KEYSPACE, USER_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::plugin_runs::SourceEvent;
@@ -26,11 +27,15 @@ use aruna_core::structs::execution::job::local::{WorkspaceMode, user_dedup_key};
 use aruna_core::structs::execution::workflow_run::{
     RunKeyRecord, RunState, WorkflowRunRecord, WorkflowRunSpec, run_key, run_key_row,
 };
-use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::features::{Feature, FeatureMode};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::object_permission_path;
+use aruna_core::user::id::UserId;
+use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
 use aruna_ops_identity::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
+use aruna_ops_identity::users::account_status::{AccountStatusConfig, AccountStatusOperation};
 use aruna_runner::driver::drive;
 use serde_json::json;
 use ulid::Ulid;
@@ -1510,18 +1515,93 @@ async fn others_narrow_rights() {
     assert!(env.group_auth().await.roles[&id].assigned_users.is_empty());
 }
 
+/// The account of the automation `id`, as it is stored.
+async fn stored_account(env: &Env, id: Ulid) -> User {
+    let key = UserId::new(id, env.realm).to_bytes().to_vec();
+    let row = aruna_runner::testing::read_value(&env.ctx.storage_handle, USER_KEYSPACE, key);
+    User::from_bytes(&row.await.unwrap()).unwrap()
+}
+
+/// Switches the account of the automation `id` off, as an administrator does.
+async fn stop_account(env: &Env, id: Ulid) {
+    let off = AccountStatusOperation::new(AccountStatusConfig {
+        actor: env.actor(),
+        auth_context: env.owner.clone(),
+        target: UserId::new(id, env.realm),
+        active: false,
+        now: 1,
+    });
+    drive(off, &env.ctx).await.unwrap();
+}
+
+#[tokio::test]
+async fn stopped_account_stays() {
+    // Neither the upkeep nor an edit switches on an account that a person switched off. The
+    // automation is paused and says why, until an administrator starts it again.
+    for (edited, arrives) in [(false, false), (true, false), (false, true)] {
+        let env = Env::new().await;
+        let (id, run) = delivering_auto(&env).await;
+        if arrives {
+            // The switch was made on another node, whose change brings the account's row here.
+            let mut account = stored_account(&env, id).await;
+            let off = (DEACTIVATED_ATTRIBUTE.to_string(), "true".to_string());
+            account.attributes.extend([off]);
+            let actor = Actor {
+                node_id: iroh::SecretKey::from_bytes(&[8; 32]).public(),
+                ..env.actor()
+            };
+            let row = account.to_bytes(&actor).unwrap();
+            let key = account.user_id.to_bytes().to_vec();
+            env.write_row(USER_KEYSPACE, key, row).await;
+        } else {
+            stop_account(&env, id).await;
+        }
+        let upkeep = || AutoUpkeepOperation::new((env.node, env.realm), 100);
+        if edited {
+            let update = AutomationChange::Update {
+                name: None,
+                description: Some("edited".into()),
+                spec: None,
+                workflow_id: None,
+            };
+            change_auto(&env, id, update).await;
+        } else {
+            drive(upkeep(), &env.ctx).await.unwrap();
+        }
+        let get = AutomationAccessOperation::new(&env.owner, id, env.node, Need::Read);
+        let auto = drive(get, &env.ctx).await.unwrap();
+        assert_eq!(auto.lifecycle, Lifecycle::Paused, "{edited} {arrives}");
+        let reason = PauseReason::Error(ACCOUNT_OFF.to_string());
+        assert_eq!(auto.pause_reason, Some(reason));
+        assert!(stored_account(&env, id).await.off_by_hand());
+        assert_eq!(
+            drive(upkeep(), &env.ctx).await.unwrap().repaired,
+            0,
+            "a second pass changes nothing"
+        );
+
+        let resume = |auth| {
+            let change = AutomationChange::Resume;
+            ChangeAutomationOperation::new(auth, (id, None), change, env.node)
+        };
+        let refused = drive(resume(&env.member), &env.ctx).await;
+        assert_eq!(refused, Err(AutomationError::Forbidden));
+        assert!(stored_account(&env, id).await.is_deactivated());
+        let started = drive(resume(&env.owner), &env.ctx).await.unwrap();
+        assert_eq!(started.lifecycle, Lifecycle::Active);
+        assert!(!stored_account(&env, id).await.is_deactivated());
+        assert_eq!(deliver_result(&env, &run).await, Ok(()));
+        assert_eq!(drive(upkeep(), &env.ctx).await.unwrap().repaired, 0);
+    }
+}
+
 #[tokio::test]
 async fn deletion_always_ends() {
     // An automation can be deleted also when its approver has left and another administrator
     // switched its account off, or removed its role by hand; neither account nor role stays.
-    use aruna_core::keyspaces::USER_KEYSPACE;
-    use aruna_core::structs::identity::user::User;
-    use aruna_core::user::id::UserId;
-    use aruna_ops_identity::users::account_status::{AccountStatusConfig, AccountStatusOperation};
     for by_hand in [false, true] {
         let env = Env::new().await;
         let (id, _) = delivering_auto(&env).await;
-        let account = UserId::new(id, env.realm);
         let asker = if by_hand { &env.owner } else { &env.stranger };
         if by_hand {
             let remove = RemoveGroupOperation::new(RemoveGroupConfig {
@@ -1533,14 +1613,7 @@ async fn deletion_always_ends() {
             });
             drive(remove, &env.ctx).await.unwrap();
         } else {
-            let off = AccountStatusOperation::new(AccountStatusConfig {
-                actor: env.actor(),
-                auth_context: env.owner.clone(),
-                target: account,
-                active: false,
-                now: 1,
-            });
-            drive(off, &env.ctx).await.unwrap();
+            stop_account(&env, id).await;
             let admins = [env.owner.user_id, env.stranger.user_id];
             env.replace_admins(&admins, env.owner.user_id).await;
         }
@@ -1549,13 +1622,7 @@ async fn deletion_always_ends() {
         let deleted = drive(delete, &env.ctx).await.unwrap();
         assert_eq!(deleted.role_id, None, "by hand {by_hand}");
         assert!(!env.group_auth().await.roles.contains_key(&id));
-        let key = account.to_bytes().to_vec();
-        let row = aruna_runner::testing::read_value(&env.ctx.storage_handle, USER_KEYSPACE, key);
-        assert!(
-            User::from_bytes(&row.await.unwrap())
-                .unwrap()
-                .is_deactivated()
-        );
+        assert!(stored_account(&env, id).await.is_deactivated());
     }
 }
 
