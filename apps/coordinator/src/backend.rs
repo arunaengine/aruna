@@ -8,8 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use aruna_workflow_contract::host::{
-    DirectInput, DirectoryFile, ExpectedOutput, SecretPlaceholder, StagedFile, StartTask,
-    TaskFinished, TaskFolders, TaskOutput, TaskResources,
+    DirectInput, DirectoryFile, ExpectedOutput, STDOUT_FILE, SecretPlaceholder, StagedFile,
+    StartTask, TaskFinished, TaskFolders, TaskOutput, TaskResources,
 };
 use aruna_workflow_contract::settings::ArunaStepSettings;
 use aruna_workflow_contract::{ContractError, HostRpcRequest, HostRpcResult, MAX_UPLOAD_BYTES};
@@ -131,7 +131,7 @@ impl CoordinatorBackend {
                 return Err(ExecutorError::Cancelled);
             }
         };
-        let finished = match answer {
+        let mut finished = match answer {
             Ok(HostRpcResult::TaskFinished(finished)) => *finished,
             Ok(other) => return Err(engine_error(format!("unexpected answer {other:?}"))),
             Err(ContractError::Cancelled { .. }) => return Err(ExecutorError::Cancelled),
@@ -141,10 +141,12 @@ impl CoordinatorBackend {
             return Err(ExecutorError::Cancelled);
         }
         if let Some(error) = &finished.error {
-            return Err(match finished.retryable {
-                true => engine_error(error.clone()),
-                false => ExecutorError::Unsupported(error.clone()),
-            });
+            match (finished.retryable, finished.exit_code) {
+                (true, _) => return Err(engine_error(error.clone())),
+                (false, None) => return Err(ExecutorError::Unsupported(error.clone())),
+                // A killed task has a code, so the rules of its workflow say what comes next.
+                (false, Some(_)) => finished.stderr_tail.extend(format!("{error}\n").bytes()),
+            }
         }
         self.collect(job.name, finished).await
     }
@@ -168,7 +170,11 @@ impl CoordinatorBackend {
             outbox: "",
             owner: "",
         };
-        let script = task_script(&clean, &folders);
+        // Only Nextflow reads what a task prints, and only its tasks have this script. The node
+        // keeps nothing that a task with secrets prints.
+        let prints = secret_placeholders.is_empty()
+            && (clean.inputs.iter()).any(|input| input.path == ".command.sh");
+        let script = task_script(&clean, &folders, prints);
         let settings = settings_for(&self.steps, &name.step).map_err(ExecutorError::Unsupported)?;
         let placement = job.placement;
         let mut resources = TaskResources {
@@ -220,9 +226,10 @@ impl CoordinatorBackend {
             network_allowed,
             direct_inputs,
             staged_files,
-            expected_outputs: (spec.outputs.iter())
-                .map(|rule| ExpectedOutput {
-                    pattern: rule.pattern.clone(),
+            expected_outputs: (spec.outputs.iter().map(|rule| rule.pattern.as_str()))
+                .chain(prints.then_some(STDOUT_FILE))
+                .map(|pattern| ExpectedOutput {
+                    pattern: pattern.to_owned(),
                 })
                 .collect(),
             secret_placeholders,
@@ -302,6 +309,11 @@ impl CoordinatorBackend {
         if finished.exit_code == Some(0) {
             for output in &finished.outputs {
                 self.fetch_output(&root, output).await?;
+                if output.path == STDOUT_FILE && !output.directory {
+                    let whole = root.join(WORK).join(STDOUT_FILE);
+                    std::fs::rename(whole, control.join(wrapper::STDOUT))?;
+                    continue;
+                }
                 files.push(Collected {
                     path: output.path.clone(),
                     directory: output.directory,
@@ -719,10 +731,26 @@ done < "$control/manifest" 2>> "$control/stderr" || lost=1
 [ -z "$lost" ] || echo 1 > "$control/exit" || exit 1
 "#;
 
-/// The script that runs a task and collects its outputs.
-fn task_script(spec: &task_model::TaskSpec, folders: &Folders<'_>) -> String {
+/// Keeps a standard output of `TAIL_BYTES` or more as `STDOUT_FILE`, as the node answers only its
+/// end. One byte more than the 16 MiB that uwe takes lets uwe refuse the rest with its reason.
+const KEEP_STDOUT: &str = r#"if [ "$status" -eq 0 ]; then
+    size=$(wc -c < "$control/stdout") || size=65536
+    if [ "$size" -ge 65536 ]; then
+        rm -rf -- "$work/.command.out"
+        head -c 16777217 "$control/stdout" > "$work/.command.out" \
+            && echo "file .command.out" >> "$control/manifest" || {
+            echo "the standard output of the task could not be kept" >&2
+            echo 1 > "$control/exit" || exit 1
+        }
+    fi
+fi 2>> "$control/stderr"
+"#;
+
+/// The script that runs a task and collects its outputs, with what it `prints` if asked.
+fn task_script(spec: &task_model::TaskSpec, folders: &Folders<'_>, prints: bool) -> String {
     let end = format!("echo '{}'\n", wrapper::ENDED);
-    wrapper::wrapper(spec, folders).replacen(&end, &format!("{FOLLOW}{end}"), 1)
+    let keep = if prints { KEEP_STDOUT } else { "" };
+    wrapper::wrapper(spec, folders).replacen(&end, &format!("{FOLLOW}{keep}{end}"), 1)
 }
 
 /// Lets the step's settings decide size, site and network where they say anything.
@@ -1093,6 +1121,29 @@ mod tests {
         assert_eq!(control("stderr").expect("a text"), "");
     }
 
+    // The node answers only the end of what a task prints, so a long text also becomes a file, up
+    // to a size that uwe refuses with its reason.
+    #[test]
+    fn keeps_long_stdout() {
+        const LIMIT: usize = 16 << 20;
+        for (printed, kept) in [
+            (65_535, None),
+            (65_536, Some(65_536)),
+            (LIMIT + 5, Some(LIMIT + 1)),
+        ] {
+            let tool = format!("ln -s inputs/x.bam .command.out; head -c {printed} /dev/zero");
+            let root = run_script(&tool, &["none*"]);
+            let read = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
+            assert_eq!(read("exit").expect("a code"), "0\n");
+            let listed = kept.map_or("", |_| "file .command.out\n");
+            assert_eq!(read("manifest").expect("a manifest"), listed, "{printed}");
+            let file = std::fs::read(root.path().join("work/.command.out")).expect("a file");
+            assert_eq!(file.len(), kept.unwrap_or("reads".len()), "{printed}");
+            let input = std::fs::read(root.path().join("work/inputs/x.bam")).expect("a file");
+            assert_eq!(input, b"reads");
+        }
+    }
+
     const LINKING: &str = "ln -s inputs/x.bam 'a b.bam' && ln -s inputs/x.bam kept.bam && \
                            ln -s inputs/x.bam ./-d.bam && printf mine > 'a b.bam.uwe' && \
                            mkdir -p out/deep && ln -s ../../inputs/x.bam out/deep/.y.bam";
@@ -1282,7 +1333,7 @@ mod tests {
             owner: "",
         };
         let script = root.path().join("task.sh");
-        std::fs::write(&script, task_script(&spec, &folders)).expect("writes the script");
+        std::fs::write(&script, task_script(&spec, &folders, true)).expect("writes the script");
         let ended = std::process::Command::new("sh").arg(&script).output();
         let ended = ended.expect("sh runs");
         let errors = String::from_utf8_lossy(&ended.stderr).into_owned();

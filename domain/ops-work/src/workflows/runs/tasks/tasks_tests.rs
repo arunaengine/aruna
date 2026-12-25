@@ -790,6 +790,27 @@ fn failed_child_logs() {
     }
 }
 
+// The code of a child that was killed reaches the engine, whatever its wrapper still wrote.
+#[test]
+fn killed_child_code() {
+    let fixture = Family::new([1; 32]);
+    let mut ran = projection(&fixture, node(2), Vec::new());
+    ran.state = LogicalJobState::Failed;
+    for exit in [None, Some("0"), Some("137")] {
+        let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
+        let mut summary = ChildSummary::from_projection(&ran);
+        summary.exit_code = Some(137);
+        let files = exit.map(|code| ("exit".to_owned(), code.as_bytes().to_vec()));
+        task.collected(summary, files.into_iter().collect())
+            .unwrap();
+        let code = match &task.step {
+            TaskStep::Finished(finished) => finished.exit_code,
+            _ => None,
+        };
+        assert_eq!(code, Some(137), "{exit:?}: {:?}", task.step);
+    }
+}
+
 /// What a task does with a refused child submission.
 #[derive(Debug, PartialEq)]
 enum Outcome {
@@ -2074,6 +2095,60 @@ fn retries_run_again() {
     assert_eq!(task.key_origin, None);
 }
 
+// A result saved without the whole standard output that its task asks for is no answer: the task
+// runs again. Other tasks take a result as it is.
+#[test]
+fn skips_cut_stdout() {
+    use aruna_core::structs::execution::workflow_run::WorkflowCacheRecord;
+    use aruna_workflow_contract::host::ExpectedOutput;
+
+    let run = sample_run();
+    let output = |name: &str| RunFile {
+        name: name.into(),
+        ..RunFile::default()
+    };
+    for (asks, length, kept, reused) in [
+        (true, TAIL_BYTES, false, false),
+        (true, TAIL_BYTES, true, true),
+        (true, TAIL_BYTES - 1, false, true),
+        (false, TAIL_BYTES, false, true),
+    ] {
+        let mut start = start_task();
+        if asks {
+            let pattern = STDOUT_FILE.to_owned();
+            start.expected_outputs.push(ExpectedOutput { pattern });
+        }
+        let record = WorkflowCacheRecord {
+            task_key: task_key_of(&start.task_key_seed),
+            scope_namespace: format!("run:{}", run.run_id),
+            exit_code: 0,
+            outputs: match kept {
+                true => vec![output("out.txt"), output(STDOUT_FILE)],
+                false => vec![output("out.txt")],
+            },
+            stdout_tail: vec![b'x'; length as usize],
+            stderr_tail: Vec::new(),
+            created_at_ms: 5,
+            producer_group_id: run.group_id,
+            producer_run_id: run.run_id,
+            deterministic: true,
+            has_secrets: false,
+        };
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start));
+        task.step = TaskStep::Lookup;
+        let foreign = false;
+        let hit = Ok::<_, CatalogError>(Some(CacheHit { record, foreign }));
+        task.next(child(hit)).expect("goes on");
+        let case = (asks, length, kept);
+        assert_eq!(
+            matches!(task.step, TaskStep::Finished(_)),
+            reused,
+            "{case:?}"
+        );
+        assert_eq!(task.step == TaskStep::Queued, !reused, "{case:?}");
+    }
+}
+
 // A finished side row not stored in the cache (an accepted non-zero exit code or a directory
 // output) is still adopted directly from its child job and keeps its times.
 #[test]
@@ -2189,10 +2264,8 @@ fn adopts_uncached_finished() {
     );
 }
 
-// A pruned child job (realm Pruned, realm Ok(None) long after its end, or local Ok(None) on a
-// continued run) checks the cache once:
-// a hit replaces the pruned row; a miss replaces it with a fresh restart name and records the
-// new child job id so it can be stopped.
+// A job whose record is gone checks the cache once: a hit replaces its row; a miss replaces it
+// with a fresh restart name and records the new job, so that it can be stopped.
 #[test]
 fn recovers_pruned_job() {
     use aruna_core::structs::execution::workflow_run::WorkflowCacheRecord;

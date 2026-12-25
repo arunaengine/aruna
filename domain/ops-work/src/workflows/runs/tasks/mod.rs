@@ -71,7 +71,9 @@ use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::Key;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
-use aruna_workflow_contract::host::{DirectoryFile, StartTask, TaskFinished, TaskOutput};
+use aruna_workflow_contract::host::{
+    DirectoryFile, STDOUT_FILE, StartTask, TaskFinished, TaskOutput,
+};
 use aruna_workflow_contract::{ContractError, HostRpcResult};
 use byteview::ByteView;
 use pages::{StoredDirPage, page_dir_files};
@@ -424,7 +426,16 @@ impl RunTaskOperation {
     }
 
     fn found(&mut self, hit: Option<CacheHit>) -> TaskNext {
-        let Some(hit) = hit else {
+        let expected = &self.request.expected_outputs;
+        let prints = expected.iter().any(|output| output.pattern == STDOUT_FILE);
+        let whole = |file: &RunFile| file.name == STDOUT_FILE;
+        // An older saved result has only the end of a long standard output.
+        let cut = |hit: &CacheHit| {
+            prints
+                && hit.record.stdout_tail.len() as u64 >= TAIL_BYTES
+                && !hit.record.outputs.iter().any(whole)
+        };
+        let Some(hit) = hit.filter(|hit| !cut(hit)) else {
             return self.queue();
         };
         if !hit.foreign {
@@ -1339,10 +1350,14 @@ impl RunTaskOperation {
             task.finished_at_ms = Some(self.now_ms);
             task.stdout_tail = tail("stdout", summary.stdout.as_ref());
             task.stderr_tail = tail("stderr", summary.stderr.as_ref());
+            let mut codes = [exit_code, summary.exit_code].into_iter().flatten();
+            task.exit_code = codes.find(|code| *code != 0);
             let finished = TaskFinished {
-                exit_code: exit_code.filter(|code| *code != 0),
+                exit_code: task.exit_code,
                 error: Some(error),
                 retryable: false,
+                stdout_tail: task.stdout_tail.clone(),
+                stderr_tail: task.stderr_tail.clone(),
                 ..TaskFinished::default()
             };
             return self.change(task, TaskStep::Finished(Box::new(finished)));

@@ -20,7 +20,8 @@ use aruna_core::operation::Operation;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
 use aruna_core::structs::execution::job::input::{
-    ExecutionSpec, OutputSelection, WORKFLOW_CONTROL_TAG, WORKFLOW_RUN_TAG, is_run_area,
+    ExecutionSpec, OutputSelection, WORKFLOW_CONTROL_TAG, WORKFLOW_RUN_TAG, WORKFLOW_SECRETS_TAG,
+    is_run_area,
 };
 use aruna_core::structs::execution::job::local::{
     AttemptControl, JobError, JobRecord, OutputObject,
@@ -222,9 +223,13 @@ impl CaptureOutputsOperation {
                 self.selections.push(output);
                 continue;
             }
-            let control = self.scope.spec.tags.get(WORKFLOW_CONTROL_TAG);
-            return match control {
+            let tags = &self.scope.spec.tags;
+            return match tags.get(WORKFLOW_CONTROL_TAG) {
                 Some(control) if !output.container_path.starts_with(control.as_str()) => {
+                    // What a failed step leaves behind may hold the values of its secrets.
+                    if tags.contains_key(WORKFLOW_SECRETS_TAG) {
+                        self.results = Some(HashSet::new());
+                    }
                     self.open_control(output, "exit")
                 }
                 _ => self.list(output),

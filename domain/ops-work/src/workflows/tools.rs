@@ -841,10 +841,9 @@ fn named(definition: &Value) -> Result<(String, String, String), CatalogError> {
     Ok((text("id")?, text("version")?, text("title")?))
 }
 
-/// The files that the tool in `main` runs with: itself, each file that one of them names, such as
-/// a script or an import, and the `nextflow.config` beside it, which Nextflow reads unasked.
-/// Imports of Nextflow and Python leave the ending of the file out, and Nextflow also takes the
-/// name of a folder for the `main.nf` in it.
+/// The files that the tool in `main` runs with: itself, each script or import that one of them
+/// names, and the `nextflow.config` beside it, which Nextflow reads unasked. Imports leave the
+/// ending of a file out, and Nextflow takes the name of a folder for the `main.nf` in it.
 fn needed_files<'a>(source: &'a WorkflowSource, main: &'a SourceFile) -> Vec<&'a SourceFile> {
     let mut needed = vec![main];
     if let Some(stem) = main.path.strip_suffix(".nf") {

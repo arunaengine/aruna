@@ -943,6 +943,9 @@ impl OutputMatcher {
     }
 }
 
+/// The reason of a `Failed` attempt that was killed for lack of memory.
+pub const OOM_KILLED: &str = "oom-killed";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttemptPhase {
     Submitted,
@@ -1373,7 +1376,7 @@ mod tests {
         // Job-specific evidence is an executor error; infrastructure evidence is
         // a system error, which is what keeps it retryable elsewhere.
         let failed = AttemptPhase::Failed {
-            reason: "oom-killed".to_string(),
+            reason: OOM_KILLED.to_string(),
         };
         let lost = AttemptPhase::SystemError {
             reason: "lost evidence after recorded start".to_string(),
