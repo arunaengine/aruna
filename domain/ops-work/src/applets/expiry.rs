@@ -7,7 +7,7 @@ use aruna_core::applet::expiry::{GuestNote, note_key};
 use aruna_core::applet::record::{
     Applet, Lifecycle, SubmissionReceipt, applet_key, submission_prefix,
 };
-use aruna_core::automation::keys::firing_key;
+use aruna_core::automation::keys::{active_prefix, firing_key};
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id_mint::IdMint;
@@ -31,8 +31,6 @@ use ulid::Ulid;
 
 use super::AppletError;
 use super::identity::identity_ids;
-use crate::automations::active_page;
-use crate::automations::firing_reads::decode_ulid;
 
 /// Rows one page reads.
 const PAGE: usize = 256;
@@ -55,6 +53,7 @@ pub struct ExpireGuestsOperation {
     /// The due receipts of the bucket at hand.
     batch: Vec<(Key, SubmissionReceipt)>,
     runs: PrefixPages,
+    active: PrefixPages,
     /// The rows of the unfinished workflow and automation runs as text.
     working: Vec<String>,
     last_page: bool,
@@ -137,6 +136,7 @@ impl ExpireGuestsOperation {
             due: Vec::new(),
             batch: Vec::new(),
             runs: PrefixPages::new(WORKFLOW_RUN_KEYSPACE, Vec::new(), PAGE),
+            active: PrefixPages::new(AUTOMATION_RUNS_KEYSPACE, active_prefix().to_vec(), PAGE),
             working: Vec::new(),
             last_page: false,
             deleted: 0,
@@ -219,7 +219,7 @@ impl ExpireGuestsOperation {
         }
         if self.runs.done() {
             self.step = Step::Active(Vec::new());
-            return Ok(Next::Call(active_page(None)));
+            return Ok(Next::Call(self.active.call()));
         }
         self.step = Step::Runs;
         Ok(Next::Call(self.runs.call()))
@@ -227,14 +227,15 @@ impl ExpireGuestsOperation {
 
     /// An automation run that waits between two stages has no workflow run, but needs its files.
     fn active_read(&mut self, mut reads: Vec<(KeySpace, Key)>, result: IoResult) -> Turn {
-        let (rows, next) = result.page()?;
+        let id = |bytes: &[u8]| Some(Ulid::from_bytes(bytes.try_into().ok()?));
+        let rows = self.active.take(result)?;
         reads.extend(rows.iter().filter_map(|(key, automation)| {
-            let key = firing_key(decode_ulid(automation)?, decode_ulid(key.get(1..)?)?);
+            let key = firing_key(id(automation)?, id(key.get(1..)?)?);
             Some((AUTOMATION_RUNS_KEYSPACE, key))
         }));
-        if next.is_some() {
+        if !self.active.done() {
             self.step = Step::Active(reads);
-            return Ok(Next::Call(active_page(next)));
+            return Ok(Next::Call(self.active.call()));
         }
         self.step = Step::Firings;
         Ok(Next::Call(IoCall::Read(reads)))
