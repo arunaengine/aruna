@@ -557,6 +557,35 @@ async fn switches_arc_main() {
     );
 }
 
+// An ARC snapshot also holds the pointers of clients, so a change to plain files removes none.
+#[tokio::test]
+async fn keeps_arc_pointers() {
+    let (directory, _) = repository().await;
+    let path = directory.path();
+    let client = pointer(&"c".repeat(64));
+    let arc_files = [
+        (INVESTIGATION, "PK\x03\x04"),
+        ("aruna-metadata.json", "{}"),
+        ("assays/x.csv", client.as_str()),
+    ];
+    let aruna = commit(path, &arc_files, &[]).await;
+    let main = commit(path, &[("notes.txt", "kept\n")], &[]).await;
+    let refs = Refs::from([
+        ("refs/heads/main".to_string(), main),
+        ("refs/heads/aruna".to_string(), aruna),
+    ]);
+    let empty = document(json!([]), Vec::new());
+    let (_, main) = crate::arc::generate(path, snapshot(empty.to_string()), &refs)
+        .await
+        .expect("generate runs")
+        .expect("plain snapshot");
+    let listing = tree(path, &main.expect("main follows")).await;
+    assert!(
+        listing.iter().any(|name| name == "assays/x.csv"),
+        "{listing:?}"
+    );
+}
+
 #[tokio::test]
 async fn small_snapshot_diffs() {
     let directory = tempfile::tempdir().expect("temporary directory");

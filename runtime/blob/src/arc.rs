@@ -583,7 +583,14 @@ async fn reconcile(
     // A file taken out of the dataset leaves main too, unless a client changed it. An entity still
     // naming a stored object is one nobody could read now, so nothing counts as taken out then.
     let unread = (derived["@graph"].as_array().into_iter().flatten()).any(names_object);
-    for (path, object) in written.iter().filter(|_| !unread) {
+    // The pointers of an ARC snapshot may be a client's.
+    let arc = match previous {
+        Some(previous) if !written.is_empty() => {
+            crate::rocrate::layout(directory, previous).await? == Layout::Arc
+        }
+        _ => false,
+    };
+    for (path, object) in written.iter().filter(|_| !unread && !arc) {
         if files.contains_key(path) || removed.contains(path) {
             continue;
         }
