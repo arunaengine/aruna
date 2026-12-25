@@ -153,8 +153,13 @@ impl Operation for ReferenceEntriesOperation {
                 Ok(Next::Call(IoCall::child(readable)))
             }
             EntryStage::Readable(record) => {
-                if result.child::<(), MetadataApiError>()?.is_err() {
-                    return Ok(Next::Done(Vec::new()));
+                match result.child::<(), MetadataApiError>()? {
+                    Ok(()) => {}
+                    // A read that failed says nothing about the rights.
+                    Err(MetadataApiError::ServiceUnavailable) => {
+                        return Err(MetadataApiError::ServiceUnavailable);
+                    }
+                    Err(_) => return Ok(Next::Done(Vec::new())),
                 }
                 let title = DocumentTitleOperation::new(&record);
                 self.stage = EntryStage::Title(record);
