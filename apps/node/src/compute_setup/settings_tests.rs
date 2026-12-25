@@ -429,3 +429,21 @@ fn checks_nfs_host() {
     ]));
     assert!(refused(&[host_id]));
 }
+
+// An empty folder counts as not set, and never as the folder the node was started in.
+#[test]
+fn empty_folders_default() {
+    let names = ["CGROUP_ROOT", "STATE_ROOT", "SIF_CACHE"];
+    let names = names.map(|name| format!("ARUNA_COMPUTE_APPTAINER_{name}"));
+    let mut env: BTreeMap<_, _> = (names.iter())
+        .map(|name| (name.clone(), " ".to_string()))
+        .collect();
+    assert!(collect_apptainer(&env).is_err(), "the cgroup is required");
+    env.insert(names[0].clone(), "/sys/fs/cgroup/aruna".to_string());
+    let settings = collect_apptainer(&env).unwrap();
+    let folders = [settings.state_root, settings.sif_cache];
+    assert_eq!(
+        folders,
+        ["./compute-state/apptainer", "./compute-state/sif"].map(PathBuf::from)
+    );
+}
