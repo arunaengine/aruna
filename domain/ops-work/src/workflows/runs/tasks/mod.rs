@@ -8,7 +8,6 @@ mod pages;
 mod spec;
 mod stop;
 
-use control::LONG_LIST;
 pub use control::{ControlFilesOperation, TAIL_BYTES};
 pub use pages::DirPageOperation;
 pub use spec::{child_key, task_key_of, task_number, task_spec};
@@ -247,11 +246,8 @@ impl Operation for RunTaskOperation {
                 self.wait(job_id)
             }
             TaskStep::Control(projection) => {
-                match result.child::<BTreeMap<String, Vec<u8>>, CatalogError>()? {
-                    Ok(files) => self.collected(*projection, files),
-                    // The step ended, but what it made is unknown; the engine may run it again.
-                    Err(error) => self.refuse(error.to_string(), true),
-                }
+                let files = result.child::<BTreeMap<String, Vec<u8>>, CatalogError>()??;
+                self.collected(*projection, files)
             }
             TaskStep::Manifest(parts) => {
                 result.done()?;
@@ -1104,8 +1100,7 @@ impl RunTaskOperation {
         let control = self.request.folders.control.trim_end_matches('/');
         let list = format!("{control}/manifest");
         let unread = |file: &OutputObject| file.container_path == list && file.size > CONTROL_LIMIT;
-        let long = files.contains_key(LONG_LIST) || summary.outputs.iter().any(unread);
-        if !summary.failed && long {
+        if !summary.failed && summary.outputs.iter().any(unread) {
             summary.failed = true;
             summary.error = Some(format!(
                 "the list of the step's results is longer than {CONTROL_LIMIT} bytes"
