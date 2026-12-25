@@ -12,6 +12,7 @@ use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const IP_REQUESTS_MINUTE: u32 = 24_000;
 const IP_BURST: u32 = 4_000;
@@ -162,7 +163,7 @@ impl RateLimits {
         let now = self.clock.now();
         limiter
             .check_key(key)
-            .map_err(|not_until| not_until.wait_time_from(now).as_secs().max(1))
+            .map_err(|not_until| whole_seconds(not_until.wait_time_from(now)))
     }
 
     /// Charges the caller's IP bucket. `Err` carries the seconds after which a
@@ -200,4 +201,9 @@ impl RateLimits {
         self.maybe_maintain();
         self.charge(&self.handshakes, &peer)
     }
+}
+
+/// The full seconds after which `wait` is surely over, at least one.
+pub(crate) fn whole_seconds(wait: Duration) -> u64 {
+    wait.as_secs_f64().ceil().max(1.0) as u64
 }

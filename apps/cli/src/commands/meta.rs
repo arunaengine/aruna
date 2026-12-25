@@ -295,9 +295,13 @@ async fn edit(
         .unwrap_or_else(|_| "vi".to_string());
     let mut words = editor.split_whitespace();
     let program = words.next().unwrap_or("vi");
-    let status = std::process::Command::new(program)
-        .args(words)
-        .arg(file.path())
+    let mut command = std::process::Command::new(program);
+    command.args(words).arg(file.path());
+    if context.out.json {
+        // Only the JSON document goes to the standard output.
+        command.stdout(std::io::stderr());
+    }
+    let status = command
         .status()
         .map_err(|error| CliError::usage(format!("cannot start editor {editor}: {error}")))?;
     if !status.success() {
@@ -305,7 +309,7 @@ async fn edit(
     }
     let after = std::fs::read_to_string(file.path())?;
     if after == before {
-        return context.out.line("No change.");
+        return report(context, &summary, "No change.");
     }
     let edited: Value = serde_json::from_str(&after)
         .map_err(|error| CliError::usage(format!("the edited crate is not JSON: {error}")))?;
@@ -426,7 +430,12 @@ fn document_row(document: &Value) -> Vec<String> {
     ]
 }
 
-fn report(context: &mut Context<'_>, answer: &Value, line: &str) -> Result<(), CliError> {
+/// One JSON document for a script, or a line for a person.
+pub(super) fn report(
+    context: &mut Context<'_>,
+    answer: &Value,
+    line: &str,
+) -> Result<(), CliError> {
     match context.out.json {
         true => context.out.json(answer),
         false => context.out.line(line),
