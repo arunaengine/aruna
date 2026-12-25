@@ -377,7 +377,9 @@ async fn failed_part_stays() {
                 .map(|document| outbox_row(document).0.to_vec());
             let proxy = failing_part(&real, failure, (armed.clone(), rows.collect()));
             let service = runs_on(proxy.clone(), POLICY).await;
-            create_shards(&service, PART_SHARDS);
+            assert_eq!(service.delivery_lag(0).unwrap().owed, 0);
+            let topics: Vec<_> = (0..PART_SHARDS).map(shard_topic).collect();
+            (service.ensure_sync_topics(&topics, vec![node(92)])).expect("shard topic geneses");
             store_rows(&real, &documents).await;
 
             armed.store(true, Ordering::SeqCst);
@@ -399,6 +401,11 @@ async fn failed_part_stays() {
             assert_eq!(rows_left(&real, &good).await, 0);
             let left = if failure == Unheard { 0 } else { broken.len() };
             assert_eq!(rows_left(&real, &broken).await, left, "{kind} {failure:?}");
+            if failure == Unheard {
+                // The absent peer lacks also what was committed without an answer.
+                let owed = service.delivery_lag(1).unwrap().owed;
+                assert_eq!(owed, PART_SHARDS as usize, "{kind}");
+            }
 
             // What the failed part left is on the disk, and nothing of it only in memory.
             proxy.leave_origin();

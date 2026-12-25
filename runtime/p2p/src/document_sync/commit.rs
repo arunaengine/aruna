@@ -122,6 +122,7 @@ impl DocumentSyncService {
         if settled.as_ref().is_err_and(unknown_outcome) {
             // The events may be there now or later, but nobody else syncs their topics then.
             late.store(true, Ordering::SeqCst);
+            self.delivery.note(&topics);
             recheck_topics(&self.net, topics);
         }
         Ok(AppendedRun {
