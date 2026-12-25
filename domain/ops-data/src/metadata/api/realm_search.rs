@@ -864,4 +864,46 @@ mod call_tests {
             (node(2), Duration::from_secs(3))
         );
     }
+
+    // One node answering a first shard and a retried shard must keep its deeper resume depth so
+    // the next page advances instead of looping at the first page's limit.
+    #[test]
+    fn retried_node_advances() {
+        let shard_one = [hit("./a", 0.9), hit("./b", 0.8), hit("./c", 0.7)];
+        let page_parts = |limit: usize| {
+            let taken: Vec<_> = shard_one.iter().take(limit).cloned().collect();
+            fanout(vec![
+                (node(2), (taken, limit)),
+                (node(2), (Vec::new(), limit)),
+            ])
+        };
+
+        let mut first = started(request(ApiQueryMode::Distributed, 2, None));
+        first.first().unwrap();
+        let Ok(Next::Call(IoCall::Effect(call))) = first.next(page_parts(2)) else {
+            panic!("expected a cursor signature");
+        };
+        let Effect::Net(NetEffect::CursorSign(bytes)) = *call else {
+            panic!("expected a cursor signature");
+        };
+        let signed = net(NetEvent::CursorSigned(Some(secret(1).sign(&bytes))));
+        let Ok(Next::Done(page_one)) = first.next(signed) else {
+            panic!("expected page one");
+        };
+        assert_eq!(page_one.hits, shard_one[..2]);
+        let cursor = page_one.next_cursor.expect("page one continues");
+
+        let mut second = started(MetadataSearchRequest {
+            target_nodes: Some(vec![node(2)]),
+            ..request(ApiQueryMode::Distributed, 2, Some(cursor))
+        });
+        assert!(matches!(second.first(), Ok(Next::Call(IoCall::Child(_)))));
+        let limit = resume_fetch_limit(&second.resume, node(2), 2, SEARCH_DEPTH);
+        assert_eq!(limit, 4);
+        let Ok(Next::Done(page_two)) = second.next(page_parts(limit)) else {
+            panic!("expected the last page");
+        };
+        assert_eq!(page_two.hits, vec![hit("./c", 0.7)]);
+        assert_eq!(page_two.next_cursor, None);
+    }
 }
