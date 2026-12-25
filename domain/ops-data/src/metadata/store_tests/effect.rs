@@ -294,12 +294,15 @@ async fn old_spelling_found() {
             source,
         };
         match send_metadata_effect(&handle, plan).await {
-            Event::Metadata(MetadataEvent::BatchPlanned { batch, .. }) => batch,
+            Event::Metadata(MetadataEvent::BatchPlanned { batch, .. }) => Some(batch),
+            Event::Metadata(MetadataEvent::Error { .. }) => None,
             event => panic!("expected a planned batch, got {event:?}"),
         }
     };
-    let jsonld = r#"{"@id":"./scan[1].png","@type":"File","name":"scan"}"#.to_string();
-    let mut added = plan(1, MetadataBatchSource::UpsertDataEntity { jsonld }).await;
+    let file = |id: &str, name: &str| MetadataBatchSource::UpsertDataEntity {
+        jsonld: format!(r#"{{"@id":"{id}","@type":"File","name":"{name}"}}"#),
+    };
+    let mut added = plan(1, file("./scan%25[1].png", "scan")).await.unwrap();
     let old = |term: &mut String| *term = term.replace("%5B1%5D", "[1]");
     for op in &mut added.ops {
         if let MetadataQuadOp::Add {
@@ -320,17 +323,29 @@ async fn old_spelling_found() {
     };
     assert_eq!(stored().await, ["\"scan\""]);
 
-    let jsonld = r#"{"@id":"./scan[1].png","@type":"File","name":"new"}"#.to_string();
-    let changed = plan(2, MetadataBatchSource::UpsertDataEntity { jsonld }).await;
+    let changed = plan(2, file("./scan%25[1].png", "new")).await.unwrap();
     assert!(merge_into(&handle, graph_iri, &changed).await);
     assert_eq!(stored().await, ["\"new\""]);
 
-    let id = "./scan[1].png".to_string();
-    let removal = plan(3, MetadataBatchSource::RemoveDataEntity { id }).await;
+    let id = "./scan%25[1].png".to_string();
+    let removal = MetadataBatchSource::RemoveDataEntity { id };
+    let removal = plan(3, removal).await.unwrap();
     assert!(merge_into(&handle, graph_iri, &removal).await);
     assert!(stored().await.is_empty());
     let state = graph_state(&handle, graph_iri).await;
     assert!(state.iter().all(|(subject, ..)| !subject.contains("scan")));
+
+    // `./scan%2520b.png` names another file than `./scan%20b.png`, which is the only one stored.
+    let beside = plan(4, file("./scan%20b.png", "beside")).await.unwrap();
+    assert!(merge_into(&handle, graph_iri, &beside).await);
+    let id = "./scan%2520b.png".to_string();
+    let removal = MetadataBatchSource::RemoveDataEntity { id };
+    assert_eq!(plan(5, removal).await, None);
+    let other = plan(5, file("./scan%2520b.png", "other")).await.unwrap();
+    assert!(merge_into(&handle, graph_iri, &other).await);
+    let mut names = stored().await;
+    names.sort();
+    assert_eq!(names, ["\"beside\"", "\"other\""]);
 }
 
 #[tokio::test]

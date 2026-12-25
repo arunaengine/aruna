@@ -362,8 +362,11 @@ fn normalize_term(term: &str) -> String {
 
 /// The id under which an entity sent as `id` is stored.
 pub fn normalize_entity_id(id: &str) -> String {
-    let id = encode_id(id);
-    let id = id.as_str();
+    plain_entity_id(&encode_id(id))
+}
+
+/// The id under which an entity sent as `id` was stored before ids were encoded.
+pub fn plain_entity_id(id: &str) -> String {
     // A full crate expands a known prefix also when a path follows, as in `prov:a/b`.
     if let Some((_, local)) = id.split_once(':')
         && !local.starts_with("//")

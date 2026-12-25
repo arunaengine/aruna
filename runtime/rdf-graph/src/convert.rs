@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::entity_patch::{craqle_patch_request, normalize_entity_id};
+use aruna_core::entity_patch::{craqle_patch_request, normalize_entity_id, plain_entity_id};
 use aruna_core::id::NodeId;
 use aruna_core::metadata::{
     MetadataBatch, MetadataBatchSource, MetadataCrateRequest, MetadataDot, MetadataError,
@@ -206,13 +206,10 @@ pub(crate) fn to_craqle_batch(batch: &MetadataBatch) -> Result<Batch, Box<Craqle
     })
 }
 
-/// The id under which the graph holds the entry. One stored before ids were encoded may still have
-/// brackets or a bare `%` in it, until the whole document is saved.
-fn stored_id(node: &CraqleNode, graph: &GraphId, id: String) -> Result<String, Box<CraqleError>> {
-    let old = id
-        .replace("%5B", "[")
-        .replace("%5D", "]")
-        .replace("%25", "%");
+/// The id under which the graph holds the entry sent as `sent`. One stored before ids were encoded
+/// keeps the spelling it was sent with, until the whole document is saved.
+fn stored_id(node: &CraqleNode, graph: &GraphId, sent: &str) -> Result<String, Box<CraqleError>> {
+    let (id, old) = (normalize_entity_id(sent), plain_entity_id(sent));
     let holds = |subject_id: &str| {
         let request = DescribeRequest { graph, subject_id };
         let stored = node.describe_subject(&AllowAllAuthorizer, request);
@@ -243,8 +240,11 @@ pub(crate) fn plan_batch(
     let entity = |jsonld: &str| {
         let version = node.crate_version(&graph).unwrap_or_default();
         let mut request = craqle_patch_request(&graph, version, jsonld)?;
-        let entity_id = std::mem::take(&mut request.entity.entity_id);
-        request.entity.entity_id = stored_id(node, &graph, entity_id)?;
+        let sent: serde_json::Value = serde_json::from_str(jsonld).unwrap_or_default();
+        let sent = sent.get("@id").or(sent.get("id"));
+        if let Some(sent) = sent.and_then(serde_json::Value::as_str) {
+            request.entity.entity_id = stored_id(node, &graph, sent)?;
+        }
         Ok::<_, Box<CraqleError>>(request)
     };
     let plan = || -> Result<_, Box<CraqleError>> {
@@ -261,7 +261,7 @@ pub(crate) fn plan_batch(
             MetadataBatchSource::RemoveDataEntity { id } => {
                 let request = RemoveEntityRequest {
                     graph: graph.clone(),
-                    entity_id: stored_id(node, &graph, normalize_entity_id(id))?,
+                    entity_id: stored_id(node, &graph, id)?,
                 };
                 node.plan_remove_data(auth, &request)
             }
