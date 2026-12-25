@@ -8,20 +8,26 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, LocalFileEffect};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, LocalFileEvent};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{SYNC_BASE_KEYSPACE, SYNC_UPLOAD_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::offered_directory::fingerprint_complete;
+use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::synced_folder::{
     EntrySide, EntryState, FolderMode, Observed, PendingMark, RemoteHead, SyncAction, SyncBase,
     SyncedBytes, SyncedFolder, WriteGuard, decide,
 };
 use aruna_core::types::{Key, Value};
 use thiserror::Error;
+use tracing::warn;
 use ulid::Ulid;
 
+use super::RECONCILE_IDLE_AFTER;
 use super::repository::{
     MAX_HASH_BATCH, SyncUpload, UploadState, base_entry, base_key, upload_entry,
 };
+use crate::staging::offer::run::renew_version;
+use crate::staging::offered_directory::OfferedDirectoryError;
 
 /// How long a file must have been still before its stat may stand in for its
 /// bytes. Below it a rewrite can share the timestamps of the observation that
@@ -115,6 +121,8 @@ pub struct ReconcileFolderOperation {
     /// Whether this folder's filesystem timestamps below the second. Without
     /// that, a rewrite can land inside one timestamp and no stat can tell.
     fine_timestamps: bool,
+    /// This node, which gives a file a new version.
+    node: Option<(NodeId, RealmId)>,
     writes: Vec<(&'static str, Key, Value)>,
     deletes: Vec<(&'static str, Key)>,
     plan: ReconcilePlan,
@@ -125,6 +133,7 @@ pub struct ReconcileFolderOperation {
 enum ReconcileState {
     ReadBases,
     HashEntry { index: usize },
+    Renew { index: usize },
     CommitRows,
 }
 
@@ -166,6 +175,22 @@ impl Operation for ReconcileFolderOperation {
         match self.state {
             ReconcileState::ReadBases => self.read_bases(result.values()?),
             ReconcileState::HashEntry { index } => self.hashed(index, result.event()?),
+            ReconcileState::Renew { index } => {
+                match result.child::<Ulid, OfferedDirectoryError>()? {
+                    Ok(version) => {
+                        let local = self.input.local.get_mut(&self.paths[index]);
+                        local
+                            .into_iter()
+                            .for_each(|local| local.version_id = Some(version));
+                    }
+                    // The next pass tries again; until then nothing is decided for the file.
+                    Err(error) => {
+                        warn!(%error, "Could not give a changed file a new version");
+                        self.deferred.insert(index);
+                    }
+                }
+                self.renew_next(index + 1)
+            }
             ReconcileState::CommitRows => {
                 result.child::<(), ReconcileError>()??;
                 Ok(Next::Done(std::mem::take(&mut self.plan)))
@@ -178,6 +203,7 @@ impl ReconcileFolderOperation {
     pub fn new(input: ReconcileInput) -> Self {
         Self {
             fine_timestamps: input.local.values().any(fine_stat),
+            node: None,
             input,
             state: ReconcileState::ReadBases,
             paths: Vec::new(),
@@ -191,10 +217,75 @@ impl ReconcileFolderOperation {
         }
     }
 
+    pub fn on_node(mut self, node: Option<(NodeId, RealmId)>) -> Self {
+        self.node = node;
+        self
+    }
+
+    /// Whether the bytes of a file changed while its size and times stayed, as on a disk with
+    /// coarse times.
+    fn hidden_change(&self, index: usize) -> bool {
+        let base = self.bases.get(index).and_then(Option::as_ref);
+        let synced = base.and_then(|base| base.synced.as_ref());
+        let local = self.input.local.get(&self.paths[index]);
+        synced.zip(local).is_some_and(|(synced, local)| {
+            synced.fingerprint == local.fingerprint
+                && local.blake3.is_some_and(|blake3| blake3 != synced.blake3)
+        })
+    }
+
+    /// Whether a file has other bytes than when it was last decided. Without a note of those
+    /// only a hidden change tells.
+    fn unseen_change(&self, index: usize) -> bool {
+        let base = self.bases.get(index).and_then(Option::as_ref);
+        let noted = base.and_then(|base| base.local.as_ref()?.blake3);
+        let local = self.input.local.get(&self.paths[index]);
+        match (noted, local.and_then(|local| local.blake3)) {
+            (Some(noted), Some(local)) => noted != local,
+            _ => self.hidden_change(index),
+        }
+    }
+
+    /// Whether the version of a file was published with other bytes than it has now: the realm
+    /// would answer it with the receipt of those. A version that was made for these bytes stands in
+    /// the waiting upload or in the base.
+    fn stale_version(&self, index: usize) -> bool {
+        let Some(local) = self.input.local.get(&self.paths[index]) else {
+            return false;
+        };
+        let made = |blake3, version| blake3 == local.blake3 && version == local.version_id;
+        let queued = self.queued.get(index).and_then(Option::as_ref);
+        // The realm may have taken an unanswered upload with the bytes that it was queued for.
+        let sent = queued.is_some_and(|queued| {
+            queued.local_version.is_some()
+                && queued.local_version == local.version_id
+                && (queued.blake3.zip(local.blake3)).is_some_and(|(sent, now)| sent != now)
+        });
+        let base = self.bases.get(index).and_then(Option::as_ref);
+        let noted = base.and_then(|base| base.local.as_ref());
+        let made = queued.is_some_and(|queued| made(queued.blake3, queued.local_version))
+            || noted.is_some_and(|noted| made(noted.blake3, noted.version_id));
+        self.input.folder.mode != FolderMode::DownloadOnly
+            && (sent || self.hidden_change(index) && !made)
+    }
+
+    /// Gives the next file with a stale version a new one, then goes on to the decisions.
+    fn renew_next(&mut self, from: usize) -> ReconcileNext {
+        let stale = (from..self.paths.len()).find(|index| self.stale_version(*index));
+        let (Some(index), Some(node)) = (stale, self.node) else {
+            return self.settle();
+        };
+        self.state = ReconcileState::Renew { index };
+        let folder = &self.input.folder;
+        let owner = (folder.group_id, folder.created_by);
+        let renew = renew_version(&folder.local_bucket, owner, node, &self.paths[index]);
+        Ok(Next::Call(renew))
+    }
+
     /// Asks for the next strong hash, or moves on to the decisions when the batch is done.
     fn next_hash(&mut self, index: usize) -> ReconcileNext {
         let Some(position) = self.hashing.get(index) else {
-            return self.settle();
+            return self.renew_next(0);
         };
         let relative = self.paths[*position].clone();
         self.state = ReconcileState::HashEntry { index };
@@ -228,7 +319,9 @@ impl ReconcileFolderOperation {
                 && base
                     .as_ref()
                     .is_some_and(|base| base.entry == EntryState::LocalDeleted);
+            // So is a file whose bytes changed behind the same size and times.
             if !reopened
+                && !self.unseen_change(index)
                 && base
                     .as_ref()
                     .is_some_and(|base| base.holds_pending(local.as_ref(), remote.as_ref()))
@@ -355,12 +448,16 @@ impl ReconcileFolderOperation {
                 )?;
             }
             SyncAction::Upload { deleted } => {
-                if self.push_upload(index, relative, deleted, local, base.as_ref())? {
-                    self.plan.uploads += 1;
-                }
+                let due = self.push_upload(index, relative, deleted, local, base.as_ref())?;
+                self.plan.uploads += usize::from(due == Some(true));
                 let entry = upload_entry_state(deleted, base.is_some());
                 let base = base.unwrap_or_else(|| unsynced(local, self.input.now_ms));
-                self.push_base(relative, SyncBase { entry, ..base }, local, remote)?;
+                let base = SyncBase {
+                    entry,
+                    pending_at: None,
+                    ..base
+                };
+                self.push_base(relative, base, local, remote)?;
             }
             SyncAction::Materialize {
                 remote_version,
@@ -400,7 +497,9 @@ impl ReconcileFolderOperation {
                     remote,
                 )?;
                 if upload
-                    && self.push_upload(index, relative, false, local, base.as_ref())?
+                    && self
+                        .push_upload(index, relative, false, local, base.as_ref())?
+                        .is_some()
                     && let Some(download) = self.plan.downloads.last_mut()
                 {
                     download.upload = self.writes.pop();
@@ -471,8 +570,10 @@ impl ReconcileFolderOperation {
         });
         self.push_base(
             relative,
+            // A transfer that fails is planned again, so the entry no longer waits for its owner.
             SyncBase {
                 entry: planned.entry,
+                pending_at: None,
                 ..base
             },
             local,
@@ -481,7 +582,7 @@ impl ReconcileFolderOperation {
     }
 
     /// Queues one upload unless the same local version is already owed.
-    /// Answers whether this pass added a row.
+    /// Answers whether a row that this pass added is due at once.
     fn push_upload(
         &mut self,
         index: usize,
@@ -489,7 +590,7 @@ impl ReconcileFolderOperation {
         deleted: bool,
         local: Option<&Observed>,
         base: Option<&SyncBase>,
-    ) -> Result<bool, ReconcileError> {
+    ) -> Result<Option<bool>, ReconcileError> {
         // A two-way delete is planned only when the remote head matches the synced base; an
         // upload names the head this pass listed, or the nil id for a key without one.
         let synced = base.and_then(|base| base.synced.as_ref());
@@ -547,10 +648,28 @@ impl ReconcileFolderOperation {
                     && queued.local_version == upload.local_version
             })
         {
-            return Ok(false);
+            return Ok(None);
+        }
+        // The realm refused this upload for good, for example without the right to write there. That
+        // can end, but not at once.
+        let refused = self.queued.get(index).and_then(Option::as_ref);
+        let refused = refused.is_some_and(|queued| {
+            matches!(
+                queued.state,
+                UploadState::Failed {
+                    retryable: false,
+                    ..
+                }
+            ) && queued.deleted == upload.deleted
+                && queued.local_version == upload.local_version
+                && queued.remote_version == upload.remote_version
+        });
+        let mut upload = upload;
+        if refused && let UploadState::Pending { due_at_ms, .. } = &mut upload.state {
+            *due_at_ms = due_at_ms.saturating_add(RECONCILE_IDLE_AFTER.as_millis() as u64);
         }
         self.writes.push(upload_entry(&upload)?);
-        Ok(true)
+        Ok(Some(!refused))
     }
 }
 
@@ -587,16 +706,26 @@ impl ReconcileFolderOperation {
             })
     }
 
-    /// Whether `action` replaces a file while an earlier edit of it is on its way to the realm.
-    /// The new head may be that edit, which must not undo what the owner chose since.
+    /// Whether `action` replaces a file, or brings back a deleted one, while an earlier edit of it
+    /// is on its way to the realm. The new head may be that edit, which must not undo what the
+    /// owner did since.
     fn awaits_answer(&self, index: usize, action: &SyncAction) -> bool {
-        let replaces = matches!(action, SyncAction::Materialize { guard, .. }
-            if *guard != WriteGuard::MustNotExist);
+        let SyncAction::Materialize { guard, .. } = action else {
+            return false;
+        };
         let queued = self.queued.get(index).and_then(Option::as_ref);
-        replaces
-            && queued.is_some_and(|queued| {
-                !queued.deleted && !matches!(queued.state, UploadState::Failed { .. })
-            })
+        let waiting = queued.filter(|queued| {
+            !queued.deleted && !matches!(queued.state, UploadState::Failed { .. })
+        });
+        // A deleted file comes back at once when the head is surely another one's.
+        let head = self.input.remote.get(&self.paths[index]);
+        waiting.is_some_and(|queued| {
+            *guard != WriteGuard::MustNotExist
+                || head.is_none_or(|head| {
+                    let hashes = head.blake3.zip(queued.blake3);
+                    head.size == queued.size && hashes.is_none_or(|(head, sent)| head == sent)
+                })
+        })
     }
 
     /// Paths the recorded stat no longer vouches for: it moved, it was never
@@ -750,7 +879,6 @@ pub(super) mod pure_tests {
     use super::*;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::execution::offered_directory::FileStat;
-    use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::synced_folder::{FolderMode, FolderState, RemoteBinding};
     use aruna_core::user::id::UserId;
     use byteview::ByteView;
@@ -1035,13 +1163,167 @@ pub(super) mod pure_tests {
     }
 
     #[test]
+    fn hidden_change_renewed() {
+        // The bytes changed while size and times stayed. The version of the old bytes was taken by
+        // the realm, so the new ones go out under a new version, which is made only once.
+        let local = Observed {
+            stat: Some(FileStat {
+                size: 5,
+                modified_ns: Some(1_000_000_000),
+                changed_ns: Some(1_000_000_000),
+                inode: Some(42),
+            }),
+            ..observed("5-1-1-1")
+        };
+        let synced = base("5-1-1-1", Some(Ulid::from_bytes([4u8; 16])));
+        let version = Ulid::from_bytes([7u8; 16]);
+        let node = Some((
+            aruna_core::id::NodeId::from_bytes(&[3u8; 32]).unwrap(),
+            RealmId::from_bytes([7u8; 32]),
+        ));
+        let hashed = |queued| {
+            let remote = head(Ulid::from_bytes([4u8; 16]), false);
+            let (pass, row) = operation(Some(local.clone()), Some(synced.clone()), Some(remote));
+            let mut pass = pass.on_node(node);
+            pass.first().unwrap();
+            pass.next(stored_rows(row, queued)).unwrap();
+            let turn = pass.next(IoResult::Event(Box::new(Event::LocalFile(
+                LocalFileEvent::Hashed {
+                    fingerprint: "5-1-1-1".to_string(),
+                    blake3: [5u8; 32],
+                    size: 5,
+                },
+            ))));
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+            pass
+        };
+        let mut pass = hashed(None);
+        assert_eq!(pass.state, ReconcileState::Renew { index: 0 });
+        let renewed = Ok::<_, OfferedDirectoryError>(version);
+        pass.next(IoResult::Child(ChildOutcome::new(renewed)))
+            .unwrap();
+        assert_eq!(
+            (pass.state, pass.plan.uploads),
+            (ReconcileState::CommitRows, 1)
+        );
+        assert_eq!(pass.input.local["paper.txt"].version_id, Some(version));
+
+        let mut queued = failed_upload(&local, "", true);
+        queued.remote_version = Some(Ulid::from_bytes([4u8; 16]));
+        assert_eq!(hashed(Some(queued)).state, ReconcileState::CommitRows);
+
+        // Also while the entry waits for its owner, which the changed bytes end.
+        let noted = Observed {
+            blake3: Some([5u8; 32]),
+            ..local.clone()
+        };
+        let mut pass = hashed(None);
+        pass.bases[0] = Some(SyncBase {
+            local: Some(EntrySide::from_local(&noted)),
+            pending_at: Some(PendingMark {
+                fingerprint: Some("5-1-1-1".to_string()),
+                remote_version: Some(Ulid::from_bytes([4u8; 16])),
+            }),
+            ..synced.clone()
+        });
+        // An entry that was decided for these bytes waits on, or each pass adds one more copy.
+        assert!(pass.hidden_change(0) && !pass.stale_version(0) && !pass.unseen_change(0));
+        let earlier = pass.bases[0].as_mut().and_then(|base| base.local.as_mut());
+        earlier.unwrap().blake3 = Some([9u8; 32]);
+        assert!(pass.unseen_change(0));
+        pass.settle().unwrap();
+        assert_eq!(pass.plan.uploads, 1);
+        // It no longer waits for its owner then, so a transfer that fails is planned again.
+        let waiting = pass.bases[0].clone();
+        assert!(
+            waiting
+                .as_ref()
+                .is_some_and(|base| base.pending_at.is_some())
+        );
+        for action in [
+            SyncAction::Upload { deleted: false },
+            SyncAction::ConflictCopy {
+                remote_version: Ulid::from_bytes([4u8; 16]),
+                upload: false,
+            },
+        ] {
+            pass.writes.clear();
+            pass.record(0, "paper.txt", action, Some(&noted), waiting.clone(), None)
+                .unwrap();
+            let rows = pass.writes.iter();
+            let rows = rows.filter(|(space, ..)| *space == SYNC_BASE_KEYSPACE);
+            let bases: Vec<_> = rows
+                .map(|(.., row)| SyncBase::from_bytes(row).unwrap().pending_at)
+                .collect();
+            assert_eq!(bases, [None]);
+        }
+
+        // Behind an upload whose answer is missing, the bytes changed once more: its version may
+        // stand for the first ones, whatever the base last confirmed.
+        let mut queued = failed_upload(&local, "", true);
+        queued.local_version = Some(version);
+        let mut pass = hashed(None);
+        pass.input.local.get_mut("paper.txt").unwrap().version_id = Some(version);
+        pass.bases[0] = Some(base("4-1-1-1", Some(Ulid::from_bytes([4u8; 16]))));
+        for (sent, stale) in [([9u8; 32], true), ([5u8; 32], false)] {
+            queued.blake3 = Some(sent);
+            pass.queued[0] = Some(queued.clone());
+            assert_eq!(pass.stale_version(0), stale);
+            // An entry that waits for its owner opens with them as well.
+            let mut decided = noted.clone();
+            decided.blake3 = Some(sent);
+            let decided = Some(EntrySide::from_local(&decided));
+            pass.bases[0].as_mut().unwrap().local = decided;
+            assert_eq!(pass.unseen_change(0), stale);
+        }
+    }
+
+    #[test]
+    fn deletion_survives_upload() {
+        // A new file that was deleted before the answer to its upload arrived is not fetched back;
+        // once nothing is on its way anymore, the head decides again.
+        let remote = head(Ulid::from_bytes([4u8; 16]), false);
+        let mut queued = failed_upload(&observed("5-2-2-2"), "", true);
+        queued.blake3 = remote.blake3;
+        let downloads = |queued| {
+            let base = Some(base("5-2-2-2", None));
+            let (pass, row) = operation(None, base, Some(remote.clone()));
+            run_queued(pass, row, queued).downloads.len()
+        };
+        assert_eq!(downloads(Some(queued.clone())), 1);
+        queued.state = UploadState::Transferring {
+            attempts: 0,
+            bytes_done: 5,
+        };
+        assert_eq!(downloads(Some(queued.clone())), 0);
+        assert_eq!(downloads(None), 1);
+        // Another person's file of that name is no answer to the upload.
+        queued.blake3 = Some([5u8; 32]);
+        assert_eq!(downloads(Some(queued)), 1);
+    }
+
+    #[test]
     fn requeues_failed_upload() {
-        // A permanent refusal may become valid after the remote bucket appears.
+        // A permanent refusal may become valid, for example after the remote bucket appears. The
+        // unchanged upload waits before it is tried again, a changed one goes out at once.
         let local = observed("5-1-1-1");
         let queued = failed_upload(&local, "NotFound", false);
-        let (operation, base) = operation(Some(local), None, None);
-        let plan = run_queued(operation, base, Some(queued));
-        assert_eq!(plan.uploads, 1);
+        let changed = SyncUpload {
+            local_version: Some(Ulid::from_bytes([7u8; 16])),
+            ..queued.clone()
+        };
+        for (queued, uploads) in [(queued, 0), (changed, 1)] {
+            let (mut pass, _) = operation(Some(local.clone()), None, None);
+            pass.queued = vec![Some(queued.clone())];
+            let due = pass.push_upload(0, "paper.txt", false, Some(&local), None);
+            assert_eq!(due, Ok(Some(uploads == 1)));
+            let row = SyncUpload::from_bytes(&pass.writes[0].2).unwrap();
+            let waits = pass.input.now_ms + RECONCILE_IDLE_AFTER.as_millis() as u64;
+            assert_eq!(row.is_due(waits - 1), uploads == 1);
+            assert!(row.is_due(waits));
+            let (pass, base) = operation(Some(local.clone()), None, None);
+            assert_eq!(run_queued(pass, base, Some(queued)).uploads, uploads);
+        }
     }
 
     #[test]
@@ -1142,7 +1424,7 @@ pub(super) mod pure_tests {
         let (mut operation, _) = operation(None, None, Some(head(version, false)));
         assert_eq!(
             operation.push_upload(0, "paper.txt", true, None, Some(&synced)),
-            Ok(true)
+            Ok(Some(true))
         );
         let mut row = SyncUpload::from_bytes(&operation.writes[0].2).expect("row decodes");
         assert_eq!(row.remote_version, Some(version));
@@ -1150,7 +1432,7 @@ pub(super) mod pure_tests {
         operation.queued = vec![Some(row)];
         assert_eq!(
             operation.push_upload(0, "paper.txt", true, None, Some(&synced)),
-            Ok(true)
+            Ok(Some(true))
         );
     }
 
@@ -1172,7 +1454,7 @@ pub(super) mod pure_tests {
                 let (mut operation, _) = operation(None, None, remote.clone());
                 operation.input.folder.mode = mode;
                 let queued = operation.push_upload(0, "paper.txt", false, Some(&local), None);
-                assert_eq!(queued, Ok(true));
+                assert_eq!(queued, Ok(Some(true)));
                 let row = SyncUpload::from_bytes(&operation.writes[0].2).expect("row decodes");
                 assert_eq!(row.remote_version, named);
             }
@@ -1206,6 +1488,7 @@ pub(super) mod pure_tests {
                 operation
                     .push_upload(0, "paper.txt", true, None, stored.as_ref())
                     .unwrap()
+                    .is_some()
             );
             let row = SyncUpload::from_bytes(&operation.writes[0].2).expect("a row");
             assert_eq!(row.local_version, Some(version));

@@ -122,6 +122,34 @@ fn unsent_tries_next() {
     assert_eq!(apply.asked, Some(node(3)));
 }
 
+// A holder that has not seen the document yet does not decide for the others. It is gone only when
+// all of them say so.
+#[test]
+fn absent_tries_next() {
+    let absent = || {
+        Ok(MetadataTransportMessage::ForwardedApplyBatch {
+            result: Err(SyncRefusal::NotFound),
+        })
+    };
+    let lost = || Err(PeerRequestError::NotSent(MetadataError::HandleMissing));
+    for (answers, gone) in [
+        ([absent(), absent()], true),
+        ([absent(), lost()], false),
+        ([lost(), absent()], false),
+    ] {
+        let mut apply = batch();
+        apply.holders = VecDeque::from([node(3)]);
+        apply.asked = Some(node(2));
+        let [first, second] = answers;
+        let turn = apply.next(answer(node(2), first));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
+        let ended = apply.next(answer(node(3), second));
+        assert_eq!(matches!(ended, Err(MetadataWriteError::NotFound)), gone);
+        let failed = matches!(ended, Err(MetadataWriteError::Undeliverable(_)));
+        assert_eq!(failed, !gone);
+    }
+}
+
 #[test]
 fn ambiguous_edit_stops() {
     let mut apply = batch();

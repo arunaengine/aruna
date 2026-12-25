@@ -329,10 +329,12 @@ impl ForwardUploadOperation {
     /// Spends one attempt and backs off, parking the row once the attempts are spent.
     fn retry(&mut self, reason: String) -> Forwarding {
         // Without an answer of the realm the file is not at fault: it waits longer each time, but
-        // is never parked.
-        let unanswered = self.walk.as_ref().is_some_and(PullWalk::unanswered);
-        let limit = MAX_UPLOAD_ATTEMPTS - u32::from(unanswered);
-        let attempts = self.upload.attempts().saturating_add(1).min(limit);
+        // is never parked, and half of its attempts stay for the first answers after that.
+        let spent = self.upload.attempts();
+        let attempts = match self.walk.as_ref().is_some_and(PullWalk::unanswered) {
+            true => spent.max((spent + 1).min(MAX_UPLOAD_ATTEMPTS / 2)),
+            false => spent.saturating_add(1),
+        };
         let next = match exhausted(attempts, MAX_UPLOAD_ATTEMPTS) {
             true => UploadState::Failed {
                 reason,
@@ -712,9 +714,10 @@ mod tests {
     use ulid::Ulid;
 
     use super::{
-        Effect, EntryState, ForwardOutcome, ForwardUploadOperation, IoCall, IoResult, Next,
-        Operation, SettleUploadOperation, StoreUploadOperation, SyncPullAck, SyncRefusal,
-        SyncUpload, SyncedBytes, UploadState, base_entry, drain_sync_outbox, folder_scope,
+        ChildOutcome, Effect, EntryState, ForwardOutcome, ForwardUploadOperation, IoCall, IoError,
+        IoResult, Next, Operation, SettleUploadOperation, StoreUploadOperation, SyncPullAck,
+        SyncRefusal, SyncUpload, SyncedBytes, UploadState, base_entry, drain_sync_outbox,
+        folder_scope,
     };
     use crate::device::publish_queue::DrainOutcome;
     use crate::device::sync::remove::RemoveEntryOperation;
@@ -973,13 +976,21 @@ mod tests {
             }
             let state = stored(&context, &entry).await.state;
             assert_eq!(matches!(state, UploadState::Failed { .. }), parks);
+            // One refusal right after the realm is back does not park it either.
+            if !parks {
+                *peer.0.lock().unwrap() = answer(SyncPullStatus::Refused(SyncRefusal::Unavailable));
+                let drain = drain_sync_outbox(context.node_and_realm());
+                drive(Later(drain, 11 * DAY_MS), &context).await.unwrap();
+                let state = stored(&context, &entry).await.state;
+                assert!(matches!(state, UploadState::Pending { .. }));
+            }
 
             *peer.0.lock().unwrap() = answer(SyncPullStatus::Done(SyncPullAck {
                 version_id: Ulid::generate(),
                 already_applied: false,
             }));
             let drain = drain_sync_outbox(context.node_and_realm());
-            drive(Later(drain, 11 * DAY_MS), &context).await.unwrap();
+            drive(Later(drain, 12 * DAY_MS), &context).await.unwrap();
             let key = base_key(entry.folder_id, &entry.relative);
             let row = read_value(&context, SYNC_UPLOAD_KEYSPACE, key, None).await;
             assert_eq!(row.is_some(), parks, "a published upload leaves the queue");
@@ -1116,18 +1127,24 @@ mod tests {
         );
     }
 
-    // The owner removes a file whose edit is on its way. The late answer must not bring the entry
-    // back, or the next pass would take the missing file for a deletion and pass it on.
-    #[tokio::test]
-    async fn removal_ends_upload() {
-        let (_tempdir, context) = context().await;
-        let context = Arc::new(context);
-        let folder = SyncedFolder {
-            propagate_deletes: true,
-            ..folder(Ulid::generate())
+    /// Runs the storage calls of a child operation on the store.
+    async fn run_child(context: &Arc<DriverContext>, call: IoCall) {
+        let IoCall::Child(mut child) = call else {
+            panic!("the removal commits its rows");
         };
-        let edit = upload(folder.folder_id);
-        store(&context, &edit).await;
+        let mut effects = child.start();
+        while let Some(Effect::Storage(effect)) = effects.pop() {
+            effects = child.step(context.storage_handle.send_storage_effect(effect).await);
+        }
+    }
+
+    /// Starts to remove the file of `edit` and runs it up to the move of the file, where the
+    /// answer, or a stop, comes next.
+    async fn removal_moves(
+        context: &Arc<DriverContext>,
+        folder: &SyncedFolder,
+        edit: &SyncUpload,
+    ) -> RemoveEntryOperation {
         let guard = WriteGuard::MatchesBase {
             fingerprint: edit.fingerprint.clone(),
             blake3: [5; 32],
@@ -1147,18 +1164,83 @@ mod tests {
         };
         let relative = edit.relative.clone();
         let mut remove = RemoveEntryOperation::new(folder.clone(), relative, guard, record);
-        remove.first().unwrap();
+        let mut turn = remove.first();
+        loop {
+            let result = match turn {
+                Ok(Next::Call(IoCall::Effect(_))) => return remove,
+                Ok(Next::Call(IoCall::Read(keys))) => {
+                    let mut values = Vec::new();
+                    for (space, key) in keys {
+                        values.push(read_value(context, space, key, None).await);
+                    }
+                    IoResult::Values(values)
+                }
+                Ok(Next::Call(child)) => {
+                    run_child(context, child).await;
+                    IoResult::Child(ChildOutcome::new(Ok::<(), IoError>(())))
+                }
+                other => panic!("the removal moves the file: {other:?}"),
+            };
+            turn = remove.next(result);
+        }
+    }
+
+    fn deleting_folder() -> SyncedFolder {
+        SyncedFolder {
+            propagate_deletes: true,
+            ..folder(Ulid::generate())
+        }
+    }
+
+    // The computer stops right after the file went to the local trash. The next pass must not take
+    // the missing file for one that its owner deleted everywhere, and delete it in the realm.
+    #[tokio::test]
+    async fn stopped_removal_keeps() {
+        let (_tempdir, context) = context().await;
+        let context = Arc::new(context);
+        let folder = deleting_folder();
+        let edit = upload(folder.folder_id);
+        store(&context, &edit).await;
+        let ack = SyncPullAck {
+            version_id: Ulid::generate(),
+            already_applied: false,
+        };
+        settle_upload(&context, &edit, &ack).await;
+        removal_moves(&context, &folder, &edit).await;
+
+        let key = base_key(edit.folder_id, &edit.relative);
+        let row = read_value(&context, SYNC_BASE_KEYSPACE, key, None).await;
+        let base = row.map(|row| SyncBase::from_bytes(&row).unwrap());
+        let head = RemoteHead {
+            relative: edit.relative,
+            version_id: ack.version_id,
+            size: 1,
+            blake3: edit.blake3,
+            modified_at_ms: None,
+            deleted: false,
+        };
+        let action = decide(folder.policy(), None, base.as_ref(), Some(&head));
+        assert_ne!(action, SyncAction::Upload { deleted: true });
+    }
+
+    // The owner removes a file whose edit is on its way. The late answer must not bring the entry
+    // back, or the next pass would take the missing file for a deletion and pass it on.
+    #[tokio::test]
+    async fn removal_ends_upload() {
+        let (_tempdir, context) = context().await;
+        let context = Arc::new(context);
+        let folder = deleting_folder();
+        let edit = upload(folder.folder_id);
+        store(&context, &edit).await;
+        let mut remove = removal_moves(&context, &folder, &edit).await;
         let moved = Event::LocalFile(LocalFileEvent::Moved {
             to: ".aruna/trash/notes.txt".to_string(),
         });
         let commit = remove.next(IoResult::Event(Box::new(moved)));
-        let Ok(Next::Call(IoCall::Child(mut commit))) = commit else {
+        let Ok(Next::Call(commit)) = commit else {
             panic!("the removal commits its rows");
         };
-        let mut effects = commit.start();
-        while let Some(Effect::Storage(effect)) = effects.pop() {
-            effects = commit.step(context.storage_handle.send_storage_effect(effect).await);
-        }
+        run_child(&context, commit).await;
 
         let ack = SyncPullAck {
             version_id: Ulid::generate(),
