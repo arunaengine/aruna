@@ -323,6 +323,10 @@ fn map_task_outputs(
 /// Nextflow keeps eval and env outputs in `.command.env` and metrics in `.command.trace`, which
 /// its TES plugin never declares; a Nextflow task gets them as one optional glob.
 fn nextflow_output(task: &TesTask) -> Option<TesOutput> {
+    const PATH: &str = "/work/.command.{en[v],trac[e]}";
+    if task.outputs.iter().any(|output| output.path == PATH) {
+        return None;
+    }
     let exitcode = task
         .outputs
         .iter()
@@ -338,7 +342,7 @@ fn nextflow_output(task: &TesTask) -> Option<TesOutput> {
     // The one-letter classes make it a pattern, so a file the task never wrote is no error.
     Some(TesOutput {
         url: Some(directory.to_string()),
-        path: "/work/.command.{en[v],trac[e]}".to_string(),
+        path: PATH.to_string(),
         path_prefix: Some("/work".to_string()),
         ..Default::default()
     })

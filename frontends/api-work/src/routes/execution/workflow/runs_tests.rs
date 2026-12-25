@@ -10,7 +10,7 @@ use aruna_core::structs::execution::workflow_run::RunState;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
-use aruna_ops_work::workflows::runs::events::task_json;
+use aruna_ops_work::workflows::runs::events::{run_json, state_json, step_json, task_json};
 use axum::Extension;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use ulid::Ulid;
 
-use super::run_wire::WorkflowTaskBody;
+use super::run_wire::{StepSummaryBody, WorkflowRunBody, WorkflowTaskBody};
 use super::tests::{Node, Scripted, node, upload};
 use crate::auth::ValidatedBearer;
 use crate::tests::routes::{seed_group_docs, write_doc};
@@ -739,6 +739,94 @@ fn event_matches_route() {
     assert_eq!(route["command"], json!(["echo", "Hola"]));
     assert_eq!(route["image"], "debian:stable-slim@sha256:0123456789abcdef");
     assert_eq!(route["image_digest"], "sha256:0123456789abcdef");
+}
+
+#[test]
+fn frames_match_routes() {
+    use crate::tests::execution::{node_id, realm};
+    use aruna_core::structs::execution::workflow_run::{
+        AutomationOrigin, CacheScope, StepRecord, WorkflowRunRecord,
+    };
+    use aruna_core::user::id::UserId;
+    use std::collections::BTreeMap;
+
+    let run_id = Ulid::from_bytes([21; 16]);
+    let record = WorkflowRunRecord {
+        run_id,
+        realm_id: realm(),
+        group_id: Ulid::from_bytes([22; 16]),
+        workflow_id: Ulid::from_bytes([23; 16]),
+        workflow_name: "echo".to_string(),
+        version: 1,
+        lineage: run_id,
+        state: RunState::Running,
+        node_id: node_id(),
+        created_by: UserId::new(Ulid::from_bytes([24; 16]), realm()),
+        created_at_ms: 1_000,
+        finished_at_ms: None,
+        error: None,
+        values_json: "{}".to_string(),
+        inputs_json: None,
+        output: None,
+        outputs: Vec::new(),
+        provenance_crate: false,
+        provenance_document_id: None,
+        provenance_status: None,
+        last_event_seq: 1,
+        local_only: false,
+        origin: None,
+        parent_job_id: None,
+        claim_token_digest: None,
+        attempts: 1,
+        steps: Vec::new(),
+        resumes_run_id: None,
+        repeats_run_id: None,
+        cache_scope: CacheScope::Group,
+        placement_site: None,
+        protected: true,
+        started_at_ms: Some(1_500),
+        secrets: BTreeMap::new(),
+        path_restrictions: None,
+        captured_remote: Vec::new(),
+        directory_pins: Vec::new(),
+        directory_roots: Vec::new(),
+        used_tools: Vec::new(),
+        limits: None,
+        automation: Some(AutomationOrigin {
+            automation_id: Ulid::from_bytes([25; 16]),
+            firing_id: Ulid::from_bytes([26; 16]),
+            stage: "run".to_string(),
+            applet_id: None,
+            visitor: None,
+            outside_input: false,
+            depth: 0,
+        }),
+        applet: None,
+        session: None,
+    };
+    let body = serde_json::to_value(WorkflowRunBody::from(&record)).unwrap();
+    assert_eq!(run_json(&record), body);
+    assert_eq!(state_json(&record)["started_at"], body["started_at"]);
+
+    let mut step = StepRecord {
+        step: "echo".to_string(),
+        running: 1,
+        succeeded: 1,
+        started_at_ms: Some(1_600),
+        finished_at_ms: Some(2_000),
+        ..StepRecord::default()
+    };
+    for finished in [false, true] {
+        if finished {
+            step.running = 0;
+            step.succeeded = 2;
+        }
+        let mut event = step_json(run_id, &step);
+        event.as_object_mut().unwrap().remove("run_id");
+        let mut route = serde_json::to_value(StepSummaryBody::new(&step, None)).unwrap();
+        route.as_object_mut().unwrap().remove("tasks");
+        assert_eq!(event, route);
+    }
 }
 
 /// The keys of a JSON object, in order.

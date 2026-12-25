@@ -320,6 +320,25 @@ async fn files_round_trip(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
     assert_eq!(status, StatusCode::OK, "{released}");
     let (_, _, _, body) = download(seed, token, &format!("{export}?release=v1")).await?;
     assert_eq!(String::from_utf8(body)?.lines().count(), 4);
+    let missing_inspect = format!("/api/v1{base}/imports/plates/inspect?snapshot_id=1");
+    let (status, _) = call(seed, token, (Method::GET, &missing_inspect), None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _, _) = download(seed, token, &format!("{export}?snapshot_id=1")).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let job = json!({
+        "bucket": LAKE,
+        "sql": "SELECT * FROM p",
+        "tables": { "p": { "table": "imports.plates", "snapshot_id": 1 } },
+        "output_bucket": "plain"
+    });
+    let (status, _) = call(
+        seed,
+        token,
+        (Method::POST, "/api/v1/data/sql/jobs"),
+        Some(job),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _, _, _) = download(seed, token, "/data/buckets/plain/tables/a/b/export").await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
