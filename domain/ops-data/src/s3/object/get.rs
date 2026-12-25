@@ -292,18 +292,22 @@ pub enum GetObjectError {
     PendingContent(ArchiveKey),
     /// The version is a link: the caller reads its target under its own rights there.
     #[error("The version links to another object.")]
-    Link(
-        Box<(
-            VersionSourceBinding,
-            SourceMetadata,
-            HashMap<String, String>,
-        )>,
-    ),
+    Link(Box<LinkedVersion>),
     /// The read forbade encrypted buckets or sealed copies (unprotected workflow runs).
     #[error("Encrypted inputs require a protected workflow run.")]
     EncryptedDisallowed,
     #[error(transparent)]
     Abe(#[from] aruna_core::structs::storage::abe::AbeError),
+}
+
+/// A link as its version records it.
+#[derive(Debug, PartialEq)]
+pub struct LinkedVersion {
+    pub version_id: Ulid,
+    pub source: VersionSourceBinding,
+    pub recorded: SourceMetadata,
+    pub last_refresh: SystemTime,
+    pub metadata: HashMap<String, String>,
 }
 
 impl From<IoError> for GetObjectError {
@@ -706,8 +710,14 @@ impl GetObjectOperation {
                 ..
             } => {
                 if source.descriptor.kind == SourceConnectorKind::ArunaLink {
-                    let linked = Box::new((source, cached_metadata, version.metadata));
-                    return Err(GetObjectError::Link(linked));
+                    let linked = LinkedVersion {
+                        version_id,
+                        source,
+                        recorded: cached_metadata,
+                        last_refresh,
+                        metadata: version.metadata,
+                    };
+                    return Err(GetObjectError::Link(Box::new(linked)));
                 }
                 // Access-driven successor-on-drift (#256); verified cache,
                 // origin relay and sync polling stay deferred (#375/#380/#314).
