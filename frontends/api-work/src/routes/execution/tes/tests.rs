@@ -2733,3 +2733,33 @@ fn rejects_strict_parameters() {
     let relaxed: TesTask = serde_json::from_value(value).unwrap();
     assert!(map_execution_spec(&relaxed, None, ExecutionTarget::Realm).is_ok());
 }
+
+#[test]
+fn resubmits_nextflow_task() {
+    let group = Ulid::from_bytes([5u8; 16]);
+    let mut task = sample_task(group);
+    task.outputs[0].path = "/work/.exitcode".to_string();
+    task.outputs[0].url = Some("s3://dest/work/ab/cd/.exitcode".to_string());
+    let (spec, _) = map_execution_spec(&task, None, ExecutionTarget::Realm).unwrap();
+    let record = execution_record(JobId::from_bytes([7u8; 16]), user(2), spec);
+    let mut projected = project_task(
+        &record,
+        &TaskDetails::default(),
+        TesView::Full,
+        ("http://x", realm()),
+    );
+    projected.id = None;
+    projected.state = None;
+    projected.logs.clear();
+    projected.creation_time = None;
+    for key in DERIVED_TAG_KEYS {
+        projected.tags.remove(key);
+    }
+    let (again, _) = map_execution_spec(&projected, None, ExecutionTarget::Realm).unwrap();
+    let added = again
+        .file_outputs
+        .iter()
+        .filter(|output| output.container_path == "/work/.command.{en[v],trac[e]}")
+        .count();
+    assert_eq!(added, 1);
+}

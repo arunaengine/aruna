@@ -503,14 +503,18 @@ fn unnamed_changes(record: &MetadataRegistryRecord) -> [UpdateDocumentMutation; 
     [UpdateDocumentMutation::Checkpoint, edit]
 }
 
-// The change that opens a document is logged, but its graph is not built yet. A change that names
+// The change that may open a document is logged, but its graph is not built yet. A change that names
 // no visibility waits for it, as its own graph would show everybody the content from before. Only
-// one that names it as its base was planned on its graph.
+// the checkpoint of its own build was planned on its graph. Once it is built, the row decides.
 #[test]
 fn logged_opening_waits() {
     let stored = record(&actor());
     let opening = replacement(&stored, true);
-    let answer = |mutation, base| {
+    let mut built = MaterializationStatusRecord::pending(&opening, 1);
+    let waiting = encoded(&built);
+    built.state = MaterializationState::Materialized;
+    let built = encoded(&built);
+    let answer = |mutation, base, status: &Option<Value>| {
         let mut update = commit(&stored, mutation);
         update.config.public = None;
         update.config.expected_revision = base;
@@ -518,17 +522,24 @@ fn logged_opening_waits() {
         update.first().unwrap();
         let read = update.next(IoResult::Values(vec![encoded(&stored)]));
         assert!(matches!(read, Ok(Next::Call(_))));
-        update.next(logged(&opening)).err()
+        let mut read = update.next(logged(&opening));
+        let asked = materialization_status_key(stored.document_id);
+        if read == Ok(Next::Call(read_row(MATERIALIZATION_STATUS_KEYSPACE, asked))) {
+            read = update.next(IoResult::Values(vec![status.clone()]));
+        }
+        read?;
+        Ok(update.update_event()?.record.public)
     };
     let expected = opening.event_id;
-    let pending = || Some(UpdateDocumentError::GraphPending { expected });
-    for (base, refused) in [
-        (None, [pending(), pending()]),
-        (Some(stored.last_event_id), [pending(), pending()]),
-        (Some(expected), [None, None]),
+    let pending = || Err(UpdateDocumentError::GraphPending { expected });
+    for (base, status, expected) in [
+        (None, &None, [pending(), pending()]),
+        (Some(stored.last_event_id), &waiting, [pending(), pending()]),
+        (Some(expected), &waiting, [Ok(true), pending()]),
+        (None, &built, [Ok(false), Ok(false)]),
     ] {
-        let answers = unnamed_changes(&stored).map(|mutation| answer(mutation, base));
-        assert_eq!(answers, refused, "{base:?}");
+        let answers = unnamed_changes(&stored).map(|mutation| answer(mutation, base, status));
+        assert_eq!(answers, expected, "{base:?}");
     }
 }
 
@@ -1150,7 +1161,7 @@ fn holders_keep_changes() {
     assert_ne!(one, other, "the logs keep one of the changes");
 }
 
-/// The event of a change of `record` that the holder of `seed` starts and stores at these times.
+/// The event of a save of `record` that the holder of `seed` starts and stores at these times.
 fn holder_change(
     record: &MetadataRegistryRecord,
     seed: u8,
@@ -1158,7 +1169,8 @@ fn holder_change(
 ) -> MetadataEventRecord {
     let node_id = iroh::SecretKey::from_bytes(&[seed; 32]).public();
     let writer = Actor { node_id, ..actor() };
-    let mut operation = UpdateDocumentOperation::new(config(writer, record, upsert()));
+    let mut operation =
+        UpdateDocumentOperation::new(config(writer, record, replace(record, "Opened")));
     operation.stamp(fixed_ms() + started_ms);
     operation.seed(run_entropy(seed.into(), 1));
     operation.first().unwrap();
@@ -1173,7 +1185,7 @@ fn holder_change(
     let mut commit = operation.commit_operation().unwrap();
     commit.stamp(fixed_ms() + stored_ms);
     let rows = written(commit_rows(&mut commit, record, None));
-    update_event(&rows, is_data_upsert)
+    update_event(&rows, is_replace)
 }
 
 // Two holders open a closed document at once, and the change that started first is stored last.
@@ -1224,6 +1236,341 @@ async fn both_openings_finish() {
     }
 }
 
+/// A holder's save of the whole document that adds one word, made after `counter - 1` changes of the
+/// same holder.
+fn worded_save(
+    record: &MetadataRegistryRecord,
+    (seed, counter, at_ms): (u8, u64, u64),
+    (subject, word): (&str, &str),
+    public: bool,
+) -> MetadataEventRecord {
+    use aruna_core::metadata::{MetadataDot, MetadataQuadOp};
+
+    let mut change = holder_change(record, seed, [at_ms, at_ms]);
+    change.record.public = public;
+    let MetadataEventPayload::ApplyBatch { batch, .. } = &mut change.payload else {
+        panic!("a holder's change is a batch");
+    };
+    let actor = [seed; 32];
+    batch.counter = counter;
+    if counter > 1 {
+        let earlier = craqle::ActorId::from_bytes(actor);
+        batch.base_clock.advance(earlier, counter - 1);
+    }
+    let object = match word.starts_with("https://") {
+        true => format!("<{word}>"),
+        false => format!("\"{word}\""),
+    };
+    batch.ops.push(MetadataQuadOp::Add {
+        subject: format!("<{subject}>"),
+        predicate: "<http://schema.org/keywords>".to_string(),
+        object,
+        dot: MetadataDot { actor, counter },
+    });
+    change
+}
+
+/// A holder's public change of a single entry that adds one word, see [`worded_save`].
+fn worded_change(
+    record: &MetadataRegistryRecord,
+    stamp: (u8, u64, u64),
+    words: (&str, &str),
+) -> MetadataEventRecord {
+    let mut change = worded_save(record, stamp, words, true);
+    if let MetadataEventPayload::ApplyBatch { authored, .. } = &mut change.payload {
+        *authored = batch_source(&upsert()).expect("a batch source");
+    }
+    change
+}
+
+/// Builds the changes on a new node, step by step, and answers whether a build still waits, the
+/// entry, the status and the graph with the references a search finds. A change `set_aside` comes
+/// back from its earlier failure.
+async fn built_node(
+    create: &MetadataEventRecord,
+    steps: &[&[&MetadataEventRecord]],
+    set_aside: Option<&MetadataEventRecord>,
+) -> (
+    bool,
+    MetadataRegistryRecord,
+    aruna_core::metadata::MaterializationStatusRecord,
+    (
+        Box<craqle::GraphReplicaSnapshot>,
+        Vec<aruna_core::metadata::IriIndexRecord>,
+    ),
+) {
+    use crate::metadata::materialization_queue::RequeueParkedOperation;
+    use aruna_core::keyspaces::IRI_INDEX_KEYSPACE;
+    use aruna_core::metadata::{
+        DeadLetterRecord, MaterializationState, MaterializationStatusRecord,
+        MetadataMaterializationRecord,
+    };
+    use aruna_core::storage_entries as entries;
+    use aruna_rdf_graph::{GraphHandle, GraphOptions};
+    use aruna_runner::driver::drive;
+    use aruna_runner::testing::{
+        read_value, scan_prefix, send_metadata_effect, test_context, write_entries,
+    };
+    use aruna_storage::storage::memory::MemoryStorage;
+    use aruna_test_harness::metadata::{materialization_jobs_exist, process_materialization_batch};
+    use aruna_test_harness::projection::project_create_events;
+
+    let document_id = create.record.document_id;
+    let directory = tempfile::tempdir().unwrap();
+    let storage = MemoryStorage::open();
+    storage.install_metadata_indexes(directory.path());
+    let options = GraphOptions::default();
+    let graph = GraphHandle::open(directory.path(), actor().node_id, None, None, options);
+    let mut context = test_context(storage.clone());
+    context.graph_handle = Some(graph.unwrap());
+    for events in [&[create][..]].iter().chain(steps) {
+        for event in *events {
+            write_entries(&storage, entries::logged_event_entries(event).unwrap()).await;
+            let projected = project_create_events(&context, vec![(*event).clone()], None).await;
+            projected.unwrap();
+        }
+        let failed = set_aside.filter(|failed| events.iter().any(|event| event == failed));
+        if let Some(failed) = failed {
+            let queued = StorageEffect::Delete {
+                key_space: DOCUMENT_JOB_KEYSPACE,
+                key: entries::document_job_key(document_id, failed.event_id),
+                txn_id: None,
+            };
+            storage.send_storage_effect(queued).await;
+            let status = MaterializationStatusRecord {
+                state: MaterializationState::Failed,
+                ..MaterializationStatusRecord::pending(failed, 1)
+            };
+            let letter = DeadLetterRecord {
+                job: MetadataMaterializationRecord::new(failed, 1),
+                last_error: "input rejected".to_string(),
+                parked_at_ms: 1,
+                parks: 3,
+                requeue_at_ms: 1,
+            };
+            let rows = vec![
+                entries::dead_letter_entry(&letter).unwrap(),
+                entries::materialization_status_entry(&status).unwrap(),
+            ];
+            write_entries(&storage, rows).await;
+            for _ in 0..3 {
+                process_materialization_batch(&context).await.unwrap();
+            }
+            let requeued = drive(RequeueParkedOperation::new(), &context).await;
+            assert_eq!(requeued.unwrap(), 1);
+        }
+        for _ in 0..3 {
+            process_materialization_batch(&context).await.unwrap();
+        }
+    }
+    let waiting = materialization_jobs_exist(&context).await.unwrap();
+    let key = entries::metadata_document_key(document_id).to_vec();
+    let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+    let key = entries::materialization_status_key(document_id).to_vec();
+    let status = read_value(&storage, MATERIALIZATION_STATUS_KEYSPACE, key).await;
+    let graph_iri = create.record.graph_iri.clone();
+    let snapshot = MetadataEffect::GraphSnapshot { graph_iri };
+    let snapshot = send_metadata_effect(&context, snapshot).await;
+    let Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) = snapshot else {
+        panic!("the graph is there: {snapshot:?}");
+    };
+    let references = scan_prefix(&storage, IRI_INDEX_KEYSPACE, &[]).await;
+    let references = references.iter().map(|(_, row)| postcard::from_bytes(row));
+    (
+        waiting,
+        postcard::from_bytes(&row.unwrap()).unwrap(),
+        postcard::from_bytes(&status.unwrap()).unwrap(),
+        (snapshot, references.collect::<Result<_, _>>().unwrap()),
+    )
+}
+
+/// A dataset with this visibility that three nodes hold.
+fn shared_record(public: bool) -> MetadataRegistryRecord {
+    let mut shared = record(&actor());
+    shared.public = public;
+    let holders = [7u8, 8].map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public());
+    shared.holder_node_ids.extend(holders);
+    sort_node_ids(&mut shared.holder_node_ids);
+    shared
+}
+
+// Two nodes with a clock behind change the document in the same millisecond. A closing that arrives
+// between the two moves the time of the first entry, but the second one is still the newest.
+#[tokio::test]
+async fn corrected_entry_advances() {
+    let shared = shared_record(true);
+    let root = shared.graph_iri.as_str();
+    let first = worded_change(&shared, (7, 1, 3), (root, "first"));
+    let closing = worded_save(&shared, (8, 1, 2), (root, "closed"), false);
+    let mut second = worded_change(&shared, (8, 2, 3), (root, "second"));
+    second.record.public = false;
+    let steps: [&[_]; 3] = [&[&first], &[&closing], &[&second]];
+    let (_, row, built, _) = built_node(&create_event(&shared), &steps, None).await;
+    assert_eq!(row.last_event_id, built.event_id);
+    assert!(!row.public);
+}
+
+// A change that no node can build keeps its place in the order without its content. All nodes then
+// hold the same document: one that builds the changes in order, one that gets this change late, and
+// one that set it aside before it could leave out content.
+#[tokio::test]
+async fn unbuildable_change_passes() {
+    use aruna_core::metadata::MaterializationState;
+
+    let shared = shared_record(true);
+    let root = shared.graph_iri.as_str();
+    let create = create_event(&shared);
+    let broken = worded_change(&shared, (7, 1, 2), ("./my file.txt", "never"));
+    let other = worded_change(&shared, (8, 1, 3), (root, "other"));
+    let later = worded_change(&shared, (7, 2, 4), (root, "later"));
+    let mut graphs = Vec::new();
+    for (steps, set_aside) in [
+        ([&[&broken, &other, &later][..], &[]], None),
+        ([&[&other], &[&broken, &later]], None),
+        ([&[&broken], &[&other, &later]], Some(&broken)),
+    ] {
+        let (waiting, _, status, graph) = built_node(&create, &steps, set_aside).await;
+        assert!(!waiting);
+        assert_eq!(status.event_id, later.event_id);
+        assert_eq!(status.state, MaterializationState::Materialized);
+        graphs.push(graph);
+    }
+    let holds = |word: &str| {
+        let word = format!("\"{word}\"");
+        graphs[0].0.quads.iter().any(|quad| quad.object.0 == word)
+    };
+    assert!(holds("other") && holds("later") && !holds("never"));
+    assert!(graphs.iter().all(|graph| *graph == graphs[0]));
+}
+
+// Two holders change a document at once. The change of one is set aside on a node after its build
+// failed too often, and the other one is built there. The first comes in with its next try, and a
+// search by reference finds what it names.
+#[tokio::test]
+async fn passed_change_returns() {
+    use aruna_core::metadata::MaterializationState;
+
+    let shared = shared_record(true);
+    let root = shared.graph_iri.as_str();
+    let create = create_event(&shared);
+    let named = "https://example.org/one";
+    let first = worded_change(&shared, (7, 1, 2), (root, named));
+    let second = worded_change(&shared, (8, 1, 3), (root, "two"));
+    let mut graphs = Vec::new();
+    for set_aside in [None, Some(&first)] {
+        let steps: [&[_]; 1] = [&[&first, &second]];
+        let (waiting, _, status, graph) = built_node(&create, &steps, set_aside).await;
+        assert!(!waiting);
+        assert_eq!(status.event_id, second.event_id);
+        assert_eq!(status.state, MaterializationState::Materialized);
+        assert!(graph.1.iter().any(|row| row.object_iri == named));
+        graphs.push(graph);
+    }
+    assert_eq!(graphs[0], graphs[1]);
+}
+
+// The document was closed after such a change. That neither stops the builds nor lets the nodes
+// differ, whichever of the two a node gets first.
+#[tokio::test]
+async fn closed_since_heals() {
+    use aruna_core::metadata::MaterializationState;
+
+    let shared = shared_record(true);
+    let create = create_event(&shared);
+    let broken = worded_change(&shared, (7, 1, 2), ("./my file.txt", "never"));
+    let closing = worded_save(&shared, (8, 1, 3), (&shared.graph_iri, "closing"), false);
+    let mut graphs = Vec::new();
+    for steps in [
+        [&[&broken, &closing][..], &[]],
+        [&[&broken], &[&closing]],
+        [&[&closing], &[&broken]],
+    ] {
+        let (waiting, row, status, graph) = built_node(&create, &steps, None).await;
+        assert!(!waiting && !row.public);
+        assert_eq!(row.last_event_id, closing.event_id);
+        assert_eq!(status.event_id, closing.event_id);
+        assert_eq!(status.state, MaterializationState::Materialized);
+        graphs.push(graph);
+    }
+    assert!(graphs.iter().all(|graph| *graph == graphs[0]));
+}
+
+// A holder that does not know yet that the document was closed changes an entry, and no node can
+// build that. In either order the private content stays private, also behind this newer change.
+#[tokio::test]
+async fn entry_stays_private() {
+    use aruna_core::metadata::MaterializationState;
+
+    let shared = shared_record(true);
+    let create = create_event(&shared);
+    let closing = worded_save(&shared, (8, 1, 2), (&shared.graph_iri, "private"), false);
+    let broken = worded_change(&shared, (7, 1, 3), ("./my file.txt", "never"));
+    let mut graphs = Vec::new();
+    for steps in [[&[&closing][..], &[&broken]], [&[&broken], &[&closing]]] {
+        let (waiting, row, status, graph) = built_node(&create, &steps, None).await;
+        assert!(!waiting && !row.public);
+        assert_eq!(row.last_event_id, broken.event_id);
+        assert_eq!(status.event_id, broken.event_id);
+        assert_eq!(status.state, MaterializationState::Materialized);
+        let mut quads = graph.0.quads.iter();
+        assert!(quads.any(|quad| quad.object.0 == "\"private\""));
+        graphs.push(graph);
+    }
+    assert_eq!(graphs[0], graphs[1]);
+}
+
+// A save that closes the document is set aside on a node, and a later change is built there. Once
+// the save comes back it counts as on every other node: only who knew it can open the document.
+#[tokio::test]
+async fn returned_closing_counts() {
+    let shared = shared_record(false);
+    let root = shared.graph_iri.as_str();
+    let create = create_event(&shared);
+    let closing = worded_save(&shared, (7, 1, 2), (root, "closing"), false);
+    let mut later = worded_change(&shared, (8, 1, 3), (root, "later"));
+    later.record.public = false;
+    for knew in [true, false] {
+        let mut opening = worded_save(&shared, (8, 2, 4), (root, "opening"), true);
+        if let MetadataEventPayload::ApplyBatch { batch, .. } = &mut opening.payload
+            && knew
+        {
+            let closer = craqle::ActorId::from_bytes([7; 32]);
+            batch.base_clock.advance(closer, 1);
+        }
+        let mut graphs = Vec::new();
+        for set_aside in [None, Some(&closing)] {
+            let steps: [&[_]; 2] = [&[&closing, &later], &[&opening]];
+            let (waiting, row, status, graph) = built_node(&create, &steps, set_aside).await;
+            assert!(!waiting);
+            assert_eq!(row.public, knew);
+            assert_eq!(status.event_id, opening.event_id);
+            graphs.push(graph);
+        }
+        assert_eq!(graphs[0], graphs[1]);
+    }
+}
+
+// The save of a whole document that opens it may also take words back. Without its content they
+// would be public, so nothing opens the document, also no change behind that save.
+#[tokio::test]
+async fn rejected_opening_stays() {
+    use aruna_core::metadata::MaterializationState;
+
+    let shared = shared_record(false);
+    let create = create_event(&shared);
+    let opening = worded_save(&shared, (7, 1, 2), ("./my file.txt", "never"), true);
+    let behind = worded_change(&shared, (7, 2, 3), (&shared.graph_iri, "behind"));
+    for steps in [
+        [&[&opening, &behind][..], &[]],
+        [&[&opening], &[&behind]],
+        [&[&behind], &[&opening]],
+    ] {
+        let (_, row, status, _) = built_node(&create, &steps, None).await;
+        assert!(!row.public, "the document stays closed");
+        assert_ne!(status.state, MaterializationState::Materialized);
+    }
+}
+
 // An id cannot follow the last millisecond that ids can name.
 #[test]
 fn refuses_last_time() {
@@ -1248,6 +1595,29 @@ fn device_revision_advances() {
         let mut operation = UpdateDocumentOperation::new(config(actor(), &record, mutation));
         to_plan(&mut operation, &record).unwrap();
         assert!(operation.event_id > record.last_event_id);
+    }
+}
+
+// A checkpoint carries the graph only if everybody may read the document already. One that is made
+// while the change that opens the document is built names it as public, but the graph stays here.
+#[test]
+fn closed_checkpoint_empty() {
+    for open in [true, false] {
+        let mut record = record(&actor());
+        record.public = open;
+        let mut commit = commit(&record, UpdateDocumentMutation::Checkpoint);
+        commit.snapshot = Some(Some(Box::new(craqle::GraphReplicaSnapshot {
+            graph: craqle::GraphId::new(&record.graph_iri),
+            clock: craqle::VectorClock::default(),
+            quads: Vec::new(),
+        })));
+        to_sidecars(&mut commit, &record).unwrap();
+        let event = commit.update_event().unwrap();
+        assert!(event.record.public);
+        let MetadataEventPayload::Checkpoint { snapshot } = &event.payload else {
+            panic!("expected a checkpoint, got {:?}", event.payload);
+        };
+        assert_eq!(snapshot.is_some(), open);
     }
 }
 
@@ -1287,6 +1657,19 @@ fn time_follows_event() {
         let event = update_event(&rows, is_data_upsert);
         assert_eq!(event.record.updated_at_ms, expected_ms);
     }
+}
+
+// A holder that refuses an opening sends the closed entry one millisecond newer. The next save is newer
+// still, also from a node with a clock behind that has not heard of the closed entry.
+#[test]
+fn next_save_newest() {
+    let mut record = record(&actor());
+    record.updated_at_ms = fixed_ms() + 1_000;
+    record.last_event_id = Ulid::from_parts(record.updated_at_ms, u128::MAX >> 48);
+    record.establishing_event_id = record.last_event_id;
+    let saved = holder_change(&record, 9, [1, 2]);
+    let refused = (record.last_event_id, record.updated_at_ms + 1);
+    assert!(saved.record.freshness() > refused, "{:?}", saved.record);
 }
 
 // A received change is in the log while its registry row is still missing, and the clock here is

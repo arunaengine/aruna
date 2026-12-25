@@ -123,6 +123,21 @@ pub fn held_record(
     }
 }
 
+/// The registry row that `event` leaves until its graph is there. Only a closing takes readers away,
+/// and nothing lets new ones in yet.
+pub fn event_record(
+    stored: Option<&MetadataRegistryRecord>,
+    event: &MetadataEventRecord,
+) -> MetadataRegistryRecord {
+    let public = stored.map_or(event.record.public, |stored| {
+        stored.public && !event.closes()
+    });
+    MetadataRegistryRecord {
+        public,
+        ..event.record.clone()
+    }
+}
+
 pub fn create_outbox_entries(
     record: &MetadataRegistryRecord,
     audit: &MetadataAuditRecord,
@@ -189,7 +204,7 @@ pub fn create_materialization_entries(
     Ok(writes)
 }
 
-/// The rows of a logged event; `record` is the registry row it leaves, see [`held_record`].
+/// The rows of a logged event; `record` is the registry row it leaves, see [`event_record`].
 pub fn event_projection_entries(
     event: &MetadataEventRecord,
     record: &MetadataRegistryRecord,

@@ -12,40 +12,42 @@ use super::job_apply::{
     graph_materialization_effect, materialization_failure_status, materialization_success_status,
 };
 use super::parked_requeue::{RequeueJobOperation, RequeueParkedOperation};
-use super::tests::create_event;
+use super::tests::{create_event, save};
 use super::{
     CommitFinishOperation, CompletedMaterializationJob, FinishedMaterializationJob, GroupJobs,
     GroupJobsOperation, JobGroupOperation, MATERIALIZATION_FINISH_CHUNK, MATERIALIZATION_PAGE_SIZE,
     MaterializationBatchOperation, MaterializationGroupOutcome, MaterializationTurn,
-    MetadataDrainResult, MetadataMaterializationError, NextTimerOperation,
-    ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, event_read, graph_call, sidecar_read,
-    status_read,
+    MetadataDrainResult, MetadataMaterializationError, NextTimerOperation, OPENING_PAGE_SIZE,
+    PASSED_PARKS, ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, event_read, graph_call,
+    sidecar_read, status_read,
 };
 use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::graph_deleted::GraphDeletedError;
 use crate::metadata::raw_events::RawRevisionState;
+use crate::metadata::repository::schedule_projection;
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::git::{CaptureMark, GitNode, schedule_capture_drain};
 use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
-    DOCUMENT_JOB_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    RAW_REVISION_KEYSPACE,
+    DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE, PENDING_PROJECTION_KEYSPACE, RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, MaterializationState, MaterializationStatusRecord, MetadataBatch,
-    MetadataEffect, MetadataEvent, MetadataEventRecord, MetadataMaterializationRecord,
-    MetadataRawRevision,
+    MetadataBatchSource, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
+    MetadataEventRecord, MetadataMaterializationRecord, MetadataQuadOp, MetadataRawRevision,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::repository::link::schedule_drain;
 use aruna_core::storage_entries::{
     capture_key, create_event_entry, dead_letter_entry, dead_letter_key, document_job_entry,
-    document_job_key, document_job_prefix, materialization_job_key, materialization_status_entry,
-    registry_write_entries,
+    document_job_key, document_job_prefix, event_log_prefix, materialization_job_key,
+    materialization_status_entry, pending_projection_key, registry_write_entries,
 };
 use aruna_core::task::{TaskEvent, TaskKey};
+use aruna_core::testing::batch_payload;
 use aruna_core::types::{Key, Value};
 use std::time::Duration;
 use ulid::Ulid;
@@ -333,6 +335,99 @@ fn prepare_failure_reschedules() {
     assert!(processed.stop_group);
 }
 
+// Only a change whose content the graph store rejects is merged without it. After any other failure
+// a later try may still build it, and a change that opens the document must not lose its removals.
+#[test]
+fn only_rejected_dropped() {
+    let jsonld = || "{}".to_string();
+    let entry = || MetadataBatchSource::UpsertDataEntity { jsonld: jsonld() };
+    let whole = || MetadataBatchSource::ReplaceRoCrate { jsonld: jsonld() };
+    let change = |public: bool, authored: MetadataBatchSource| {
+        let mut event = event();
+        event.record.public = public;
+        let batch = MetadataBatch {
+            graph_iri: event.record.graph_iri.clone(),
+            actor: [7; 32],
+            counter: 3,
+            base_clock: craqle::VectorClock::default(),
+            ops: vec![MetadataQuadOp::Remove {
+                subject: "<#a b>".to_string(),
+                predicate: "<http://schema.org/name>".to_string(),
+                object: "\"a\"".to_string(),
+                witnessed: craqle::VectorClock::default(),
+            }],
+            timestamp_millis: 1,
+        };
+        event.payload = MetadataEventPayload::ApplyBatch { batch, authored };
+        event
+    };
+    let merging = |event: &MetadataEventRecord| {
+        let mut run = job_run(None);
+        run.event = Some(event.clone());
+        run.stage = JobStage::Change(None);
+        run
+    };
+    let failed = |error: MetadataError| {
+        let event = MetadataEvent::Error {
+            graph_iri: None,
+            error,
+        };
+        IoResult::Event(Box::new(Event::Metadata(event)))
+    };
+    let invalid = || failed(MetadataError::InvalidInput("term".to_string()));
+    let waits = |turn| {
+        let finished = processed(turn).finished;
+        matches!(
+            finished,
+            Some(FinishedMaterializationJob::Rescheduled { .. })
+        )
+    };
+
+    let text = || "down".to_string();
+    for error in [
+        MetadataError::Persist(text()),
+        MetadataError::Backend(text()),
+        MetadataError::TimedOut(text()),
+        MetadataError::TaskJoin(text()),
+        MetadataError::MissingDependencies(text()),
+        MetadataError::ChannelClosed,
+    ] {
+        let label = format!("{error:?}");
+        assert!(
+            waits(merging(&change(true, entry())).next(failed(error))),
+            "{label}"
+        );
+    }
+
+    for (event, dropped) in [
+        (change(true, entry()), true),
+        (change(false, entry()), true),
+        (change(false, whole()), true),
+        (change(true, whole()), false),
+        (event(), false),
+    ] {
+        let mut run = merging(&event);
+        let turn = run.next(invalid());
+        if !dropped {
+            assert!(waits(turn), "{:?}", event.payload);
+            continue;
+        }
+        let MetadataEventPayload::ApplyBatch { mut batch, .. } = event.payload else {
+            panic!("the change is a batch");
+        };
+        batch.ops.clear();
+        let graph_iri = batch.graph_iri.clone();
+        let merge = MetadataEffect::MergeBatch { graph_iri, batch };
+        assert_eq!(turn, Ok(graph_call(merge)));
+        // The graph store rejects the place in the order too, so nothing is tried again.
+        let finished = processed(run.next(invalid())).finished;
+        let Some(FinishedMaterializationJob::Completed(job)) = finished else {
+            panic!("the build ends: {finished:?}");
+        };
+        assert_eq!(job.status.unwrap().state, MaterializationState::Failed);
+    }
+}
+
 #[test]
 fn advanced_retry_removed() {
     let status = MaterializationStatusRecord {
@@ -387,6 +482,7 @@ fn plan_parks_job() {
         job_key: job_key(),
         job: job(1),
         status,
+        merge: false,
     };
     let mut commit = CommitFinishOperation::new(vec![parked]);
     commit.stamp(5);
@@ -414,6 +510,7 @@ fn commit_writes_first() {
         job_key: job_key(),
         job: job(1),
         status,
+        merge: false,
     };
     let mut commit = CommitFinishOperation::new(vec![parked]);
     assert_eq!(commit.transaction(), TransactionMode::Write);
@@ -536,15 +633,59 @@ fn applied_scaffold_marked() {
     assert_eq!(operation.next(created), Ok(graph_call(export)));
 }
 
-// The commit that stores the graph and the raw text of the newest event also lets in the readers
-// the row held back; an event before the newest one lets in nobody.
+// Only a public save can open a closed document, so only its build forgets the texts from before.
+#[test]
+fn held_marks_opening() {
+    let entry = MetadataBatchSource::RemoveDataEntity {
+        id: "./a".to_string(),
+    };
+    let mut changed = save(ids(), (1, true), &[]);
+    changed.payload = batch_payload(entry);
+    let saved = save(ids(), (1, true), &[]);
+    for (open, event, opening) in [
+        (false, &saved, true),
+        (true, &saved, false),
+        (false, &changed, false),
+    ] {
+        let mut row = event.record.clone();
+        row.public = open;
+        let mut operation = marking();
+        operation.event = Some(event.clone());
+        operation.stage = JobStage::Held;
+        let row = postcard::to_allocvec(&row).unwrap().into();
+        operation.next(IoResult::Values(vec![Some(row)])).unwrap();
+        assert_eq!(operation.opening, opening);
+    }
+}
+
+/// One page of the log with these events.
+fn log_page(events: &[&MetadataEventRecord], next: Option<Key>) -> IoResult {
+    let rows = events.iter().map(|event| {
+        let (_, key, value) = create_event_entry(event).unwrap();
+        (key, value)
+    });
+    let rows = rows.collect();
+    IoResult::Page { rows, next }
+}
+
+// The commit that stores the graph and the raw text of a public change also lets in the readers the
+// row held back, if the change knew all that closed the document. Newer changes do not matter.
 #[test]
 fn finish_opens_row() {
-    for newest in [true, false] {
+    let (closed, again) = (Ulid::from_parts(31, 2), Ulid::from_parts(31, 3));
+    let closings = [
+        save((ids().0, closed), (2, false), &[]),
+        save((ids().0, again), (3, false), &[]),
+    ];
+    for (known, opens, newest) in [
+        (&[2u8, 3][..], true, false),
+        (&[2], false, false),
+        (&[], false, true),
+    ] {
         let mut row = event().record;
         row.public = false;
         if !newest {
-            row.last_event_id = row.last_event_id.increment().unwrap();
+            row.last_event_id = again;
         }
         let status = materialization_success_status(&job(1), &event(), None, 50);
         let raw = materialized(None).raw_state_write;
@@ -556,26 +697,48 @@ fn finish_opens_row() {
             CommitFinishOperation::new(vec![FinishedMaterializationJob::Completed(stored)]);
         commit.first().unwrap();
         let held = Some(postcard::to_allocvec(&row).unwrap().into());
-        let written = commit.next(IoResult::Values(vec![None, held]));
+        let read = |after| {
+            Ok(Next::Call(IoCall::Page {
+                space: EVENT_LOG_KEYSPACE,
+                prefix: event_log_prefix(ids().0),
+                after,
+                limit: OPENING_PAGE_SIZE,
+            }))
+        };
+        assert_eq!(commit.next(IoResult::Values(vec![None, held])), read(None));
+        let opening = save(ids(), (1, true), known);
+        let after = Some(Key::from(vec![1]));
+        let first = log_page(&[&opening, &closings[0]], after.clone());
+        assert_eq!(commit.next(first), read(after));
+        let written = commit.next(log_page(&[&closings[1]], None));
         let Ok(Next::Call(IoCall::Write(writes))) = written else {
             panic!("expected the finish writes, got {written:?}");
         };
         assert!(writes.contains(&raw));
+        // Other nodes may list the document by the newest change, so its projection runs again.
+        let marker = pending_projection_key(ids().0, ids().1);
+        let marker = (PENDING_PROJECTION_KEYSPACE, marker, Value::from(Vec::new()));
+        assert_eq!(writes.contains(&marker), newest, "{known:?}");
         row.public = true;
         for entry in registry_write_entries(&row).unwrap() {
-            assert_eq!(writes.contains(&entry), newest, "{}", entry.0);
+            assert_eq!(writes.contains(&entry), opens, "{known:?}, {}", entry.0);
         }
         commit.next(IoResult::Done).unwrap();
         let cache = MetadataEffect::CacheRecords {
             records: vec![row],
             generation: None,
         };
-        let done = match newest {
-            true => Next::Then {
+        let project = IoCall::Effect(Box::new(schedule_projection(Duration::ZERO)));
+        let done = match (opens, newest) {
+            (true, _) => Next::Then {
                 output: (),
                 calls: vec![metadata_call(cache)],
             },
-            false => Next::Done(()),
+            (_, true) => Next::Then {
+                output: (),
+                calls: vec![project],
+            },
+            _ => Next::Done(()),
         };
         assert_eq!(commit.next(IoResult::Done), Ok(done));
     }
@@ -590,15 +753,16 @@ fn close_wins_batch() {
     };
     job.public = true;
     let id = ids().1.increment().unwrap();
-    let mut last = create_event(ids().0, id, "closed");
-    last.record.public = false;
+    let last = save((ids().0, id), (2, false), &[]);
     let pending = MaterializationStatusRecord::pending(&last, 45);
     let row = postcard::to_allocvec(&last.record).unwrap().into();
     let status = materialization_status_entry(&pending).unwrap().2;
 
     let mut finish = CommitFinishOperation::new(vec![first, captured(id, "closed", true)]);
     finish.first().unwrap();
-    let written = finish.next(IoResult::Values(vec![Some(status), Some(row), None]));
+    let read = finish.next(IoResult::Values(vec![Some(status), Some(row), None]));
+    assert!(matches!(read, Ok(Next::Call(IoCall::Page { .. }))));
+    let written = finish.next(log_page(&[&save(ids(), (1, true), &[]), &last], None));
     let Ok(Next::Call(IoCall::Write(writes))) = written else {
         panic!("expected the finish writes, got {written:?}");
     };
@@ -910,6 +1074,78 @@ fn requeue_drops_orphan() {
     let delete = vec![(DEAD_LETTER_KEYSPACE, dead_letter_key(document_id, event_id))];
     assert_eq!(dropped, Ok(Next::Call(IoCall::Delete(delete))));
     assert_eq!(requeue.next(IoResult::Done), Ok(Next::Done(false)));
+}
+
+// A later change does not hold what an earlier merge adds, so the merge is tried on beside it. Only
+// a public save of the whole document is given up, after about a day and once a later one is built.
+#[test]
+fn passed_merge_kept() {
+    let batch = |authored: MetadataBatchSource| {
+        let mut merge = event();
+        let batch = MetadataBatch {
+            graph_iri: merge.record.graph_iri.clone(),
+            actor: [7; 32],
+            counter: 1,
+            base_clock: craqle::VectorClock::default(),
+            ops: Vec::new(),
+            timestamp_millis: 1,
+        };
+        merge.payload = MetadataEventPayload::ApplyBatch { batch, authored };
+        merge
+    };
+    let jsonld = || "{}".to_string();
+    let merge = batch(MetadataBatchSource::UpsertDataEntity { jsonld: jsonld() });
+    let whole = batch(MetadataBatchSource::ReplaceRoCrate { jsonld: jsonld() });
+    let later = |state| {
+        let later = MaterializationStatusRecord {
+            event_id: Ulid::from_parts(32, 1),
+            state,
+            ..MaterializationStatusRecord::pending(&event(), 1)
+        };
+        Some(materialization_status_entry(&later).unwrap().2)
+    };
+    let (built, failed) = (
+        MaterializationState::Materialized,
+        MaterializationState::Failed,
+    );
+    for (event, parks, state, kept) in [
+        (&merge, u32::MAX, built, true),
+        (&whole, PASSED_PARKS - 1, built, true),
+        (&whole, PASSED_PARKS, built, false),
+        (&whole, PASSED_PARKS, failed, true),
+        (&event(), 1, built, false),
+    ] {
+        let mut letter = dead_letter(1);
+        letter.parks = parks;
+        let mut requeue = RequeueJobOperation::new(letter);
+        requeue.first().unwrap();
+        let row = create_event_entry(event).unwrap().2;
+        let spaces = match requeue.next(IoResult::Values(vec![Some(row), later(state)])) {
+            Ok(Next::Call(IoCall::Write(rows))) => rows.iter().map(|(space, ..)| *space).collect(),
+            Ok(Next::Call(IoCall::Delete(_))) => Vec::new(),
+            other => panic!("expected a new try or a removal, got {other:?}"),
+        };
+        let tried = [MATERIALIZATION_JOB_KEYSPACE, DOCUMENT_JOB_KEYSPACE];
+        assert_eq!(spaces, if kept { &tried[..] } else { &[] }, "{parks}");
+    }
+
+    let status = materialization_failure_status(&job(1), &merge, ("boom".into(), 10), true, 5);
+    for merge in [true, false] {
+        let mut commit = CommitFinishOperation::new(vec![FinishedMaterializationJob::Parked {
+            job_key: job_key(),
+            job: job(1),
+            status: status.clone(),
+            merge,
+        }]);
+        commit.first().unwrap();
+        let spaces: Vec<_> = match commit.next(IoResult::Values(vec![later(built), None])) {
+            Ok(Next::Call(IoCall::Write(rows))) => rows.iter().map(|(space, ..)| *space).collect(),
+            Ok(Next::Call(IoCall::Delete(_))) => Vec::new(),
+            other => panic!("expected the finish, got {other:?}"),
+        };
+        let kept = [DEAD_LETTER_KEYSPACE];
+        assert_eq!(spaces, if merge { &kept[..] } else { &[] });
+    }
 }
 
 #[test]

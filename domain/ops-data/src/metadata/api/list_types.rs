@@ -79,9 +79,7 @@ pub(super) fn merge_pending_records(
     for pending_record in pending_records {
         if let Some(&index) = positions.get(&pending_record.document_id) {
             let existing_record = &records[index];
-            if (pending_record.updated_at_ms, pending_record.last_event_id)
-                > (existing_record.updated_at_ms, existing_record.last_event_id)
-            {
+            if pending_record.freshness() > existing_record.freshness() {
                 // As its row will do, it keeps new readers out until its graph is there.
                 records[index] = held_record(Some(existing_record), &pending_record);
             }

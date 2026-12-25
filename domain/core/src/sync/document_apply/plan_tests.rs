@@ -53,7 +53,7 @@ use crate::structs::execution::job::identity::JobId;
 use crate::structs::identity::group_delete::{
     GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
 };
-use crate::structs::identity::realm::RealmConfigDocument;
+use crate::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use crate::structs::persistent_id::{PersistentIdMapping, PersistentIdRevision};
 use crate::structs::placement::policy::document::{
     PlacementPolicyDocument, PolicyPublicationClaim,
@@ -366,6 +366,7 @@ fn upsert_checks_identity() {
     let mut record = registry_record(placed());
     record.graph_iri = "other".to_string();
     let plan = RegistryUpsertPlan {
+        node: None,
         record,
         primary_bytes: vec![1],
     };
@@ -377,11 +378,13 @@ fn upsert_checks_identity() {
 #[test]
 fn upsert_checks_placement() {
     let nil = RegistryUpsertPlan {
+        node: None,
         record: registry_record(PlacementRef::NIL),
         primary_bytes: vec![1],
     };
     assert_eq!(run(nil, &nothing()).output(), PlacementOutcome::Rejected);
     let waits = RegistryUpsertPlan {
+        node: None,
         record: registry_record(placed()),
         primary_bytes: vec![1],
     };
@@ -392,6 +395,7 @@ fn upsert_checks_placement() {
 fn upsert_clears_fenced() {
     let record = registry_record(placed());
     let plan = RegistryUpsertPlan {
+        node: None,
         record: record.clone(),
         primary_bytes: vec![1],
     };
@@ -415,6 +419,7 @@ fn opened_row_waits() {
     opened.last_event_id = opened.last_event_id.increment().unwrap();
     let written = |stored: &Stored| {
         let plan = RegistryUpsertPlan {
+            node: None,
             record: opened.clone(),
             primary_bytes: postcard::to_allocvec(&opened).unwrap(),
         };
@@ -433,6 +438,44 @@ fn opened_row_waits() {
         Value::from(vec![1]),
     );
     assert!(!written(&with_row(stored, status)));
+}
+
+// A private entry closes the document at once on a node that never gets the change behind it. One
+// that holds the document waits for that change, which tells whether it closed the document.
+#[test]
+fn closed_row_waits() {
+    let (mut create, mut stored) = accepted_create();
+    let config_target = DocumentTarget::RealmConfig { realm_id: realm() };
+    let at = (
+        config_target.storage_keyspace(),
+        config_target.storage_key(),
+    );
+    let mut config: RealmConfigDocument = postcard::from_bytes(&stored[&at]).unwrap();
+    config.ensure_node(node(), RealmNodeKind::Server);
+    stored.insert(at, Value::from(postcard::to_allocvec(&config).unwrap()));
+    let record = &mut create.record.record;
+    for row in registry_write_entries(record).unwrap() {
+        stored = with_row(stored, row);
+    }
+    let status = materialization_status_key(record.document_id);
+    let status = (
+        MATERIALIZATION_STATUS_KEYSPACE,
+        status,
+        Value::from(vec![1]),
+    );
+    stored = with_row(stored, status);
+    record.public = false;
+    record.updated_at_ms += 10;
+    let other = iroh::SecretKey::from_bytes(&[8; 32]).public();
+    for (node, closes) in [(node(), false), (other, true)] {
+        let plan = RegistryUpsertPlan {
+            node: Some(node),
+            record: record.clone(),
+            primary_bytes: postcard::to_allocvec(record).unwrap(),
+        };
+        let written = registry_write_entries(record).unwrap().remove(0);
+        assert_eq!(run(plan, &stored).writes.contains(&written), closes);
+    }
 }
 
 #[test]
@@ -501,6 +544,7 @@ fn lifecycle_delete() -> ApplyEventPlan {
         topic_id: config_topic(),
         actor_id: actor(),
         realm_id: realm(),
+        node: None,
         identity: identity(),
         event: DocumentEvent::Upsert {
             event_id: Ulid::from_parts(8, 8),
@@ -604,6 +648,7 @@ fn delete_marks_graph() {
     let mut again = run(delete(record.updated_at_ms - 1), &deleted);
     let deleted = with_row(deleted, again.writes.remove(0));
     let late = RegistryUpsertPlan {
+        node: None,
         record,
         primary_bytes: vec![1],
     };
@@ -864,6 +909,7 @@ fn registry_event(create: &PendingCreateApply, updated_at_ms: u64) -> ApplyEvent
         topic_id: config_topic(),
         actor_id: identity().actor,
         realm_id: realm(),
+        node: None,
         identity: identity(),
         event,
     }
@@ -1355,6 +1401,7 @@ fn event_rejects_document() {
         topic_id: config_topic(),
         actor_id: actor(),
         realm_id: realm(),
+        node: None,
         identity: identity(),
         event: DocumentEvent::Upsert {
             event_id: Ulid::from_parts(9, 9),

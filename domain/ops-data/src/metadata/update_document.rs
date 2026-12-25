@@ -3,29 +3,32 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::crate_ids::encode_document;
 use aruna_core::effects::{Effect, IterStart, StorageEffect};
 use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    CREATE_ACCEPTANCE_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, METADATA_ACTOR_KEYSPACE,
-    METADATA_CHECKPOINT_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    RAW_BUDGET_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    CREATE_ACCEPTANCE_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, METADATA_ACTOR_KEYSPACE, METADATA_CHECKPOINT_KEYSPACE,
+    METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE, RAW_BUDGET_KEYSPACE,
+    REALM_CONFIG_KEYSPACE,
 };
 use aruna_core::metadata::api::UpdateDocumentMutation;
 use aruna_core::metadata::{
-    EVENT_LIMIT, MaterializationStatusRecord, MetadataActor, MetadataBatch, MetadataBatchSource,
-    MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
-    MetadataLifecycleRecord, MetadataMaterializationRecord, ProfileValidationStatus,
-    RAW_BYTES_LIMIT, RawOriginBudget, raw_quotas,
+    EVENT_LIMIT, MaterializationState, MaterializationStatusRecord, MetadataActor, MetadataBatch,
+    MetadataBatchSource, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
+    MetadataEventRecord, MetadataLifecycleRecord, MetadataMaterializationRecord,
+    ProfileValidationStatus, RAW_BYTES_LIMIT, RawOriginBudget, raw_quotas,
 };
 use aruna_core::operation::{AfterConflict, Operation, TransactionMode};
 use aruna_core::plugin_runs::{SourceEvent, SourceKind, journal_entries};
+use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
     commit_message_entry, create_acceptance_key, document_lifecycle_entry, event_log_key,
-    event_log_prefix, metadata_actor_entry, metadata_actor_key, metadata_registry_key,
-    pending_projection_key, pending_projection_target, profile_validation_entry, raw_budget_entry,
-    raw_budget_key, sync_revision_entry,
+    event_log_prefix, materialization_status_key, metadata_actor_entry, metadata_actor_key,
+    metadata_registry_key, pending_projection_key, pending_projection_target,
+    profile_validation_entry, raw_budget_entry, raw_budget_key, sync_revision_entry,
 };
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -44,7 +47,7 @@ use crate::metadata::profile::rules::{
     submission_profile_tag,
 };
 use crate::metadata::repository::{
-    create_outbox_record, event_projection_entries, held_record, registry_outbox_record,
+    create_outbox_record, event_projection_entries, event_record, registry_outbox_record,
     schedule_materialization,
 };
 use aruna_ops_identity::sync::outbox::record::{outbox_write_entry, schedule_drain_effect};
@@ -204,7 +207,10 @@ impl Operation for UpdateDocumentOperation {
 }
 
 impl UpdateDocumentOperation {
-    pub fn new(config: UpdateDocumentConfig) -> Self {
+    pub fn new(mut config: UpdateDocumentConfig) -> Self {
+        if let UpdateDocumentMutation::ReplaceRoCrate { jsonld } = &mut config.mutation {
+            encode_document(jsonld);
+        }
         let route_profile_status = match &config.mutation {
             UpdateDocumentMutation::ReplaceRoCrate { jsonld }
                 if !submission_profile_tag(jsonld) =>
@@ -532,6 +538,8 @@ enum CommitStage {
     Registry,
     /// Reading the newest event of a document, for a change that names no visibility.
     Newest,
+    /// Reading whether the public event that a closed document has is built.
+    Opening(Ulid),
     /// Reading the latest checkpoint, which opens the current history window.
     Window,
     /// Reading this node's budget, the accepted create, the fences and the window's opening.
@@ -564,6 +572,7 @@ impl Operation for UpdateCommitOperation {
         match self.stage {
             CommitStage::Registry => self.registry_read(result),
             CommitStage::Newest => self.newest_read(result),
+            CommitStage::Opening(event_id) => self.opening_read(result, event_id),
             CommitStage::Window => self.window_read(result),
             CommitStage::Sidecars => self.sidecars_read(result),
             CommitStage::History => self.history_read(result),
@@ -577,8 +586,8 @@ impl Operation for UpdateCommitOperation {
 
 impl UpdateCommitOperation {
     fn updated_record(&self, mut record: MetadataRegistryRecord) -> MetadataRegistryRecord {
-        // Readers take the newest record by time and the newest graph by event id, so the time is
-        // that of the event and never below the time of the record before.
+        // The event id decides which record and graph are the newest. The time is that of the event
+        // and never below the time of the record before.
         record.updated_at_ms = (record.updated_at_ms).max(self.event_id.timestamp_ms());
         record
     }
@@ -591,6 +600,9 @@ impl UpdateCommitOperation {
                 )
                 .into());
             };
+            // The graph of a closed document stays here, also while an opening is still built.
+            let open = self.stored.as_ref().is_some_and(|stored| stored.public);
+            let snapshot = snapshot.filter(|_| open);
             return Ok(MetadataEventPayload::Checkpoint { snapshot });
         }
         let (Some(batch), Some(authored)) = (
@@ -687,7 +699,7 @@ impl UpdateCommitOperation {
         let outbox = (!event.record.holder_node_ids.is_empty()).then_some(&lifecycle_outbox);
         let status = MaterializationStatusRecord::pending(event, now);
         let job = MetadataMaterializationRecord::new(event, now);
-        let record = held_record(self.stored.as_ref(), &event.record);
+        let record = event_record(self.stored.as_ref(), event);
         let mut writes = event_projection_entries(event, &record, &audit, outbox, &status, &job)?;
         // Refresh the everywhere-bound registry row so non-holders see the new
         // revision, not just the bucket's holders.
@@ -966,19 +978,39 @@ impl UpdateCommitOperation {
             .map_err(ConversionError::from)?;
         let stored = (self.stored.as_ref()).ok_or(UpdateDocumentError::DocumentNotFound)?;
         let known = newest.filter(|event| event.record.freshness() >= stored.freshness());
-        let public = known
-            .as_ref()
-            .map_or(stored.public, |event| event.record.public);
-        let base = self.config.expected_revision;
-        // Until the change that opens the document is built, the graph shows the content before it.
-        // Only a change that names it as its base was planned on its graph.
-        let opening =
-            known.filter(|event| public && !stored.public && base != Some(event.event_id));
-        if let Some(opening) = opening {
-            let expected = opening.event_id;
+        let public = stored.public;
+        let Some(event) = known else {
+            return self.open_window(public);
+        };
+        if public || !event.record.public {
+            return self.open_window(public && !event.closes());
+        }
+        // Until the change that may open the document is built, the graph shows the content before
+        // it. Only the checkpoint within that build is planned on its graph, and it opens nothing.
+        let checkpoint = matches!(self.config.mutation, UpdateDocumentMutation::Checkpoint);
+        if checkpoint && self.config.expected_revision == Some(event.event_id) {
+            return self.open_window(true);
+        }
+        self.stage = CommitStage::Opening(event.event_id);
+        let status = materialization_status_key(self.config.document_id);
+        Ok(Next::Call(read_row(
+            MATERIALIZATION_STATUS_KEYSPACE,
+            status,
+        )))
+    }
+
+    /// A public change that is built and left the document closed did not know what closed it.
+    fn opening_read(&mut self, result: IoResult, expected: Ulid) -> CommitTurn {
+        let status = result.value()?.map(|value| postcard::from_bytes(&value));
+        let status: Option<MaterializationStatusRecord> =
+            status.transpose().map_err(ConversionError::from)?;
+        let built = status.is_some_and(|status| {
+            status.event_id == expected && status.state == MaterializationState::Materialized
+        });
+        if !built {
             return Err(UpdateDocumentError::GraphPending { expected });
         }
-        self.open_window(public)
+        self.open_window(false)
     }
 
     /// Prepares the event and reads the checkpoint that opens the document's history window.

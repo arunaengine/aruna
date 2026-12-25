@@ -5,6 +5,7 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
+use aruna_core::metadata::api::UpdateDocumentMutation;
 use aruna_core::metadata::{AuthToken, MetadataEffect, MetadataError};
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
@@ -307,6 +308,12 @@ impl WriteServeOperation {
                 self.create = Some((config, commit_message));
                 self.write_check(WriteStage::CreateCheck, &path)
             }
+            // Nobody checked a finished batch that comes this way; a device sends its own message.
+            Some(Message::ForwardUpdateDocument {
+                mutation:
+                    UpdateDocumentMutation::ApplyBatch { .. } | UpdateDocumentMutation::Checkpoint,
+                ..
+            }) => done(reject("a forwarded update carries no finished batch")),
             Some(
                 request @ (Message::ForwardUpdateDocument { document_id, .. }
                 | Message::ForwardDeleteDocument { document_id, .. }),
