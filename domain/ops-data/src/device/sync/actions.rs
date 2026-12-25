@@ -472,6 +472,11 @@ impl EntryActionOperation {
     /// Keeps the local bytes and publishes them: the automatic sync never makes an
     /// unknown-base copy the realm head, so this turns the file into the next realm version.
     fn keep_local(&mut self, base: SyncBase) -> EntryTurn {
+        // Kept or published already: the queued upload names what the owner saw then.
+        let waits = base.pending_at.is_some() || base.synced.is_some();
+        if base.entry == EntryState::LocalChanged && !waits {
+            return self.refuse();
+        }
         // A download-only folder keeps the owner's bytes without publishing them.
         let publishes = self.folder.mode != FolderMode::DownloadOnly && base.local.is_some();
         let Some(node) = self.node.filter(|_| publishes) else {
@@ -488,11 +493,9 @@ impl EntryActionOperation {
 
     fn publish(&mut self, base: &SyncBase) -> EntryTurn {
         // A file that the realm deleted goes out only while nothing newer is there. The base goes
-        // too, so that a file another person put there meanwhile never replaces the kept one. The
-        // same holds when the owner asks once more before the next pass.
-        let again = base.entry == EntryState::LocalChanged && base.synced.is_none();
-        let deleted = again || matches!(base.entry, EntryState::RemoteDeleted { .. });
-        let head = base.remote.as_ref().and_then(|remote| remote.version_id);
+        // too, so that a file another person put there meanwhile never replaces the kept one.
+        let deleted = matches!(base.entry, EntryState::RemoteDeleted { .. });
+        let head = (base.pending_at.as_ref()).and_then(|mark| mark.remote_version);
         let guard = (deleted && self.folder.mode == FolderMode::TwoWay)
             .then(|| head.unwrap_or(Ulid::nil()));
         let cleared = SyncBase {
