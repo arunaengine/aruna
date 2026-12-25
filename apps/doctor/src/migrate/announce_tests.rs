@@ -625,7 +625,7 @@ fn late_clock_ordered() {
 fn one_holder_restates() {
     let folders = old_nodes();
     let (_, create) = first_create(&folders[0]);
-    for folder in &folders {
+    let edits = folders.each_ref().map(|folder| {
         let jsonld = "{}".to_string();
         let ahead_ms = 1_000_000_000;
         add_edit(
@@ -633,8 +633,8 @@ fn one_holder_restates() {
             &create,
             ahead_ms,
             OldEdit::UpsertDataEntity { jsonld },
-        );
-    }
+        )
+    });
     let tellers = |open: Option<ShardSet>| {
         let mut nodes = Vec::new();
         for folder in &folders {
@@ -652,9 +652,21 @@ fn one_holder_restates() {
     };
     let agreed = tellers(Some(ShardSet::default()));
     assert_eq!(agreed.len(), 1);
-    // Where the nodes disagree about the holders, each one tells it, so that it does not get lost.
-    let each = tellers(None);
-    assert!(each.len() > 1 && each.contains(&agreed[0]));
+    // Nothing is told where nobody compared the holders, or while the graph lacks a change.
+    let refused = |folder: &OldFolder, open: Option<ShardSet>, reason: &str| {
+        let problems = Announced::of(folder, open).problems;
+        let document = create.record.document_id.to_string();
+        let named = |problem: &String| problem.contains(&document) && problem.contains(reason);
+        assert!(problems.iter().any(named), "{problems:?}");
+    };
+    assert!(tellers(None).is_empty());
+    for (folder, edit) in folders.iter().zip(&edits) {
+        refused(folder, None, "were not compared");
+        let database = open_database(&folder.from);
+        insert(&database, DOCUMENT_JOB_KEYSPACE, edit, b"");
+        drop(database);
+        refused(folder, Some(ShardSet::default()), "lacks a later one");
+    }
 }
 
 // A document from before the shard manifest is entered there, with its newest change.
@@ -743,7 +755,7 @@ fn lost_edit_named() {
             &postcard::to_allocvec(&(6_u8, state, 7_u64)).unwrap(),
         );
     };
-    let problems = || Announced::of(&folder, None).problems;
+    let problems = || Announced::of(&folder, Some(ShardSet::default())).problems;
     let store = open_database(folder.from.join("craqle/store"));
     let graphs = store
         .keyspace("graphs", KeyspaceOptions::default())

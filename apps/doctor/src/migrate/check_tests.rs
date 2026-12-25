@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::compare::Comparison;
+use super::super::compare::{Comparison, OpenShards};
 use super::super::decide::tests::decided;
 use super::super::export::tests::states_of;
 use super::super::take::{TakeRequest, take_decision};
@@ -18,6 +18,7 @@ use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes, sea
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
 use aruna_core::metadata::MetadataMergedRevision;
 use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
+use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::PlacementSubject;
 use aruna_core::structs::placement::transition::TransitionStatus;
 use aruna_core::structs::storage::node_info::NodeInfoDocument;
@@ -135,13 +136,29 @@ impl Checked {
 
     /// The rows of the node after its migration.
     fn new_rows(&self) -> NodeRows {
+        self.migrated(None)
+    }
+
+    /// The same after a comparison of all nodes that found their holders equal.
+    fn compared_rows(&self, realm: RealmId) -> NodeRows {
+        let open = OpenShards {
+            realm: realm.to_string(),
+            nodes: vec![self.old.open().node.to_string()],
+            shards: ShardSet::default(),
+        };
+        let path = self.dir.path().join("open.json");
+        open.write(&path).unwrap();
+        self.migrated(Some(path))
+    }
+
+    fn migrated(&self, open_shards: Option<PathBuf>) -> NodeRows {
         let to = self.dir.path().join("migrated");
         let request = MigrateRequest {
             from: self.old.from.clone(),
             to: Some(to.clone()),
             craqle_path: None,
             sync_path: None,
-            open_shards: None,
+            open_shards,
             dry_run: false,
         };
         let output = migrate(&request, |_| Ok(u64::MAX)).unwrap();
@@ -756,7 +773,7 @@ fn compares_restated_edits() {
         insert(&main, &row.0, &row.1, &edit);
         insert(&main, &own.0, &own.1, &written(6, Some(&state)));
         drop(main);
-        node.new_rows()
+        node.compared_rows(head.1.realm_id)
     });
     assert_eq!(new[0][&own], written(3, Some(&state)));
     let mut lost = new[0].clone();
