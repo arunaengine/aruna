@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::metadata::repository::create_outbox_entries;
+use aruna_core::calls::ChildOutcome;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
@@ -362,6 +363,28 @@ async fn unbuilt_fails_closed() {
         earliest_visible(&context).await,
         Err(VisibilityError::Unavailable)
     ));
+}
+
+// Too many rows that opened together leave later rows unread, which may show an earlier date.
+#[test]
+fn spent_walk_early() {
+    let mut walk = EarliestVisibleOperation::new();
+    let mut turn = walk.first();
+    let opened = record(Ulid::nil(), Ulid::from_bytes([7; 16]), 900, true);
+    for changed_ms in 1..=EARLIEST_PAGES as u64 {
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let key = index_key(1, changed_ms, opened.document_id);
+        let first = (changed_ms == 1).then(|| (key.clone(), opened.clone()));
+        let page = VisiblePage {
+            entries: first.into_iter().collect(),
+            next_after: Some(key),
+            more: true,
+            budget_hit: true,
+        };
+        let page = ChildOutcome::new(Ok::<_, VisibilityError>(page));
+        turn = walk.next(IoResult::Child(page));
+    }
+    assert_eq!(turn.ok(), Some(Next::Done(Some(EARLIEST_PAGES as u64))));
 }
 
 // Losing the realm policy state must not downgrade to serving the index.

@@ -423,7 +423,8 @@ impl VisiblePageOperation {
 
 /// The datestamp of the oldest anonymously visible record, for `earliestDatestamp`. Follows
 /// continuations so denied leading candidates do not report an empty repository, and fails
-/// closed once the walk budget is spent without a record.
+/// closed once the walk budget is spent without a record. Spent behind one, it answers a day that
+/// is surely not too late.
 #[derive(Debug, PartialEq, Default)]
 pub struct EarliestVisibleOperation {
     pages: usize,
@@ -460,7 +461,11 @@ impl EarliestVisibleOperation {
     fn page(&mut self, after: Option<Key>) -> Result<Next<Option<u64>>, VisibilityError> {
         if self.pages == EARLIEST_PAGES {
             let earliest = self.earliest.ok_or(VisibilityError::Unavailable)?;
-            return Ok(Next::Done(Some(earliest)));
+            // No row shows a date before its own place in the index.
+            let place = after.as_deref().map(parse_index_key).transpose();
+            let place = place.map_err(StorageReadError::Conversion)?;
+            let unread = place.map_or(earliest, |(_, changed_ms, _)| changed_ms);
+            return Ok(Next::Done(Some(earliest.min(unread))));
         }
         self.pages += 1;
         let until = (self.earliest).map_or(u64::MAX, |earliest| earliest.saturating_sub(1));
