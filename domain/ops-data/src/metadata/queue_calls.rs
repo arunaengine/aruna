@@ -12,12 +12,12 @@ use super::job_apply::{
     graph_materialization_effect, materialization_failure_status, materialization_success_status,
 };
 use super::parked_requeue::{RequeueJobOperation, RequeueParkedOperation};
-use super::tests::create_event;
+use super::tests::{create_event, save};
 use super::{
     CommitFinishOperation, CompletedMaterializationJob, FinishedMaterializationJob, GroupJobs,
     GroupJobsOperation, JobGroupOperation, MATERIALIZATION_PAGE_SIZE,
     MaterializationBatchOperation, MaterializationGroupOutcome, MaterializationTurn,
-    MetadataDrainResult, MetadataMaterializationError, NextTimerOperation,
+    MetadataDrainResult, MetadataMaterializationError, NextTimerOperation, OPENING_PAGE_SIZE,
     ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, event_read, graph_call, sidecar_read,
     status_read,
 };
@@ -30,8 +30,8 @@ use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::git::{CaptureMark, GitNode, schedule_capture_drain};
 use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
-    DOCUMENT_JOB_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    RAW_REVISION_KEYSPACE,
+    DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE, RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, MaterializationState, MaterializationStatusRecord, MetadataBatch,
@@ -42,8 +42,8 @@ use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::repository::link::schedule_drain;
 use aruna_core::storage_entries::{
     capture_key, create_event_entry, dead_letter_entry, dead_letter_key, document_job_entry,
-    document_job_key, document_job_prefix, materialization_job_key, materialization_status_entry,
-    registry_write_entries,
+    document_job_key, document_job_prefix, event_log_prefix, materialization_job_key,
+    materialization_status_entry, registry_write_entries,
 };
 use aruna_core::task::{TaskEvent, TaskKey};
 use aruna_core::types::{Key, Value};
@@ -535,16 +535,29 @@ fn applied_scaffold_marked() {
     assert_eq!(operation.next(created), Ok(graph_call(export)));
 }
 
-// The commit that stores the graph and the raw text of the newest event also lets in the readers
-// the row held back; an event before the newest one lets in nobody.
+/// One page of the log with these events.
+fn log_page(events: &[&MetadataEventRecord], next: Option<Key>) -> IoResult {
+    let rows = events.iter().map(|event| {
+        let (_, key, value) = create_event_entry(event).unwrap();
+        (key, value)
+    });
+    let rows = rows.collect();
+    IoResult::Page { rows, next }
+}
+
+// The commit that stores the graph and the raw text of a public change also lets in the readers the
+// row held back, if the change knew all that closed the document. Newer changes do not matter.
 #[test]
 fn finish_opens_row() {
-    for newest in [true, false] {
+    let (closed, again) = (Ulid::from_parts(31, 2), Ulid::from_parts(31, 3));
+    let closings = [
+        save((ids().0, closed), (2, false), &[]),
+        save((ids().0, again), (3, false), &[]),
+    ];
+    for (known, opens) in [(&[2u8, 3][..], true), (&[2], false), (&[], false)] {
         let mut row = event().record;
         row.public = false;
-        if !newest {
-            row.last_event_id = row.last_event_id.increment().unwrap();
-        }
+        row.last_event_id = again;
         let status = materialization_success_status(&job(1), &event(), None, 50);
         let raw = materialized(None).raw_state_write;
         let mut stored = CompletedMaterializationJob::without_rows(job_key(), sidecar_key(), None);
@@ -555,21 +568,34 @@ fn finish_opens_row() {
             CommitFinishOperation::new(vec![FinishedMaterializationJob::Completed(stored)]);
         commit.first().unwrap();
         let held = Some(postcard::to_allocvec(&row).unwrap().into());
-        let written = commit.next(IoResult::Values(vec![None, held]));
+        let read = |after| {
+            Ok(Next::Call(IoCall::Page {
+                space: EVENT_LOG_KEYSPACE,
+                prefix: event_log_prefix(ids().0),
+                after,
+                limit: OPENING_PAGE_SIZE,
+            }))
+        };
+        assert_eq!(commit.next(IoResult::Values(vec![None, held])), read(None));
+        let opening = save(ids(), (1, true), known);
+        let after = Some(Key::from(vec![1]));
+        let first = log_page(&[&opening, &closings[0]], after.clone());
+        assert_eq!(commit.next(first), read(after));
+        let written = commit.next(log_page(&[&closings[1]], None));
         let Ok(Next::Call(IoCall::Write(writes))) = written else {
             panic!("expected the finish writes, got {written:?}");
         };
         assert!(writes.contains(&raw));
         row.public = true;
         for entry in registry_write_entries(&row).unwrap() {
-            assert_eq!(writes.contains(&entry), newest, "{}", entry.0);
+            assert_eq!(writes.contains(&entry), opens, "{known:?}, {}", entry.0);
         }
         commit.next(IoResult::Done).unwrap();
         let cache = MetadataEffect::CacheRecords {
             records: vec![row],
             generation: None,
         };
-        let done = match newest {
+        let done = match opens {
             true => Next::Then {
                 output: (),
                 calls: vec![metadata_call(cache)],
@@ -589,15 +615,16 @@ fn close_wins_batch() {
     };
     job.public = true;
     let id = ids().1.increment().unwrap();
-    let mut last = create_event(ids().0, id, "closed");
-    last.record.public = false;
+    let last = save((ids().0, id), (2, false), &[]);
     let pending = MaterializationStatusRecord::pending(&last, 45);
     let row = postcard::to_allocvec(&last.record).unwrap().into();
     let status = materialization_status_entry(&pending).unwrap().2;
 
     let mut finish = CommitFinishOperation::new(vec![first, captured(id, "closed", true)]);
     finish.first().unwrap();
-    let written = finish.next(IoResult::Values(vec![Some(status), Some(row), None]));
+    let read = finish.next(IoResult::Values(vec![Some(status), Some(row), None]));
+    assert!(matches!(read, Ok(Next::Call(IoCall::Page { .. }))));
+    let written = finish.next(log_page(&[&save(ids(), (1, true), &[]), &last], None));
     let Ok(Next::Call(IoCall::Write(writes))) = written else {
         panic!("expected the finish writes, got {written:?}");
     };
