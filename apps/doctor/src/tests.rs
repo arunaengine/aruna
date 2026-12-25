@@ -50,7 +50,7 @@ pub(crate) mod fixtures {
 
     /// A stopped node that the last release with three databases wrote with Craqle 1654f49, whose
     /// rows are of format 1.0. One graph has a replaced topic, another one only a policy.
-    pub(crate) const OLD_GRAPHS: &[u8] = include_bytes!("../tests/fixtures/old_graphs.backup");
+    const OLD_GRAPHS: &[u8] = include_bytes!("../tests/fixtures/old_graphs.backup");
 
     /// Two realms of three nodes that release 3.0.0-alpha.159 wrote until each was stopped by a kill,
     /// after `aruna-doctor migrate` of a7e94a903a. The first has creates that wait and refused

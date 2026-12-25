@@ -120,7 +120,7 @@ pub enum Commands {
         #[arg(long)]
         content_dir: Option<String>,
         /// Metadata folder (`CRAQLE_STORAGE_PATH`); defaults to `<database_dir>/craqle`. A
-        /// database of an earlier release in it has to be merged first.
+        /// node with a database of an earlier release in it is refused.
         #[arg(long)]
         craqle_path: Option<String>,
     },
@@ -157,21 +157,6 @@ pub enum Commands {
         /// `<from>/craqle`.
         #[arg(long)]
         craqle_path: Option<PathBuf>,
-    },
-    /// Bring the document sync and metadata databases of an earlier release into that of a stopped
-    /// node. Compares every row, then switches in one step and moves the old folders aside. After
-    /// a stop, run it again.
-    MergeDatabases {
-        /// Folder of the stopped node (`DATABASE_DIR`).
-        #[arg(long)]
-        database_path: PathBuf,
-        /// Metadata folder (`CRAQLE_STORAGE_PATH`); defaults to `<database_path>/craqle`.
-        #[arg(long)]
-        craqle_path: Option<PathBuf>,
-        /// Document sync database (`DOCUMENT_SYNC_STORAGE_PATH`); defaults to
-        /// `<database_path>/document-sync`.
-        #[arg(long)]
-        sync_path: Option<PathBuf>,
     },
     /// Bring a stopped node of release 3.0.0-alpha.159 into a new folder and compare every row. Run
     /// `migrate` of the image built from a7e94a903a on the old folder first. The old folder keeps

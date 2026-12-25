@@ -62,7 +62,7 @@ struct StoreCopy {
 
 /// The rows of one keyspace: their number and one hash over all keys and values in order.
 #[derive(Debug, Serialize)]
-pub(crate) struct KeyspaceCopy {
+struct KeyspaceCopy {
     name: String,
     rows: u64,
     hash: String,

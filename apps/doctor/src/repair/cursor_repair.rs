@@ -309,10 +309,7 @@ fn replace_cursor(
 
 /// The graph's applied clock, or `None` without the graph. It is read from Craqle's rows: a node
 /// start would convert the store, rebuild search and repair diagnostics in it.
-pub(crate) fn applied_dots(
-    db: &Database,
-    graph: &GraphId,
-) -> Result<Option<VectorClock>, ExplorerError> {
+fn applied_dots(db: &Database, graph: &GraphId) -> Result<Option<VectorClock>, ExplorerError> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(TERM_DOMAIN);
     hasher.update(format!("<{}>", graph.as_str()).as_bytes());

@@ -20,7 +20,6 @@ use crate::explorer::sql::{export_sql, run_sql};
 use crate::export::export_bucket;
 use crate::info::print_info;
 use crate::iroh_check::print_iroh_check;
-use crate::merge::{MergeRequest, merge_databases};
 use crate::migrate::check::{CheckRequest, check_node};
 use crate::migrate::compare::{CompareRequest, compare_nodes};
 use crate::migrate::decide::{DecideRequest, decide_realm};
@@ -48,7 +47,6 @@ mod explorer;
 mod export;
 mod info;
 mod iroh_check;
-mod merge;
 mod migrate;
 mod portal;
 mod raw_export;
@@ -216,18 +214,6 @@ async fn run_command() -> Result<(), CliError> {
                 to,
                 kind: database,
                 craqle_path,
-            })
-            .await?
-        }
-        Commands::MergeDatabases {
-            database_path,
-            craqle_path,
-            sync_path,
-        } => {
-            merge_databases(MergeRequest {
-                database_path,
-                craqle_path,
-                sync_path,
             })
             .await?
         }

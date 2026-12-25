@@ -22,7 +22,7 @@ pub(super) const PURGE_CACHE: u64 = 1 << 30;
 /// Fan-out cursors of document sync.
 const FANOUT_KEYSPACE: &str = "document-sync-fanout";
 /// Marks of the events this node published, by topic id.
-pub(crate) const PUBLISHED_KEYSPACE: &str = "document-sync-published";
+const PUBLISHED_KEYSPACE: &str = "document-sync-published";
 
 /// Rows of the node database to delete, and the topics to purge after they are gone.
 #[derive(Default)]
@@ -52,7 +52,7 @@ pub(super) fn node_realm(db: &Database) -> Result<Option<RealmId>, ExplorerError
 }
 
 /// The node's stored identity, or `None` before it has one.
-pub(crate) fn persisted_node_state(
+pub(super) fn persisted_node_state(
     db: &Database,
 ) -> Result<Option<PersistedNodeState>, ExplorerError> {
     let Some(states) = db.existing_keyspace(NODE_STATE_KEYSPACE)? else {

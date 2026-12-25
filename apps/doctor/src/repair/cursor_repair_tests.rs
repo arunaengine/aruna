@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::merge::tests::merge;
-use crate::tests::fixtures::{built_kinds, open_database, open_graphs, open_sync, write_old_node};
+use crate::tests::fixtures::{open_database, open_graphs, open_sync};
 use aruna_core::keyspaces::GRAPH_SPACE_PREFIX;
 use aruna_core::metadata::{MetadataBatch, MetadataBatchSource, MetadataEventPayload};
 use aruna_core::testing::batch_payload;
@@ -739,7 +738,8 @@ fn refuses_device_actor() {
     assert!(matches!(error, ExplorerError::Refused(_)));
 }
 
-/// After the repair Craqle opens with sync again, and the kept graph takes the new genesis.
+/// The repair writes only the cursor and its audit. Craqle then opens with sync again, and the
+/// kept graph takes the new genesis.
 #[test]
 fn apply_repairs_cursor() {
     let (temp, mut request) = replaced_replica(Setup::default());
@@ -754,9 +754,15 @@ fn apply_repairs_cursor() {
 
     assert_reconciles(temp.path());
 }
+    let before = store_state(temp.path());
 
 /// Craqle opens the node at `path` with sync, and its graph has the content of both geneses.
 fn assert_reconciles(path: &Path) {
+    let mut after = store_state(temp.path());
+    after.retain(|key, value| before.get(key) != Some(value));
+    let changed: Vec<_> = (after.keys().map(|(name, key)| (name.as_str(), key[0]))).collect();
+    let expected = [AUDIT_PREFIX, CURSOR_PREFIX].map(|kind| (CRAQLE_GRAPHS_KEYSPACE, kind));
+    assert_eq!(changed, expected);
     let replica_sync = replica_irokle(path);
     let replica = member(replica_sync.storage().database(), &replica_sync, &[]);
     replica.reconcile_irokle().unwrap();
@@ -766,36 +772,6 @@ fn assert_reconciles(path: &Path) {
         export.contains("first") && export.contains("on second"),
         "{export}"
     );
-}
-
-/// A node of an earlier release that was merged and not started since has Craqle's rows of format
-/// 1.0. The dry run changes none of them, and the repair only the cursor.
-#[test]
-fn repairs_old_rows() {
-    for kind in built_kinds() {
-        let temp = tempdir().unwrap();
-        write_old_node(temp.path(), kind);
-        merge(temp.path()).unwrap();
-        let before = store_state(temp.path());
-        let mut request = dry_request(temp.path());
-        let output = repair_output(&request).unwrap();
-        let own = &output.applied_actors[&hex::encode(node_writer().as_bytes())];
-        assert_eq!((own.sequence, own.origin.as_str()), (1, "this node"));
-        assert!(output.applied_actors.len() == 1 && output.overlap.is_empty());
-        assert_eq!(store_state(temp.path()), before);
-
-        request.apply = true;
-        assert!(repair_output(&request).unwrap().applied);
-        let mut after = store_state(temp.path());
-        after.retain(|key, value| before.get(key) != Some(value));
-        let kinds: Vec<_> = after
-            .keys()
-            .map(|(name, key)| (name.as_str(), key[0]))
-            .collect();
-        let changed = [AUDIT_PREFIX, CURSOR_PREFIX].map(|kind| (CRAQLE_GRAPHS_KEYSPACE, kind));
-        assert_eq!(kinds, changed);
-        assert_reconciles(temp.path());
-    }
 }
 
 #[test]

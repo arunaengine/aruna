@@ -379,7 +379,7 @@ pub(crate) fn open_target(target: &Path, kind: DatabaseKind) -> Result<Database,
 
 /// Lets Irokle create its keyspaces in `main`, since a keyspace keeps the options it was created
 /// with.
-pub(crate) fn create_sync(main: &Database) -> Result<(), BackupError> {
+fn create_sync(main: &Database) -> Result<(), BackupError> {
     let pressure = irokle::storage::StoragePressure::default();
     let (prefix, durability) = (SYNC_SPACE_PREFIX, Durability::Buffer);
     let opened = irokle::DatabaseStorage::open_shared(main.clone(), prefix, durability, pressure);
@@ -448,8 +448,7 @@ mod tests {
     };
     use super::{DatabaseKind, restore_backup};
     use crate::bundle::tests::identity;
-    use crate::merge::tests::assert_old_graphs;
-    use crate::tests::fixtures::{OLD_GRAPHS, built_kinds, named_kind};
+    use crate::tests::fixtures::{built_kinds, named_kind};
     use crate::tests::fixtures::{open_database, open_graphs, open_sync};
     use aruna::backup::{BackupSources, write_backup};
     use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
@@ -645,19 +644,6 @@ mod tests {
             assert_eq!(read_value(&graphs, GRAPH_ROWS, "key").unwrap(), b"metadata");
             let head = std::fs::read(target.join("git/one.git/HEAD")).unwrap();
             assert_eq!(head, b"ref: refs/heads/main\n");
-        }
-    }
-
-    // The marker rows of the new database hide no step that turns old graphs into the new format.
-    #[test]
-    fn old_graphs_restore() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("old.backup");
-        std::fs::write(&file, OLD_GRAPHS).unwrap();
-        for kind in built_kinds() {
-            let target = dir.path().join(kind.label());
-            restore_backup(&file, &target, kind).unwrap();
-            assert_old_graphs(&target);
         }
     }
 
