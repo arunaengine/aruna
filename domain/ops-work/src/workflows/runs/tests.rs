@@ -920,12 +920,21 @@ async fn recovers_from_log() {
     assert_eq!(start.resume_lineage, Some(record.run_id.to_string()));
 
     // A new log line without a finished task is no progress, so this was the last attempt.
+    let begin = RunLogEntry::Begin {
+        run_start_json: json!({"run": "again"}),
+    };
     let line = RunLogEntry::Change {
         seq: 2,
         change_json: json!({"task": 1}),
     };
-    let append = AppendLogOperation::new(record.run_id, line);
-    drive(append, context).await.unwrap();
+    // The attempt begins the log again; the same start right after it is stored once.
+    for entry in [begin.clone(), begin.clone(), line.clone()] {
+        let append = AppendLogOperation::new(record.run_id, entry);
+        drive(append, context).await.unwrap();
+    }
+    let log = LoadLogOperation::new(record.run_id);
+    let log = drive(log, context).await.unwrap();
+    assert_eq!(log[0].entries[2..], [begin, line]);
     let last = InterruptRunOperation::new(record.run_id, true, "channel closed");
     let ended = drive(last.since(Some(&resumed)), context).await;
     assert_eq!(ended, Ok(Interrupted::Exhausted));
