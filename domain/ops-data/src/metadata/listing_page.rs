@@ -93,6 +93,7 @@ impl Operation for RecordPageOperation {
             PageStage::Waiting(targets) => self.waiting(targets, result),
             PageStage::Live(mut live) => {
                 let turn = live.next(result)?;
+                self.stage = PageStage::Live(live);
                 Ok(self.finished(turn))
             }
         }

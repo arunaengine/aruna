@@ -458,3 +458,19 @@ async fn claims_by_path() {
     let exact = PathClaimsOperation::new(group(1), "profiles/a");
     assert_eq!(store.claims(exact).await, Some(vec![1, 2]));
 }
+
+// The deletions of the records are read in batches, and a walk goes on behind the first batch.
+#[tokio::test]
+async fn lifecycle_batches_continue() {
+    let rows: Vec<_> = (1..=1_025).map(|id| record(group(1), id, id)).collect();
+    let store = Store::new(&rows).await;
+    let claims = PathClaimsOperation::below(Some(group(1)), "datasets", 2_048);
+    let mut scan = walk(Created, Some(group(1)));
+    scan.pending = false;
+
+    let found = drive(claims, &store.context).await;
+    let page = drive(RecordPageOperation::new(scan, 2_048), &store.context).await;
+
+    assert_eq!(found.unwrap().unwrap().len(), rows.len());
+    assert_eq!(page.unwrap().records, rows);
+}

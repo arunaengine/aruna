@@ -66,7 +66,11 @@ impl Operation for PathClaimsOperation {
             ClaimStage::Group => self.grouped(result),
             ClaimStage::Claims => self.claimed(result),
             ClaimStage::Records => self.records(result.values()?),
-            ClaimStage::Live(mut live) => Ok(some(live.next(result)?)),
+            ClaimStage::Live(mut live) => {
+                let turn = live.next(result)?;
+                self.stage = ClaimStage::Live(live);
+                Ok(some(turn))
+            }
         }
     }
 

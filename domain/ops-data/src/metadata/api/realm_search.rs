@@ -475,7 +475,7 @@ impl NodeSearchOperation {
     }
 }
 
-/// How the search fanout asks each node: deeper for nodes a cursor resumes.
+/// How the search fanout asks each node: deeper for each further page.
 #[derive(Debug, PartialEq)]
 struct SearchCalls {
     realm_id: RealmId,
@@ -489,7 +489,7 @@ struct SearchCalls {
 
 impl SearchCalls {
     fn search(&self, ask: &NodeAsk, target: SearchTarget) -> Effect {
-        let limit = resume_fetch_limit(&self.resume, ask.node, self.page_size, SEARCH_DEPTH);
+        let limit = resume_fetch_limit(&self.resume, self.page_size, SEARCH_DEPTH);
         let target = (target, ask.shards.clone());
         let search = NodeSearchOperation::new(target, self.ask.clone(), limit, self.deadline_ms);
         Effect::SubOperation(boxed_suboperation(search, |result| {
@@ -898,12 +898,57 @@ mod call_tests {
             ..request(ApiQueryMode::Distributed, 2, Some(cursor))
         });
         assert!(matches!(second.first(), Ok(Next::Call(IoCall::Child(_)))));
-        let limit = resume_fetch_limit(&second.resume, node(2), 2, SEARCH_DEPTH);
+        let limit = resume_fetch_limit(&second.resume, 2, SEARCH_DEPTH);
         assert_eq!(limit, 4);
         let Ok(Next::Done(page_two)) = second.next(page_parts(limit)) else {
             panic!("expected the last page");
         };
         assert_eq!(page_two.hits, vec![hit("./c", 0.7)]);
         assert_eq!(page_two.next_cursor, None);
+    }
+
+    // A retried shard comes from the node of another one. Its hits behind the kept place must not
+    // be passed over by a later hit of that node.
+    #[test]
+    fn retry_preserves_order() {
+        let part = |owner, name: &str, score| NodeSearchResult {
+            node_id: node(owner),
+            hits: vec![hit(name, score)],
+            saturated: true,
+        };
+        let parts = vec![part(1, "./top", 0.9), part(2, "./last", 0.7)];
+        let first = paginate(parts, None, 1, SEARCH_DEPTH);
+        let mark = first.next.unwrap().watermark;
+        let parts = vec![part(2, "./last", 0.7), part(2, "./top", 0.9)];
+        let retry = paginate(parts, Some(mark), 1, SEARCH_DEPTH);
+        assert!(retry.hits.is_empty());
+        assert!(retry.next.is_some());
+    }
+
+    // Two nodes answer for the same shard in turn, and the search still ends.
+    #[test]
+    fn moving_shard_advances() {
+        let ranked = [hit("./top", 0.9), hit("./next", 0.8)];
+        let mut resume = HashMap::new();
+        let mut mark = None;
+        let mut scores = Vec::new();
+        for owner in [1u8, 2, 1, 2] {
+            let parts = [1u8, 2].into_iter().map(|seed| {
+                let limit = resume_fetch_limit(&resume, 1, SEARCH_DEPTH);
+                let take = if seed == owner { limit } else { 0 };
+                let hits: Vec<_> = ranked.iter().take(take).cloned().collect();
+                NodeSearchResult {
+                    node_id: node(seed),
+                    saturated: hits.len() >= limit,
+                    hits,
+                }
+            });
+            let page = paginate(parts.collect(), mark.take(), 1, SEARCH_DEPTH);
+            scores.extend(page.hits.into_iter().map(|hit| hit.score));
+            let Some(next) = page.next else { break };
+            mark = Some(next.watermark);
+            resume = next.resume.into_iter().collect();
+        }
+        assert_eq!(scores, vec![0.9, 0.8]);
     }
 }
