@@ -631,6 +631,27 @@ async fn upload_steps(mounts: &Mounts) -> TestResult<()> {
     Ok(())
 }
 
+// A new file may take the name of a deleted one before it is saved.
+#[tokio::test]
+async fn rename_onto_deleted() -> TestResult<()> {
+    let mounts = Mounts::start(true, None).await?;
+    let result = onto_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn onto_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.smb.ok_or("no SMB listener")?;
+    let mut client = SmbClient::login(address, &mounts.keys, BUCKET).await?;
+    for (name, data) in [("saved.txt", b"saved".as_slice()), ("empty.txt", b"")] {
+        mounts.put(name, b"old").await?;
+        mounts.delete(name).await?;
+        smb_creates(&mut client, ("new.txt", Some(name)), data).await?;
+        assert_eq!(mounts.get(name).await?, data, "{name}");
+    }
+    Ok(())
+}
+
 /// An SMB edit whose file S3 replaced meanwhile is refused and kept for recovery; the share then
 /// shows the S3 version, and the next edit of the file is saved again.
 async fn replaced_steps(mounts: &Mounts) -> TestResult<()> {

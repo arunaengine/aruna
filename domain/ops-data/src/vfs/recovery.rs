@@ -72,6 +72,8 @@ pub struct VfsReceiptOperation {
     step: ReceiptStep,
     receipt: Option<VfsReceipt>,
     life_id: Option<Ulid>,
+    /// The deleted version at the name an unpublished file moved to.
+    predecessor: Option<Ulid>,
     keys: Vec<VfsKey>,
 }
 
@@ -121,6 +123,7 @@ impl VfsReceiptOperation {
             step: ReceiptStep::Synced,
             receipt: None,
             life_id: None,
+            predecessor: None,
             keys: Vec::new(),
         }
     }
@@ -164,6 +167,10 @@ impl VfsReceiptOperation {
         self.keys.clear();
         if let ReceiptChange::DirectoryRename { .. } = &receipt.change {
             self.life_id = super::live_life(head.as_ref());
+        }
+        if let ReceiptChange::UnpublishedRename { .. } = &receipt.change {
+            let deleted = head.as_ref().filter(|head| head.life_id.is_none());
+            self.predecessor = deleted.map(|head| head.version_id);
         }
         if let ReceiptChange::FilePublish {
             key,
@@ -350,7 +357,7 @@ impl VfsReceiptOperation {
                         handle_id: *handle_id,
                         identity: HandleIdentity::File(FileIdentity::Unpublished {
                             token: *token,
-                            predecessor: None,
+                            predecessor: self.predecessor,
                         }),
                         base_size: None,
                         clear_dirty: false,
