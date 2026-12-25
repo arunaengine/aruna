@@ -568,6 +568,14 @@ impl McpServer {
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<RunScriptInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
         let auth = request_auth(&parts)?;
+        // A run on the caller's own device never leaves it.
+        if input.target != Some(ExecutionTarget::Local) {
+            let node = self.bucket_node((&parts, &auth), &input.bucket, None, SCRIPTS_FOLDER);
+            if let Some(node_id) = node.await? {
+                let started = self.forward(&parts, node_id, "run_script", &input).await?;
+                return Ok(Json(started));
+            }
+        }
         let extras = tool_extras("run_script", &input)?;
         let plan = plan_script(input)?;
         let bearer = request_bearer(&parts);
