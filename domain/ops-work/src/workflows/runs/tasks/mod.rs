@@ -1013,10 +1013,13 @@ impl RunTaskOperation {
         }
     }
 
-    /// Whether the job taken over from an earlier start ended before the realm's records of it go.
+    /// Whether the last that is known of a job taken over from an earlier start is older than what
+    /// the realm keeps of ended jobs. A job that still runs has records.
     fn ended_long_ago(&self) -> bool {
-        let ended = self.prior_times.and_then(|(_, ended)| ended);
-        ended.is_some_and(|ended| self.now_ms.saturating_sub(ended) > RETENTION_MS)
+        self.prior_times.is_some_and(|(started, ended)| {
+            let last = ended.or(started).unwrap_or(self.run.created_at_ms);
+            self.now_ms.saturating_sub(last) > RETENTION_MS
+        })
     }
 
     fn polled_local(&mut self, job_id: JobId, result: IoResult) -> TaskNext {

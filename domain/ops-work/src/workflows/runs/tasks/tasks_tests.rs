@@ -2306,10 +2306,17 @@ fn adopts_uncached_finished() {
 fn recovers_pruned_job() {
     use aruna_core::structs::execution::workflow_run::WorkflowCacheRecord;
 
-    for (local_only, gone) in [(false, false), (true, false), (false, true)] {
+    // The coordinator that waited for the last job was gone when it ended.
+    for (local_only, gone, ended) in [
+        (false, false, Some(5)),
+        (true, false, Some(5)),
+        (false, true, Some(5)),
+        (false, true, None),
+    ] {
         let mut run = sample_run();
         run.attempts = 2;
         run.local_only = local_only;
+        run.created_at_ms = 5;
         let mut start = start_task();
         start.task_id = Some(1);
         start.name = "run-1-1".into();
@@ -2321,7 +2328,7 @@ fn recovers_pruned_job() {
         side.task_id = 7;
         side.task_key = format!("{key}/run-7-1");
         side.child_job_id = Some(old_job);
-        side.finished_at_ms = Some(5);
+        side.finished_at_ms = ended;
 
         let pruned_result = || match (local_only, gone) {
             (false, false) => child(Err::<Option<FamilyView>, _>(JobRouteError::Pruned)),
