@@ -37,6 +37,7 @@ use aruna_ops_data::metadata::forward::authorized_create::{
     AuthorizedCreateOperation, DocumentCreate,
 };
 use aruna_ops_data::metadata::forward::write::MetadataWriteError;
+use aruna_ops_data::metadata::left_out::{UnknownProperties, check_dropped};
 use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::metadata::update_document::UpdateDocumentError;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
@@ -204,6 +205,14 @@ pub fn commit_message(message: Option<String>) -> ServerResult<Option<String>> {
         ));
     }
     Ok(Some(message.to_string()))
+}
+
+/// Checks a whole crate before its save: refuses values that the save would drop as invalid and
+/// answers the property names that it does not keep. Large crates do not hold up other requests.
+pub async fn unknown_properties(jsonld: &str) -> ServerResult<Option<UnknownProperties>> {
+    let jsonld = jsonld.to_string();
+    let checked = tokio::task::spawn_blocking(move || check_dropped(&jsonld)).await;
+    Ok(checked.map_err(|error| ServerError::InternalError(error.into()))??)
 }
 
 pub async fn run_create_metadata(

@@ -638,6 +638,8 @@ impl McpServer {
         let auth = request_auth(parts)?;
         let group_id = parse_group(&input.group_id)?;
         let jsonld = stored_crate(self, &auth, &input.rocrate.0).await?;
+        let unknown = crate::metadata::unknown_properties(&jsonld).await;
+        let unknown = unknown.map_err(write_error)?;
         let ctx = self.state.get_ctx();
         let resolved = drive(
             aruna_ops_data::git::location::resolve(ctx.node_id(), &auth, group_id, None),
@@ -674,7 +676,7 @@ impl McpServer {
         )
         .await
         .ok();
-        let summary = crate::metadata::model::MetadataDocumentSummary::from(&record);
+        let summary = crate::metadata::model::MetadataDocumentSummary::saved(&record, unknown);
         Ok(Json(JsonPayload(
             serde_json::to_value(summary).map_err(internal_error)?,
         )))
@@ -708,6 +710,8 @@ impl McpServer {
             .await
             .map_err(server_error)?;
         let jsonld = rocrate_json(&normalized)?;
+        let unknown = crate::metadata::unknown_properties(&jsonld).await;
+        let unknown = unknown.map_err(update_error)?;
         let updated = aruna_runner::driver::drive(
             RouteUpdateOperation::new(
                 (
@@ -732,7 +736,7 @@ impl McpServer {
         .await
         .map_err(ServerError::from)
         .map_err(update_error)?;
-        let summary = crate::metadata::model::MetadataDocumentSummary::from(&updated);
+        let summary = crate::metadata::model::MetadataDocumentSummary::saved(&updated, unknown);
         Ok(Json(JsonPayload(
             serde_json::to_value(summary).map_err(internal_error)?,
         )))
