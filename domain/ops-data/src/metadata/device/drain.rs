@@ -636,15 +636,21 @@ fn queue_rows(result: IoResult) -> Result<QueueRows, IoError> {
 
 /// Authorization, target and payload verdicts do not improve by waiting.
 fn permanent(error: &MetadataWriteError) -> bool {
-    matches!(
-        error,
+    match error {
         MetadataWriteError::Unauthorized
-            | MetadataWriteError::Forbidden
-            | MetadataWriteError::NotFound
-            | MetadataWriteError::Update(UpdateDocumentError::MetadataError(
+        | MetadataWriteError::Forbidden
+        | MetadataWriteError::NotFound => true,
+        MetadataWriteError::Create(CreateDocumentError::MetadataError(error))
+        | MetadataWriteError::Update(UpdateDocumentError::MetadataError(error)) => {
+            matches!(
+                error,
                 MetadataError::InvalidInput(_)
-            ))
-    )
+                    | MetadataError::Validation(_)
+                    | MetadataError::ProfileValidation(_)
+            ) && !error.is_transient()
+        }
+        _ => false,
+    }
 }
 
 /// Backoff before the entry is minted: nothing has been forwarded yet.
@@ -1075,5 +1081,63 @@ mod tests {
             next: None,
         };
         assert_eq!(pending.next(page), Ok(Next::Done(false)));
+    }
+
+    #[test]
+    fn invalid_create_fails() {
+        // Structural and Profile rejections fail permanently; unavailable Profiles still retry.
+        use aruna_core::metadata::{
+            MetadataValidationViolation, ProfileValidationCompleteness, ProfileValidationFinding,
+            ProfileValidationSeverity,
+        };
+        let violation = MetadataValidationViolation {
+            code: "missing_root".to_string(),
+            message: "root dataset missing".to_string(),
+            pointer: "/@graph".to_string(),
+            entity_id: None,
+        };
+        let validation: MetadataWriteError =
+            CreateDocumentError::MetadataError(MetadataError::Validation(vec![violation])).into();
+        let finding = |code: &str| ProfileValidationFinding {
+            code: code.to_string(),
+            severity: ProfileValidationSeverity::Violation,
+            focus_node: None,
+            path: None,
+            rule: "sh:minCount".to_string(),
+            message: "missing".to_string(),
+            profile_revision: None,
+            completeness: ProfileValidationCompleteness::Complete,
+        };
+        let profile: MetadataWriteError = CreateDocumentError::MetadataError(
+            MetadataError::ProfileValidation(vec![finding("constraint_violation")]),
+        )
+        .into();
+        let transient: MetadataWriteError = CreateDocumentError::MetadataError(
+            MetadataError::ProfileValidation(vec![finding("profile_unavailable")]),
+        )
+        .into();
+        assert!(permanent(&validation));
+        assert!(permanent(&profile));
+        assert!(!permanent(&transient));
+
+        let mut draft = entry();
+        let document_id = Ulid::from_bytes([4; 16]);
+        draft.state = PublishState::Publishing {
+            document_id,
+            due_at_ms: 1,
+            attempts: 1,
+        };
+        let failed = entry_with_state(
+            &draft,
+            PublishState::Failed {
+                reason: validation.to_string(),
+                retryable: false,
+                document_id: None,
+            },
+        );
+        let expected = outside_call(IoCall::Write(vec![publish_entry(&failed).unwrap()]));
+        let mut forward = forwarding(draft);
+        forward.document_id = document_id;
+        assert_eq!(forward.created(Err(validation)), Ok(Next::Call(expected)));
     }
 }
