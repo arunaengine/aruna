@@ -194,13 +194,13 @@ impl McpServer {
         let check = versions::get_check(self.handler_state(), realm(), path()).await;
         let schema = versions::get_schema(self.handler_state(), realm(), path()).await;
         let graph = versions::get_graph(self.handler_state(), realm(), path()).await;
-        let (version, check, graph) = (value(version)?, value(check)?, value(graph)?);
+        let (version, check) = (value(version)?, value(check)?);
         Ok(Json(JsonPayload(json!({
             "version": version,
             "files": entry_file,
             "check": check,
             "schema": schema.ok().map(|body| body.0),
-            "graph": graph,
+            "graph": graph.ok().map(|body| body.0),
         }))))
     }
 
