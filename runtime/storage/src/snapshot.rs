@@ -21,6 +21,13 @@ pub const GIT_KEYSPACE: &str = "git";
 /// The store prefixes in stream order: node, document sync, metadata.
 pub const PREFIXES: [&str; 3] = [MAIN_PREFIX, SYNC_PREFIX, METADATA_PREFIX];
 
+/// Whether a backup leaves out this path below the Git folder. It is a lock or the link of a
+/// repository to the program of the node, which makes it again before it serves the repository.
+pub fn skips_git(path: &str) -> bool {
+    let inner = path.split_once('/').map(|(_, inner)| inner);
+    path.ends_with(".lock") || inner == Some("hooks/pre-receive")
+}
+
 const SNAPSHOT_MAGIC: &[u8] = b"ARUNA_DB_SNAPSHOT";
 const SNAPSHOT_VERSION: u16 = 1;
 const RECORD_BEGIN_KEYSPACE: u8 = 1;
@@ -217,7 +224,7 @@ impl<W: Write> SnapshotWriter<W> {
     }
 
     /// Writes the files below `dir` in name order, keyed by relative path; a directory's key ends
-    /// with `/`. Names `skip` accepts and entries that vanish meanwhile are left out. `hold` runs
+    /// with `/`. Paths `skip` accepts and entries that vanish meanwhile are left out. `hold` runs
     /// for each top level directory, and its value is kept while that directory is read.
     pub fn tree<G>(
         &mut self,
@@ -249,10 +256,10 @@ impl<W: Write> SnapshotWriter<W> {
                 )
                 .into());
             };
-            if skip(&name) {
+            let path = format!("{relative}{name}");
+            if skip(&path) {
                 continue;
             }
-            let path = format!("{relative}{name}");
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
