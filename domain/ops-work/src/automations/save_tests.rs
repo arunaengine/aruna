@@ -7,16 +7,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aruna_compute::registry::ExecutorRegistry;
+use aruna_core::automation::keys::record_key;
 use aruna_core::automation::record::{
     Automation, Lifecycle, Spec, Stage, StageKind, Trigger, When,
 };
 use aruna_core::automation::scope::{Audience, Scope};
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
-use aruna_core::keyspaces::{AUTOMATIONS_KEYSPACE, WORKFLOW_KEYSPACE, WORKFLOW_VERSION_KEYSPACE};
+use aruna_core::keyspaces::{
+    AUTOMATIONS_KEYSPACE, WORKFLOW_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_VERSION_KEYSPACE,
+};
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow::{
     StoredWorkflowLanguage, WorkflowRecord, WorkflowVisibility, workflow_key,
 };
+use aruna_core::structs::execution::workflow_run::{RunState, run_key};
 use aruna_core::structs::identity::features::{Feature, FeatureMode};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowError, WorkflowHost};
@@ -582,7 +586,7 @@ async fn commits_bundle_atomically() {
 
     // Deleting the linked workflow atomically clears `automation.workflow_id`.
     drive(
-        DeleteWorkflowOperation::new(&env.owner, workflow_id),
+        DeleteWorkflowOperation::new((&env.owner, env.node), workflow_id),
         &env.ctx,
     )
     .await
@@ -923,4 +927,101 @@ fn table_writes_checked() {
     request.next(read(&stored)).unwrap();
     assert_eq!(request.next(config()), Ok(Next::Call(check())));
     assert_eq!(request.next(refused()), Err(lake_refused()));
+}
+
+/// A stage that runs version 1 of `workflow_id`.
+fn run_stage(workflow_id: Ulid) -> Spec {
+    let mut spec = placeholder_spec();
+    spec.stages = vec![Stage {
+        name: "run".into(),
+        needs: None,
+        when: When::Passed,
+        kind: StageKind::Run {
+            workflow_id,
+            version: 1,
+            values_json: "{}".into(),
+            inputs_json: None,
+            output_bucket: None,
+            output_prefix: None,
+            placement_site: None,
+            secrets: BTreeMap::new(),
+            provenance_crate: false,
+        },
+    }];
+    spec
+}
+
+// A workflow stays while a run of this node or an automation that can still fire needs it.
+#[tokio::test]
+async fn used_workflow_stays() {
+    let env = Env::new().await;
+    let workflow_id = Ulid::from_bytes([31; 16]);
+    let mut workflow = WorkflowRecord {
+        workflow_id,
+        group_id: env.group,
+        name: "used".into(),
+        description: None,
+        language: StoredWorkflowLanguage::Uwe,
+        visibility: WorkflowVisibility::Public,
+        version_count: 1,
+        edam_formats: Vec::new(),
+        created_by: env.owner.user_id,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        automation_id: None,
+    };
+    let store = async |workflow: &WorkflowRecord| {
+        let row = workflow.to_bytes().unwrap();
+        env.write_row(WORKFLOW_KEYSPACE, workflow_key(workflow_id), row)
+            .await;
+    };
+    let refusal = async || {
+        let delete = DeleteWorkflowOperation::new((&env.owner, env.node), workflow_id);
+        match drive(delete, &env.ctx).await {
+            Err(CatalogError::Conflict(reason)) => reason,
+            other => panic!("the workflow is still in use: {other:?}"),
+        }
+    };
+    store(&workflow).await;
+
+    let run_id = Ulid::from_bytes([32; 16]);
+    let mut run = env.sample_run(run_id, workflow_id, RunState::Queued, None);
+    let row = run.to_bytes().unwrap();
+    env.write_row(WORKFLOW_RUN_KEYSPACE, run_key(run_id), row)
+        .await;
+    assert!(refusal().await.contains("run"));
+
+    // The copy of a run of another node may never hear of its end, so it holds nothing back.
+    run.node_id = aruna_ops_identity::testing::node(99);
+    let row = run.to_bytes().unwrap();
+    env.write_row(WORKFLOW_RUN_KEYSPACE, run_key(run_id), row)
+        .await;
+
+    let mut auto = env.create_active(env.base_spec()).await;
+    auto.spec = run_stage(workflow_id);
+    let store_auto = async |auto: &Automation| {
+        let row = auto.to_bytes().unwrap();
+        env.write_row(AUTOMATIONS_KEYSPACE, record_key(auto.automation_id), row)
+            .await;
+    };
+    for lifecycle in [
+        Lifecycle::WaitingForApproval,
+        Lifecycle::Active,
+        Lifecycle::Paused,
+    ] {
+        auto.lifecycle = lifecycle;
+        store_auto(&auto).await;
+        assert!(refusal().await.contains("automation"));
+    }
+
+    // An automation of another group counts without its name, and only while it may use it.
+    auto.group_id = Ulid::from_bytes([33; 16]);
+    auto.name = "secret plan".into();
+    store_auto(&auto).await;
+    let reason = refusal().await;
+    assert!(!reason.contains(&auto.name) && !reason.contains(&auto.group_id.to_string()));
+    workflow.visibility = WorkflowVisibility::Group;
+    store(&workflow).await;
+    let delete = DeleteWorkflowOperation::new((&env.owner, env.node), workflow_id);
+    assert_eq!(drive(delete, &env.ctx).await, Ok(()));
 }

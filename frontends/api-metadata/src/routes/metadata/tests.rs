@@ -870,35 +870,25 @@ async fn unbuildable_entity_refused() {
     let document_id =
         create_linking_doc(&test, auth, group, "datasets/terms", "Terms", true, &[]).await;
     drain_metadata_background(test.state.as_ref()).await;
-    let file = |id: &str| json!({"@id": id, "@type": "File", "name": "a"});
-    let person = |field: &str, value: Value| {
-        let mut entity = json!({"@id": "#a", "@type": "Person", "name": "a"});
-        entity[field] = value;
-        entity
-    };
-    for (data, entity, named) in [
-        (true, file("./data/my file.txt"), "./data/my file.txt"),
+    for (field, value, named) in [
+        ("@type", json!("My Type"), "My Type"),
+        ("my field", json!("x"), "my field"),
         (
-            true,
-            file("s3://bucket/my file.txt"),
-            "s3://bucket/my file.txt",
-        ),
-        (false, person("@id", json!("#a b")), "#a b"),
-        (false, person("@type", json!("My Type")), "My Type"),
-        (false, person("my field", json!("x")), "my field"),
-        (false, person("author", json!({"@id": "#c d"})), "#c d"),
-        (
-            false,
-            person("headline", json!({"@value": "x", "@language": "de_DE"})),
+            "headline",
+            json!({"@value": "x", "@language": "de_DE"}),
             "de_DE",
         ),
     ] {
-        let (state, auth) = (State(test.state.clone()), RealmAuth(test.auth.clone()));
-        let (bearer, path) = (Extension(None), Path(document_id.clone()));
-        let answer = match data {
-            true => add_data_entity(state, auth, bearer, path, JsonBody(entity)).await,
-            false => add_contextual_entity(state, auth, bearer, path, JsonBody(entity)).await,
-        };
+        let mut entity = json!({"@id": "#a", "@type": "Person", "name": "a"});
+        entity[field] = value;
+        let answer = add_contextual_entity(
+            State(test.state.clone()),
+            RealmAuth(test.auth.clone()),
+            Extension(None),
+            Path(document_id.clone()),
+            JsonBody(entity),
+        )
+        .await;
         let Err(ServerError::BadRequestReason(reason)) = answer else {
             panic!("{named} is not refused by its terms: {answer:?}");
         };
@@ -914,6 +904,98 @@ async fn unbuildable_entity_refused() {
     )
     .await;
     assert!(exported.is_ok(), "{:?}", exported.err());
+}
+
+#[tokio::test]
+async fn spaced_ids_meet() {
+    // An id with a space names the same entry in a whole crate, in a single entry, in a reference
+    // and in a removal. The text of its `contentUrl` and of a licence stays as it was sent.
+    let test = setup_state().await;
+    let (group, auth) = (test.group_id, test.auth.clone());
+    let document_id =
+        create_linking_doc(&test, auth, group, "datasets/spaced", "Spaced", true, &[]).await;
+    drain_metadata_background(test.state.as_ref()).await;
+    let export = async || {
+        let exported = export_metadata_rocrate(
+            State(test.state.clone()),
+            Extension(None),
+            Extension(None),
+            Path(document_id.clone()),
+            Query(RoCrateExportParams::default()),
+        );
+        let (_, Json(exported)) = exported.await.unwrap();
+        projected(exported).rocrate
+    };
+    let file = |name: &str| {
+        json!({"@id": "./data/my file [1].txt", "@type": "File", "name": name,
+            "contentUrl": "s3://bucket/my file [1].txt", "license": "CC BY 4.0",
+            "author": {"@id": "#Ada L"}})
+    };
+    let files = |crated: &Value| -> Vec<Value> {
+        let entities = crated["@graph"].as_array().unwrap().iter();
+        let files = entities.filter(|entity| entity["contentUrl"].is_string());
+        files.cloned().collect()
+    };
+
+    let mut whole = export().await;
+    let entities = whole["@graph"].as_array_mut().unwrap();
+    let root = entities
+        .iter_mut()
+        .find(|entity| entity["name"] == "Spaced");
+    root.unwrap()["hasPart"] = json!([{"@id": "./data/my file [1].txt"}]);
+    entities.push(file("first"));
+    entities.push(json!({"@id": "#Ada L", "@type": "Person", "name": "Ada"}));
+    let _ = replace_metadata_rocrate(
+        State(test.state.clone()),
+        RealmAuth(test.auth.clone()),
+        Extension(None),
+        Path(document_id.clone()),
+        JsonBody(ReplaceRoCrateRequest {
+            rocrate: whole,
+            public: None,
+            message: None,
+            expected_revision: None,
+        }),
+    )
+    .await
+    .unwrap();
+    drain_metadata_background(test.state.as_ref()).await;
+    let first = files(&export().await);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["@id"], "./data/my%20file%20%5B1%5D.txt");
+    assert_eq!(first[0]["author"]["@id"], "#Ada%20L");
+
+    let (_, Json(added)) = add_data_entity(
+        State(test.state.clone()),
+        RealmAuth(test.auth.clone()),
+        Extension(None),
+        Path(document_id.clone()),
+        JsonBody(file("second")),
+    )
+    .await
+    .unwrap();
+    drain_metadata_background(test.state.as_ref()).await;
+    let second = files(&export().await);
+    let mut expected = first;
+    expected[0]["name"] = json!("second");
+    assert_eq!(second, expected);
+    assert_eq!(second[0]["contentUrl"], "s3://bucket/my file [1].txt");
+    assert_eq!(second[0]["license"], "CC BY 4.0");
+
+    let _ = remove_data_entity(
+        State(test.state.clone()),
+        RealmAuth(test.auth.clone()),
+        Extension(None),
+        Path(document_id.clone()),
+        Query(RemovalQuery {
+            id: "./data/my file [1].txt".to_string(),
+            expected_revision: added.revision.unwrap(),
+        }),
+    )
+    .await
+    .unwrap();
+    drain_metadata_background(test.state.as_ref()).await;
+    assert!(files(&export().await).is_empty());
 }
 
 #[tokio::test]

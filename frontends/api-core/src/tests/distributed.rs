@@ -281,6 +281,8 @@ pub async fn write(state: &ServerState, key_space: &'static str, key: Vec<u8>, v
 enum Split {
     /// Two shards split at `m`: this node coordinates the lower one, the peer the upper one.
     Shards,
+    /// Two shards split at `m`: the peer coordinates the lower one, this node the upper one.
+    Swapped,
     /// One range the peer coordinates, with a copy on this node.
     PeerOnly,
     /// One range this node coordinates, with a copy on the peer.
@@ -298,6 +300,10 @@ fn record(state: &ServerState, owner_group: Ulid, bucket: &str, split: Split) ->
     let layout = match split {
         Split::Shards => {
             let nodes = [(member(1), node_id(LOCAL)), (member(2), node_id(PEER))];
+            shard_layout(root.set_id(), &nodes, &["m".to_string()], 0)
+        }
+        Split::Swapped => {
+            let nodes = [(member(2), node_id(PEER)), (member(1), node_id(LOCAL))];
             shard_layout(root.set_id(), &nodes, &["m".to_string()], 0)
         }
         Split::PeerOnly => {
@@ -342,6 +348,11 @@ pub async fn distribute(
     bucket: &str,
 ) -> DistributionSnapshot {
     install(state, owner_group, bucket, Split::Shards).await
+}
+
+/// Splits `bucket` into two shards: the peer coordinates keys below `m`, this node the rest.
+pub async fn distribute_swapped(state: &ServerState, owner_group: Ulid, bucket: &str) {
+    install(state, owner_group, bucket, Split::Swapped).await;
 }
 
 /// Makes `bucket` one range the peer coordinates, which this node keeps a copy of.

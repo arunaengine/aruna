@@ -459,12 +459,14 @@ impl Operation for ListingOperation {
                 let Some(mut page) = self.page.take() else {
                     return Err(PageFailure::Retry("the gathered page is gone".to_string()));
                 };
-                // A failed listing ends the gathered page; the walk lists it again from its cursor.
+                // A failed listing, or one that stays at its cursor, ends the gathered page; the
+                // walk lists on from that cursor and fails when it still gets nowhere.
                 let Ok(more) = more else {
                     return Ok(self.end(Ok(page)));
                 };
                 if more.connector != page.connector
                     || more.secret_fingerprint != page.secret_fingerprint
+                    || more.next_cursor == page.next_cursor
                 {
                     return Ok(self.end(Ok(page)));
                 }

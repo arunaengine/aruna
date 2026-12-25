@@ -8,6 +8,7 @@ use aruna_core::metadata::MetadataBatch;
 use aruna_core::metadata::MetadataBatchSource;
 use aruna_core::metadata::MetadataCrateRequest;
 use aruna_core::metadata::MetadataGraphPolicy;
+use aruna_core::metadata::MetadataQuadOp;
 use aruna_core::metadata::MetadataRequestDurability;
 use aruna_core::metadata::protocol::{MetadataReadError, metadata_read_error};
 pub(super) fn memory_handle(storage: StorageHandle) -> (TempDir, DriverContext) {
@@ -266,6 +267,94 @@ async fn patch_reads_words() {
         let state = graph_state(&handle, &graph_iri).await;
         assert!(state.iter().all(|(held, ..)| !held.contains("flow")));
     }
+}
+
+#[tokio::test]
+async fn old_spelling_found() {
+    // An entry that was stored before ids were encoded is changed and removed under the id it has.
+    let graph_iri = "urn:fixture:aruna:rocrate:1.2";
+    let (_storage_dir, storage) = auth_storage();
+    let (_metadata_dir, handle) = memory_handle(storage);
+    let request = ApplyRoCrateRequest {
+        graph_iri: graph_iri.to_string(),
+        jsonld: ROCRATE_12.to_string(),
+        policy: MetadataGraphPolicy {
+            public: true,
+            permission_paths: Vec::new(),
+        },
+        durability: MetadataRequestDurability::Durable,
+        deterministic_actor: None,
+    };
+    send_metadata_effect(&handle, MetadataEffect::ApplyRoCrate { request }).await;
+    let plan = async |counter, source| {
+        let plan = MetadataEffect::PlanBatch {
+            graph_iri: graph_iri.to_string(),
+            actor: [2u8; 32],
+            counter,
+            source,
+        };
+        match send_metadata_effect(&handle, plan).await {
+            Event::Metadata(MetadataEvent::BatchPlanned { batch, .. }) => Some(batch),
+            Event::Metadata(MetadataEvent::Error { .. }) => None,
+            event => panic!("expected a planned batch, got {event:?}"),
+        }
+    };
+    let file = |id: &str, name: &str| MetadataBatchSource::UpsertDataEntity {
+        jsonld: format!(r#"{{"@id":"{id}","@type":"File","name":"{name}"}}"#),
+    };
+    let mut added = plan(1, file("./scan%25[1].png", "scan")).await.unwrap();
+    let old = |term: &mut String| *term = term.replace("%5B1%5D", "[1]");
+    for op in &mut added.ops {
+        if let MetadataQuadOp::Add {
+            subject, object, ..
+        } = op
+        {
+            old(subject);
+            old(object);
+        }
+    }
+    assert!(merge_into(&handle, graph_iri, &added).await);
+    let stored = async || -> Vec<String> {
+        let state = graph_state(&handle, graph_iri).await.into_iter();
+        let names = state.filter(|(subject, predicate, _)| {
+            subject.contains("scan") && predicate.ends_with("/name>")
+        });
+        names.map(|(_, _, name)| name).collect()
+    };
+    assert_eq!(stored().await, ["\"scan\""]);
+
+    let changed = plan(2, file("./scan%25[1].png", "new")).await.unwrap();
+    assert!(merge_into(&handle, graph_iri, &changed).await);
+    assert_eq!(stored().await, ["\"new\""]);
+
+    // An encoded entry beside it is another one, and each is removed under its own id.
+    let encoded = "./scan%25%5B1%5D.png";
+    let second = plan(3, file(encoded, "second")).await.unwrap();
+    assert!(merge_into(&handle, graph_iri, &second).await);
+    for (counter, id, left) in [
+        (4, "./scan%25[1].png", &["\"second\""][..]),
+        (5, encoded, &[]),
+    ] {
+        let id = id.to_string();
+        let removal = MetadataBatchSource::RemoveDataEntity { id };
+        let removal = plan(counter, removal).await.unwrap();
+        assert!(merge_into(&handle, graph_iri, &removal).await);
+        assert_eq!(stored().await, left);
+    }
+    let state = graph_state(&handle, graph_iri).await;
+    assert!(state.iter().all(|(subject, ..)| !subject.contains("scan")));
+
+    // `./scan%2520b.png` names another file than `./scan%20b.png`, which is the only one stored.
+    let beside = plan(6, file("./scan%20b.png", "beside")).await.unwrap();
+    assert!(merge_into(&handle, graph_iri, &beside).await);
+    let id = "./scan%2520b.png".to_string();
+    let removal = MetadataBatchSource::RemoveDataEntity { id };
+    assert_eq!(plan(7, removal).await, None);
+    let other = plan(7, file("./scan%2520b.png", "other")).await.unwrap();
+    assert!(merge_into(&handle, graph_iri, &other).await);
+    let mut names = stored().await;
+    names.sort();
+    assert_eq!(names, ["\"beside\"", "\"other\""]);
 }
 
 #[tokio::test]

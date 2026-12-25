@@ -12,7 +12,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::job_request::{self, SubmissionScope, SubmitJobError, SubmitJobResult};
 use aruna_core::keyspaces::{
     APPLETS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, RUN_EVENT_KEYSPACE, RUN_IDEMPOTENCY_KEYSPACE,
-    WORKFLOW_RUN_KEYSPACE,
+    WORKFLOW_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::{Operation, TransactionMode};
@@ -22,6 +22,7 @@ use aruna_core::structs::execution::job::input::{
     CapturedInput, InputMode, InputSelection, InputSource, JobPayload,
 };
 use aruna_core::structs::execution::job::local::{WorkspaceMode, user_dedup_key};
+use aruna_core::structs::execution::workflow::workflow_key;
 use aruna_core::structs::execution::workflow_run::{
     AppletOrigin, AutomationOrigin, CacheScope, DirectoryPin, DirectoryRoot, PrecapturedInput,
     RunKeyRecord, RunLimits, RunOutput, RunState, WorkflowRunRecord, WorkflowRunSpec,
@@ -1643,20 +1644,22 @@ impl Operation for RecordRunOperation {
     }
 
     fn first(&mut self) -> Result<Next<AdmittedRun>, CatalogError> {
-        let Some((row, _)) = &self.key else {
-            return self.write();
-        };
+        // Read with the write, so a delete of the workflow at the same moment stops one of the two.
+        let mut reads = vec![(WORKFLOW_KEYSPACE, workflow_key(self.record.workflow_id))];
+        let key = self.key.iter();
+        reads.extend(key.map(|(row, _)| (RUN_IDEMPOTENCY_KEYSPACE, row.clone())));
         self.stage = 1;
-        Ok(Next::Call(IoCall::Read(vec![(
-            RUN_IDEMPOTENCY_KEYSPACE,
-            row.clone(),
-        )])))
+        Ok(Next::Call(IoCall::Read(reads)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<AdmittedRun>, CatalogError> {
         match self.stage {
             1 => {
-                let Some(value) = result.value()? else {
+                let mut values = result.values()?.into_iter();
+                if values.next().flatten().is_none() {
+                    return Err(CatalogError::NotFound);
+                }
+                let Some(value) = values.next().flatten() else {
                     return self.write();
                 };
                 let known = RunKeyRecord::from_bytes(&value)?;

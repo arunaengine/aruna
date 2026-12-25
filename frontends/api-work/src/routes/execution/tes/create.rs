@@ -51,8 +51,9 @@ belong to that group. Basic authentication takes the group from the credential a
   answers 503.
 - 200 means the task was durably accepted and queued, never that it started or finished.
 - State runs `QUEUED`, `INITIALIZING`, `RUNNING`, then `COMPLETE`, `EXECUTOR_ERROR`,
-  `SYSTEM_ERROR` or `CANCELED`; `CANCELING` shows while a cancellation is in flight and `UNKNOWN`
-  when the outcome cannot be determined. `PAUSED` and `PREEMPTED` are never emitted.
+  `SYSTEM_ERROR` or `CANCELED`; `PAUSED` shows while waiting for a locked bucket key, `CANCELING`
+  while a cancellation is in flight and `UNKNOWN` when the outcome cannot be determined.
+  `PREEMPTED` is never emitted.
 - A permanent, job-specific failure surfaces as `EXECUTOR_ERROR` and suppresses retry, while an
   infrastructure or retryable error surfaces as `SYSTEM_ERROR` and is re-planned, so the two
   classes stay distinguishable through the facade.
@@ -73,8 +74,8 @@ belong to that group. Basic authentication takes the group from the credential a
 - An input url may instead be a versioned object ARN,
   `arn:aruna:<realm>:<node>:s3/<bucket>/<key>@<version>`. A local task then copies that exact
   version from the named realm node while staging; an unreachable node fails the run, not the
-  submission. A task reports every input as the ARN of the exact version it read, so the task can
-  be submitted again unchanged.
+  submission. A task reports every input as the ARN of the exact version it read, so its inputs
+  can be submitted again unchanged.
 - A realm task reads every input from the bucket its `s3://` url names, at the version resolved
   when the task was accepted, so a later write to the source key never changes what a running task
   reads. Each declared output is written to the bucket its own url names. No bucket is created for
@@ -83,9 +84,11 @@ belong to that group. Basic authentication takes the group from the credential a
 **Limits** (all refused with 400)
 - Exactly one executor whose `command` is the full argv.
 - `id`, `state`, `logs` and `creation_time` are read only, as are the derived tags
-  `aruna-engine.org/job-id`, `aruna-engine.org/logical-state`, `aruna-engine.org/executor-kind`
-  and `aruna-engine.org/estimated-transfer-bytes`; naming one, or any tag starting with
-  `aruna-engine.org/plugin-` (set only on plugin tasks), is refused with error code `reserved_tag`.
+  `aruna-engine.org/job-id`, `aruna-engine.org/logical-state`, `aruna-engine.org/executor-kind`,
+  `aruna-engine.org/estimated-transfer-bytes`, `aruna-engine.org/node-id` and
+  `aruna-engine.org/waiting-for`; naming one, or any tag starting with `aruna-engine.org/plugin-`
+  (set only on plugin tasks) or `aruna-engine.org/workflow-` (set only on jobs the node starts), is
+  refused with error code `reserved_tag`.
 - Input urls must be `s3://bucket/key` or a versioned object ARN, output urls `s3://bucket/key`;
   container paths must be absolute, canonical and
   may not overlap between inputs and outputs; at most 1024 declared outputs.
@@ -95,6 +98,8 @@ belong to that group. Basic authentication takes the group from the credential a
   stripped from each match before it is appended to the destination url. Such outputs may share
   one url. A pattern that matches a directory captures every file below it, and a staged input it
   matches is never captured. A `DIRECTORY` output captures every file below its path under its url.
+  Neither follows or reports a symbolic link: a file that is only linked there is left out, so
+  the task has to copy it. A hard link is captured like any other file.
   A task that leaves more than 10000 output files, or whose list of results exceeds 4 MiB because
   of long names, is not refused here: when its program ends with exit code 0, it keeps the first
   ones that fit in sorted order and then ends as `SYSTEM_ERROR`, and its system log names the

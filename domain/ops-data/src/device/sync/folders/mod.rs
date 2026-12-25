@@ -8,12 +8,12 @@ pub mod unbind;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::SYNCED_FOLDER_KEYSPACE;
+use aruna_core::keyspaces::{REALM_CONFIG_KEYSPACE, SYNCED_FOLDER_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::read_row;
-use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::rows::{read_row, values};
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::synced_folder::{FolderMode, FolderState, RemoteBinding, SyncedFolder};
-use aruna_core::types::GroupId;
+use aruna_core::types::{GroupId, Key};
 use aruna_core::user::id::UserId;
 use thiserror::Error;
 use ulid::Ulid;
@@ -221,6 +221,65 @@ impl Operation for UpdateFolderOperation {
         let row = folder_entry(&changed).map_err(|_| FolderError::Unavailable)?;
         self.changed = Some(changed);
         Ok(Next::Call(IoCall::Write(vec![row])))
+    }
+}
+
+/// Reads one bound folder and hands it to the device's present owner. An account merge gives the
+/// device to another account, and realm nodes take its calls only in that account's name.
+#[derive(Debug, PartialEq)]
+pub(super) struct OwnedFolderOperation {
+    ids: (RealmId, NodeId),
+    folder_id: Ulid,
+    changed: Option<SyncedFolder>,
+}
+
+impl OwnedFolderOperation {
+    pub(super) fn new(ids: (RealmId, NodeId), folder_id: Ulid) -> Self {
+        Self {
+            ids,
+            folder_id,
+            changed: None,
+        }
+    }
+}
+
+impl Operation for OwnedFolderOperation {
+    type Output = SyncedFolder;
+    type Error = FolderError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<SyncedFolder>, FolderError> {
+        let realm = Key::from(self.ids.0.as_bytes().to_vec());
+        Ok(Next::Call(IoCall::Read(vec![
+            (SYNCED_FOLDER_KEYSPACE, folder_key(self.folder_id)),
+            (REALM_CONFIG_KEYSPACE, realm),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<SyncedFolder>, FolderError> {
+        if let Some(changed) = self.changed.take() {
+            result.done()?;
+            return Ok(Next::Done(changed));
+        }
+        let [folder, config] = values::<2>(result)?;
+        let folder = folder.and_then(|bytes| SyncedFolder::from_bytes(&bytes).ok());
+        let mut folder = folder.ok_or(FolderError::NotFound)?;
+        let config = config.and_then(|bytes| RealmConfigDocument::from_bytes(&bytes).ok());
+        let owner = (config.as_ref())
+            .and_then(|config| config.node_kind(&self.ids.1))
+            .and_then(|kind| kind.owner());
+        match owner {
+            Some(owner) if owner != folder.created_by => {
+                folder.created_by = owner;
+                let row = folder_entry(&folder).map_err(|_| FolderError::Unavailable)?;
+                self.changed = Some(folder);
+                Ok(Next::Call(IoCall::Write(vec![row])))
+            }
+            _ => Ok(Next::Done(folder)),
+        }
     }
 }
 

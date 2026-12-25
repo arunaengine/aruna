@@ -416,6 +416,17 @@ mod tests {
     }
 
     #[test]
+    fn maps_rejected_merge() {
+        // Only the content of a change is invalid input. A merge that fails on disk or waits for
+        // an earlier change must stay apart, since a build leaves out invalid content.
+        let map = |error| error_from_craqle(CraqleError::Merge(error));
+        let rejected = map(craqle::MergeError::InputRejected("term".to_string()));
+        assert_eq!(rejected, MetadataError::InvalidInput("term".to_string()));
+        let missing = map(craqle::MergeError::MissingDependencies(Vec::new()));
+        assert!(matches!(missing, MetadataError::MissingDependencies(_)));
+    }
+
+    #[test]
     fn maps_cancelled_work() {
         // Cancelled or budget-limited work clears on retry, so it must not be parked.
         let error = error_from_craqle(CraqleError::QueryCancelled);
@@ -521,6 +532,53 @@ mod tests {
             .map(|(subject, _, link)| (subject.as_str(), link.as_str()))
             .collect::<Vec<_>>();
         assert_eq!(links, [("_:part", "urn:part")]);
+    }
+
+    // Content that merges under an unchanged cursor shows at once.
+    #[tokio::test]
+    async fn merge_drops_summary() {
+        use aruna_core::metadata::{
+            ApplyRoCrateRequest, MetadataEffect, MetadataEvent, MetadataRequestDurability,
+        };
+        let dir = tempfile::tempdir().expect("graph dir");
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
+            .expect("graph opens");
+        let graph_iri = "https://w3id.org/aruna/merged".to_string();
+        let cursor = ulid::Ulid::from_parts(1, 1);
+        for name in ["one", "two"] {
+            let jsonld = format!(
+                r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+                {{"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+                  "conformsTo": {{"@id": "https://w3id.org/ro/crate/1.2"}},
+                  "about": {{"@id": "{graph_iri}"}}}},
+                {{"@id": "{graph_iri}", "@type": "Dataset", "name": "{name}",
+                  "description": "A crate", "datePublished": "2026-12-25",
+                  "license": {{"@id": "https://creativecommons.org/licenses/by/4.0/"}}}}]}}"#
+            );
+            let request = ApplyRoCrateRequest {
+                graph_iri: graph_iri.clone(),
+                jsonld,
+                policy: MetadataGraphPolicy {
+                    public: true,
+                    permission_paths: vec!["/a".to_string()],
+                },
+                durability: MetadataRequestDurability::WalAlreadyDurable,
+                deterministic_actor: None,
+            };
+            let merged = graph.run(MetadataEffect::ApplyRoCrate { request }).await;
+            assert!(
+                matches!(merged, MetadataEvent::ApplyRoCrateResult { .. }),
+                "{merged:?}"
+            );
+            let read = MetadataEffect::ExportSummaryAt {
+                graph_iri: graph_iri.clone(),
+                cursor,
+            };
+            let MetadataEvent::RoCrateSummaryResult { jsonld, .. } = graph.run(read).await else {
+                panic!("the summary is read");
+            };
+            assert!(jsonld.contains(name), "{jsonld}");
+        }
     }
 
     #[tokio::test]

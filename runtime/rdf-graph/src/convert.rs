@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::entity_patch::{craqle_patch_request, normalize_entity_id};
+use aruna_core::entity_patch::{craqle_patch_request, normalize_entity_id, plain_entity_id};
 use aruna_core::id::NodeId;
 use aruna_core::metadata::{
     MetadataBatch, MetadataBatchSource, MetadataCrateRequest, MetadataDot, MetadataError,
@@ -35,7 +35,10 @@ pub(crate) fn error_from_craqle(error: CraqleError) -> MetadataError {
         CraqleError::Merge(error @ craqle::MergeError::MissingDependencies(_)) => {
             MetadataError::MissingDependencies(error.to_string())
         }
-        CraqleError::SyncInputRejected(message) => MetadataError::InvalidInput(message),
+        CraqleError::SyncInputRejected(message)
+        | CraqleError::Merge(craqle::MergeError::InputRejected(message)) => {
+            MetadataError::InvalidInput(message)
+        }
         CraqleError::MultiGraphUpdateUnsupported => {
             MetadataError::InvalidInput("unsupported update across multiple graphs".to_string())
         }
@@ -203,6 +206,19 @@ pub(crate) fn to_craqle_batch(batch: &MetadataBatch) -> Result<Batch, Box<Craqle
     })
 }
 
+/// The id under which the graph holds the entry sent as `sent`. One stored before ids were encoded
+/// keeps its spelling until the whole document is saved, also beside an entry with the encoded one.
+fn stored_id(node: &CraqleNode, graph: &GraphId, sent: &str) -> Result<String, Box<CraqleError>> {
+    let (id, old) = (normalize_entity_id(sent), plain_entity_id(sent));
+    let holds = |subject_id: &str| {
+        let request = DescribeRequest { graph, subject_id };
+        let stored = node.describe_subject(&AllowAllAuthorizer, request);
+        stored.map(|stored| !stored.is_empty()).map_err(Box::new)
+    };
+    let renamed = old != id && holds(&old)?;
+    Ok(if renamed { old } else { id })
+}
+
 /// Plans `source` against the local graph and publishes it as a batch under
 /// `actor`, witnessing the graph's clock at plan time.
 pub(crate) fn plan_batch(
@@ -223,7 +239,13 @@ pub(crate) fn plan_batch(
     }
     let entity = |jsonld: &str| {
         let version = node.crate_version(&graph).unwrap_or_default();
-        craqle_patch_request(&graph, version, jsonld).map_err(Box::new)
+        let mut request = craqle_patch_request(&graph, version, jsonld)?;
+        let sent: serde_json::Value = serde_json::from_str(jsonld).unwrap_or_default();
+        let sent = sent.get("@id").or(sent.get("id"));
+        if let Some(sent) = sent.and_then(serde_json::Value::as_str) {
+            request.entity.entity_id = stored_id(node, &graph, sent)?;
+        }
+        Ok::<_, Box<CraqleError>>(request)
     };
     let plan = || -> Result<_, Box<CraqleError>> {
         let changes = match source {
@@ -239,7 +261,7 @@ pub(crate) fn plan_batch(
             MetadataBatchSource::RemoveDataEntity { id } => {
                 let request = RemoveEntityRequest {
                     graph: graph.clone(),
-                    entity_id: normalize_entity_id(id),
+                    entity_id: stored_id(node, &graph, id)?,
                 };
                 node.plan_remove_data(auth, &request)
             }

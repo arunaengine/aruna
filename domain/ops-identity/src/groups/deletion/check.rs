@@ -185,7 +185,8 @@ impl Operation for ScanOperation {
     }
 
     fn first(&mut self) -> Result<Next<()>, GroupDeletionError> {
-        let check = CheckOperation::new(self.group_id, clock_time(self.now_ms));
+        let now = clock_time(self.now_ms);
+        let check = CheckOperation::new(self.group_id, self.auth.realm_id, self.node, now);
         Ok(Next::Call(IoCall::child(check)))
     }
 
@@ -342,9 +343,9 @@ impl Operation for CheckOperation {
 }
 
 impl CheckOperation {
-    pub fn new(group_id: GroupId, now: SystemTime) -> Self {
+    pub fn new(group_id: GroupId, realm_id: RealmId, node: NodeId, now: SystemTime) -> Self {
         Self {
-            scan: EmptyCheck::new(group_id, now),
+            scan: EmptyCheck::new(group_id, realm_id, node, now),
         }
     }
 }

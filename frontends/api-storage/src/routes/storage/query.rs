@@ -272,6 +272,8 @@ pub enum TableSource {
         #[serde(default)]
         version_id: Option<String>,
     },
+    /// Every object below a prefix. A distributed bucket refuses it with 409, as each of its nodes
+    /// lists only its own part of the files; name each file as a table there.
     Prefix {
         prefix: String,
         format: SourceFormat,
@@ -470,6 +472,7 @@ result key when the result is stored.
         (status = 400, description = "Malformed body, the statement is not read-only, names an unknown table, or a source has no files", body = ErrorResponse),
         (status = 403, description = "An input or the result key is not allowed, or a bucket is vault locked", body = ErrorResponse),
         (status = 404, description = "No such bucket", body = ErrorResponse),
+        (status = 409, description = "A prefix of a distributed bucket is named as a table, or the result bucket is distributed or a table bucket", body = ErrorResponse),
         (status = 412, description = "The result key has history, or the result expired before it was written", body = ErrorResponse),
         (status = 413, description = "The minimum inline framing exceeds `inline_max_bytes`, or the result exceeds it and `strict_inline` is set", body = ErrorResponse),
         (status = 422, description = "The query failed, for example on an unreadable input", body = ErrorResponse),
@@ -671,6 +674,11 @@ pub(crate) async fn admit_tables(
         .await
         .map_err(|error| match error {
             AdmitTablesError::Bucket(error) => readable_error(error),
+            AdmitTablesError::Distributed => ServerError::Refused(
+                StatusCode::CONFLICT,
+                "distributed_bucket",
+                error.to_string(),
+            ),
             AdmitTablesError::Invalid(reason) => ServerError::BadRequestReason(reason),
             AdmitTablesError::Authorize(error) => error.into(),
             AdmitTablesError::Storage(reason) => ServerError::InternalError(reason.into()),

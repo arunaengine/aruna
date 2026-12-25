@@ -11,8 +11,7 @@ use aruna_core::keyspaces::{
     RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
-    MetadataBatchSource, MetadataRawRevision, MetadataRequestDurability,
-    deterministic_materialization_actor,
+    MetadataRawRevision, MetadataRequestDurability, deterministic_materialization_actor,
 };
 use aruna_core::storage_entries::{create_event_entry, materialization_job_key, raw_revision_key};
 use aruna_core::structs::identity::realm::RealmId;
@@ -75,6 +74,25 @@ pub(super) fn create_event(document_id: Ulid, event_id: Ulid, name: &str) -> Met
         },
         occurred_at_ms: 1,
     }
+}
+
+/// The first save of `node`, whose author knew the first change of every node in `known`.
+pub(super) fn save(
+    (document_id, event_id): (Ulid, Ulid),
+    (node, public): (u8, bool),
+    known: &[u8],
+) -> MetadataEventRecord {
+    let mut event = create_event(document_id, event_id, "saved");
+    event.record.public = public;
+    event.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+        jsonld: "{}".to_string(),
+    });
+    if let MetadataEventPayload::ApplyBatch { batch, .. } = &mut event.payload {
+        batch.actor = [node; 32];
+        let known = known.iter().map(|node| ActorId::from_bytes([*node; 32]));
+        batch.base_clock = VectorClock(known.map(|node| (node, 1)).collect());
+    }
+    event
 }
 
 // The row a job writes before it publishes its graph to Git.
@@ -140,8 +158,8 @@ async fn newest_event_decides() {
         newest.record.last_event_id = newest.event_id;
         newest.record.updated_at_ms = 2;
         newest.record.public = newest_open;
-        newest.payload = batch_payload(MetadataBatchSource::RemoveDataEntity {
-            id: "./a".to_string(),
+        newest.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+            jsonld: "{}".to_string(),
         });
         let entry = MetadataRegistryRecord {
             public: entry_open,
@@ -157,6 +175,7 @@ async fn newest_event_decides() {
         };
         let case = format!("{entry_open}, {older_open}, {newest_open}");
         for event in [&older, &newest] {
+            write_entries(&storage, vec![create_event_entry(event).unwrap()]).await;
             let project = ProjectEventsOperation::new(vec![event.clone()], None);
             assert_eq!(drive(project, &context).await, Ok(1));
             assert!(
@@ -1674,6 +1693,40 @@ async fn finish_keeps_newer() {
         vec![newer_event_id],
         "the newer job survives the older completion"
     );
+}
+
+// The closing of another node is stored here while the finish of an opening reads what closed the
+// document, before the opening in the log or behind it. The finish runs again and opens nothing.
+#[tokio::test]
+async fn stored_closing_counts() {
+    let document_id = Ulid::from_bytes([77u8; 16]);
+    let opening = save((document_id, Ulid::from_parts(2, 1)), (1, true), &[]);
+    let job = MetadataMaterializationRecord::new(&opening, 1);
+    let mut stored = CompletedMaterializationJob::without_rows(
+        materialization_job_key(&job).to_vec(),
+        document_job_key(document_id, opening.event_id).to_vec(),
+        Some(materialization_success_status(&job, &opening, None, 3)),
+    );
+    stored.public = true;
+    let finished = vec![FinishedMaterializationJob::Completed(stored)];
+    let mut row = opening.record.clone();
+    row.public = false;
+    for age in [1, 3] {
+        let storage = MemoryStorage::open();
+        let mut rows = registry_write_entries(&row).unwrap();
+        rows.push(create_event_entry(&opening).unwrap());
+        write_entries(&storage, rows).await;
+        let closing = save((document_id, Ulid::from_parts(age, 1)), (2, false), &[]);
+        let racing = vec![create_event_entry(&closing).unwrap()];
+        let lost = finish_racing(&storage, finished.clone(), racing).await;
+        assert!(lost.is_err_and(|error| CommitFinishOperation::is_conflict(&error)));
+        let context = aruna_runner::testing::test_context(storage.clone());
+        finish_chunk(&context, finished.clone()).await.unwrap();
+        let key = metadata_document_key(document_id).to_vec();
+        let shown = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, key).await;
+        let shown: MetadataRegistryRecord = postcard::from_bytes(&shown.unwrap()).unwrap();
+        assert!(!shown.public, "{age}");
+    }
 }
 
 #[tokio::test]

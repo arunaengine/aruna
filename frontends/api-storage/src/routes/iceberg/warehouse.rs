@@ -350,10 +350,20 @@ pub(crate) async fn sql_input(
                 let missing = format!("no table {name}");
                 return Err(IcebergError::missing("NoSuchTableException", missing).into());
             };
-            (
-                TablePointer::from_json(&bytes).map_err(internal)?,
-                snapshot_id,
-            )
+            let pointer = TablePointer::from_json(&bytes).map_err(internal)?;
+            if let Some(id) = snapshot_id {
+                let metadata = read_metadata(&warehouse, &pointer.metadata_location).await?;
+                let exists = metadata["snapshots"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|snapshot| snapshot["snapshot-id"].as_i64() == Some(id));
+                if !exists {
+                    let missing = format!("no snapshot {id}");
+                    return Err(IcebergError::missing("NoSuchTableException", missing).into());
+                }
+            }
+            (pointer, snapshot_id)
         }
     };
     let input = IcebergInput {
@@ -414,4 +424,16 @@ pub(super) fn namespace_name(parts: &[String]) -> Answer<&str> {
             "namespaces are one level of lowercase letters, digits and underscores",
         )),
     }
+}
+
+/// Loads the Iceberg table metadata JSON that a pointer names.
+async fn read_metadata(warehouse: &Warehouse<'_>, location: &str) -> Answer<serde_json::Value> {
+    let key = warehouse
+        .key_of(location)
+        .ok_or_else(|| internal("the table pointer names a metadata file outside the bucket"))?;
+    let (_, raw) = warehouse
+        .read(key, None)
+        .await?
+        .ok_or_else(|| internal("the table metadata file is missing"))?;
+    serde_json::from_slice(&raw).map_err(internal)
 }

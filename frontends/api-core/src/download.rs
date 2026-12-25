@@ -1,5 +1,4 @@
-//! Admits downloads against rate limits and streams bodies under idle limits, file bodies also
-//! under a lifetime limit.
+//! Admits downloads against rate limits and streams bodies under idle limits.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -29,7 +28,6 @@ use tokio::sync::mpsc;
 
 const CHANNEL_SIZE: usize = 1;
 const IDLE_LIMIT: Duration = Duration::from_secs(20);
-const LIFETIME_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionError {
@@ -127,22 +125,12 @@ async fn pump(
     let DownloadPermit { total, user } = permit;
     let _total = total;
     let _user = user;
-    let deadline = tokio::time::sleep(LIFETIME_LIMIT);
-    tokio::pin!(deadline);
     let idle = tokio::time::sleep(IDLE_LIMIT);
     tokio::pin!(idle);
 
     loop {
         let item = tokio::select! {
             _ = sender.closed() => break,
-            _ = &mut deadline => {
-                let err = std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "download stream exceeded lifetime limit",
-                );
-                let _ = sender.try_send(Err(StreamError(Box::new(err))));
-                break;
-            }
             _ = &mut idle => {
                 let err = std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
@@ -160,7 +148,6 @@ async fn pump(
         let send = sender.send(item);
         tokio::pin!(send);
         let sent = tokio::select! {
-            _ = &mut deadline => false,
             _ = &mut idle => false,
             result = &mut send => result.is_ok(),
         };
@@ -365,6 +352,22 @@ mod tests {
             total: gauge.try_acquire().expect("permit"),
             user: None,
         }
+    }
+
+    // A client that keeps reading gets a whole file however long that takes.
+    #[tokio::test(start_paused = true)]
+    async fn long_download_finishes() {
+        let gauge = DownloadGauge::new(1);
+        let chunks = stream::iter(0..400).then(|_| async {
+            tokio::time::sleep(IDLE_LIMIT / 2).await;
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"x"))
+        });
+        let started = tokio::time::Instant::now();
+        let bytes = to_bytes(body(BackendStream::new(chunks), permit(&gauge)), 1024)
+            .await
+            .expect("no limit cuts a transfer that goes on");
+        assert_eq!(bytes.len(), 400);
+        assert!(started.elapsed() > std::time::Duration::from_secs(60 * 60));
     }
 
     #[tokio::test(start_paused = true)]

@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::crate_ids::encode_document;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
@@ -174,8 +175,9 @@ impl CreateEntryOperation {
     fn validate(&mut self) -> EntryTurn {
         let local_node = self.local_node;
         let template = self.template()?;
-        match &template.config.payload {
+        match &mut template.config.payload {
             CreateDocumentPayload::RoCrate { jsonld } => {
+                encode_document(jsonld);
                 let assess = ProfileAssessOperation::write(
                     local_node,
                     template.config.document_id,
@@ -437,6 +439,26 @@ mod tests {
                     IoCall::Effect(Box::new(schedule_materialization())),
                 ],
             })
+        );
+    }
+
+    #[test]
+    fn encodes_after_wait() {
+        // A busy node may still refuse the create, so its crate is read only after the wait.
+        let payload = |id: &str| CreateDocumentPayload::RoCrate {
+            jsonld: format!(r#"{{"@graph":[{{"@id":"{id}"}}]}}"#),
+        };
+        let sent = config(Ulid::from_parts(9, 9), payload("./my file.txt"));
+        let mut entry = CreateEntryOperation::new(CreateDocumentOperation::new(sent), None);
+        entry.first().unwrap();
+        assert_eq!(
+            entry.template().unwrap().config.payload,
+            payload("./my file.txt")
+        );
+        entry.next(noted()).unwrap();
+        assert_eq!(
+            entry.template().unwrap().config.payload,
+            payload("./my%20file.txt")
         );
     }
 
