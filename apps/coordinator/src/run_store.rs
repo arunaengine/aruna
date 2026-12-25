@@ -17,9 +17,7 @@ use run_database::{
 };
 use workflow_graph::ExecutionGraph;
 
-use crate::changes::{
-    LoggedChange, LoggedStart, Relocation, attempt_id, earlier_attempts, replay_pages, timed,
-};
+use crate::changes::{Attempts, LoggedChange, LoggedStart, Relocation, replay_pages, timed};
 use crate::protocol::RpcClient;
 
 /// Forwards each write to the host before it applies it to its own database, so that the
@@ -65,8 +63,8 @@ impl CoordinatorRunStore {
     }
 
     /// Loads the recorded runs of a lineage, which the host's log has already, before `run`
-    /// starts, with their workflow where this attempt keeps it. Gives the id of the last attempt
-    /// of `run` that broke off; new changes go on with its numbers.
+    /// starts, with their workflow where this attempt keeps it. Gives the run that a further
+    /// attempt of `run` resumes; new changes go on with the numbers of the earlier ones.
     pub fn replay_log_pages(
         &self,
         pages: &[RunLogPage],
@@ -74,9 +72,9 @@ impl CoordinatorRunStore {
         run: &str,
     ) -> Result<Option<String>, ContractError> {
         replay_pages(&self.inner, pages, Some(relocation), Some(run))?;
-        let (attempts, last) = earlier_attempts(pages, run);
-        *self.sequence.lock().unwrap_or_else(PoisonError::into_inner) = last;
-        Ok((attempts > 0).then(|| attempt_id(run, attempts)))
+        let earlier = Attempts::of(run, pages);
+        *self.sequence.lock().unwrap_or_else(PoisonError::into_inner) = earlier.last_change;
+        Ok(earlier.resumed)
     }
 
     fn forward(&self, request: HostRpcRequest) -> Result<(), DatabaseError> {

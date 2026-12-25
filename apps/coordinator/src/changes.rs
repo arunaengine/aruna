@@ -393,40 +393,61 @@ impl Relocation {
     }
 }
 
-/// The attempts of `run` that the pages hold, and the number of its last change.
-pub fn earlier_attempts(pages: &[RunLogPage], run: &str) -> (usize, u64) {
-    let (mut own, mut attempts, mut last) = (false, 0, 0);
-    for entry in pages.iter().flat_map(|page| &page.entries) {
-        match entry {
-            RunLogEntry::Begin { run_start_json } => {
-                own = run_start_json["id"] == run;
-                attempts += usize::from(own);
-            }
-            RunLogEntry::Change { seq, .. } if own => last = *seq,
-            RunLogEntry::Change { .. } => {}
-        }
-    }
-    (attempts, last)
+/// The attempts of a run in its log: it starts again after its coordinator broke off.
+#[derive(Debug, Default)]
+pub struct Attempts {
+    pub count: usize,
+    /// The run that a further attempt resumes: the last attempt that got as far as its cache
+    /// namespace, without which uwe resumes no run, or else the run that the first one resumed.
+    pub resumed: Option<String>,
+    /// The number of the last change.
+    pub last_change: u64,
 }
 
-/// The id of an attempt of a run that started again after its coordinator broke off; the last
-/// attempt has the id of the run.
-pub fn attempt_id(run: &str, attempt: usize) -> String {
+impl Attempts {
+    pub fn of(run: &str, pages: &[RunLogPage]) -> Attempts {
+        let (mut found, mut own) = (Attempts::default(), false);
+        for entry in pages.iter().flat_map(|page| &page.entries) {
+            match entry {
+                RunLogEntry::Begin { run_start_json } => {
+                    own = run_start_json["id"] == run;
+                    found.count += usize::from(own);
+                    if own && found.count == 1 {
+                        found.resumed = run_start_json["resumes"].as_str().map(str::to_owned);
+                    }
+                }
+                RunLogEntry::Change { seq, change_json } if own => {
+                    found.last_change = *seq;
+                    if change_json["change"] == "cache_namespace" {
+                        found.resumed = Some(attempt_id(run, found.count));
+                    }
+                }
+                RunLogEntry::Change { .. } => {}
+            }
+        }
+        found
+    }
+}
+
+/// The id of an earlier attempt of a run in the memory of a coordinator; the last attempt has
+/// the id of the run.
+fn attempt_id(run: &str, attempt: usize) -> String {
     format!("{run}.{attempt}")
 }
 
 /// Fills a store with recorded runs, page by page in log order. A change belongs to the run
-/// of the last start record before it. With `starting`, a further attempt of that run starts
-/// next, so every run in the pages is over.
+/// of the last start record before it. With `starting`, that run starts next: every run in the
+/// pages is over, and earlier attempts get ids of their own. Reports know only the last attempt.
 pub fn replay_pages(
     store: &MemoryStore,
     pages: &[RunLogPage],
     relocation: Option<&Relocation>,
     starting: Option<&str>,
 ) -> Result<(), ContractError> {
-    // Each run with the time of its last entry, and whether it is known to be over.
-    let mut begun: Vec<(String, i64, bool)> = Vec::new();
-    let mut attempts: HashMap<String, usize> = HashMap::new();
+    // Each run with the time of its last entry.
+    let mut begun: Vec<(String, i64)> = Vec::new();
+    // How often each run began so far, and the run that it resumed at first.
+    let mut attempts: HashMap<String, (usize, Option<String>)> = HashMap::new();
     let starts = pages.iter().flat_map(|page| &page.entries);
     let starts = starts.filter_map(|entry| match entry {
         RunLogEntry::Begin { run_start_json } => run_start_json[TIME_KEY].as_i64(),
@@ -439,6 +460,7 @@ pub fn replay_pages(
         time.unwrap_or_else(now)
     };
     let mut run: Option<String> = None;
+    let mut skipped = false;
     let mut last_seq: Option<u64> = None;
     for entry in pages.iter().flat_map(|page| &page.entries) {
         match entry {
@@ -448,9 +470,17 @@ pub fn replay_pages(
                 if let Some(relocation) = relocation {
                     relocation.apply(&mut start);
                 }
-                let attempt = attempts.entry(start.id.clone()).or_default();
+                let (attempt, resumes) = attempts
+                    .entry(start.id.clone())
+                    .or_insert_with(|| (0, start.resumes.clone()));
                 *attempt += 1;
-                let last = earlier_attempts(pages, &start.id).0 == *attempt;
+                start.resumes.clone_from(resumes);
+                let last = Attempts::of(&start.id, pages).count == *attempt;
+                last_seq = None;
+                skipped = !last && starting.is_none();
+                if skipped {
+                    continue;
+                }
                 if !last || starting == Some(start.id.as_str()) {
                     start.id = attempt_id(&start.id, *attempt);
                 }
@@ -458,10 +488,10 @@ pub fn replay_pages(
                 store
                     .begin_at(&RunStart::from(start.clone()), time)
                     .map_err(replay_error)?;
-                begun.push((start.id.clone(), time, !last || starting.is_some()));
+                begun.push((start.id.clone(), time));
                 run = Some(start.id);
-                last_seq = None;
             }
+            RunLogEntry::Change { .. } if skipped => {}
             RunLogEntry::Change { seq, change_json } => {
                 let current = run
                     .as_deref()
@@ -481,7 +511,7 @@ pub fn replay_pages(
         }
     }
     // A coordinator that broke off recorded no end, and uwe continues only a run that ended.
-    for (run, time, _) in begun.iter().filter(|(.., over)| *over) {
+    for (run, time) in begun.iter().filter(|_| starting.is_some()) {
         let recorded = store.run(run).map_err(replay_error)?;
         if recorded.is_some_and(|recorded| recorded.state == "running") {
             let ended = Change::Ended {

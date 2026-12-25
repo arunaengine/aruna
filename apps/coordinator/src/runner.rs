@@ -93,7 +93,8 @@ async fn prepare_and_run(
     let relocation = Relocation {
         root: workspace.path().to_owned(),
     };
-    let broken_off = store.replay_log_pages(&payload.prior_log_pages, &relocation, &run_id)?;
+    let earlier = store.replay_log_pages(&payload.prior_log_pages, &relocation, &run_id)?;
+    let lineage = payload.resume_lineage.filter(|run| *run != run_id);
     let steps = composed::step_matches(&workspace.entry, &step_settings)
         .map_err(ContractError::workflow)?;
     let allowed_steps = composed::allowed_network_steps(&steps).map_err(ContractError::workflow)?;
@@ -125,7 +126,7 @@ async fn prepare_and_run(
     settings.journal_store = Some(Arc::new(MemoryJournal::new()));
     settings.pinned_images = payload.pinned_images.into_iter().collect();
     settings.cache_namespace = payload.cache_namespace;
-    settings.resume = broken_off.or(payload.resume_lineage).map(uwe::Resume::Run);
+    settings.resume = earlier.or(lineage).map(uwe::Resume::Run);
     settings.max_pending = payload.max_pending.map(|pending| pending as usize);
     if payload.network_isolated {
         settings.network = Some(NetworkRule {

@@ -94,20 +94,39 @@ async fn continues_interrupted_run() {
     let first = second.log.iter().find_map(sequence);
     assert_eq!(first, newest.map(|newest| newest + 1));
 
-    // The log with both attempts serves a further attempt and the reports.
+    // The log with both attempts serves a further attempt, also when one broke off at once.
     node.log.extend(second.log);
+    let begin = node.log[0].clone();
+    node.log.push(begin.clone());
     next("run-broken", log_pages(&node)).await;
+    node.log.pop();
+    let start_only = vec![RunLogPage {
+        entries: vec![begin],
+    }];
+    next("run-broken", start_only).await;
+
+    // Reports show the last attempt; the time of a run with several comes from the node.
     let (mut host, _) = FakeHost::greeted(CoordinatorMode::Report, "run-broken").await;
-    let time = host
-        .preflight(PreflightKind::ComputeTime {
+    let kinds = [
+        PreflightKind::ComputeTime {
             run_id: "run-broken".into(),
             log_pages: log_pages(&node),
-        })
-        .await;
-    let Ok(PreflightResult::ComputeTime { time_json }) = time else {
-        panic!("{time:?}");
-    };
-    assert!(time_json.is_some());
+        },
+        PreflightKind::ComputeWhy {
+            run_id: "run-broken".into(),
+            task_id: 1,
+            log_pages: log_pages(&node),
+        },
+    ];
+    for kind in kinds {
+        let report = host.preflight(kind).await;
+        let known = matches!(
+            &report,
+            Ok(PreflightResult::ComputeTime { time_json: None }
+                | PreflightResult::ComputeWhy { why_json: None })
+        );
+        assert!(known, "{report:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

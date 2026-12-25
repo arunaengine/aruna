@@ -22,7 +22,7 @@ use uwe::run::{Run, RunRequest, SecretValues};
 use uwe::tools::ToolLibrary;
 use workflow_graph::{CancellationToken, ExecutionGraph, MORE_TASKS};
 
-use crate::changes::{Relocation, has_times, replay_pages};
+use crate::changes::{Attempts, Relocation, has_times, replay_pages};
 use crate::composed;
 use crate::run_store::{ReportReader, memory_store};
 use crate::source::{Workspace, io_error};
@@ -458,8 +458,10 @@ fn answer_report(
         PreflightKind::ComputeTime { run_id, log_pages } => {
             let store = replayed(&[staged, &log_pages], Path::new(REPLAY_ROOT))?;
             known_run(&store, &run_id)?;
-            // Without logged times the node answers from its own records.
-            let time = match has_times(staged) && has_times(&log_pages) {
+            // Without logged times, or with several attempts, the node answers from its own records.
+            let attempts = [staged, &log_pages[..]].map(|pages| Attempts::of(&run_id, pages).count);
+            let once = attempts.iter().sum::<usize>() == 1;
+            let time = match once && has_times(staged) && has_times(&log_pages) {
                 true => store.time_spent(&run_id).map_err(read_error)?,
                 false => None,
             };
