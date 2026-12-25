@@ -2273,7 +2273,7 @@ fn recovers_pruned_job() {
         let submitted = miss_op
             .next(child(Ok::<_, CatalogError>(run.clone())))
             .expect("submits fresh");
-        let fresh_key = format!("{}/1", child_key(run.run_id, &key, 1, 1));
+        let fresh_key = format!("{}/restart/1", child_key(run.run_id, &key, 1, 1));
         assert!(
             format!("{submitted:?}").contains(&fresh_key),
             "{submitted:?}"
@@ -2300,9 +2300,10 @@ fn keeps_three_starts() {
     start.staged_files.clear();
     let key = task_key_of(&start.task_key_seed);
 
-    for (attempts, expected_name, suffix) in
-        [(2, "run-1-1.restart1", "/1"), (3, "run-1-1.restart2", "/2")]
-    {
+    for (attempts, expected_name, suffix) in [
+        (2, "run-1-1.restart1", "/restart/1"),
+        (3, "run-1-1.restart2", "/restart/2"),
+    ] {
         let mut run = sample_run();
         run.attempts = attempts;
         let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));

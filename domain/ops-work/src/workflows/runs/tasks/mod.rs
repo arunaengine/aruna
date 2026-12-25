@@ -784,7 +784,8 @@ impl RunTaskOperation {
         let key = child_key(self.run.run_id, &self.task_key, occurrence, attempt);
         let key = match split_restarts(&self.request.name).1 {
             0 => key,
-            restarts => format!("{key}/{restarts}"),
+            // A number alone is what a submission adds to reach a family that its node holds.
+            restarts => format!("{key}/restart/{restarts}"),
         };
         if self.run.local_only {
             let local = LocalRunOperation::new(
