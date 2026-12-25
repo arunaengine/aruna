@@ -616,24 +616,34 @@ impl Serialize for JsonCacheEntry {
     }
 }
 
-/// The identity record of the node, whose private keys, signature and ticket stay hidden.
+/// The identity record of the node. Its private keys, signature and ticket stay hidden unless the
+/// operator asks for them.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct JsonPersistedState(pub(super) PersistedNodeState);
+pub(super) struct JsonPersistedState {
+    pub(super) state: PersistedNodeState,
+    pub(super) show_secrets: bool,
+}
 
 impl Serialize for JsonPersistedState {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let ticket = self.0.onboarding_sync_ticket.as_ref().map(|_| HIDDEN);
-        let mut identity = serde_json::to_value(&self.0.identity).map_err(S::Error::custom)?;
-        hide_secrets(&mut identity);
+        let node = &self.state;
+        let mut net_key = hex::encode(node.net_secret_key);
+        let mut ticket = node.onboarding_sync_ticket.as_deref();
+        let mut identity = serde_json::to_value(&node.identity).map_err(S::Error::custom)?;
+        if !self.show_secrets {
+            net_key = HIDDEN.to_string();
+            ticket = ticket.map(|_| HIDDEN);
+            hide_secrets(&mut identity);
+        }
         let mut state = serializer.serialize_struct("PersistedNodeState", 7)?;
-        state.serialize_field("boot_origin", &self.0.boot_origin)?;
-        state.serialize_field("status", &self.0.status)?;
-        state.serialize_field("realm_id", &self.0.realm_id.to_string())?;
-        state.serialize_field("net_secret_key", HIDDEN)?;
-        state.serialize_field("onboarding_phase", &self.0.onboarding_phase)?;
+        state.serialize_field("boot_origin", &node.boot_origin)?;
+        state.serialize_field("status", &node.status)?;
+        state.serialize_field("realm_id", &node.realm_id.to_string())?;
+        state.serialize_field("net_secret_key", &net_key)?;
+        state.serialize_field("onboarding_phase", &node.onboarding_phase)?;
         state.serialize_field("onboarding_sync_ticket", &ticket)?;
         state.serialize_field("identity", &identity)?;
         state.end()
@@ -751,7 +761,11 @@ mod tests {
                     realm_private_pem: "synthetic-pem".to_string(),
                 },
         };
-        let json = serde_json::to_value(JsonPersistedState(state)).unwrap();
+        let data = JsonPersistedState {
+            state,
+            show_secrets: false,
+        };
+        let json = serde_json::to_value(data).unwrap();
         let shown = json.to_string();
         for secret in ["07070707", "synthetic-pem", "synthetic-ticket"] {
             assert!(!shown.contains(secret), "{shown}");

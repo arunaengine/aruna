@@ -144,9 +144,19 @@ pub(super) enum CraqleLogParts {
     },
 }
 pub(super) fn decode_entry(keyspace_name: &str, key: &[u8], value: &[u8]) -> EntryOutput {
+    decode_with_secrets(keyspace_name, key, value, false)
+}
+
+/// Decodes an entry. Only `show_secrets` shows the private keys and the ticket of a node state.
+pub(super) fn decode_with_secrets(
+    keyspace_name: &str,
+    key: &[u8],
+    value: &[u8],
+    show_secrets: bool,
+) -> EntryOutput {
     EntryOutput {
         key: decode_key(keyspace_name, key),
-        value: decode_value(keyspace_name, key, value),
+        value: decode_value(keyspace_name, key, value, show_secrets),
     }
 }
 
@@ -233,7 +243,7 @@ fn decode_key(keyspace_name: &str, key: &[u8]) -> DecodedField {
     }
 }
 
-fn decode_value(keyspace_name: &str, key: &[u8], value: &[u8]) -> DecodedValue {
+fn decode_value(keyspace_name: &str, key: &[u8], value: &[u8], show_secrets: bool) -> DecodedValue {
     match keyspace_name {
         GROUP_KEYSPACE => decode_value_with(value, Group::from_bytes, |data| DecodedValue::Group {
             data: JsonGroup(data),
@@ -407,9 +417,13 @@ fn decode_value(keyspace_name: &str, key: &[u8], value: &[u8]) -> DecodedValue {
             })
         }
         NODE_STATE_KEYSPACE => match postcard::from_bytes::<PersistedNodeState>(value) {
-            Ok(data) => DecodedValue::NodeState {
-                data: JsonPersistedState(data),
+            Ok(state) => DecodedValue::NodeState {
+                data: JsonPersistedState {
+                    state,
+                    show_secrets,
+                },
             },
+            Err(error) if show_secrets => raw_value(value, Some(error.to_string())),
             // The bytes hold the keys of the node, also where this release cannot read them.
             Err(error) => DecodedValue::Raw {
                 hex: HIDDEN.to_string(),

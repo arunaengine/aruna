@@ -731,7 +731,9 @@ docker compose start aruna
 
 `sql` answers [SQL queries](#querying-the-database-with-sql). `explore keyspaces` lists the
 keyspaces, and `explore entries` prints the rows of one keyspace as JSON, with the secrets they
-hold. `explore locations /data --backends-path /etc/aruna/backends.toml` lists stored files whose
+hold. Only the private keys of the node and of the realm and the ticket of a join show as `[hidden]`;
+`node-state --database-path /data --show-secrets` prints them, so keep that output private.
+`explore locations /data --backends-path /etc/aruna/backends.toml` lists stored files whose
 backend is no longer configured. `report --database-path /data` prints a node report, and
 `reclaim status /data` shows the pending deletes of each backend.
 

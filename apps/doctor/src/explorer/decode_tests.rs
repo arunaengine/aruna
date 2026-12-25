@@ -655,7 +655,7 @@ fn decodes_node_state() {
         }
     );
     match decoded.value {
-        DecodedValue::NodeState { data } => assert_eq!(data.0, state),
+        DecodedValue::NodeState { data } => assert_eq!(data.state, state),
         other => panic!("expected node state, got {other:?}"),
     }
 }
