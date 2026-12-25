@@ -147,7 +147,7 @@ async fn left_out_named() {
         (answer.accepted, codes.collect::<Vec<_>>())
     };
     let (accepted, codes) = preview(dataset(invalid)).await;
-    assert!(!accepted && codes.contains(&"invalid_language".to_string()));
+    assert!(!accepted && codes.iter().any(|code| code == "invalid_language"));
     assert_eq!(preview(dataset(json!({}))).await, (true, Vec::new()));
     let known = create("datasets/known", dataset(json!({}))).await.unwrap();
     assert!(known.unknown_properties.is_none());
