@@ -13,7 +13,7 @@ use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
     DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE,
-    MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, MaterializationState, MaterializationStatusRecord, MetadataBatchSource,
@@ -26,7 +26,7 @@ use aruna_core::storage_entries::{
     capture_key, dead_letter_entry, dead_letter_key, document_job_entry, document_job_key,
     document_job_prefix, event_log_key, event_log_prefix, materialization_job_entry,
     materialization_status_entry, materialization_status_key, metadata_document_key,
-    registry_write_entries,
+    pending_projection_key, registry_write_entries,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::task::TaskEvent;
@@ -39,6 +39,7 @@ use tracing::{info, warn};
 use ulid::Ulid;
 
 use crate::metadata::deletion_guard::metadata_call;
+use crate::metadata::repository::schedule_projection;
 use aruna_core::git::{CaptureMark, GitNode, schedule_capture_drain};
 use aruna_ops_identity::queue_backoff::{RETRY_BASE_MS, due_after, retry_delay_ms};
 
@@ -74,7 +75,7 @@ const REQUEUE_MAX_MS: u64 = 3_600_000;
 const REQUEUE_PAGE_SIZE: usize = 256;
 // A save that later changes passed and that may never be built is given up after about a day.
 const PASSED_PARKS: u32 = 30;
-// A history window holds at most 16 MiB of events, so a page of them stays bounded.
+// How many events of a log are read at once to find what closed the document.
 const OPENING_PAGE_SIZE: usize = 128;
 // Jobs per finish transaction, and the rest of its last document. Small enough that a failed commit
 // costs little, large enough that a full batch commits in a handful of transactions.
@@ -495,7 +496,7 @@ struct CompletedMaterializationJob {
     validation_write: Option<(&'static str, ByteView, ByteView)>,
     /// A merge renders the whole merged graph, so its raw state stays valid under a newer status.
     merge: bool,
-    /// Whether everybody may read the document once this graph is stored.
+    /// Whether other nodes may take the document as open because of this event.
     public: bool,
     /// The capture mark the job wrote; the finish that stores the graph marks it ready.
     capture: Option<CaptureMark>,
@@ -809,6 +810,8 @@ struct CommitFinishOperation {
     values: Vec<Option<Value>>,
     openings: Vec<Opening>,
     opened: Vec<MetadataRegistryRecord>,
+    /// The markers of newest events that opened nothing, which other nodes have to hear.
+    refused: Vec<(&'static str, ByteView, ByteView)>,
     plan: FinishPlan,
     stage: CommitStage,
 }
@@ -903,6 +906,7 @@ impl CommitFinishOperation {
             values: Vec::new(),
             openings: Vec::new(),
             opened: Vec::new(),
+            refused: Vec::new(),
             plan: FinishPlan::default(),
             stage: CommitStage::Read,
         }
@@ -980,6 +984,11 @@ impl CommitFinishOperation {
         if opening.known.iter().any(knows) {
             opening.record.public = true;
             self.opened.push(opening.record);
+        } else if opening.events.contains(&opening.record.last_event_id) {
+            let record = &opening.record;
+            let key = pending_projection_key(record.document_id, record.last_event_id);
+            let marker = (PENDING_PROJECTION_KEYSPACE, key, ByteView::from(Vec::new()));
+            self.refused.push(marker);
         }
         self.next_opening()
     }
@@ -1013,6 +1022,7 @@ impl CommitFinishOperation {
             .into_iter()
             .map(|id| link_change_entry(id, self.now_ms));
         plan.writes.extend(changes);
+        plan.writes.extend(self.refused.iter().cloned());
         let writes = std::mem::take(&mut plan.writes);
         self.plan = plan;
         if writes.is_empty() {
@@ -1031,20 +1041,25 @@ impl CommitFinishOperation {
         Ok(Next::Call(IoCall::Delete(deletes)))
     }
 
-    /// Caches the opened rows after the commit.
+    /// Caches the opened rows after the commit, and has the refused events projected again.
     fn done(&mut self) -> Next<()> {
         let records = std::mem::take(&mut self.plan.opened);
-        if records.is_empty() {
+        let mut calls = Vec::new();
+        if !records.is_empty() {
+            let cache = MetadataEffect::CacheRecords {
+                records,
+                generation: None,
+            };
+            calls.push(metadata_call(cache));
+        }
+        if !self.refused.is_empty() {
+            let project = schedule_projection(Duration::ZERO);
+            calls.push(IoCall::Effect(Box::new(project)));
+        }
+        if calls.is_empty() {
             return Next::Done(());
         }
-        let cache = MetadataEffect::CacheRecords {
-            records,
-            generation: None,
-        };
-        Next::Then {
-            output: (),
-            calls: vec![metadata_call(cache)],
-        }
+        Next::Then { output: (), calls }
     }
 }
 

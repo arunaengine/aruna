@@ -150,6 +150,8 @@ pub(super) struct MaterializationJobOperation {
     pub(super) capture: Option<CaptureMark>,
     /// Whether an earlier change of the document still waits to be built.
     pub(super) earlier: bool,
+    /// Whether the change may open the closed document.
+    pub(super) opening: bool,
     pub(super) stage: JobStage,
 }
 
@@ -295,6 +297,7 @@ impl MaterializationJobOperation {
             craqle_elapsed: Duration::ZERO,
             capture: None,
             earlier: false,
+            opening: false,
             stage: JobStage::Event,
         }
     }
@@ -457,6 +460,7 @@ impl MaterializationJobOperation {
                 if row.is_none_or(|row| row.public) {
                     return self.export(graph_iri);
                 }
+                self.opening = may_open(event);
                 self.stage = JobStage::Parked;
                 Ok(Next::Call(IoCall::Page {
                     space: DEAD_LETTER_KEYSPACE,
@@ -495,7 +499,8 @@ impl MaterializationJobOperation {
                 let findings = violation_count(&status);
                 let event = event.clone();
                 let prepare =
-                    PrepareMergedOperation::new(event, (render, findings), self.cache.clone());
+                    PrepareMergedOperation::new(event, (render, findings), self.cache.clone())
+                        .opening(self.opening);
                 self.stage = JobStage::Merged(Box::new(status));
                 Ok(Next::Call(IoCall::child(prepare)))
             }
@@ -631,6 +636,8 @@ impl MaterializationJobOperation {
         // Retried and parked jobs and creates of other nodes say nothing about the pace.
         let own_create = event.is_create() && self.node.node() == Some(event.node_id);
         let first_try = self.job.attempts == 0 && self.job.parks == 0;
+        // A checkpoint opens nothing, but it repeats a save that other nodes may still have as open.
+        let checkpoint = matches!(event.payload, MetadataEventPayload::Checkpoint { .. });
         let completed = CompletedMaterializationJob {
             job_key,
             document_job_key: Some(self.document_job_key()),
@@ -641,7 +648,7 @@ impl MaterializationJobOperation {
             validation_write: materialized.validation_write,
             merge: merges(event),
             create_ms: (own_create && first_try).then_some(event.occurred_at_ms),
-            public: event.record.public,
+            public: may_open(event) || (event.record.public && checkpoint),
             capture: self.capture.take(),
         };
         let elapsed = self.craqle_elapsed;

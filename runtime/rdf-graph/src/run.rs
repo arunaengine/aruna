@@ -62,7 +62,11 @@ impl GraphHandle {
             };
         }
         let mutates_graph = effect.mutates_graph();
+        let changed = mutates_graph.then(|| effect.graph_iri()).flatten();
         let event = self.run_store(effect).await;
+        if let Some(graph_iri) = changed {
+            self.inner.summaries.remove(&graph_iri);
+        }
         if mutates_graph && !matches!(event, MetadataEvent::Error { .. }) {
             self.inner.queries.bump_apply();
         }
@@ -192,12 +196,14 @@ impl GraphHandle {
                         jsonld: jsonld.to_string(),
                     };
                 }
+                let read = self.inner.summaries.begin(&graph_iri);
                 let event = Box::pin(self.run(MetadataEffect::ExportRoCrateSummary {
                     graph_iri: graph_iri.clone(),
                 }))
                 .await;
                 if let MetadataEvent::RoCrateSummaryResult { jsonld, .. } = &event {
-                    (self.inner.summaries).insert(&graph_iri, cursor, jsonld, Instant::now());
+                    let summary = (cursor, jsonld.as_str());
+                    (self.inner.summaries).keep(&graph_iri, read, summary, Instant::now());
                 }
                 return event;
             }
