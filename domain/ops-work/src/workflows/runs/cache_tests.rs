@@ -352,7 +352,7 @@ async fn follows_lineage() {
     )
     .await
     .unwrap();
-    let finish = FinishRunOperation::new(first.run_id, RunState::Succeeded, None);
+    let finish = FinishRunOperation::new(&first, RunState::Succeeded, None);
     drive(finish, context).await.unwrap();
 
     let resumed = drive(resume(first.run_id, Follow::Resume), context)

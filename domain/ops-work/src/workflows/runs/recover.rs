@@ -18,7 +18,7 @@ use ulid::Ulid;
 
 use super::run::{ended_outcome, session_name, wake_call, workflow_answer};
 use super::tasks::decode_work;
-use super::{RunChange, change_call, changed};
+use super::{RunChange, changed, start_call};
 use crate::workflows::CatalogError;
 
 /// What an interrupted attempt leaves behind.
@@ -120,8 +120,9 @@ impl InterruptRunOperation {
             _ => None,
         };
         self.step = RecoverStep::Change;
-        Ok(Next::Call(change_call(
+        Ok(Next::Call(start_call(
             self.run_id,
+            self.attempt,
             vec![RunChange::State { state, error }],
         )))
     }
@@ -148,7 +149,7 @@ impl Operation for InterruptRunOperation {
                 }
                 if record.state.is_terminal() {
                     self.step = RecoverStep::Close(Interrupted::Ended(record.state));
-                    return Ok(Next::Call(close(self.run_id)));
+                    return Ok(Next::Call(close(&record)));
                 }
                 if record.attempts > 1 && self.begun.is_some() {
                     self.step = RecoverStep::Work(Box::new(record));
@@ -174,7 +175,7 @@ impl Operation for InterruptRunOperation {
                     _ => Interrupted::Retry,
                 };
                 self.step = RecoverStep::Close(outcome);
-                Ok(Next::Call(close(self.run_id)))
+                Ok(Next::Call(close(&record)))
             }
             // The run's state is settled before this step. A failed close only means this node
             // holds no such session or runs no coordinator, so every close result ends it.
@@ -248,9 +249,9 @@ impl Operation for UnattachedRunsOperation {
     }
 }
 
-fn close(run_id: Ulid) -> IoCall {
+fn close(run: &WorkflowRunRecord) -> IoCall {
     let effect = WorkflowEffect::Close {
-        session: session_name(run_id),
+        session: session_name(run),
     };
     IoCall::Effect(Box::new(Effect::Workflow(Box::new(effect))))
 }

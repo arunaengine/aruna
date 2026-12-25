@@ -27,7 +27,7 @@ use super::data::{
     ObjectAccessOperation, STAGING_SCHEME, Target, WriteBody, WriteObjectOperation, address_of,
     address_on, area_of, bucket_answer, file_address, resolve,
 };
-use super::{RunChange, change_call, changed, creator_auth};
+use super::{RunChange, changed, creator_auth, start_call};
 use crate::jobs::lifecycle::admit::here::AcceptedSubmission;
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
 use crate::jobs::lifecycle::fetch::PullFamilyOperation;
@@ -208,7 +208,8 @@ impl Operation for RunTaskOperation {
                         self.run.run_id,
                         self.task_key.clone(),
                         self.record(RunState::Queued),
-                    );
+                    )
+                    .of_start(self.run.attempts);
                     self.step = TaskStep::Side;
                     return Ok(Next::Call(IoCall::retry(take, &self.task_id.to_be_bytes())));
                 }
@@ -411,7 +412,11 @@ impl RunTaskOperation {
             let task = self.record(RunState::Queued);
             self.step = TaskStep::Queued;
             let change = RunChange::ReplaceTask(Box::new(task));
-            return Ok(Next::Call(change_call(self.run.run_id, vec![change])));
+            return Ok(Next::Call(start_call(
+                self.run.run_id,
+                Some(self.run.attempts),
+                vec![change],
+            )));
         }
         let task = self.record(RunState::Queued);
         self.change(task, TaskStep::Queued)
@@ -536,7 +541,11 @@ impl RunTaskOperation {
         if self.pruned {
             self.step = TaskStep::Finished(Box::new(finished));
             let change = RunChange::ReplaceTask(Box::new(task));
-            return Ok(Next::Call(change_call(self.run.run_id, vec![change])));
+            return Ok(Next::Call(start_call(
+                self.run.run_id,
+                Some(self.run.attempts),
+                vec![change],
+            )));
         }
         self.change(task, TaskStep::Finished(Box::new(finished)))
     }
@@ -588,7 +597,11 @@ impl RunTaskOperation {
     fn change(&mut self, task: WorkflowTaskRecord, step: TaskStep) -> TaskNext {
         self.step = step;
         let change = RunChange::Task(Box::new(task));
-        Ok(Next::Call(change_call(self.run.run_id, vec![change])))
+        Ok(Next::Call(start_call(
+            self.run.run_id,
+            Some(self.run.attempts),
+            vec![change],
+        )))
     }
 
     /// Ends the attempt without a child: the coordinator decides whether to try again.

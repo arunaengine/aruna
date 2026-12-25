@@ -56,7 +56,7 @@ use super::reads::{ListTasksOperation, RunSnapshotOperation, TaskFilter, log_chu
 use super::recover::{InterruptRunOperation, Interrupted, UnattachedRunsOperation};
 use super::run::{
     AnswerCallOperation, ApplyEventOperation, CallNode, Chunk, FinishRunOperation, Inbound,
-    PrepareRunOperation, Prepared, SessionOperation, Uploads, inbound,
+    PrepareRunOperation, Prepared, SessionOperation, Uploads, inbound, session_name,
 };
 use super::tasks::{POLL_DELAY, RunTaskOperation, child_key, task_key_of, task_spec};
 use super::{ChangeRunOperation, RunChange};
@@ -74,7 +74,8 @@ const CWL: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n
 #[derive(Default)]
 pub(super) struct RunHost {
     frames: Mutex<VecDeque<CoordinatorToHost>>,
-    sent: Mutex<Vec<HostToCoordinator>>,
+    /// The messages with the sessions they went to.
+    sent: Mutex<Vec<(String, HostToCoordinator)>>,
     opened: Mutex<Vec<(String, aruna_workflow_contract::CoordinatorMode)>>,
     closed: Mutex<Vec<String>>,
 }
@@ -85,7 +86,8 @@ impl RunHost {
     }
 
     pub(super) fn sent(&self) -> Vec<HostToCoordinator> {
-        self.sent.lock().unwrap().clone()
+        let sent = self.sent.lock().unwrap();
+        sent.iter().map(|(_, message)| message.clone()).collect()
     }
 
     /// The sessions opened so far with their modes, and the sessions closed.
@@ -109,8 +111,8 @@ impl WorkflowHost for RunHost {
                 self.opened.lock().unwrap().push((session, mode));
                 WorkflowAnswer::Opened(Ok(()))
             }
-            WorkflowEffect::Send { message, .. } => {
-                self.sent.lock().unwrap().push(message);
+            WorkflowEffect::Send { session, message } => {
+                self.sent.lock().unwrap().push((session, message));
                 WorkflowAnswer::Sent(Ok(()))
             }
             WorkflowEffect::Receive { .. } => {
@@ -266,7 +268,7 @@ impl Runs {
         let context = &self.fixture.context;
         let run_id = record.run_id;
         loop {
-            let frame = drive(SessionOperation::receive(run_id), context)
+            let frame = drive(SessionOperation::receive(session_name(record)), context)
                 .await
                 .unwrap()?;
             match inbound(frame) {
@@ -285,7 +287,7 @@ impl Runs {
                         .unwrap();
                 }
                 Inbound::Finished(finished) => {
-                    let finish = FinishRunOperation::reported(run_id, &finished);
+                    let finish = FinishRunOperation::reported(record, &finished);
                     return Some(drive(finish, context).await.unwrap());
                 }
                 other => panic!("an unexpected frame {other:?}"),
@@ -979,7 +981,7 @@ fn interrupt_checks_close() {
         output: Interrupted::Ended(RunState::Succeeded),
         calls: vec![super::run::wake_call(record.run_id)],
     });
-    let gone = WorkflowError::UnknownSession(super::run::session_name(record.run_id));
+    let gone = WorkflowError::UnknownSession(session_name(&record));
     for closed in [Ok(()), Err(gone), Err(WorkflowError::Unavailable)] {
         assert_eq!(reply(WorkflowAnswer::Closed(closed)), ended);
     }
@@ -1967,14 +1969,14 @@ fn collects_uploads() {
 // coordinator error, and an answer of another kind is refused.
 #[test]
 fn session_checks_answer() {
-    let run_id = Ulid::from_bytes([7; 16]);
     let reply = |mut session: SessionOperation, answer: WorkflowAnswer| {
         assert!(matches!(session.first(), Ok(Next::Call(IoCall::Effect(_)))));
         session.next(IoResult::Event(Box::new(Event::Workflow(Box::new(answer)))))
     };
-    let receive = || SessionOperation::receive(run_id);
-    let send = || SessionOperation::send(run_id, HostToCoordinator::Shutdown);
-    let close = || SessionOperation::close(run_id);
+    let name = || session_name(&sample_run());
+    let receive = || SessionOperation::receive(name());
+    let send = || SessionOperation::send(name(), HostToCoordinator::Shutdown);
+    let close = || SessionOperation::close(name());
 
     let frame = event(1, task(TaskState::Started, None));
     let received = WorkflowAnswer::Received(Ok(Some(frame.clone())));
@@ -1985,7 +1987,7 @@ fn session_checks_answer() {
     assert_eq!(reply(send(), sent), Ok(Next::Done(None)));
     let closed = WorkflowAnswer::Closed(Ok(()));
     assert_eq!(reply(close(), closed), Ok(Next::Done(None)));
-    let gone = WorkflowError::UnknownSession(super::run::session_name(run_id));
+    let gone = WorkflowError::UnknownSession(name());
     let failed = WorkflowAnswer::Closed(Err(gone.clone()));
     assert_eq!(reply(close(), failed), Err(CatalogError::Coordinator(gone)));
     let crashed = WorkflowError::Crashed("channel broke".to_string());
@@ -4228,8 +4230,9 @@ fn preserves_task_command() {
     let queued = op.next(child(miss)).unwrap();
     assert_eq!(
         queued,
-        Next::Call(super::change_call(
+        Next::Call(super::start_call(
             run.run_id,
+            Some(run.attempts),
             vec![RunChange::Task(Box::new(stored.clone()))],
         ))
     );
@@ -4834,6 +4837,59 @@ async fn resets_steps_aside() {
     let interrupt = InterruptRunOperation::new(run_id, false, "lost").since(Some(&third));
     let verdict = drive(interrupt, context).await.unwrap();
     assert_eq!(verdict, Interrupted::Progressed);
+}
+
+// What a start of a run does after the next one began reaches neither the coordinator of that one
+// nor its tasks: every coordinator counts its calls from one, so a late answer could pass there
+// for the answer to another call.
+#[tokio::test]
+async fn late_start_ignored() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let record = runs.started().await;
+    let Prepared::Ready(first) = runs.prepare(&record).await else {
+        panic!("first start prepared");
+    };
+    let interrupt = InterruptRunOperation::new(record.run_id, false, "lost");
+    drive(interrupt, context).await.unwrap();
+    let Prepared::Ready(second) = runs.prepare(&first).await else {
+        panic!("second start prepared");
+    };
+    let names: Vec<_> = (runs.host.sessions().0.into_iter().map(|(name, _)| name)).collect();
+    let [old, new] = names.as_slice() else {
+        panic!("two sessions: {names:?}");
+    };
+    let sent_to = |name: &String| {
+        let sent = runs.host.sent.lock().unwrap();
+        sent.iter().filter(|(session, _)| session == name).count()
+    };
+    let (before, others) = (sent_to(old), sent_to(new));
+
+    let stat = HostRpcRequest::StorageStat {
+        address: "aruna://results/none.txt".into(),
+    };
+    let late = AnswerCallOperation::new((*first).clone(), runs.call_node(), 1, stat);
+    drive(late, context).await.unwrap();
+    assert_eq!((sent_to(old), sent_to(new)), (before + 1, others));
+
+    let event = task(TaskState::Started, None);
+    let told = |attempt| ApplyEventOperation::new(record.run_id, &event).of_start(attempt);
+    let refused = drive(told(first.attempts), context).await;
+    assert!(
+        matches!(refused, Err(CatalogError::Conflict(_))),
+        "{refused:?}"
+    );
+    assert!(stored_run(&runs, record.run_id).await.steps.is_empty());
+    drive(told(second.attempts), context).await.unwrap();
+    let end = |run| FinishRunOperation::new(run, RunState::Failed, None);
+    let refused = drive(end(&first), context).await;
+    assert!(
+        matches!(refused, Err(CatalogError::Conflict(_))),
+        "{refused:?}"
+    );
+    let stored = stored_run(&runs, record.run_id).await;
+    assert_eq!((stored.steps.len(), stored.state), (1, second.state));
+    drive(end(&second), context).await.unwrap();
 }
 
 // The end of a run stops the jobs that nobody stopped before: those of tasks that still run, and

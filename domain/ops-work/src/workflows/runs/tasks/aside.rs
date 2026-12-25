@@ -79,6 +79,8 @@ pub(crate) struct TakeSideOperation {
     run_id: Ulid,
     task_key: String,
     request: Box<WorkflowTaskRecord>,
+    /// The start of the run that asks; `None` in tests of a run without a later one.
+    attempt: Option<u32>,
     step: TakeStep,
 }
 
@@ -145,6 +147,12 @@ impl Operation for TakeSideOperation {
                 }
                 let side = WorkflowTaskRecord::from_bytes(&side_bytes)?;
                 let mut record = WorkflowRunRecord::from_bytes(&run)?;
+                if self
+                    .attempt
+                    .is_some_and(|attempt| attempt < record.attempts)
+                {
+                    return Ok(Next::Done(None));
+                }
                 let merged = adopted_record(&self.request, &side, old.as_ref());
                 let mut writes = Vec::new();
                 change_task(&mut record, old, merged, &mut writes)?;
@@ -178,8 +186,15 @@ impl TakeSideOperation {
             run_id,
             task_key,
             request: Box::new(request),
+            attempt: None,
             step: TakeStep::Scan,
         }
+    }
+
+    /// Takes nothing once a later start than `attempt` began.
+    pub(crate) fn of_start(mut self, attempt: u32) -> Self {
+        self.attempt = Some(attempt);
+        self
     }
 }
 

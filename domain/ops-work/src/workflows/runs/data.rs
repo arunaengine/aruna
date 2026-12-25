@@ -52,7 +52,7 @@ use bytes::Bytes;
 use ulid::Ulid;
 
 use super::remote::{self, RemoteReadOperation};
-use super::{RunChange, change_call, changed, creator_auth};
+use super::{RunChange, changed, creator_auth, start_call};
 use crate::jobs::copy::source_length;
 use crate::workflows::CatalogError;
 
@@ -1490,7 +1490,11 @@ impl WriteObjectOperation {
             origin: Some(origin),
         };
         self.step = WriteStep::Record(Box::new(receipt));
-        Ok(Next::Call(change_call(self.run.run_id, vec![change])))
+        Ok(Next::Call(start_call(
+            self.run.run_id,
+            Some(self.run.attempts),
+            vec![change],
+        )))
     }
 }
 

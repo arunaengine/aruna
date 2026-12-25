@@ -781,7 +781,11 @@ fn failed_child_logs() {
             expected.stderr_tail = b"0".to_vec();
         }
         let change = task.collected(summary, BTreeMap::from(files.clone()));
-        let stored = change_call(run.run_id, vec![RunChange::Task(Box::new(expected))]);
+        let stored = start_call(
+            run.run_id,
+            Some(run.attempts),
+            vec![RunChange::Task(Box::new(expected))],
+        );
         assert_eq!(change, Ok(Next::Call(stored)), "secret: {secret}");
     }
 }
@@ -1748,8 +1752,9 @@ fn keeps_normal_run() {
     assert_eq!(expected.task_key, format!("{key}/run-7-1"));
     assert_eq!(
         queued,
-        Next::Call(change_call(
+        Next::Call(start_call(
             run.run_id,
+            Some(run.attempts),
             vec![RunChange::Task(Box::new(expected))]
         ))
     );

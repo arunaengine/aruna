@@ -25,7 +25,7 @@ use aruna_ops_work::workflows::runs::run::{
     AnswerCallOperation, ApplyEventOperation, CANCEL_GRACE, CallNode, Chunk, FinalizeRunOperation,
     FinishRunOperation, Inbound, OpenUploadOperation, PrepareRunOperation, REPLICATE_EVERY,
     SessionOperation, Stops, Uploads, call_failure, claim_digest, finish_outcome, inbound,
-    prepared_outcome, upload_id,
+    prepared_outcome, session_name, upload_id,
 };
 use aruna_runner::driver::{DriverContext, drive, drive_owned, node_routing};
 use aruna_runner::jobs::context::JobContext;
@@ -105,11 +105,11 @@ async fn replicate(
 /// Reads the session's frames into a queue, so a frame is never lost to a cancelled read.
 async fn read_frames(
     driver: Arc<DriverContext>,
-    run_id: Ulid,
+    session: String,
     frames: mpsc::Sender<Result<CoordinatorToHost, String>>,
 ) {
     loop {
-        let read = match drive(SessionOperation::receive(run_id), &driver).await {
+        let read = match drive(SessionOperation::receive(session.clone()), &driver).await {
             Ok(Some(frame)) => Ok(frame),
             Ok(None) => Err("the coordinator ended its channel".to_owned()),
             Err(error) => Err(error.to_string()),
@@ -134,11 +134,11 @@ struct UploadStream {
 }
 
 /// Sends one coordinator RPC reply from any session task.
-async fn send_reply(driver: &DriverContext, run_id: Ulid, call_id: u64, result: HostRpcResult) {
+async fn send_reply(driver: &DriverContext, session: &str, call_id: u64, result: HostRpcResult) {
     let message = HostToCoordinator::RpcResponse { call_id, result };
-    let send = SessionOperation::send(run_id, message);
+    let send = SessionOperation::send(session.to_owned(), message);
     if let Err(error) = drive(send, driver).await {
-        warn!(%error, run = %run_id, "a coordinator answer was not sent");
+        warn!(%error, session, "a coordinator answer was not sent");
     }
 }
 
@@ -146,13 +146,13 @@ async fn send_reply(driver: &DriverContext, run_id: Ulid, call_id: u64, result: 
 /// the session loop. Returns the waiting `(call_id, seq)` when EOF or an early write failure hits,
 /// and closes `body_tx` with that.
 async fn forward_upload(
-    target: (&DriverContext, Ulid),
+    target: (&DriverContext, &str),
     mut chunks: mpsc::Receiver<UploadPart>,
     body_tx: mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
     completed: Arc<AtomicBool>,
     abort: CancellationToken,
 ) -> Option<(u64, u64)> {
-    let (driver, run_id) = target;
+    let (driver, session) = target;
     loop {
         let next = tokio::select! {
             biased;
@@ -178,7 +178,7 @@ async fn forward_upload(
             seq: part.seq,
             receipt: None,
         };
-        send_reply(driver, run_id, part.call_id, ack).await;
+        send_reply(driver, session, part.call_id, ack).await;
     }
 }
 
@@ -251,7 +251,7 @@ impl<'a> Session<'a> {
     async fn run(mut self) -> (JobRunOutcome, bool) {
         let (sender, mut frames) = mpsc::channel(FRAME_QUEUE);
         let driver = self.ctx.driver.clone();
-        let reader = tokio::spawn(read_frames(driver, self.run.run_id, sender));
+        let reader = tokio::spawn(read_frames(driver, session_name(&self.run), sender));
         let mut deadline: Option<tokio::time::Instant> = None;
         let mut copies = tokio::time::interval(REPLICATE_EVERY);
         let outcome = loop {
@@ -269,7 +269,7 @@ impl<'a> Session<'a> {
                     self.cancel().await;
                 }
                 () = grace => {
-                    let finish = FinishRunOperation::cancel_timed_out(self.run.run_id);
+                    let finish = FinishRunOperation::cancel_timed_out(&self.run);
                     break self.record_end(finish, None).await;
                 }
                 frame = frames.recv() => match frame {
@@ -361,7 +361,7 @@ impl<'a> Session<'a> {
             },
         );
         let driver = self.ctx.driver.clone();
-        let run_id = self.run.run_id;
+        let session = session_name(&self.run);
         let stop = abort.clone();
         self.calls.spawn(async move {
             let write_fut = async {
@@ -371,7 +371,8 @@ impl<'a> Session<'a> {
                     Err(error) => HostRpcResult::Failed(call_failure(error)),
                 }
             };
-            let forward_fut = forward_upload((&driver, run_id), chunk_rx, body_tx, completed, stop);
+            let forward_fut =
+                forward_upload((&driver, &session), chunk_rx, body_tx, completed, stop);
             let (answer, waiting) = tokio::join!(write_fut, forward_fut);
             if let Some((reply_id, seq)) = waiting {
                 let result = match answer {
@@ -380,7 +381,7 @@ impl<'a> Session<'a> {
                     }
                     other => other,
                 };
-                send_reply(&driver, run_id, reply_id, result).await;
+                send_reply(&driver, &session, reply_id, result).await;
             }
         });
         self.uploads.open(call_id, size);
@@ -425,7 +426,7 @@ impl<'a> Session<'a> {
 
     /// Sends one answer the session decided without an operation of its own.
     async fn reply(&self, call_id: u64, result: HostRpcResult) {
-        send_reply(&self.ctx.driver, self.run.run_id, call_id, result).await;
+        send_reply(&self.ctx.driver, &session_name(&self.run), call_id, result).await;
     }
 
     async fn frame(&mut self, frame: CoordinatorToHost) -> Option<JobRunOutcome> {
@@ -486,7 +487,8 @@ impl<'a> Session<'a> {
                 }
             },
             Inbound::Event(event) => {
-                let apply = ApplyEventOperation::new(self.run.run_id, &event);
+                let apply =
+                    ApplyEventOperation::new(self.run.run_id, &event).of_start(self.run.attempts);
                 if let Err(error) = drive(apply, &self.ctx.driver).await {
                     warn!(%error, run = %self.run.run_id, "a live event was not stored");
                 }
@@ -501,7 +503,7 @@ impl<'a> Session<'a> {
 
     async fn finished(&mut self, finished: RunFinishedPayload) -> JobRunOutcome {
         self.reported = true;
-        let finish = FinishRunOperation::reported(self.run.run_id, &finished);
+        let finish = FinishRunOperation::reported(&self.run, &finished);
         self.record_end(finish, finished.error).await
     }
 
@@ -516,7 +518,7 @@ impl<'a> Session<'a> {
 
     /// Asks the coordinator to stop the run; a coordinator that cannot be told ends it here.
     async fn cancel(&mut self) {
-        let cancel = SessionOperation::cancel(self.run.run_id, "the run was cancelled");
+        let cancel = SessionOperation::cancel(session_name(&self.run), "the run was cancelled");
         if let Err(error) = drive(cancel, &self.ctx.driver).await {
             warn!(%error, run = %self.run.run_id, "the coordinator was not told to stop");
         }
@@ -524,7 +526,7 @@ impl<'a> Session<'a> {
 
     /// The node stops: the session ends, the children run on, and the next attempt adopts them.
     async fn shutdown(&mut self) -> JobRunOutcome {
-        let close = SessionOperation::close(self.run.run_id);
+        let close = SessionOperation::close(session_name(&self.run));
         if let Err(error) = drive(close, &self.ctx.driver).await {
             warn!(%error, run = %self.run.run_id, "the coordinator session was not closed");
         }

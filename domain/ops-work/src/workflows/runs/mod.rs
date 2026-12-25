@@ -173,6 +173,8 @@ pub enum RunChange {
 pub struct ChangeRunOperation {
     run_id: Ulid,
     changes: Vec<RunChange>,
+    /// The start that makes the changes; `None` when they hold in every start.
+    attempt: Option<u32>,
     now_ms: u64,
     reading: bool,
     record: Option<WorkflowRunRecord>,
@@ -183,6 +185,7 @@ impl ChangeRunOperation {
         Self {
             run_id,
             changes,
+            attempt: None,
             now_ms: 0,
             reading: true,
             record: None,
@@ -206,6 +209,13 @@ impl ChangeRunOperation {
         let mut values = values.into_iter();
         let run = values.next().flatten().ok_or(CatalogError::NotFound)?;
         let mut record = WorkflowRunRecord::from_bytes(&run)?;
+        if self
+            .attempt
+            .is_some_and(|attempt| attempt < record.attempts)
+        {
+            let message = "a later start of the run began";
+            return Err(CatalogError::Conflict(message.into()));
+        }
         let mut stored = Vec::new();
         for value in values {
             stored.push(
@@ -280,6 +290,14 @@ pub(crate) fn changed(result: IoResult) -> Result<WorkflowRunRecord, CatalogErro
 /// A change run as a child that reruns on a lost conflict, since tasks change runs in parallel.
 pub(crate) fn change_call(run_id: Ulid, changes: Vec<RunChange>) -> IoCall {
     IoCall::retry(ChangeRunOperation::new(run_id, changes), &run_id.to_bytes())
+}
+
+/// As [`change_call`], for what the start number `attempt` of the run reports. It is refused once
+/// a later start began.
+pub(crate) fn start_call(run_id: Ulid, attempt: Option<u32>, changes: Vec<RunChange>) -> IoCall {
+    let mut change = ChangeRunOperation::new(run_id, changes);
+    change.attempt = attempt;
+    IoCall::retry(change, &run_id.to_bytes())
 }
 
 fn change_run(

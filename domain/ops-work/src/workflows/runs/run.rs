@@ -49,7 +49,7 @@ use super::replica::{ReplicateLogOperation, SendReport};
 use super::tasks::{
     DirPageOperation, RestoreSideOperation, RunTaskOperation, SetAsideOperation, StopTasksOperation,
 };
-use super::{RunChange, change_call, changed, creator_auth};
+use super::{RunChange, change_call, changed, creator_auth, start_call};
 use crate::jobs::fence::{FENCE_RECHECK, fence_read, fence_up};
 use crate::jobs::lifecycle::submit_external::IngressNode;
 use crate::workflows::import::{COMPOSED_ENTRY, WIR_ENTRY, catalog_tools, lowered_source};
@@ -73,9 +73,10 @@ pub fn claim_digest(claim_token: Ulid) -> String {
     format!("blake3:{}", hash.to_hex())
 }
 
-/// The session name of a run's coordinator attempt on this node.
-pub fn session_name(run_id: Ulid) -> String {
-    format!("run-{run_id}")
+/// The session name of the start of a run that `run` was read in. Every start has its own, so
+/// what a late call of an earlier start sends never reaches the coordinator of the next one.
+pub fn session_name(run: &WorkflowRunRecord) -> String {
+    format!("run-{}-{}", run.run_id, run.attempts)
 }
 
 pub(crate) fn workflow_call(effect: WorkflowEffect) -> IoCall {
@@ -457,7 +458,7 @@ impl PrepareRunOperation {
         let own = pages_answer(result)?;
         let resume = self.resume_of(&pages);
         pages.extend(own);
-        let session = session_name(self.spec.run_id);
+        let session = self.session()?;
         self.step = PrepareStep::Open {
             start,
             pages,
@@ -469,6 +470,11 @@ impl PrepareRunOperation {
             run_id: self.spec.run_id.to_string(),
             claim_token_digest: self.claim.clone(),
         })))
+    }
+
+    fn session(&self) -> Result<String, CatalogError> {
+        let record = self.record.as_ref().ok_or(IoError::Unfinished)?;
+        Ok(session_name(record))
     }
 
     /// The run that this one resumes, in every attempt; `None` without its log. What an earlier
@@ -485,7 +491,7 @@ impl PrepareRunOperation {
         mut queue: VecDeque<Vec<RunLogPage>>,
         resume: Option<String>,
     ) -> PrepareNext {
-        let session = session_name(self.spec.run_id);
+        let session = self.session()?;
         if let Some(pages) = queue.pop_front() {
             self.step = PrepareStep::Replay {
                 start,
@@ -929,7 +935,7 @@ impl AnswerCallOperation {
         }
         self.step = CallStep::Send(Box::new(result));
         Ok(Next::Call(workflow_call(WorkflowEffect::Send {
-            session: session_name(self.run.run_id),
+            session: session_name(&self.run),
             message,
         })))
     }
@@ -1106,7 +1112,7 @@ impl Operation for OpenUploadOperation {
             Err(error) => HostRpcResult::Failed(error),
         };
         Ok(Next::Call(workflow_call(WorkflowEffect::Send {
-            session: session_name(self.run.run_id),
+            session: session_name(&self.run),
             message: HostToCoordinator::RpcResponse {
                 call_id: self.call_id,
                 result,
@@ -1218,15 +1224,20 @@ enum FinishStep {
 #[derive(Debug, PartialEq)]
 pub struct FinishRunOperation {
     run_id: Ulid,
+    /// The start of the run that ended, and its session.
+    attempt: u32,
+    session: String,
     state: RunState,
     error: Option<String>,
     step: FinishStep,
 }
 
 impl FinishRunOperation {
-    pub fn new(run_id: Ulid, state: RunState, error: Option<String>) -> Self {
+    pub fn new(run: &WorkflowRunRecord, state: RunState, error: Option<String>) -> Self {
         Self {
-            run_id,
+            run_id: run.run_id,
+            attempt: run.attempts,
+            session: session_name(run),
             state,
             error,
             step: FinishStep::Record,
@@ -1234,18 +1245,18 @@ impl FinishRunOperation {
     }
 
     /// The end the coordinator reported.
-    pub fn reported(run_id: Ulid, finished: &RunFinishedPayload) -> Self {
+    pub fn reported(run: &WorkflowRunRecord, finished: &RunFinishedPayload) -> Self {
         let error = match finished_state(finished) {
             RunState::Succeeded => None,
             _ => finished.error.clone(),
         };
-        Self::new(run_id, finished_state(finished), error)
+        Self::new(run, finished_state(finished), error)
     }
 
     /// Ends a cancelled run whose coordinator failed to stop within [`CANCEL_GRACE`].
-    pub fn cancel_timed_out(run_id: Ulid) -> Self {
+    pub fn cancel_timed_out(run: &WorkflowRunRecord) -> Self {
         Self::new(
-            run_id,
+            run,
             RunState::Cancelled,
             Some(CANCEL_GRACE_REASON.to_owned()),
         )
@@ -1261,7 +1272,8 @@ impl Operation for FinishRunOperation {
             state: self.state,
             error: self.error.clone(),
         };
-        Ok(Next::Call(change_call(self.run_id, vec![change])))
+        let attempt = Some(self.attempt);
+        Ok(Next::Call(start_call(self.run_id, attempt, vec![change])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<WorkflowRunRecord>, CatalogError> {
@@ -1270,7 +1282,7 @@ impl Operation for FinishRunOperation {
                 let record = changed(result)?;
                 self.step = FinishStep::Close(Box::new(record));
                 Ok(Next::Call(workflow_call(WorkflowEffect::Close {
-                    session: session_name(self.run_id),
+                    session: std::mem::take(&mut self.session),
                 })))
             }
             // A session that is gone already is closed as far as this run is concerned.
@@ -1429,6 +1441,8 @@ impl Operation for FinalizeRunOperation {
 #[derive(Debug, PartialEq)]
 pub struct ApplyEventOperation {
     run_id: Ulid,
+    /// The start of the run that the event came from.
+    attempt: Option<u32>,
     changes: Vec<RunChange>,
 }
 
@@ -1436,8 +1450,15 @@ impl ApplyEventOperation {
     pub fn new(run_id: Ulid, event: &LiveWorkflowEvent) -> Self {
         Self {
             run_id,
+            attempt: None,
             changes: event_changes(run_id, event),
         }
+    }
+
+    /// Refuses the event once a later start than `attempt` began.
+    pub fn of_start(mut self, attempt: u32) -> Self {
+        self.attempt = Some(attempt);
+        self
     }
 }
 
@@ -1451,7 +1472,7 @@ impl Operation for ApplyEventOperation {
             return Ok(Next::Done(None));
         }
         let changes = std::mem::take(&mut self.changes);
-        Ok(Next::Call(change_call(self.run_id, changes)))
+        Ok(Next::Call(start_call(self.run_id, self.attempt, changes)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CatalogError> {
@@ -1489,30 +1510,25 @@ impl SessionStep {
 
 impl SessionOperation {
     /// Waits for the next frame of the run's session.
-    pub fn receive(run_id: Ulid) -> Self {
+    pub fn receive(session: String) -> Self {
         Self {
-            effect: Some(WorkflowEffect::Receive {
-                session: session_name(run_id),
-            }),
+            effect: Some(WorkflowEffect::Receive { session }),
             step: SessionStep::Receive,
         }
     }
 
     /// Sends one message to the run's session.
-    pub fn send(run_id: Ulid, message: HostToCoordinator) -> Self {
+    pub fn send(session: String, message: HostToCoordinator) -> Self {
         Self {
-            effect: Some(WorkflowEffect::Send {
-                session: session_name(run_id),
-                message,
-            }),
+            effect: Some(WorkflowEffect::Send { session, message }),
             step: SessionStep::Send,
         }
     }
 
     /// Asks the coordinator to stop the run's tasks and end it as stopped.
-    pub fn cancel(run_id: Ulid, reason: impl Into<String>) -> Self {
+    pub fn cancel(session: String, reason: impl Into<String>) -> Self {
         Self::send(
-            run_id,
+            session,
             HostToCoordinator::Cancel {
                 reason: reason.into(),
             },
@@ -1520,11 +1536,9 @@ impl SessionOperation {
     }
 
     /// Ends the session and its coordinator attempt.
-    pub fn close(run_id: Ulid) -> Self {
+    pub fn close(session: String) -> Self {
         Self {
-            effect: Some(WorkflowEffect::Close {
-                session: session_name(run_id),
-            }),
+            effect: Some(WorkflowEffect::Close { session }),
             step: SessionStep::Close,
         }
     }
