@@ -258,9 +258,8 @@ pub(crate) async fn authorize_self(
 ) -> Result<(), crate::error::ServerError> {
     let own = format!("u/{}", auth.user_id);
     ask_policies(state, auth, own, &permission, extras.clone()).await?;
-    for group_id in owners::named_groups(state, auth, &extras.params).await? {
-        let group = format!("g/{group_id}");
-        ask_policies(state, auth, group, &permission, extras.clone()).await?;
+    for scope in owners::named_scopes(state, auth, &extras.params).await? {
+        ask_policies(state, auth, scope, &permission, extras.clone()).await?;
     }
     Ok(())
 }

@@ -7,7 +7,6 @@ use crate::server::state::ServerState;
 use aruna_core::bucket_read::GetBucketOperation;
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::types::GroupId;
 use aruna_ops_identity::document_repository::{GetGroupConfig, GetGroupError, GetGroupOperation};
 use aruna_ops_work::applets::{self, AppletAccessOperation};
 use aruna_ops_work::automations::firing_reads::GetFiringOperation;
@@ -18,13 +17,14 @@ use aruna_runner::driver::{DriverContext, drive};
 use std::collections::{BTreeMap, BTreeSet};
 use ulid::Ulid;
 
-/// The groups the input of a tool names, or that own what it names. What the caller cannot see
+/// Where the policies of the groups apply that the input of a tool names, or that own what it
+/// names: at the group itself, for a bucket at its own path. What the caller cannot see
 /// names no group here, so the tool itself answers for it and tells nothing new.
-pub(super) async fn named_groups(
+pub(super) async fn named_scopes(
     state: &ServerState,
     auth: &AuthContext,
     params: &BTreeMap<String, String>,
-) -> ServerResult<BTreeSet<GroupId>> {
+) -> ServerResult<BTreeSet<String>> {
     let (context, node) = (state.get_ctx(), state.get_node_id());
     let body = params.get("body").map(|body| serde_json::from_str(body));
     let body: serde_json::Value = body.and_then(Result::ok).unwrap_or_default();
@@ -66,12 +66,14 @@ pub(super) async fn named_groups(
         let read = AppletAccessOperation::new(auth, id, applets::Need::Read);
         groups.extend(visible(&context, read).await?.map(|found| found.group_id));
     }
+    let mut scopes: BTreeSet<_> = groups.iter().map(|group| format!("g/{group}")).collect();
     // Every caller of the realm may learn that a bucket of this node exists.
     if let Some(bucket) = params.get("bucket") {
         let read = GetBucketOperation::new(bucket.clone());
-        groups.extend(visible(&context, read).await?.map(|found| found.group_id));
+        let found = visible(&context, read).await?;
+        scopes.extend(found.map(|found| format!("g/{}/data/{node}/{bucket}", found.group_id)));
     }
-    Ok(groups)
+    Ok(scopes)
 }
 
 /// What `read` answers the caller, `None` for what it cannot see or what does not exist.
