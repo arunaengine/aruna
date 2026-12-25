@@ -141,9 +141,10 @@ impl ArunaS3Service {
         let e_tag =
             (recorded.etag.as_ref()).map(|etag| ETag::Strong(etag.trim_matches('"').to_string()));
         // As on HEAD, what is set on the link itself wins over what its target recorded.
-        let (metadata, refreshed) = (Some(&linked.metadata), Some(linked.last_refresh));
+        let metadata = Some(&linked.metadata);
+        let (refreshed, created) = (Some(linked.last_refresh), Some(linked.created_at));
         let fields =
-            self.build_response_fields(None, None, metadata, Some(recorded), refreshed, None);
+            self.build_response_fields(None, None, metadata, Some(recorded), refreshed, created);
         // If-Match held above; the other validators decide once the target admitted the read.
         conditions.check(|_| true, e_tag.as_ref(), fields.last_modified.as_ref())?;
         let length = match &resolved {
