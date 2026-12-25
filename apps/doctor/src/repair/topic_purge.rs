@@ -60,10 +60,17 @@ fn purge_output(
     let sync = topic_rows::open_sync(&db)?;
     let realm_id = topic_rows::node_realm(&db)?
         .ok_or_else(|| ExplorerError::Refused("node has no realm".to_string()))?;
-    let held = match &sync {
-        Some(sync) => sync.topic_state(&topic)?.is_some(),
-        None => false,
-    };
+    let mut held = sync.topic_state(&topic)?.is_some();
+    // What a peer sent of a topic becomes the topic at a later start.
+    for provisional in sync.provisional_topics()? {
+        if provisional.topic_id == topic && provisional.activating {
+            return Err(ExplorerError::Refused(format!(
+                "the node has begun to take over topic {topic} from a peer; start it once, which \
+                 finishes that, stop it and run the command again"
+            )));
+        }
+        held |= provisional.topic_id == topic;
+    }
     let applied = db.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceOptions::default())?;
     let quarantine = db.keyspace(SYNC_QUARANTINE_KEYSPACE, KeyspaceOptions::default())?;
     let usage = db.keyspace(QUARANTINE_USAGE_KEYSPACE, KeyspaceOptions::default())?;
@@ -78,7 +85,11 @@ fn purge_output(
     let cleanup = topic_rows::topic_rows(&db, &[topic], rows, |record| {
         let queued = record.target.sync_topic_id(realm_id, &record.placement) == topic;
         // Later changes name these by their numbers. They go out once the topic is back.
-        let stays = queued && matches!(record.event, DocumentOutboxEvent::AdminOperation { .. });
+        let stays = queued
+            && matches!(
+                record.event,
+                DocumentOutboxEvent::AdminOperation { .. } | DocumentOutboxEvent::AdminState { .. }
+            );
         kept += usize::from(stays);
         queued && !stays
     })?;
@@ -117,7 +128,7 @@ fn purge_output(
     }
     batch.commit()?;
     // The node rows go first and durably, so an interrupted purge still finds the topic.
-    if let Some(sync) = sync.filter(|_| held) {
+    if held {
         (output.ops_deleted, output.fanout_deleted) =
             topic_rows::purge_topics(&sync, &cleanup.topics)?;
     }
@@ -132,8 +143,10 @@ mod tests {
     use crate::tests::fixtures::{open_database, open_sync};
     use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
     use aruna_core::document::DocumentTarget;
+    use aruna_core::federation::{Signed, Signer};
     use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
     use aruna_core::reducer::AdminDocumentState;
+    use aruna_core::state_event::StateEvent;
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
     use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
@@ -141,6 +154,10 @@ mod tests {
     use aruna_core::structs::sync_quarantine::SyncQuarantineUsage;
     use aruna_core::user::id::UserId;
     use aruna_ops_identity::sync::outbox::record::new_identified_record;
+    use irokle::oplog::Oplog;
+    use irokle::storage::ProvisionalTopic;
+    use irokle::{Ed25519Signer, Irokle, MemoryStorage, ReplicationPolicy, TopicGenesis};
+    use irokle::{Signer as _, actor_id_for};
     use tempfile::tempdir;
     use ulid::Ulid;
 
@@ -307,31 +324,49 @@ mod tests {
         let event = state
             .apply_operation(&actor, op, Ulid::from_parts(7, 7))
             .unwrap();
-        let record = new_identified_record(
-            Ulid::from_parts(8, 8),
-            node(1),
-            config,
-            Vec::new(),
-            DocumentOutboxEvent::admin(event),
-            PlacementRef::NIL,
-            false,
-        );
-        let row = postcard::to_allocvec(&record).unwrap();
-        write(
-            &store.path,
-            SYNC_OUTBOX_KEYSPACE,
-            vec![(b"config".as_slice(), row)],
-        );
+        let payload = StateEvent {
+            event_id: Ulid::from_parts(9, 9),
+            realm_id: REALM,
+            cut: 1,
+            state,
+        };
+        let (signer, signature) = (Signer::Realm, String::new());
+        let state = Box::new(Signed {
+            payload,
+            signer,
+            signature,
+        });
+        let state = DocumentOutboxEvent::AdminState { state };
+        for (key, event) in [
+            ("event", DocumentOutboxEvent::admin(event)),
+            ("state", state),
+        ] {
+            let record = new_identified_record(
+                Ulid::from_parts(8, 8),
+                node(1),
+                config.clone(),
+                Vec::new(),
+                event,
+                PlacementRef::NIL,
+                false,
+            );
+            let row = postcard::to_allocvec(&record).unwrap();
+            write(
+                &store.path,
+                SYNC_OUTBOX_KEYSPACE,
+                vec![(key.as_bytes(), row)],
+            );
+        }
 
         genesis(&open_sync(&open_database(&store.path)), topic);
 
         for apply in [false, true] {
             let output = run(&store, &topic.to_string(), apply).unwrap();
-            assert_eq!((output.outbox, output.outbox_kept), (0, 1));
+            assert_eq!((output.outbox, output.outbox_kept), (0, 2));
             assert_eq!(output.ops_deleted, usize::from(apply));
         }
         assert!(!topic_exists(&store, &topic));
-        assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE).len(), 3);
+        assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE).len(), 4);
     }
 
     #[test]
@@ -363,6 +398,86 @@ mod tests {
         assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE).len(), 1);
         assert_eq!(read(&store.path, APPLIED_OPS_KEYSPACE).len(), 1);
         assert!(topic_exists(&store, &store.kept));
+    }
+
+    /// Starts Irokle on the node, which makes what a peer sent the topic if it proves enough.
+    fn start_sync(store: &Store) {
+        let sync = Irokle::builder().with_signer(Ed25519Signer::from_bytes(&[11; 32]));
+        let sync = sync.with_storage(open_sync(&open_database(&store.path)));
+        drop(sync.build().unwrap());
+    }
+
+    // What a peer sent of a topic goes with it, or the next start would bring the topic back. If
+    // the node has begun to take it over, only a start can end that, so nothing goes before.
+    #[test]
+    fn removes_sent_topic() {
+        let records = "sync/records";
+        for begun in [false, true] {
+            let store = two_topics();
+            let (topic, id) = (store.purged, store.purged.to_string());
+            let peer = Ed25519Signer::from_bytes(&[5; 32]);
+            let own = Ed25519Signer::from_bytes(&[11; 32]).peer_id();
+            let invite = TopicGenesis {
+                event_type_id: "test".to_string(),
+                initial_peers: [own].into(),
+                replication_policy: ReplicationPolicy::default(),
+            };
+            let actor = actor_id_for(topic, peer.peer_id());
+            let sent = Oplog::with_storage(MemoryStorage::new())
+                .create_topic_genesis(topic, actor, invite, &peer)
+                .unwrap();
+            let sync = open_sync(&open_database(&store.path));
+            topic_rows::purge_topics(&sync, &[topic]).unwrap();
+            let staged = sync.open_provisional(peer.peer_id(), topic, sent.id, 1);
+            let staged = sync.provisional_store(&staged.unwrap()).unwrap().unwrap();
+            let received =
+                Oplog::with_storage(staged).receive_ops_from_peer(Some(peer.peer_id()), vec![sent]);
+            received.unwrap();
+            drop(sync);
+            if begun {
+                let key = [
+                    b"bn",
+                    peer.peer_id().as_bytes().as_slice(),
+                    topic.as_bytes(),
+                ]
+                .concat();
+                let row = &read(&store.path, records)[&key];
+                let (mut staged, slot): (ProvisionalTopic, u32) =
+                    postcard::from_bytes(row).unwrap();
+                staged.activating = true;
+                let row = postcard::to_allocvec(&(staged, slot)).unwrap();
+                write(&store.path, records, vec![(&key, row)]);
+
+                let error = run(&store, &id, true).unwrap_err();
+                assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+                assert_eq!(read(&store.path, APPLIED_OPS_KEYSPACE).len(), 2);
+                assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE).len(), 2);
+                start_sync(&store);
+                assert!(topic_exists(&store, &topic));
+            }
+            let output = run(&store, &id, true).unwrap();
+            assert_eq!((output.cursors, output.outbox), (1, 1));
+            start_sync(&store);
+            assert!(!topic_exists(&store, &topic), "begun {begun}");
+        }
+    }
+
+    // Without the sync rows nobody can tell whether the topic itself goes, so its rows stay.
+    #[test]
+    fn needs_sync_rows() {
+        let temp = tempdir().unwrap();
+        node_state(temp.path());
+        let topic = TopicId::hash(b"topic");
+        let cursor = topic_rows::cursor_key(&topic);
+        write(
+            temp.path(),
+            APPLIED_OPS_KEYSPACE,
+            vec![(&cursor, b"cursor".to_vec())],
+        );
+        let path = temp.path().to_str().unwrap();
+        let error = purge_output(path, &topic.to_string(), true).unwrap_err();
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert_eq!(read(temp.path(), APPLIED_OPS_KEYSPACE).len(), 1);
     }
 
     #[test]

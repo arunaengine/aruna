@@ -111,19 +111,20 @@ pub(super) fn topic_rows(
     Ok(cleanup)
 }
 
-/// The document sync rows in the open node database; `None` where the node never stored any.
-pub(super) fn open_sync(db: &Database) -> Result<Option<DatabaseStorage>, ExplorerError> {
+/// The document sync rows in the open node database. Refuses a node that never stored any.
+pub(super) fn open_sync(db: &Database) -> Result<DatabaseStorage, ExplorerError> {
     if let Some(folder) = db.path() {
         refuse_old_stores(folder, &folder.join("craqle"))?;
     }
     refuse_retired(db)?;
     // Opening them creates the keyspace, and an inspection writes nothing.
     if !db.keyspace_exists(&format!("{SYNC_SPACE_PREFIX}records"))? {
-        return Ok(None);
+        let reason = "the node never stored any document sync rows";
+        return Err(ExplorerError::Refused(reason.to_string()));
     }
     let (durability, pressure) = (Durability::SyncAll, StoragePressure::default());
     let sync = DatabaseStorage::open_shared(db.clone(), SYNC_SPACE_PREFIX, durability, pressure)?;
-    Ok(Some(sync))
+    Ok(sync)
 }
 
 /// Purges `topics` with their fan-out cursors and marks from the document sync rows, in order.

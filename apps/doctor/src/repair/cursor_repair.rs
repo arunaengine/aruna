@@ -149,9 +149,7 @@ fn repair_output(request: &CursorRepair) -> Result<RepairOutput, ExplorerError> 
     let db = open_stopped(storage, OpenOptions::new())?;
     // A newer release's graph is not this release's to change, and an earlier one's not to read.
     refuse_newer(stored_layout(&db)?)?;
-    let sync = open_sync(&db)?.ok_or_else(|| {
-        ExplorerError::Refused("the node never stored any document sync rows".to_string())
-    })?;
+    let sync = open_sync(&db)?;
     let writers = local_writers(&db, document_id)?;
     let graphs = graph_rows(&db)?;
     let topic = graph_topic(&graph);
