@@ -88,7 +88,8 @@ impl Operation for SyncIdentityOperation {
             Task::Record => self.applet = result.child::<Applet, AppletError>()??,
             Task::Pause => {
                 self.applet = result.child::<Applet, AppletError>()??;
-                self.tasks = self.plan(Some(false));
+                // Any administrator may take the role away, also when the approver has left.
+                return self.first();
             }
             _ => result.child::<(), String>()?.map_err(|reason| {
                 AppletError::Storage(format!("the applet's account was not changed: {reason}"))

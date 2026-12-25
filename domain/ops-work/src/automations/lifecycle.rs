@@ -193,6 +193,13 @@ impl Operation for ChangeAutomationOperation {
                 check_features(result, &self.disabled_features, auto.group_id, features)?;
                 if self.expected.is_none() && self.binds_checked_revision() {
                     self.expected = Some(auto.revision);
+                } else if self
+                    .expected
+                    .is_some_and(|expected| expected != auto.revision)
+                {
+                    return Err(AutomationError::Conflict(
+                        "automation changed meanwhile; read again".into(),
+                    ));
                 }
                 Ok(self.after_config(*auto))
             }

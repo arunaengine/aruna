@@ -285,6 +285,30 @@ async fn stopped_account_stays() {
 }
 
 #[tokio::test]
+async fn left_approver_stops() {
+    // One pass pauses the applet of an account that a person switched off and ends its role, also
+    // when its approver is no administrator any more.
+    let (context, applet, approver) = live_applet().await;
+    let node = applet.host_node;
+    let stop = AccountStatusOperation::new(AccountStatusConfig {
+        actor: enable_applets(&context, &approver, node).await,
+        auth_context: approver.clone(),
+        target: applet.account.unwrap(),
+        active: false,
+        now: 1,
+    });
+    drive(stop, &context).await.unwrap();
+    let person = |seed| UserId::local(Ulid::from_bytes([seed; 16]), approver.realm_id);
+    replace_admin(&context, &applet, person(6), person(7)).await;
+    let sync = SyncIdentityOperation::new(&applet, (node, approver.realm_id));
+    let paused = drive(sync, &context).await.unwrap();
+    assert_eq!(
+        (paused.lifecycle, paused.role_id),
+        (Lifecycle::Paused, None)
+    );
+}
+
+#[tokio::test]
 async fn resume_replaces_approver() {
     // Only an administrator starts an applet again whose approver left, and becomes the approver.
     let (context, applet, approver) = live_applet().await;

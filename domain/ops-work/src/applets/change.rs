@@ -281,15 +281,17 @@ impl ChangeAppletOperation {
     }
 
     /// A paused applet with an account of its own needs an approver who still stands for it. The
-    /// write then holds only for the record that was looked at.
+    /// write then holds only for the record that was looked at, also when it was paused just now.
     fn choose_approver(&mut self, applet: &Applet) -> Result<Next<Applet>, AppletError> {
-        let resumes = self.change == Some(AppletChange::Resume)
-            && applet.lifecycle == Lifecycle::Paused
-            && !applet.grants.is_empty();
-        let Some(approver) = applet.granter().filter(|_| resumes) else {
+        if self.change != Some(AppletChange::Resume) {
+            return self.write_call();
+        }
+        if *self.expected.get_or_insert(applet.revision) != applet.revision {
+            return Err(changed_meanwhile());
+        }
+        let Some(approver) = applet.granter().filter(|_| !applet.grants.is_empty()) else {
             return self.write_call();
         };
-        self.expected.get_or_insert(applet.revision);
         self.step = ChangeStep::Approver(approver);
         let account = identity_ids(applet, self.auth.realm_id).0;
         let choose = ChooseApprover::new(approver, &self.auth, (applet.group_id, account));
@@ -312,6 +314,10 @@ impl ChangeAppletOperation {
         self.step = ChangeStep::Write;
         Ok(Next::Call(IoCall::retry(write, &seed)))
     }
+}
+
+fn changed_meanwhile() -> AppletError {
+    AppletError::Conflict("the applet changed meanwhile; read it again".into())
 }
 
 /// Reads the record, applies one change and writes it with its host rows in one transaction.
@@ -379,9 +385,7 @@ impl Operation for WriteChangeOperation {
             .expected
             .is_some_and(|expected| expected != applet.revision)
         {
-            return Err(AppletError::Conflict(
-                "the applet changed meanwhile; read it again".into(),
-            ));
+            return Err(changed_meanwhile());
         }
         let notifies = self.change.notifies();
         let guests = applet.guests.clone();
