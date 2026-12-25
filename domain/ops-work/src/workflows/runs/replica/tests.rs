@@ -1223,6 +1223,12 @@ fn finalize_owes_copy() {
     for missed in [Some(away.clone()), Some(BTreeSet::new()), None] {
         let mut finalize = FinalizeRunOperation::new(record.run_id, local);
         assert!(matches!(finalize.first(), Ok(Next::Call(IoCall::Child(_)))));
+        let restored = ChildOutcome::new(Ok::<_, CatalogError>(()));
+        let write = finalize.next(IoResult::Child(restored));
+        assert!(
+            matches!(write, Ok(Next::Call(IoCall::Child(_)))),
+            "{write:?}"
+        );
         let written = ChildOutcome::new(Ok::<_, CatalogError>(record.clone()));
         let sent = finalize.next(IoResult::Child(written));
         assert!(matches!(sent, Ok(Next::Call(IoCall::Child(_)))), "{sent:?}");
