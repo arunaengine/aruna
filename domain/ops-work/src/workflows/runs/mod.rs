@@ -222,9 +222,14 @@ impl ChangeRunOperation {
                     let old = stored.next().flatten();
                     change_task(&mut record, old, *task, &mut writes)?;
                 }
-                RunChange::ReplaceTask(task) => {
+                RunChange::ReplaceTask(mut task) => {
                     if let Some(old) = stored.next().flatten() {
                         uncount_task(&mut record, &old);
+                        // The first name and place of the step stay, as in `keep_known`.
+                        if !old.step.is_empty() {
+                            task.step = old.step;
+                        }
+                        task.index = task.index.or(old.index);
                     }
                     change_task(&mut record, None, *task, &mut writes)?;
                 }
