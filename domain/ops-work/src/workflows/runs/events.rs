@@ -29,7 +29,7 @@ pub fn time_text(ms: u64) -> Option<String> {
 
 /// The run as the portal's `WorkflowRun` reads it.
 pub fn run_json(record: &WorkflowRunRecord) -> Value {
-    json!({
+    let mut value = json!({
         "run_id": record.run_id.to_string(),
         "group_id": record.group_id.to_string(),
         "workflow_id": record.workflow_id.to_string(),
@@ -37,13 +37,20 @@ pub fn run_json(record: &WorkflowRunRecord) -> Value {
         "state": record.state.as_str(),
         "node_id": record.node_id.to_string(),
         "created_at": time_text(record.created_at_ms),
+        "started_at": record.started_at_ms.and_then(time_text),
         "finished_at": record.finished_at_ms.and_then(time_text),
         "created_by": record.created_by.to_string(),
         "error": record.error,
         "lineage": record.lineage.to_string(),
         "workflow_name": record.workflow_name,
         "local_only": record.local_only,
-    })
+        "protected": record.protected,
+    });
+    if let Some(origin) = &record.automation {
+        value["automation_id"] = json!(origin.automation_id.to_string());
+        value["firing_id"] = json!(origin.firing_id.to_string());
+    }
+    value
 }
 
 /// The fields of the run a state change touches.
@@ -52,6 +59,7 @@ pub fn state_json(record: &WorkflowRunRecord) -> Value {
         "run_id": record.run_id.to_string(),
         "state": record.state.as_str(),
         "error": record.error,
+        "started_at": record.started_at_ms.and_then(time_text),
         "finished_at": record.finished_at_ms.and_then(time_text),
         "node_id": record.node_id.to_string(),
     })
@@ -124,9 +132,10 @@ pub fn step_json(run_id: Ulid, step: &StepRecord) -> Value {
 
 /// A step's summary without the run id; the snapshot lists these.
 pub fn step_summary(step: &StepRecord) -> Value {
-    json!({
+    let state = step.state();
+    let mut value = json!({
         "step": step.step,
-        "state": step.state().as_str(),
+        "state": state.as_str(),
         "total": step.total(),
         "counts": {
             "queued": step.queued,
@@ -138,7 +147,16 @@ pub fn step_summary(step: &StepRecord) -> Value {
         },
         "node_id": step.node_id.map(|node| node.to_string()),
         "mode": step.mode,
-    })
+    });
+    if let Some(started_at) = step.started_at_ms.and_then(time_text) {
+        value["started_at"] = json!(started_at);
+    }
+    if state.is_terminal()
+        && let Some(finished_at) = step.finished_at_ms.and_then(time_text)
+    {
+        value["finished_at"] = json!(finished_at);
+    }
+    value
 }
 
 /// Appends one event row after the newest one of the run.
