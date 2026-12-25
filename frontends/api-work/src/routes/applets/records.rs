@@ -17,7 +17,8 @@ use utoipa_axum::routes;
 
 use super::wire::{AppletBody, AppletPageBody, AppletQuery, CreateAppletRequest};
 use super::{
-    applet_error, applet_id, effective_hosting, group_id, limit, require_feature, serving,
+    applet_error, applet_id, effective_hosting, group_id, limit, listed_serving, require_feature,
+    serving,
 };
 use crate::auth::{RealmAuth, UnrestrictedAuth};
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
@@ -80,7 +81,10 @@ pub async fn list_applets(
     let page = drive(list, &state.get_ctx()).await.map_err(applet_error)?;
     let mut items = Vec::with_capacity(page.applets.len());
     for applet in &page.applets {
-        items.push(AppletBody::new(applet, serving(&state, applet).await?));
+        items.push(AppletBody::new(
+            applet,
+            listed_serving(&state, applet).await?,
+        ));
     }
     Ok(Json(AppletPageBody {
         items,
@@ -205,6 +209,6 @@ pub async fn get_applet(
     let applet = drive(read, &state.get_ctx()).await.map_err(applet_error)?;
     Ok(Json(AppletBody::new(
         &applet,
-        serving(&state, &applet).await?,
+        listed_serving(&state, &applet).await?,
     )))
 }

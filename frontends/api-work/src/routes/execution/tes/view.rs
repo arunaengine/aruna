@@ -192,7 +192,10 @@ pub(super) fn project_task(
                 description: input.description.clone(),
                 url: Some(input_url(record, input, realm_id)),
                 path: container_path.clone(),
-                kind: TesFileType::File,
+                kind: match input.dest_key.ends_with('/') {
+                    true => TesFileType::Directory,
+                    false => TesFileType::File,
+                },
                 ..Default::default()
             })
         })

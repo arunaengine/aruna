@@ -1305,7 +1305,11 @@ async fn canonicalize_watch_path(
     path_prefix: String,
     event_mask: WatchEventMask,
 ) -> ServerResult<String> {
-    if event_mask.bits() != WatchEventMask::DATA_UPLOADED {
+    let data_events = WatchEventMask::DATA_UPLOADED
+        | WatchEventMask::SYNC_COMPLETED
+        | WatchEventMask::SYNC_FAILED;
+    let bits = event_mask.bits();
+    if bits == 0 || bits & !data_events != 0 {
         return Ok(path_prefix);
     }
     let Some((node_id, bucket, key_prefix)) = parse_watch_path(&path_prefix).map(|resource| {
