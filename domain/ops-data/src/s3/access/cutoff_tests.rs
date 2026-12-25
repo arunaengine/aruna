@@ -41,6 +41,7 @@ fn credential(owner: UserId, issued: u64, issuer: NodeId, serial: u128) -> UserA
         path_restrictions: None,
         issued_by: *issuer.as_bytes(),
         revoked_at: None,
+        session: None,
     }
 }
 

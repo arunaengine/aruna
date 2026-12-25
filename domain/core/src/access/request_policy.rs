@@ -146,6 +146,8 @@ pub struct PolicyRequest {
     pub body: Option<serde_json::Value>,
     /// Session identity, absent for anonymous and unbound legacy requests.
     pub session: Option<PolicySession>,
+    /// See [`PolicyRequestExtras::session_narrows`].
+    pub session_narrows: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +170,7 @@ impl PolicyRequest {
             headers: BTreeMap::new(),
             body: None,
             session: None,
+            session_narrows: false,
         }
     }
 }
@@ -437,6 +440,13 @@ impl CompiledPolicySet {
                 Outcome::Deny(reason) | Outcome::Error(reason) => return policy.denied(reason),
             }
         }
+        // What the rules refuse a key without its session stays refused with it.
+        if self.needs_session && request.session_narrows && request.session.is_some() {
+            return self.evaluate(&PolicyRequest {
+                session: None,
+                ..request.clone()
+            });
+        }
         PolicyDecision::Allowed
     }
 
@@ -663,6 +673,10 @@ pub struct PolicyRequestExtras {
     // such as postcard can carry the body across the mirror messages.
     #[serde(with = "json_body")]
     pub body: Option<serde_json::Value>,
+    /// The session is the one an S3 key was made in: it may refuse more than the key alone, but
+    /// allow nothing more. Never sent to another node.
+    #[serde(skip)]
+    pub session_narrows: bool,
 }
 
 mod json_body {
@@ -736,6 +750,7 @@ pub fn policy_request_with(
     request.params = extras.params;
     request.headers = extras.headers;
     request.body = extras.body;
+    request.session_narrows = extras.session_narrows;
     request.session = auth.and_then(|auth| {
         auth.session.as_ref().map(|session| PolicySession {
             sid: session.sid.clone(),
@@ -1048,11 +1063,41 @@ mod tests {
             params,
             headers: std::collections::BTreeMap::new(),
             body: Some(serde_json::json!({"rule": "deny"})),
+            session_narrows: true,
         };
         let bytes = postcard::to_allocvec(&extras).unwrap();
         let decoded: PolicyRequestExtras = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.operation, extras.operation);
         assert_eq!(decoded.params, extras.params);
         assert_eq!(decoded.body, extras.body);
+        // The mark of a key's session stays on its node, so the message keeps its form.
+        assert!(!decoded.session_narrows);
+        assert_eq!(bytes.last(), Some(&b'}'));
+    }
+
+    // A rule may refuse a key for its session, but no session gives a key what it had not.
+    #[test]
+    fn key_session_narrows() {
+        let mut request = request("/p", "write", "u");
+        request.session = Some(PolicySession {
+            sid: "s1".to_string(),
+            kind: "portal".to_string(),
+            label: String::new(),
+        });
+        let refused = [policy("request.session.kind == 'portal'")];
+        let mut demanded = policy("request.session.kind == 'portal'");
+        demanded.kind = PolicyKind::Require;
+        for narrows in [false, true] {
+            request.session_narrows = narrows;
+            assert!(evaluate_policies(&refused, &request).is_denied());
+            let demanded = evaluate_policies(std::slice::from_ref(&demanded), &request);
+            assert_eq!(demanded.is_denied(), narrows);
+        }
+        // A key without a session keeps its rights under a rule about sessions.
+        request.session = None;
+        assert_eq!(
+            evaluate_policies(&refused, &request),
+            PolicyDecision::Allowed
+        );
     }
 }
