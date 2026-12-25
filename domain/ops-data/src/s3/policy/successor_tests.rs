@@ -6,12 +6,18 @@ use super::{
     CapturedDefault, MintState, MintSuccessorOperation, SuccessorError, SuccessorMint,
     SuccessorOutcome, SuccessorPlan, successor_version,
 };
+use crate::s3::abe_copies::copy_row as envelope_row;
 use crate::s3::purge_fence::PurgeFenceError;
 use crate::s3::usage::QuotaGate;
+use crate::transfer::abe_rekey::RekeyProgress;
 use aruna_core::blob_records::HeadAliasContext;
 use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::compute::SecretBytes;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, MANAGED_COPY_KEYSPACE};
+use aruna_core::keyspaces::{
+    ABE_COPY_KEYSPACE, ABE_REKEY_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
+    COPY_OWNER_KEYSPACE, MANAGED_COPY_KEYSPACE,
+};
 use aruna_core::operation::Operation;
 use aruna_core::structs::checksum::HASH_BLAKE3;
 use aruna_core::structs::execution::job::identity::JobId;
@@ -26,13 +32,17 @@ use aruna_core::structs::placement::policy::{
     PlacementPolicy, PlacementPolicyRef, PlacementSelector, PlacementSubject, PolicyResolution,
     VerifiedPolicy,
 };
-use aruna_core::structs::storage::blob::{
-    BackendLocation, BackendRef, BlobVersion, BucketInfo, CurrentVersionPointer, ManagedCopyRecord,
-    ManagedCopyState, VersionKey,
+use aruna_core::structs::storage::abe::{
+    EnvelopePlan, PendingCopy, create_envelope, create_parameters,
 };
+use aruna_core::structs::storage::blob::{
+    ArchiveKey, BackendLocation, BackendRef, BlobVersion, BucketInfo, CopyOwner,
+    CurrentVersionPointer, ManagedCopyRecord, ManagedCopyState, VersionKey,
+};
+use aruna_core::structs::storage::encryption::{BucketKeyRef, public_key_of};
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::format::EncodingClass;
-use aruna_core::structs::storage::format::StoredFormat;
+use aruna_core::structs::storage::format::{PithosLayout, StoredFormat};
 use aruna_core::structs::storage::storage_purge::{StoragePurgeFence, StoragePurgeScope};
 use aruna_core::structs::storage::usage::{UsageCounters, usage_group_key};
 use aruna_core::types::{Key, Value};
@@ -972,4 +982,103 @@ fn successor_keeps_content() {
 
     assert_eq!(successor.state, source.state);
     assert_eq!(successor.published_by, None);
+}
+
+// A successor of a sealed copy owns the archive too, carries the envelope on as a pending copy
+// that is completed after the commit, and is seen by a running re-key pass.
+#[test]
+fn sealed_keeps_envelope() {
+    let secret = SecretBytes::new(vec![9; 32]);
+    let key = BucketKeyRef::new(Ulid::from_bytes([5; 16]), 1);
+    let parameters = create_parameters(&secret, realm_id(), node_id(), key).expect("parameters");
+    let envelope = EnvelopePlan {
+        parameters,
+        epoch: 1,
+        write_id: Ulid::from_bytes([6; 16]),
+        object_key: OBJECT.to_string(),
+        bucket_public: public_key_of(&secret).expect("public key"),
+    };
+    let mut random = aruna_core::key_seal::SeedRng::new(&[7; 32]);
+    let (envelope, _) = create_envelope(envelope, &mut random).expect("envelope");
+    let layout = PithosLayout {
+        stored_size: 130,
+        metadata_digest: [4; 32],
+        storage_generation: 0,
+    };
+    let mut sealed = location();
+    sealed.format = StoredFormat::pithos(layout, key);
+    let predecessor = BlobVersion::materialized(
+        CONTENT,
+        BackendRef::node_default(),
+        sealed.format.encoding(),
+        UNIX_EPOCH,
+        user_id(),
+        None,
+    );
+    let version = VersionKey::new(BUCKET, OBJECT, head().version_id);
+    let registered = ManagedCopyState::Registered;
+    let record = ManagedCopyRecord::new(
+        version,
+        node_id(),
+        sealed.clone(),
+        Vec::new(),
+        7,
+        registered,
+    );
+    let record = record.expect("record builds");
+    let row: (Key, Value) = (
+        record.key().to_bytes().expect("key encodes").into(),
+        record.to_bytes().expect("record encodes").into(),
+    );
+    let policy = verified(1, Some(node_id()));
+    let plan = plan(vec![policy.policy_ref()], PolicyRefMode::Replace);
+    let successor = plan.version_key(plan.successor_version_id);
+    let mut operation = MintSuccessorOperation::new(plan);
+    let mint = &mut operation.mint;
+    mint.plan.resolved = resolution(&policy);
+    drive_to_copy(mint, &predecessor).expect("copy scan follows");
+    let reads = first_effect(mint.step_calls(copies(vec![row])).expect("scan decides"));
+    assert!(matches!(reads, IoCall::Read(rows) if rows.len() == 3));
+
+    let pass = RekeyProgress {
+        prefix: String::new(),
+        epoch: 1,
+        cursor: vec![9],
+        rekeyed: 4,
+        revision: 2,
+    };
+    let pass = postcard::to_allocvec(&pass).expect("pass encodes");
+    let id = envelope.context.write_id.to_bytes().to_vec();
+    let rows = vec![Some(id.into()), None, Some(pass.into())];
+    let sealed_rows = mint.step_calls(IoResult::Values(rows));
+    assert!(matches!(sealed_rows, Ok(Some(IoCall::Read(_)))));
+    let stored = envelope.to_bytes().expect("envelope encodes");
+    let write = mint.step_calls(read(Some(stored)));
+    let writes = batch_writes(first_effect(write.expect("the records follow")));
+    let row_of = |space| {
+        let mut rows = writes.iter().filter(|(found, ..)| *found == space);
+        rows.next().expect("the row is written")
+    };
+    let archive = ArchiveKey::of(&sealed);
+    let owner = CopyOwner::new(archive.clone(), successor.clone());
+    let owner = owner.key().expect("owner encodes");
+    assert_eq!(row_of(COPY_OWNER_KEYSPACE).1, owner);
+    let (_, key_row, pending) = row_of(ABE_COPY_KEYSPACE);
+    assert_eq!(
+        *key_row,
+        envelope_row(key.bucket_id, &successor).expect("key")
+    );
+    let source = envelope;
+    let copy = PendingCopy { source, archive };
+    assert_eq!(PendingCopy::from_bytes(pending), Ok(copy));
+    let pass = RekeyProgress::decode(&row_of(ABE_REKEY_KEYSPACE).2).expect("pass decodes");
+    assert_eq!((pass.cursor.len(), pass.rekeyed, pass.revision), (0, 0, 3));
+
+    let charged = pending.len() as u64;
+    let counters = group_counters(mint);
+    assert_eq!(counters.logical_bytes, sealed.blob_size + charged);
+    let Ok(Next::Then { calls, .. }) = operation.minted(None) else {
+        panic!("the envelope follows the commit");
+    };
+    assert!(matches!(calls.last(), Some(IoCall::Child(_))));
 }

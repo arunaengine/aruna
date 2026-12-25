@@ -51,6 +51,19 @@ impl RekeyProgress {
             _ => Err(postcard::Error::DeserializeBadEncoding),
         }
     }
+
+    /// The row of a pass that starts again, since `key` got another version under its old object
+    /// key; `None` when the pass does not cover it.
+    pub fn restarted(bytes: &[u8], key: &str) -> Result<Option<Vec<u8>>, postcard::Error> {
+        let mut progress = Self::decode(bytes)?;
+        if !key.starts_with(&progress.prefix) {
+            return Ok(None);
+        }
+        progress.cursor.clear();
+        progress.rekeyed = 0;
+        progress.revision = progress.revision.wrapping_add(1);
+        postcard::to_allocvec(&progress).map(Some)
+    }
 }
 
 /// What one page re-keys.
