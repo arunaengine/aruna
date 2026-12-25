@@ -190,7 +190,7 @@ user document and takes no user id.
 - The write is durable here and reaches the other realm nodes through document sync.
 
 **Limits**
-- The name is trimmed and must be 1 to 256 characters.
+- The name is trimmed and must be 1 to 256 bytes.
 - An attribute key is ASCII letters, digits, dot, underscore, hyphen or colon of at most 128 bytes.
 - Keys starting with `aruna-engine.org/` hold the account status and are rejected here.
 - An attribute value is at most 4096 bytes and carries no control characters.

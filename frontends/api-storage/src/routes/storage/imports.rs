@@ -242,8 +242,9 @@ pub struct ImportRenamesResponse {
   background to the paths new uploads get, as `POST /data/buckets/{bucket}/storage/move` with
   `prefix` = `key_prefix` does. Files already in a linked folder stay where they are. While a
   move of the bucket with another prefix is unfinished, the rule is not created (409).
-- Aruna never deletes imported bytes from the backend. Deleting an object in Aruna only removes
-  Aruna's record of it.
+- Deleting an object in Aruna only removes Aruna's record and leaves imported bytes on the backend.
+  Three jobs can remove linked files: a purge with `delete_storage_files`, `organize/duplicates`,
+  and a rename of linked files.
 - The rule is node-local.
 - On a backend without a fixed bucket the first folder of `backend_prefix` and of the write folder
   names a bucket. Each such bucket is found or created and tested with a write and a delete

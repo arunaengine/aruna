@@ -13,7 +13,7 @@ use crate::structs::execution::offered_directory::OFFERED_DIRECTORY_BUCKET;
 use crate::structs::execution::source_access::SourceMetadata;
 use crate::structs::execution::source_connector::SourceConnectorKind;
 use crate::structs::execution::staging::VersionSourceBinding;
-use crate::structs::identity::auth::PathRestriction;
+use crate::structs::identity::auth::{PathRestriction, SessionRef};
 use crate::structs::identity::realm::RealmId;
 use crate::structs::placement::policy::{PlacementPolicyError, PlacementPolicyRef};
 use crate::structs::storage::distribution::{DistributionBinding, OriginalEpoch};
@@ -1205,8 +1205,8 @@ impl CurrentVersionPointer {
         Ok(Self::new_with_generation(version_id, generation).with_epoch(epoch))
     }
 
-    /// True for an identical replay or a later (original epoch, generation). Different versions
-    /// of one order cannot occur: one coordinator writes each epoch of a key.
+    /// True for an identical replay or a strictly greater (original epoch, generation).
+    /// A different version of equal order keeps the existing head.
     pub fn supersedes(&self, current: Option<&Self>) -> bool {
         current.is_none_or(|current| self == current || self.order() > current.order())
     }
@@ -1658,6 +1658,9 @@ pub struct UserAccess {
     pub path_restrictions: Option<Vec<PathRestriction>>,
     pub issued_by: [u8; 32],
     pub revoked_at: Option<SystemTime>,
+    /// The session the credential was made in, only its id and kind; kept behind the row.
+    #[serde(skip)]
+    pub session: Option<SessionRef>,
 }
 
 impl UserAccess {
@@ -1678,11 +1681,12 @@ impl UserAccess {
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
-        Ok(postcard::to_allocvec(&self)?)
+        Ok(SessionRef::append_to(self.session.as_ref(), self)?)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
-        Ok(postcard::from_bytes(bytes)?)
+        let (row, session) = SessionRef::split_from::<Self>(bytes)?;
+        Ok(Self { session, ..row })
     }
 
     pub fn is_expired(&self, now: SystemTime) -> bool {
