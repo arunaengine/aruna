@@ -1586,7 +1586,7 @@ async fn retryable_end_undecided() {
     }
 }
 
-fn changed_task(record: &WorkflowRunRecord, state: RunState) -> WorkflowTaskRecord {
+pub(super) fn changed_task(record: &WorkflowRunRecord, state: RunState) -> WorkflowTaskRecord {
     super::run::changed_task(
         record.run_id,
         &TaskChange {
