@@ -72,8 +72,8 @@ const REQUEUE_MAX_MS: u64 = 3_600_000;
 const REQUEUE_PAGE_SIZE: usize = 256;
 // A save that later changes passed and that may never be built is given up after about a day.
 const PASSED_PARKS: u32 = 30;
-// Jobs per finish transaction. Small enough that a failed commit costs little,
-// large enough that a full batch commits in a handful of transactions.
+// Jobs per finish transaction, and the rest of its last document. Small enough that a failed commit
+// costs little, large enough that a full batch commits in a handful of transactions.
 const MATERIALIZATION_FINISH_CHUNK: usize = 256;
 
 pub const MATERIALIZATION_POLL_AFTER: Duration = Duration::from_secs(5);
@@ -208,6 +208,8 @@ pub struct MaterializationBatchOperation {
     has_more_due: bool,
     next_due_ms: Option<u64>,
     timings: MaterializationBatchTimings,
+    /// When this node stored the creates this batch built.
+    built_ms: Vec<u64>,
     chunks: VecDeque<Vec<FinishedMaterializationJob>>,
     first_error: Option<MetadataMaterializationError>,
     stage: BatchStage,
@@ -249,10 +251,21 @@ impl Operation for MaterializationBatchOperation {
             BatchStage::Groups => {
                 let finished = self.collect(result);
                 self.finish_started_ms = self.now_ms;
+                let built = finished.iter().filter_map(|job| match job {
+                    FinishedMaterializationJob::Completed(job) => job.create_ms,
+                    _ => None,
+                });
+                self.built_ms = built.collect();
                 let mut finished = finished.into_iter().peekable();
                 while finished.peek().is_some() {
                     let chunk = finished.by_ref().take(MATERIALIZATION_FINISH_CHUNK);
-                    self.chunks.push_back(chunk.collect());
+                    let mut chunk: Vec<_> = chunk.collect();
+                    // The jobs of a document all replace the index rows from before this batch.
+                    let last = chunk.last().map(finished_document_id);
+                    chunk.extend(std::iter::from_fn(|| {
+                        finished.next_if(|job| Some(finished_document_id(job)) == last)
+                    }));
+                    self.chunks.push_back(chunk);
                 }
                 self.finish()
             }
@@ -305,6 +318,7 @@ impl MaterializationBatchOperation {
             has_more_due: false,
             next_due_ms: None,
             timings: MaterializationBatchTimings::default(),
+            built_ms: Vec::new(),
             chunks: VecDeque::new(),
             first_error: None,
             stage: BatchStage::Scan,
@@ -448,11 +462,20 @@ impl MaterializationBatchOperation {
             true => Some(Duration::ZERO),
             false => (self.next_due_ms).map(|due_at_ms| due_after(self.now_ms, due_at_ms)),
         };
-        Ok(Next::Done(MetadataDrainResult {
+        let output = MetadataDrainResult {
             processed: timings.processed,
             has_more_due: self.has_more_due,
             next_due_after,
-        }))
+        };
+        let Some(newest_ms) = self.built_ms.iter().max() else {
+            return Ok(Next::Done(output));
+        };
+        let built = MetadataEffect::CreatesBuilt {
+            count: self.built_ms.len() as u64,
+            lag_ms: self.now_ms.saturating_sub(*newest_ms),
+        };
+        let calls = vec![metadata_call(built)];
+        Ok(Next::Then { output, calls })
     }
 }
 
@@ -472,6 +495,8 @@ struct CompletedMaterializationJob {
     public: bool,
     /// The capture mark the job wrote; the finish that stores the graph marks it ready.
     capture: Option<CaptureMark>,
+    /// When this node stored the create, if the job built one of its own at the first try.
+    create_ms: Option<u64>,
 }
 
 impl CompletedMaterializationJob {
@@ -488,6 +513,7 @@ impl CompletedMaterializationJob {
             merge: false,
             public: false,
             capture: None,
+            create_ms: None,
         }
     }
 }
@@ -569,6 +595,7 @@ fn plan_rows(
     let mut planned: HashMap<Ulid, MaterializationStatusRecord> = HashMap::new();
     let mut superseding: HashMap<Ulid, Ulid> = HashMap::new();
     let mut counted: BTreeMap<Ulid, u64> = BTreeMap::new();
+    let mut index_rows = HashMap::new();
     for finished in finished {
         match finished {
             FinishedMaterializationJob::Completed(job) => {
@@ -595,8 +622,8 @@ fn plan_rows(
                             plan.opened.push(record);
                         }
                         superseding.insert(status.document_id, status.event_id);
-                        plan.writes.extend(job.iri_index_writes);
-                        plan.deletes.extend(job.link_deletes);
+                        let rows = (job.iri_index_writes, job.link_deletes);
+                        index_rows.insert(status.document_id, rows);
                         if let Some(raw_state_write) = job.raw_state_write {
                             plan.writes.push(raw_state_write);
                         }
@@ -617,6 +644,12 @@ fn plan_rows(
                             ..current.clone()
                         };
                         ready = Some(status.document_id);
+                        // While a newer event waits, its own build brings both.
+                        if !newer {
+                            let rows = (job.iri_index_writes, job.link_deletes);
+                            index_rows.insert(status.document_id, rows);
+                            plan.writes.extend(job.validation_write);
+                        }
                         plan.writes.push(raw_state_write);
                         plan.writes.push(materialization_status_entry(&status)?);
                         planned.insert(status.document_id, status);
@@ -730,6 +763,11 @@ fn plan_rows(
                 }
             }
         }
+    }
+    // Each graph replaces the stored rows of its document, so only those of the last one count.
+    for (writes, deletes) in index_rows.into_values() {
+        plan.writes.extend(writes);
+        plan.deletes.extend(deletes);
     }
     for (document_id, next) in counted {
         let key = ByteView::from(document_id.to_bytes().to_vec());

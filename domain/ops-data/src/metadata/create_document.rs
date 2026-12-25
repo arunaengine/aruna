@@ -132,6 +132,8 @@ pub struct CreateDocumentOperation {
     /// Set when a non-holder forwarded this create; the id was already minted at
     /// the origin with the blind-hash bucket, so this node keeps it unchanged.
     pub forwarded: bool,
+    /// Set for a caller that asks again itself when a busy node refuses the create.
+    pub refusable: bool,
     /// Set on a rerun after a lost conflict: it goes straight to the commit, whose fence read
     /// finds a concurrent identical create.
     conflict_recheck: bool,
@@ -158,11 +160,14 @@ impl Operation for CreateDocumentOperation {
     type Error = CreateDocumentError;
 
     fn first(&mut self) -> CreateTurn {
-        if self.conflict_recheck {
-            return self.commit();
-        }
         if let CreateDocumentPayload::RoCrate { jsonld } = &self.config.payload {
             profile_path_rule(&self.config.document_path, || crate_is_profile(jsonld))?;
+            if self.route_profile_status.is_none() && !submission_profile_tag(jsonld) {
+                self.route_profile_status = Some(not_profiled_status(self.config.document_id));
+            }
+        }
+        if self.conflict_recheck {
+            return self.commit();
         }
         let validation = self.graph_validation_effect();
         Ok(Next::Call(IoCall::Effect(Box::new(validation))))
@@ -191,15 +196,14 @@ impl CreateDocumentOperation {
         }
         let route_profile_status = match &config.payload {
             CreateDocumentPayload::Scaffold { .. } => Some(not_profiled_status(config.document_id)),
-            CreateDocumentPayload::RoCrate { jsonld } if !submission_profile_tag(jsonld) => {
-                Some(not_profiled_status(config.document_id))
-            }
+            // Parsing the crate costs too much here, as the create may still be refused.
             CreateDocumentPayload::RoCrate { .. } => None,
         };
         Self {
             config,
             skip_existing_check: false,
             forwarded: false,
+            refusable: false,
             conflict_recheck: false,
             stage: CreateStage::Validate,
             route_profile_status,
@@ -242,6 +246,7 @@ impl CreateDocumentOperation {
             config: self.config.clone(),
             skip_existing_check: self.skip_existing_check,
             forwarded: self.forwarded,
+            refusable: self.refusable,
             conflict_recheck: false,
             stage: CreateStage::Validate,
             route_profile_status: self.route_profile_status.clone(),
@@ -819,7 +824,7 @@ pub fn mint_document_for(
     mint_document_id(handle, &placement, ids, now_ms)
 }
 
-fn unexpected(expected: &'static str, event: &Event) -> CreateDocumentError {
+pub(super) fn unexpected(expected: &'static str, event: &Event) -> CreateDocumentError {
     CreateDocumentError::Io(IoError::Unexpected {
         expected,
         got: event.label(),

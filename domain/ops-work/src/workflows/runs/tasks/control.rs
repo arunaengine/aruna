@@ -26,7 +26,9 @@ use ulid::Ulid;
 pub const TAIL_BYTES: u64 = 64 * 1024;
 
 /// The control files the uwe wrapper writes, read back after an attempt.
-const CONTROL_FILES: [&str; 6] = ["exit", "start", "end", "manifest", "stdout", "stderr"];
+const CONTROL_FILES: [&str; 7] = [
+    "exit", "start", "end", "manifest", "usage", "stdout", "stderr",
+];
 
 #[derive(Debug, PartialEq)]
 enum ControlStep {
@@ -64,6 +66,17 @@ impl ControlFilesOperation {
             group: None,
             files: BTreeMap::new(),
             step: ControlStep::Bucket,
+        }
+    }
+
+    /// Goes on without a file that was not read, except where it tells how the task ended or what
+    /// it made.
+    fn skip(&mut self, name: &str) -> Result<Next<BTreeMap<String, Vec<u8>>>, CatalogError> {
+        match name {
+            "exit" | "manifest" | "usage" => Err(CatalogError::Storage(format!(
+                "the {name} file was not read"
+            ))),
+            _ => self.get_next(),
         }
     }
 
@@ -128,7 +141,7 @@ impl Operation for ControlFilesOperation {
                 ) => self.get_next(),
                 Err(error) => {
                     warn!(%error, run = %self.run_id, file = name, "a control file was not read");
-                    self.get_next()
+                    self.skip(name)
                 }
             },
             ControlStep::Collect(name, _) => {
@@ -136,7 +149,9 @@ impl Operation for ControlFilesOperation {
                     Event::Job(JobEvent::CollectedUpTo(Ok(Some(bytes)))) => {
                         self.files.insert(name.to_owned(), bytes);
                     }
-                    Event::Job(JobEvent::CollectedUpTo(_)) => {}
+                    // The size of a list above the limit fails the task with its own message.
+                    Event::Job(JobEvent::CollectedUpTo(Ok(None))) => {}
+                    Event::Job(JobEvent::CollectedUpTo(Err(_))) => return self.skip(name),
                     _ => return Err(crate::workflows::unexpected("JobEvent::CollectedUpTo")),
                 }
                 self.get_next()

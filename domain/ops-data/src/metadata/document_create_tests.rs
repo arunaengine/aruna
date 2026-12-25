@@ -28,6 +28,7 @@ use aruna_storage::storage::handle::{EffectReceiver, StorageHandle};
 use aruna_storage::storage::memory::MemoryStorage;
 
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::{scan_prefix, write_value};
 
 type Rows = Vec<(&'static str, Key, Value)>;
 
@@ -158,7 +159,9 @@ fn create_rows(
     actor: &Actor,
     realm_config: &RealmConfigDocument,
 ) -> (CreateCommitOperation, Rows) {
-    let mut commit = CreateDocumentOperation::new_generated_id(config).commit_operation();
+    let mut create = CreateDocumentOperation::new_generated_id(config);
+    create.first().expect("the content is valid");
+    let mut commit = create.commit_operation();
     match commit_turn(&mut commit, actor, realm_config) {
         Ok(Next::Call(IoCall::Write(rows))) => (commit, rows),
         other => panic!("expected the create writes, got {other:?}"),
@@ -760,4 +763,113 @@ async fn retry_exhausts_conflict() {
     drop(context);
     let starts = actor_thread.join().unwrap();
     assert_eq!(starts, 4, "four attempts each open one txn");
+}
+
+#[test]
+fn content_read_late() {
+    // A create that is refused while it waits never pays for reading its content.
+    let (_, _, mut config) = held_create(51, "datasets/fast-create");
+    config.payload = CreateDocumentPayload::RoCrate {
+        jsonld: serde_json::json!({
+            "@context": "https://w3id.org/ro/crate/1.2/context",
+            "@graph": [
+                {
+                    "@id": "ro-crate-metadata.json",
+                    "@type": "CreativeWork",
+                    "about": {"@id": "./"}
+                },
+                {"@id": "./", "@type": "Dataset"}
+            ]
+        })
+        .to_string(),
+    };
+    let mut operation = CreateDocumentOperation::new(config.clone());
+    assert_eq!(operation.route_profile_status, None);
+    operation.first().unwrap();
+    let unprofiled = Some(not_profiled_status(config.document_id));
+    assert_eq!(operation.route_profile_status, unprofiled);
+    // A fresh operation that starts with the rerun after a lost conflict reads it as well.
+    let mut retry = CreateDocumentOperation::new(config);
+    assert_eq!(retry.on_conflict(1), AfterConflict::Rerun);
+    retry.first().unwrap();
+    assert_eq!(retry.route_profile_status, unprofiled);
+}
+
+// The clock is paused only while creates wait, as none of them reaches the storage thread then.
+#[tokio::test]
+async fn refused_create_unstored() {
+    const ROWS: [&str; 5] = [
+        CREATE_ACCEPTANCE_KEYSPACE,
+        DOCUMENT_INDEX_KEYSPACE,
+        EVENT_LOG_KEYSPACE,
+        PENDING_PROJECTION_KEYSPACE,
+        RAW_BUDGET_KEYSPACE,
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let context = conflict_test_context(MemoryStorage::open(), temp.path());
+    let (actor, realm_config, config) = held_create(52, "datasets/fast-create");
+    let bytes = realm_config.to_bytes(&actor).unwrap();
+    let key = actor.realm_id.as_bytes().to_vec();
+    let storage = &context.storage_handle;
+    write_value(storage, REALM_CONFIG_KEYSPACE, key, bytes).await;
+    let graph = context.graph_handle.clone().unwrap();
+    let built = |lag_ms| graph.run(MetadataEffect::CreatesBuilt { count: 1, lag_ms });
+    built(60_000).await;
+    let create = || {
+        let mut create = CreateDocumentOperation::new_generated_id(config.clone());
+        create.refusable = true;
+        CreateEntryOperation::new(create, Some(actor.node_id))
+    };
+    let wait = || {
+        graph.run(MetadataEffect::AwaitCreate {
+            forwarded: false,
+            refusable: true,
+        })
+    };
+
+    tokio::time::pause();
+    let ahead = futures_util::future::join_all((0..10).map(|_| wait()));
+    let (_, refused) = tokio::join!(ahead, drive(create(), &context));
+    tokio::time::resume();
+    let busy = CreateDocumentError::MetadataError(MetadataError::NodeBusy);
+    assert_eq!(refused, Err(busy));
+    for space in ROWS {
+        assert!(scan_prefix(storage, space, &[]).await.is_empty(), "{space}");
+    }
+
+    // The same create, sent again once the node keeps up, is stored once.
+    built(0).await;
+    let created = drive(create(), &context).await.unwrap();
+    assert_eq!(created.record.document_id, config.document_id);
+    for space in [EVENT_LOG_KEYSPACE, PENDING_PROJECTION_KEYSPACE] {
+        assert_eq!(scan_prefix(storage, space, &[]).await.len(), 1, "{space}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_create_skipped() {
+    // A caller that closes its connection drops its create, which then uses up no turn.
+    let temp = tempfile::tempdir().unwrap();
+    let context = conflict_test_context(MemoryStorage::open(), temp.path());
+    let graph = context.graph_handle.clone().unwrap();
+    let built = |lag_ms| graph.run(MetadataEffect::CreatesBuilt { count: 1, lag_ms });
+    let wait = || {
+        graph.run(MetadataEffect::AwaitCreate {
+            forwarded: false,
+            refusable: true,
+        })
+    };
+    assert_eq!(wait().await, MetadataEvent::CreateNoted);
+    built(60_000).await;
+    let (_, _, config) = held_create(53, "datasets/fast-create");
+    let entry = CreateEntryOperation::new(CreateDocumentOperation::new_generated_id(config), None);
+    let mut dropped = Box::pin(drive(entry, &context));
+    assert!(futures_util::poll!(&mut dropped).is_pending());
+    let mut next = Box::pin(wait());
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(dropped);
+    // This batch lets exactly one create go on.
+    built(500).await;
+    let answer = futures_util::poll!(&mut next);
+    assert_eq!(answer, std::task::Poll::Ready(MetadataEvent::CreateNoted));
 }

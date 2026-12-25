@@ -22,6 +22,7 @@ use crate::persist::flush_metadata_persistence;
 
 mod caches;
 mod convert;
+mod create_gate;
 pub mod merge;
 mod persist;
 mod profiles;
@@ -104,6 +105,8 @@ struct GraphInner {
     visibility: crate::caches::VisibilityCache,
     /// SPARQL results by caller scope.
     queries: crate::caches::QueryCache,
+    /// Where creates wait while this node cannot keep up.
+    creates: crate::create_gate::CreateGate,
 }
 
 /// Stripes of the document write holds.
@@ -171,6 +174,7 @@ impl GraphHandle {
                 document_holds: std::array::from_fn(|_| Arc::default()),
                 visibility: crate::caches::VisibilityCache::new(),
                 queries: crate::caches::QueryCache::new(),
+                creates: crate::create_gate::CreateGate::new(),
             }),
         })
     }

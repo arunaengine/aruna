@@ -293,6 +293,16 @@ pub fn task_spec(
                             description: None,
                         })
                         .collect();
+                    let mut usage = folder_output(
+                        control,
+                        OutputDestination::S3 {
+                            bucket: bucket.clone(),
+                            key: format!("{folder}control"),
+                        },
+                    );
+                    // A pattern may match nothing: the wrapper cannot always write this file.
+                    usage.container_path = format!("{control}/usage*");
+                    files.push(usage);
                     files.push(folder_output(
                         &format!("{control}/root"),
                         OutputDestination::S3 {

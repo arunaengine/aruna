@@ -879,3 +879,68 @@ fn faulty_create_listed() {
     let listed = || Err(MetadataWriteError::from(faulty()));
     assert_eq!([forwarded, routed], [listed(), listed()]);
 }
+
+#[test]
+fn busy_holder_refuses() {
+    // A busy holder refuses the create of a request and stores nothing of it, but none of a job.
+    use super::writes::WriteServeOperation;
+    use crate::metadata::create_document::{
+        CreateDocumentConfig, CreateDocumentError, CreateDocumentOperation, CreateDocumentResult,
+    };
+    use crate::metadata::create_entry::CreateEntryOperation;
+    use crate::metadata::forward::replay::CreateRows;
+    use aruna_core::metadata::api::CreateDocumentPayload;
+    use aruna_ops_identity::auth::error::AuthorizeError;
+    use aruna_ops_identity::forward::authorize::ForwardAuthError;
+    let caller = caller_of(RealmId([1u8; 32]));
+    let config = CreateDocumentConfig {
+        actor: Actor {
+            node_id: node(1),
+            user_id: caller.user_id,
+            realm_id: caller.realm_id,
+        },
+        group_id: ulid::Ulid::from_parts(2, 2),
+        document_id: ulid::Ulid::from_parts(3, 3),
+        document_path: "datasets/busy".to_string(),
+        public: false,
+        payload: CreateDocumentPayload::RoCrate {
+            jsonld: "{}".to_string(),
+        },
+    };
+    let bearer = AuthToken::bearer("token").unwrap();
+    for (auth_token, refusable) in [(AuthToken::internal(caller.clone()), false), (bearer, true)] {
+        let request = MetadataTransportMessage::ForwardCreateDocument {
+            auth_token: Some(auth_token),
+            config_digest: digest(1),
+            group_id: config.group_id,
+            document_id: config.document_id,
+            document_path: config.document_path.clone(),
+            public: config.public,
+            payload: config.payload.clone(),
+            commit_message: None,
+        };
+        let holders = holding(&[1, 3]);
+        let digest = holders.digest().unwrap();
+        let mut write = WriteServeOperation::new((node(3), local()), digest, request);
+        write.first().unwrap();
+        for answer in [
+            child(Ok::<_, GetConfigError>(holders)),
+            child(Ok::<_, ForwardAuthError>(caller.clone())),
+            child(Ok::<(), AuthorizeError>(())),
+        ] {
+            assert!(runs_child(write.next(answer)));
+        }
+        let mut create = CreateDocumentOperation::new_forwarded(config.clone());
+        create.refusable = refusable;
+        let entry = CreateEntryOperation::new(create, Some(config.actor.node_id));
+        assert_eq!(
+            write.next(child(Ok::<Option<CreateRows>, IoError>(None))),
+            Ok(Next::Call(IoCall::child(entry)))
+        );
+        let busy = CreateDocumentError::MetadataError(MetadataError::NodeBusy);
+        assert_eq!(
+            write.next(child(Err::<CreateDocumentResult, _>(busy))),
+            Ok(Next::Done(MetadataTransportMessage::ForwardedCreateBusy))
+        );
+    }
+}

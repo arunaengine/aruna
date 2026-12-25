@@ -48,6 +48,19 @@ impl GraphHandle {
         if let MetadataEffect::StoreRegistry { records, .. } = &effect {
             self.warn_unprojected(records).await;
         }
+        if let MetadataEffect::AwaitCreate {
+            forwarded,
+            refusable,
+        } = effect
+        {
+            return match self.inner.creates.enter(forwarded, refusable).await {
+                Ok(()) => MetadataEvent::CreateNoted,
+                Err(error) => MetadataEvent::Error {
+                    graph_iri: None,
+                    error,
+                },
+            };
+        }
         let mutates_graph = effect.mutates_graph();
         let event = self.run_store(effect).await;
         if mutates_graph && !matches!(event, MetadataEvent::Error { .. }) {
@@ -975,6 +988,9 @@ fn handle_effect(inner: Arc<GraphInner>, effect: MetadataEffect) -> MetadataEven
         | MetadataEffect::QueryCacheGet { .. }
         | MetadataEffect::QueryCachePut { .. }
         | MetadataEffect::QueryCacheStamp
+        | MetadataEffect::AwaitCreate { .. }
+        | MetadataEffect::CreateFailed
+        | MetadataEffect::CreatesBuilt { .. }
         | MetadataEffect::DeletionMark { .. }
         | MetadataEffect::MarkDeletion { .. }
         | MetadataEffect::ForgetGraph { .. }
