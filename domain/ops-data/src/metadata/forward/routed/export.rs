@@ -428,7 +428,6 @@ impl Operation for ExportWithinOperation {
                 self.request.limit = Some(limit / 2);
                 Ok(Next::Call(self.export()))
             }
-            Err(_) if page => Err(MetadataApiError::TooLarge),
             Err(error) => Err(error),
         }
     }
@@ -587,7 +586,7 @@ pub fn ensure_export_limit(
         ExportMetadataResult::Raw { raw, .. } => raw.revision.jsonld.len(),
     };
     if u64::try_from(length).unwrap_or(u64::MAX) > metadata_bytes {
-        return Err(MetadataApiError::ServiceUnavailable);
+        return Err(MetadataApiError::TooLarge);
     }
     Ok(())
 }

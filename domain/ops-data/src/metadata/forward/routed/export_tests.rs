@@ -543,3 +543,42 @@ fn conflict_skips_replica() {
     ));
     assert_eq!(offline.stage, RoutedStage::Device);
 }
+
+// An export above the size limit is told apart from a holder that does not answer.
+#[test]
+fn oversized_export_refused() {
+    let sample = export();
+    let ExportMetadataResult::Full { record, .. } = &sample else {
+        unreachable!();
+    };
+    assert_eq!(
+        ensure_export_limit(&sample, 1),
+        Err(MetadataApiError::TooLarge)
+    );
+
+    let mut within = ExportWithinOperation::new(realm(), export_request(record.document_id), 1);
+    assert!(matches!(within.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let oversized = IoResult::Child(ChildOutcome::new(Ok::<_, MetadataApiError>(sample)));
+    assert_eq!(within.next(oversized), Err(MetadataApiError::TooLarge));
+
+    let caller = UserId::local(Ulid::from_bytes([8; 16]), realm());
+    let mut remote = answered(caller);
+    let too_large = vec![forwarded_export(node(2), Err(MetadataReadError::TooLarge))];
+    assert_eq!(remote.collect(too_large), Err(MetadataApiError::TooLarge));
+
+    let mut silent = answered(caller);
+    let timed_out = vec![peer_error_result(node(2), PeerRequestError::TimedOut)];
+    assert!(matches!(
+        silent.collect(timed_out),
+        Ok(Next::Call(IoCall::Group(_)))
+    ));
+    let avoided = IoResult::Group(GroupEvent::Finished {
+        results: vec![GroupResult::Done(Box::new(Event::Net(
+            NetEvent::HolderAvoided,
+        )))],
+    });
+    assert_eq!(
+        silent.next(avoided),
+        Err(MetadataApiError::ServiceUnavailable)
+    );
+}
