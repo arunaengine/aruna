@@ -1345,6 +1345,12 @@ impl FinalizeRunOperation {
         self
     }
 
+    /// The engine stops the tasks beside a failed one itself, and is not told when that did not
+    /// reach their node.
+    fn stops_all(&self, run: &WorkflowRunRecord) -> bool {
+        self.stops == Stops::All || run.state == RunState::Failed
+    }
+
     fn restore(&mut self) -> Result<Next<()>, CatalogError> {
         self.step = FinalizeStep::Tasks;
         let restore = RestoreSideOperation::new(self.run_id);
@@ -1368,23 +1374,20 @@ impl Operation for FinalizeRunOperation {
         match std::mem::replace(&mut self.step, FinalizeStep::Replicate) {
             FinalizeStep::Run => {
                 let left = |run: &WorkflowRunRecord| {
-                    let all = self.stops == Stops::All;
                     // The counts tell it without a read of every task; side rows are not in them.
-                    let open = |step: &StepRecord| {
-                        step.queued + step.running > 0 || (all && step.cancelled > 0)
-                    };
+                    let open = |step: &StepRecord| step.queued + step.running + step.cancelled > 0;
                     run.state.is_terminal() && (run.attempts > 1 || run.steps.iter().any(open))
                 };
                 let Some(run) = super::run_answer(result)?.filter(left) else {
                     return self.restore();
                 };
                 self.step = FinalizeStep::Stop;
+                let all = self.stops_all(&run);
                 let stop = StopTasksOperation::new(run, self.local, None);
-                let stop = match self.stops {
-                    Stops::Running => stop.only_running(),
-                    Stops::None | Stops::All => stop,
-                };
-                Ok(Next::Call(IoCall::child(stop)))
+                Ok(Next::Call(IoCall::child(match all {
+                    true => stop,
+                    false => stop.only_running(),
+                })))
             }
             FinalizeStep::Stop => {
                 match result.child::<HostRpcResult, CatalogError>()? {

@@ -13,6 +13,7 @@ pub use aside::SetAsideOperation;
 pub(crate) use aside::{RestoreSideOperation, TakeSideOperation, decode_work};
 pub use control::{ControlFilesOperation, TAIL_BYTES};
 pub use pages::DirPageOperation;
+use spec::job_key;
 pub use spec::{child_key, task_key_of, task_number, task_spec};
 pub(crate) use spec::{
     image_digest, job_identity, job_origin, named_match, restarted_name, site_tags, split_restarts,
@@ -778,14 +779,9 @@ impl RunTaskOperation {
     }
 
     fn submit_spec(&mut self, spec: ExecutionSpec) -> TaskNext {
-        let (occurrence, attempt) = self
-            .key_origin
-            .unwrap_or((self.task_id, self.request.attempt));
-        let key = child_key(self.run.run_id, &self.task_key, occurrence, attempt);
-        let key = match split_restarts(&self.request.name).1 {
-            0 => key,
-            restarts => format!("{key}/{restarts}"),
-        };
+        let origin = (self.key_origin).unwrap_or((self.task_id, self.request.attempt));
+        let name = &self.request.name;
+        let key = job_key(self.run.run_id, &self.task_key, origin, name);
         if self.run.local_only {
             let local = LocalRunOperation::new(
                 LocalExecutionConfig {
@@ -943,15 +939,15 @@ impl RunTaskOperation {
     }
 
     fn polled(&mut self, job_id: JobId, result: IoResult) -> TaskNext {
+        if self.run.local_only {
+            return self.polled_local(job_id, result);
+        }
+        let view = match result.child::<Option<FamilyView>, JobRouteError>()? {
             // Of a job that ended long ago not even the note of its removal is left.
             Ok(None) if !self.pruned && self.ended_long_ago() => {
                 self.pruned = true;
                 return self.lookup();
             }
-        if self.run.local_only {
-            return self.polled_local(job_id, result);
-        }
-        let view = match result.child::<Option<FamilyView>, JobRouteError>()? {
             Ok(view) => view,
             // The run went on for longer than the realm keeps ended jobs.
             Err(JobRouteError::Pruned) if self.pruned => {
@@ -1002,14 +998,14 @@ impl RunTaskOperation {
             }
             LogicalJobState::Succeeded | LogicalJobState::Failed => {
                 self.read_control(ChildSummary::from_projection(&projection))
+            }
+        }
+    }
+
     /// Whether the job taken over from an earlier start ended before the realm's records of it go.
     fn ended_long_ago(&self) -> bool {
         let ended = self.prior_times.and_then(|(_, ended)| ended);
         ended.is_some_and(|ended| self.now_ms.saturating_sub(ended) > RETENTION_MS)
-    }
-
-            }
-        }
     }
 
     fn polled_local(&mut self, job_id: JobId, result: IoResult) -> TaskNext {

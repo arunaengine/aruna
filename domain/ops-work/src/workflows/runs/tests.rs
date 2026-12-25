@@ -4901,8 +4901,9 @@ async fn late_start_ignored() {
     drive(end(&second), context).await.unwrap();
 }
 
-// The end of a run stops the jobs that nobody stopped before: those of tasks that still run, and
-// those of cancelled tasks too when no coordinator reported the end.
+// The end of a run stops the jobs that nobody stopped before: those of tasks that still run, those
+// whose task did not keep their id, and those of all cancelled tasks when the run failed or no
+// coordinator reported the end.
 #[tokio::test]
 async fn end_stops_jobs() {
     use super::run::{FinalizeRunOperation, Stops};
@@ -4910,15 +4911,19 @@ async fn end_stops_jobs() {
     use crate::jobs::store::row_calls::{insert_job, read_job_record};
     use aruna_core::structs::execution::job::identity::JobState;
     use aruna_core::structs::execution::job::input::JobPayload;
-    use aruna_core::structs::execution::job::local::JobRecord;
+    use aruna_core::structs::execution::job::local::{JobRecord, user_dedup_key};
 
+    use RunState::{Cancelled, Failed};
     let kinds = [
-        (Stops::None, [false, false]),
-        (Stops::Running, [true, false]),
-        (Stops::All, [true, true]),
+        (Stops::None, Failed, [false, false, false]),
+        (Stops::Running, Cancelled, [true, false, true]),
+        (Stops::Running, Failed, [true, true, true]),
+        (Stops::All, Cancelled, [true, true, true]),
     ];
     // A first start has its tasks in the list, a further one has those of the first set aside.
-    for ((stops, stopped), attempts) in kinds.into_iter().flat_map(|kind| [(kind, 1), (kind, 2)]) {
+    for ((stops, end, stopped), attempts) in
+        kinds.into_iter().flat_map(|kind| [(kind, 1), (kind, 2)])
+    {
         let runs = runs().await;
         let (context, node) = (&runs.fixture.context, runs.fixture.node);
         let run_id = runs.started().await.run_id;
@@ -4930,8 +4935,8 @@ async fn end_stops_jobs() {
         (record.local_only, record.attempts, record.state) = (true, attempts, RunState::Running);
         store(&record).await;
 
-        let jobs = [12, 13].map(|seed| JobId::from_bytes([seed; 16]));
-        let states = [RunState::Running, RunState::Cancelled];
+        let jobs = [12, 13, 14].map(|seed| JobId::from_bytes([seed; 16]));
+        let states = [RunState::Running, Cancelled, Cancelled];
         let mut changes = Vec::new();
         for (number, (job_id, state)) in jobs.into_iter().zip(states).enumerate() {
             let probe = JobPayload::Probe {
@@ -4942,12 +4947,15 @@ async fn end_stops_jobs() {
                 cleanup_marker: None,
             };
             let alice = runs.fixture.alice.user_id;
-            let job = JobRecord::new(job_id, probe, alice, node, 1, 1, None);
+            let (id, key) = (number as u64 + 1, format!("k{number}"));
+            let dedup = user_dedup_key(alice, &child_key(run_id, &key, id, 1));
+            let job = JobRecord::new(job_id, probe, alice, node, 1, 1, Some(dedup));
             drive(insert_job(&job), context).await.unwrap();
             let mut task = changed_task(&record, state);
-            (task.task_id, task.state) = (number as u64 + 1, state);
-            task.task_key = format!("k{number}/run-{number}-1");
-            task.child_job_id = Some(job_id);
+            (task.task_id, task.state) = (id, state);
+            task.task_key = format!("{key}/run-{id}-1");
+            // The last job was accepted, but its task did not keep the id.
+            task.child_job_id = (number < 2).then_some(job_id);
             changes.push(RunChange::Task(Box::new(task)));
         }
         drive(ChangeRunOperation::new(run_id, changes), context)
@@ -4958,20 +4966,20 @@ async fn end_stops_jobs() {
             let aside = SetAsideOperation::new(run_id, attempts);
             record = drive(aside, context).await.unwrap();
         }
-        record.state = RunState::Failed;
+        record.state = end;
         store(&record).await;
 
-        let end = FinalizeRunOperation::new(run_id, (node, record.realm_id)).stops(stops);
-        drive(end, context).await.unwrap();
+        let finalize = FinalizeRunOperation::new(run_id, (node, record.realm_id)).stops(stops);
+        drive(finalize, context).await.unwrap();
         for (job_id, stopped) in jobs.into_iter().zip(stopped) {
             let job = drive(read_job_record(job_id), context).await.unwrap();
             let ended = job.expect("the job").state == JobState::Cancelled;
-            assert_eq!(ended, stopped, "{stops:?} {attempts} {job_id}");
+            assert_eq!(ended, stopped, "{stops:?} {end:?} {attempts} {job_id}");
         }
         let tasks = drive(super::RunTasksOperation::new(run_id), context);
         let tasks = tasks.await.unwrap();
         let ended = |task: &WorkflowTaskRecord| task.state == RunState::Cancelled;
-        assert!(tasks.len() == 2 && (attempts == 1 || tasks.iter().all(ended)));
+        assert!(tasks.len() == 3 && (attempts == 1 || tasks.iter().all(ended)));
     }
 }
 

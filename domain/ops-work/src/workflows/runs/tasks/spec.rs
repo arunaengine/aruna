@@ -37,6 +37,29 @@ pub fn child_key(run_id: Ulid, task_key: &str, occurrence: u64, attempt: u32) ->
     format!("{WORKFLOW_KEY_PREFIX}{run_id}/{task_key}/{occurrence}/{attempt}")
 }
 
+/// The idempotency key that the job `name` of a task is submitted under, for the task's place in
+/// the run and the attempt.
+pub(super) fn job_key(
+    run_id: Ulid,
+    task_key: &str,
+    (occurrence, attempt): (u64, u32),
+    name: &str,
+) -> String {
+    let key = child_key(run_id, task_key, occurrence, attempt);
+    match split_restarts(name).1 {
+        0 => key,
+        restarts => format!("{key}/{restarts}"),
+    }
+}
+
+/// The key of the job that a stored task was queued for; `None` for a row without a job name.
+pub(super) fn stored_key(task: &WorkflowTaskRecord) -> Option<String> {
+    let (key, job) = job_identity(&task.task_key);
+    let job = job?;
+    let origin = job_origin(task.run_id, job, (task.task_id, task.attempt));
+    Some(job_key(task.run_id, key, origin, job))
+}
+
 /// The number a task has in the run: uwe's, or a stable one derived from the attempt name.
 pub fn task_number(request: &StartTask) -> u64 {
     request.task_id.unwrap_or_else(|| named_task(&request.name))

@@ -4,16 +4,21 @@
 
 use super::super::{RunTasksOperation, creator_auth, tasks_answer};
 use super::named_match;
+use super::spec::stored_key;
 use crate::jobs::job::cancel::{CancelJobOutcome, CancelOwnedOperation, CancelReport};
 use crate::jobs::job::reads::JobReadError;
 use crate::jobs::lifecycle::cancel::CancelFamilyOperation;
+use crate::jobs::lifecycle::submit_external::KeyedJobOperation;
 use crate::jobs::route::JobRouteError;
+use crate::jobs::submit::local::DedupJobOperation;
 use crate::workflows::CatalogError;
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
+use aruna_core::job_request::SubmitJobError;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::structs::execution::job::local::user_dedup_key;
 use aruna_core::structs::execution::workflow_run::RunState;
 use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowTaskRecord};
 use aruna_workflow_contract::{ContractError, HostRpcResult};
@@ -24,6 +29,8 @@ use tracing::warn;
 enum StopStep {
     Tasks,
     Side(Vec<WorkflowTaskRecord>),
+    /// The lookup of a job whose id its task did not keep.
+    Find(Box<WorkflowTaskRecord>, Vec<WorkflowTaskRecord>),
     Cancel(String, Vec<WorkflowTaskRecord>),
     LocalCancel(String, Vec<WorkflowTaskRecord>),
 }
@@ -100,7 +107,7 @@ impl StopTasksOperation {
             });
         };
         let Some(job_id) = task.child_job_id else {
-            return self.cancel_next(tasks);
+            return self.find_job(task, tasks);
         };
         if self.run.local_only {
             let cancel = CancelOwnedOperation::new(self.run.created_by, job_id, self.now_ms);
@@ -114,6 +121,35 @@ impl StopTasksOperation {
             CancelFamilyOperation::new(&auth, job_id, token, Some(self.serving), self.now_ms);
         self.step = StopStep::Cancel(task.name, tasks);
         Ok(Next::Call(IoCall::child(cancel)))
+    }
+
+    /// A job may be accepted when its task ended meanwhile, or its node stopped before the id was
+    /// written. The key it was submitted under still names it.
+    fn find_job(&mut self, task: WorkflowTaskRecord, tasks: Vec<WorkflowTaskRecord>) -> StopNext {
+        let Some(key) = stored_key(&task) else {
+            return self.cancel_next(tasks);
+        };
+        let creator = self.run.created_by;
+        let find = match self.run.local_only {
+            true => IoCall::child(DedupJobOperation::new(
+                creator,
+                &user_dedup_key(creator, &key),
+            )),
+            false => IoCall::child(KeyedJobOperation::new(self.run.realm_id, creator, key)),
+        };
+        self.step = StopStep::Find(Box::new(task), tasks);
+        Ok(Next::Call(find))
+    }
+
+    fn found_job(
+        &self,
+        result: IoResult,
+    ) -> Result<Result<Option<JobId>, SubmitJobError>, IoError> {
+        if self.run.local_only {
+            let found = result.child::<Option<(JobId, [u8; 32])>, SubmitJobError>()?;
+            return Ok(found.map(|found| found.map(|(job_id, _)| job_id)));
+        }
+        result.child::<Option<JobId>, SubmitJobError>()
     }
 }
 
@@ -136,11 +172,14 @@ impl Operation for StopTasksOperation {
             StopStep::Tasks => {
                 let name = self.name.clone();
                 let bulk = name.is_none() && !self.only_running;
-                // A cancelled task keeps its child when the task's own stop did not reach it.
+                // A cancelled task keeps its child when the task's own stop did not reach it, and
+                // one without an id may have a job that was accepted after that stop.
+                let left = |task: &WorkflowTaskRecord| {
+                    let lost = name.is_none() && task.child_job_id.is_none();
+                    task.state == RunState::Cancelled && (bulk || lost)
+                };
                 let tasks: Vec<WorkflowTaskRecord> = (tasks_answer(result)?.into_iter())
-                    .filter(|task| {
-                        !task.state.is_terminal() || (bulk && task.state == RunState::Cancelled)
-                    })
+                    .filter(|task| !task.state.is_terminal() || left(task))
                     .filter(|task| {
                         name.as_ref()
                             .is_none_or(|name| named_match(self.run.run_id, name, task))
@@ -158,10 +197,25 @@ impl Operation for StopTasksOperation {
                 let mut seen: BTreeSet<JobId> =
                     tasks.iter().filter_map(|task| task.child_job_id).collect();
                 for task in tasks_answer(result)? {
-                    let active = !task.state.is_terminal()
-                        || (!self.only_running && task.state == RunState::Cancelled);
-                    if active && task.child_job_id.is_some_and(|job| seen.insert(job)) {
+                    let left = !self.only_running || task.child_job_id.is_none();
+                    let active =
+                        !task.state.is_terminal() || (left && task.state == RunState::Cancelled);
+                    if active && task.child_job_id.is_none_or(|job| seen.insert(job)) {
                         tasks.push(task);
+                    }
+                }
+                self.cancel_next(tasks)
+            }
+            StopStep::Find(mut task, mut tasks) => {
+                match self.found_job(result)? {
+                    Ok(None) => {}
+                    Ok(found) => {
+                        task.child_job_id = found;
+                        tasks.push(*task);
+                    }
+                    Err(error) => {
+                        self.failed = true;
+                        warn!(%error, run = %self.run.run_id, task = %task.name, "the job of a task was not looked up");
                     }
                 }
                 self.cancel_next(tasks)
