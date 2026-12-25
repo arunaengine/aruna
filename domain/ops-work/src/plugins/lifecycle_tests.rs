@@ -8,6 +8,10 @@ use crate::plugins::account::{AccountChange, EnsureRole, Teardown};
 use crate::plugins::calls::*;
 use crate::plugins::grants::role_paths;
 use crate::plugins::test_support::{group_role, install_as, install_request};
+use aruna_core::admin_documents::AdminDocumentTarget;
+use aruna_core::effects::StorageEffect;
+use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, USER_KEYSPACE};
+use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::identity::admin_audit::AuditIndex;
 use aruna_core::structs::identity::auth::{PathRestriction, Permission as Access};
 use aruna_core::time::{unix_timestamp_millis, unix_timestamp_secs};
@@ -15,6 +19,7 @@ use aruna_core::user::id::UserId;
 use aruna_ops_identity::users::account_status::{AccountStatusConfig, AccountStatusOperation};
 use aruna_ops_identity::users::admin_audit::{AuditPageInput, AuditPageOperation};
 use aruna_runner::driver::drive;
+use aruna_runner::testing::read_value;
 use aruna_test_harness::plugins::Fixture;
 use serde_json::json;
 
@@ -359,6 +364,49 @@ async fn keeps_admin_deactivation() {
     drive(stop, ctx).await.unwrap();
     assert!(!repair_install(ctx, node, realm, &installed).await.unwrap());
     assert!(fixture.account(&installed).await.unwrap().is_deactivated());
+}
+
+// A joining node can have the install before the account. It waits for the account's history, or it
+// would lose what others wrote there. With the history here, the missing account is made again.
+#[tokio::test]
+async fn repair_awaits_history() {
+    let fixture = Fixture::new().await;
+    let ctx = &fixture.ctx;
+    let installed = install_as(&fixture, &install_request(&fixture, None))
+        .await
+        .unwrap();
+    let (node, realm) = (fixture.actor.node_id, fixture.actor.realm_id);
+    let user_id = installed.account;
+    let (account, history) = (
+        (USER_KEYSPACE, user_id.to_bytes().to_vec()),
+        (
+            DOCUMENT_STATE_KEYSPACE,
+            reducer_state_key(&AdminDocumentTarget::User { user_id }).to_vec(),
+        ),
+    );
+    let stored = read_value(&ctx.storage_handle, history.0, history.1.clone()).await;
+    let stored = stored.expect("the account has a history");
+    for (key_space, key) in [account, history.clone()] {
+        let gone = StorageEffect::Delete {
+            key_space,
+            key: key.into(),
+            txn_id: None,
+        };
+        ctx.storage_handle.send_storage_effect(gone).await;
+    }
+
+    assert!(!repair_install(ctx, node, realm, &installed).await.unwrap());
+    assert!(fixture.account(&installed).await.is_none());
+
+    let write = StorageEffect::Write {
+        key_space: history.0,
+        key: history.1.into(),
+        value: stored,
+        txn_id: None,
+    };
+    ctx.storage_handle.send_storage_effect(write).await;
+    assert!(repair_install(ctx, node, realm, &installed).await.unwrap());
+    assert!(!fixture.account(&installed).await.unwrap().is_deactivated());
 }
 
 #[tokio::test]
