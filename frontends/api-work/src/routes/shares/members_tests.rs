@@ -1169,6 +1169,8 @@ async fn later_parts_closed() {
 async fn named_hash_decides() {
     use super::dataset::{DatasetTicketRequest, dataset_ticket};
     use crate::tests::distributed::distribute;
+    use aruna_core::keyspaces::PATHS_INDEX_KEYSPACE;
+    use aruna_core::structs::storage::blob::HashIndex;
     use aruna_core::structs::storage::data::identity::content_id;
     use aruna_core::structs::storage::global_id::GlobalId;
     use aruna_core::structs::storage::share::TicketBody;
@@ -1181,6 +1183,13 @@ async fn named_hash_decides() {
     let first = index_content(&test.state, set_id, replaced).await;
     let twin = index_content(&test.state, set_id, current).await;
     let later = index_content(&test.state, set_id, current).await;
+    // A copy of the same bytes in another bucket does not go before the version that is named.
+    crate::tests::datasets::store_bucket(&test, "own").await;
+    let (realm, node) = (test.auth.realm_id, test.state.get_node_id());
+    let copied = Ulid::from_bytes([6; 16]);
+    let copy = HashIndex::new(current, copied, realm, test.group_id, node, "own", "c.txt");
+    let key = copy.to_bytes().unwrap();
+    crate::tests::distributed::write(&test.state, PATHS_INDEX_KEYSPACE, key, Vec::new()).await;
     let global = GlobalId::Version {
         realm_id: test.auth.realm_id,
         version_id: later,

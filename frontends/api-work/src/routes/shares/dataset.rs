@@ -556,19 +556,25 @@ async fn held_content(
         let at = |path: &ObjectLocation| path.bucket == copy.bucket && path.key == copy.key;
         (Some(copy.version_id) != version, !path.is_some_and(at))
     });
+    // The named version leads to its set, though other sets are many or out of reach. No other
+    // copy goes before it.
+    let near = match version {
+        Some(_) => member_content(state, link, hash, version).await,
+        None => None,
+    };
+    if near.as_ref().is_some_and(|found| Some(found.2) == version) {
+        return near;
+    }
     for copy in copies {
         let here = copy.realm_id == state.get_realm_id() && copy.node_id == state.get_node_id();
         if here && reads_object(state, link, &copy.bucket, &copy.key, Some(hash)).await {
             return Some((copy.bucket, copy.key, copy.version_id));
         }
     }
-    // The named version leads to its set, though other sets are many or out of reach.
-    if version.is_some()
-        && let Some(found) = member_content(state, link, hash, version).await
-    {
-        return Some(found);
+    match near {
+        Some(found) => Some(found),
+        None => member_content(state, link, hash, None).await,
     }
-    member_content(state, link, hash, None).await
 }
 
 /// The first version of `hash` in a set this node is a bound member of that the link's
