@@ -115,15 +115,23 @@ impl ApplyQueue {
         match end {
             PassEnd::Applied { left, failed } => {
                 self.broken = None;
+                let reduced = self.share.is_some();
                 self.share = (self.share.map(|share| share * 2)).filter(|share| *share < SHARE_END);
                 for topic_id in topics.iter().filter(|topic_id| !failed.contains(topic_id)) {
                     self.failed.remove(topic_id);
                 }
-                // A topic that this pass woke may be among them.
+                // A topic that this pass woke may be among them. If it failed before, the time of
+                // its own next try stays, or passes over others would put it off for ever.
                 for topic_id in failed {
-                    self.fail(topic_id, now);
+                    if topics.contains(&topic_id) || !self.failed.contains_key(&topic_id) {
+                        self.fail(topic_id, now);
+                    }
                 }
-                self.put_back(left);
+                // A smaller pass has left topics out, and these come before more of the same.
+                match reduced {
+                    true => self.put_behind(left),
+                    false => self.put_back(left),
+                }
             }
             // A smaller pass is faster and seldom meets another commit, and it parts a bad topic
             // from the others. Neither needs a pause.
@@ -131,10 +139,7 @@ impl ApplyQueue {
                 self.share = Some(topics.len() / 2);
                 self.put_back(topics);
             }
-            PassEnd::Conflict => {
-                self.ready.retain(|ready| !topics.contains(ready));
-                self.ready.extend(topics);
-            }
+            PassEnd::Conflict => self.put_behind(topics),
             PassEnd::Lost => topics
                 .into_iter()
                 .for_each(|topic_id| self.fail(topic_id, now)),
@@ -178,6 +183,13 @@ impl ApplyQueue {
                 self.ready.push_front(topic_id);
             }
         }
+    }
+
+    /// Lets `topics` go behind those that wait. A failed one comes back at its own time.
+    fn put_behind(&mut self, topics: Vec<TopicId>) {
+        self.ready.retain(|ready| !topics.contains(ready));
+        let waits = |topic_id: &TopicId| !self.failed.contains_key(topic_id);
+        self.ready.extend(topics.into_iter().filter(waits));
     }
 }
 
@@ -352,5 +364,47 @@ mod tests {
         queue.add(topics([5]), now);
         assert_eq!(queue.next(now), NextPass::Wait(first));
         assert_eq!(queue.next(now + first), NextPass::Run(topics([3, 2, 4, 5])));
+    }
+
+    // One topic always has more to apply and a second one always meets another commit. The third
+    // still gets its turn.
+    #[test]
+    fn backlog_yields() {
+        let (mut queue, now) = (ApplyQueue::default(), Instant::now());
+        queue.add(topics([1, 2]), now);
+        assert_eq!(queue.next(now), NextPass::Run(topics([1, 2])));
+        queue.finished(topics([1, 2]), PassEnd::Conflict, now);
+        queue.add(topics([3]), now);
+        let mut taken = Vec::new();
+        for _ in 0..6 {
+            let NextPass::Run(batch) = queue.next(now) else {
+                panic!("ready topics stopped");
+            };
+            let end = match batch.contains(&topics([2])[0]) {
+                true => PassEnd::Conflict,
+                false => applied(topics([1]), Vec::new()),
+            };
+            taken.extend(batch.clone());
+            queue.finished(batch, end, now);
+        }
+        assert!(taken.contains(&topics([3])[0]), "{taken:?}");
+    }
+
+    // A pass over another topic meets the same bad event again. The failed topic still gets its
+    // own try at the time that was set first.
+    #[test]
+    fn retry_keeps_time() {
+        let (mut queue, now) = (ApplyQueue::default(), Instant::now());
+        queue.add(topics([1]), now);
+        assert_eq!(queue.next(now), NextPass::Run(topics([1])));
+        queue.finished(topics([1]), applied(Vec::new(), topics([2])), now);
+        let NextPass::Wait(pause) = queue.next(now) else {
+            panic!("the failed topic has no next try");
+        };
+        let halfway = now + pause / 2;
+        queue.add(topics([1, 2]), halfway);
+        assert_eq!(queue.next(halfway), NextPass::Run(topics([1])));
+        queue.finished(topics([1]), applied(Vec::new(), topics([2])), halfway);
+        assert_eq!(queue.next(now + pause), NextPass::Run(topics([2])));
     }
 }
