@@ -851,7 +851,7 @@ for.
         (status = 400, description = "Malformed body, malformed ids or hashes", body = ErrorResponse),
         (status = 403, description = "The caller is not the user this device is enrolled for", body = ErrorResponse),
         (status = 404, description = "No such folder or entry, or this node is not a user node", body = ErrorResponse),
-        (status = 409, description = "The device refused the file action, for example because the file is missing or not a regular file; the entry is unchanged and the attempt is audited", body = ErrorResponse),
+        (status = 409, description = "The device refused or could not finish the action, for example because the file is missing or the disk is full; the attempt is audited. Read the entry again before the next try, a replacement names the remote version again", body = ErrorResponse),
         (status = 412, description = "The bytes changed since the owner saw them, or `expected` is missing for a replacement; the file is preserved and the attempt is audited", body = ErrorResponse),
         (status = 503, description = "The remote version or the device store is unavailable", body = ErrorResponse)
     ),
