@@ -205,7 +205,7 @@ impl EnsureRole {
 
 /// Makes one settled install's account and role match its record again; answers whether it
 /// changed anything. An administrator's deactivation stands: repair restores only what the
-/// install stopped. It makes a missing account only where its history is here and it is still gone.
+/// install stopped. It makes a missing account only where its history is here.
 #[derive(Debug, PartialEq)]
 pub struct RepairAccount {
     provision: Provision,
@@ -216,8 +216,9 @@ pub struct RepairAccount {
 #[derive(Debug, PartialEq)]
 enum RepairPhase {
     Checking,
-    ReadingUser,
     AwaitingHistory,
+    /// Reading the account, and whether its history was here before.
+    ReadingUser(bool),
     Provisioning,
 }
 
@@ -238,28 +239,26 @@ impl Operation for RepairAccount {
                 if (result.child::<Vec<Prerequisite>, AccountError>()?).is_ok() {
                     return Ok(Next::Done(false));
                 }
-                self.phase = RepairPhase::ReadingUser;
-                let account = self.provision.change.identity.account;
-                Ok(Next::Call(read_user_call(account)))
-            }
-            RepairPhase::ReadingUser => {
-                let user = read_user_result(result)
-                    .map_err(AccountError::from)
-                    .map_err(StepError::at("account"))?;
-                let Some(user) = user else {
-                    self.phase = RepairPhase::AwaitingHistory;
-                    let history = PrerequisitesHeld(std::mem::take(&mut self.history.0));
-                    return Ok(Next::Call(IoCall::child(history)));
-                };
-                if user.is_deactivated() && !user.stopped_by_install() {
-                    return Ok(Next::Done(false));
-                }
-                self.phase = RepairPhase::Provisioning;
-                Ok(Next::Call(self.provision.start()))
+                self.phase = RepairPhase::AwaitingHistory;
+                let history = PrerequisitesHeld(std::mem::take(&mut self.history.0));
+                Ok(Next::Call(IoCall::child(history)))
             }
             RepairPhase::AwaitingHistory => {
                 let held = result.child::<bool, AccountError>()?;
-                if !held.map_err(StepError::at("account"))? {
+                let held = held.map_err(StepError::at("account"))?;
+                self.phase = RepairPhase::ReadingUser(held);
+                let account = self.provision.change.identity.account;
+                Ok(Next::Call(read_user_call(account)))
+            }
+            RepairPhase::ReadingUser(held) => {
+                let user = read_user_result(result)
+                    .map_err(AccountError::from)
+                    .map_err(StepError::at("account"))?;
+                // Read after the history, so an account that came with it counts as it is.
+                let stays = user.map_or(!held, |user| {
+                    user.is_deactivated() && !user.stopped_by_install()
+                });
+                if stays {
                     return Ok(Next::Done(false));
                 }
                 self.phase = RepairPhase::Provisioning;

@@ -198,16 +198,25 @@ fn repair_stops_early() {
 
 #[test]
 fn repair_provisions_missing() {
-    let (change, install) = change();
-    let mut repair = RepairAccount::new(change, &install);
-    let unready = Err::<Vec<Prerequisite>, _>(AccountError("no".into()));
-    let read = repair.next(IoResult::Child(ChildOutcome::new(unready)));
-    assert!(matches!(read, Ok(Next::Call(IoCall::Read(_)))));
-    assert!(is_child(repair.next(values_result(vec![None])).unwrap()));
-    assert_eq!(repair.phase, RepairPhase::AwaitingHistory);
-    let held = IoResult::Child(ChildOutcome::new(Ok::<_, AccountError>(true)));
-    assert!(is_child(repair.next(held).unwrap()));
-    assert_eq!(repair.phase, RepairPhase::Provisioning);
+    for held in [true, false] {
+        let (change, install) = change();
+        let mut repair = RepairAccount::new(change, &install);
+        let unready = Err::<Vec<Prerequisite>, _>(AccountError("no".into()));
+        let history = repair.next(IoResult::Child(ChildOutcome::new(unready)));
+        assert!(is_child(history.unwrap()));
+        let answer = IoResult::Child(ChildOutcome::new(Ok::<_, AccountError>(held)));
+        let read = repair.next(answer);
+        assert!(matches!(read, Ok(Next::Call(IoCall::Read(_)))));
+        let next = repair.next(values_result(vec![None])).unwrap();
+        // Without its history a missing account is not made.
+        match held {
+            true => assert_eq!(
+                (is_child(next), repair.phase),
+                (true, RepairPhase::Provisioning)
+            ),
+            false => assert_eq!(next, Next::Done(false)),
+        }
+    }
 }
 
 #[test]
