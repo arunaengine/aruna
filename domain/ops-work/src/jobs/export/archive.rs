@@ -49,6 +49,7 @@ pub(super) fn plan_export(
         .collect::<Vec<_>>();
     let layout = KeyLayout::new(&sources);
     let mut paths = HashSet::new();
+    let mut authored = HashSet::new();
     for (entry, source) in opened.iter().zip(&sources) {
         let entity = &mut checkpoint.entities[entry.entity_index];
         entity.report_source = Some(entry.report_source);
@@ -65,10 +66,15 @@ pub(super) fn plan_export(
             .and_then(|source| layout.path(source))
             .filter(|path| !reserved(path));
         let path = match explicit {
-            Some(path) => path,
+            Some(path) => {
+                authored.insert(path.clone());
+                path
+            }
             None => {
                 entity.path_synthesized = true;
-                derived.unwrap_or_else(|| synthesized_path(entry.hash, &entity.entity_id))
+                derived
+                    .filter(|path| authored.contains(path) || !paths.contains(path))
+                    .unwrap_or_else(|| synthesized_path(entry.hash, &entity.entity_id))
             }
         };
         if path.len() as u64 > spec.limits.key_bytes {

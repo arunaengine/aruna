@@ -512,7 +512,11 @@ async fn list_operator(
             if last_directory.as_deref() == Some(directory.as_str()) {
                 continue;
             }
-            if !request.files_only {
+            // A double slash yields an unnamed child (`/` or `d//`); skip its subtree unseen.
+            let empty_dir = directory.strip_prefix(path) == Some("/");
+            if empty_dir {
+                consumed -= 1;
+            } else if !request.files_only {
                 entries.push(directory_entry(&directory));
             }
             // `start_after` skips the successor itself, so it is read on its own; a full page

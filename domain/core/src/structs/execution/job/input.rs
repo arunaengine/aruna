@@ -1159,9 +1159,10 @@ impl JobPayload {
     /// The same idempotency identity with a matching digest is an idempotent
     /// create; a differing digest is a `JobPlanConflict`.
     pub fn plan_digest(&self) -> [u8; 32] {
-        let bytes = match self {
+        let mut payload = self.clone();
+        match &mut payload {
             JobPayload::ExportRoCrate(spec) => {
-                let mut spec = spec.clone();
+                spec.auth_context.session = None;
                 if let Some(credential) = spec
                     .destination
                     .as_mut()
@@ -1169,23 +1170,24 @@ impl JobPayload {
                 {
                     credential.sealed = crate::credential_encryption::EncryptedS3Secret::empty();
                 }
-                postcard::to_allocvec(&JobPayload::ExportRoCrate(spec))
             }
             JobPayload::ImportRoCrate(spec) => {
-                let mut spec = spec.clone();
+                spec.auth_context.session = None;
                 spec.document_id = Ulid::nil();
-                postcard::to_allocvec(&JobPayload::ImportRoCrate(spec))
             }
+            JobPayload::Staging(spec) => spec.auth_context.session = None,
+            JobPayload::CopyObject(spec) => spec.auth_context.session = None,
+            JobPayload::StoragePurge(spec) | JobPayload::StoragePurgeFiles(spec) => {
+                spec.auth_context.session = None;
+            }
+            JobPayload::BackendImport(spec) => spec.auth_context.session = None,
+            JobPayload::RegisterIdentifiers(spec) => spec.auth_context.session = None,
             // Idempotency is the document id alone: a re-mint by a different user
             // must match, not conflict, so the minter is excluded from the digest.
-            JobPayload::MintPersistentId(spec) => {
-                let mut spec = spec.clone();
-                spec.minted_by = UserId::default();
-                postcard::to_allocvec(&JobPayload::MintPersistentId(spec))
-            }
-            _ => postcard::to_allocvec(self),
+            JobPayload::MintPersistentId(spec) => spec.minted_by = UserId::default(),
+            _ => {}
         }
-        .expect("payload postcard is infallible");
+        let bytes = postcard::to_allocvec(&payload).expect("payload postcard is infallible");
         *blake3::hash(&bytes).as_bytes()
     }
 }

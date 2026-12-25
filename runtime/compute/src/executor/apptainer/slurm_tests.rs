@@ -314,3 +314,19 @@ fn relative_state_root() {
     assert_eq!(backend.config.state_root, target.join("state"));
     assert!(backend.state.attempt_dir(&context()).starts_with(target));
 }
+
+#[tokio::test]
+async fn disables_job_requeue() {
+    let fixture = Fixture::new();
+    let context = context();
+    let cancel = CancellationToken::new();
+
+    fixture
+        .backend
+        .submit(&context, &spec(&context), &cancel)
+        .await
+        .unwrap();
+
+    let args = std::fs::read_to_string(fixture.dir.path().join("sbatch.args")).unwrap();
+    assert!(args.contains("--no-requeue"), "{args}");
+}

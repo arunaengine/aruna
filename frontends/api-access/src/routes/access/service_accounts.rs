@@ -17,6 +17,7 @@ use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_core::user::id::UserId;
 use aruna_ops_data::s3::access::create::{CreateUserConfig, CreateUserError, CreateUserOperation};
+use aruna_ops_identity::auth::bearer_token::UserCutoffOperation;
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::session::create::{
     CreateSessionConfig, CreateSessionOperation, MAX_SESSION_TTL, bound_session_expiry,
@@ -266,7 +267,13 @@ async fn create_token(
         session: None,
     };
     let restrictions = session_restrictions(&state, &account, request.path_restrictions).await?;
-    let now = unix_timestamp_secs();
+    let cutoff = drive(
+        UserCutoffOperation::new(auth.realm_id, &account_id).sessions(),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| ServerError::InternalError(error.into()))?;
+    let now = unix_timestamp_secs().max(cutoff.unwrap_or(0));
     let expiry = bound_session_expiry(now, request.expires_in_seconds, now + MAX_SESSION_TTL)
         .map_err(ServerError::from)?;
     let created = drive(
@@ -282,7 +289,7 @@ async fn create_token(
             restrictions,
             via: None,
             auth_time: None,
-            cutoff: None,
+            cutoff,
         })
         .issued_by(auth.user_id, Some(group_id)),
         &state.get_ctx(),

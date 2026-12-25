@@ -534,15 +534,23 @@ async fn service_account_crosses() {
         account_wide: true,
     };
     let revoked = fixture
-        .revoke(fixture.realm_admin, fixture.group_a, target)
+        .revoke(fixture.realm_admin, fixture.group_a, target.clone())
         .await
         .unwrap();
     assert!(revoked.all_tokens);
     assert_eq!(revoked.revoked, 1);
-    assert_eq!(
-        cutoff_of(&fixture, fixture.account).await,
-        Some(fixture.now + 1)
-    );
+    let first = cutoff_of(&fixture, fixture.account).await;
+    assert_eq!(first, Some(fixture.now + 1));
+    // A token made since may be dated at that cutoff; a second revocation in the same second ends it.
+    fixture
+        .revoke(fixture.realm_admin, fixture.group_a, target)
+        .await
+        .unwrap();
+    let sessions = UserCutoffOperation::new(fixture.account.realm_id, &fixture.account).sessions();
+    let sessions = drive(sessions, &fixture.context).await.unwrap();
+    assert_eq!(sessions, Some(fixture.now + 2));
+    // An S3 key made in the next second stays good.
+    assert_eq!(cutoff_of(&fixture, fixture.account).await, first);
     let tokens = fixture
         .list(fixture.admin_a, fixture.group_a)
         .await
