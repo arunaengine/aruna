@@ -77,8 +77,6 @@ pub(crate) async fn import_allowed(
     bucket: &str,
     named: Option<(&str, &str)>,
 ) -> Result<(), ServerError> {
-    let warehouse = Warehouse::open(state, auth, bucket).await?;
-    readable_bucket(state, bucket).await?;
     let path = match named {
         Some((namespace, table)) => {
             if !(valid_name(namespace) && valid_name(table)) {
@@ -88,7 +86,10 @@ pub(crate) async fn import_allowed(
         }
         None => TABLES_PREFIX.to_string(),
     };
-    Ok(warehouse.allow(&path, Permission::WRITE).await?)
+    let warehouse = Warehouse::open(state, auth, bucket).await?;
+    warehouse.allow(&path, Permission::WRITE).await?;
+    readable_bucket(state, bucket).await?;
+    Ok(())
 }
 
 /// Converts `upload` in a worker and appends it to `namespace.table`, creating the namespace and

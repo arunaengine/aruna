@@ -75,7 +75,8 @@ pub(crate) struct Warehouse<'a> {
 }
 
 impl<'a> Warehouse<'a> {
-    /// The table bucket `bucket`; an ordinary bucket names no warehouse.
+    /// The table bucket `bucket`; an ordinary bucket names no warehouse. Names are checked before
+    /// and rights right after, so every caller without them gets one answer for both.
     pub(super) async fn open(
         state: &'a ServerState,
         auth: &'a AuthContext,
@@ -335,7 +336,6 @@ pub(crate) async fn sql_input(
     bucket: &str,
     (name, snapshot_id, release): (&str, Option<i64>, Option<&str>),
 ) -> Result<(IcebergInput, String), ServerError> {
-    let warehouse = Warehouse::open(state, auth, bucket).await?;
     let Some((namespace, table)) = name.split_once('.') else {
         return Err(IcebergError::bad("an Iceberg table is named `<namespace>.<table>`").into());
     };
@@ -343,6 +343,7 @@ pub(crate) async fn sql_input(
     if !(valid_name(namespace) && valid_name(table)) {
         return Err(IcebergError::bad("the table name is not valid").into());
     }
+    let warehouse = Warehouse::open(state, auth, bucket).await?;
     warehouse.allow(&path, Permission::READ).await?;
     if release.is_some() && snapshot_id.is_some() {
         let message = "a release pins its own snapshot; name a release or a snapshot";
@@ -395,10 +396,10 @@ pub(crate) async fn job_target(
     auth: &AuthContext,
     (bucket, namespace, table): (&str, &str, &str),
 ) -> Result<JobTarget, ServerError> {
-    let warehouse = Warehouse::open(state, auth, bucket).await?;
     if !(valid_name(namespace) && valid_name(table)) {
         return Err(IcebergError::bad("the table name is not valid").into());
     }
+    let warehouse = Warehouse::open(state, auth, bucket).await?;
     warehouse
         .allow(&table_path(namespace, table), Permission::WRITE)
         .await?;

@@ -43,8 +43,8 @@ pub(super) async fn create(
     Path(prefix): Path<String>,
     Json(request): Json<CreateNamespace>,
 ) -> Answer<Json<serde_json::Value>> {
-    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     let namespace = namespace_name(&request.namespace)?;
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     warehouse
         .allow(&format!("{TABLES_PREFIX}{namespace}"), Permission::WRITE)
         .await?;
@@ -88,9 +88,10 @@ pub(super) async fn list(
     Path(prefix): Path<String>,
     Query(query): Query<ListQuery>,
 ) -> Answer<Json<serde_json::Value>> {
+    let parent = query.parent.as_ref().filter(|parent| !parent.is_empty());
+    let parent = (parent.map(|parent| namespace_name(std::slice::from_ref(parent)))).transpose()?;
     let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
-    if let Some(parent) = query.parent.as_ref().filter(|parent| !parent.is_empty()) {
-        let parent = namespace_name(std::slice::from_ref(parent))?;
+    if let Some(parent) = parent {
         warehouse.require_namespace(parent).await?;
         return Ok(Json(serde_json::json!({ "namespaces": [] })));
     }
@@ -110,8 +111,8 @@ pub(super) async fn load(
     RealmAuth(auth): RealmAuth,
     Path((prefix, namespace)): Path<(String, String)>,
 ) -> Answer<Json<serde_json::Value>> {
-    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     let namespace = namespace_name(std::slice::from_ref(&namespace))?;
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     warehouse
         .allow(&format!("{TABLES_PREFIX}{namespace}"), Permission::READ)
         .await?;
@@ -130,8 +131,8 @@ pub(super) async fn exists(
     RealmAuth(auth): RealmAuth,
     Path((prefix, namespace)): Path<(String, String)>,
 ) -> Answer<StatusCode> {
-    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     let namespace = namespace_name(std::slice::from_ref(&namespace))?;
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     warehouse
         .allow(&format!("{TABLES_PREFIX}{namespace}"), Permission::READ)
         .await?;
@@ -148,8 +149,8 @@ pub(super) async fn drop(
     RealmAuth(auth): RealmAuth,
     Path((prefix, namespace)): Path<(String, String)>,
 ) -> Answer<StatusCode> {
-    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     let namespace = namespace_name(std::slice::from_ref(&namespace))?;
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     warehouse
         .allow(&format!("{TABLES_PREFIX}{namespace}"), Permission::WRITE)
         .await?;
@@ -174,23 +175,47 @@ mod tests {
     use super::*;
     use crate::tests::distributed::{BUCKET, node_state, write};
     use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
+    use aruna_core::structs::identity::auth::AuthContext;
     use aruna_core::structs::storage::table_bucket::{TableBucket, TablePointer, pointer_key};
 
     // Only a caller who may read an ordinary bucket learns that it holds no tables.
     #[tokio::test]
     async fn hides_bucket_kind() {
         let node = node_state().await;
-        for (caller, status) in [
-            (node.owner, StatusCode::BAD_REQUEST),
-            (node.stranger, StatusCode::FORBIDDEN),
-        ] {
+        let listed = async |caller: &AuthContext, parent: Option<&str>| {
+            let query = ListQuery {
+                parent: parent.map(str::to_string),
+                ..Default::default()
+            };
+            let auth = RealmAuth(caller.clone());
             let listed = list(
                 State(node.state.clone()),
-                RealmAuth(caller),
+                auth,
                 Path(BUCKET.into()),
-                Query(ListQuery::default()),
+                Query(query),
             );
-            assert_eq!(listed.await.unwrap_err().status, status);
+            listed.await.map(|_| ()).map_err(|error| error.status)
+        };
+        let ordinary = listed(&node.owner, None).await;
+        assert_eq!(ordinary, Err(StatusCode::BAD_REQUEST));
+        let asked = [
+            (None, StatusCode::FORBIDDEN),
+            (Some("alpha"), StatusCode::FORBIDDEN),
+            (Some("No Name"), StatusCode::BAD_REQUEST),
+        ];
+        for (parent, status) in asked {
+            assert_eq!(listed(&node.stranger, parent).await, Err(status));
+        }
+        let registration = TableBucket {
+            incarnation: 0,
+            created_at_ms: 1,
+            created_by: node.owner.user_id,
+        };
+        let row = registration.to_bytes().unwrap();
+        write(&node.state, TABLE_BUCKET_KEYSPACE, BUCKET.into(), row).await;
+        assert_eq!(listed(&node.owner, None).await, Ok(()));
+        for (parent, status) in asked {
+            assert_eq!(listed(&node.stranger, parent).await, Err(status));
         }
     }
 
