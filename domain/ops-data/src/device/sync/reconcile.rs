@@ -223,24 +223,32 @@ impl ReconcileFolderOperation {
     }
 
     /// Whether the bytes of a file changed while its size and times stayed, as on a disk with
-    /// coarse times. Its version was published with the old bytes then, and the realm would answer
-    /// it with the receipt of those.
-    fn stale_version(&self, index: usize) -> bool {
+    /// coarse times.
+    fn hidden_change(&self, index: usize) -> bool {
         let base = self.bases.get(index).and_then(Option::as_ref);
-        let (Some(synced), Some(local)) = (
-            base.and_then(|base| base.synced.as_ref()),
-            self.input.local.get(&self.paths[index]),
-        ) else {
+        let synced = base.and_then(|base| base.synced.as_ref());
+        let local = self.input.local.get(&self.paths[index]);
+        synced.zip(local).is_some_and(|(synced, local)| {
+            synced.fingerprint == local.fingerprint
+                && local.blake3.is_some_and(|blake3| blake3 != synced.blake3)
+        })
+    }
+
+    /// Whether the version of a file was published with other bytes than it has now: the realm
+    /// would answer it with the receipt of those. A version that was made for these bytes stands in
+    /// the waiting upload or in the base.
+    fn stale_version(&self, index: usize) -> bool {
+        let Some(local) = self.input.local.get(&self.paths[index]) else {
             return false;
         };
+        let made = |blake3, version| blake3 == local.blake3 && version == local.version_id;
         let queued = self.queued.get(index).and_then(Option::as_ref);
-        let renewed = queued.is_some_and(|queued| {
-            queued.blake3 == local.blake3 && queued.local_version == local.version_id
-        });
+        let base = self.bases.get(index).and_then(Option::as_ref);
+        let noted = base.and_then(|base| base.local.as_ref());
         self.input.folder.mode != FolderMode::DownloadOnly
-            && synced.fingerprint == local.fingerprint
-            && local.blake3.is_some_and(|blake3| blake3 != synced.blake3)
-            && !renewed
+            && self.hidden_change(index)
+            && !queued.is_some_and(|queued| made(queued.blake3, queued.local_version))
+            && !noted.is_some_and(|noted| made(noted.blake3, noted.version_id))
     }
 
     /// Gives the next file with a stale version a new one, then goes on to the decisions.
@@ -293,7 +301,9 @@ impl ReconcileFolderOperation {
                 && base
                     .as_ref()
                     .is_some_and(|base| base.entry == EntryState::LocalDeleted);
+            // So is a file whose bytes changed behind the same size and times.
             if !reopened
+                && !self.hidden_change(index)
                 && base
                     .as_ref()
                     .is_some_and(|base| base.holds_pending(local.as_ref(), remote.as_ref()))
@@ -675,12 +685,22 @@ impl ReconcileFolderOperation {
     /// is on its way to the realm. The new head may be that edit, which must not undo what the
     /// owner did since.
     fn awaits_answer(&self, index: usize, action: &SyncAction) -> bool {
-        let replaces = matches!(action, SyncAction::Materialize { .. });
+        let SyncAction::Materialize { guard, .. } = action else {
+            return false;
+        };
         let queued = self.queued.get(index).and_then(Option::as_ref);
-        replaces
-            && queued.is_some_and(|queued| {
-                !queued.deleted && !matches!(queued.state, UploadState::Failed { .. })
-            })
+        let waiting = queued.filter(|queued| {
+            !queued.deleted && !matches!(queued.state, UploadState::Failed { .. })
+        });
+        // A deleted file comes back at once when the head is surely another one's.
+        let head = self.input.remote.get(&self.paths[index]);
+        waiting.is_some_and(|queued| {
+            *guard != WriteGuard::MustNotExist
+                || head.is_none_or(|head| {
+                    let hashes = head.blake3.zip(queued.blake3);
+                    head.size == queued.size && hashes.is_none_or(|(head, sent)| head == sent)
+                })
+        })
     }
 
     /// Paths the recorded stat no longer vouches for: it moved, it was never
@@ -1166,6 +1186,24 @@ pub(super) mod pure_tests {
         let mut queued = failed_upload(&local, "", true);
         queued.remote_version = Some(Ulid::from_bytes([4u8; 16]));
         assert_eq!(hashed(Some(queued)).state, ReconcileState::CommitRows);
+
+        // Also while the entry waits for its owner, which the changed bytes end.
+        let noted = Observed {
+            blake3: Some([5u8; 32]),
+            ..local.clone()
+        };
+        let mut pass = hashed(None);
+        pass.bases[0] = Some(SyncBase {
+            local: Some(EntrySide::from_local(&noted)),
+            pending_at: Some(PendingMark {
+                fingerprint: Some("5-1-1-1".to_string()),
+                remote_version: Some(Ulid::from_bytes([4u8; 16])),
+            }),
+            ..synced.clone()
+        });
+        assert!(pass.hidden_change(0) && !pass.stale_version(0));
+        pass.settle().unwrap();
+        assert_eq!(pass.plan.uploads, 1);
     }
 
     #[test]
@@ -1174,6 +1212,7 @@ pub(super) mod pure_tests {
         // once nothing is on its way anymore, the head decides again.
         let remote = head(Ulid::from_bytes([4u8; 16]), false);
         let mut queued = failed_upload(&observed("5-2-2-2"), "", true);
+        queued.blake3 = remote.blake3;
         let downloads = |queued| {
             let base = Some(base("5-2-2-2", None));
             let (pass, row) = operation(None, base, Some(remote.clone()));
@@ -1184,8 +1223,11 @@ pub(super) mod pure_tests {
             attempts: 0,
             bytes_done: 5,
         };
-        assert_eq!(downloads(Some(queued)), 0);
+        assert_eq!(downloads(Some(queued.clone())), 0);
         assert_eq!(downloads(None), 1);
+        // Another person's file of that name is no answer to the upload.
+        queued.blake3 = Some([5u8; 32]);
+        assert_eq!(downloads(Some(queued)), 1);
     }
 
     #[test]
