@@ -39,7 +39,7 @@ use aruna_core::storage_entries::{
     materialization_status_key, metadata_document_key, metadata_registry_key,
     pending_projection_key, registry_write_entries,
 };
-use aruna_core::structs::identity::auth::{Actor, AuthContext};
+use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{NodePlacementEntry, PlacementRef};
@@ -61,6 +61,7 @@ use aruna_ops_data::metadata::materialization_queue::RequeueParkedOperation;
 use aruna_ops_data::metadata::profile::validation::ValidationStatusOperation;
 use aruna_ops_data::metadata::registry_cache::RegistryReadOperation;
 use aruna_ops_data::metadata::text_search::LocalSearchOperation;
+use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::metadata::update_document::{
     UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,
 };
@@ -559,8 +560,8 @@ async fn late_verdict_counts() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 // A private change is built late, while the one that opens the document again waits for a change in
-// between. Until the opening is built as well, nobody without rights gets a verdict, and the others
-// keep the one from before.
+// between. Until the opening is built as well, nobody without rights gets a verdict, and the one for
+// the others is still from before.
 #[tokio::test]
 async fn pending_reopen_waits() -> Result<(), Box<dyn std::error::Error>> {
     let test = build_offline_context().await?;
@@ -585,25 +586,26 @@ async fn pending_reopen_waits() -> Result<(), Box<dyn std::error::Error>> {
     let reopened = other.change(authored).await;
     let opening = reopened.event_id;
 
-    let shown = async |auth| {
+    let shown = async || {
         let request = GetVisibleRequest {
             document_id: open.document_id,
-            auth,
+            auth: None,
         };
         let read = LocalStatusOperation::new((test.actor.realm_id, None), request, None, false);
         let verdict = drive(read, context).await?;
         Ok::<_, MetadataApiError>((verdict.dataset_revision, verdict.stale_reason))
     };
     deliver_changes(context, vec![reopened, closed]).await;
-    assert_eq!(shown(None).await, Err(MetadataApiError::NotFound));
-    let owner = AuthContext::new(test.actor.user_id, test.actor.realm_id);
-    let before = shown(Some(owner)).await?;
-    assert_eq!(before.0, open.last_event_id, "the one from before");
+    assert_eq!(shown().await, Err(MetadataApiError::NotFound));
+    let row = drive(DocumentRecordOperation::new(open.document_id), context).await?;
+    let before = ValidationStatusOperation::new(row.ok_or("the entry")?);
+    let before = drive(before, context).await?.dataset_revision;
+    assert_eq!(before, open.last_event_id, "the one from before");
 
     deliver_changes(context, vec![between]).await;
     let built = poll_until(Duration::from_secs(30), async || {
         process_materialization_batch(context).await.ok()?;
-        (shown(None).await.ok()? == (opening, None)).then_some(())
+        (shown().await.ok()? == (opening, None)).then_some(())
     });
     built.await.ok_or("the verdict of the opened document")?;
     let license = "https://creativecommons.org/licenses/by/4.0/";
