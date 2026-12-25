@@ -93,9 +93,9 @@ fn purge_output(
         kept += usize::from(stays);
         queued && !stays
     })?;
-    // A run that removed the topic before its rows were durable repeats to remove the rows.
-    let rows_left =
-        !(cleanup.cursors.is_empty() && cleanup.quarantine.is_empty() && cleanup.outbox.is_empty());
+    // A run that removed the topic before its rows were durable repeats to remove the rows. Queued
+    // changes alone do not prove that: they can wait for a topic that has not come yet.
+    let rows_left = !(cleanup.cursors.is_empty() && cleanup.quarantine.is_empty());
     if !held && !rows_left {
         return Err(ExplorerError::Refused(format!("topic {topic} not found")));
     }
@@ -473,12 +473,19 @@ mod tests {
         }
         drop(db);
         let queued = read(&store.path, SYNC_OUTBOX_KEYSPACE);
-        for apply in [false, true] {
-            let error = run(&store, &store.purged.to_string(), apply).unwrap_err();
-            assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
-        }
-        assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE), queued);
+        let refused = || {
+            for apply in [false, true] {
+                let error = run(&store, &store.purged.to_string(), apply).unwrap_err();
+                assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+            }
+            assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE), queued);
+        };
+        refused();
         assert!(read(&store.path, "sync/records").is_empty());
+        // A start that ended early leaves only the version of the rows.
+        drop(open_sync(&open_database(&store.path)));
+        assert!(!read(&store.path, "sync/records").is_empty());
+        refused();
     }
 
     // Without the sync rows nobody can tell whether the topic itself goes, so its rows stay.
