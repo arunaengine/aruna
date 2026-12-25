@@ -156,12 +156,8 @@ impl CoordinatorBackend {
         name: &AttemptName,
     ) -> Result<StartTask, ExecutorError> {
         let spec = job.spec;
-        let canonical = spec
-            .canonical()
-            .map_err(|error| ExecutorError::Unsupported(error.to_string()))?;
-        let task_key_seed = String::from_utf8(canonical)
-            .map_err(|_| ExecutorError::Unsupported("the task specification is no text".into()))?;
         let (clean, secret_placeholders) = extract_secrets(&self.secrets, spec)?;
+        let task_key_seed = task_key_seed(spec, &clean, &secret_placeholders)?;
         let spec_json = serde_json::to_value(&clean)
             .map_err(|error| ExecutorError::Unsupported(error.to_string()))?;
         let folders = Folders {
@@ -515,6 +511,31 @@ impl DynBackend for CoordinatorBackend {
             }
         })
     }
+}
+
+/// Builds the canonical task key seed, replacing per-run secret placeholders with stable markers.
+fn task_key_seed(
+    spec: &task_model::TaskSpec,
+    clean: &task_model::TaskSpec,
+    secrets: &[SecretPlaceholder],
+) -> Result<String, ExecutorError> {
+    let canonical = match secrets.is_empty() {
+        true => spec.canonical(),
+        false => {
+            let mut keyed = clean.clone();
+            for secret in secrets {
+                let env_name = secret.env_name.as_deref().unwrap_or(&secret.name);
+                let marker = format!("__ARUNA_SECRET_{}__", secret.name);
+                keyed
+                    .environment
+                    .insert(env_name.to_owned(), EnvironmentValue::Literal(marker));
+            }
+            keyed.canonical()
+        }
+    }
+    .map_err(|error| ExecutorError::Unsupported(error.to_string()))?;
+    String::from_utf8(canonical)
+        .map_err(|_| ExecutorError::Unsupported("the task specification is no text".into()))
 }
 
 /// Moves secret placeholders out of the task environment so the wrapper never overwrites
@@ -894,6 +915,39 @@ mod tests {
             EnvironmentValue::Literal(format!("Bearer {}", secret.placeholder)),
         );
         assert!(extract_secrets(&secrets, &partial).is_err());
+    }
+
+    #[test]
+    fn keys_secret_tasks() {
+        let mut plain = plain_spec();
+        plain.format = task_model::FORMAT;
+        let plain_bytes = plain.canonical().expect("canonical");
+        let (clean, extracted) = extract_secrets(&[], &plain).expect("extracts");
+        let seed = task_key_seed(&plain, &clean, &extracted).expect("seed");
+        assert_eq!(seed.as_bytes(), plain_bytes.as_slice());
+
+        let with_secret = |name: &str, placeholder: &str, env_name: &str| {
+            let secret = SecretPlaceholder {
+                name: name.into(),
+                placeholder: placeholder.into(),
+                env_name: None,
+            };
+            let mut spec = plain.clone();
+            spec.environment.insert(
+                env_name.into(),
+                EnvironmentValue::Literal(placeholder.into()),
+            );
+            let (clean, extracted) = extract_secrets(&[secret], &spec).expect("extracts");
+            task_key_seed(&spec, &clean, &extracted).expect("seed")
+        };
+        let first = with_secret("TOKEN", "__ARUNA_SECRET_aaa_TOKEN__", "TOKEN");
+        let second = with_secret("TOKEN", "__ARUNA_SECRET_bbb_TOKEN__", "TOKEN");
+        let other_name = with_secret("OTHER", "__ARUNA_SECRET_ccc_OTHER__", "TOKEN");
+        let other_env = with_secret("TOKEN", "__ARUNA_SECRET_ddd_TOKEN__", "ALT");
+        assert_eq!(first, second);
+        assert_ne!(first, other_name);
+        assert_ne!(first, other_env);
+        assert!(!first.contains("aaa"));
     }
 
     // A node takes no links, so an output that is one, or lies in an output folder as one, is a
