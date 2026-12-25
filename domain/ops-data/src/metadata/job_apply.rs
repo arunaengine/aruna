@@ -412,8 +412,8 @@ pub(super) struct MaterializationJobOperation {
     pub(super) apply_started_ms: u64,
     pub(super) craqle_elapsed: Duration,
     pub(super) capture: Option<CaptureMark>,
-    /// Whether an earlier change of the document still waits to be built.
-    pub(super) earlier: bool,
+    /// The changes of the document that still wait to be built.
+    pub(super) unbuilt: BTreeSet<Ulid>,
     /// Whether the event names everybody as readers of a document that is closed or whose entry is
     /// aside, so that it waits for all earlier changes.
     pub(super) waits: bool,
@@ -557,7 +557,7 @@ impl MaterializationJobOperation {
             apply_started_ms: 0,
             craqle_elapsed: Duration::ZERO,
             capture: None,
-            earlier: false,
+            unbuilt: BTreeSet::new(),
             waits: false,
             stage: JobStage::Event,
         }
@@ -646,6 +646,12 @@ impl MaterializationJobOperation {
         self.waits = public && !open;
         event.record.public &= open || event.is_create() || may_open(&event);
         self.event = Some(event);
+        // A create takes away what it does not hold, so the graph of an old edit comes after it.
+        let event = self.event()?;
+        if event.restates() && self.unbuilt.contains(&event.record.establishing_event_id) {
+            let reason = "the create of the document is not built yet".to_string();
+            return self.defer(&MetadataError::MissingDependencies(reason).into());
+        }
         if !deleted {
             return self.apply();
         }
@@ -834,7 +840,8 @@ impl MaterializationJobOperation {
             JobStage::Parked => {
                 let (rows, _) = result.page()?;
                 let own = dead_letter_key(event.record.document_id, event.event_id);
-                if self.earlier || rows.first().is_some_and(|(key, _)| *key < own) {
+                let earlier = self.unbuilt.first().is_some_and(|id| *id < event.event_id);
+                if earlier || rows.first().is_some_and(|(key, _)| *key < own) {
                     let reason = "an earlier change of the closed document is not built yet";
                     return Err(MetadataError::MissingDependencies(reason.to_string()).into());
                 }

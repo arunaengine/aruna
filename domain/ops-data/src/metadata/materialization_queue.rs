@@ -1612,12 +1612,11 @@ impl JobGroupOperation {
         self.stage = GroupStage::Job(job.event_id);
         let status = self.group.status.clone();
         let cache = std::mem::take(&mut self.cache);
-        let earlier = (self.group.pending.iter()).any(|pending| {
-            pending.event_id < job.event_id && !self.advanced.contains(&pending.event_id)
-        });
+        let unbuilt = (self.group.pending.iter()).map(|pending| pending.event_id);
+        let unbuilt = unbuilt.filter(|id| !self.advanced.contains(id)).collect();
         let mut run =
             MaterializationJobOperation::new((job_key, job), status, cache, self.node.clone());
-        run.earlier = earlier;
+        run.unbuilt = unbuilt;
         Ok(Next::Call(IoCall::child(run.with_mode(self.mode))))
     }
 

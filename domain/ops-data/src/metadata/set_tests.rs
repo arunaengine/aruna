@@ -1340,6 +1340,36 @@ async fn left_hold_goes() {
     assert!(!MemoryStorage::rows(&node.storage).contains_key(&(space, hold)));
 }
 
+// The clock of the node that made an old edit was behind that of the create. The edit holds the
+// whole graph of now, so it is joined after the create, which would take its content away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_edit_waits() {
+    let (migrated, _) = revised_node(&revisions(&[true, true])).await;
+    migrated.materialize(true).await;
+    let graph_iri = MetadataRegistryRecord::graph_iri_for(document(1));
+    let graph = MetadataEffect::GraphSnapshot { graph_iri };
+    let graph = send_metadata_effect(&migrated.context, graph).await;
+    let Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) = graph else {
+        panic!("the graph is there: {graph:?}");
+    };
+    let mut edit = create_event(document(1), Ulid::from_parts(1_000, 1), "readers");
+    edit.record.establishing_event_id = Ulid::from_parts(1_001, 1);
+    edit.payload = MetadataEventPayload::Checkpoint {
+        snapshot: Some(snapshot),
+    };
+    assert!(edit.restates());
+    let mut changes = revisions(&[true]);
+    changes.push(Change::Event(edit));
+    for as_set in [true, false] {
+        let node = Node::new();
+        node.receive(&changes).await;
+        assert!(node.follow_up(&changes).await);
+        node.materialize(as_set).await;
+        let graph = node.graph(document(1)).await.expect("the graph is there");
+        assert!(graph.contains("open 2"), "as a set: {as_set}");
+    }
+}
+
 // A change that a device made and a checkpoint come after the last event too, also with a clock
 // behind it, so that the next change can name them as its base.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
