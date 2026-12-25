@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use std::collections::BTreeMap;
 
 fn realm() -> RealmId {
     RealmId::from_bytes([1; 32])
@@ -77,4 +78,72 @@ fn unknown_graph_omitted() {
     let graph = ReferenceEntriesOperation::graph((realm(), None), "https://example.test/x");
     let mut graph = graph;
     assert_eq!(graph.first(), Ok(Next::Done(Vec::new())));
+}
+
+/// The answers of the checks of documents: those of `visible` may be read, the others are hidden.
+fn checked(documents: &[(u64, bool)]) -> IoResult {
+    let results = documents.iter().map(|(number, visible)| {
+        let entry = MetadataReferenceEntry {
+            document_id: Ulid::from_parts(*number, 1).to_string(),
+            group_id: String::new(),
+            document_path: String::new(),
+            graph_iri: String::new(),
+            predicate: None,
+            subject_iris: Vec::new(),
+            title: None,
+        };
+        let entries = Vec::from_iter(visible.then_some(entry));
+        let outcome = ChildOutcome::new(Ok::<_, MetadataApiError>(entries));
+        GroupResult::Done(Box::new(Event::Child(outcome)))
+    });
+    let results = results.collect();
+    IoResult::Group(GroupEvent::Finished { results })
+}
+
+fn backlinks(documents: &[(u64, bool)], more: bool) -> IoResult {
+    let ids = (documents.iter()).map(|(number, _)| Ulid::from_parts(*number, 1));
+    let documents = ids.map(|id| (id, Vec::new())).collect::<BTreeMap<_, _>>();
+    let next = documents.keys().next_back().copied().filter(|_| more);
+    child(Ok::<_, BacklinkError>((
+        BacklinkPage { documents, next },
+        REFERENCE_BUDGET,
+    )))
+}
+
+// A cursor names only a document of the page, so nobody learns the id of a hidden one. The read
+// goes on behind the hidden ones, and what the budget no longer covers is left for the next page.
+#[test]
+fn cursor_names_visible() {
+    let mut read = request("https://example.test/object");
+    read.limit = Some(1);
+    let mut references = ReferencesOperation::new(realm(), read);
+    references.first().unwrap();
+    let hidden = [(1, false)];
+    references.next(backlinks(&hidden, true)).unwrap();
+    let goes_on = references.next(checked(&hidden));
+    assert!(
+        matches!(goes_on, Ok(Next::Call(IoCall::Child(_)))),
+        "{goes_on:?}"
+    );
+    let mixed = [(2, false), (3, true), (4, false), (5, true)];
+    references.next(backlinks(&mixed, true)).unwrap();
+    let Ok(Next::Done(page)) = references.next(checked(&mixed)) else {
+        panic!("the page is full");
+    };
+    assert_eq!(page.references.len(), 1);
+    assert_eq!(page.next_after, Some(Ulid::from_parts(3, 1)));
+
+    let mut read = request("https://example.test/object");
+    read.limit = Some(2);
+    let mut references = ReferencesOperation::new(realm(), read);
+    references.first().unwrap();
+    let mixed = [(1, true), (2, false)];
+    references.next(backlinks(&mixed, true)).unwrap();
+    references.next(checked(&mixed)).unwrap();
+    let spent = Err::<(BacklinkPage, LinkBudget), _>(BacklinkError::BudgetExhausted);
+    let Ok(Next::Done(page)) = references.next(child(spent)) else {
+        panic!("the found references are answered");
+    };
+    assert_eq!(page.references.len(), 1);
+    assert_eq!(page.next_after, Some(Ulid::from_parts(1, 1)));
 }
