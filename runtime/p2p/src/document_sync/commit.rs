@@ -30,6 +30,7 @@ use tracing::warn;
 use super::DocumentSyncService;
 use super::cursor::applied_cursor_clock;
 use super::published::{TAIL_PAGE, note_row};
+use super::undelivered::DeliveryWatch;
 use crate::error::{NetError, Result};
 
 /// Tries of one commit. Each conflict means that another commit changed a row it had read.
@@ -116,6 +117,7 @@ impl DocumentSyncService {
             net: self.net.clone(),
             runtime: self.runtime.clone(),
             late: late.clone(),
+            delivery: self.delivery.clone(),
         };
         let owner = self.storage.attach(txn, Box::new(part))?;
         let settled = self.runtime.block_on(self.settle_run(owner, run));
@@ -263,6 +265,7 @@ struct SyncPart {
     runtime: tokio::runtime::Handle,
     /// Set once the caller gave up on the commit without knowing its outcome.
     late: Arc<AtomicBool>,
+    delivery: Arc<DeliveryWatch>,
 }
 
 impl CommitPart for SyncPart {
@@ -276,6 +279,7 @@ impl CommitPart for SyncPart {
             net,
             runtime,
             late,
+            delivery,
         } = *self;
         let published = change.publish();
         // The follow-up may commit, which the storage thread must not wait for.
@@ -285,6 +289,7 @@ impl CommitPart for SyncPart {
             if late.load(Ordering::SeqCst) {
                 let created = published.created.iter();
                 let topics = created.map(|op| op.signed.body.topic_id).collect();
+                delivery.note(&topics);
                 recheck_topics(&net, topics);
             }
         });
