@@ -31,6 +31,7 @@ use aruna_ops_data::metadata::api::read_types::{
     ApiQueryMode, MetadataReferenceEntry, MetadataReferencesExecution,
 };
 use aruna_ops_data::metadata::create_document::CreateDocumentError;
+use aruna_ops_data::metadata::delete_document::DeleteDocumentError;
 use aruna_ops_data::metadata::forward::authorized_create::CreateAuthorizedError;
 use aruna_ops_data::metadata::forward::authorized_create::{
     AuthorizedCreateOperation, DocumentCreate,
@@ -60,7 +61,7 @@ impl From<MetadataWriteError> for ServerError {
             MetadataWriteError::NotFound => ServerError::NotFound,
             MetadataWriteError::Create(error) => ServerError::from(error),
             MetadataWriteError::Update(error) => ServerError::from(error),
-            MetadataWriteError::Delete(error) => ServerError::InternalError(error.into()),
+            MetadataWriteError::Delete(error) => ServerError::from(error),
             MetadataWriteError::Undeliverable(error) | MetadataWriteError::Unreachable(error) => {
                 ServerError::ServiceUnavailableReason(format!(
                     "metadata write is undeliverable: {error}"
@@ -89,6 +90,9 @@ impl From<CreateDocumentError> for ServerError {
                 ServerError::ServiceUnavailableReason("structured_id_clock_unhealthy".to_string())
             }
             CreateDocumentError::RawLimit => ServerError::ServiceUnavailable,
+            CreateDocumentError::PlacementFenced => {
+                ServerError::ServiceUnavailableReason(error.to_string())
+            }
             other => ServerError::InternalError(other.into()),
         }
     }
@@ -103,7 +107,28 @@ impl From<UpdateDocumentError> for ServerError {
             UpdateDocumentError::RevisionConflict { .. } | UpdateDocumentError::GraphChanged => {
                 ServerError::PreconditionFailed(error.to_string())
             }
-            UpdateDocumentError::GraphPending { .. } => {
+            UpdateDocumentError::GraphPending { .. } | UpdateDocumentError::PlacementFenced => {
+                ServerError::ServiceUnavailableReason(error.to_string())
+            }
+            UpdateDocumentError::StorageError(StorageError::TransactionConflict) => {
+                ServerError::Conflict("concurrent metadata update conflict; retry".to_string())
+            }
+            UpdateDocumentError::StorageError(error) => ServerError::from(error),
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<DeleteDocumentError> for ServerError {
+    fn from(error: DeleteDocumentError) -> Self {
+        match error {
+            DeleteDocumentError::DocumentNotFound => ServerError::NotFound,
+            DeleteDocumentError::MetadataError(metadata_error) => ServerError::from(metadata_error),
+            DeleteDocumentError::StorageError(StorageError::TransactionConflict) => {
+                ServerError::Conflict("concurrent metadata delete conflict; retry".to_string())
+            }
+            DeleteDocumentError::StorageError(error) => ServerError::from(error),
+            DeleteDocumentError::PlacementFenced => {
                 ServerError::ServiceUnavailableReason(error.to_string())
             }
             other => ServerError::InternalError(other.into()),
