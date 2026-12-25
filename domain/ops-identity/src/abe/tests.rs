@@ -538,6 +538,22 @@ fn full_recipient_waits() {
     assert_eq!(KeyRequest::from_bytes(stored).unwrap().epochs, [1, 2, 3]);
 }
 
+// A raise reopens one scope after the other, so the older request of another scope stays.
+#[test]
+fn other_scope_waits() {
+    for quiet in [true, false] {
+        let (mut operation, mut other) = merge_fixture("**");
+        let scope = other.scope.clone();
+        (other.credential_id, other.scope) = (None, KeyScope::Subtree("bar/".into()));
+        other.epochs = vec![1];
+        operation.action = KeyAction::Request(scope.clone());
+        operation.quiet = quiet;
+        let row = (other.key().into(), other.to_bytes().unwrap().into());
+        operation.request_read(scope, vec![row]).unwrap();
+        assert_eq!(operation.deletes.is_empty(), quiet);
+    }
+}
+
 #[test]
 fn refused_merge_keeps() {
     // READ moved off foo/ before publication: the merge is refused and no grant is deleted.

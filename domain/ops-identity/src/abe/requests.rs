@@ -215,7 +215,7 @@ impl KeyOperation {
             _ => self.fail(AbeError::Context),
         }
     }
-    fn request_read(&mut self, scope: KeyScope, values: Vec<(Key, Value)>) -> KeyTurn {
+    pub(super) fn request_read(&mut self, scope: KeyScope, values: Vec<(Key, Value)>) -> KeyTurn {
         if let Err(error) = self.scope_allowed(&scope) {
             return self.fail(error);
         }
@@ -235,8 +235,12 @@ impl KeyOperation {
             if request.credential_id.as_deref() != self.credential() {
                 continue;
             }
-            // Other restrictions are judged only under their own rules, so they stay.
-            if request.restrictions != restrictions {
+            // Other restrictions are judged only under their own rules, so they stay. A raise finds
+            // each scope of a user by its open request, so those of other scopes wait for their turn.
+            let waits = self.quiet
+                && matches!(self.action, KeyAction::Request(_))
+                && request.scope != scope;
+            if request.restrictions != restrictions || waits {
                 open.push(request);
                 continue;
             }
