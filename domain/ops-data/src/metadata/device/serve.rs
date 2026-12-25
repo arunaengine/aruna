@@ -12,7 +12,7 @@ use aruna_core::events::{Event, PeerAuthRefusal};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE;
 use aruna_core::metadata::{
-    AuthToken, MetadataEffect, MetadataError, MetadataEvent, graph_version,
+    AuthToken, MetadataEffect, MetadataError, MetadataEvent, MetadataQuadOp, graph_version,
 };
 use aruna_core::node::state::{NodeInfoError, ReadInfoOperation};
 use aruna_core::operation::Operation;
@@ -841,6 +841,25 @@ impl DeviceBatchOperation {
                 "the batch was planned against another document".to_string(),
             ));
         }
+        // The device may have planned it with a version that did not check its terms.
+        let mut terms = batch.ops.iter().flat_map(|op| {
+            let (MetadataQuadOp::Add {
+                subject,
+                predicate,
+                object,
+                ..
+            }
+            | MetadataQuadOp::Remove {
+                subject,
+                predicate,
+                object,
+                ..
+            }) = op;
+            [subject, predicate, object]
+        });
+        terms
+            .try_for_each(|term| craqle::check_encoded(term))
+            .map_err(|error| SyncRefusal::Invalid(error.to_string()))?;
         self.dots = (batch.base_clock.0.iter())
             .map(|(actor, counter)| (actor.0, *counter))
             .chain([(batch.actor, batch.counter)])
@@ -979,6 +998,7 @@ mod tests {
     use aruna_core::calls::ChildOutcome;
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::StorageEvent;
+    use aruna_core::metadata::{MetadataBatch, MetadataBatchSource, MetadataDot};
     use aruna_runner::driver::{DriverContext, drive};
     use std::sync::Arc;
 
@@ -1205,6 +1225,56 @@ mod tests {
         let answer = batch.next(child(Ok::<_, ForwardAuthError>(auth)));
         let reason = "unexpected metadata control message".to_string();
         assert_eq!(answer, Err(SyncRefusal::Invalid(reason)));
+    }
+
+    // An edit that no holder could build is refused before it is stored, with its reason.
+    #[test]
+    fn unbuildable_edit_refused() {
+        let record = crate::tests::device::record();
+        for (id, valid) in [
+            ("./data/my%20file.txt", true),
+            ("./data/my file.txt", false),
+        ] {
+            let dot = MetadataDot {
+                actor: [7; 32],
+                counter: 1,
+            };
+            let batch = MetadataBatch {
+                graph_iri: record.graph_iri.clone(),
+                actor: dot.actor,
+                counter: dot.counter,
+                base_clock: craqle::VectorClock::default(),
+                ops: vec![MetadataQuadOp::Add {
+                    subject: format!("<{id}>"),
+                    predicate: "<http://schema.org/name>".to_string(),
+                    object: "\"n\"".to_string(),
+                    dot,
+                }],
+                timestamp_millis: 1,
+            };
+            let message = MetadataTransportMessage::ForwardApplyBatch {
+                auth_token: token(),
+                config_digest: [0; 32],
+                document_id: record.document_id,
+                batch: Box::new(batch),
+                authored: MetadataBatchSource::UpsertDataEntity {
+                    jsonld: "{}".to_string(),
+                },
+            };
+            let mut edit = DeviceBatchOperation::new(Some((node(2), realm())), node(1), message);
+            edit.step = BatchStep::Held;
+            let AuthToken::Internal(auth) = token() else {
+                panic!("the test token is internal");
+            };
+            edit.auth = Some(auth);
+            match edit.next(child(Ok::<_, HeldRecordError>(record.clone()))) {
+                Ok(Next::Call(IoCall::Child(_))) => assert!(valid, "{id}"),
+                Err(SyncRefusal::Invalid(reason)) => {
+                    assert!(!valid && reason.contains(id), "{id}: {reason}");
+                }
+                other => panic!("{id}: {other:?}"),
+            }
+        }
     }
 
     // An empty listing ends the scan with no groups.
