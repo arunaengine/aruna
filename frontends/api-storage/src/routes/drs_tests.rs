@@ -823,6 +823,12 @@ fn keeps_encoded_keys() {
 }
 
 #[test]
+fn full_downloads_retry() {
+    let full = super::drs_error(StatusCode::TOO_MANY_REQUESTS, "download capacity exhausted");
+    assert!(full.headers().contains_key("retry-after"));
+}
+
+#[test]
 fn hides_internal_error() {
     let error = super::DrsError::internal("secret path");
     assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);

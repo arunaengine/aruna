@@ -1601,3 +1601,9 @@ fn reports_placed_backend() {
     assert_eq!(placement.backend.as_deref(), Some("lab"));
     assert_eq!(placement.candidates[0].backend.as_deref(), Some("lab"));
 }
+
+#[test]
+fn full_limits_retry() {
+    let full = coded_response(StatusCode::TOO_MANY_REQUESTS, "full", "download_capacity");
+    assert!(full.headers().contains_key("retry-after"));
+}

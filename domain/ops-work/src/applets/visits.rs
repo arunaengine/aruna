@@ -70,15 +70,21 @@ impl Operation for CountVisitOperation {
             .map(|value| usage_count(value.as_deref()))
             .collect();
         let caps = [
-            (self.caps.hourly, "this hour"),
-            (self.caps.daily, "today"),
-            (self.caps.applet_daily, "today for the whole applet"),
+            (self.caps.hourly, Window::Hour, "this hour"),
+            (self.caps.daily, Window::Day, "today"),
+            (
+                self.caps.applet_daily,
+                Window::Day,
+                "today for the whole applet",
+            ),
         ];
-        for ((cap, span), count) in caps.into_iter().zip(&counts) {
+        for ((cap, window, span), count) in caps.into_iter().zip(&counts) {
             if cap.is_some_and(|cap| *count >= cap) {
-                return Err(AppletError::Limited(format!(
-                    "the limit for {span} is used up"
-                )));
+                let left_ms = window.span_ms() - self.now_ms % window.span_ms();
+                return Err(AppletError::Limited(
+                    format!("the limit for {span} is used up"),
+                    left_ms.div_ceil(1000),
+                ));
             }
         }
         let writes = (std::mem::take(&mut self.rows).into_iter())
@@ -92,7 +98,7 @@ impl Operation for CountVisitOperation {
     }
 
     fn expected_error(error: &AppletError) -> bool {
-        matches!(error, AppletError::Limited(_))
+        matches!(error, AppletError::Limited(..))
     }
 }
 
@@ -122,8 +128,9 @@ mod tests {
             turn(caps, [1, 2, 9]),
             Ok(Next::Call(IoCall::Write(_)))
         ));
-        for stored in [[2, 2, 0], [1, 3, 0], [0, 0, 10]] {
-            assert!(matches!(turn(caps, stored), Err(AppletError::Limited(_))));
+        for (stored, wait) in [([2, 2, 0], 3600), ([1, 3, 0], 86400), ([0, 0, 10], 86400)] {
+            let refused = turn(caps, stored);
+            assert!(matches!(refused, Err(AppletError::Limited(_, left)) if left == wait));
         }
         let open = Caps::default();
         assert!(matches!(

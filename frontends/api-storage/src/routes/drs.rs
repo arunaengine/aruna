@@ -353,13 +353,20 @@ fn encode_component(value: &str) -> String {
 }
 
 fn drs_error(status: StatusCode, message: impl Into<String>) -> Response {
-    drs_json_response(
+    let mut response = drs_json_response(
         status,
         DrsErrorPayload {
             status_code: status.as_u16(),
             msg: message.into(),
         },
-    )
+    );
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let wait = http::HeaderValue::from_static("1");
+        response
+            .headers_mut()
+            .insert(http::header::RETRY_AFTER, wait);
+    }
+    response
 }
 
 fn drs_json_response<T: Serialize>(status: StatusCode, value: T) -> Response {

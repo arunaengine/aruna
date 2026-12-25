@@ -442,6 +442,7 @@ impl IntoResponse for ServerError {
             ServerError::ServiceUnavailable
                 | ServerError::ServiceUnavailableReason(_)
                 | ServerError::NoManagementNode
+                | ServerError::Refused(StatusCode::TOO_MANY_REQUESTS, ..)
         ) || matches!(&self, ServerError::MetadataProfileValidation(findings) if profile_validation_unavailable(findings))
         {
             response.headers_mut().insert(
@@ -751,6 +752,17 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             response.headers().get(axum::http::header::RETRY_AFTER),
+            Some(&axum::http::HeaderValue::from_static("1"))
+        );
+    }
+
+    #[test]
+    fn refused_limit_retries() {
+        // The document promises the header on each 429, also where no wait is known.
+        let busy = StatusCode::TOO_MANY_REQUESTS;
+        let response = ServerError::Refused(busy, "download_capacity", "full".to_string());
+        assert_eq!(
+            (response.into_response().headers()).get(axum::http::header::RETRY_AFTER),
             Some(&axum::http::HeaderValue::from_static("1"))
         );
     }

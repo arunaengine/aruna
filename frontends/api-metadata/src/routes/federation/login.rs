@@ -20,6 +20,7 @@ use aruna_runner::driver::drive;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
+use governor::clock::Clock;
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -87,13 +88,14 @@ fn admit_login(limiter: &DefaultKeyedRateLimiter<IpAddr>, ip: IpAddr) -> ServerR
     if limiter.len() > LIMITER_ADDRESSES {
         limiter.retain_recent();
     }
-    limiter.check_key(&ip).map_err(|_| {
-        ServerError::Refused(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many federated login attempts".to_string(),
-        )
-    })
+    let now = limiter.clock().now();
+    limiter
+        .check_key(&ip)
+        .map_err(|denied| ServerError::Limited {
+            code: "rate_limited",
+            message: "too many federated login attempts".to_string(),
+            retry_after: denied.wait_time_from(now).as_secs(),
+        })
 }
 
 #[utoipa::path(
@@ -614,7 +616,8 @@ mod tests {
         for _ in 0..LOGINS_PER_MINUTE {
             admit_login(&limiter, ip).unwrap();
         }
-        assert!(admit_login(&limiter, ip).is_err());
+        let refused = admit_login(&limiter, ip).unwrap_err().into_response();
+        assert!(refused.headers().contains_key("retry-after"));
         admit_login(&limiter, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))).unwrap();
     }
 
