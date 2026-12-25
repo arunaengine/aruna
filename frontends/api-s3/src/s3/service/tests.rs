@@ -32,7 +32,7 @@ use aruna_core::structs::execution::source_connector::SourceConnectorKind;
 use aruna_core::structs::execution::staging::{
     PortableSourceDescriptor, StagingStrategy, VersionSourceBinding,
 };
-use aruna_core::structs::identity::auth::{Actor, PathRestriction};
+use aruna_core::structs::identity::auth::{Actor, PathRestriction, SessionKind, SessionRef};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmNodeKind,
@@ -1273,6 +1273,7 @@ fn test_user_access(group_id: Ulid, realm_id: RealmId) -> UserAccess {
         path_restrictions: None,
         issued_by: [0u8; 32],
         revoked_at: None,
+        session: None,
     }
 }
 
@@ -2903,7 +2904,8 @@ async fn delete_uses_context() {
         kind: aruna_core::request_policy::PolicyKind::Deny,
         when: None,
         expression: "('mode' in params && params['mode'] == 'purge') \
-                || ('x-amz-meta-env' in headers && headers['x-amz-meta-env'] == 'prod')"
+                || ('x-amz-meta-env' in headers && headers['x-amz-meta-env'] == 'prod') \
+                || request.session.kind == 'assistant'"
             .to_string(),
         enabled: true,
     }];
@@ -2945,6 +2947,7 @@ async fn delete_uses_context() {
         params: std::collections::BTreeMap::from([("mode".to_string(), "purge".to_string())]),
         headers: std::collections::BTreeMap::new(),
         body: None,
+        session_narrows: false,
     };
     let header_extras = PolicyRequestExtras {
         operation: "s3.DeleteObjects".to_string(),
@@ -2954,9 +2957,22 @@ async fn delete_uses_context() {
             "prod".to_string(),
         )]),
         body: None,
+        session_narrows: false,
     };
 
-    for extras in [param_extras, header_extras] {
+    // The session of the key counts as well, since only this check sees the keys.
+    let session = SessionRef {
+        sid: "assistant-session".to_string(),
+        kind: SessionKind::Assistant,
+        name: None,
+        via: None,
+    };
+    let session_extras = PolicyRequestExtras::operation("s3.DeleteObjects");
+    for (extras, session) in [
+        (param_extras, None),
+        (header_extras, None),
+        (session_extras, Some(session)),
+    ] {
         let delete = s3s::dto::Delete {
             objects: vec![
                 s3s::dto::ObjectIdentifier {
@@ -2976,7 +2992,10 @@ async fn delete_uses_context() {
             .build()
             .unwrap();
         let mut extensions = Extensions::new();
-        extensions.insert(user_access.clone());
+        extensions.insert(UserAccess {
+            session,
+            ..user_access.clone()
+        });
         extensions.insert(DeleteObjectsBody::default());
         extensions.insert(extras);
         let mut headers = HeaderMap::new();

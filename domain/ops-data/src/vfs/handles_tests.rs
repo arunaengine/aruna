@@ -59,6 +59,7 @@ pub(super) fn grant() -> VfsGrant {
         path_restrictions: None,
         issued_by: [2; 32],
         revoked_at: None,
+        session: None,
     };
     VfsGrant {
         access,

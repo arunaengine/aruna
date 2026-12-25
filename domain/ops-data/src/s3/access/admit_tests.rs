@@ -7,6 +7,7 @@ use super::*;
 use aruna_core::calls::ChildOutcome;
 use aruna_core::credential_encryption::CredentialEncryptionKey;
 use aruna_core::errors::StorageError;
+use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::share::SHARE_CREDENTIAL_PREFIX;
@@ -36,6 +37,15 @@ fn at(secs: u64) -> SystemTime {
 }
 
 /// A sealed credential of `owner()` in group 9, minted at `ISSUED` and valid for an hour.
+fn assistant() -> SessionRef {
+    SessionRef {
+        sid: "assistant-session".to_string(),
+        kind: SessionKind::Assistant,
+        name: None,
+        via: None,
+    }
+}
+
 fn local_access() -> UserAccess {
     let mut access = UserAccess {
         access_key: Ulid::from_parts(ISSUED * 1000, 7).to_string(),
@@ -46,6 +56,7 @@ fn local_access() -> UserAccess {
         path_restrictions: None,
         issued_by: *node(1).as_bytes(),
         revoked_at: None,
+        session: None,
     };
     let key = CredentialEncryptionKey::derive(&[7; 32]);
     access.encrypt_secret(&key, "secret", [3; 24]).unwrap();
@@ -262,7 +273,8 @@ fn request<'a>(
 
 #[test]
 fn builds_own_paths() {
-    let access = local_access();
+    let mut access = local_access();
+    access.session = Some(assistant());
     let own = bucket_info(group(9));
     let group_path = group_permission_path(realm(), group(9), node(1));
 
@@ -279,6 +291,7 @@ fn builds_own_paths() {
     let built = build_authorization_path(object).unwrap();
     assert_eq!(built.path, format!("{group_path}/study/a/b.txt"));
     assert_eq!(built.access, access);
+    assert_eq!(built.context.session, access.session);
 
     let bucket = build_authorization_path(request(&access, Some(&own), None, "HeadBucket"));
     assert_eq!(bucket.unwrap().path, format!("{group_path}/study"));
@@ -296,6 +309,7 @@ fn builds_own_paths() {
 fn other_group_public() {
     let mut access = local_access();
     access.path_restrictions = Some(Vec::new());
+    access.session = Some(assistant());
     let other = bucket_info(group(5));
     let read = request(&access, Some(&other), Some("a.txt"), "GetObject");
     let built = build_authorization_path(read).unwrap();
@@ -306,6 +320,7 @@ fn other_group_public() {
     assert_eq!(built.access.user_identity, UserId::nil(realm()));
     assert_eq!(built.access.group_id, group(5));
     assert_eq!(built.access.path_restrictions, None);
+    assert_eq!(built.access.session, None);
 
     for (key, operation) in [
         (Some("a.txt"), "PutObject"),

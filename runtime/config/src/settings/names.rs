@@ -280,4 +280,12 @@ mod tests {
         let names: Vec<&str> = names.into_iter().collect();
         assert_eq!(unknown(&names), Vec::new());
     }
+
+    #[test]
+    fn template_covers_node() {
+        let template = include_str!("../../../../.env.example");
+        let names = NODE_NAMES.iter().copied();
+        let missing: Vec<&str> = names.filter(|name| !template.contains(name)).collect();
+        assert_eq!(missing, Vec::<&str>::new());
+    }
 }
