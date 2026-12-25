@@ -29,7 +29,7 @@ pub(crate) struct MetadataSummaryCache {
 
 struct SummaryCacheState {
     entries: LruCache<String, SummaryEntry>,
-    /// The newest read of each graph since a write changed it, and how many reads there were.
+    /// The number that all reads of a graph share until a write changes it, and the last one given.
     reads: LruCache<String, u64>,
     begun: u64,
     bytes: usize,
@@ -70,16 +70,19 @@ impl MetadataSummaryCache {
         (entry.cursor == cursor).then(|| entry.summary.clone())
     }
 
-    /// Notes that a summary is about to be read, and answers the number of that read.
+    /// Notes that a summary is about to be read, and answers the number to keep it with.
     pub(crate) fn begin(&self, graph_iri: &str) -> u64 {
         let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
+        if let Some(read) = state.reads.get(graph_iri) {
+            return *read;
+        }
         state.begun += 1;
         let read = state.begun;
         state.reads.put(graph_iri.to_string(), read);
         read
     }
 
-    /// Caches what `read` answered, unless a write changed the graph since or a later read began.
+    /// Caches what `read` answered, unless a write changed the graph since that read began.
     pub(crate) fn keep(
         &self,
         graph_iri: &str,
@@ -91,7 +94,6 @@ impl MetadataSummaryCache {
         if state.reads.peek(graph_iri) != Some(&read) {
             return;
         }
-        state.reads.pop(graph_iri);
         let size = entry_size(graph_iri, summary);
         if size > self.max_bytes {
             return;
@@ -259,7 +261,8 @@ mod pure_tests {
 
     #[test]
     fn late_reads_dropped() {
-        // A reader that began before a write, or before another reader, keeps nothing.
+        // A reader that began before a write keeps nothing. Without a write the first one that
+        // finishes fills the cache, also while others still read.
         let cache = cache(4, 1024);
         let cursor = Ulid::from_parts(9, 9);
         let now = Instant::now();
@@ -268,10 +271,11 @@ mod pure_tests {
         cache.keep("a", old, (cursor, "old"), now);
         assert!(cache.get("a", cursor, now).is_none());
 
-        let (old, new) = (cache.begin("a"), cache.begin("a"));
+        let first = cache.begin("a");
         cache.keep("a", old, (cursor, "old"), now);
         assert!(cache.get("a", cursor, now).is_none());
-        cache.keep("a", new, (cursor, "new"), now);
+        cache.begin("a");
+        cache.keep("a", first, (cursor, "new"), now);
         assert_eq!(cache.get("a", cursor, now).as_deref(), Some("new"));
     }
 
