@@ -714,4 +714,30 @@ mod tests {
             }
         }
     }
+
+    // A deletion whose caller has gone still makes the cached results invalid.
+    #[tokio::test]
+    async fn abandoned_delete_counted() {
+        let dir = tempfile::tempdir().expect("graph dir");
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
+            .expect("graph opens");
+        let before = graph.inner.queries.stamp(0);
+        {
+            // The deletion waits for the store until its caller has gone.
+            let _held = graph.inner.node.write().unwrap();
+            let write = graph.delete_graph("https://w3id.org/aruna/abandoned".to_string());
+            assert!(futures_util::FutureExt::now_or_never(write).is_none());
+            assert_eq!(graph.inner.queries.stamp(0), before);
+        }
+        let counted = async {
+            while graph.inner.queries.stamp(0) == before {
+                tokio::task::yield_now().await;
+            }
+        };
+        let counted = tokio::time::timeout(Duration::from_secs(60), counted).await;
+        assert!(
+            counted.is_ok(),
+            "abandoned delete_graph left cached results valid"
+        );
+    }
 }

@@ -327,4 +327,23 @@ mod tests {
         };
         assert_serial(&[mark(1)], upkeep, renew).await;
     }
+
+    // A replay that is renewed during the upkeep stays as well.
+    #[tokio::test]
+    async fn renewed_replay_stays() {
+        let replay = |at: u64| {
+            let value = [0, 0, at].map(u64::to_be_bytes).concat();
+            let key = Key::from(vec![REPLAY_ROW, 1]);
+            (AUTOMATIONS_KEYSPACE, key, Value::from(value))
+        };
+        let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let upkeep = async |context: DriverContext| {
+            let upkeep = AutoUpkeepOperation::new((node, RealmId([1; 32])), RETENTION_MS + 9);
+            drive(upkeep, &context).await.unwrap();
+        };
+        let renew = async |context: DriverContext| {
+            write_entries(&context.storage_handle, vec![replay(u64::MAX)]).await;
+        };
+        assert_serial(&[replay(1)], upkeep, renew).await;
+    }
 }

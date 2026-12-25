@@ -331,6 +331,37 @@ mod tests {
         kept.selected = true;
         assert_eq!(drive(read_replica(id), &context).await, Ok(Some(kept)));
     }
+
+    // A selection and an edit at the same time end like one after the other.
+    #[tokio::test]
+    async fn reserve_keeps_edit() {
+        let mut kept = replica();
+        kept.selected = false;
+        kept.pending_edits = 1;
+        let mut provisional = kept.clone();
+        (provisional.selected, provisional.pending_edits) = (true, 0);
+        let op = reserve_replica(&provisional);
+        assert_eq!(op.transaction(), TransactionMode::Write);
+        assert_eq!(
+            op.hold_scope(),
+            Some(HoldScope::DocumentWrite(kept.document_id))
+        );
+
+        let row = replica_entry(&kept).unwrap();
+        let select = async |context: aruna_runner::driver::DriverContext| {
+            let reserve = || reserve_replica(&provisional);
+            aruna_runner::driver::drive_retry(reserve, &context, b"reserve")
+                .await
+                .unwrap();
+        };
+        let edit = async |context: aruna_runner::driver::DriverContext| {
+            let mut edited = kept.clone();
+            edited.pending_edits = 2;
+            let row = replica_entry(&edited).unwrap();
+            aruna_runner::testing::write_entries(&context.storage_handle, vec![row]).await;
+        };
+        aruna_runner::testing::assert_serial(&[row], select, edit).await;
+    }
 }
 
 #[cfg(test)]
