@@ -1161,7 +1161,7 @@ fn holders_keep_changes() {
     assert_ne!(one, other, "the logs keep one of the changes");
 }
 
-/// The event of a change of `record` that the holder of `seed` starts and stores at these times.
+/// The event of a save of `record` that the holder of `seed` starts and stores at these times.
 fn holder_change(
     record: &MetadataRegistryRecord,
     seed: u8,
@@ -1169,7 +1169,8 @@ fn holder_change(
 ) -> MetadataEventRecord {
     let node_id = iroh::SecretKey::from_bytes(&[seed; 32]).public();
     let writer = Actor { node_id, ..actor() };
-    let mut operation = UpdateDocumentOperation::new(config(writer, record, upsert()));
+    let mut operation =
+        UpdateDocumentOperation::new(config(writer, record, replace(record, "Opened")));
     operation.stamp(fixed_ms() + started_ms);
     operation.seed(run_entropy(seed.into(), 1));
     operation.first().unwrap();
@@ -1184,7 +1185,7 @@ fn holder_change(
     let mut commit = operation.commit_operation().unwrap();
     commit.stamp(fixed_ms() + stored_ms);
     let rows = written(commit_rows(&mut commit, record, None));
-    update_event(&rows, is_data_upsert)
+    update_event(&rows, is_replace)
 }
 
 // Two holders open a closed document at once, and the change that started first is stored last.
