@@ -161,6 +161,8 @@ pub enum SuccessorError {
     /// group past its hard ceiling is refused before the counters commit.
     #[error("group storage quota exceeded: {usage} bytes would exceed limit of {limit} bytes")]
     QuotaExceeded { limit: u64, usage: u64 },
+    #[error("usage counters are being rebuilt; retry later")]
+    UsageRebuilding,
     #[error("mutation {0} is recorded with different parameters")]
     MutationConflict(Ulid),
     #[error("the object head is no longer the expected version")]
@@ -880,6 +882,7 @@ impl SuccessorMint {
         };
         match gate.step_calls(result)? {
             Some(call) => Ok(Some(call)),
+            None if gate.is_rebuilding() => Err(SuccessorError::UsageRebuilding),
             None if gate.is_exceeded() => Err(SuccessorError::QuotaExceeded {
                 limit: gate.ceiling(),
                 usage: gate.projected_usage(),

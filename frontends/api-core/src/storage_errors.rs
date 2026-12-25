@@ -120,6 +120,9 @@ impl From<SuccessorError> for ServerError {
                 "quota_exceeded",
                 error.to_string(),
             ),
+            SuccessorError::UsageRebuilding => {
+                ServerError::ServiceUnavailableReason(error.to_string())
+            }
             SuccessorError::Distribution(error)
             | SuccessorError::Purge(PurgeFenceError::Distribution(error)) => {
                 ServerError::from(error)
@@ -553,6 +556,7 @@ mod tests {
             SuccessorError::Purge(PurgeFenceError::Suspended),
             SuccessorError::Purge(PurgeFenceError::Distribution(moved)),
             SuccessorError::Distribution(GuardError::Unreadable("busy".to_string())),
+            SuccessorError::UsageRebuilding,
         ] {
             let answer = ServerError::from(error);
             assert_eq!(answer.status_code(), 503, "{answer:?}");
