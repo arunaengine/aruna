@@ -28,10 +28,10 @@ use aruna_core::keyspaces::{
     MATERIALIZATION_JOB_KEYSPACE,
 };
 use aruna_core::metadata::{
-    ApplyRoCrateRequest, MaterializationState, MaterializationStatusRecord, MetadataCrateRequest,
-    MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
-    MetadataMaterializationRecord, MetadataRawRevision, MetadataRequestDurability,
-    ProfileValidationStatus, deterministic_materialization_actor,
+    ApplyRoCrateRequest, MaterializationState, MaterializationStatusRecord, MetadataBatch,
+    MetadataBatchSource, MetadataCrateRequest, MetadataEffect, MetadataError, MetadataEvent,
+    MetadataEventPayload, MetadataEventRecord, MetadataMaterializationRecord, MetadataRawRevision,
+    MetadataRequestDurability, ProfileValidationStatus, deterministic_materialization_actor,
 };
 use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
@@ -150,6 +150,8 @@ pub(super) struct MaterializationJobOperation {
     pub(super) capture: Option<CaptureMark>,
     /// Whether an earlier change of the document still waits to be built.
     pub(super) earlier: bool,
+    /// Whether the change may open the closed document.
+    pub(super) opening: bool,
     pub(super) stage: JobStage,
 }
 
@@ -159,7 +161,8 @@ pub(super) enum JobStage {
     Deleted,
     Removed,
     Policy,
-    Change,
+    /// Merging the change, or only its place in the order with the reason its content is left out.
+    Change(Option<String>),
     /// Reading whether this merge opens the document.
     Held,
     /// Looking for an earlier change that is set aside until its next try.
@@ -294,6 +297,7 @@ impl MaterializationJobOperation {
             craqle_elapsed: Duration::ZERO,
             capture: None,
             earlier: false,
+            opening: false,
             stage: JobStage::Event,
         }
     }
@@ -413,13 +417,22 @@ impl MaterializationJobOperation {
         match stage {
             JobStage::Policy => match graph_event(result)? {
                 MetadataEvent::GraphPolicySet { .. } => {
-                    self.stage = JobStage::Change;
+                    self.stage = JobStage::Change(None);
                     Ok(graph_call(graph_materialization_effect(event, None, false)))
                 }
                 other => Err(unexpected(other)),
             },
-            JobStage::Change => match graph_event(result)? {
-                MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. } => {
+            JobStage::Change(left_out) => match graph_event(result) {
+                Ok(MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. }) => {
+                    if let Some(reason) = left_out {
+                        warn!(
+                            event = "materialization.change.left_out",
+                            document_id = %event.record.document_id,
+                            event_id = %event.event_id,
+                            %reason,
+                            "Left out the content of a metadata change that no node can build"
+                        );
+                    }
                     if event.record.public {
                         self.stage = JobStage::Held;
                         let key = metadata_document_key(event.record.document_id);
@@ -427,15 +440,27 @@ impl MaterializationJobOperation {
                     }
                     self.export(graph_iri)
                 }
-                other => Err(unexpected(other)),
+                // Every node rejects this content for good, but later changes build on its place.
+                Err(MetadataMaterializationError::Metadata(MetadataError::InvalidInput(
+                    reason,
+                ))) if left_out.is_none() => {
+                    let Some(batch) = without_content(event) else {
+                        return Err(MetadataError::Backend(reason).into());
+                    };
+                    self.stage = JobStage::Change(Some(reason));
+                    Ok(graph_call(MetadataEffect::MergeBatch { graph_iri, batch }))
+                }
+                Ok(other) => Err(unexpected(other)),
+                Err(error) => Err(error),
             },
             JobStage::Held => {
                 let row = result.value()?.map(|row| postcard::from_bytes(&row));
                 let row: Option<MetadataRegistryRecord> =
                     row.transpose().map_err(ConversionError::from)?;
-                if row.is_none_or(|row| row.public || row.last_event_id != event.event_id) {
+                if row.is_none_or(|row| row.public) {
                     return self.export(graph_iri);
                 }
+                self.opening = may_open(event);
                 self.stage = JobStage::Parked;
                 Ok(Next::Call(IoCall::Page {
                     space: DEAD_LETTER_KEYSPACE,
@@ -474,7 +499,8 @@ impl MaterializationJobOperation {
                 let findings = violation_count(&status);
                 let event = event.clone();
                 let prepare =
-                    PrepareMergedOperation::new(event, (render, findings), self.cache.clone());
+                    PrepareMergedOperation::new(event, (render, findings), self.cache.clone())
+                        .opening(self.opening);
                 self.stage = JobStage::Merged(Box::new(status));
                 Ok(Next::Call(IoCall::child(prepare)))
             }
@@ -610,6 +636,8 @@ impl MaterializationJobOperation {
         // Retried and parked jobs and creates of other nodes say nothing about the pace.
         let own_create = event.is_create() && self.node.node() == Some(event.node_id);
         let first_try = self.job.attempts == 0 && self.job.parks == 0;
+        // A checkpoint opens nothing, but it repeats a save that other nodes may still have as open.
+        let checkpoint = matches!(event.payload, MetadataEventPayload::Checkpoint { .. });
         let completed = CompletedMaterializationJob {
             job_key,
             document_job_key: Some(self.document_job_key()),
@@ -620,12 +648,33 @@ impl MaterializationJobOperation {
             validation_write: materialized.validation_write,
             merge: merges(event),
             create_ms: (own_create && first_try).then_some(event.occurred_at_ms),
-            public: event.record.public,
+            public: may_open(event) || (event.record.public && checkpoint),
             capture: self.capture.take(),
         };
         let elapsed = self.craqle_elapsed;
         self.finish(ProcessedMaterializationJob::completed(completed, elapsed))
     }
+}
+
+/// The place of a change in the order without its content. A change that may open the document has
+/// none, since what it takes back must not show.
+fn without_content(event: &MetadataEventRecord) -> Option<MetadataBatch> {
+    match &event.payload {
+        MetadataEventPayload::ApplyBatch { batch, .. } if !may_open(event) => Some(MetadataBatch {
+            ops: Vec::new(),
+            ..batch.clone()
+        }),
+        _ => None,
+    }
+}
+
+/// Whether the change is a public save of the whole document, as only such a save can open it. If
+/// the graph store rejects its content, it is never built.
+pub(super) fn may_open(event: &MetadataEventRecord) -> bool {
+    let MetadataEventPayload::ApplyBatch { authored, .. } = &event.payload else {
+        return false;
+    };
+    event.record.public && matches!(authored, MetadataBatchSource::ReplaceRoCrate { .. })
 }
 
 pub(super) fn graph_materialization_effect(
@@ -677,10 +726,11 @@ pub(super) fn graph_materialization_effect(
             graph_iri: event.record.graph_iri.clone(),
             batch: batch.clone(),
         },
-        // A checkpoint without graph state joins an empty snapshot, which changes nothing.
+        // A checkpoint without graph state joins an empty snapshot, which changes nothing. So does
+        // one of a closed document, since it may arrive before the change that closed it.
         MetadataEventPayload::Checkpoint { snapshot } => MetadataEffect::InstallSnapshot {
             graph_iri: event.record.graph_iri.clone(),
-            snapshot: snapshot.clone().unwrap_or_else(|| {
+            snapshot: (snapshot.clone().filter(|_| event.record.public)).unwrap_or_else(|| {
                 Box::new(craqle::GraphReplicaSnapshot {
                     graph: craqle::GraphId::new(&event.record.graph_iri),
                     clock: craqle::VectorClock::default(),

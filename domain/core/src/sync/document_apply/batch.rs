@@ -425,6 +425,7 @@ impl ApplyBatchOperation {
                     topic_id: self.topic_id,
                     actor_id: actor,
                     realm_id: self.realm_id,
+                    node: self.followups.map(|followups| followups.node_id),
                     identity,
                     event,
                 };
