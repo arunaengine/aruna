@@ -183,8 +183,8 @@ pub struct ApplyBatchOperation {
     asked: Option<NodeId>,
     /// Whether the edit itself failed at a holder, not only the way to it.
     refused: bool,
-    /// Whether every holder asked so far has no such document; `None` before the first.
-    absent: Option<bool>,
+    /// Whether no holder asked so far has such a document.
+    absent: bool,
     detail: String,
 }
 
@@ -209,7 +209,7 @@ impl ApplyBatchOperation {
             holders: VecDeque::new(),
             asked: None,
             refused: false,
-            absent: None,
+            absent: true,
             detail: "the document's bucket has no reachable holder".to_string(),
         }
     }
@@ -235,12 +235,11 @@ impl ApplyBatchOperation {
 
     fn ask(&mut self) -> Result<Next<MetadataRegistryRecord>, MetadataWriteError> {
         let Some(holder) = self.holders.pop_front() else {
-            let detail = std::mem::take(&mut self.detail);
             // Only when every holder answered that way, the document is gone.
-            if self.absent == Some(true) {
-                return Err(MetadataWriteError::NotFound);
-            }
-            return Err(self.undelivered(detail));
+            return Err(match self.absent && self.asked.is_some() {
+                true => MetadataWriteError::NotFound,
+                false => self.undelivered(self.detail.clone()),
+            });
         };
         self.asked = Some(holder);
         Ok(Next::Call(peer_call(
@@ -259,19 +258,14 @@ impl ApplyBatchOperation {
             Ok(MetadataTransportMessage::ForwardedApplyBatch { result: Ok(record) }) => {
                 Ok(Next::Done(*record))
             }
+            // The creation of the document may still be on its way to a holder without it. That is
+            // a failed try as well, or the edit of a deleted document never ends.
             Ok(MetadataTransportMessage::ForwardedApplyBatch {
-                result: Err(SyncRefusal::Unavailable),
+                result: Err(refusal @ (SyncRefusal::NotFound | SyncRefusal::Unavailable)),
             }) => {
                 self.refused = true;
-                self.absent = Some(false);
+                self.absent &= refusal == SyncRefusal::NotFound;
                 self.detail = format!("{holder}: holder could not apply the device edit");
-                self.ask()
-            }
-            // The creation of the document may still be on its way to this holder.
-            Ok(MetadataTransportMessage::ForwardedApplyBatch {
-                result: Err(SyncRefusal::NotFound),
-            }) => {
-                self.absent = Some(self.absent.unwrap_or(true));
                 self.ask()
             }
             Ok(MetadataTransportMessage::ForwardedApplyBatch {
@@ -281,7 +275,7 @@ impl ApplyBatchOperation {
             Err(failure @ PeerRequestError::NotSent(_)) => {
                 warn!(holder = %holder, error = ?failure, "Failed to forward a device edit to holder");
                 self.refused |= !failure.is_unreachable();
-                self.absent = Some(false);
+                self.absent = false;
                 self.detail = format!("{holder}: {failure:?}");
                 self.ask()
             }

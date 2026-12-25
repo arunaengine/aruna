@@ -399,11 +399,10 @@ impl ForwardEntryOperation {
                     MetadataError::NodeBusy
                 ))
         );
-        let limit = match blameless {
-            true => MAX_PUBLISH_ATTEMPTS / 2,
-            false => MAX_PUBLISH_ATTEMPTS,
-        };
-        self.attempts = self.attempts.min(limit);
+        if blameless {
+            let spent = self.attempts.saturating_sub(1);
+            self.attempts = spent.max(self.attempts.min(MAX_PUBLISH_ATTEMPTS / 2));
+        }
         let state = self.retry(error.to_string());
         self.store(state)
     }
@@ -778,8 +777,7 @@ mod tests {
 
     #[test]
     fn busy_uses_nothing() {
-        // However often the holder is busy, the device keeps the document and asks again, with half
-        // of the attempts left for its answers.
+        // However often the holder is busy, the device keeps the document and asks again.
         let mut entry = entry();
         let document_id = Ulid::from_bytes([4; 16]);
         entry.state = PublishState::Publishing {
@@ -799,7 +797,7 @@ mod tests {
         assert!(matches!(
             next,
             PublishState::Publishing { document_id: kept, attempts, .. }
-                if kept == document_id && attempts == MAX_PUBLISH_ATTEMPTS / 2
+                if kept == document_id && attempts == MAX_PUBLISH_ATTEMPTS - 1
         ));
     }
 

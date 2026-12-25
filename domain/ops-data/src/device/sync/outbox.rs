@@ -330,12 +330,11 @@ impl ForwardUploadOperation {
     fn retry(&mut self, reason: String) -> Forwarding {
         // Without an answer of the realm the file is not at fault: it waits longer each time, but
         // is never parked, and half of its attempts stay for the first answers after that.
-        let unanswered = self.walk.as_ref().is_some_and(PullWalk::unanswered);
-        let limit = match unanswered {
-            true => MAX_UPLOAD_ATTEMPTS / 2,
-            false => MAX_UPLOAD_ATTEMPTS,
+        let spent = self.upload.attempts();
+        let attempts = match self.walk.as_ref().is_some_and(PullWalk::unanswered) {
+            true => spent.max((spent + 1).min(MAX_UPLOAD_ATTEMPTS / 2)),
+            false => spent.saturating_add(1),
         };
-        let attempts = self.upload.attempts().saturating_add(1).min(limit);
         let next = match exhausted(attempts, MAX_UPLOAD_ATTEMPTS) {
             true => UploadState::Failed {
                 reason,

@@ -145,8 +145,8 @@ fn absent_tries_next() {
         assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
         let ended = apply.next(answer(node(3), second));
         assert_eq!(matches!(ended, Err(MetadataWriteError::NotFound)), gone);
-        let waits = matches!(ended, Err(MetadataWriteError::Unreachable(_)));
-        assert_eq!(waits, !gone);
+        let failed = matches!(ended, Err(MetadataWriteError::Undeliverable(_)));
+        assert_eq!(failed, !gone);
     }
 }
 
