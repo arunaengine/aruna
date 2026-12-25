@@ -371,6 +371,31 @@ async fn syncs_both_directions() -> TestResult<()> {
             .entry,
         EntryState::RemoteDeleted { .. }
     ));
+
+    // Keeping the file publishes it again, although the realm took these bytes before.
+    let keep = ApplyActionInput {
+        folder_id: folder.folder_id,
+        kind: ActionKind::KeepLocal,
+        scope: ActionScope::Entry {
+            relative: "note.txt".to_string(),
+        },
+        expected: None,
+        actor: realm.user_id,
+    };
+    drive(
+        apply_action(device.context.node_and_realm(), keep),
+        &device.context,
+    )
+    .await?;
+    await_uploads(&realm).await?;
+    let published = read_object(&realm, &server.context, group_id, "note.txt").await?;
+    assert_eq!(published, b"from the device");
+    let plan = reconcile_folder(&device.context, &folder).await?;
+    assert_eq!(
+        (plan.uploads, plan.pending),
+        (0, 0),
+        "nothing is left to do"
+    );
     Ok(())
 }
 

@@ -36,6 +36,8 @@ use super::repository::{
 };
 use crate::device::sync::folder_scope;
 use crate::device::sync::folders::reads::{list_entries, read_bound};
+use crate::staging::offer::run::renew_version;
+use crate::staging::offered_directory::OfferedDirectoryError;
 
 /// The identity of the bytes the owner acted on. A replace applies to exactly
 /// these bytes or to nothing.
@@ -85,7 +87,7 @@ pub fn apply_action(
     ApplyActionOperation {
         now_ms: 0,
         ids: IdMint::default(),
-        realm_id: ids.map(|(_, realm_id)| realm_id),
+        node: ids,
         input,
         step: ActionStep::Folder,
         folder: None,
@@ -100,7 +102,7 @@ pub fn apply_action(
 /// Runs one owner action and answers the audit row it wrote.
 #[derive(Debug, PartialEq)]
 pub struct ApplyActionOperation {
-    realm_id: Option<RealmId>,
+    node: Option<(NodeId, RealmId)>,
     input: ApplyActionInput,
     step: ActionStep,
     folder: Option<SyncedFolder>,
@@ -194,7 +196,7 @@ impl ApplyActionOperation {
     }
 
     fn entry(&self, input: ApplyActionInput, relative: String) -> Result<IoCall, ActionError> {
-        let entry = EntryActionOperation::new(self.realm_id, self.folder()?, input, relative);
+        let entry = EntryActionOperation::new(self.node, self.folder()?, input, relative);
         Ok(IoCall::child(entry))
     }
 
@@ -264,7 +266,7 @@ impl ApplyActionOperation {
 /// Applies the owner's action to one entry.
 #[derive(Debug, PartialEq)]
 struct EntryActionOperation {
-    realm_id: Option<RealmId>,
+    node: Option<(NodeId, RealmId)>,
     folder: SyncedFolder,
     input: ApplyActionInput,
     relative: String,
@@ -282,6 +284,7 @@ enum EntryStep {
     Base,
     Fetch,
     Write,
+    Renewed,
     Kept,
     Armed,
     Settled,
@@ -338,6 +341,15 @@ impl Operation for EntryActionOperation {
                     ..record
                 }))
             }
+            EntryStep::Renewed => {
+                let version = result.child::<Ulid, OfferedDirectoryError>()?;
+                let version = version.map_err(|_| ActionError::Unavailable)?;
+                let mut base = self.base.take().ok_or(IoError::Unfinished)?;
+                if let Some(local) = base.local.as_mut() {
+                    local.version_id = Some(version);
+                }
+                self.publish(&base)
+            }
             EntryStep::Kept => {
                 row_written(result)?;
                 self.step = EntryStep::Armed;
@@ -367,7 +379,7 @@ impl EntryActionOperation {
     }
 
     fn new(
-        realm_id: Option<RealmId>,
+        node: Option<(NodeId, RealmId)>,
         folder: SyncedFolder,
         input: ApplyActionInput,
         relative: String,
@@ -375,7 +387,7 @@ impl EntryActionOperation {
         Self {
             now_ms: 0,
             ids: IdMint::default(),
-            realm_id,
+            node,
             folder,
             input,
             relative,
@@ -398,7 +410,7 @@ impl EntryActionOperation {
         self.record = Some(record_for(&self.input, scope, minted));
         match self.input.kind {
             ActionKind::Replace => self.replace(base),
-            ActionKind::KeepLocal => self.keep_local(&base),
+            ActionKind::KeepLocal => self.keep_local(base),
             ActionKind::RemoveLocal => self.remove_local(&base),
             ActionKind::Resolve => self.settle(&base),
         }
@@ -412,7 +424,7 @@ impl EntryActionOperation {
         let Some(version) = named else {
             return self.refuse();
         };
-        let realm_id = self.realm_id.ok_or(ActionError::RemoteUnavailable)?;
+        let (_, realm_id) = self.node.ok_or(ActionError::RemoteUnavailable)?;
         let fetch = FetchRemoteOperation::new(realm_id, &self.folder, &self.relative, version);
         self.base = Some(base);
         self.version = Some(version);
@@ -459,14 +471,28 @@ impl EntryActionOperation {
 
     /// Keeps the local bytes and publishes them: the automatic sync never makes an
     /// unknown-base copy the realm head, so this turns the file into the next realm version.
-    fn keep_local(&mut self, base: &SyncBase) -> EntryTurn {
+    fn keep_local(&mut self, base: SyncBase) -> EntryTurn {
+        // A download-only folder keeps the owner's bytes without publishing them.
+        let publishes = self.folder.mode != FolderMode::DownloadOnly && base.local.is_some();
+        let Some(node) = self.node.filter(|_| publishes) else {
+            return self.publish(&base);
+        };
+        // The realm answers a version it took before with the old receipt, so the same bytes go
+        // out as a new one.
+        self.base = Some(base);
+        self.step = EntryStep::Renewed;
+        let owner = (self.folder.group_id, self.folder.created_by);
+        let renew = renew_version(&self.folder.local_bucket, owner, node, &self.relative);
+        Ok(Next::Call(renew))
+    }
+
+    fn publish(&mut self, base: &SyncBase) -> EntryTurn {
         let cleared = SyncBase {
             entry: EntryState::LocalChanged,
             pending_at: None,
             ..base.clone()
         };
         let mut rows = self.cleared_rows(&cleared)?;
-        // A download-only folder keeps the owner's bytes without publishing them.
         if self.folder.mode != FolderMode::DownloadOnly
             && let Some(upload) =
                 queued_upload(self.folder.folder_id, &self.relative, base, self.now_ms)

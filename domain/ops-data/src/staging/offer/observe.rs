@@ -19,7 +19,7 @@ use aruna_core::rows::{read_row, values};
 use aruna_core::structs::execution::offered_directory::{
     FileStat, OFFERED_DIRECTORY_BUCKET, weak_fingerprint,
 };
-use aruna_core::structs::execution::source_access::{SourceEntry, SourceMetadata};
+use aruna_core::structs::execution::source_access::{SourceEntry, SourceEntryKind, SourceMetadata};
 use aruna_core::structs::execution::source_connector::SourceConnectorKind;
 use aruna_core::structs::execution::staging::{
     PortableSourceDescriptor, StagingStrategy, VersionSourceBinding,
@@ -45,6 +45,8 @@ pub(in crate::staging) struct ObserveFileOperation {
     path: String,
     binding: VersionSourceBinding,
     metadata: SourceMetadata,
+    /// Records the newest version once more under a new id.
+    renew: bool,
     rows: CurrentRows,
     version_id: Option<Ulid>,
     change: Option<VersionChange>,
@@ -123,10 +125,28 @@ impl ObserveFileOperation {
             metadata: entry_metadata(entry),
             path: entry.path.clone(),
             scope,
+            renew: false,
             rows: CurrentRows::default(),
             version_id: None,
             change: None,
             rolled_back: false,
+        }
+    }
+
+    /// Gives the file at `path` a new version with what its newest one recorded.
+    pub(in crate::staging) fn renewed(scope: ObservationScope, path: &str) -> Self {
+        let entry = SourceEntry {
+            name: path.to_string(),
+            path: path.to_string(),
+            kind: SourceEntryKind::File,
+            size: None,
+            modified: None,
+            etag: None,
+            stat: None,
+        };
+        Self {
+            renew: true,
+            ..Self::new(scope, &entry)
         }
     }
 
@@ -143,10 +163,25 @@ impl ObserveFileOperation {
     }
 
     fn decide(&mut self, existing: Option<BlobVersion>) -> ObserveTurn {
+        if std::mem::take(&mut self.renew) {
+            let Some(BlobVersionState::Reference {
+                cached_metadata, ..
+            }) = existing.as_ref().map(|version| &version.state)
+            else {
+                return Err(StorageError::ReadError("the file is not observed".to_string()).into());
+            };
+            self.metadata = cached_metadata.clone();
+            return self.record(existing);
+        }
         let pointer = self.rows.pointer.as_ref();
         if let Some(pointer) = pointer.filter(|_| self.unchanged(existing.as_ref())) {
             return Ok(Next::Done(pointer.version_id));
         }
+        self.record(existing)
+    }
+
+    fn record(&mut self, existing: Option<BlobVersion>) -> ObserveTurn {
+        let pointer = self.rows.pointer.as_ref();
         let scope = &self.scope;
         let version_id = self.mint.mint(self.now_ms);
         let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
