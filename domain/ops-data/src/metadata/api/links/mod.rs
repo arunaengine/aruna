@@ -470,14 +470,10 @@ struct PreviewCalls {
 impl NodeCalls for PreviewCalls {
     type Part = SetPreviewPage;
 
-    fn local(&self, _ask: &NodeAsk) -> Effect {
+    fn local(&self, ask: &NodeAsk) -> Effect {
         let caller = (self.realm_id, self.auth.clone());
-        child_effect(SetPreviewOperation::new(
-            caller,
-            self.set_id,
-            None,
-            self.limit,
-        ))
+        let preview = SetPreviewOperation::new(caller, self.set_id, None, self.limit);
+        child_effect(preview.within(ask.shards.clone()))
     }
 
     fn remote(&self, ask: &NodeAsk, timeout: Duration) -> Effect {
@@ -527,13 +523,10 @@ struct LinkCalls {
 impl NodeCalls for LinkCalls {
     type Part = LinkNodePage;
 
-    fn local(&self, _ask: &NodeAsk) -> Effect {
+    fn local(&self, ask: &NodeAsk) -> Effect {
         let request = self.request.clone();
-        child_effect(LinksLocalOperation::new(
-            self.realm_id,
-            self.auth.clone(),
-            request,
-        ))
+        let links = LinksLocalOperation::new(self.realm_id, self.auth.clone(), request);
+        child_effect(links.within(ask.shards.clone()))
     }
 
     fn remote(&self, ask: &NodeAsk, timeout: Duration) -> Effect {

@@ -95,9 +95,10 @@ struct LookupCalls {
 impl NodeCalls for LookupCalls {
     type Part = Matches;
 
-    fn local(&self, _ask: &NodeAsk) -> Effect {
+    fn local(&self, ask: &NodeAsk) -> Effect {
         let lookup =
-            IdentifierLookupOperation::new(self.realm_id, self.auth.clone(), self.query.clone());
+            IdentifierLookupOperation::new(self.realm_id, self.auth.clone(), self.query.clone())
+                .within(ask.shards.clone());
         Effect::SubOperation(boxed_suboperation(lookup, |result| {
             Event::Child(ChildOutcome::new(result))
         }))
