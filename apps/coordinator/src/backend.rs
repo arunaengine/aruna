@@ -606,6 +606,8 @@ may_copy() {
 }
 copy_tree() {
     local src="$1" dst="$2" seen="$3" label="$4" entry name target real
+    # A folder that cannot be listed would look empty.
+    [ -r "$src" ] || return 1
     if [ -n "${BASH_VERSION:-}" ]; then
         set -- "$src"/*
     else
