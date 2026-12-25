@@ -127,6 +127,16 @@ async fn serve(
     let head = method == Method::HEAD;
     match (method, param("uploadId")) {
         (Method::GET, _) if param("list-type").is_some() => listed(&fake, &key, param("prefix")),
+        (Method::GET, None) if query.split('&').any(|pair| pair.starts_with("uploads")) => {
+            let key = param("prefix").unwrap_or_default();
+            let open = fake.uploads.keys().map(|upload| {
+                format!("<Upload><Key>{key}</Key><UploadId>{upload}</UploadId></Upload>")
+            });
+            let open = open.collect::<String>();
+            xml(format!(
+                "<ListMultipartUploadsResult>{open}</ListMultipartUploadsResult>"
+            ))
+        }
         (Method::GET, Some(upload)) => match fake.uploads.contains_key(&upload) {
             true => {
                 xml("<ListPartsResult><IsTruncated>false</IsTruncated></ListPartsResult>".into())
@@ -399,6 +409,33 @@ fn body(fake: &Shared, key: &str) -> Option<Bytes> {
 
 fn place(fake: &Shared, key: &str, object: Stored) {
     fake.lock().unwrap().objects.insert(key.to_string(), object);
+}
+
+#[tokio::test]
+async fn reservation_drops_uploads() {
+    // An abandoned writer leaves a row without a hash and the parts of an open upload.
+    let (_context, handler, resolved, fake) = tenant().await;
+    let mut location = source(&handler, &resolved, b"data").await;
+    location.hashes.clear();
+    handler.finalize_reservation(&location).await.unwrap();
+    let native = handler.native_for(&location).unwrap().unwrap();
+    let path = handler.object_path(&location).unwrap();
+    native.create(&path).await.unwrap();
+
+    // The row stays for the next pass as long as the storage cannot name its uploads.
+    fake.lock().unwrap().refused = Some((Method::GET, "tenant/".to_string()));
+    let failed = handler.reconcile_reservation(location.clone()).await;
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(handler.marker_matches(&location).await.unwrap(), Some(true));
+    fake.lock().unwrap().refused = None;
+    assert!(
+        handler
+            .reconcile_reservation(location.clone())
+            .await
+            .unwrap()
+    );
+    assert_eq!(handler.marker_matches(&location).await.unwrap(), None);
+    assert!(fake.lock().unwrap().uploads.is_empty());
 }
 
 #[tokio::test]

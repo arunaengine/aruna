@@ -99,7 +99,7 @@ async fn run_command() -> Result<(), CliError> {
             ExploreCommands::Entries {
                 database_path,
                 keyspace,
-            } => explore_entries(database_path, keyspace).await?,
+            } => explore_entries(database_path, keyspace, false).await?,
             ExploreCommands::Locations {
                 database_path,
                 backends_path,
@@ -157,7 +157,10 @@ async fn run_command() -> Result<(), CliError> {
                 apply,
             } => repair_floor(database_path, apply).await?,
         },
-        Commands::NodeState { database_path } => print_node_state(database_path).await?,
+        Commands::NodeState {
+            database_path,
+            show_secrets,
+        } => print_node_state(database_path, show_secrets).await?,
         Commands::Import {
             snapshot_path,
             target_path,

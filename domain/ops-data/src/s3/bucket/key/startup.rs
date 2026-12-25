@@ -13,7 +13,7 @@ use aruna_core::keyspaces::{BUCKET_ENCRYPTION_KEYSPACE, BUCKET_KEY_KEYSPACE};
 use aruna_core::node::vault::{VaultEntry, VaultPurpose};
 use aruna_core::operation::Operation;
 use aruna_core::structs::storage::encryption::{
-    BucketEncryption, BucketKeyRecord, BucketKeyRef, EncryptionMode, KeyState, UnlockStatus,
+    BucketEncryption, BucketKeyRecord, BucketKeyRef, KeyState, UnlockStatus,
 };
 use aruna_core::types::{Key, Value};
 use thiserror::Error;
@@ -153,8 +153,8 @@ impl OpenManagedOperation {
     fn settings_scanned(&mut self, values: Vec<(Key, Value)>, next: Option<Key>) -> StartupTurn {
         for (_, value) in values {
             match BucketEncryption::from_bytes(value.as_ref()) {
+                // Retiring managed keys stay in the vault while off or vault_locked moves run.
                 Ok(BucketEncryption {
-                    mode: EncryptionMode::NodeManaged,
                     bucket_id: Some(bucket_id),
                     ..
                 }) => self.buckets.push(bucket_id),

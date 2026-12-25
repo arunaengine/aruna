@@ -261,7 +261,11 @@ impl Operation for RepairAccount {
 }
 
 impl RepairAccount {
-    pub fn new(change: AccountChange, install: &PluginInstall) -> Self {
+    pub fn new(mut change: AccountChange, install: &PluginInstall) -> Self {
+        change.guard = InstallGuard::Repair {
+            install_id: install.install_id,
+            revision: install.revision,
+        };
         let paths = role_paths(&parse_grants(&install.grants));
         Self {
             provision: Provision::new(change, &install.plugin, paths),

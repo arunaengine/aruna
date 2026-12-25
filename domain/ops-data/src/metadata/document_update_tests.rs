@@ -1519,6 +1519,29 @@ async fn entry_stays_private() {
     assert_eq!(graphs[0], graphs[1]);
 }
 
+// A dataset has its own visibility. Somebody adds an entry to a closed dataset while another person
+// opens it: in either order the dataset is open, and the entry is public with it.
+#[tokio::test]
+async fn entry_leaves_open() {
+    let shared = shared_record(false);
+    let create = create_event(&shared);
+    let opening = worded_save(&shared, (8, 1, 3), (&shared.graph_iri, "open"), true);
+    for at_ms in [2, 4] {
+        let mut entry = worded_change(&shared, (7, 1, at_ms), (&shared.graph_iri, "entry"));
+        entry.record.public = false;
+        let mut graphs = Vec::new();
+        for steps in [[&[&opening][..], &[&entry]], [&[&entry], &[&opening]]] {
+            let (waiting, row, _, (graph, _)) = built_node(&create, &steps, None).await;
+            assert!(!waiting && row.public);
+            for word in ["\"open\"", "\"entry\""] {
+                assert!(graph.quads.iter().any(|quad| quad.object.0 == word));
+            }
+            graphs.push(graph);
+        }
+        assert_eq!(graphs[0], graphs[1]);
+    }
+}
+
 // A save that closes the document is set aside on a node, and a later change is built there. Once
 // the save comes back it counts as on every other node: only who knew it can open the document.
 #[tokio::test]

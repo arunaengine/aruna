@@ -720,6 +720,8 @@ async fn fences_stale_delete() -> TestResult<()> {
 #[tokio::test]
 async fn keeps_colleague_version() -> TestResult<()> {
     let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
+    // The device starts passes of its own every few seconds, which would meet the ones below.
+    realm.hold_tasks(realm.user_node().node_id()).await;
     let group_id = realm.seed_group().await?;
     let device = manual_context(&realm.user_node().context);
     let server = realm.node(0);

@@ -90,6 +90,39 @@ fn store(path: &Path, rows: Vec<(&str, &str, BlobVersion)>) {
     txn.commit().unwrap().unwrap();
 }
 
+// The rows name private objects, so only the owner may read the files, also where an earlier export
+// left one that everybody can read.
+#[cfg(unix)]
+#[test]
+fn export_files_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (db, out) = (dir.path().join("db"), dir.path().join("out"));
+    let empty = stored(*blake3::hash(b"").as_bytes());
+    let rows = vec![
+        ("genomes", "a.txt", reference("all/a.txt")),
+        ("genomes", "b/", empty),
+    ];
+    store(&db, rows);
+    std::fs::create_dir(&out).unwrap();
+    let earlier = out.join("empty.tsv");
+    std::fs::write(&earlier, "earlier").unwrap();
+    std::fs::set_permissions(&earlier, PermissionsExt::from_mode(0o644)).unwrap();
+    export_rows(db.to_str().unwrap(), "genomes", out.to_str().unwrap()).unwrap();
+    let files: BTreeMap<_, _> = (std::fs::read_dir(&out).unwrap())
+        .map(|file| {
+            let file = file.unwrap();
+            let mode = file.metadata().unwrap().permissions().mode();
+            (file.file_name().into_string().unwrap(), mode & 0o777)
+        })
+        .collect();
+    let names = ["empty.tsv".to_string(), format!("{CONNECTOR}.tsv")];
+    assert_eq!(files, BTreeMap::from(names.map(|name| (name, 0o600))));
+    let text = std::fs::read_to_string(earlier).unwrap();
+    assert!(text.starts_with(RECORD_HEADER) && text.contains("b/"));
+}
+
 // Every current object becomes one row, by connector or as an empty object; the rows map back
 // through a record import to the stored values.
 #[test]

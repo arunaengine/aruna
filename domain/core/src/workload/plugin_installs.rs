@@ -51,6 +51,9 @@ impl InstallState {
 pub enum InstallGuard {
     /// Admits while the record still has `revision`.
     Revision { install_id: Ulid, revision: u64 },
+    /// As `Revision`, for a repair that no person asked for: it does not switch an account on again
+    /// that an administrator switched off.
+    Repair { install_id: Ulid, revision: u64 },
     /// Admits while the record is absent or conflicting, or names an account other than
     /// `account`: the account is no longer the install's.
     Unnamed { install_id: Ulid, account: UserId },
@@ -61,12 +64,14 @@ impl InstallGuard {
         &self,
         config: Option<&crate::structs::identity::realm::RealmConfigDocument>,
     ) -> bool {
-        let (Self::Revision { install_id, .. } | Self::Unnamed { install_id, .. }) = self;
+        let (Self::Revision { install_id, .. }
+        | Self::Repair { install_id, .. }
+        | Self::Unnamed { install_id, .. }) = self;
         let install = config.and_then(|config| {
             (config.installs.iter()).find(|install| install.install_id == *install_id)
         });
         match self {
-            Self::Revision { revision, .. } => {
+            Self::Revision { revision, .. } | Self::Repair { revision, .. } => {
                 install.is_some_and(|install| install.revision == *revision)
             }
             Self::Unnamed { account, .. } => {

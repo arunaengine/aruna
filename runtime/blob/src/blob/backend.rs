@@ -1125,7 +1125,8 @@ impl BlobHandler {
         }
     }
 
-    /// `None` when no row is left; `Some(false)` when a newer row reuses the key.
+    /// `None` when no row is left; `Some(false)` when a newer row took the key, also the one a
+    /// writer finalized with its hash after `location` was read.
     pub(super) async fn marker_matches(
         &self,
         location: &BackendLocation,
@@ -1144,6 +1145,7 @@ impl BlobHandler {
                     BlobCleanupWork::from_bytes(value.as_ref()),
                     Ok(BlobCleanupWork::ReconcileReservation { location: marked })
                         if marked.same_object(location)
+                            && marked.get_blake3() == location.get_blake3()
                 )
             })),
             _ => Err(BlobError::ReadError(

@@ -53,6 +53,26 @@ fn missing_path_named() {
     ));
 }
 
+// A folder that is there but empty counts as not set. As a path it would be the current folder,
+// where the node would make its files and remove what has the name of its own.
+#[test]
+fn empty_folders_default() {
+    let folders = [
+        "DOCUMENT_SYNC_STORAGE_PATH",
+        "CRAQLE_STORAGE_PATH",
+        "SPOOL_PATH",
+        "CONTENT_DIR",
+    ];
+    let settings = parse(&folders.map(|name| (name, ""))).unwrap();
+    let root = std::path::Path::new("/tmp/aruna-settings");
+    assert_eq!(settings.sync_storage_path, root.join("document-sync"));
+    assert_eq!(settings.metadata_storage_path, "/tmp/aruna-settings/craqle");
+    assert_eq!(settings.spool_path, root.join("spool"));
+    assert_eq!(settings.blob_root, "/tmp/aruna-settings/blobstore");
+    let error = parse(&[("DATABASE_DIR", "")]).unwrap_err();
+    assert_eq!(invalid_key(error), "DATABASE_DIR");
+}
+
 #[test]
 fn content_dir_default() {
     let settings = parse(&[]).unwrap();
