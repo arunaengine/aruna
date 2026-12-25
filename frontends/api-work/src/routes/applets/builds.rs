@@ -275,9 +275,6 @@ pub async fn capture_draft(
         LogicalJobState::Failed | LogicalJobState::Cancelled | LogicalJobState::NotRun => {
             DraftAction::Fail(format!("the build ended {}", report.state.name()))
         }
-        LogicalJobState::Indeterminate if report.locally_exhausted => {
-            DraftAction::Fail("the build exhausted its attempts".to_string())
-        }
         _ => return Err(ServerError::Conflict("the build still runs".to_string())),
     };
     let node = git_node(&state);
@@ -462,9 +459,8 @@ mod tests {
         FAMILY_RECORD_KEYSPACE, REALM_CONFIG_KEYSPACE,
     };
     use aruna_core::structs::execution::job::family::{
-        EffectiveResources, ExecutionRole, JobAdmissionRecord, JobFamilyId, JobFamilyRecord,
-        JobProjection, JobRecordEnvelope, JobRetryPolicy, LogicalJobSpec, OutputSet,
-        PhysicalExecutionState, ProjectedExecution, SubmissionId,
+        EffectiveResources, JobAdmissionRecord, JobFamilyId, JobFamilyRecord, JobProjection,
+        JobRecordEnvelope, JobRetryPolicy, LogicalJobSpec, OutputSet, SubmissionId,
     };
     use aruna_core::structs::execution::job::input::{
         CollisionPolicy, ComputeResources, ExecutionSpec,
@@ -477,13 +473,8 @@ mod tests {
     use aruna_core::structs::identity::features::{Feature, FeatureMode};
     use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 
-    /// What the owner of a build, or a teammate with the group's `role`, gets for a builder job
-    /// that ended in `ended`.
-    async fn captured(
-        ended: LogicalJobState,
-        executions: Vec<ProjectedExecution>,
-        role: Option<&str>,
-    ) -> ServerResult<Json<DraftBody>> {
+    /// What a teammate with the group's `role` gets for a failed build of the owner.
+    async fn captured(role: &str) -> ServerResult<Json<DraftBody>> {
         let node = node_state().await;
         let settings = AppletSettings {
             hosting: Some(sample_hosting()),
@@ -493,10 +484,6 @@ mod tests {
         let realm_id = state.get_realm_id();
         let node_id = state.get_node_id();
         let owner = node.owner.user_id;
-        let caller = match role {
-            Some(_) => node.stranger.clone(),
-            None => node.owner.clone(),
-        };
         let actor = Actor {
             node_id,
             user_id: owner,
@@ -523,7 +510,7 @@ mod tests {
         let mut group_auth =
             GroupAuthorizationDocument::default_group_doc(owner, realm_id, node.group_id);
         for given in group_auth.roles.values_mut() {
-            if Some(given.name.as_str()) == role {
+            if given.name == role {
                 given.assigned_users.insert(node.stranger.user_id);
             }
         }
@@ -616,9 +603,9 @@ mod tests {
             request_digest,
             canonical_job_id: job,
             aliases: vec![job],
-            state: ended,
+            state: LogicalJobState::Failed,
             canonical_execution_id: None,
-            executions,
+            executions: Vec::new(),
             outputs: OutputSet::new(Vec::new()).unwrap(),
             cancel_requested: false,
             expiry_reason: None,
@@ -700,7 +687,7 @@ mod tests {
         let applet_id = Path(applet.applet_id.to_string());
         capture_draft(
             State(state),
-            UnrestrictedAuth(caller),
+            UnrestrictedAuth(node.stranger),
             applet_id,
             JsonBody(request),
         )
@@ -709,34 +696,16 @@ mod tests {
 
     #[tokio::test]
     async fn teammate_captures_draft() {
-        let taken = captured(LogicalJobState::Failed, Vec::new(), Some("user")).await;
+        let taken = captured("user").await;
         assert!(
             matches!(&taken, Ok(Json(body)) if body.state == DraftState::Failed),
             "{taken:?}"
         );
         // Who may only read the applet takes over nothing.
-        let refused = captured(LogicalJobState::Failed, Vec::new(), Some("viewer")).await;
+        let refused = captured("viewer").await;
         assert!(
             matches!(refused, Err(ServerError::Forbidden)),
             "{refused:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn exhausted_build_fails() {
-        let execution = ProjectedExecution {
-            execution_id: Ulid::from_bytes([1u8; 16]),
-            executor_node_id: iroh::SecretKey::from_bytes(&LOCAL).public(),
-            state: PhysicalExecutionState::Failed,
-            role: ExecutionRole::Redundant,
-            started_at_ms: Some(1_000),
-            observed_at_ms: Some(1_005),
-            result: None,
-        };
-        let captured = captured(LogicalJobState::Indeterminate, vec![execution], None).await;
-        assert!(
-            matches!(&captured, Ok(Json(body)) if body.state == DraftState::Failed),
-            "{captured:?}"
         );
     }
 }
