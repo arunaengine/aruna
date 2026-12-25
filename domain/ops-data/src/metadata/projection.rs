@@ -918,7 +918,12 @@ impl ProjectEventsOperation {
         }
         let registry_outbox = sends
             .then(|| {
-                registry_outbox_record(&sent, realm_config.as_ref(), true).map(|record| {
+                registry_outbox_record(&sent, realm_config.as_ref(), true).map(|mut record| {
+                    if current.closes {
+                        // The author sent the open entry under the event's id, which goes out once.
+                        let (time, random) = (sent.record.updated_at_ms, event.event_id.random());
+                        record.outbox_id = Ulid::from_parts(time, random);
+                    }
                     let generation = self.fence.generation(&realm_id, &record.placement);
                     record.fenced_at(generation)
                 })

@@ -983,12 +983,15 @@ async fn newest_sent(
             (
                 DocumentTarget::MetadataRegistry { .. },
                 DocumentOutboxEvent::Upsert { bytes, .. },
-            ) => postcard::from_bytes::<MetadataRegistryRecord>(&bytes).ok(),
+            ) => Some((row.outbox_id, postcard::from_bytes(&bytes).ok()?)),
             _ => None,
         }
     });
-    let newest = sent.max_by_key(MetadataRegistryRecord::freshness);
-    Ok(newest.ok_or("a sent entry")?)
+    let newest = sent.max_by_key(|(_, entry): &(_, MetadataRegistryRecord)| entry.freshness());
+    let (outbox_id, entry) = newest.ok_or("a sent entry")?;
+    // An open entry goes out under the id of its event, and an id goes out only once.
+    assert!(entry.public || outbox_id != entry.last_event_id);
+    Ok(entry)
 }
 
 /// Changes the same entry at another node.
