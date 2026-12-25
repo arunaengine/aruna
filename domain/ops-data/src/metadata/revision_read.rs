@@ -12,7 +12,8 @@ use aruna_core::keyspaces::{
 use aruna_core::metadata::api::MetadataRawView;
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataError,
-    MetadataEventRecord, MetadataLifecycleRecord, MetadataRawRevision, resolve_raw_revision,
+    MetadataEventRecord, MetadataLifecycleRecord, MetadataRawRevision, raw_holds_private,
+    resolve_raw_revision,
 };
 use aruna_core::operation::Operation;
 use aruna_core::storage_entries::{
@@ -183,6 +184,10 @@ impl RawViewOperation {
                 self.events = None;
                 self.log_empty = events.is_empty();
                 named_last(&events, self.until)?;
+                if self.open && raw_holds_private(&events) {
+                    let message = "a change of the document is not taken in yet";
+                    return Err(MetadataError::LocalUnavailable(message.to_string()).into());
+                }
                 let revision = resolve_raw_revision(&events)?;
                 self.done(revision)
             }
@@ -357,7 +362,8 @@ mod call_tests {
     use aruna_core::calls::IoError;
     use aruna_core::errors::StorageError;
     use aruna_core::events::{Event, StorageEvent};
-    use aruna_core::metadata::MetadataDeleteRecord;
+    use aruna_core::metadata::{MetadataBatchSource, MetadataDeleteRecord};
+    use aruna_core::testing::batch_payload;
 
     fn document() -> Ulid {
         event(10).record.document_id
@@ -521,6 +527,64 @@ mod call_tests {
             operation.next(page(vec![row(&first)], None)),
             Ok(Next::Done((Some(status), expected)))
         );
+    }
+
+    // A private save arrived and has not closed the document yet, and the public change behind it
+    // is not built. Who comes with the public entry gets no text of both, one with rights does. A
+    // private save that a public one has replaced keeps nobody out.
+    #[test]
+    fn late_private_withheld() {
+        let save = |name: &str| MetadataBatchSource::ReplaceRoCrate {
+            jsonld: format!(
+                r#"{{"@context": "https://w3id.org/ro/crate/1.2/context",
+                    "@graph": [{{"@id": "./", "name": "{name}"}}]}}"#
+            ),
+        };
+        let entry = MetadataBatchSource::UpsertDataEntity {
+            jsonld: r#"{"@id": "./open.txt", "@type": "File"}"#.to_string(),
+        };
+        let late = [
+            (true, save("Open")),
+            (false, save("Private")),
+            (true, entry.clone()),
+        ];
+        let replaced = [
+            (false, save("Private")),
+            (true, save("Open")),
+            (true, entry),
+        ];
+        // Whether the reader has rights, and the name of the text that they get.
+        for (changes, rights, shown) in [
+            (&late, false, None),
+            (&late, true, Some("Private")),
+            (&replaced, false, Some("Open")),
+        ] {
+            let mut events = [event(10), event(20), event(30)];
+            for (event, (public, source)) in events.iter_mut().zip(changes.clone()) {
+                event.record.public = public;
+                event.payload = batch_payload(source);
+            }
+            let mut record = events[2].record.clone();
+            record.public = !rights;
+            let mut display = RawDisplayOperation::of_record(&record);
+            display.first().unwrap();
+            for _ in 0..4 {
+                display.next(value(None)).unwrap();
+            }
+            for event in &events[..2] {
+                let (key, value) = row(event);
+                let more = display.next(page(vec![(key.clone(), value)], Some(key)));
+                assert!(matches!(more, Ok(Next::Call(_))), "{more:?}");
+            }
+            let read = display.next(page(vec![row(&events[2])], None));
+            match (read, shown) {
+                (Ok(Next::Done(Some(view))), Some(name)) => {
+                    assert!(view.revision.jsonld.contains(name), "{view:?}");
+                }
+                (Err(RawReadError::Metadata(MetadataError::LocalUnavailable(_))), None) => {}
+                (read, shown) => panic!("{shown:?}: {read:?}"),
+            }
+        }
     }
 
     #[test]
