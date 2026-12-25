@@ -17,6 +17,8 @@ const MAX_LISTING_BYTES: u64 = 16 * 1024 * 1024;
 const MISSING_OUTPUT: i32 = 3;
 /// Exit code of a listing over one of the two limits above, which fails the job in the same way.
 const LISTING_LIMIT: i32 = 4;
+/// Exit code for a folder or file whose permissions forbid to read it, which also stays so.
+const UNREADABLE_OUTPUT: i32 = 5;
 
 fn main() {
     if let Err(error) = run() {
@@ -62,6 +64,7 @@ fn fetch_command(arguments: &[std::ffi::OsString]) -> Result<(), String> {
         eprintln!("fetch failed: {error}");
         std::process::exit(MISSING_OUTPUT);
     }
+    exit_unreadable(&fetched);
     fetched.map_err(|error| format!("fetch failed: {error}"))
 }
 
@@ -75,7 +78,17 @@ fn list_command(arguments: &[std::ffi::OsString]) -> Result<(), String> {
         eprintln!("list failed: {error}");
         std::process::exit(LISTING_LIMIT);
     }
+    exit_unreadable(&listed);
     listed.map_err(|error| format!("list failed: {error}"))
+}
+
+fn exit_unreadable(result: &io::Result<()>) {
+    if let Err(error) = result
+        && error.kind() == io::ErrorKind::PermissionDenied
+    {
+        eprintln!("output not readable: {error}");
+        std::process::exit(UNREADABLE_OUTPUT);
+    }
 }
 
 fn probe_command(arguments: &[std::ffi::OsString]) -> Result<(), String> {
@@ -553,5 +566,17 @@ mod tests {
             b"data"
         );
         assert_eq!(std::fs::read(sentinel).unwrap(), br#"{"epoch":1}"#);
+    }
+
+    // The error keeps its kind, which decides the exit code.
+    #[test]
+    fn unreadable_folder_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let locked = directory.path().join("out/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let error = list_files(directory.path(), "/out", &mut Vec::new()).unwrap_err();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 }

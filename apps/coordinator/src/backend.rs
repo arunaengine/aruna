@@ -12,7 +12,7 @@ use aruna_workflow_contract::host::{
     TaskFinished, TaskFolders, TaskOutput, TaskResources,
 };
 use aruna_workflow_contract::settings::ArunaStepSettings;
-use aruna_workflow_contract::{ContractError, HostRpcRequest, HostRpcResult};
+use aruna_workflow_contract::{ContractError, HostRpcRequest, HostRpcResult, MAX_UPLOAD_BYTES};
 use executor::manifest::Collected;
 use executor::wrapper::{self, Folders};
 use executor::{
@@ -23,6 +23,8 @@ use task_model::EnvironmentValue;
 
 use crate::composed::{StepMatch, settings_for};
 use crate::protocol::RpcClient;
+use crate::run_store::CoordinatorRunStore;
+use crate::runner::match_fetched;
 use crate::storage::{self, served};
 
 /// Where the wrapper finds its folders inside the task container.
@@ -32,8 +34,9 @@ pub const HOME_FOLDER: &str = "/uwe/home";
 /// The scheme of the addresses that inputs only the coordinator held are uploaded to.
 pub const STAGING_SCHEME: &str = "aruna-staging://";
 
-/// Downloaded task output files keyed by `(size, sha256)` for zero-upload delivery.
-pub type FetchedFiles = Arc<Mutex<HashMap<(u64, [u8; 32]), String>>>;
+/// The addresses of downloaded task outputs by `(size, sha256)` and the attempt that made them, as
+/// files of equal content can have different placement policies.
+pub type FetchedFiles = Arc<Mutex<HashMap<(u64, [u8; 32]), HashMap<String, String>>>>;
 
 pub struct CoordinatorBackend {
     rpc: RpcClient,
@@ -42,6 +45,9 @@ pub struct CoordinatorBackend {
     scratch: PathBuf,
     steps: Vec<StepMatch>,
     secrets: Vec<SecretPlaceholder>,
+    /// Whether the node copies a file from another node for a task.
+    gathers: bool,
+    store: Arc<CoordinatorRunStore>,
     fetched: FetchedFiles,
 }
 
@@ -60,6 +66,8 @@ impl CoordinatorBackend {
         scratch: PathBuf,
         steps: Vec<StepMatch>,
         secrets: Vec<SecretPlaceholder>,
+        gathers: bool,
+        store: Arc<CoordinatorRunStore>,
     ) -> CoordinatorBackend {
         CoordinatorBackend {
             rpc,
@@ -67,6 +75,8 @@ impl CoordinatorBackend {
             scratch,
             steps,
             secrets,
+            gathers,
+            store,
             fetched: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -76,12 +86,17 @@ impl CoordinatorBackend {
         Arc::clone(&self.fetched)
     }
 
-    fn note_fetched(&self, done: &storage::Downloaded, address: &str) {
-        let Some(immutable) = pinned_address(address, done.version.as_deref()) else {
+    /// The scratch folder that a file was read into, `<attempt>-<random>`, tells who made it.
+    fn note_fetched(&self, done: &storage::Downloaded, address: &str, local: &Path) {
+        let folder = (local.strip_prefix(&self.scratch).ok())
+            .and_then(|path| path.iter().next()?.to_str()?.rsplit_once('-'));
+        let pinned = pinned_address(address, done.version.as_deref());
+        let (Some((maker, _)), Some(immutable)) = (folder, pinned) else {
             return;
         };
         let mut guard = self.fetched.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.insert((done.size, done.sha256), immutable);
+        let made = guard.entry((done.size, done.sha256)).or_default();
+        made.insert(maker.to_owned(), immutable);
     }
 
     async fn run_attempt(
@@ -156,7 +171,7 @@ impl CoordinatorBackend {
             outbox: "",
             owner: "",
         };
-        let script = wrapper::wrapper(&clean, &folders);
+        let script = task_script(&clean, &folders);
         let settings = settings_for(&self.steps, &name.step).map_err(ExecutorError::Unsupported)?;
         let placement = job.placement;
         let mut resources = TaskResources {
@@ -237,17 +252,27 @@ impl CoordinatorBackend {
             let path = format!("{CONTROL_FOLDER}/{}", wrapper::STDIN);
             files.push((path, stdin.clone(), false));
         }
+        let task = parse_name(&self.run, job.name).task;
         for (index, (path, source, executable)) in files.into_iter().enumerate() {
-            let address = format!("{STAGING_SCHEME}{}/{index}", job.name);
-            let receipt = storage::upload_file(&self.rpc, &source, &address)
-                .await
-                .map_err(|error| stage_error(&path, error))?;
+            let size = std::fs::metadata(&source)?.len();
+            // The nodes still have what an earlier task of the run made, with its policies.
+            let maker = task.and_then(|_| self.store.maker(&self.run, task, Path::new(&path)));
+            let known = match_fetched(&source, maker, &self.fetched, MAX_UPLOAD_BYTES)
+                .filter(|address| self.gathers || !storage::names_node(address));
+            let address = match known {
+                Some(address) => address,
+                None => {
+                    let address = format!("{STAGING_SCHEME}{}/{index}", job.name);
+                    let upload = storage::upload_file(&self.rpc, &source, &address).await;
+                    upload.map_err(|error| stage_error(&path, error))?.address
+                }
+            };
             staged.push(StagedFile {
                 path,
-                address: Some(receipt.address),
+                address: Some(address),
                 directory: false,
                 executable,
-                size: receipt.size,
+                size,
             });
         }
         Ok(staged)
@@ -267,6 +292,10 @@ impl CoordinatorBackend {
         std::fs::write(control.join(wrapper::STDERR), &finished.stderr_tail)?;
         if let Some(code) = finished.exit_code {
             std::fs::write(control.join(wrapper::EXIT), format!("{code}\n"))?;
+        }
+        // uwe reads the code of an accepted end from here, as the wrapper reports 0 for it.
+        if let Some(code) = finished.accepted_code {
+            std::fs::write(control.join(wrapper::USAGE), format!("exit_code {code}\n"))?;
         }
         if let (Some(started), Some(ended)) = (finished.started, finished.ended) {
             std::fs::write(control.join(wrapper::START), format!("{started}\n"))?;
@@ -352,7 +381,7 @@ impl CoordinatorBackend {
             .map_err(|error| {
                 engine_error(format!("cannot read output {}: {error}", output.path))
             })?;
-        self.note_fetched(&done, &output.address);
+        self.note_fetched(&done, &output.address, &local);
         Ok(())
     }
 
@@ -381,7 +410,7 @@ impl CoordinatorBackend {
                 .map_err(|error| {
                     engine_error(format!("cannot read output {}: {error}", entry.path))
                 })?;
-            self.note_fetched(&done, &entry.address);
+            self.note_fetched(&done, &entry.address, &child);
         }
         Ok(())
     }
@@ -411,7 +440,7 @@ impl CoordinatorBackend {
                     let done = storage::download_hashed(&self.rpc, &child, &path)
                         .await
                         .map_err(|error| engine_error(error.to_string()))?;
-                    self.note_fetched(&done, &child);
+                    self.note_fetched(&done, &child, &path);
                 }
             }
         }
@@ -530,6 +559,36 @@ fn extract_secrets(
         });
     }
     Ok((clean, found))
+}
+
+/// Puts a copy in the place of each output that is a link to a file, as a node takes no links.
+/// Of an output outside the work folder the wrapper took a copy already.
+/// The task fails when that is not possible, else its result would lack the file unseen.
+const FOLLOW: &str = r#"follow() {
+    if [ -d "$1" ] && [ ! -L "$1" ]; then
+        for entry in "$1"/* "$1"/.*; do
+            case $entry in */. | */..) ;; *) follow "$entry" ;; esac
+        done
+    fi
+    [ -L "$1" ] && [ -f "$1" ] || return 0
+    copy=$1.uwe
+    while [ -e "$copy" ] || [ -L "$copy" ]; do copy=$copy~; done
+    cp -L -- "$1" "$copy" && mv -f -- "$copy" "$1" && return 0
+    rm -f -- "$copy"
+    echo "no copy of the linked output $1 could take its place" >&2
+    lost=1
+}
+lost=
+while IFS= read -r line; do
+    case ${line#* } in /*) ;; *) follow "${line#* }" ;; esac
+done < "$control/manifest" 2>> "$control/stderr" || lost=1
+[ -z "$lost" ] || echo 1 > "$control/exit" || exit 1
+"#;
+
+/// The script that runs a task and collects its outputs.
+fn task_script(spec: &task_model::TaskSpec, folders: &Folders<'_>) -> String {
+    let end = format!("echo '{}'\n", wrapper::ENDED);
+    wrapper::wrapper(spec, folders).replacen(&end, &format!("{FOLLOW}{end}"), 1)
 }
 
 /// Lets the step's settings decide size, site and network where they say anything.
@@ -768,15 +827,8 @@ mod tests {
         assert!(isolated);
     }
 
-    #[test]
-    fn extracts_secret_env() {
-        let secret = SecretPlaceholder {
-            name: "TOKEN".into(),
-            placeholder: "__ARUNA_SECRET_abc_TOKEN__".into(),
-            env_name: None,
-        };
-        let secrets = [secret.clone()];
-        let mut spec = task_model::TaskSpec {
+    fn plain_spec() -> task_model::TaskSpec {
+        task_model::TaskSpec {
             format: 1,
             namespace: String::new(),
             image: None,
@@ -790,7 +842,19 @@ mod tests {
             containers: Vec::new(),
             replaces_entrypoint: false,
             run_as: None,
+            success_codes: Default::default(),
+        }
+    }
+
+    #[test]
+    fn extracts_secret_env() {
+        let secret = SecretPlaceholder {
+            name: "TOKEN".into(),
+            placeholder: "__ARUNA_SECRET_abc_TOKEN__".into(),
+            env_name: None,
         };
+        let secrets = [secret.clone()];
+        let mut spec = plain_spec();
         spec.environment.insert(
             "TOKEN".into(),
             EnvironmentValue::Literal(secret.placeholder.clone()),
@@ -830,6 +894,97 @@ mod tests {
             EnvironmentValue::Literal(format!("Bearer {}", secret.placeholder)),
         );
         assert!(extract_secrets(&secrets, &partial).is_err());
+    }
+
+    // A node takes no links, so an output that is one, or lies in an output folder as one, is a
+    // file of its own once the task ended; other links stay.
+    #[test]
+    fn follows_output_links() {
+        let root = run_script(LINKING, &["a b.bam", "-d.bam", "out", "none*"]);
+        let file = |name: &str| {
+            let path = root.path().join("work").join(name);
+            let kind = std::fs::symlink_metadata(&path)
+                .expect("a file")
+                .file_type();
+            (
+                kind.is_file(),
+                std::fs::read_to_string(&path).expect("text"),
+            )
+        };
+        for name in ["a b.bam", "-d.bam", "out/deep/.y.bam", "inputs/x.bam"] {
+            assert_eq!(file(name), (true, "reads".into()), "{name}");
+        }
+        assert_eq!(file("a b.bam.uwe"), (true, "mine".into()));
+        assert!(!file("kept.bam").0, "no output, so it stays a link");
+        let manifest = std::fs::read_to_string(root.path().join("control/manifest"));
+        assert_eq!(
+            manifest.expect("a manifest"),
+            "file a b.bam\nfile -d.bam\ndirectory out\n"
+        );
+        let control = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
+        assert_eq!(control("exit").expect("a code"), "0\n");
+        assert_eq!(control("stderr").expect("a text"), "");
+    }
+
+    const LINKING: &str = "ln -s inputs/x.bam 'a b.bam' && ln -s inputs/x.bam kept.bam && \
+                           ln -s inputs/x.bam ./-d.bam && printf mine > 'a b.bam.uwe' && \
+                           mkdir -p out/deep && ln -s ../../inputs/x.bam out/deep/.y.bam";
+
+    // The wrapper took a copy of an output outside the work folder, where nobody may write.
+    #[test]
+    fn leaves_absolute_links() {
+        let root = run_script("echo made > z.txt", &["/proc/self/exe", "z.txt"]);
+        let control = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
+        assert_eq!(control("stderr").expect("a text"), "");
+        assert_eq!(control("exit").expect("a code"), "0\n");
+        assert!(root.path().join("control/root/proc/self/exe").is_file());
+    }
+
+    // The node skips a link, so a copy that fails, as on a full disk, must fail the task. No user
+    // can read this target, also not root.
+    #[test]
+    fn lost_copies_fail() {
+        let tool = "mkdir -p out/deep && ln -s /proc/self/mem out/deep/y.bam && echo made > z.txt";
+        let root = run_script(tool, &["out", "z.txt"]);
+        let control = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
+        assert_eq!(control("exit").expect("a code"), "1\n");
+        let errors = control("stderr").expect("a text");
+        assert!(
+            errors.contains("no copy of the linked output out/deep/y.bam"),
+            "{errors}"
+        );
+        assert!(!root.path().join("work/out/deep/y.bam.uwe").exists());
+    }
+
+    /// Runs a task script with `tool` as its program in a new folder, which it returns.
+    fn run_script(tool: &str, outputs: &[&str]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("a folder");
+        let at = |name: &str| root.path().join(name).to_string_lossy().into_owned();
+        let (work, control, home) = (at("work"), at("control"), at("home"));
+        std::fs::create_dir_all(root.path().join("work/inputs")).expect("makes a folder");
+        std::fs::write(root.path().join("work/inputs/x.bam"), "reads").expect("writes");
+        let mut spec = plain_spec();
+        spec.format = task_model::FORMAT;
+        spec.arguments = ["sh", "-c", tool].map(String::from).to_vec();
+        spec.outputs = (outputs.iter())
+            .map(|pattern| task_model::OutputRule {
+                pattern: pattern.to_string(),
+            })
+            .collect();
+        let folders = Folders {
+            work: &work,
+            control: &control,
+            home: &home,
+            outbox: "",
+            owner: "",
+        };
+        let script = root.path().join("task.sh");
+        std::fs::write(&script, task_script(&spec, &folders)).expect("writes the script");
+        let ended = std::process::Command::new("sh").arg(&script).output();
+        let ended = ended.expect("sh runs");
+        let errors = String::from_utf8_lossy(&ended.stderr).into_owned();
+        assert!(ended.status.success() && errors.is_empty(), "{errors}");
+        root
     }
 
     #[test]

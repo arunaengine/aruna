@@ -501,9 +501,12 @@ impl ExecutorBackend for ApptainerBackend {
                 "output is not a regular workspace file".to_string(),
             ));
         }
-        let size = candidate.metadata().map_err(io_error)?.len();
+        let file = tokio::fs::File::open(&candidate)
+            .await
+            .map_err(|error| output_error(error, path))?;
+        let size = file.metadata().await.map_err(io_error)?.len();
         let (tx, rx) = mpsc::channel(4);
-        tokio::spawn(stream_file(candidate, tx));
+        tokio::spawn(stream_file(file, tx));
         Ok(TaskOutput {
             size,
             chunks: Box::pin(ChannelStream(rx)),
@@ -747,7 +750,8 @@ fn validate_spec(context: &FenceContext, spec: &TaskSpec) -> Result<(), BackendE
             "task image must be digest-pinned".to_string(),
         ));
     }
-    StageLayout::from_spec(spec)?;
+    let layout = StageLayout::from_spec(spec)?;
+    check_binds(&layout, spec)?;
     check_identity(spec.security.run_as, process_identity())?;
     match (spec.staging_mode, spec.security.network) {
         (StagingMode::Files, NetworkAccess::Isolated | NetworkAccess::Open)
@@ -776,6 +780,36 @@ fn validate_spec(context: &FenceContext, spec: &TaskSpec) -> Result<(), BackendE
     if let Some(extension) = spec.resources.backend_extensions.keys().next() {
         return Err(BackendError::InvalidSpec(format!(
             "backend extension `{extension}` is not supported by Apptainer"
+        )));
+    }
+    Ok(())
+}
+
+/// Apptainer splits `--bind` at commas and colons, so bound paths must avoid both.
+fn check_binds(layout: &StageLayout, spec: &TaskSpec) -> Result<(), BackendError> {
+    let session_dir = spec
+        .workdir
+        .as_deref()
+        .filter(|_| spec.session)
+        .map(Path::new);
+    let paths = layout
+        .files
+        .iter()
+        .map(|file| file.path.as_path())
+        .chain(layout.output_parents.iter().map(PathBuf::as_path))
+        .chain(session_dir);
+    for path in paths {
+        check_bind_path(path)?;
+    }
+    Ok(())
+}
+
+fn check_bind_path(path: &Path) -> Result<(), BackendError> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.contains(&b',') || bytes.contains(&b':') {
+        return Err(BackendError::InvalidSpec(format!(
+            "Apptainer bind path `{}` must not contain `,` or `:`",
+            path.display()
         )));
     }
     Ok(())
@@ -1085,9 +1119,8 @@ async fn read_log(path: &Path, limits: &LogLimits) -> Result<(Vec<u8>, u64, bool
     Ok((tail.into_bytes(), total, truncated))
 }
 
-async fn stream_file(path: PathBuf, tx: mpsc::Sender<Result<Bytes, BackendError>>) {
+async fn stream_file(mut file: tokio::fs::File, tx: mpsc::Sender<Result<Bytes, BackendError>>) {
     let result = async {
-        let mut file = tokio::fs::File::open(path).await.map_err(io_error)?;
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
             let count = file.read(&mut buffer).await.map_err(io_error)?;
@@ -1229,12 +1262,30 @@ fn remove_staging_temps(directory: &Path) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// Removes a folder, also when a job took away the right to read one of the folders in it.
 fn remove_tree(path: &Path) -> Result<(), BackendError> {
-    match std::fs::remove_dir_all(path) {
+    let mut removed = std::fs::remove_dir_all(path);
+    if (removed.as_ref()).is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) {
+        open_folders(path).map_err(io_error)?;
+        removed = std::fs::remove_dir_all(path);
+    }
+    match removed {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_error(error)),
     }
+}
+
+/// Gives the owner access to `folder` and all folders in it. Links are not followed.
+fn open_folders(folder: &Path) -> std::io::Result<()> {
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            open_folders(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn remove_cgroup(path: &Path) -> Result<(), BackendError> {
@@ -1249,13 +1300,16 @@ fn io_error(error: std::io::Error) -> BackendError {
     BackendError::Api(format!("Apptainer backend: {error}"))
 }
 
-/// The task has ended, so a later fetch finds the same workspace and a missing output is final.
+/// The task has ended, so a missing or unreadable output in its workspace is final.
 fn output_error(error: std::io::Error, path: &str) -> BackendError {
     // A link that points to itself never leads to a file either.
     let looped = error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error());
-    match looped || error.kind() == std::io::ErrorKind::NotFound {
-        true => BackendError::InvalidSpec(format!("output path `{path}` does not exist")),
-        false => io_error(error),
+    if looped || error.kind() == std::io::ErrorKind::NotFound {
+        BackendError::InvalidSpec(format!("output path `{path}` does not exist"))
+    } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+        BackendError::InvalidSpec(format!("output path `{path}` is not readable: {error}"))
+    } else {
+        io_error(error)
     }
 }
 
@@ -1277,11 +1331,13 @@ fn list_workspace(
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(io_error(error)),
+            Err(error) => return Err(folder_error(root, &directory, error)),
         };
         for entry in entries {
-            let entry = entry.map_err(io_error)?;
-            let file_type = entry.file_type().map_err(io_error)?;
+            let entry = entry.map_err(|error| folder_error(root, &directory, error))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|error| folder_error(root, &directory, error))?;
             if file_type.is_symlink() {
                 continue;
             }
@@ -1317,6 +1373,18 @@ fn list_workspace(
     }
     matched.sort();
     Ok(matched)
+}
+
+fn folder_error(root: &Path, directory: &Path, error: std::io::Error) -> BackendError {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        let folder = directory
+            .strip_prefix(root)
+            .map(|relative| format!("/{}", relative.display()))
+            .unwrap_or_else(|_| directory.display().to_string());
+        BackendError::InvalidSpec(format!("output folder `{folder}` is not readable: {error}"))
+    } else {
+        io_error(error)
+    }
 }
 
 #[cfg(test)]

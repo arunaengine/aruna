@@ -529,6 +529,40 @@ fn step_saves_results() {
     assert!(step_saves(&mut none).is_empty());
 }
 
+// A staged input that a step names as its result is saved as the step left it, beside a new file.
+// One that it does not name stays out, and so do all of a step that failed.
+#[test]
+fn named_inputs_saved() {
+    let paths = ["in/ref.fa", "in/x.bam", "in/x.bam.bai"];
+    for (code, manifest, expected) in [
+        ("0\n", "file in/x.bam\nfile in/x.bam.bai\n", &paths[1..]),
+        ("0\n", "directory in\n", &paths[..]),
+        ("0\n", "directory .\n", &paths[..]),
+        ("0\n", "file in/x.bam.bai\n", &paths[2..]),
+        ("1\n", "file in/x.bam\n", &paths[2..]),
+    ] {
+        let (mut capture, _) = step_capture(&["exit", "manifest"]);
+        let scope = Arc::get_mut(&mut capture.scope).expect("the only owner");
+        for path in &paths[..2] {
+            let mut input = spec_with_input().inputs.remove(0);
+            input.container_path = Some(format!("/uwe/work/{path}"));
+            Arc::make_mut(&mut scope.spec).inputs.push(input);
+        }
+        answer_control(&mut capture, code).unwrap();
+        if code == "0\n" {
+            answer_control(&mut capture, manifest).unwrap();
+        }
+        let listed = paths.map(|path| format!("/uwe/work/{path}")).to_vec();
+        capture
+            .next(compute(ComputeAnswer::Outputs(Ok(listed))))
+            .unwrap();
+        let saved: Vec<_> = (capture.selections.iter())
+            .filter_map(|output| output.container_path.strip_prefix("/uwe/work/"))
+            .collect();
+        assert_eq!(saved, expected, "{code}{manifest}");
+    }
+}
+
 // A step that failed keeps the first files of its whole work folder. So does one without an exit
 // file, which is never fetched, as some backends answer a missing file like an outage.
 #[test]

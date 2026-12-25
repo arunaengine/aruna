@@ -3147,6 +3147,7 @@ async fn resumes_directory_values() {
                 blake3: [7; 32],
                 etag: None,
                 hashes: Default::default(),
+                policies: Vec::new(),
                 encrypted: false,
             },
         )))

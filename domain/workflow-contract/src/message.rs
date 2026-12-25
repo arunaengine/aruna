@@ -107,6 +107,10 @@ pub struct RunStartPayload {
     /// Base output URI (`aruna://<bucket>` or `aruna://<bucket>/<prefix>`) for directory outputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_prefix: Option<String>,
+    /// The node copies a task's file from another node itself, with the placement policies of the
+    /// file. An older node does not, so such a file goes there as an upload.
+    #[serde(default)]
+    pub gathers_files: bool,
 }
 
 /// How a run ended.

@@ -20,6 +20,7 @@ use aruna_core::structs::execution::job::input::{AREA_FOLDER, is_run_area};
 use aruna_core::structs::execution::workflow_run::{RunFile, RunOrigin, WorkflowRunRecord};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::{
     BackendLocation, BucketInfo, bucket_permission_path, object_permission_path,
 };
@@ -1010,6 +1011,8 @@ pub struct WriteObjectOperation {
         BackendStream<Result<Bytes, aruna_core::stream::StreamError>>,
         u64,
     )>,
+    /// The placement policies of the copied source, which the copy keeps.
+    policies: Vec<PlacementPolicyRef>,
     ids: IdMint,
     now_ms: u64,
     step: WriteStep,
@@ -1185,11 +1188,18 @@ impl Operation for WriteObjectOperation {
                     Err(error) => return Err(CatalogError::Storage(error.to_string())),
                 };
                 self.stream = Some((object.blob, object.info.size));
+                self.policies = object.source_policies;
                 self.put(*parts)
             }
             WriteStep::Remote(parts) => match remote::read_answer(result)? {
-                Ok(BaoReadOutput::Stream { blob, size, .. }) => {
+                Ok(BaoReadOutput::Stream {
+                    blob,
+                    size,
+                    policies,
+                    ..
+                }) => {
                     self.stream = Some((blob, size));
+                    self.policies = policies;
                     self.put(*parts)
                 }
                 Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => {
@@ -1236,6 +1246,7 @@ impl WriteObjectOperation {
             delivered: None,
             source: None,
             stream: None,
+            policies: Vec::new(),
             ids: IdMint::default(),
             now_ms: 0,
             step: WriteStep::Target,
@@ -1310,6 +1321,7 @@ impl WriteObjectOperation {
             routing,
         })
         .with_restrictions(self.run.path_restrictions.clone())
+        .with_inherited_policies(std::mem::take(&mut self.policies))
         .with_version_origin(Some(VersionOrigin::Job {
             run_id: self.run.run_id,
             started_by: Some(self.run.created_by),
