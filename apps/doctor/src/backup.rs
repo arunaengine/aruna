@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::bundle::{CONFIG_FILES, CONFIG_KEYSPACE, CONTENT_KEYSPACE, MANIFEST_KEYSPACE, NODE_KEY};
-use crate::bundle::{check_bundle, config_root, content_root};
+use crate::bundle::{NO_UPGRADE, check_bundle, config_root, content_root};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
 use crate::repair::floor_repair::clock_floor;
@@ -415,17 +415,16 @@ fn open_section(
         CONFIG_KEYSPACE => return Ok((Section::Config(config_root(target)), CONFIG_KEYSPACE)),
         _ => {}
     }
-    // Earlier releases kept the document sync rows and the graphs in databases of their own.
-    for (prefix, space) in [
-        (MAIN_PREFIX, ""),
-        (SYNC_PREFIX, SYNC_SPACE_PREFIX),
-        (METADATA_PREFIX, GRAPH_SPACE_PREFIX),
-    ] {
-        if let Some(keyspace) = name.strip_prefix(prefix) {
-            let keyspace = format!("{space}{keyspace}");
-            let rows = main.keyspace(&keyspace, KeyspaceOptions::default())?;
-            return Ok((Section::Store(RowWriter::new(main, rows)), prefix));
-        }
+    if let Some(keyspace) = name.strip_prefix(MAIN_PREFIX) {
+        let rows = main.keyspace(keyspace, KeyspaceOptions::default())?;
+        return Ok((Section::Store(RowWriter::new(main, rows)), MAIN_PREFIX));
+    }
+    // Only earlier releases kept these rows in databases of their own.
+    if name.starts_with(SYNC_PREFIX) || name.starts_with(METADATA_PREFIX) {
+        let message = format!(
+            "an earlier release wrote this backup, so restore it with that release: {NO_UPGRADE}"
+        );
+        return Err(std::io::Error::other(message).into());
     }
     Err(BackupError::InvalidStructure("unknown keyspace in backup"))
 }
@@ -449,14 +448,13 @@ mod tests {
     use super::{DatabaseKind, restore_backup};
     use crate::bundle::tests::identity;
     use crate::tests::fixtures::{built_kinds, named_kind};
-    use crate::tests::fixtures::{open_database, open_graphs, open_sync};
+    use crate::tests::fixtures::{open_database, open_graphs};
     use aruna::backup::{BackupSources, write_backup};
     use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
     use aruna_core::id::NodeId;
     use aruna_core::keyspaces::{
-        CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, METADATA_ACTOR_KEYSPACE, NODE_STATE_KEY,
-        NODE_STATE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
-        SYNC_SPACE_PREFIX,
+        CHECK_QUEUE_KEYSPACE, METADATA_ACTOR_KEYSPACE, NODE_STATE_KEY, NODE_STATE_KEYSPACE,
+        S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
     };
     use aruna_core::metadata::MetadataActor;
     use aruna_core::node::state::{SetDrainOperation, author_series_row, decode_series};
@@ -470,14 +468,11 @@ mod tests {
     use aruna_runner::driver::{DriverContext, drive, node_facts};
     use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, METADATA_PREFIX, SYNC_PREFIX};
     use aruna_storage::storage::worker::FjallStorage;
-    use commonstorage::backup::{BackupReader, BackupRecord, BackupWriter};
+    use commonstorage::backup::BackupWriter;
     use commonstorage::{Database, KeyspaceOptions, Readable};
     use std::path::Path;
     use ulid::Ulid;
 
-    /// A backup of the node in [`open_source`] at second 11, written by the last release that had
-    /// a stream format and databases of its own.
-    const OLD_BACKUP: &[u8] = include_bytes!("../tests/fixtures/old_node.backup");
     /// A keyspace of document sync in the node database.
     const SYNC_ROWS: &str = "sync/backup-test";
     /// A keyspace of the metadata graphs in the node database.
@@ -599,51 +594,26 @@ mod tests {
         }
     }
 
-    // Every row of a backup of three databases is in the restored one of either kind, and Irokle,
-    // Craqle and Git find what they need in it.
+    // This release would mix the rows of three databases or miss some, so it takes none.
     #[test]
-    fn old_backup_restores() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("old.backup");
-        std::fs::write(&file, OLD_BACKUP).unwrap();
-        for kind in built_kinds() {
-            let target = dir.path().join(kind.label());
-            let restored = restore_backup(&file, &target, kind).unwrap();
-            assert_eq!(restored.stats.created_unix_seconds, 11);
-            let main = open_database(&target);
-            let (mut reader, mut rows) = (BackupReader::new(OLD_BACKUP).unwrap(), None);
-            let mut found = 0;
-            while let Some(record) = reader.next_record().unwrap() {
-                match record {
-                    BackupRecord::Keyspace(name) => {
-                        let mut stores = [
-                            (MAIN_PREFIX, ""),
-                            (SYNC_PREFIX, SYNC_SPACE_PREFIX),
-                            (METADATA_PREFIX, GRAPH_SPACE_PREFIX),
-                        ]
-                        .into_iter();
-                        rows = stores.find_map(|(prefix, space)| {
-                            let name = format!("{space}{}", name.strip_prefix(prefix)?);
-                            Some(main.existing_keyspace(&name).unwrap().expect("a keyspace"))
-                        });
-                    }
-                    BackupRecord::Entry { key, value } => {
-                        if let Some(rows) = &rows {
-                            let stored = rows.get(&key).unwrap();
-                            assert_eq!(stored.as_deref(), Some(&value[..]), "{}", rows.name());
-                            found += 1;
-                        }
-                    }
-                    BackupRecord::EndKeyspace => {}
-                }
+    fn refuses_old_backup() {
+        for section in [SYNC_PREFIX, METADATA_PREFIX] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut writer = BackupWriter::new(Vec::new(), 11).unwrap();
+            for name in [MAIN_PREFIX, section] {
+                writer.begin_keyspace(&format!("{name}records")).unwrap();
+                writer.entry(b"key", b"row").unwrap();
+                writer.end_keyspace().unwrap();
             }
-            assert!(found > 5, "{kind}: {found} rows");
-            open_sync(&main);
-            let graphs = open_graphs(&main, &target.join("craqle"));
-            let graphs = graphs.store_database();
-            assert_eq!(read_value(&graphs, GRAPH_ROWS, "key").unwrap(), b"metadata");
-            let head = std::fs::read(target.join("git/one.git/HEAD")).unwrap();
-            assert_eq!(head, b"ref: refs/heads/main\n");
+            let file = dir.path().join("old.backup");
+            std::fs::write(&file, writer.finish().unwrap().0).unwrap();
+            let target = dir.path().join("restored");
+            let refused = restore_backup(&file, &target, named_kind()).err().unwrap();
+            assert!(
+                refused.to_string().contains("with that release"),
+                "{refused}"
+            );
+            assert!(!target.exists() && !staging_left(dir.path()));
         }
     }
 
