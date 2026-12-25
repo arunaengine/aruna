@@ -12,6 +12,7 @@ use aruna_core::automation::record::{
 };
 use aruna_core::automation::scope::{Audience, Scope};
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+use aruna_core::effects::StorageEffect;
 use aruna_core::job_request::SubmitJobError;
 use aruna_core::keyspaces::{
     APPLETS_KEYSPACE, AUTOMATION_INTENTS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, AUTOMATIONS_KEYSPACE,
@@ -45,7 +46,7 @@ use super::run_stage::{StartStageRun, parse_inputs, render_json, run_idempotency
 use super::runner::StepFiringsOperation;
 use super::start::{StartEventsOperation, StartManualOperation, new_firing_rows};
 use super::upkeep::AutoUpkeepOperation;
-use super::{AutomationError, automation_auth_for};
+use super::{AutomationAccessOperation, AutomationError, Need, automation_auth_for};
 use crate::applets::AppletError;
 use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::submit::SubmitJobSpec;
@@ -1359,6 +1360,108 @@ async fn pause_keeps_rights() {
     assert_eq!(deleted.role_id, None);
     let refused = deliver_result(&env, &run).await;
     assert_eq!(refused, Err(CatalogError::Forbidden));
+}
+
+/// Ends a firing: its last state is stored and nothing lists it as active any more.
+async fn end_firing(env: &Env, mut firing: Firing) {
+    firing.state = FiringState::Succeeded;
+    write_firing(env, &firing).await;
+    let row = (AUTOMATION_RUNS_KEYSPACE, active_key(firing.firing_id));
+    let effect = StorageEffect::BatchDelete {
+        deletes: vec![row],
+        txn_id: None,
+    };
+    env.ctx.storage_handle.send_storage_effect(effect).await;
+}
+
+#[tokio::test]
+async fn change_keeps_runs() {
+    // A changed automation keeps the rights of a run on its earlier version until that run ends,
+    // also when it is paused meanwhile. Then an upkeep takes them, and nothing gives them back.
+    for paused in [false, true] {
+        let env = Env::new().await;
+        let (id, run) = delivering_auto(&env).await;
+        let get = |env: &Env| AutomationAccessOperation::new(&env.owner, id, env.node, Need::Read);
+        let auto = drive(get(&env), &env.ctx).await.unwrap();
+        let mut firing = manual_firing(Ulid::from_bytes([160; 16]), &auto, &auto.spec, &env, 10);
+        firing.stages[0].state = StageState::Running;
+        write_firing(&env, &firing).await;
+
+        let mut spec = auto.spec.clone();
+        let StageKind::Run { output_prefix, .. } = &mut spec.stages[0].kind else {
+            panic!("a run stage");
+        };
+        *output_prefix = Some("later".into());
+        let later = object_permission_path(env.realm, env.group, env.node, "out", "later");
+        spec.scope.write = vec![format!("{later}/**")];
+        let update = |spec| AutomationChange::Update {
+            name: None,
+            description: Some("changed".into()),
+            spec,
+            workflow_id: None,
+        };
+        change_auto(&env, id, update(Some(spec.clone()))).await;
+        change_auto(&env, id, AutomationChange::Approve).await;
+        assert_eq!(deliver_result(&env, &run).await, Ok(()), "the run goes on");
+        if paused {
+            change_auto(&env, id, AutomationChange::Pause(PauseReason::Owner)).await;
+        }
+        let upkeep = || AutoUpkeepOperation::new((env.node, env.realm), 100);
+        assert_eq!(drive(upkeep(), &env.ctx).await.unwrap().repaired, 0);
+        assert_eq!(deliver_result(&env, &run).await, Ok(()), "still open");
+
+        end_firing(&env, firing.clone()).await;
+        assert_eq!(drive(upkeep(), &env.ctx).await.unwrap().repaired, 1);
+        let refused = Err(CatalogError::Forbidden);
+        assert_eq!(deliver_result(&env, &run).await, refused, "ended");
+        let auto = drive(get(&env), &env.ctx).await.unwrap();
+        let own = auto.role_paths(env.realm, env.node).into_iter().collect();
+        assert_eq!(env.group_auth().await.roles[&id].permissions, own);
+
+        // The ended run is started again, the automation changed and synced: nothing comes back.
+        write_firing(&env, &firing).await;
+        change_auto(&env, id, update(None)).await;
+        drive(upkeep(), &env.ctx).await.unwrap();
+        assert_eq!(deliver_result(&env, &run).await, refused, "started again");
+    }
+}
+
+#[tokio::test]
+async fn change_ends_rights() {
+    // Without a run that goes on, a change takes the earlier rights away at once, and an upkeep
+    // brings back no role that an administrator removed.
+    let env = Env::new().await;
+    let (id, run) = delivering_auto(&env).await;
+    let get = AutomationAccessOperation::new(&env.owner, id, env.node, Need::Read);
+    let auto = drive(get, &env.ctx).await.unwrap();
+    let firing = manual_firing(Ulid::from_bytes([161; 16]), &auto, &auto.spec, &env, 10);
+    end_firing(&env, firing).await;
+    let mut spec = auto.spec.clone();
+    spec.scope.write = Vec::new();
+    spec.stages = env.base_spec().stages;
+    spec.scope.audiences = vec![Audience::GroupAdmins];
+    let update = AutomationChange::Update {
+        name: None,
+        description: None,
+        spec: Some(spec),
+        workflow_id: None,
+    };
+    change_auto(&env, id, update).await;
+    change_auto(&env, id, AutomationChange::Approve).await;
+    let refused = Err(CatalogError::Forbidden);
+    assert_eq!(deliver_result(&env, &run).await, refused);
+
+    let remove = RemoveGroupOperation::new(RemoveGroupConfig {
+        auth_context: env.owner.clone(),
+        actor: env.actor(),
+        realm_id: env.realm,
+        group_id: env.group,
+        role_id: id,
+    });
+    drive(remove, &env.ctx).await.unwrap();
+    let upkeep = AutoUpkeepOperation::new((env.node, env.realm), 100);
+    assert_eq!(drive(upkeep, &env.ctx).await.unwrap().repaired, 0);
+    assert!(!env.group_auth().await.roles.contains_key(&id));
 }
 
 #[tokio::test]

@@ -4,13 +4,17 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use aruna_core::automation::firing::Firing;
+use aruna_core::automation::keys::firing_key;
 use aruna_core::automation::record::Automation;
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::AUTOMATION_RUNS_KEYSPACE;
 use aruna_core::operation::Operation;
-use aruna_core::structs::identity::auth::{Actor, AuthContext, Role};
+use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission, Role};
+use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::types::RoleId;
+use aruna_core::types::{Key, KeySpace, RoleId, Value};
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::groups::add_role::{AddRoleConfig, AddRoleOperation};
 use aruna_ops_identity::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
@@ -19,20 +23,40 @@ use aruna_ops_identity::users::service_account::create::{
     CreateServiceConfig, CreateServiceOperation,
 };
 
-use super::AutomationError;
 use super::change::{AutomationChange, WriteAutoOperation};
-use crate::plugins::account::{AccountError, AccountStanding, approver_actor, step};
+use super::firing_reads::decode_ulid;
+use super::{AutomationError, active_page};
+use crate::plugins::account::{AccountError, AccountStanding, ReadGroupAuth, approver_actor, step};
 
-/// Synchronizes an automation's service account and role using its human approver's authority.
+/// The permission of each path of a role.
+type Paths = HashMap<String, Permission>;
+
+/// Synchronizes an automation's service account and role using its human approver's authority. The
+/// role holds the approved scope and what it still holds of the scopes of firings that go on.
 #[derive(Debug, PartialEq)]
 pub struct SyncIdentityOperation {
     auto: Automation,
+    /// The record is in step or a pause holds the role, so rights are only taken away.
+    trims: bool,
+    /// The paths of the role as it is stored, then as it shall be.
+    paths: Paths,
+    step: Step,
     actor: Option<Actor>,
     account: UserId,
     role_id: RoleId,
     tasks: VecDeque<Task>,
     target: (Option<UserId>, Option<RoleId>),
     now_secs: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Role,
+    /// Collects the rows of the automation's firings that go on.
+    Active(Vec<(KeySpace, Key)>),
+    Scopes,
+    Standing,
+    Tasks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,23 +78,44 @@ impl Operation for SyncIdentityOperation {
     }
 
     fn first(&mut self) -> Result<Next<Automation>, AutomationError> {
-        Ok(Next::Call(IoCall::child(AccountStanding {
-            account: self.account,
-            group_id: self.auto.group_id,
-            approver: self.actor.clone(),
-            wanted: self.auto.wants_account(),
-            asking: None,
-        })))
+        Ok(Next::Call(IoCall::child(ReadGroupAuth(self.auto.group_id))))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutomationError> {
-        let Some(done) = self.tasks.pop_front() else {
-            let standing = result.child::<(Option<bool>, Option<Actor>), AccountError>()?;
-            let active;
-            (active, self.actor) = standing.map_err(|error| AutomationError::Storage(error.0))?;
-            self.tasks = self.plan(active);
-            return self.next_task();
-        };
+        let storage = |error: AccountError| AutomationError::Storage(error.0);
+        match std::mem::replace(&mut self.step, Step::Tasks) {
+            Step::Role => {
+                let group = result.child::<Option<GroupAuthorizationDocument>, AccountError>()?;
+                let role = (group.map_err(storage)?)
+                    .and_then(|mut group| group.roles.remove(&self.role_id));
+                self.paths = role.map(|role| role.permissions).unwrap_or_default();
+                self.step = Step::Active(Vec::new());
+                return Ok(Next::Call(active_page(None)));
+            }
+            Step::Active(mut reads) => {
+                let (rows, next) = result.page()?;
+                let id = self.auto.automation_id;
+                let own = (rows.iter()).filter(|(_, value)| decode_ulid(value) == Some(id));
+                let firings = own.filter_map(|(key, _)| decode_ulid(key.get(1..)?));
+                reads.extend(firings.map(|own| (AUTOMATION_RUNS_KEYSPACE, firing_key(id, own))));
+                if next.is_some() {
+                    self.step = Step::Active(reads);
+                    return Ok(Next::Call(active_page(next)));
+                }
+                self.step = Step::Scopes;
+                return Ok(Next::Call(IoCall::Read(reads)));
+            }
+            Step::Scopes => return self.settle(result.values()?),
+            Step::Standing => {
+                let standing = result.child::<(Option<bool>, Option<Actor>), AccountError>()?;
+                let active;
+                (active, self.actor) = standing.map_err(storage)?;
+                self.tasks = self.plan(active);
+                return self.next_task();
+            }
+            Step::Tasks => {}
+        }
+        let done = self.tasks.pop_front().ok_or(IoError::Unfinished)?;
         match done {
             Task::Record => self.auto = result.child::<Automation, AutomationError>()??,
             _ => result.child::<(), String>()?.map_err(|reason| {
@@ -90,6 +135,9 @@ impl SyncIdentityOperation {
         let (account, role_id) = identity_ids(auto, realm_id);
         Self {
             auto: auto.clone(),
+            trims: auto.wants_account() && !auto.needs_identity_sync(),
+            paths: Paths::new(),
+            step: Step::Role,
             actor: approver_actor(auto.granter(), (node_id, realm_id)),
             account,
             role_id,
@@ -99,7 +147,49 @@ impl SyncIdentityOperation {
         }
     }
 
+    /// Decides the paths of the role. A firing that goes on keeps what the role still holds of the
+    /// scope it is pinned to; what is gone never comes back with it.
+    fn settle(&mut self, rows: Vec<Option<Value>>) -> Result<Next<Automation>, AutomationError> {
+        let (realm_id, node) = (self.account.realm_id, self.auto.host_node);
+        let mut own = Paths::new();
+        widen(&mut own, self.auto.role_paths(realm_id, node));
+        let mut needed = own.clone();
+        for row in rows.iter().flatten() {
+            let firing = Firing::from_bytes(row)?;
+            if !firing.state.is_terminal() {
+                let paths = self.auto.role_paths_for(&firing.spec, realm_id, node);
+                widen(&mut needed, paths);
+            }
+        }
+        let stored = self.paths.clone();
+        self.paths.retain(|path, held| {
+            if let (Permission::WRITE, Some(needed)) = (&held, needed.get(path)) {
+                *held = needed.clone();
+            }
+            needed.contains_key(path)
+        });
+        if self.trims && self.paths == stored {
+            return Ok(Next::Done(self.auto.clone()));
+        }
+        if !self.trims {
+            widen(&mut self.paths, own);
+        }
+        self.step = Step::Standing;
+        Ok(Next::Call(IoCall::child(AccountStanding {
+            account: self.account,
+            group_id: self.auto.group_id,
+            approver: self.actor.clone(),
+            wanted: self.auto.wants_account() && !self.trims,
+            asking: None,
+        })))
+    }
+
     fn plan(&mut self, active: Option<bool>) -> VecDeque<Task> {
+        if self.trims {
+            // The record notes it, so a change made meanwhile is left behind and synced again.
+            self.target = (self.auto.account, self.auto.role_id);
+            return VecDeque::from([Task::SetRole, Task::Record]);
+        }
         let wanted = self.auto.wants_account();
         let mut tasks = VecDeque::new();
         match (wanted, active) {
@@ -149,15 +239,10 @@ impl SyncIdentityOperation {
             Task::Activate => status(true),
             Task::Deactivate => status(false),
             Task::SetRole => {
-                let permissions: HashMap<_, _> = self
-                    .auto
-                    .role_paths(actor.realm_id, self.auto.host_node)
-                    .into_iter()
-                    .collect();
                 let role = Role {
                     role_id: self.role_id,
                     name: format!("automation {}", self.auto.name),
-                    permissions,
+                    permissions: self.paths.clone(),
                     assigned_users: HashSet::from([self.account]),
                 };
                 step(AddRoleOperation::new(AddRoleConfig {
@@ -201,6 +286,15 @@ impl SyncIdentityOperation {
             AutomationError::Conflict("no approver granted this automation".into())
         })?;
         Ok(Next::Call(self.call(task, &actor)))
+    }
+}
+
+/// Adds `more` to `paths`: WRITE replaces what a path had, READ any denial.
+fn widen(paths: &mut Paths, more: impl IntoIterator<Item = (String, Permission)>) {
+    for (path, permission) in more {
+        if paths.get(&path) != Some(&Permission::WRITE) {
+            paths.insert(path, permission);
+        }
     }
 }
 

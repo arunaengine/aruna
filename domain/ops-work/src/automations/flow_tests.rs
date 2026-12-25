@@ -186,7 +186,7 @@ impl Env {
         .await;
     }
 
-    async fn group_auth(&self) -> GroupAuthorizationDocument {
+    pub(super) async fn group_auth(&self) -> GroupAuthorizationDocument {
         let row = self.read_row(AUTH_KEYSPACE, &self.group.to_bytes()).await;
         GroupAuthorizationDocument::from_bytes(&row.unwrap()).unwrap()
     }
