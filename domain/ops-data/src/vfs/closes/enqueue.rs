@@ -42,6 +42,8 @@ pub struct EnqueueCloseOperation {
     draft: Option<(BucketScope, u64, Ulid, u64)>,
     sealed_size: u64,
     inserted: bool,
+    /// The file changed during a copy, so the next copy keeps the permit and surely ends.
+    changed: bool,
     failure: Option<VfsError>,
 }
 
@@ -61,6 +63,7 @@ impl EnqueueCloseOperation {
             draft: None,
             sealed_size: 0,
             inserted: false,
+            changed: false,
             failure: None,
         }
     }
@@ -82,6 +85,10 @@ impl Operation for EnqueueCloseOperation {
             EnqueueStep::LookupInstance => self.refresh_record(result),
             EnqueueStep::BeginDraft => self.plan_draft(result),
             EnqueueStep::AuthorizeBase => self.grant_base(result),
+            EnqueueStep::Released => {
+                vfs_event(result)?;
+                self.step_draft()
+            }
             EnqueueStep::ReadBase => self.collect_base(result),
             EnqueueStep::CollectBase => self.fill_draft(result),
             EnqueueStep::FillDraft => self.continue_draft(result),
@@ -96,7 +103,7 @@ impl Operation for EnqueueCloseOperation {
             EnqueueStep::CleanupAbort => self.remove_draft(result),
             EnqueueStep::CleanupRemove => {
                 log_cleanup(result, false, "enqueue_remove")?;
-                Err(self.failure.take().unwrap_or(VfsError::Conflict))
+                self.failure.take().map_or_else(|| self.lookup(), Err)
             }
         }
     }
@@ -141,16 +148,16 @@ impl EnqueueCloseOperation {
     /// Looks up the live instance once the permit is held.
     fn lookup_instance(&mut self, result: IoResult) -> EnqueueTurn {
         match self.held.permit_taken(result) {
-            Ok(()) => {
-                let lookup = LookupInstanceOperation::new(
-                    self.record.scope.clone(),
-                    InstanceTarget::Instance(self.record.instance_id),
-                );
-                self.call(EnqueueStep::LookupInstance, IoCall::child(lookup))
-            }
+            Ok(()) => self.lookup(),
             Err(VfsError::Vfs(VfsFailure::Unconfigured)) => self.insert_record(),
             Err(error) => Err(error),
         }
+    }
+
+    fn lookup(&mut self) -> EnqueueTurn {
+        let target = InstanceTarget::Instance(self.record.instance_id);
+        let lookup = LookupInstanceOperation::new(self.record.scope.clone(), target);
+        self.call(EnqueueStep::LookupInstance, IoCall::child(lookup))
     }
 
     /// Refreshes the record from the live instance and seals a dirty overlay first.
@@ -167,7 +174,21 @@ impl EnqueueCloseOperation {
                     .delete_pending
                     .then(|| summary.disposition_owner.clone())
                     .flatten();
-                if !should_seal(self.record.write, self.record.delete_on_close, &summary) {
+                let seals = should_seal(self.record.write, self.record.delete_on_close, &summary);
+                // A copy made without the permit holds only while the file is as it was before.
+                if let Some(before) = self.summary.take() {
+                    let same = seals
+                        && summary.identity == before.identity
+                        && summary.base_version == before.base_version
+                        && summary.edit_generation == before.edit_generation;
+                    if !same {
+                        self.changed = true;
+                        return self.drop_draft();
+                    }
+                    self.summary = Some(summary);
+                    return self.step_draft();
+                }
+                if !seals {
                     return self.insert_record();
                 }
                 let base = stage_base_of(&summary, self.record.version_id)?;
@@ -190,6 +211,7 @@ impl EnqueueCloseOperation {
                 };
                 self.call(EnqueueStep::BeginDraft, vfs_call(begin))
             }
+            Ok(None) if self.draft.is_some() => self.drop_draft(),
             Ok(None) | Err(VfsError::Vfs(VfsFailure::Unconfigured)) => self.insert_record(),
             Err(error) => Err(error),
         }
@@ -237,7 +259,15 @@ impl EnqueueCloseOperation {
         match grant_of(result) {
             Ok(grant) => {
                 self.base_grant = Some(grant);
-                self.step_draft()
+                // Every open of the bucket waits for the permit, so it goes during the copy.
+                let release = match self.changed {
+                    true => None,
+                    false => self.held.release().pop(),
+                };
+                match release {
+                    Some(release) => self.call(EnqueueStep::Released, release),
+                    None => self.step_draft(),
+                }
             }
             Err(error) => self.fail_or_cleanup(error),
         }
@@ -372,17 +402,24 @@ impl EnqueueCloseOperation {
     }
 
     fn fail_or_cleanup(&mut self, error: VfsError) -> EnqueueTurn {
-        if let Some((scope, instance_id, stage_id, generation)) = self.draft.clone() {
-            self.failure = Some(error);
-            let abort = VfsEffect::AbortCheckpoint {
-                scope,
-                instance_id,
-                stage_id,
-                generation,
-            };
-            return self.call(EnqueueStep::CleanupAbort, vfs_call(abort));
+        if self.draft.is_none() {
+            return Err(error);
         }
-        Err(error)
+        self.failure = Some(error);
+        self.drop_draft()
+    }
+
+    /// Removes the draft, then fails with `failure` or else starts again.
+    fn drop_draft(&mut self) -> EnqueueTurn {
+        let draft = self.draft.clone().ok_or(VfsError::Conflict)?;
+        let (scope, instance_id, stage_id, generation) = draft;
+        let abort = VfsEffect::AbortCheckpoint {
+            scope,
+            instance_id,
+            stage_id,
+            generation,
+        };
+        self.call(EnqueueStep::CleanupAbort, vfs_call(abort))
     }
 
     fn step_draft(&mut self) -> EnqueueTurn {
@@ -399,6 +436,11 @@ impl EnqueueCloseOperation {
             let context = smb_context(self.serving, &self.record, self.now_ms);
             let call = range_read(&context, grant, &summary.key, version_id, range);
             return self.call(EnqueueStep::ReadBase, call);
+        }
+        if self.held.permit.is_none() {
+            let scope = self.record.scope.clone();
+            let permit = VfsEffect::AcquirePermit { scope };
+            return self.call(EnqueueStep::Permit, vfs_call(permit));
         }
         let Some((scope, instance_id, stage_id, generation)) = self.draft.clone() else {
             return Err(VfsError::Conflict);
@@ -420,6 +462,7 @@ enum EnqueueStep {
     LookupInstance,
     BeginDraft,
     AuthorizeBase,
+    Released,
     ReadBase,
     CollectBase,
     FillDraft,
