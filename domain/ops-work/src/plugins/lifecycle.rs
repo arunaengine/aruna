@@ -34,7 +34,7 @@ use super::install::{
 };
 use super::matcher::Target;
 use super::records::{InstallEntryConfig, InstallEntryOperation, ReadEntry, RecordError};
-use super::rules::RulesFailure;
+use super::rules::{RetireRules, RulesFailure};
 use super::settings::check_settings;
 use aruna_ops_identity::auth::install_access::{Grants, parse_grants, patterns_for};
 use aruna_ops_identity::realm::mutate_placement::node_kind;
@@ -698,11 +698,15 @@ impl LoadInstall {
     }
 }
 
-/// Writes the audited `preparing` record of a role change, then settles it.
+/// Writes the audited `preparing` record of a role change, removes the rules on group secrets it
+/// binds no more, then settles it.
 #[derive(Debug, PartialEq)]
 struct CommitChange {
     caller: InstallCaller,
     expected: u64,
+    /// The install with only the bindings the change drops.
+    dropped: Option<PluginInstall>,
+    retiring: bool,
     next: Option<PluginInstall>,
     action: AdminAuditAction,
     ids: IdMint,
@@ -734,7 +738,16 @@ impl Operation for CommitChange {
         let Some(next) = self.next.take() else {
             return Ok(Next::Done(settled_answer(result)?));
         };
-        written(result)?;
+        match self.retiring {
+            true => result.child::<(), RulesFailure>()?.unwrap_or_default(),
+            false => written(result)?,
+        }
+        if let Some(dropped) = self.dropped.take() {
+            (self.retiring, self.next) = (true, Some(next));
+            let (actor, now_ms) = (&self.caller.actor, self.caller.now_ms);
+            let retire = RetireRules::new(actor, &dropped, now_ms);
+            return Ok(Next::Call(IoCall::child(retire)));
+        }
         let settle = SettleInstall::new(self.caller.clone(), next, None);
         Ok(Next::Call(IoCall::child(settle)))
     }
@@ -747,9 +760,13 @@ impl CommitChange {
         next: PluginInstall,
         action: AdminAuditAction,
     ) -> IoCall {
+        let mut dropped = current.clone();
+        (dropped.secrets).retain(|slot, binding| next.secrets.get(slot) != Some(binding));
         IoCall::child(Self {
             caller: caller.clone(),
             expected: current.revision,
+            dropped: Some(dropped).filter(|install| !install.secrets.is_empty()),
+            retiring: false,
             next: Some(next),
             action,
             ids: IdMint::default(),
