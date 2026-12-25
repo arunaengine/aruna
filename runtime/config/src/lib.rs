@@ -20,7 +20,7 @@ use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::identity::auth::NodeCapabilities;
 use aruna_core::structs::identity::realm::{
     DynamicDiscoveryMethod, OidcProviderConfig, RealmConfigDocument, RealmDiscoveryConfig, RealmId,
-    RelayPolicy,
+    RelayPolicy, default_discovery_config,
 };
 use aruna_core::structs::storage::backends::NodeBackendsConfig;
 use aruna_core::structs::storage::blob::BlobTimeoutConfig;
@@ -622,17 +622,11 @@ fn realm_network_config(
     ),
     SetupError,
 > {
-    let Some(realm_config) = realm_config else {
-        return Ok((
-            Vec::new(),
-            Vec::new(),
-            DiscoveryMethod::N0Dns,
-            RelayMethod::N0,
-        ));
-    };
-
+    // A node that joins has no settings of its realm before its next start. With the usual ones it
+    // publishes its address in the realm too, so its peers don't depend on the public service.
+    let usual = default_discovery_config();
     let nodes = realm_config
-        .nodes
+        .map_or(&[][..], |config| &config.nodes)
         .iter()
         .map(|node| iroh::PublicKey::from_str(&node.node_id))
         .collect::<Result<Vec<_>, _>>()?
@@ -640,7 +634,7 @@ fn realm_network_config(
         .filter(|node_id| *node_id != local_node_id)
         .collect::<Vec<_>>();
 
-    match &realm_config.discovery {
+    match realm_config.map_or(&usual, |config| &config.discovery) {
         RealmDiscoveryConfig::Static { endpoints } => {
             let mut endpoint_addrs = Vec::new();
             for endpoint in endpoints {
@@ -893,6 +887,18 @@ mod tests {
             vec!["n0_dns".to_string(), "dht_signed".to_string()]
         );
         assert_eq!(relay_method, RelayMethod::N0);
+    }
+
+    // A joining node publishes and finds signed addresses on its first start already.
+    #[test]
+    fn first_start_discovery() {
+        let local_node_id = iroh::SecretKey::from_bytes(&[42u8; 32]).public();
+        let (nodes, _, discovery, relay) =
+            super::realm_network_config(None, local_node_id).unwrap();
+        assert!(nodes.is_empty());
+        assert_eq!(discovery.enabled_methods(), ["n0_dns", "dht_signed"]);
+        assert!(discovery.dht_signed_config().is_some());
+        assert_eq!(relay, RelayMethod::N0);
     }
 
     #[test]

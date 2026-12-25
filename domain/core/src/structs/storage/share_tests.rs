@@ -163,3 +163,33 @@ fn client_network_truncated() {
         "198.51.100.0/24"
     );
 }
+
+// The creation on this node decides, not the date of the bucket, which only counts without one. A
+// link that was dated ahead belongs to the time it was really made.
+#[test]
+fn later_bucket_unknown() {
+    let mut own = link(7);
+    own.id = Ulid::from_parts(100_500, 1);
+    own.created_at = 400;
+    let dated = |millis| BucketInfo {
+        group_id: own.group_id,
+        created_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(millis),
+        created_by: own.created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    let creation = |millis| Some(Ulid::from_parts(millis, 9));
+    for (date, creation, known) in [
+        (1, creation(100_500), true),
+        (1, creation(100_501), false),
+        (900_000, creation(100_400), true),
+        (100_500, None, true),
+        (100_501, None, false),
+    ] {
+        assert_eq!(own.knows(&dated(date), creation), known, "{date}");
+    }
+}

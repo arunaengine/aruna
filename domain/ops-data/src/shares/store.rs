@@ -5,10 +5,12 @@
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::{
-    SHARE_EVENT_KEYSPACE, SHARE_LINK_KEYSPACE, SHARE_OWNER_KEYSPACE, SHARE_USE_KEYSPACE,
+    BUCKET_CREATION_KEYSPACE, S3_BUCKET_KEYSPACE, SHARE_EVENT_KEYSPACE, SHARE_LINK_KEYSPACE,
+    SHARE_OWNER_KEYSPACE, SHARE_USE_KEYSPACE,
 };
 use aruna_core::operation::{AfterConflict, Operation, TransactionMode};
 use aruna_core::rows;
+use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::share::{ShareEvent, ShareLink, ShareUses, event_key, owner_key};
 use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
@@ -50,6 +52,47 @@ pub fn save_rows(link: &ShareLink) -> Result<Vec<(&'static str, Key, Value)>, Co
             Vec::new().into(),
         ),
     ])
+}
+
+/// Reads the bucket named `bucket` on this node and whether `link` can have been made for it.
+#[derive(Debug, PartialEq)]
+pub struct LinkedBucketOperation {
+    link: ShareLink,
+    bucket: String,
+}
+
+impl LinkedBucketOperation {
+    pub fn new(link: &ShareLink, bucket: &str) -> Self {
+        Self {
+            link: link.clone(),
+            bucket: bucket.to_string(),
+        }
+    }
+}
+
+impl Operation for LinkedBucketOperation {
+    type Output = Option<(BucketInfo, bool)>;
+    type Error = ShareStoreError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, ShareStoreError> {
+        let key = || Key::from(self.bucket.as_bytes().to_vec());
+        Ok(Next::Call(IoCall::Read(vec![
+            (S3_BUCKET_KEYSPACE, key()),
+            (BUCKET_CREATION_KEYSPACE, key()),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ShareStoreError> {
+        let [bucket, creation] = rows::values::<2>(result)?;
+        let Some(bucket) = bucket else {
+            return Ok(Next::Done(None));
+        };
+        let info = BucketInfo::from_bytes(&bucket)?;
+        let creation = creation.map(|id| <[u8; 16]>::try_from(&id[..]));
+        let creation = creation.transpose().map_err(ConversionError::from)?;
+        let known = self.link.knows(&info, creation.map(Ulid::from_bytes));
+        Ok(Next::Done(Some((info, known))))
+    }
 }
 
 /// Reads one link record; `None` when the id is unknown or its record cannot be read.

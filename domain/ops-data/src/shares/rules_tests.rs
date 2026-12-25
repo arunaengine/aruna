@@ -208,6 +208,26 @@ fn only_scripts_hidden() {
     }
 }
 
+// A bucket that got the name of a linked one after the link was made opens only noted content,
+// also for older links that note no places or not the dataset.
+#[test]
+fn later_bucket_closed() {
+    for places in [Some(vec![folder("runs/")]), Some(Vec::new()), None] {
+        let target = ShareTarget::Dataset {
+            document_id: Ulid::from_bytes([7; 16]),
+            places,
+            contents: vec![[8; 32]],
+        };
+        let shared = link(target, ShareMode::Read);
+        let opens = |known, content| {
+            let scope = (shared.group_id, known);
+            opens_place(&shared, scope, ("data", "runs/a"), content, false)
+        };
+        assert!(opens(true, None) && !opens(false, None));
+        assert!(opens(false, Some([8; 32])));
+    }
+}
+
 #[test]
 fn noted_places_open() {
     let target = |places| ShareTarget::Dataset {
@@ -220,14 +240,14 @@ fn noted_places_open() {
         key: "in".into(),
     };
     let shared = link(target(vec![object, folder("runs/")]), ShareMode::Read);
-    let other = Ulid::from_bytes([31; 16]);
+    let other = (Ulid::from_bytes([31; 16]), true);
     let opens = |key, below| opens_place(&shared, other, ("data", key), None, below);
     assert!(opens("in", false) && opens("runs/", true) && opens("runs/1/a.txt", false));
     // A noted file opens no folder of its name, and a noted folder none above it.
     assert!(!opens("in", true) && !opens("", true) && !opens("run.txt", false));
     assert!(opens_place(
         &shared,
-        shared.group_id,
+        (shared.group_id, true),
         ("data", ""),
         None,
         true
@@ -252,11 +272,12 @@ fn noted_buckets_open() {
     let places = Some(vec![dataset, bucket]);
     let shared = link(target(places, vec![[8; 32]]), ShareMode::Read);
     let (own, other) = (shared.group_id, Ulid::from_bytes([31; 16]));
-    let opens = |group, bucket, below| opens_place(&shared, group, (bucket, "in/"), None, below);
+    let opens =
+        |group, bucket, below| opens_place(&shared, (group, true), (bucket, "in/"), None, below);
     assert!(opens(own, "data", false) && opens(own, "data", true));
     // A later bucket stays closed, and so does one another group makes under a noted name.
     assert!(!opens(own, "later", false) && !opens(own, "later", true));
     assert!(!opens(other, "data", false) && !opens(other, "data", true));
-    let held = opens_place(&shared, own, ("later", "a"), Some([8; 32]), false);
+    let held = opens_place(&shared, (own, true), ("later", "a"), Some([8; 32]), false);
     assert!(held, "noted content opens where a copy lies");
 }

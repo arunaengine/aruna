@@ -19,7 +19,9 @@ use crate::auth::OwnerAuth;
 use crate::auth::{ValidatedBearer, parse_group_id};
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::metadata::model::{ProfilePreviewRequest, ProfilePreviewResponse};
-use crate::metadata::{ensure_metadata_scope, forwarded_auth_token};
+use crate::metadata::{
+    ensure_metadata_scope, forwarded_auth_token, refused_values, unknown_properties,
+};
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::Permission;
 use aruna_ops_data::device::delete_draft::{DeleteDraftError, DeleteDraftOperation};
@@ -198,7 +200,7 @@ for.
                 "status": "pending",
                 "attempts": 0
             })),
-        (status = 400, description = "Malformed body, malformed group id, blank path or a non-object payload", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed group id, blank path, a non-object payload, or types, language tags and property addresses that are not valid, which are listed in the error body", body = ErrorResponse),
         (status = 403, description = "The caller is not the user this device is enrolled for, or READ is denied on the named group's metadata", body = ErrorResponse),
         (status = 404, description = "This node is not a user node and serves no device plane", body = ErrorResponse),
         (status = 409, description = "The device already holds the maximum number of queued drafts", body = ErrorResponse),
@@ -215,6 +217,8 @@ async fn queue_draft(
     let issued_at = token_issued_at(forwarded_auth_token(bearer)?.as_ref());
     let group_id = parse_group_id(&request.group_id)?;
     let jsonld = rocrate_jsonld(&request.rocrate)?;
+    // The realm would drop invalid values without a word when the draft is published.
+    unknown_properties(&request.rocrate).await?;
     let entry = PublishEntry::new(
         Ulid::generate(),
         auth.user_id,
@@ -445,9 +449,10 @@ async fn preview_draft(
     let context = state.get_ctx();
     let local_node = context.net_handle.as_ref().map(|net| net.node_id());
     let preview = ProfileAssessOperation::preview(local_node, group_id, jsonld);
-    let preview = drive(preview, &context)
+    let mut preview = drive(preview, &context)
         .await
         .map_err(|error| ServerError::InternalError(error.into()))?;
+    refused_values(&request.rocrate, &mut preview).await?;
     let mut response = ProfilePreviewResponse::from(preview);
     if request.public {
         let node = (state.get_realm_id(), state.get_node_id());

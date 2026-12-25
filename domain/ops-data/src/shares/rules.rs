@@ -122,18 +122,17 @@ pub fn scope_pattern(link: &ShareLink, realm_id: RealmId, nodes: NodeScope) -> O
 }
 
 /// Whether a dataset link opens a part at `key` of `bucket`, a bucket of `group_id`, or a file of
-/// `content` there. What others add to the dataset later opens no other bucket.
+/// `content` there. What others add to the dataset later opens no other bucket, nor does one that
+/// got the name of a noted one after the link was made and so is not `known` to it.
 pub fn opens_place(
     link: &ShareLink,
-    group_id: GroupId,
+    (group_id, known): (GroupId, bool),
     (bucket, key): (&str, &str),
     content: Option<[u8; 32]>,
     folder: bool,
 ) -> bool {
     let ShareTarget::Dataset {
-        places: Some(places),
-        contents,
-        ..
+        places, contents, ..
     } = &link.target
     else {
         return true;
@@ -146,9 +145,11 @@ pub fn opens_place(
     };
     // A link that does not note the dataset was made before its own buckets were noted.
     let whole = |place: &ShareTarget| !matches!(place, ShareTarget::Dataset { .. });
-    (own && places.iter().all(whole))
-        || places.iter().any(noted)
-        || content.is_some_and(|content| contents.contains(&content))
+    // One that notes nothing opens what the dataset names, in buckets it can have been made for.
+    let named = places
+        .as_ref()
+        .is_none_or(|places| (own && places.iter().all(whole)) || places.iter().any(noted));
+    (named && known) || content.is_some_and(|content| contents.contains(&content))
 }
 
 /// A pattern that matches exactly `path`, whatever characters its key holds.

@@ -32,7 +32,7 @@ use aruna_ops_data::shares::names::{ClaimNameOperation, ReleaseNameOperation};
 use aruna_ops_data::shares::rules::{
     NodeScope, hidden_key, numbered_key, relative_path, scope_pattern, upload_key, visit_context,
 };
-use aruna_ops_data::shares::store::GetShareOperation;
+use aruna_ops_data::shares::store::{GetShareOperation, LinkedBucketOperation};
 use aruna_ops_data::transfer::read::GetRoutedOperation;
 use aruna_ops_identity::auth::bearer_token::UserCutoffOperation;
 use aruna_ops_identity::sync::notification_outbox::{
@@ -60,7 +60,7 @@ use crate::auth::ensure_permission_with;
 use crate::download::{self, AdmissionError};
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::forwarded::client_ip;
-use crate::lookup::{ObjectOutput, bucket_info};
+use crate::lookup::ObjectOutput;
 use crate::rate_limit::LocalKey;
 use crate::routes::storage::objects::{page_error, page_node};
 use crate::routes::storage::writes::put_stream;
@@ -189,7 +189,8 @@ pub struct UploadResponse {
 **Authentication**: `Authorization: Share <link token>`; no account.
 
 **Behavior**
-- Unknown, expired and revoked links and wrong link tokens all answer the same 404.
+- Unknown, expired and revoked links and wrong link tokens all answer the same 404. So does a link
+  whose bucket was deleted, also when a bucket with the same name was created afterwards.
 - Attempts are throttled per client address and per link; wrong passwords are logged for the
   owner with the client's network only.
 - The visit token lasts at most one hour and never past the link's expiry.
@@ -219,11 +220,19 @@ pub async fn open_share(
         message: "too many attempts; wait a minute".to_string(),
         retry_after,
     })?;
+    let now = unix_timestamp_secs();
+    // A link whose bucket is gone has ended, also when a later bucket got the name.
+    let link = drive(GetShareOperation::new(token.share_id()), &state.get_ctx())
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    if let Some(link) = link.filter(|link| link.target.bucket().is_some()) {
+        visit_scope(&state, &link).await?;
+    }
     let config = OpenShareConfig {
         realm_id: state.get_realm_id(),
         token,
         password: request.and_then(|Json(request)| request.password),
-        now: unix_timestamp_secs(),
+        now,
         entry_id: Ulid::generate(),
         client: client_network(ip),
     };
@@ -656,16 +665,24 @@ pub(crate) async fn visit_scope(
         "dataset_link",
         "this link shares a dataset; use the dataset route".to_string(),
     ))?;
-    let info = bucket_info(state, bucket)
-        .await
-        .map_err(|_| unavailable())?;
+    let (info, known) = linked_bucket(state, link, bucket).await?;
     let nodes = NodeScope::of(&info, state.get_node_id());
     let pattern = scope_pattern(link, state.get_realm_id(), nodes).ok_or_else(unavailable)?;
-    if info.group_id != link.group_id {
+    if info.group_id != link.group_id || !known {
         return Err(unavailable());
     }
     let auth = visit_context(link, state.get_realm_id(), pattern);
     Ok((bucket.to_string(), info, auth))
+}
+
+/// The bucket named `bucket` and whether `link` can have been made for it.
+pub(super) async fn linked_bucket(
+    state: &ServerState,
+    link: &ShareLink,
+    bucket: &str,
+) -> ServerResult<(BucketInfo, bool)> {
+    let read = drive(LinkedBucketOperation::new(link, bucket), &state.get_ctx()).await;
+    read.ok().flatten().ok_or_else(unavailable)
 }
 
 /// One folder level below `root` of a bucket as the narrowed creator sees it, names relative

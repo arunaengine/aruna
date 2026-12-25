@@ -3,8 +3,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::document::{DocumentTarget, ShardManifest};
+use aruna_core::git::GitPackRecord;
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::GIT_PACK_KEYSPACE;
 use aruna_core::metadata::api::CreateDocumentPayload;
+use aruna_core::storage_entries::{shard_manifest_entry, sync_revision_entry};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{PlacementRef, PlacementStrategy};
@@ -14,6 +17,7 @@ use aruna_ops_data::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentOperation, mint_local_document,
 };
 use aruna_runner::driver::drive;
+use aruna_runner::testing::write_entries;
 use ulid::Ulid;
 
 use crate::convergence::wait_for_convergence;
@@ -169,6 +173,24 @@ async fn new_holder_verifies() -> Result<(), Box<dyn std::error::Error>> {
 
     // Wait until node B (the co-holder) has synced the document into its shard.
     wait_manifest_entry(&nodes[1], realm_id, placement, &target).await?;
+
+    // Both nodes packed the same Git data at the same time, each under an id of its own.
+    for node in &nodes {
+        let pack = GitPackRecord {
+            document_id,
+            event_id: Ulid::generate(),
+            node_id: node.net.node_id(),
+            occurred_at_ms: 1,
+            placement,
+            bytes: b"packed data".to_vec().into(),
+        };
+        let (target, change) = (pack.target(), pack.change());
+        let row = postcard::to_allocvec(&pack)?.into();
+        let mut rows = vec![(GIT_PACK_KEYSPACE, target.storage_key(), row)];
+        rows.push(sync_revision_entry(&target, &change)?);
+        rows.extend(shard_manifest_entry(&target, &change)?);
+        write_entries(&node.context.storage_handle, rows).await;
+    }
 
     // Before verification, node B has no marker for that shard.
     assert!(

@@ -6,8 +6,8 @@ use std::cmp::Ordering;
 
 use super::{
     DocumentApplyDecision, DocumentChange, DocumentChangeKind, DocumentEvent, DocumentOutboxEvent,
-    DocumentSyncPublish, DocumentSyncRevision, DocumentTarget, compare_sync_revisions,
-    shard_topic_id, sync_apply_decision,
+    DocumentSyncPublish, DocumentSyncRevision, DocumentTarget, ShardManifestEntry,
+    compare_sync_revisions, manifest_entry_digest, shard_topic_id, sync_apply_decision,
 };
 use crate::id::{NodeId, TopicId};
 use crate::keyspaces::{
@@ -551,6 +551,32 @@ fn document_revision_stable() {
         compare_sync_revisions(&same_generation_a, &same_generation_b),
         Ordering::Less
     );
+}
+
+// Two holders that packed the same data compare as equal, while other data, a missing pack and a
+// revision of any other document still count.
+#[test]
+fn equal_packs_match() {
+    let pack = |hash: u8| DocumentTarget::GitPack {
+        document_id: test_ulid(1),
+        sha256: [hash; 32],
+    };
+    let record = DocumentTarget::GitRecord {
+        document_id: test_ulid(1),
+        event_id: test_ulid(2),
+    };
+    let digest = |entries: &[(&DocumentTarget, u8)]| {
+        let entry = |(target, seed): &(&DocumentTarget, u8)| ShardManifestEntry {
+            target: (*target).clone(),
+            revision: revision(1, *seed, *seed),
+        };
+        manifest_entry_digest(&entries.iter().map(entry).collect::<Vec<_>>())
+    };
+    let here = digest(&[(&pack(7), 3), (&record, 2)]);
+    assert_eq!(here, digest(&[(&pack(7), 4), (&record, 2)]));
+    assert_ne!(here, digest(&[(&pack(8), 3), (&record, 2)]));
+    assert_ne!(here, digest(&[(&record, 2)]));
+    assert_ne!(here, digest(&[(&pack(7), 3), (&record, 4)]));
 }
 
 #[test]
