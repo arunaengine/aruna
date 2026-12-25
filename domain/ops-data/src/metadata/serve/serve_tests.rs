@@ -992,3 +992,102 @@ fn busy_holder_refuses() {
         );
     }
 }
+
+// A node that has left a shard may still have an entry of then. Asked for other shards, it leaves
+// that document out of what its reverse indexes answer.
+#[tokio::test]
+async fn left_entry_withheld() {
+    use crate::metadata::secondary_ids::tests::mapping;
+    use crate::tests::metadata::record_bytes;
+    use aruna_core::keyspaces::{DATA_LINK_KEYSPACE, ID_MAPPING_KEYSPACE, REALM_CONFIG_KEYSPACE};
+    use aruna_core::metadata::api::{LinkNodeRequest, LinkQuery};
+    use aruna_core::storage_entries::registry_write_entries;
+    use aruna_core::structs::persistent_id::{persistent_id_key, secondary_index_entries};
+    use aruna_core::structs::secondary_id::{
+        IdentifierOrigin, SecondaryIdKind, SecondaryIdentifier,
+    };
+    use aruna_core::structs::storage::data::link::{LinkPosting, LinkScope, posting_key};
+    use aruna_runner::driver::drive;
+    use aruna_runner::testing::{memory_context, seed_open_access, write_entries};
+    use ulid::Ulid;
+
+    let realm_id = RealmId([1; 32]);
+    let shard = |shard| PlacementRef {
+        strategy_id: Ulid::from_parts(9, 9),
+        shard,
+    };
+    let context = memory_context();
+    let row = record_bytes(Ulid::from_parts(3, 3), 5);
+    let mut record: MetadataRegistryRecord = postcard::from_bytes(&row).unwrap();
+    (record.public, record.placement) = (true, shard(4));
+    let scope = (realm_id, record.group_id, node(1));
+    seed_open_access(&context, scope, "/denied", None, Vec::new()).await;
+    let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 1);
+    config.ensure_node(node(1), RealmNodeKind::Server);
+    config.ensure_node(node(2), RealmNodeKind::Server);
+    let config = config.to_bytes(&actor(node(1))).unwrap();
+
+    let (kind, value) = (SecondaryIdKind::Doi, "10.1/x".to_string());
+    let mut named = mapping(record.document_id);
+    let doi = SecondaryIdentifier::new(kind, &value, None, IdentifierOrigin::Published);
+    named.secondary_identifiers.insert(doi.unwrap());
+    let set_id = Ulid::from_parts(8, 8);
+    let link = LinkScope::Set { realm_id, set_id }.link("a/");
+    let posting = LinkPosting {
+        cursor: record.last_event_id,
+        ..LinkPosting::default()
+    };
+    let mut rows = registry_write_entries(&record).unwrap();
+    rows.extend(secondary_index_entries(&named));
+    let key = persistent_id_key(record.document_id).into();
+    rows.push((ID_MAPPING_KEYSPACE, key, named.to_bytes().unwrap().into()));
+    let key = posting_key(&link.key(), record.document_id).into();
+    rows.push((DATA_LINK_KEYSPACE, key, posting.to_bytes().unwrap().into()));
+    let key = realm_id.as_bytes().to_vec().into();
+    rows.push((REALM_CONFIG_KEYSPACE, key, config.into()));
+    write_entries(&context.storage_handle, rows).await;
+
+    let auth_token = None;
+    let requests = [
+        MetadataTransportMessage::LookupIdentifier {
+            auth_token: auth_token.clone(),
+            kind,
+            value,
+            endpoint: None,
+        },
+        MetadataTransportMessage::DataLinks {
+            auth_token: auth_token.clone(),
+            request: Box::new(LinkNodeRequest {
+                queries: vec![LinkQuery::Exact(link)],
+                parts_only: false,
+                after: None,
+                limit: 5,
+                confirm: None,
+            }),
+        },
+        MetadataTransportMessage::SetPreview {
+            auth_token,
+            set_id,
+            limit: 5,
+        },
+    ];
+    let mut counts = Vec::new();
+    for request in requests {
+        for asked in [4, 5] {
+            let reply = ReadReply::of(&request).expect("a read");
+            let read = CallerReadOperation::new(node(2), local(), request.clone(), reply);
+            let read = read.within([shard(asked)].into_iter().collect());
+            counts.push(match drive(read, &context).await.unwrap() {
+                MetadataTransportMessage::IdentifierMatches { result } => result.unwrap().len(),
+                MetadataTransportMessage::DataLinkResults { result } => {
+                    result.unwrap().documents.len()
+                }
+                MetadataTransportMessage::SetPreviewResults { result } => {
+                    result.unwrap().page.documents.len()
+                }
+                other => panic!("unexpected answer {other:?}"),
+            });
+        }
+    }
+    assert_eq!(counts, [1, 0, 1, 0, 1, 0], "its own shard and another one");
+}

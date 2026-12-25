@@ -398,17 +398,20 @@ impl CallerReadOperation {
                     value,
                     endpoint,
                 };
-                IoCall::child(IdentifierLookupOperation::new(realm_id, auth, query))
+                let lookup = IdentifierLookupOperation::new(realm_id, auth, query);
+                IoCall::child(lookup.within(shards))
             }
             (Message::DataLinks { request, .. }, auth) => {
-                IoCall::child(LinksLocalOperation::new(realm_id, auth, *request))
+                let links = LinksLocalOperation::new(realm_id, auth, *request);
+                IoCall::child(links.within(shards))
             }
             (Message::BucketOwner { bucket, .. }, Some(_)) => {
                 IoCall::child(GetBucketOperation::new(bucket))
             }
-            (Message::SetPreview { set_id, limit, .. }, auth) => IoCall::child(
-                SetPreviewOperation::new((realm_id, auth), set_id, None, limit),
-            ),
+            (Message::SetPreview { set_id, limit, .. }, auth) => {
+                let preview = SetPreviewOperation::new((realm_id, auth), set_id, None, limit);
+                IoCall::child(preview.within(shards))
+            }
             (
                 Message::QueryGraphs {
                     graph_iris, sparql, ..
