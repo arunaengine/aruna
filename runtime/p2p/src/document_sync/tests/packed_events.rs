@@ -9,7 +9,7 @@ use ::irokle::sync::SyncMessage;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::handle::StoragePort;
-use aruna_core::metadata::MetadataBatchSource;
+use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload};
 use aruna_core::storage_entries::logged_event_key;
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::testing::batch_payload;
@@ -872,6 +872,38 @@ async fn evicted_document_applies(restored: bool) {
         service.shutdown().await;
     }
     assert_eq!((covered, present), (true, true));
+}
+
+// The largest dataset that a node accepts fills nearly a whole sync frame and still arrives.
+#[tokio::test]
+async fn largest_document_arrives() {
+    let topic = packed_topic(SHARDS[0]);
+    let nodes = [91, 92].map(node);
+    let (writer, _) = packed_node(91, &nodes[1..]).await;
+    let (peer, rows) = packed_node(92, &nodes[..1]).await;
+    writer.ensure_sync_topics(&[topic], Vec::new()).unwrap();
+    let mut create = created(SHARDS[0], 1);
+    create.payload = MetadataEventPayload::RoCrate {
+        jsonld: "x".repeat(15 << 20),
+    };
+    let creates = [create, created(SHARDS[0], 2)];
+    let documents = [0, 1].map(|index| publishable(lifecycle_event(&creates[index])));
+    let event = writer.publish_documents(documents.into(), Vec::new()).await;
+    assert!(
+        matches!(event, DocumentNetEvent::DocumentsPublished { .. }),
+        "{event:?}"
+    );
+    exchange(&writer, &peer, &[topic], || false);
+    assert_eq!(held_events(&peer, topic).len(), 2);
+    for _ in 0..2 {
+        peer.reconcile_document_topics([topic]).await.unwrap();
+    }
+    for create in &creates {
+        assert!(row_of(&rows, &logged(create)).await.is_some());
+    }
+    for service in [writer, peer] {
+        service.shutdown().await;
+    }
 }
 
 // Installs the holder set of a topic whose history was compared with the other holders.

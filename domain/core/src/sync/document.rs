@@ -844,7 +844,12 @@ impl DocumentBatch {
         if payloads.len() > Self::LIMIT {
             return Err(irokle::Error::OpTooLarge);
         }
-        let batches = PayloadBatch::pack(payloads, irokle::MAX_EVENT_BYTES)?;
+        // A document that is larger goes alone. Irokle refuses it only if no sync frame holds it.
+        let limit = match payloads.len() {
+            1 => usize::MAX,
+            _ => irokle::MAX_EVENT_BYTES,
+        };
+        let batches = PayloadBatch::pack(payloads, limit)?;
         let mut batches = batches.into_iter();
         match (batches.next(), batches.next()) {
             (Some(batch), None) => EventEnvelope::encode_event(&Self(batch)),
