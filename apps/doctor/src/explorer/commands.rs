@@ -356,7 +356,8 @@ mod tests {
     use super::super::present::{DecodedField, DecodedValue};
     use super::{list_entries, list_keyspaces, location_scan};
     use aruna_core::keyspaces::{
-        BLOB_LOCATIONS_KEYSPACE, GROUP_KEYSPACE, KEYSPACE_CATALOG, STORAGE_BACKEND_KEYSPACE,
+        BLOB_LOCATIONS_KEYSPACE, GROUP_KEYSPACE, KEYSPACE_CATALOG, NODE_STATE_KEYSPACE,
+        STORAGE_BACKEND_KEYSPACE,
     };
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::group::Group;
