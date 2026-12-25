@@ -22,7 +22,7 @@ use uwe::run::{Run, RunRequest, SecretValues};
 use uwe::tools::ToolLibrary;
 use workflow_graph::{CancellationToken, ExecutionGraph, MORE_TASKS};
 
-use crate::changes::{Attempts, Relocation, has_times, replay_pages};
+use crate::changes::{Relocation, has_times, logged_starts, replay_pages};
 use crate::composed;
 use crate::run_store::{ReportReader, memory_store};
 use crate::source::{Workspace, io_error};
@@ -458,9 +458,9 @@ fn answer_report(
         PreflightKind::ComputeTime { run_id, log_pages } => {
             let store = replayed(&[staged, &log_pages], Path::new(REPLAY_ROOT))?;
             known_run(&store, &run_id)?;
-            // Without logged times, or with several attempts, the node answers from its own records.
-            let attempts = [staged, &log_pages[..]].map(|pages| Attempts::of(&run_id, pages).count);
-            let once = attempts.iter().sum::<usize>() == 1;
+            // Without logged times, or with several starts, the node answers from its own records.
+            let starts = [staged, &log_pages[..]].map(|pages| logged_starts(&run_id, pages).0);
+            let once = starts.iter().sum::<usize>() == 1;
             let time = match once && has_times(staged) && has_times(&log_pages) {
                 true => store.time_spent(&run_id).map_err(read_error)?,
                 false => None,
@@ -573,7 +573,7 @@ fn replayed(lists: &[&[RunLogPage]], root: &Path) -> Result<MemoryStore, Contrac
         root: root.to_owned(),
     };
     for pages in lists {
-        replay_pages(&store, pages, Some(&relocation), None)?;
+        replay_pages(&store, pages, Some(&relocation))?;
     }
     Ok(store)
 }

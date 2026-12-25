@@ -393,61 +393,47 @@ impl Relocation {
     }
 }
 
-/// The attempts of a run in its log: it starts again after its coordinator broke off.
-#[derive(Debug, Default)]
-pub struct Attempts {
-    pub count: usize,
-    /// The run that a further attempt resumes: the last attempt that got as far as its cache
-    /// namespace, without which uwe resumes no run, or else the run that the first one resumed.
-    pub resumed: Option<String>,
-    /// The number of the last change.
-    pub last_change: u64,
-}
-
-impl Attempts {
-    pub fn of(run: &str, pages: &[RunLogPage]) -> Attempts {
-        let (mut found, mut own) = (Attempts::default(), false);
-        for entry in pages.iter().flat_map(|page| &page.entries) {
-            match entry {
-                RunLogEntry::Begin { run_start_json } => {
-                    own = run_start_json["id"] == run;
-                    found.count += usize::from(own);
-                    if own && found.count == 1 {
-                        found.resumed = run_start_json["resumes"].as_str().map(str::to_owned);
-                    }
-                }
-                RunLogEntry::Change { seq, change_json } if own => {
-                    found.last_change = *seq;
-                    if change_json["change"] == "cache_namespace" {
-                        found.resumed = Some(attempt_id(run, found.count));
-                    }
-                }
-                RunLogEntry::Change { .. } => {}
+/// How often `run` starts in its log, as it starts again after its coordinator broke off, and
+/// the number of its last change.
+pub fn logged_starts(run: &str, pages: &[RunLogPage]) -> (usize, u64) {
+    let (mut own, mut starts, mut last) = (false, 0, 0);
+    for entry in pages.iter().flat_map(|page| &page.entries) {
+        match entry {
+            RunLogEntry::Begin { run_start_json } => {
+                own = run_start_json["id"] == run;
+                starts += usize::from(own);
             }
+            RunLogEntry::Change { seq, .. } if own => last = *seq,
+            RunLogEntry::Change { .. } => {}
         }
-        found
     }
+    (starts, last)
 }
 
-/// The id of an earlier attempt of a run in the memory of a coordinator; the last attempt has
-/// the id of the run.
-fn attempt_id(run: &str, attempt: usize) -> String {
-    format!("{run}.{attempt}")
+/// Marks the runs without a recorded end as stopped: their coordinators broke off, and uwe
+/// resumes no run that still runs.
+pub fn end_runs(store: &MemoryStore) -> Result<(), ContractError> {
+    let runs = store.runs(u32::MAX).map_err(replay_error)?;
+    for run in runs.iter().filter(|run| run.state == "running") {
+        let ended = Change::Ended {
+            error: Some("the coordinator broke off"),
+            stopped: true,
+        };
+        (store.apply_at(&run.id, ended, run.started)).map_err(replay_error)?;
+    }
+    Ok(())
 }
 
 /// Fills a store with recorded runs, page by page in log order. A change belongs to the run
-/// of the last start record before it. With `starting`, that run starts next: every run in the
-/// pages is over, and earlier attempts get ids of their own. Reports know only the last attempt.
+/// of the last start record before it. Of a run that started again only the last start counts.
 pub fn replay_pages(
     store: &MemoryStore,
     pages: &[RunLogPage],
     relocation: Option<&Relocation>,
-    starting: Option<&str>,
 ) -> Result<(), ContractError> {
-    // Each run with the time of its last entry.
-    let mut begun: Vec<(String, i64)> = Vec::new();
-    // How often each run began so far, and the run that it resumed at first.
-    let mut attempts: HashMap<String, (usize, Option<String>)> = HashMap::new();
+    // How often each run started so far, and the run that it resumed at first.
+    let mut started: HashMap<String, (usize, Option<String>)> = HashMap::new();
+    let mut skipped = false;
     let starts = pages.iter().flat_map(|page| &page.entries);
     let starts = starts.filter_map(|entry| match entry {
         RunLogEntry::Begin { run_start_json } => run_start_json[TIME_KEY].as_i64(),
@@ -460,7 +446,6 @@ pub fn replay_pages(
         time.unwrap_or_else(now)
     };
     let mut run: Option<String> = None;
-    let mut skipped = false;
     let mut last_seq: Option<u64> = None;
     for entry in pages.iter().flat_map(|page| &page.entries) {
         match entry {
@@ -470,26 +455,19 @@ pub fn replay_pages(
                 if let Some(relocation) = relocation {
                     relocation.apply(&mut start);
                 }
-                let (attempt, resumes) = attempts
-                    .entry(start.id.clone())
-                    .or_insert_with(|| (0, start.resumes.clone()));
-                *attempt += 1;
+                let (count, resumes) =
+                    (started.entry(start.id.clone())).or_insert_with(|| (0, start.resumes.clone()));
+                *count += 1;
                 start.resumes.clone_from(resumes);
-                let last = Attempts::of(&start.id, pages).count == *attempt;
-                last_seq = None;
-                skipped = !last && starting.is_none();
+                skipped = *count < logged_starts(&start.id, pages).0;
                 if skipped {
                     continue;
                 }
-                if !last || starting == Some(start.id.as_str()) {
-                    start.id = attempt_id(&start.id, *attempt);
-                }
-                let time = logged_time(run_start_json);
                 store
-                    .begin_at(&RunStart::from(start.clone()), time)
+                    .begin_at(&RunStart::from(start.clone()), logged_time(run_start_json))
                     .map_err(replay_error)?;
-                begun.push((start.id.clone(), time));
                 run = Some(start.id);
+                last_seq = None;
             }
             RunLogEntry::Change { .. } if skipped => {}
             RunLogEntry::Change { seq, change_json } => {
@@ -502,23 +480,8 @@ pub fn replay_pages(
                 last_seq = Some(*seq);
                 let change: LoggedChange = serde_json::from_value(change_json.clone())
                     .map_err(|error| invalid_log(format!("change {seq}: {error}")))?;
-                let time = logged_time(change_json);
-                change.apply_to(store, current, time)?;
-                if let Some(run) = begun.last_mut() {
-                    run.1 = time;
-                }
+                change.apply_to(store, current, logged_time(change_json))?;
             }
-        }
-    }
-    // A coordinator that broke off recorded no end, and uwe continues only a run that ended.
-    for (run, time) in begun.iter().filter(|_| starting.is_some()) {
-        let recorded = store.run(run).map_err(replay_error)?;
-        if recorded.is_some_and(|recorded| recorded.state == "running") {
-            let ended = Change::Ended {
-                error: Some("the coordinator broke off"),
-                stopped: true,
-            };
-            store.apply_at(run, ended, *time).map_err(replay_error)?;
         }
     }
     Ok(())
