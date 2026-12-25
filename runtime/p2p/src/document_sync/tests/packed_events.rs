@@ -808,11 +808,20 @@ async fn restored_writer_converges() {
 // A third holder receives a document but loses that history before its first apply.
 #[tokio::test]
 async fn relayed_eviction_applies() {
+    evicted_document_applies(false).await;
+}
+
+// The same, and the holder wrote the document itself, after the backup it was restored from.
+#[tokio::test]
+async fn restored_eviction_applies() {
+    evicted_document_applies(true).await;
+}
+
+async fn evicted_document_applies(restored: bool) {
     let topic = packed_topic(SHARDS[0]);
     let nodes = [91, 92, 93].map(node);
     let first = packed_node(91, &nodes[1..]).await.0;
     let second = packed_node(92, &[nodes[0], nodes[2]]).await.0;
-    let (relay, storage) = packed_node(93, &nodes[..2]).await;
     for service in [&first, &second] {
         service.ensure_sync_topics(&[topic], Vec::new()).unwrap();
     }
@@ -823,12 +832,24 @@ async fn relayed_eviction_applies() {
         (&second, &first)
     };
     let mut create = created(SHARDS[0], 1);
-    create.node_id = loser.local_node_id().unwrap();
+    let (writer, storage) = packed_node(93, &nodes[..2]).await;
+    let author = if restored { &writer } else { loser };
+    create.node_id = author.local_node_id().unwrap();
     let document = lifecycle_event(&create);
-    let event = loser
+    if restored {
+        exchange(loser, &writer, &[topic], || false);
+    }
+    let event = author
         .publish_documents(vec![publishable(document.clone())], Vec::new())
         .await;
     assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+    let (relay, storage) = if restored {
+        exchange(&writer, loser, &[topic], || false);
+        writer.shutdown().await;
+        restored_node(93, &nodes[..2]).await
+    } else {
+        (writer, storage)
+    };
     exchange(loser, &relay, &[topic], || false);
     assert_eq!(held_events(&relay, topic), vec![document.event_id()]);
     exchange(winner, &relay, &[topic], || false);
@@ -1008,6 +1029,8 @@ async fn retries_middle_page() {
         }
         exchange(&sender, &service, &[topic], || false);
         sender.shutdown().await;
+        // As events of now, or a restored node would take them for ones that its backup lacks.
+        let now = aruna_clock::unix_timestamp_secs() + 10;
         for restarted in [false, true] {
             let mut left = vec![topic];
             for pass in 0..5 {
@@ -1016,7 +1039,7 @@ async fn retries_middle_page() {
                     service.restart_scans();
                 }
                 left = service.reconcile_document_topics(left).await.unwrap().left;
-                let mut own = created(SHARDS[0], 10 + pass + 5 * u64::from(restarted));
+                let mut own = created(SHARDS[0], now + pass + 5 * u64::from(restarted));
                 own.node_id = service.local_node_id().unwrap();
                 let own = vec![publishable(lifecycle_event(&own))];
                 let event = service.publish_documents(own, Vec::new()).await;

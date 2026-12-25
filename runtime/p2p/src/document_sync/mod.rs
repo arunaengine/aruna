@@ -81,6 +81,8 @@ pub struct DocumentSyncService {
     /// The topics with more than one page left. A cursor stays while an event of its page waits.
     read_ahead: Arc<Mutex<BTreeMap<::irokle::TopicId, ReadAhead>>>,
     delivery: Arc<undelivered::DeliveryWatch>,
+    /// When a node restored from a backup was opened. The backup may lack own events from before.
+    restored_ms: Option<u64>,
     persist_policy: FjallPersistPolicy,
     pub(crate) storage: Arc<dyn StoragePort>,
     default_peers: Arc<RwLock<BTreeSet<PeerId>>>,
@@ -194,6 +196,7 @@ impl DocumentSyncService {
             .map(|eviction| (eviction.key(), None))
             .collect();
 
+        let restored = node.author_series() > 0;
         Ok(Self {
             node,
             net,
@@ -203,6 +206,7 @@ impl DocumentSyncService {
             publish_locks: Arc::new((0..PUBLISH_LOCKS).map(|_| Mutex::new(())).collect()),
             read_ahead: Arc::default(),
             delivery: Arc::default(),
+            restored_ms: restored.then(aruna_clock::unix_timestamp_millis),
             persist_policy,
             storage,
             default_peers: Arc::new(RwLock::new(default_peers.clone())),

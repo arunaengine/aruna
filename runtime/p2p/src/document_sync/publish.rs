@@ -552,6 +552,9 @@ impl DocumentSyncService {
             // The realm signs a state, so none counts as applied like an own event.
             DocumentEvent::AdminState { .. } => None,
         };
+        let event_ms = event.event_id().timestamp_ms();
+        let recovered = self.restored_ms.is_some_and(|opened| event_ms < opened);
+        let foreign = author.is_none_or(|author| node_to_peer(&author) != self.node.peer_id());
         let topic_id = (event.target()).sync_topic_id(self.realm_id, &event.placement());
         let encoded = event_key(topic_id, &event).and_then(|key| {
             let payload = event
@@ -570,7 +573,7 @@ impl DocumentSyncService {
             // publish onto a genesis-less shard defers the outbox record.
             may_create_topic: !event.target().uses_shard_topic(),
             expected,
-            relayed: author.is_none_or(|author| node_to_peer(&author) != self.node.peer_id()),
+            relayed: foreign || recovered,
             row: row.map(|row| (row, event.placement())),
             event: encoded,
         }
