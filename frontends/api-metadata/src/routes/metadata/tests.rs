@@ -126,8 +126,29 @@ async fn left_out_named() {
         .map(|(_, Json(created))| created.summary)
     };
     let invalid = json!({"name": {"@value": "Runs", "@language": "not a tag"}});
-    let refused = create("datasets/invalid", dataset(invalid)).await;
+    let refused = create("datasets/invalid", dataset(invalid.clone())).await;
     assert!(matches!(refused, Err(ServerError::MetadataValidation(_))));
+    let preview = async |rocrate| {
+        let request = ProfilePreviewRequest {
+            rocrate,
+            group_id: None,
+            public: false,
+        };
+        let preview = preview_profile_validation(
+            State(test.state.clone()),
+            RealmAuth(test.auth.clone()),
+            JsonBody(request),
+        );
+        let (_, Json(answer)) = preview.await.unwrap();
+        let codes = answer
+            .structural_violations
+            .into_iter()
+            .map(|found| found.code);
+        (answer.accepted, codes.collect::<Vec<_>>())
+    };
+    let (accepted, codes) = preview(dataset(invalid)).await;
+    assert!(!accepted && codes.contains(&"invalid_language".to_string()));
+    assert_eq!(preview(dataset(json!({}))).await, (true, Vec::new()));
     let known = create("datasets/known", dataset(json!({}))).await.unwrap();
     assert!(known.unknown_properties.is_none());
     let unknown = json!({"sampleBatch": "ab", "size": "1"});

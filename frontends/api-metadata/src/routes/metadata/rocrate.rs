@@ -616,7 +616,7 @@ pub async fn replace_metadata_rocrate(
         .transpose()
         .map_err(|_| ServerError::BadRequestMessage("expected_revision is not a ULID".into()))?;
     let jsonld = serialize_jsonld_object(&with_global_ids(&state, &request.rocrate).await?)?;
-    let unknown = unknown_properties(&jsonld).await?;
+    let unknown = unknown_properties(&request.rocrate).await?;
     let updated = aruna_runner::driver::drive(
         RouteUpdateOperation::new(
             (

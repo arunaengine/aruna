@@ -162,6 +162,10 @@ pub async fn create_metadata_document(
     }
     .map(|location| location.location())
     .transpose()?;
+    let unknown = match &request {
+        CreateMetadataRequest::Scaffold(_) => None,
+        CreateMetadataRequest::RoCrate(request) => unknown_properties(&request.rocrate).await?,
+    };
     let (group_id, path, public, payload) = match request {
         CreateMetadataRequest::Scaffold(request) => (
             parse_group_id(&request.group_id)?,
@@ -185,10 +189,6 @@ pub async fn create_metadata_document(
                 jsonld: serialize_jsonld_object(&with_global_ids(&state, &request.rocrate).await?)?,
             },
         ),
-    };
-    let unknown = match &payload {
-        CreateDocumentPayload::RoCrate { jsonld } => unknown_properties(jsonld).await?,
-        CreateDocumentPayload::Scaffold { .. } => None,
     };
     let resolved = drive(
         aruna_ops_data::git::location::resolve(state.get_ctx().node_id(), &auth, group_id, chosen),

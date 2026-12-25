@@ -381,9 +381,12 @@ impl McpServer {
         let context = self.state.get_ctx();
         let local_node = context.net_handle.as_ref().map(|net| net.node_id());
         let preview = ProfileAssessOperation::preview(local_node, group_id, jsonld);
-        let preview = drive(preview, &context)
+        let mut preview = drive(preview, &context)
             .await
             .map_err(ServerError::from)
+            .map_err(server_error)?;
+        crate::metadata::refused_values(&input.rocrate.0, &mut preview)
+            .await
             .map_err(server_error)?;
         let response = crate::metadata::model::ProfilePreviewResponse::from(preview);
         Ok(Json(JsonPayload(
@@ -638,7 +641,7 @@ impl McpServer {
         let auth = request_auth(parts)?;
         let group_id = parse_group(&input.group_id)?;
         let jsonld = stored_crate(self, &auth, &input.rocrate.0).await?;
-        let unknown = crate::metadata::unknown_properties(&jsonld).await;
+        let unknown = crate::metadata::unknown_properties(&input.rocrate.0).await;
         let unknown = unknown.map_err(write_error)?;
         let ctx = self.state.get_ctx();
         let resolved = drive(
@@ -710,7 +713,7 @@ impl McpServer {
             .await
             .map_err(server_error)?;
         let jsonld = rocrate_json(&normalized)?;
-        let unknown = crate::metadata::unknown_properties(&jsonld).await;
+        let unknown = crate::metadata::unknown_properties(&input.rocrate.0).await;
         let unknown = unknown.map_err(update_error)?;
         let updated = aruna_runner::driver::drive(
             RouteUpdateOperation::new(
