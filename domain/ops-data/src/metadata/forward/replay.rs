@@ -6,11 +6,13 @@ use crate::metadata::create_document::CreateDocumentConfig;
 use crate::metadata::create_document::accepted_create_matches;
 use crate::metadata::create_document::resolve_metadata_id;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::crate_ids::encode_document;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     CREATE_ACCEPTANCE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::MetadataEventRecord;
+use aruna_core::metadata::api::CreateDocumentPayload;
 use aruna_core::metadata::protocol::MetadataTransportMessage;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::holds_placement;
@@ -131,7 +133,12 @@ pub fn replay_answer(
 ) -> Result<MetadataTransportMessage, String> {
     let accepted = accepted
         .ok_or_else(|| "existing metadata document has no create acceptance".to_string())?;
-    if !accepted_create_matches(config, &accepted)
+    // The accepted text has its ids encoded, the repeated one is as its author sent it.
+    let mut config = config.clone();
+    if let CreateDocumentPayload::RoCrate { jsonld } = &mut config.payload {
+        encode_document(jsonld);
+    }
+    if !accepted_create_matches(&config, &accepted)
         || record.realm_id != config.actor.realm_id
         || record.group_id != config.group_id
         || record.document_path

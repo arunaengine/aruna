@@ -153,10 +153,12 @@ fn create_rows_read() {
     );
 }
 
-#[test]
-fn replay_needs_acceptance() {
-    let (config, id, holder, _) = fixture();
-    let create = CreateDocumentConfig {
+fn create(
+    config: &RealmConfigDocument,
+    (id, holder): (Ulid, NodeId),
+    payload: CreateDocumentPayload,
+) -> CreateDocumentConfig {
+    CreateDocumentConfig {
         actor: aruna_core::structs::identity::auth::Actor {
             node_id: holder,
             user_id: aruna_core::user::id::UserId::nil(config.realm_id),
@@ -166,13 +168,46 @@ fn replay_needs_acceptance() {
         document_id: id,
         document_path: "docs/one".to_string(),
         public: true,
-        payload: aruna_core::metadata::api::CreateDocumentPayload::Scaffold {
-            name: "one".to_string(),
-            description: String::new(),
-            date_published: "2026-01-01".to_string(),
-            license: None,
-        },
+        payload,
+    }
+}
+
+// The node that forwards a create again sends the text of its author, but the accepted one has its
+// ids encoded. Both are the same create.
+#[test]
+fn replay_encodes_ids() {
+    let (config, id, holder, _) = fixture();
+    let sent = CreateDocumentPayload::RoCrate {
+        jsonld: r#"{"@graph":[{"@id":"./my file.txt"}]}"#.to_string(),
     };
+    let record = record(&config, id, holder);
+    let accepted = |file: &str| MetadataEventRecord {
+        event_id: record.last_event_id,
+        record: record.clone(),
+        user_id: aruna_core::user::id::UserId::nil(config.realm_id),
+        node_id: holder,
+        payload: aruna_core::metadata::MetadataEventPayload::RoCrate {
+            jsonld: format!(r#"{{"@graph":[{{"@id":"{file}"}}]}}"#),
+        },
+        occurred_at_ms: record.created_at_ms,
+    };
+    let create = create(&config, (id, holder), sent);
+    for (file, same) in [("./my%20file.txt", true), ("./other.txt", false)] {
+        let answer = replay_answer(&create, (record.clone(), Some(accepted(file))));
+        assert_eq!(answer.is_ok(), same, "{file}");
+    }
+}
+
+#[test]
+fn replay_needs_acceptance() {
+    let (config, id, holder, _) = fixture();
+    let scaffold = CreateDocumentPayload::Scaffold {
+        name: "one".to_string(),
+        description: String::new(),
+        date_published: "2026-01-01".to_string(),
+        license: None,
+    };
+    let create = create(&config, (id, holder), scaffold);
     let answer = replay_answer(&create, (record(&config, id, holder), None));
     assert_eq!(
         answer,
