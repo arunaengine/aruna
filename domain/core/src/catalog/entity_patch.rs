@@ -182,8 +182,9 @@ fn property_value_terms(property: &str, value: &Value) -> Result<Vec<Term>, Craq
         ))]),
         Value::Number(number) => Ok(vec![number_literal(number)]),
         Value::String(text) => {
-            // A text that is no address, such as `CC BY 4.0`, stays a text as in a full crate.
-            let names = property_expects_identifier(property) && looks_like_identifier(text);
+            // A licence that is no address, such as `CC BY 4.0`, stays a text as in a full crate.
+            let names = property_expects_identifier(property)
+                && (property != "license" || looks_like_identifier(text));
             let mapped = names.then(|| normalize_entity_id(text));
             let value = mapped.as_deref().unwrap_or(text);
             Ok(vec![property_value_term(property, value)?])
@@ -428,7 +429,7 @@ mod pure_tests {
     fn reads_like_crate() {
         let entity = json!({"@id": "./my file.txt", "@type": "File", "name": "a",
             "author": {"@id": "#a b"}, "license": ["MIT", "CC BY 4.0", "See https://e.org for it"],
-            "about": "https://e.org/a"});
+            "about": ["https://e.org/a", "file.txt"], "conformsTo": "my file.txt"});
         let graph = GraphId::new("urn:test:patch");
         let version = RoCrateVersion::default();
         let patch = craqle_patch_request(&graph, version, &entity.to_string()).unwrap();
@@ -438,6 +439,12 @@ mod pure_tests {
         objects.sort();
         let texts = ["\"CC BY 4.0\"", "\"MIT\"", "\"See https://e.org for it\""];
         assert_eq!(objects[..3], texts);
-        assert_eq!(objects[3..], ["<#a%20b>", "<https://e.org/a>"]);
+        let links = [
+            "<#a%20b>",
+            "<./file.txt>",
+            "<./my%20file.txt>",
+            "<https://e.org/a>",
+        ];
+        assert_eq!(objects[3..], links);
     }
 }
