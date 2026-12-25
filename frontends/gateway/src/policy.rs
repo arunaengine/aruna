@@ -101,8 +101,12 @@ fn hashed(path: &str) -> bool {
     let Some((_, hash)) = stem.rsplit_once(['-', '.']) else {
         return false;
     };
-    // A capital only in front is a word such as `Figure12`.
+    let year = |four: &[u8]| {
+        (four.starts_with(b"19") || four.starts_with(b"20")) && four.iter().all(u8::is_ascii_digit)
+    };
+    // A capital only in front is a word such as `Figure12`, and a year belongs to a date.
     hash.len() == 8
+        && !hash.as_bytes().windows(4).any(year)
         && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && hash.bytes().any(|b| b.is_ascii_digit())
         && hash.bytes().any(|b| b.is_ascii_lowercase())
@@ -181,6 +185,7 @@ mod tests {
             "data-20261224.json",
             "data-20261224T120000Z.json",
             "data-24Dec2026.json",
+            "data-1Jan2026.json",
             "data-sample01.csv",
             "plot-Figure12.png",
             "page-Overview.html",
