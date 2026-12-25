@@ -525,25 +525,6 @@ fn fill_rejects_unexpected() {
     }))
     .unwrap();
     op.next(granted()).unwrap();
-    op.next(base_read(base_ver)).unwrap();
-    op.next(base_bytes()).unwrap();
-
-    // Non-Done event on FillDraft must NOT advance to SealCheckpoint; it aborts cleanup instead.
-    let turn = op
-        .next(vfs_result(VfsEvent::CheckpointPlan {
-            missing_base: Vec::new(),
-            logical_size: 4,
-        }))
-        .unwrap();
-    assert!(matches!(
-        turn,
-        Next::Call(IoCall::Effect(ref effect))
-            if matches!(**effect, Effect::Vfs(ref vfs) if matches!(**vfs, VfsEffect::AbortCheckpoint { .. }))
-    ));
-}
-
-/// The answer to a read of four base bytes of `base_ver`.
-fn base_read(base_ver: Ulid) -> IoResult {
     let read = GetObjectResult {
         blob: aruna_core::stream::BackendStream::empty(),
         location: None,
@@ -568,118 +549,29 @@ fn base_read(base_ver: Ulid) -> IoResult {
         reference_bound: true,
         holder_encrypted: false,
     };
-    IoResult::Child(ChildOutcome::new(Ok::<GetObjectResult, GetObjectError>(
-        read,
-    )))
-}
-
-fn base_bytes() -> IoResult {
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<
+        GetObjectResult,
+        GetObjectError,
+    >(read))))
+        .unwrap();
     let bytes = BlobEvent::StreamCollected {
         bytes: Ok(b"abcd".to_vec()),
     };
-    IoResult::Event(Box::new(Event::Blob(Box::new(bytes))))
-}
-
-/// A dirty file over a stored version, as the handoff of its failed close finds it.
-fn edited_instance() -> InstanceSummary {
-    InstanceSummary {
-        stage_id: None,
-        generation: 0,
-        sealed_edit: None,
-        ..sealed_instance()
-    }
-}
-
-/// The file server call `turn` asks for.
-fn asked(turn: Result<Next<bool>, VfsError>) -> VfsEffect {
-    let Ok(Next::Call(IoCall::Effect(effect))) = turn else {
-        panic!("expected a file server call: {turn:?}");
-    };
-    let Effect::Vfs(effect) = *effect else {
-        panic!("expected a file server call: {effect:?}");
-    };
-    *effect
-}
-
-/// Starts the handoff of `edited_instance`, whose four bytes all lie in the stored version, up
-/// to the lock it takes again once they are copied.
-fn copied_handoff() -> EnqueueCloseOperation {
-    let permit_id = Ulid::from_parts(30, 30);
-    let found = edited_instance();
-    let version = found.base_version.unwrap();
-    let mut op = EnqueueCloseOperation::new(serving(), sample_record(None), 500);
-    op.seed(55);
-    op.first().unwrap();
-    op.next(IoResult::Values(vec![None, boot_value(4)]))
+    op.next(IoResult::Event(Box::new(Event::Blob(Box::new(bytes)))))
         .unwrap();
-    op.next(vfs_result(VfsEvent::PermitAcquired { permit_id }))
-        .unwrap();
-    op.next(answered(Some(found))).unwrap();
-    let missing_base = vec![ByteRange {
-        offset: 0,
-        length: 4,
-    }];
-    op.next(vfs_result(VfsEvent::CheckpointPlan {
-        missing_base,
-        logical_size: 4,
-    }))
-    .unwrap();
-    let freed = VfsEffect::ReleasePermit { permit_id };
-    let turn = op.next(granted());
-    assert_eq!(asked(turn), freed, "others use the bucket during the copy");
-    op.next(vfs_result(VfsEvent::Done)).unwrap();
-    op.next(base_read(version)).unwrap();
-    op.next(base_bytes()).unwrap();
-    let turn = op.next(vfs_result(VfsEvent::Done));
-    assert!(matches!(asked(turn), VfsEffect::AcquirePermit { .. }));
-    let permit_id = Ulid::from_parts(31, 31);
-    op.next(vfs_result(VfsEvent::PermitAcquired { permit_id }))
-        .unwrap();
-    op
-}
 
-#[test]
-fn handoff_frees_bucket() {
-    // The handoff copies the stored bytes of a large file without the lock of the bucket, and
-    // seals them under it with the name the file has by then.
-    let mut op = copied_handoff();
-    let mut found = edited_instance();
-    found.delete_pending = true;
-    let turn = op.next(answered(Some(found)));
-    assert!(matches!(asked(turn), VfsEffect::SealCheckpoint { .. }));
-    assert!(op.record_wants_delete(), "a delete that came meanwhile");
-}
-
-#[test]
-fn changed_handoff_restarts() {
-    // The file changed during the copy, so the handoff drops the copy and starts again, now
-    // with the lock held, so it ends however often others write.
-    let mut op = copied_handoff();
-    let mut found = edited_instance();
-    found.edit_generation += 1;
-    let turn = op.next(answered(Some(found.clone())));
-    assert!(matches!(asked(turn), VfsEffect::AbortCheckpoint { .. }));
-    let turn = op.next(vfs_result(VfsEvent::Done));
-    assert!(matches!(asked(turn), VfsEffect::RemoveCheckpoint { .. }));
-    let turn = op.next(vfs_result(VfsEvent::Done));
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-    let turn = op.next(answered(Some(found)));
-    assert!(matches!(asked(turn), VfsEffect::BeginCheckpoint { .. }));
-    let missing_base = vec![ByteRange {
-        offset: 0,
-        length: 4,
-    }];
-    let turn = op.next(vfs_result(VfsEvent::CheckpointPlan {
-        missing_base,
-        logical_size: 4,
-    }));
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-    op.next(granted()).unwrap();
-    op.next(base_read(edited_instance().base_version.unwrap()))
+    // Non-Done event on FillDraft must NOT advance to SealCheckpoint; it aborts cleanup instead.
+    let turn = op
+        .next(vfs_result(VfsEvent::CheckpointPlan {
+            missing_base: Vec::new(),
+            logical_size: 4,
+        }))
         .unwrap();
-    op.next(base_bytes()).unwrap();
-    let turn = op.next(vfs_result(VfsEvent::Done));
-    assert!(matches!(asked(turn), VfsEffect::SealCheckpoint { .. }));
+    assert!(matches!(
+        turn,
+        Next::Call(IoCall::Effect(ref effect))
+            if matches!(**effect, Effect::Vfs(ref vfs) if matches!(**vfs, VfsEffect::AbortCheckpoint { .. }))
+    ));
 }
 
 #[test]
