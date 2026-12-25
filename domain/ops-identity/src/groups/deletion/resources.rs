@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 use aruna_core::admin_documents::AdminDocumentTarget;
@@ -14,8 +15,12 @@ use aruna_core::metadata::MetadataEventRecord;
 use aruna_core::rows::PrefixPages;
 use aruna_core::secret_registers::{SecretDocument, SecretOwner, current_entry, owner_prefix};
 use aruna_core::storage_entries::reducer_state_key;
-use aruna_core::structs::execution::job::family::{JobFamilyRecord, JobRecordEnvelope};
+use aruna_core::structs::execution::job::family::{
+    JobFamilyRecord, JobRecordEnvelope, PhysicalExecutionState,
+};
 use aruna_core::structs::execution::job::local::JobRecord;
+use aruna_core::structs::execution::job::membership::NotRun;
+use aruna_core::structs::execution::job::prune::work_settled;
 use aruna_core::structs::execution::workflow::{ToolRecord, WorkflowRecord};
 use aruna_core::structs::identity::group_delete::GroupDeletionError;
 use aruna_core::structs::identity::realm::RealmId;
@@ -70,6 +75,8 @@ pub(super) struct EmptyCheck {
     pending: bool,
     /// Every secret write of the group; the current ones are known once all are read.
     secrets: Vec<SecretDocument>,
+    /// The records of the job family that the last page may have cut.
+    family: Vec<JobRecordEnvelope>,
     /// Every kind of resource found so far; the check names them all.
     found: Vec<&'static str>,
     /// Names of the first blocking buckets, and whether more exist.
@@ -102,6 +109,7 @@ impl EmptyCheck {
             pages: table_pages(0, group_id),
             pending: false,
             secrets: Vec::new(),
+            family: Vec::new(),
             found: Vec::new(),
             buckets: Vec::new(),
             more: false,
@@ -144,6 +152,8 @@ impl EmptyCheck {
                     return Ok(Some(IoCall::Read(vec![(DOCUMENT_STATE_KEYSPACE, key)])));
                 }
                 false
+            } else if space == FAMILY_RECORD_KEYSPACE {
+                self.families_open(rows, reason)?
             } else {
                 self.scan(space, reason, scoped, rows)?
             }
@@ -203,6 +213,50 @@ impl EmptyCheck {
         Ok(owned)
     }
 
+    /// Whether a job family of the group is not finished; the rows of one family stand together.
+    fn families_open(
+        &mut self,
+        rows: Vec<(Key, Value)>,
+        reason: &'static str,
+    ) -> Result<bool, GroupDeletionError> {
+        let mut open = false;
+        for (_, value) in rows {
+            let record: JobRecordEnvelope =
+                aruna_core::structs::execution::job::record_rows::from_bytes(&value)?;
+            let ended =
+                (self.family.first()).is_some_and(|first| first.family() != record.family());
+            if ended {
+                open |= self.family_open();
+            }
+            self.family.push(record);
+        }
+        if self.pages.done() {
+            open |= self.family_open();
+        }
+        if open {
+            self.found.push(reason);
+        }
+        Ok(open)
+    }
+
+    /// Whether the collected family belongs to the group and has no outcome or still has work.
+    /// A finished one only waits for its retention purge, as a finished job does.
+    fn family_open(&mut self) -> bool {
+        let records = std::mem::take(&mut self.family);
+        let owned = records.iter().any(|envelope| {
+            matches!(&envelope.record, JobFamilyRecord::Spec(spec) if spec.group_id == self.group_id)
+        });
+        let decided = records.iter().any(|envelope| match &envelope.record {
+            JobFamilyRecord::Update(update) => matches!(
+                update.state,
+                PhysicalExecutionState::Succeeded | PhysicalExecutionState::Failed
+            ),
+            JobFamilyRecord::Cancel(_) => true,
+            _ => false,
+        });
+        owned && !(decided && work_settled(&records, &BTreeSet::new(), &NotRun::default()))
+    }
+
     /// Records the group's resources in one page; true once the table needs no further page.
     fn scan(
         &mut self,
@@ -218,11 +272,6 @@ impl EmptyCheck {
                     let record = JobRecord::from_bytes(&value)?;
                     record.payload.owner_group() == Some(self.group_id)
                         && !record.state.is_terminal()
-                }
-                FAMILY_RECORD_KEYSPACE => {
-                    let envelope: JobRecordEnvelope =
-                        aruna_core::structs::execution::job::record_rows::from_bytes(&value)?;
-                    matches!(envelope.record, JobFamilyRecord::Spec(spec) if spec.group_id == self.group_id)
                 }
                 FAMILY_PENDING_KEYSPACE => {
                     let pending: aruna_core::structs::execution::job::record_rows::PendingRecord =
