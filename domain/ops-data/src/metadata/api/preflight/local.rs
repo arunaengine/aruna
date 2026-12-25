@@ -39,9 +39,8 @@ use aruna_core::metadata::api::{
 type Backlinks = (BacklinkPage, LinkBudget);
 type PendingRecords = HashMap<GroupId, Vec<MetadataRegistryRecord>>;
 
-/// One node's preflight. Each object yields its first `limit + 1` visible documents or ends,
-/// which covers every reference of the page prefix; a lookup over the budget fails instead of
-/// scanning.
+/// One node's preflight. Each object walks its backlinks within the budget so the prefix cut
+/// stays in watermark order; a lookup over the budget fails instead of scanning.
 #[derive(Debug, PartialEq)]
 pub struct LocalPreflightOperation {
     realm_id: RealmId,
@@ -74,13 +73,12 @@ enum LocalStage {
     Titles(Box<Titling>),
 }
 
-/// The page of one target IRI the preflight reads and what it found on it so far.
+/// The page of one target IRI the preflight reads.
 #[derive(Debug, PartialEq)]
 struct IriWalk {
     iri: String,
     content_w3ids: BTreeSet<String>,
     after: Option<Ulid>,
-    found: usize,
 }
 
 /// The page this node answers once its documents' titles are read.
@@ -308,7 +306,6 @@ impl LocalPreflightOperation {
             iri,
             content_w3ids,
             after: None,
-            found: 0,
         };
         self.backlinks(walk)
     }
@@ -371,17 +368,16 @@ impl LocalPreflightOperation {
                 self.hidden.extend(walk.content_w3ids.iter().cloned());
                 continue;
             }
-            walk.found = walk.found.saturating_add(1);
             for content_w3id in &walk.content_w3ids {
                 self.visible.insert((content_w3id.clone(), document_id));
             }
         }
         match page.next {
-            Some(next) if walk.found <= self.request.limit => {
+            Some(next) => {
                 walk.after = Some(next);
                 self.backlinks(walk)
             }
-            _ => self.next_iri(),
+            None => self.next_iri(),
         }
     }
 
