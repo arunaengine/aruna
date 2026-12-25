@@ -119,6 +119,7 @@ Environment overrides:
   ARUNA_TEST_DEPLOY_COMPUTE_EXECUTOR   docker (default) | apptainer | kubernetes | none
                                        docker and none are turnkey; apptainer and
                                        kubernetes need the vars below.
+  ARUNA_DATABASE                       database of the nodes: fjall (default) or sqlite
 
 Compute passthrough:
   Every ARUNA_COMPUTE_* variable set in the caller's environment is copied into
@@ -373,6 +374,9 @@ write_node_env() {
       printf 'SSL_CERT_FILE=%s\n' "$(env_quote "$CA_FILE")"
     fi
 
+    if [[ -n "${ARUNA_DATABASE:-}" ]]; then
+      printf 'ARUNA_DATABASE=%s\n' "$ARUNA_DATABASE"
+    fi
     if [[ -n "$max_concurrent_uni_streams" ]]; then
       printf 'MAX_CONCURRENT_UNI_STREAMS=%s\n' "$max_concurrent_uni_streams"
     fi
