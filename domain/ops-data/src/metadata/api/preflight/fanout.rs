@@ -272,7 +272,7 @@ impl ReferencesPreflightOperation {
     }
 }
 
-/// How the preflight fanout asks each node, deeper for nodes a cursor resumes.
+/// How the preflight fanout asks each node, deeper for each further page.
 #[derive(Debug, PartialEq)]
 struct PreflightCalls {
     realm_id: RealmId,
@@ -285,8 +285,8 @@ struct PreflightCalls {
 }
 
 impl PreflightCalls {
-    fn request(&self, node: NodeId) -> ReferenceNodeRequest {
-        let limit = resume_fetch_limit(&self.resume, node, self.page_size, MAX_PAGINATION_DEPTH);
+    fn request(&self) -> ReferenceNodeRequest {
+        let limit = resume_fetch_limit(&self.resume, self.page_size, MAX_PAGINATION_DEPTH);
         ReferenceNodeRequest {
             targets: self.targets.clone(),
             limit,
@@ -301,7 +301,7 @@ impl NodeCalls for PreflightCalls {
         let local = references_preflight_local(
             (self.realm_id, ask.node),
             Some(self.auth.clone()),
-            self.request(ask.node),
+            self.request(),
             self.s3_endpoint.clone(),
         );
         Effect::SubOperation(boxed_suboperation(local, |result| {
@@ -312,7 +312,7 @@ impl NodeCalls for PreflightCalls {
     fn remote(&self, ask: &NodeAsk, timeout: Duration) -> Effect {
         let message = MetadataTransportMessage::ReferencePreflight {
             auth_token: self.auth_token.clone(),
-            request: Box::new(self.request(ask.node)),
+            request: Box::new(self.request()),
         };
         peer_request(ask, &message, timeout)
     }
