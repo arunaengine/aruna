@@ -25,6 +25,8 @@ use crate::workflows::CatalogError;
 pub enum Interrupted {
     /// Another attempt runs the run again.
     Retry,
+    /// As `Retry`, after an attempt that finished work no earlier one did.
+    Progressed,
     /// Attempts are exhausted without a terminal verdict; the run stays `unknown`.
     Exhausted,
     /// The run ended in this state.
@@ -48,7 +50,9 @@ pub fn interrupt_outcome(
     reason: String,
 ) -> JobRunOutcome {
     match result {
-        Ok(Interrupted::Retry) => JobRunOutcome::Failed(JobError::retryable(reason)),
+        Ok(Interrupted::Retry | Interrupted::Progressed) => {
+            JobRunOutcome::Failed(JobError::retryable(reason))
+        }
         Ok(Interrupted::Exhausted) => JobRunOutcome::Undecided(JobError::retryable(reason)),
         Ok(Interrupted::Ended(state)) => ended_outcome(run_id, state, Some(reason)),
         Err(error) => JobRunOutcome::Failed(JobError::retryable(error.to_string())),
@@ -69,6 +73,9 @@ pub struct InterruptRunOperation {
     run_id: Ulid,
     final_attempt: bool,
     reason: String,
+    /// The finished work the attempt found when it began; `None` when it never began.
+    begun: Option<u64>,
+    progressed: bool,
     step: RecoverStep,
 }
 
@@ -78,8 +85,16 @@ impl InterruptRunOperation {
             run_id,
             final_attempt,
             reason: reason.into(),
+            begun: None,
+            progressed: false,
             step: RecoverStep::Read,
         }
+    }
+
+    /// Lets an attempt that began with `begun` go on past the last one when it finished more work.
+    pub fn since(mut self, begun: Option<&WorkflowRunRecord>) -> Self {
+        self.begun = begun.map(finished_work);
+        self
     }
 }
 
@@ -100,7 +115,9 @@ impl Operation for InterruptRunOperation {
                     self.step = RecoverStep::Close(Interrupted::Ended(record.state));
                     return Ok(Next::Call(close(self.run_id)));
                 }
-                let state = interrupted_state(&record, self.final_attempt);
+                self.progressed = (self.begun).is_some_and(|begun| finished_work(&record) > begun);
+                let last = self.final_attempt && !self.progressed;
+                let state = interrupted_state(&record, last);
                 let error = match state {
                     RunState::Unknown => Some(format!(
                         "the coordinator ended without a result: {}",
@@ -118,6 +135,7 @@ impl Operation for InterruptRunOperation {
                 let outcome = match record.state {
                     state if state.is_terminal() => Interrupted::Ended(state),
                     RunState::Unknown => Interrupted::Exhausted,
+                    _ if self.progressed => Interrupted::Progressed,
                     _ => Interrupted::Retry,
                 };
                 self.step = RecoverStep::Close(outcome);
@@ -134,6 +152,13 @@ impl Operation for InterruptRunOperation {
             },
         }
     }
+}
+
+/// The tasks that succeeded and the outputs delivered so far. Log lines do not count: a restarted
+/// coordinator writes them again, also when it gets no further.
+fn finished_work(run: &WorkflowRunRecord) -> u64 {
+    let tasks: u64 = run.steps.iter().map(|step| step.succeeded).sum();
+    tasks + run.outputs.len() as u64
 }
 
 /// Rows one page of [`UnattachedRunsOperation`] reads.

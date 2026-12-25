@@ -899,8 +899,15 @@ async fn recovers_from_log() {
     assert!(start.prior_log_pages.is_empty());
     assert_eq!(start.resume_lineage, Some(record.run_id.to_string()));
 
+    // A new log line without a finished task is no progress, so this was the last attempt.
+    let line = RunLogEntry::Change {
+        seq: 2,
+        change_json: json!({"task": 1}),
+    };
+    let append = AppendLogOperation::new(record.run_id, line);
+    drive(append, context).await.unwrap();
     let last = InterruptRunOperation::new(record.run_id, true, "channel closed");
-    let ended = drive(last, context).await;
+    let ended = drive(last.since(Some(&resumed)), context).await;
     assert_eq!(ended, Ok(Interrupted::Exhausted));
     let after = drive(
         RunSnapshotOperation::new(&runs.fixture.alice, record.run_id),
