@@ -417,7 +417,6 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
     if !old.step.is_empty() {
         task.step.clone_from(&old.step);
     }
-    take(&mut task.task_key, &old.task_key);
     take(&mut task.name, &old.name);
     task.node_id = task.node_id.or(old.node_id);
     task.index = task.index.or(old.index);
@@ -428,7 +427,8 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
         task.inputs.clone_from(&old.inputs);
     }
     if task.attempt == old.attempt {
-        // A retry keeps no outcome, output, log or child of an earlier attempt.
+        // A retry keeps no job, outcome, output, log or child of an earlier attempt.
+        take(&mut task.task_key, &old.task_key);
         task.started_at_ms = task.started_at_ms.or(old.started_at_ms);
         task.finished_at_ms = task.finished_at_ms.or(old.finished_at_ms);
         task.exit_code = task.exit_code.or(old.exit_code);

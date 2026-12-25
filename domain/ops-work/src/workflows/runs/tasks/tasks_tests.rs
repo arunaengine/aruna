@@ -17,6 +17,7 @@ use aruna_workflow_contract::settings::StepPlacement;
 use aruna_workflow_contract::{ArunaStepSettings, HostToCoordinator};
 use ulid::Ulid;
 
+use super::super::change_task;
 use super::super::data::address_on;
 use super::super::tests::{child, ingress, runs, sample_run, start_task};
 use super::*;
@@ -2009,6 +2010,42 @@ fn adopts_retried_attempt() {
     let read = FamilyProjectionOperation::new(job2, 0).for_reader(run.created_by);
     assert_eq!(poll, Ok(Next::Call(IoCall::child(read))));
     assert_eq!(op2.request.name, "run-7-2");
+}
+
+// A failed task that is tried again gets a job of its own, also when the engine tells of the new
+// attempt before it asks for the job.
+#[test]
+fn retries_run_again() {
+    let mut run = sample_run();
+    let mut request = start_task();
+    (request.task_id, request.attempt) = (Some(1), 1);
+    request.name = "run-1-1".into();
+    let key = task_key_of(&request.task_key_seed);
+    let mut failed = task_record(&run, &request, &key, RunState::Failed);
+    failed.task_key = format!("{key}/run-1-1");
+    failed.child_job_id = Some(JobId::from_bytes([5; 16]));
+
+    let mut told = WorkflowTaskRecord {
+        attempt: 2,
+        state: RunState::Running,
+        child_job_id: None,
+        ..failed.clone()
+    };
+    told.task_key.clear();
+    let mut writes = Vec::new();
+    change_task(&mut run, Some(failed), told, &mut writes).unwrap();
+    let mut rows = writes.into_iter();
+    let row = rows.find(|(space, ..)| *space == aruna_core::keyspaces::WORKFLOW_TASK_KEYSPACE);
+
+    (request.attempt, request.name) = (2, "run-1-2".into());
+    let mut task = RunTaskOperation::new(run, ingress(), Box::new(request));
+    task.first().expect("reads stored");
+    let (_, _, value) = row.expect("the row of the new attempt");
+    task.next(IoResult::Values(vec![Some(value)]))
+        .expect("looks up cache");
+    assert_eq!(task.step, TaskStep::Lookup);
+    assert_eq!(task.request.name, "run-1-2");
+    assert_eq!(task.key_origin, None);
 }
 
 // A finished side row not stored in the cache (an accepted non-zero exit code or a directory

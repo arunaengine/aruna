@@ -1802,6 +1802,7 @@ fn adopts_stored_child() {
     let job_id = JobId::from_bytes([9; 16]);
     let mut stored = changed_task(&run, RunState::Running);
     stored.child_job_id = Some(job_id);
+    stored.task_key = task_key_of(&start_task().task_key_seed);
     let value = stored.to_bytes().unwrap();
     let poll = task
         .next(IoResult::Values(vec![Some(value.into())]))

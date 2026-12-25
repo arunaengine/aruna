@@ -186,15 +186,17 @@ impl Operation for RunTaskOperation {
                 // A stored row belongs to the current start: adopt its child or keep its job name.
                 if let Some(task) = stored
                     && task.attempt == self.request.attempt
+                    && let (key, job) = job_identity(&task.task_key)
+                    && key == self.task_key
                 {
                     if let Some(job_id) = task.child_job_id {
-                        if let Some(job) = job_identity(&task.task_key).1 {
+                        if let Some(job) = job {
                             self.use_job_name(job);
                         }
                         self.prior_times = Some((task.started_at_ms, task.finished_at_ms));
                         return self.poll(job_id);
                     }
-                    if let Some(job) = job_identity(&task.task_key).1 {
+                    if let Some(job) = job {
                         self.use_job_name(job);
                         let fallback = (task.task_id, task.attempt);
                         self.key_origin = Some(job_origin(self.run.run_id, job, fallback));
