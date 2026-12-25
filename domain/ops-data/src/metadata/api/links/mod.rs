@@ -45,6 +45,7 @@ use aruna_core::metadata::protocol::MetadataTransportMessage;
 pub struct SetPreviewFanout {
     realm_id: RealmId,
     local_node: NodeId,
+    limit: usize,
     calls: Option<PreviewCalls>,
 }
 
@@ -55,16 +56,18 @@ pub fn set_preview_distributed(
     bearer_token: Option<String>,
     (set_id, limit): (Ulid, usize),
 ) -> SetPreviewFanout {
+    let limit = limit.clamp(1, LINKS_MAX_LIMIT);
     let calls = PreviewCalls {
         realm_id,
         auth,
         auth_token: fanout_bearer(bearer_token.as_deref()),
         set_id,
-        limit: limit.clamp(1, LINKS_MAX_LIMIT),
+        limit,
     };
     SetPreviewFanout {
         realm_id,
         local_node,
+        limit,
         calls: Some(calls),
     }
 }
@@ -91,12 +94,8 @@ impl Operation for SetPreviewFanout {
             stats.nodes_queried,
             stats.nodes_failed + usize::from(stats.discovery_failed),
         );
-        let limit = self
-            .calls
-            .as_ref()
-            .map_or(LINKS_MAX_LIMIT, |calls| calls.limit);
         let pages = parts.into_iter().map(|(_, page)| page);
-        Ok(Next::Done(merge_previews(pages, nodes, limit)))
+        Ok(Next::Done(merge_previews(pages, nodes, self.limit)))
     }
 }
 
