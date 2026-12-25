@@ -848,6 +848,7 @@ async fn checkpoint_before_closing() -> Result<(), Box<dyn std::error::Error>> {
         let events = read_create_events(&source, record.document_id).await?;
         let closing = events.last().ok_or("the logged closing")?.clone();
         let mut checkpoint = later(closing.clone(), &closed);
+        checkpoint.user_id = aruna_core::user::id::UserId::nil(record.realm_id);
         let snapshot = Some(snapshot);
         checkpoint.payload = MetadataEventPayload::Checkpoint { snapshot };
         together.push(checkpoint);

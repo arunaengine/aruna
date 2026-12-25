@@ -284,7 +284,18 @@ impl MetadataEventRecord {
                 ..
             }
         );
-        !self.record.public && (saved || self.is_create())
+        !self.record.public && (saved || self.is_create() || self.restates())
+    }
+
+    /// Whether the event states the present graph of its document anew, as the migration writes the
+    /// first edit of an old form. It decides like a save of the whole crate that knew all of that
+    /// graph. The checkpoints that nodes write themselves name no user.
+    pub fn restates(&self) -> bool {
+        let holds_graph = matches!(
+            &self.payload,
+            MetadataEventPayload::Checkpoint { snapshot: Some(_) }
+        );
+        holds_graph && !self.user_id.is_nil()
     }
 }
 
@@ -293,33 +304,39 @@ impl MetadataEventRecord {
 #[derive(Debug, Default, PartialEq)]
 pub struct OpeningRule {
     known: Vec<craqle::VectorClock>,
-    closings: Vec<craqle::Dot>,
+    /// What an opening has to know of each closing.
+    closings: Vec<craqle::VectorClock>,
 }
 
 impl OpeningRule {
     /// Takes one event of the log of the document. Everybody knew the create, and all but whole
     /// saves only repeat what their author knew.
     pub fn take(&mut self, event: MetadataEventRecord, is_built: impl Fn(Ulid) -> bool) {
-        let MetadataEventPayload::ApplyBatch {
-            batch,
-            authored: MetadataBatchSource::ReplaceRoCrate { .. },
-        } = event.payload
-        else {
-            return;
+        let restates = event.restates();
+        let (own, known) = match event.payload {
+            MetadataEventPayload::ApplyBatch {
+                batch,
+                authored: MetadataBatchSource::ReplaceRoCrate { .. },
+            } => {
+                let own = (craqle::ActorId::from_bytes(batch.actor), batch.counter);
+                (craqle::VectorClock([own].into()), batch.base_clock)
+            }
+            MetadataEventPayload::Checkpoint {
+                snapshot: Some(snapshot),
+            } if restates => (snapshot.clock.clone(), snapshot.clock),
+            _ => return,
         };
         if !event.record.public {
-            self.closings.push(craqle::Dot {
-                actor: craqle::ActorId::from_bytes(batch.actor),
-                counter: batch.counter,
-            });
+            self.closings.push(own);
         } else if is_built(event.event_id) {
-            self.known.push(batch.base_clock);
+            self.known.push(known);
         }
     }
 
     pub fn opens(&self) -> bool {
         let knows = |known: &craqle::VectorClock| {
-            (self.closings.iter()).all(|closing| known.contains(closing))
+            let mut dots = self.closings.iter().flat_map(|closing| &closing.0);
+            dots.all(|(&actor, &counter)| known.contains(&craqle::Dot { actor, counter }))
         };
         self.known.iter().any(knows)
     }

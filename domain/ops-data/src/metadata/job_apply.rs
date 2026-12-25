@@ -635,11 +635,11 @@ impl MaterializationJobOperation {
         self.row = row.map_err(ConversionError::from)?;
         let deleted = is_deleted(lifecycle)?;
         let mut event = event;
-        // A private checkpoint joins without its graph, since it may arrive before the change that
-        // closed the document. A closed one gets new readers only from a save that may open it.
-        let public = event.record.public;
+        // A private checkpoint of a node joins without its graph, since it may arrive before the change
+        // that closed the document. A closed one gets new readers only from a save that may open it.
+        let (public, restates) = (event.record.public, event.restates());
         if let MetadataEventPayload::Checkpoint { snapshot } = &mut event.payload {
-            snapshot.take_if(|_| !public);
+            snapshot.take_if(|_| !public && !restates);
         }
         let open = self.row.as_ref().is_some_and(|row| row.public);
         self.waits = public && self.row.as_ref().is_some_and(|row| !row.public);
@@ -1068,10 +1068,14 @@ fn without_content(event: &MetadataEventRecord) -> Option<MetadataBatch> {
 /// Whether the change is a public save of the whole document, as only such a save can open it. If
 /// the graph store rejects its content, it is never built.
 pub(super) fn may_open(event: &MetadataEventRecord) -> bool {
-    let MetadataEventPayload::ApplyBatch { authored, .. } = &event.payload else {
-        return false;
-    };
-    event.record.public && matches!(authored, MetadataBatchSource::ReplaceRoCrate { .. })
+    let saved = matches!(
+        &event.payload,
+        MetadataEventPayload::ApplyBatch {
+            authored: MetadataBatchSource::ReplaceRoCrate { .. },
+            ..
+        }
+    );
+    event.record.public && (saved || event.restates())
 }
 
 pub(super) fn graph_materialization_effect(event: &MetadataEventRecord) -> MetadataEffect {

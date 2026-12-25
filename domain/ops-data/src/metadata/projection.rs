@@ -878,16 +878,31 @@ impl ProjectEventsOperation {
         let superseded = (self.status_cache.get(&document_id))
             .and_then(Option::as_ref)
             .is_some_and(|status| status.event_id > current.event.event_id);
-        if superseded && let MetadataEventPayload::ApplyBatch { batch, .. } = &current.event.payload
-        {
-            let Some(result) = answer else {
-                return Ok(Flow::Call(metadata_call(MetadataEffect::ContainsDot {
+        let restates = current.event.restates();
+        let asks = match &current.event.payload {
+            MetadataEventPayload::ApplyBatch { batch, .. } if superseded => {
+                Some(metadata_call(MetadataEffect::ContainsDot {
                     graph_iri: current.event.record.graph_iri.clone(),
                     actor: batch.actor,
                     counter: batch.counter,
-                })));
+                }))
+            }
+            // The marker of its arrival goes with the job, so a replay joins its graph no second time.
+            _ if superseded && restates => {
+                let key = pending_projection_key(document_id, current.event.event_id);
+                Some(read_row(PENDING_PROJECTION_KEYSPACE, key))
+            }
+            _ => None,
+        };
+        if let Some(call) = asks {
+            let Some(result) = answer else {
+                return Ok(Flow::Call(call));
             };
-            if !dot_answer(result.event()?)? {
+            let is_missing = match restates {
+                true => result.value()?.is_some(),
+                false => !dot_answer(result.event()?)?,
+            };
+            if is_missing {
                 let job = MetadataMaterializationRecord::new(&current.event, self.now_ms);
                 self.writes.push(materialization_job_entry(&job)?);
                 self.writes.push(document_job_entry(&job)?);

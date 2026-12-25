@@ -1480,7 +1480,7 @@ async fn built_node(
     context.graph_handle = Some(graph.unwrap());
     for events in [&[create][..]].iter().chain(steps) {
         for event in *events {
-            write_entries(&storage, entries::logged_event_entries(event).unwrap()).await;
+            write_entries(&storage, entries::create_projection_entries(event).unwrap()).await;
             let projected = project_create_events(&context, vec![(*event).clone()], None).await;
             projected.unwrap();
         }
@@ -1516,6 +1516,22 @@ async fn built_node(
         }
         for _ in 0..3 {
             process_materialization_batch(&context).await.unwrap();
+        }
+        // A build that waits for an earlier change is tried again in the next step.
+        for (_, job) in scan_prefix(&storage, DOCUMENT_JOB_KEYSPACE, &[]).await {
+            let mut job: MetadataMaterializationRecord = postcard::from_bytes(&job).unwrap();
+            let waited = StorageEffect::Delete {
+                key_space: MATERIALIZATION_JOB_KEYSPACE,
+                key: entries::materialization_job_key(&job),
+                txn_id: None,
+            };
+            storage.send_storage_effect(waited).await;
+            job.due_at_ms = 1;
+            let rows = vec![
+                entries::materialization_job_entry(&job).unwrap(),
+                entries::document_job_entry(&job).unwrap(),
+            ];
+            write_entries(&storage, rows).await;
         }
     }
     let waiting = materialization_jobs_exist(&context).await.unwrap();
@@ -1852,4 +1868,151 @@ fn errors_map() {
         commit.next(IoResult::Done),
         Err(UpdateDocumentError::Io(IoError::Unexpected { .. }))
     ));
+}
+
+/// The first edit of an old form as the migration writes it: by its user, with the graph of now and
+/// the readers of now.
+fn restated(
+    record: &MetadataRegistryRecord,
+    (at_ms, public): (u64, bool),
+    snapshot: &craqle::GraphReplicaSnapshot,
+) -> MetadataEventRecord {
+    let mut edit = holder_change(record, 7, [at_ms, at_ms]);
+    edit.record.public = public;
+    edit.payload = MetadataEventPayload::Checkpoint {
+        snapshot: Some(Box::new(snapshot.clone())),
+    };
+    assert!(edit.restates());
+    edit
+}
+
+/// What a node that gets the changes one after another shows everybody after each of them, and
+/// what its graph holds at the end.
+async fn shown_steps(
+    create: &MetadataEventRecord,
+    changes: &[MetadataEventRecord],
+) -> (Vec<Vec<String>>, Box<craqle::GraphReplicaSnapshot>) {
+    let mut shown = Vec::new();
+    let mut last = None;
+    for count in 0..=changes.len() {
+        let steps: Vec<Vec<_>> = changes[..count].iter().map(|change| vec![change]).collect();
+        let steps: Vec<&[_]> = steps.iter().map(|step| &step[..]).collect();
+        let (_, row, _, (graph, _)) = built_node(create, &steps, None).await;
+        let texts = graph.quads.iter().map(|quad| quad.object.0.clone());
+        shown.push(texts.filter(|_| row.public).collect());
+        last = Some(graph);
+    }
+    (shown, last.expect("the graph of the create"))
+}
+
+fn holds(texts: &[String], word: &str) -> bool {
+    texts.contains(&format!("\"{word}\""))
+}
+
+// A document from before release 3.0.0-alpha.134 was created public, and an old edit closed it and
+// added private words. A node that gets it only after the migration closes it as well, with these
+// words, and so nobody reads the private change after them.
+#[tokio::test]
+async fn migrated_closing_counts() {
+    let shared = shared_record(true);
+    let root = shared.graph_iri.as_str();
+    let create = create_event(&shared);
+    let private = worded_save(&shared, (7, 1, 2), (root, "private"), false);
+    let (_, _, _, (now, _)) = built_node(&create, &[&[&private]], None).await;
+    let mut later = worded_change(&shared, (8, 1, 3), (root, "later"));
+    later.record.public = false;
+    let changes = [restated(&shared, (2, false), &now), later];
+    let (shown, graph) = shown_steps(&create, &changes).await;
+    assert!(holds(&shown[0], "name"), "it was created public");
+    assert_eq!(shown[1..], [Vec::<String>::new(), Vec::new()]);
+    let held: Vec<_> = graph
+        .quads
+        .iter()
+        .map(|quad| quad.object.0.clone())
+        .collect();
+    assert!(holds(&held, "private") && holds(&held, "later"));
+}
+
+// An old edit opened a document with new words. A late node opens it too, and never shows the
+// words of the private create.
+#[tokio::test]
+async fn migrated_opening_counts() {
+    let shared = shared_record(false);
+    let create = create_event(&shared);
+    let opening = worded_save(&shared, (7, 1, 2), (&shared.graph_iri, "open"), true);
+    let (_, _, _, (mut now, _)) = built_node(&create, &[&[&opening]], None).await;
+    let name = now
+        .quads
+        .iter_mut()
+        .find(|quad| quad.object.0 == "\"name\"");
+    let name = name.expect("the name from the create");
+    name.object.0 = "\"new name\"".to_string();
+    name.dots = vec![craqle::Dot {
+        actor: craqle::ActorId::from_bytes([7; 32]),
+        counter: 1,
+    }];
+    let (shown, _) = shown_steps(&create, &[restated(&shared, (2, true), &now)]).await;
+    assert!(shown[0].is_empty(), "it was created private");
+    assert!(holds(&shown[1], "open"), "{:?}", shown[1]);
+    assert!(holds(&shown[1], "new name") && !holds(&shown[1], "name"));
+}
+
+// After an old public edit a save closed the document with private words, which the graph of now
+// holds. A late node gets that graph with the old edit and shows these words at no step.
+#[tokio::test]
+async fn migrated_words_hidden() {
+    let shared = shared_record(true);
+    let root = shared.graph_iri.as_str();
+    let create = create_event(&shared);
+    let closing = worded_save(&shared, (8, 1, 3), (root, "private"), false);
+    let (_, _, _, (now, _)) = built_node(&create, &[&[&closing]], None).await;
+    let changes = [restated(&shared, (2, false), &now), closing.clone()];
+    let (shown, _) = shown_steps(&create, &changes).await;
+    assert!(shown.iter().all(|texts| !holds(texts, "private")));
+    assert!(shown[2].is_empty(), "closed at the end");
+    // With the readers of then, the first step would show them.
+    let changes = [restated(&shared, (2, true), &now), closing];
+    assert!(holds(&shown_steps(&create, &changes).await.0[1], "private"));
+
+    // Only a save that knew all of that graph opens the document again.
+    for knew in [true, false] {
+        let mut opening = worded_save(&shared, (9, 1, 4), (root, "again"), true);
+        if let MetadataEventPayload::ApplyBatch { batch, .. } = &mut opening.payload
+            && knew
+        {
+            batch.base_clock = now.clock.clone();
+        }
+        let changes = [restated(&shared, (2, false), &now), opening];
+        let (shown, _) = shown_steps(&create, &changes).await;
+        assert_eq!(!shown[2].is_empty(), knew);
+    }
+}
+
+// The old edit comes from one holder and a newer change from another, so a late node may get the
+// newer one first. That one waits for the graph of the old edit, which is joined all the same, and
+// both orders end alike.
+#[tokio::test]
+async fn late_edit_joins() {
+    let shared = shared_record(true);
+    let root = shared.graph_iri.as_str();
+    let create = create_event(&shared);
+    let private = worded_save(&shared, (7, 1, 2), (root, "private"), false);
+    let (_, _, _, (now, _)) = built_node(&create, &[&[&private]], None).await;
+    let edit = restated(&shared, (2, false), &now);
+    let mut later = worded_change(&shared, (8, 1, 3), (root, "later"));
+    later.record.public = false;
+    if let MetadataEventPayload::ApplyBatch { batch, .. } = &mut later.payload {
+        batch.base_clock = now.clock.clone();
+    }
+    let (waiting, ..) = built_node(&create, &[&[&later]], None).await;
+    assert!(waiting, "the newer change knew more than this node has");
+    let mut ends = Vec::new();
+    for steps in [[&[&edit][..], &[&later]], [&[&later], &[&edit]]] {
+        let (waiting, row, status, graph) = built_node(&create, &steps, None).await;
+        assert!(!waiting, "both changes are built");
+        assert!(!row.public, "the old edit closed the document");
+        assert_eq!(status.event_id, later.event_id);
+        ends.push((row, graph));
+    }
+    assert_eq!(ends[0], ends[1]);
 }
