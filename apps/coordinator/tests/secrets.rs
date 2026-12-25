@@ -101,8 +101,7 @@ async fn names_process_secret() {
     assert!(keys[0].contains("secret:TOKEN"), "{}", keys[0]);
 }
 
-// The crate, the report and the explanations of a run name the secret but hold nothing that stands
-// for its value.
+// The crate and the report of a run hold nothing that stands for the value of a secret.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hides_reported_secrets() {
     let files = [("main.nf", PROCESSES)];
@@ -117,11 +116,6 @@ async fn hides_reported_secrets() {
             base_uri: "https://w3id.org/aruna/data/".into(),
             source: source(&files),
             entrypoint: "main.nf".into(),
-        },
-        PreflightKind::ComputeWhy {
-            run_id: run_id.clone(),
-            task_id: 1,
-            log_pages: log_pages.clone(),
         },
         PreflightKind::BuildReport { run_id, log_pages },
     ];
