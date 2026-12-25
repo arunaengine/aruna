@@ -49,6 +49,8 @@ pub mod take;
 /// The commit of the doctor that has to prepare the node, and the storage layout it leaves.
 const PREPARING_DOCTOR: &str = "a7e94a903a";
 const PREPARED_LAYOUT: u32 = 3;
+/// Block cache of the old database; the 32 MiB default rereads a large index block for each link.
+const OLD_CACHE: u64 = 1 << 30;
 
 /// One `migrate` invocation.
 #[derive(Clone, Debug)]
@@ -134,7 +136,8 @@ fn migrate(
         check_target_path(&[from, &craqle, &sync], to)?;
     }
     // The old databases stay open, and so locked, until the new folder has its place.
-    let main = open_stopped(from, OpenOptions::new().read_only(true))?;
+    let options = OpenOptions::new().read_only(true).cache_bytes(OLD_CACHE);
+    let main = open_stopped(from, options)?;
     check_form(&main, from)?;
     let node = NodeId::from_bytes(&node_id(&main)?).map_err(std::io::Error::other)?;
     let open_shards = match (&request.open_shards, node_state(&main)?) {
