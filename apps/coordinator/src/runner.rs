@@ -431,16 +431,19 @@ fn plan_outputs(
             })
             .collect(),
     };
+    // The object with its version that a local file is, which goes on as it is.
+    let remote = |location: Option<&String>| {
+        location
+            .filter(|loc| served(loc) && storage::has_version(loc))
+            .cloned()
+    };
     let mut by_target: BTreeMap<String, PendingFile> = BTreeMap::new();
     let mut dirs: Vec<OutputDir> = Vec::new();
     for (item, location) in raw {
         let default_rel = relative_target(&item.source, root, canonical_root)?;
         check_path(&default_rel)?;
         let target_path = item.target_path.unwrap_or(default_rel);
-        let remote_hint = location
-            .as_deref()
-            .filter(|loc| served(loc) && storage::has_version(loc))
-            .map(str::to_owned);
+        let remote_hint = remote(location.as_ref());
         let source = resolve_source(&item.source, location.as_deref(), canonical_root)?;
         let meta = std::fs::metadata(&source).map_err(|error| {
             ContractError::internal(format!("cannot read output {target_path}: {error}"))
@@ -486,6 +489,7 @@ fn plan_outputs(
                     basename: None,
                     path: canonical.to_string_lossy().into_owned(),
                 }];
+                let known = delivery_sources.get(logical.to_string_lossy().as_ref());
                 add_pending(
                     &mut by_target,
                     PendingFile {
@@ -494,7 +498,7 @@ fn plan_outputs(
                         fallback_targets,
                         parent_dir,
                         target_path: rel,
-                        remote_hint: None,
+                        remote_hint: remote(known),
                     },
                 )?;
             }
