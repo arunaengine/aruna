@@ -1222,7 +1222,10 @@ fn finalize_owes_copy() {
     let away = BTreeSet::from([aruna_ops_identity::testing::node(7)]);
     for missed in [Some(away.clone()), Some(BTreeSet::new()), None] {
         let mut finalize = FinalizeRunOperation::new(record.run_id, local);
-        assert!(matches!(finalize.first(), Ok(Next::Call(IoCall::Child(_)))));
+        assert!(matches!(finalize.first(), Ok(Next::Call(IoCall::Read(_)))));
+        let row = record.to_bytes().unwrap().into();
+        let restore = finalize.next(IoResult::Values(vec![Some(row)]));
+        assert!(matches!(restore, Ok(Next::Call(IoCall::Child(_)))));
         let restored = ChildOutcome::new(Ok::<_, CatalogError>(()));
         let write = finalize.next(IoResult::Child(restored));
         assert!(

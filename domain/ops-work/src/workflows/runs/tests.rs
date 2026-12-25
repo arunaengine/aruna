@@ -4831,6 +4831,59 @@ async fn resets_steps_aside() {
     assert_eq!(verdict, Interrupted::Progressed);
 }
 
+// A continued run that fails before its coordinator starts stops the jobs of its earlier start.
+#[tokio::test]
+async fn failed_start_stops() {
+    use super::run::FinalizeRunOperation;
+    use super::tasks::SetAsideOperation;
+    use crate::jobs::store::row_calls::{insert_job, read_job_record};
+    use aruna_core::structs::execution::job::identity::JobState;
+    use aruna_core::structs::execution::job::input::JobPayload;
+    use aruna_core::structs::execution::job::local::JobRecord;
+
+    let runs = runs().await;
+    let (context, node) = (&runs.fixture.context, runs.fixture.node);
+    let run_id = runs.started().await.run_id;
+    let store = async |record: &WorkflowRunRecord| {
+        let (key, row) = (run_key(run_id).to_vec(), record.to_bytes().unwrap());
+        write(context, WORKFLOW_RUN_KEYSPACE, key, row).await;
+    };
+    let mut record = stored_run(&runs, run_id).await;
+    (record.local_only, record.attempts, record.state) = (true, 2, RunState::Running);
+    store(&record).await;
+
+    let job_id = JobId::from_bytes([12; 16]);
+    let probe = JobPayload::Probe {
+        steps: 1,
+        step_sleep_ms: 0,
+        fail_at: None,
+        panic_at: None,
+        cleanup_marker: None,
+    };
+    let alice = runs.fixture.alice.user_id;
+    let job = JobRecord::new(job_id, probe, alice, node, 1, 1, None);
+    drive(insert_job(&job), context).await.unwrap();
+    let mut task = changed_task(&record, RunState::Running);
+    task.task_key = "k1/run-1-1".into();
+    task.child_job_id = Some(job_id);
+    let change = vec![RunChange::Task(Box::new(task))];
+    let change = ChangeRunOperation::new(run_id, change);
+    drive(change, context).await.unwrap();
+    let aside = SetAsideOperation::new(run_id, 2);
+    let mut record = drive(aside, context).await.unwrap();
+    record.state = RunState::Failed;
+    store(&record).await;
+
+    let end = FinalizeRunOperation::new(run_id, (node, record.realm_id));
+    drive(end, context).await.unwrap();
+    let job = drive(read_job_record(job_id), context).await.unwrap();
+    assert_eq!(job.expect("the job").state, JobState::Cancelled);
+    let tasks = drive(super::RunTasksOperation::new(run_id), context)
+        .await
+        .unwrap();
+    assert_eq!(tasks[0].state, RunState::Cancelled);
+}
+
 // Cancelling a continued run stops both current tasks and leftover side tasks (including a
 // pre-change row with no job name).
 #[tokio::test]

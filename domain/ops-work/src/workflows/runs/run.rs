@@ -1286,14 +1286,16 @@ impl Operation for FinishRunOperation {
 
 #[derive(Debug, PartialEq)]
 enum FinalizeStep {
+    Run,
+    Stop,
     Tasks,
     Provenance,
     Replicate,
     Owe,
 }
 
-/// Restores the tasks that a continued run did not repeat, writes its provenance crate (if
-/// terminal) and replicates its final run log to holders.
+/// Stops the jobs that a run without success still has, restores the tasks that it did not repeat,
+/// writes its provenance crate (if terminal) and replicates its final run log to holders.
 /// The holders that missed it go into the run's delivery row, which the prune pass works off.
 #[derive(Debug, PartialEq)]
 pub struct FinalizeRunOperation {
@@ -1307,8 +1309,14 @@ impl FinalizeRunOperation {
         Self {
             run_id,
             local,
-            step: FinalizeStep::Tasks,
+            step: FinalizeStep::Run,
         }
+    }
+
+    fn restore(&mut self) -> Result<Next<()>, CatalogError> {
+        self.step = FinalizeStep::Tasks;
+        let restore = RestoreSideOperation::new(self.run_id);
+        Ok(Next::Call(IoCall::child(restore)))
     }
 }
 
@@ -1317,13 +1325,38 @@ impl Operation for FinalizeRunOperation {
     type Error = CatalogError;
 
     fn first(&mut self) -> Result<Next<()>, CatalogError> {
-        self.step = FinalizeStep::Tasks;
-        let restore = RestoreSideOperation::new(self.run_id);
-        Ok(Next::Call(IoCall::child(restore)))
+        self.step = FinalizeStep::Run;
+        Ok(Next::Call(super::read_run(self.run_id)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, CatalogError> {
         match std::mem::replace(&mut self.step, FinalizeStep::Replicate) {
+            FinalizeStep::Run => {
+                // No coordinator stopped the jobs when the run ended before or without one.
+                let lost = |run: &WorkflowRunRecord| match run.state {
+                    RunState::Cancelled => true,
+                    RunState::Failed => run.attempts > 1,
+                    _ => false,
+                };
+                let Some(run) = super::run_answer(result)?.filter(lost) else {
+                    return self.restore();
+                };
+                self.step = FinalizeStep::Stop;
+                let stop = StopTasksOperation::new(run, self.local, None);
+                Ok(Next::Call(IoCall::child(stop)))
+            }
+            FinalizeStep::Stop => {
+                match result.child::<HostRpcResult, CatalogError>()? {
+                    Ok(HostRpcResult::Failed(error)) => {
+                        warn!(%error, run = %self.run_id, "jobs of an ended run were not stopped");
+                    }
+                    Err(error) => {
+                        warn!(%error, run = %self.run_id, "jobs of an ended run were not stopped");
+                    }
+                    Ok(_) => {}
+                }
+                self.restore()
+            }
             FinalizeStep::Tasks => {
                 if let Err(error) = result.child::<(), CatalogError>()? {
                     warn!(%error, run = %self.run_id, "tasks of earlier starts were not restored");
