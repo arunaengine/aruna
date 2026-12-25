@@ -77,6 +77,16 @@ async fn continues_interrupted_run() {
     };
     // Another run may continue the broken one as well.
     next("run-other", log_pages(&node)).await;
+    // A further start that was stopped at once, which the report below must not show instead.
+    let logged = node.log.len();
+    node.log.push(node.log[0].clone());
+    node.log.push(RunLogEntry::Change {
+        seq: 1000,
+        change_json: json!({ "change": "ended", "error": null, "stopped": true }),
+    });
+    let stopped = log_pages(&node);
+    next("run-other", stopped.clone()).await;
+    node.log.truncate(logged);
 
     // The node knows the jobs of the first attempt by these, and does not run them again.
     let jobs = |node: &MockNode| -> BTreeMap<String, Value> {
@@ -120,6 +130,14 @@ async fn continues_interrupted_run() {
 
     // Reports show the last attempt; the time of a run with several comes from the node.
     let (mut host, _) = FakeHost::greeted(CoordinatorMode::Report, "run-broken").await;
+    let report = host.preflight(PreflightKind::BuildReport {
+        run_id: "run-broken".into(),
+        log_pages: stopped,
+    });
+    let Ok(PreflightResult::BuildReport { html }) = report.await else {
+        panic!("a report of the stopped run");
+    };
+    assert!(html.contains("greet"), "the tasks of the first start");
     let kinds = [
         PreflightKind::ComputeTime {
             run_id: "run-broken".into(),

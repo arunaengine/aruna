@@ -410,8 +410,8 @@ pub fn logged_starts(run: &str, pages: &[RunLogPage]) -> (usize, u64) {
     (starts, last)
 }
 
-/// The start of a run that its records keep, counted from 1: the last one that ended, or else the
-/// last of those that finished the most tasks.
+/// The start of a run that its records keep, counted from 1: the last one that succeeded, or else
+/// the last of those that finished the most tasks.
 fn kept_start(run: &str, pages: &[RunLogPage]) -> usize {
     let (mut own, mut start, mut done) = (false, 0, 0);
     let (mut kept, mut most) = (0, 0);
@@ -424,7 +424,11 @@ fn kept_start(run: &str, pages: &[RunLogPage]) -> usize {
             }
             RunLogEntry::Change { change_json, .. } if own => {
                 match change_json["change"].as_str() {
-                    Some("ended") => done = usize::MAX,
+                    Some("ended")
+                        if change_json["error"].is_null() && change_json["stopped"] != true =>
+                    {
+                        done = usize::MAX;
+                    }
                     Some("finished") if change_json["retried"] != true => done += 1,
                     _ => {}
                 }
@@ -506,7 +510,16 @@ pub fn replay_pages(
                 run = Some(start.id);
                 last_seq = None;
             }
-            RunLogEntry::Change { .. } if skipped => {}
+            RunLogEntry::Change { change_json, .. } if skipped => {
+                // The end of a later start is the end of the run, also when it finished less.
+                if change_json["change"] == "ended"
+                    && let Some(run) = run.as_deref()
+                {
+                    let change: LoggedChange = serde_json::from_value(change_json.clone())
+                        .map_err(|error| invalid_log(format!("the end of {run}: {error}")))?;
+                    change.apply_to(store, run, logged_time(change_json))?;
+                }
+            }
             RunLogEntry::Change { seq, change_json } => {
                 let current = run
                     .as_deref()
@@ -562,7 +575,7 @@ mod tests {
                 },
                 None => RunLogEntry::Change {
                     seq,
-                    change_json: json!({ "change": kind, "retried": retried }),
+                    change_json: json!({ "change": kind, "retried": retried, "stopped": retried }),
                 },
             }
         });
@@ -571,20 +584,22 @@ mod tests {
         }
     }
 
-    // A later start that broke off early hides nothing of an earlier one, and the start that
-    // ended counts even when an earlier one tried its tasks more often.
+    // A later start that broke off or was stopped early hides nothing of an earlier one, and the
+    // start that succeeded counts even when an earlier one tried its tasks more often.
     #[test]
     fn keeps_fullest_start() {
         let done = ("finished", false);
         let source = page(&[("run-0", false), done, ("ended", false)]);
         let first = page(&[("run-1", false), done, ("finished", true), done]);
         let early = page(&[("run-1", false), ("finished", true)]);
+        let stopped = page(&[("run-1", false), done, ("ended", true)]);
         let ended = page(&[("run-1", false), done, ("ended", false)]);
         let kept = |last: &RunLogPage| {
             let pages = [source.clone(), first.clone(), last.clone()];
             assert_eq!(lineage_pages("run-1", &pages), &pages[..1]);
             kept_start("run-1", &pages)
         };
-        assert_eq!((kept(&early), kept(&first), kept(&ended)), (1, 2, 2));
+        assert_eq!((kept(&early), kept(&stopped)), (1, 1));
+        assert_eq!((kept(&first), kept(&ended)), (2, 2));
     }
 }
