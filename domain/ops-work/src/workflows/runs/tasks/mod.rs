@@ -72,7 +72,7 @@ use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::Key;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_workflow_contract::host::{
-    DirectoryFile, STDOUT_FILE, StartTask, TaskFinished, TaskOutput,
+    DirectoryFile, STDOUT_FILE, StartTask, TaskFinished, TaskOutput, WRAPPER_ENDED,
 };
 use aruna_workflow_contract::{ContractError, HostRpcResult};
 use byteview::ByteView;
@@ -425,9 +425,14 @@ impl RunTaskOperation {
         self.change(task, TaskStep::Queued)
     }
 
+    /// Whether a later task may read what this one prints.
+    fn prints(&self) -> bool {
+        let mut expected = self.request.expected_outputs.iter();
+        expected.any(|output| output.pattern == STDOUT_FILE)
+    }
+
     fn found(&mut self, hit: Option<CacheHit>) -> TaskNext {
-        let expected = &self.request.expected_outputs;
-        let prints = expected.iter().any(|output| output.pattern == STDOUT_FILE);
+        let prints = self.prints();
         let whole = |file: &RunFile| file.name == STDOUT_FILE;
         // An older saved result has only the end of a long standard output.
         let cut = |hit: &CacheHit| {
@@ -435,9 +440,14 @@ impl RunTaskOperation {
                 && hit.record.stdout_tail.len() as u64 >= TAIL_BYTES
                 && !hit.record.outputs.iter().any(whole)
         };
-        let Some(hit) = hit.filter(|hit| !cut(hit)) else {
+        let Some(mut hit) = hit.filter(|hit| !cut(hit)) else {
             return self.queue();
         };
+        // One of a task that printed nothing has the log of the container in place of that.
+        let tail = &mut hit.record.stdout_tail;
+        if tail.trim_ascii_end().ends_with(WRAPPER_ENDED.as_bytes()) {
+            tail.clear();
+        }
         if !hit.foreign {
             let outputs = hit.record.outputs.clone();
             return self.reuse(&hit, outputs);
@@ -1311,8 +1321,11 @@ impl RunTaskOperation {
                 "the list of the step's results is longer than {CONTROL_LIMIT} bytes"
             ));
         }
-        // A file that the child stored and that is gone leaves open what the task made.
-        let gone = ["exit", "manifest", "usage"].into_iter().find(|name| {
+        // A file that the child stored and that is gone leaves open what the task made. The log of
+        // the container cannot stand in for what the task printed when the next one reads that.
+        let printed = self.prints().then_some("stdout");
+        let needed = ["exit", "manifest", "usage"].into_iter().chain(printed);
+        let gone = needed.into_iter().find(|name| {
             let path = format!("{control}/{name}");
             let mut stored = summary.outputs.iter().map(|file| &file.container_path);
             !files.contains_key(*name) && stored.any(|stored| *stored == path)

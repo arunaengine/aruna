@@ -826,6 +826,33 @@ fn failed_child_logs() {
     }
 }
 
+// What a step printed cannot be told when its file was stored but not read. A task whose text a
+// later one may read is then tried again, and another one shows the log of its container.
+#[test]
+fn retries_unread_output() {
+    use aruna_workflow_contract::host::ExpectedOutput;
+
+    let fixture = Family::new([1; 32]);
+    let executor = node(2);
+    let mut printed = work_output(executor, "results", "control/stdout");
+    printed.container_path = "/uwe/control/stdout".into();
+    let ran = projection(&fixture, executor, vec![printed]);
+    for asks in [true, false] {
+        let mut start = start_task();
+        if asks {
+            let pattern = STDOUT_FILE.to_owned();
+            start.expected_outputs.push(ExpectedOutput { pattern });
+        }
+        let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start));
+        let files = BTreeMap::from([("exit".to_owned(), b"0\n".to_vec())]);
+        let _ = task
+            .collected(ChildSummary::from_projection(&ran), files)
+            .unwrap();
+        let again = matches!(&task.step, TaskStep::Finished(finished) if finished.retryable);
+        assert_eq!(again, asks, "{:?}", task.step);
+    }
+}
+
 // The code of a child that was killed reaches the engine, whatever its wrapper still wrote.
 #[test]
 fn killed_child_code() {
@@ -2143,11 +2170,16 @@ fn skips_cut_stdout() {
         name: name.into(),
         ..RunFile::default()
     };
-    for (asks, length, kept, reused) in [
-        (true, TAIL_BYTES, false, false),
-        (true, TAIL_BYTES, true, true),
-        (true, TAIL_BYTES - 1, false, true),
-        (false, TAIL_BYTES, false, true),
+    let long = |length: u64| vec![b'x'; length as usize];
+    // What stood in for an empty output before.
+    let log = format!("{WRAPPER_ENDED}\n").into_bytes();
+    for (asks, tail, kept, reused) in [
+        (true, long(TAIL_BYTES), false, false),
+        (true, long(TAIL_BYTES), true, true),
+        (true, long(TAIL_BYTES - 1), false, true),
+        (false, long(TAIL_BYTES), false, true),
+        (true, log.clone(), false, true),
+        (false, log.clone(), false, true),
     ] {
         let mut start = start_task();
         if asks {
@@ -2162,7 +2194,7 @@ fn skips_cut_stdout() {
                 true => vec![output("out.txt"), output(STDOUT_FILE)],
                 false => vec![output("out.txt")],
             },
-            stdout_tail: vec![b'x'; length as usize],
+            stdout_tail: tail.clone(),
             stderr_tail: Vec::new(),
             created_at_ms: 5,
             producer_group_id: run.group_id,
@@ -2175,13 +2207,17 @@ fn skips_cut_stdout() {
         let foreign = false;
         let hit = Ok::<_, CatalogError>(Some(CacheHit { record, foreign }));
         task.next(child(hit)).expect("goes on");
-        let case = (asks, length, kept);
+        let case = (asks, tail.len(), kept);
         assert_eq!(
             matches!(task.step, TaskStep::Finished(_)),
             reused,
             "{case:?}"
         );
         assert_eq!(task.step == TaskStep::Queued, !reused, "{case:?}");
+        if let TaskStep::Finished(finished) = &task.step {
+            let expected = if tail == log { Vec::new() } else { tail };
+            assert!(finished.stdout_tail == expected, "{case:?}");
+        }
     }
 }
 

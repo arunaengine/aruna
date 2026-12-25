@@ -214,6 +214,8 @@ pub const TAIL_BYTES: u64 = 64 * 1024;
 /// The output with the whole standard output of a Nextflow task when that has at least
 /// `TAIL_BYTES`.
 pub const STDOUT_FILE: &str = ".aruna-stdout";
+/// The last line of the log of a container, which the wrapper of uwe writes.
+pub const WRAPPER_ENDED: &str = "uwe: the wrapper ended";
 
 /// How an attempt ended, with what the wrapper left in its control folder.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
