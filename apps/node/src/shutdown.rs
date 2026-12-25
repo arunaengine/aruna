@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use aruna_api::error::ServerSetupError;
 use aruna_api::monitoring::{MonitoringState, Readiness};
 use aruna_blob::blob::BlobHandle;
+use aruna_core::structs::execution::job::identity::JobId;
 use aruna_ops_work::jobs::JOB_SHUTDOWN_GRACE;
 use aruna_p2p::{FORCED_INBOUND_DRAIN, NetHandle, NetShutdownOutcome};
 use aruna_rdf_graph::GraphHandle;
@@ -240,6 +241,7 @@ impl NodeShutdown {
         if let Some(job_report) = job_report {
             info!(?job_report, "Shutdown: job runtime drained");
         }
+        let running_jobs = self.jobs_runtime.external_jobs();
 
         // 5b. Workflow coordinators end with the jobs that drove them, waiting for their removal.
         if let Some(workflow) = self.workflow.as_ref() {
@@ -377,6 +379,7 @@ impl NodeShutdown {
             ingress_forced: !ingress_complete,
             tasks_drained,
             jobs_drained,
+            running_jobs,
             background_drained,
             net: net_outcome,
             net_complete,
@@ -425,6 +428,8 @@ pub struct ShutdownOutcome {
     pub tasks_drained: bool,
     /// Every job attempt wound down on its own; no lease was handed back.
     pub jobs_drained: bool,
+    /// The container jobs that go on; the next start takes them over again.
+    pub running_jobs: Vec<JobId>,
     /// Tracked background children completed before their drain deadline.
     pub background_drained: bool,
     /// The last network attempt's details, when the phase returned a result.
