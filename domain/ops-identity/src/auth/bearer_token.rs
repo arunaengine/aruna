@@ -237,8 +237,8 @@ impl GrantValidOperation {
         }
     }
 
-    /// Checks revocation, the cutoff of all access and the linked login: many sign-outs move the
-    /// cutoff of bearer tokens alone, which ends no job. A job outlives its token by at most
+    /// Checks revocation, the cutoff of all access and the linked login. The cutoff that a sign-out
+    /// moves when the revocation list is full ends no job. A job outlives its token by at most
     /// [`LASTING_GRANT_SECS`], the time its revocation and cutoff entries stay live.
     pub fn lasting(mut self) -> Self {
         self.lasting = true;
