@@ -281,15 +281,15 @@ fn rejects_bad_fields() {
 fn mechanism_mic_directions() {
     let key = [0x55u8; 16];
     let list = crate::spnego::ntlm_list();
-    let mut client = SessionSecurity::new(&key).expect("security");
-    let mut server = SessionSecurity::new(&key).expect("security");
+    let mut client = SessionSecurity::new(&key, true).expect("security");
+    let mut server = SessionSecurity::new(&key, true).expect("security");
     let from_client = client.client_mic(0, &list).expect("mic");
     assert_eq!(server.client_mic(0, &list).expect("mic"), from_client);
     let from_server = server.server_mic(0, &list).expect("mic");
     assert_ne!(from_client, from_server, "each direction has its own keys");
     assert_eq!(&from_client[..4], &1u32.to_le_bytes());
     assert_eq!(&from_client[12..], &0u32.to_le_bytes());
-    let other = SessionSecurity::new(&[0x56u8; 16])
+    let other = SessionSecurity::new(&[0x56u8; 16], true)
         .expect("security")
         .client_mic(0, &list)
         .expect("mic");

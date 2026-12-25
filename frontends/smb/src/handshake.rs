@@ -398,8 +398,8 @@ impl<B: SmbBackend> Connection<B> {
         };
         let server_mic = match &mechanism {
             Some(Mechanism::Spnego { list, preferred }) => {
-                let mut security = SessionSecurity::new(&verified.session_key)
-                    .map_err(|_| status::LOGON_FAILURE)?;
+                let security = SessionSecurity::new(&verified.session_key, verified.key_exchange);
+                let mut security = security.map_err(|_| status::LOGON_FAILURE)?;
                 let required = verified.mic_present || !preferred;
                 match list_mic {
                     Some(mic) => {

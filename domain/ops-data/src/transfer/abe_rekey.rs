@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::blob::migration::rewrite::{RewriteError, RewriteOutcome, RewriteVersionOperation};
+pub use crate::s3::abe_copies::RekeyProgress;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
@@ -21,7 +22,6 @@ use aruna_core::structs::storage::transition::{
 use aruna_core::types::{Key, Value};
 use aruna_ops_identity::abe::KeyError;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
-use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Version rows one page scans for the prefix.
@@ -29,29 +29,6 @@ const SCAN: usize = 1024;
 
 /// Realm quota and origin that new envelope charges must fit.
 type Quota = Option<(QuotaConfig, RealmId, NodeId)>;
-
-/// A bucket's unfinished re-key pass, keyed by bucket id in `abe_rekeys`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RekeyProgress {
-    pub prefix: String,
-    /// The epoch of the new envelopes; a raise since then starts the pass again.
-    pub epoch: u64,
-    /// The last version row handled.
-    pub cursor: Vec<u8>,
-    pub rekeyed: u64,
-    /// Grows with every save and reset, so a reset of an empty pass still changes the row.
-    pub revision: u64,
-}
-
-impl RekeyProgress {
-    /// Decodes a stored pass; trailing bytes are refused.
-    pub fn decode(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        match postcard::take_from_bytes(bytes)? {
-            (progress, []) => Ok(progress),
-            _ => Err(postcard::Error::DeserializeBadEncoding),
-        }
-    }
-}
 
 /// What one page re-keys.
 #[derive(Clone, Debug, PartialEq)]

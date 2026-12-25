@@ -302,11 +302,10 @@ impl AdmitForwardedOperation {
     fn with_pages(&mut self, config: RealmConfigDocument, pages: Vec<InputPage>) -> ForwardedNext {
         let entries = spec_entries(pages).map_err(|_| SubmissionRefusal::IdentityMismatch)?;
         let (inputs, captured): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
-        self.request
-            .spec
-            .inputs
-            .retain(|input| input.source.is_inline());
-        self.request.spec.inputs.extend(inputs);
+        // Paged inputs come first, as the sender had them when it signed the request's digest.
+        let paged = &mut self.request.spec.inputs;
+        paged.retain(|input| input.source.is_inline());
+        paged.splice(0..0, inputs);
         self.request.captured_inputs = captured;
         // The first check saw only the inline inputs; the paged ones need their grants too.
         if tagged(&self.request.spec).is_some() {
@@ -1129,5 +1128,82 @@ mod tests {
             table_refusal(),
             Err(SubmissionRefusal::TableBucket { bucket })
         );
+    }
+
+    // Restoring paged object inputs beside an inline input keeps the sender's request digest.
+    #[test]
+    fn paged_inputs_match() {
+        use aruna_core::structs::execution::job::input::{
+            CapturedInput, InputContent, InputMode, InputSelection, InputSource,
+        };
+        use aruna_core::structs::execution::job::pages::PageEntries;
+        let object = InputSelection {
+            source: InputSource::S3 {
+                bucket: "raw".to_string(),
+                key: "reads.fastq".to_string(),
+                version_id: None,
+            },
+            source_node_id: Some(node(2)),
+            dest_key: "in/reads.fastq".to_string(),
+            mode: InputMode::Snapshot,
+            container_path: Some("/in/reads.fastq".to_string()),
+            name: None,
+            description: None,
+        };
+        let inline = InputSelection {
+            source: InputSource::Inline {
+                bytes: b"sample".to_vec(),
+            },
+            source_node_id: None,
+            dest_key: "in/samples.tsv".to_string(),
+            mode: InputMode::Snapshot,
+            container_path: Some("/in/samples.tsv".to_string()),
+            name: None,
+            description: None,
+        };
+        let captured = CapturedInput {
+            destination_key: object.dest_key.clone(),
+            source_node_id: node(2),
+            version_id: Ulid::from_parts(1, 1),
+            content: InputContent::Blake3([1; 32]),
+            bytes: 4,
+            policies: Vec::new(),
+            source_group_id: payload().group_id,
+            public: false,
+            link: None,
+            source_pin: None,
+            served_by: None,
+            database: None,
+            releases: Vec::new(),
+            releases_complete: false,
+            grant: None,
+        };
+        // ResolveInputsOperation and task::spec put object inputs before inline inputs.
+        let mut full = request();
+        full.spec.inputs = vec![object.clone(), inline];
+        full.captured_inputs = vec![captured.clone()];
+        let sender = full.identity().unwrap();
+        let mut forwarded = full;
+        forwarded
+            .spec
+            .inputs
+            .retain(|input| input.source.is_inline());
+        forwarded.captured_inputs.clear();
+        let token = AuthToken::bearer("token").unwrap();
+        let mut admit = AdmitForwardedOperation::new(
+            node(2),
+            token,
+            sender.submission_id,
+            forwarded,
+            Some(local_ingress()),
+        );
+        let page = InputPage {
+            index: 0,
+            entries: PageEntries::Spec(vec![(object, captured)]),
+            next: None,
+        };
+        let config = Family::new([4; 32]).config;
+        let _ = admit.with_pages(config, vec![page]);
+        assert_eq!(admit.request.identity().unwrap(), sender);
     }
 }

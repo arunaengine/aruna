@@ -367,6 +367,99 @@ async fn follows_replaced_files() {
     assert_eq!(size, large.len().to_string());
 }
 
+// A linked file removed in Aruna leaves main when untouched, and stays if a client changed it.
+#[tokio::test]
+async fn removes_unlinked_files() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path();
+    git(path, &["init", "-q", "--initial-branch=main"]).await;
+    let (live, linked) = stored();
+    let mut refs = Refs::new();
+    let advance = async |live: &Value, objects: Vec<LinkedObject>, refs: &mut Refs| {
+        let mut source = snapshot(live.to_string());
+        source.objects = objects;
+        let (aruna, main) = crate::arc::generate(path, source, refs)
+            .await
+            .expect("generate runs")
+            .expect("plain snapshot");
+        // A main that already holds the snapshot stays.
+        let main = main.unwrap_or_else(|| refs["refs/heads/main"].clone());
+        git(path, &["reset", "-q", "--hard", &main]).await;
+        refs.insert("refs/heads/aruna".into(), aruna);
+        refs.insert("refs/heads/main".into(), main);
+    };
+    advance(&live, vec![linked.clone()], &mut refs).await;
+    let pushed = commit(path, &[("notes.txt", "kept\n")], &[]).await;
+    refs.insert("refs/heads/main".into(), pushed);
+    // The dataset still names the file, but its object cannot be read now: main keeps it.
+    advance(&live, Vec::new(), &mut refs).await;
+    let listing = tree(path, &refs["refs/heads/main"]).await;
+    assert!(
+        listing.iter().any(|name| name == "data/c.csv"),
+        "{listing:?}"
+    );
+    advance(&live, vec![linked.clone()], &mut refs).await;
+    let empty = document(json!([]), Vec::new());
+    advance(&empty, Vec::new(), &mut refs).await;
+    let listing = tree(path, &refs["refs/heads/main"]).await;
+    assert!(
+        !listing.iter().any(|name| name == "data/c.csv"),
+        "{listing:?}"
+    );
+    assert!(
+        listing.iter().any(|name| name == "notes.txt"),
+        "{listing:?}"
+    );
+
+    // A dataset imported again names the file by its path alone, so main keeps it.
+    advance(&live, vec![linked.clone()], &mut refs).await;
+    let file = json!({"@id": "data/c.csv", "@type": "File", "name": "c.csv"});
+    let imported = document(json!([{"@id": "data/c.csv"}]), vec![file]);
+    advance(&imported, Vec::new(), &mut refs).await;
+    let listing = tree(path, &refs["refs/heads/main"]).await;
+    assert!(
+        listing.iter().any(|name| name == "data/c.csv"),
+        "{listing:?}"
+    );
+
+    // Re-link, let a client replace the file on main, then remove it in Aruna: client's stays.
+    advance(&live, vec![linked], &mut refs).await;
+    let client = pointer(&"c".repeat(64));
+    let pushed = commit(path, &[("data/c.csv", client.as_str())], &[]).await;
+    refs.insert("refs/heads/main".into(), pushed);
+    advance(&empty, Vec::new(), &mut refs).await;
+    let file = format!("{}:data/c.csv", refs["refs/heads/main"]);
+    assert_eq!(git(path, &["show", &file]).await, client.trim_end());
+}
+
+// A main nobody edited keeps a file the dataset still names, and drops one it no longer names.
+#[tokio::test]
+async fn untouched_main_keeps() {
+    let file = json!({"@id": "data/c.csv", "@type": "File", "name": "c.csv"});
+    let imported = document(json!([{"@id": "data/c.csv"}]), vec![file]);
+    let (live, linked) = stored();
+    let empty = document(json!([]), Vec::new());
+    for (next, kept) in [(&imported, true), (&live, true), (&empty, false)] {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path();
+        git(path, &["init", "-q", "--initial-branch=main"]).await;
+        let mut refs = Refs::new();
+        for (document, objects) in [(&live, vec![linked.clone()]), (next, Vec::new())] {
+            let mut source = snapshot(document.to_string());
+            source.objects = objects;
+            let made = crate::arc::generate(path, source, &refs).await;
+            let (aruna, main) = made.expect("generate runs").expect("plain snapshot");
+            refs.insert("refs/heads/aruna".into(), aruna);
+            if let Some(main) = main {
+                refs.insert("refs/heads/main".into(), main);
+            }
+        }
+        let listing = tree(path, &refs["refs/heads/main"]).await;
+        let held = listing.iter().any(|name| name == "data/c.csv");
+        assert_eq!(held, kept, "{next}: {listing:?}");
+    }
+}
+
 // A linked LICENSE is a file like any other here, and a file a client made executable stays so.
 #[cfg(unix)]
 #[tokio::test]
@@ -501,6 +594,35 @@ async fn switches_arc_main() {
             "notes.txt",
             CRATE_FILE
         ]
+    );
+}
+
+// An ARC snapshot also holds the pointers of clients, so a change to plain files removes none.
+#[tokio::test]
+async fn keeps_arc_pointers() {
+    let (directory, _) = repository().await;
+    let path = directory.path();
+    let client = pointer(&"c".repeat(64));
+    let arc_files = [
+        (INVESTIGATION, "PK\x03\x04"),
+        ("aruna-metadata.json", "{}"),
+        ("assays/x.csv", client.as_str()),
+    ];
+    let aruna = commit(path, &arc_files, &[]).await;
+    let main = commit(path, &[("notes.txt", "kept\n")], &[]).await;
+    let refs = Refs::from([
+        ("refs/heads/main".to_string(), main),
+        ("refs/heads/aruna".to_string(), aruna),
+    ]);
+    let empty = document(json!([]), Vec::new());
+    let (_, main) = crate::arc::generate(path, snapshot(empty.to_string()), &refs)
+        .await
+        .expect("generate runs")
+        .expect("plain snapshot");
+    let listing = tree(path, &main.expect("main follows")).await;
+    assert!(
+        listing.iter().any(|name| name == "assays/x.csv"),
+        "{listing:?}"
     );
 }
 

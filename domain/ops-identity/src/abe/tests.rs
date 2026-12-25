@@ -512,6 +512,48 @@ fn merges_same_context() {
     assert_eq!(rows.count(), 2);
 }
 
+// A raise cannot store another grant for a full recipient, but leaves an open request.
+#[test]
+fn full_recipient_waits() {
+    let (operation, request) = merge_fixture("**");
+    let mut other = request.clone();
+    other.scope = KeyScope::Subtree("bar/".into());
+    let mut values = vec![held(&request, 1, &[1])];
+    values.extend((2..=65).map(|id| held(&other, id, &[1])));
+    let grants = IoResult::Page {
+        rows: values,
+        next: None,
+    };
+    let grant = || IoResult::Event(Box::new(issued(&request, &[1, 2, 3])));
+    let mut operation = operation.quiet();
+    operation.state = State::Issue;
+    operation.next(grant()).expect("the grants are counted");
+    let Ok(Next::Call(IoCall::Write(writes))) = operation.next(grants) else {
+        panic!("the request is written and no grant is deleted");
+    };
+    let mut requests = writes
+        .iter()
+        .filter(|(space, ..)| *space == ABE_REQUEST_KEYSPACE);
+    let (.., stored) = requests.next().expect("an open request");
+    assert_eq!(KeyRequest::from_bytes(stored).unwrap().epochs, [1, 2, 3]);
+}
+
+// A raise reopens one scope after the other, so the older request of another scope stays.
+#[test]
+fn other_scope_waits() {
+    for quiet in [true, false] {
+        let (mut operation, mut other) = merge_fixture("**");
+        let scope = other.scope.clone();
+        (other.credential_id, other.scope) = (None, KeyScope::Subtree("bar/".into()));
+        other.epochs = vec![1];
+        operation.action = KeyAction::Request(scope.clone());
+        operation.quiet = quiet;
+        let row = (other.key().into(), other.to_bytes().unwrap().into());
+        operation.request_read(scope, vec![row]).unwrap();
+        assert_eq!(operation.deletes.is_empty(), quiet);
+    }
+}
+
 #[test]
 fn refused_merge_keeps() {
     // READ moved off foo/ before publication: the merge is refused and no grant is deleted.

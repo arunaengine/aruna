@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
+use std::io::SeekFrom;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -21,7 +22,7 @@ use aruna_core::compute::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::mpsc;
@@ -1098,6 +1099,15 @@ async fn attempt_logs(
 }
 
 async fn read_log(path: &Path, limits: &LogLimits) -> Result<(Vec<u8>, u64, bool), BackendError> {
+    read_log_tail(path, limits.max_stream_bytes, runtime::LOG_FILE_LIMIT).await
+}
+
+/// Reads at most the newest `min(max_bytes, file_limit)` bytes by seeking past any punched prefix.
+async fn read_log_tail(
+    path: &Path,
+    max_bytes: usize,
+    file_limit: u64,
+) -> Result<(Vec<u8>, u64, bool), BackendError> {
     let mut file = match tokio::fs::File::open(path).await {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1105,7 +1115,16 @@ async fn read_log(path: &Path, limits: &LogLimits) -> Result<(Vec<u8>, u64, bool
         }
         Err(error) => return Err(io_error(error)),
     };
-    let mut tail = BoundedTail::new(limits.max_stream_bytes);
+    let length = file.metadata().await.map_err(io_error)?.len();
+    let keep = (max_bytes as u64).min(file_limit);
+    if keep == 0 {
+        return Ok((Vec::new(), length, length > 0));
+    }
+    let start = length.saturating_sub(keep);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).await.map_err(io_error)?;
+    }
+    let mut tail = BoundedTail::new(keep as usize);
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
         let count = file.read(&mut buffer).await.map_err(io_error)?;
@@ -1114,8 +1133,8 @@ async fn read_log(path: &Path, limits: &LogLimits) -> Result<(Vec<u8>, u64, bool
         }
         tail.push(&buffer[..count]);
     }
-    let total = tail.total();
-    let truncated = tail.truncated();
+    let total = start.saturating_add(tail.total());
+    let truncated = start > 0 || tail.truncated();
     Ok((tail.into_bytes(), total, truncated))
 }
 
