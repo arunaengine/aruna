@@ -530,8 +530,8 @@ mod call_tests {
     }
 
     // A private save arrived and has not closed the document yet, and the public change behind it
-    // is not built. Who comes with the public entry gets no text of both, one with rights does. A
-    // private save that a public one has replaced keeps nobody out.
+    // is not built. While the entry is public nobody gets the text of both. Once it is closed, its
+    // readers have rights. A private save that a public one has replaced keeps nobody out.
     #[test]
     fn late_private_withheld() {
         let save = |name: &str| MetadataBatchSource::ReplaceRoCrate {
@@ -553,8 +553,8 @@ mod call_tests {
             (true, save("Open")),
             (true, entry),
         ];
-        // Whether the reader has rights, and the name of the text that they get.
-        for (changes, rights, shown) in [
+        // Whether the entry is closed, and the name of the text that a reader gets.
+        for (changes, closed, shown) in [
             (&late, false, None),
             (&late, true, Some("Private")),
             (&replaced, false, Some("Open")),
@@ -565,7 +565,7 @@ mod call_tests {
                 event.payload = batch_payload(source);
             }
             let mut record = events[2].record.clone();
-            record.public = !rights;
+            record.public = !closed;
             let mut display = RawDisplayOperation::of_record(&record);
             display.first().unwrap();
             for _ in 0..4 {
