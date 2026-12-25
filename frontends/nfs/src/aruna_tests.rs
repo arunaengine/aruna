@@ -589,6 +589,27 @@ async fn revoked_mount_releases() {
     assert_eq!(again, Err(NfsStat4::Stale));
 }
 
+// A lock released in pieces is gone with its last piece, also one up to the end of the file.
+#[test]
+fn unlock_cuts_ranges() {
+    let backend = backend();
+    let object = ObjectRef {
+        mount_id: Ulid::from_parts(2, 1),
+        object_id: 5,
+    };
+    let owner = client_owner(b"owner");
+    let range = |offset, length| LockRange { offset, length };
+    for (held, rest) in [
+        (range(0, 100), range(50, 50)),
+        (LockRange::ALL, range(50, u64::MAX)),
+    ] {
+        backend.remember_lock(object, &owner, held);
+        assert!(backend.forget_lock(object, &owner, range(10, 40)));
+        assert!(backend.forget_lock(object, &owner, rest));
+        assert!(!backend.forget_lock(object, &owner, range(0, 10)));
+    }
+}
+
 // A worker pool host mounts the per-attempt binding of another owner; any other host only its
 // owner's, and no host the binding of another host.
 #[test]
