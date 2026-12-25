@@ -174,7 +174,7 @@ pub(super) fn reference_shape(spec: &ExecutionSpec) -> Result<(), SubmitJobError
 
 /// How a refusal names the input it is about. Only the object reference is
 /// named; a credential never reaches a reason string.
-pub(super) fn input_reference(bucket: &str, key: &str, version_id: Option<&str>) -> String {
+pub(crate) fn input_reference(bucket: &str, key: &str, version_id: Option<&str>) -> String {
     match version_id {
         Some(version) => format!("s3://{bucket}/{key}?versionId={version}"),
         None => format!("s3://{bucket}/{key}"),
@@ -220,7 +220,7 @@ pub(super) fn caller_of(
 }
 
 /// A denied read is the caller's own; anything undecided may clear on a retry.
-pub(super) fn source_error(reference: &str, error: SourceReadError) -> SubmitJobError {
+pub(crate) fn source_error(reference: &str, error: SourceReadError) -> SubmitJobError {
     match error {
         SourceReadError::NotFound => {
             SubmitJobError::InvalidWorkspace(format!("{reference}: input bucket not found"))

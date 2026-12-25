@@ -83,8 +83,7 @@ impl ResolveScope {
     }
 
     pub(super) fn with_writer(mut self, writer: OutputWriter) -> Self {
-        let operation = &writer.extras.operation;
-        self.caller.tool = (operation.starts_with("mcp:")).then(|| operation.clone());
+        self.caller.tool = writer.tool();
         self.writer = Some(writer);
         self
     }
