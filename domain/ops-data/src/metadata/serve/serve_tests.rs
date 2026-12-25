@@ -720,6 +720,55 @@ fn unpublished() -> MetadataError {
     }])
 }
 
+// A finished batch in a forwarded update is refused before the document is read.
+#[test]
+fn forwarded_batch_refused() {
+    use super::writes::WriteServeOperation;
+    use aruna_core::metadata::api::UpdateDocumentMutation;
+    use aruna_core::metadata::{MetadataBatch, MetadataBatchSource};
+    use aruna_ops_identity::forward::authorize::ForwardAuthError;
+
+    let batch = MetadataBatch {
+        graph_iri: held_record().graph_iri,
+        actor: [7; 32],
+        counter: 1,
+        base_clock: craqle::VectorClock::default(),
+        ops: Vec::new(),
+        timestamp_millis: 1,
+    };
+    let authored = MetadataBatchSource::UpsertDataEntity {
+        jsonld: "{}".to_string(),
+    };
+    for mutation in [
+        UpdateDocumentMutation::ApplyBatch {
+            batch: Box::new(batch),
+            authored,
+        },
+        UpdateDocumentMutation::Checkpoint,
+    ] {
+        let request = MetadataTransportMessage::ForwardUpdateDocument {
+            auth_token: None,
+            config_digest: digest(1),
+            document_id: profile_id(),
+            public: None,
+            mutation,
+            expected_revision: None,
+            commit_message: None,
+        };
+        let holders = holding(&[1, 3]);
+        let holders_digest = holders.digest().unwrap();
+        let mut write = WriteServeOperation::new((node(3), local()), holders_digest, request);
+        write.first().unwrap();
+        write.next(child(Ok::<_, GetConfigError>(holders))).unwrap();
+        let caller = Ok::<_, ForwardAuthError>(caller_of(RealmId([1u8; 32])));
+        let reply = write.next(child(caller));
+        assert!(
+            matches!(&reply, Ok(Next::Done(MetadataTransportMessage::Reject(_)))),
+            "{reply:?}"
+        );
+    }
+}
+
 #[test]
 fn faulty_update_listed() {
     // The faults this holder finds in a crate reach the caller of the node that forwarded it.
