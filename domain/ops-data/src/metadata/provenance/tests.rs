@@ -571,6 +571,8 @@ fn silent_not_hidden() {
     let hops = export.version(&export.version_start(), &pinned);
     export.state().awaiting = Some(Awaiting::Hop(hops[0].clone()));
     export::step(&mut export, ExportAnswer::Read(Some(Read::Silent)));
+    // The next file of the same release does not wait for its node again.
+    assert!(export.known(&hops[0]));
     let text = node(&root(export), &release)["description"]
         .as_str()
         .unwrap_or_default()

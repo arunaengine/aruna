@@ -217,6 +217,7 @@ impl ProvenanceCrate {
     /// Records a release whose crate could not be read for reasons other than access.
     pub(super) fn missing_release(&mut self, hop: &Hop, reason: &str) {
         if let Target::Release(version) = &hop.target {
+            self.set_label(&asked(&hop.target), "");
             self.add_text(version, "description", reason);
         }
     }
