@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::WORKFLOW_TASK_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow_run::{
@@ -685,14 +686,16 @@ enum ChangesStep {
 #[derive(Debug, PartialEq)]
 pub struct RunChangesOperation {
     auth: AuthContext,
+    node_id: NodeId,
     run_id: Ulid,
     step: ChangesStep,
 }
 
 impl RunChangesOperation {
-    pub fn new(auth: &AuthContext, run_id: Ulid) -> Self {
+    pub fn new(auth: &AuthContext, node_id: NodeId, run_id: Ulid) -> Self {
         Self {
             auth: auth.clone(),
+            node_id,
             run_id,
             step: ChangesStep::Access,
         }
@@ -720,14 +723,14 @@ impl RunChangesOperation {
 
     /// Checks the next pinned input this node holds; inputs of other nodes are left out.
     fn next_input(&mut self, mut found: Box<Found>) -> Result<Next<Value>, CatalogError> {
-        let node_id = found.record.node_id;
         while let Some(pin) = found.pending.pop() {
-            if pin.source_node_id.is_some_and(|source| source != node_id) {
+            let holder = pin.source_node_id.unwrap_or(found.record.node_id);
+            if holder != self.node_id {
                 continue;
             }
             let access = ObjectAccessOperation::new(
                 &self.auth,
-                node_id,
+                self.node_id,
                 (&pin.bucket, &pin.key),
                 Permission::READ,
             );

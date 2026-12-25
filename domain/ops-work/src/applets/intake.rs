@@ -281,7 +281,8 @@ impl Operation for IntakeOperation {
                     }
                     stored => stored.map_err(git_error)?,
                 };
-                if self.submission.is_none() {
+                // A plain upload of a guest gets a receipt too: it is the proof its expiry needs.
+                if self.submission.is_none() && !self.visit.guest {
                     return Ok(Next::Done(stored));
                 }
                 let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
@@ -313,7 +314,10 @@ impl Operation for IntakeOperation {
                     self.applet.account,
                     self.now_ms,
                 );
-                let mut writes = journal_entries(&event)?;
+                let mut writes = match self.submission {
+                    Some(_) => journal_entries(&event)?,
+                    None => Vec::new(),
+                };
                 writes.push((
                     APPLETS_KEYSPACE,
                     submission_key(self.applet.applet_id, stored.version_id),

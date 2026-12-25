@@ -14,7 +14,8 @@ use aruna_core::metadata::protocol::{
 };
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow::{
-    StoredWorkflowLanguage, ToolRecord, WorkflowVersionRecord, version_key, workflow_key,
+    StoredWorkflowLanguage, ToolRecord, WorkflowRecord, WorkflowVersionRecord, version_key,
+    workflow_key,
 };
 use aruna_core::structs::execution::workflow_run::{
     ChunkKind, ReplicatedWorkflow, WorkflowRunRecord, encode_page,
@@ -146,6 +147,13 @@ impl Operation for ReplicateLogOperation {
                     }),
                     _ => None,
                 };
+                // A copied run brings nothing into the workflows of another group.
+                let own = |bundle: &ReplicatedWorkflow| {
+                    let owner = WorkflowRecord::from_bytes(&bundle.workflow).ok();
+                    let run = self.run.as_ref().map(|run| run.group_id);
+                    owner.is_none_or(|owner| Some(owner.group_id) == run)
+                };
+                let workflow = workflow.filter(own);
                 let parsed_ver = workflow
                     .as_ref()
                     .and_then(|bundle| WorkflowVersionRecord::from_bytes(&bundle.version).ok());

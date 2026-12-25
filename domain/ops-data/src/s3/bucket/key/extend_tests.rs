@@ -62,6 +62,7 @@ fn read(caller: UserId) -> (ExtendBucketOperation, ExtendTurn) {
         group_id: Ulid::from_bytes([3; 16]),
         node_id: iroh::SecretKey::from_bytes(&[2; 32]).public(),
         caller,
+        accounts: vec![caller],
         generation: 2,
         session_id: SESSION,
         duration: Some(Duration::from_secs(30)),

@@ -252,6 +252,9 @@ pub struct ComposedLowering {
     pub files: Vec<SourceFile>,
     /// The `aruna` settings of each step that has them, by step id.
     pub step_settings: BTreeMap<String, ArunaStepSettings>,
+    /// The names that the tasks of each step may carry: its id, or those of its tool.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub step_names: BTreeMap<String, Vec<String>>,
     /// uwe's report of the graph check, per node and edge.
     pub check_json: Option<Value>,
 }

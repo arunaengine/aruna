@@ -4,14 +4,17 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use aruna_core::automation::keys::record_key;
 use aruna_core::automation::record::{
-    Automation, Lifecycle, Spec, Stage, StageKind, Trigger, When,
+    Automation, Lifecycle, PauseReason, Spec, Stage, StageKind, Trigger, When,
 };
 use aruna_core::automation::scope::{Audience, Scope};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE, USER_KEYSPACE};
+use aruna_core::keyspaces::{
+    AUTH_KEYSPACE, AUTOMATIONS_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE, USER_KEYSPACE,
+};
 use aruna_core::plugin_runs::{SourceEvent, journal_entries};
 use aruna_core::structs::execution::workflow_run::{
     AutomationOrigin, CacheScope, RunState, WorkflowRunRecord,
@@ -26,7 +29,7 @@ use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
-use aruna_core::user::validation::SERVICE_GROUP_ATTRIBUTE;
+use aruna_core::user::validation::{DEACTIVATED_ATTRIBUTE, SERVICE_GROUP_ATTRIBUTE};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::seed_bucket;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -183,14 +186,24 @@ impl Env {
         .await;
     }
 
-    async fn group_auth(&self) -> GroupAuthorizationDocument {
+    pub(super) async fn group_auth(&self) -> GroupAuthorizationDocument {
         let row = self.read_row(AUTH_KEYSPACE, &self.group.to_bytes()).await;
         GroupAuthorizationDocument::from_bytes(&row.unwrap()).unwrap()
     }
 
+    /// Takes every member out of a role, as an administrator can.
+    pub(super) async fn empty_role(&self, role_id: Ulid) {
+        let mut auth = self.group_auth().await;
+        let role = auth.roles.get_mut(&role_id).unwrap();
+        role.assigned_users.clear();
+        let row = auth.to_bytes(&self.actor()).unwrap();
+        self.write_row(AUTH_KEYSPACE, self.group.to_bytes().to_vec(), row)
+            .await;
+    }
+
     /// Makes `admins` the group's only administrators in place of `owner`; a role takes the
     /// admin path away from `denied`.
-    async fn replace_admins(&self, admins: &[UserId], denied: UserId) {
+    pub(super) async fn replace_admins(&self, admins: &[UserId], denied: UserId) {
         let mut auth = self.group_auth().await;
         for role in auth.roles.values_mut().filter(|role| role.name == "admin") {
             role.assigned_users = admins.iter().copied().collect();
@@ -505,7 +518,6 @@ async fn crud_and_widening() {
 
 #[tokio::test]
 async fn paused_widening_staged() {
-    use aruna_core::automation::record::PauseReason;
     let env = Env::new().await;
     let active = env.create_active(env.base_spec()).await;
     let id = active.automation_id;
@@ -708,5 +720,63 @@ async fn delete_without_approver() {
         let account = UserId::new(id, env.realm).to_bytes();
         let row = env.read_row(USER_KEYSPACE, &account).await.unwrap();
         assert!(User::from_bytes(&row).unwrap().is_deactivated());
+    }
+}
+
+#[tokio::test]
+async fn resume_replaces_approver() {
+    // While its approver administers the group, any writer starts an automation again. Afterwards
+    // only an administrator can, who becomes the approver; others change nothing.
+    let env = Env::new().await;
+    let resume = |id, auth: &AuthContext| {
+        ChangeAutomationOperation::new(auth, (id, None), AutomationChange::Resume, env.node)
+    };
+    let pause = |id| {
+        let change = AutomationChange::Pause(PauseReason::Owner);
+        ChangeAutomationOperation::new(&env.owner, (id, None), change, env.node)
+    };
+    let id = env.create_active(env.base_spec()).await.automation_id;
+    drive(pause(id), &env.ctx).await.unwrap();
+    let kept = drive(resume(id, &env.member), &env.ctx).await.unwrap();
+    assert_eq!(kept.approved_by, Some(env.owner.user_id));
+    let other = env.create_active(env.base_spec()).await.automation_id;
+    for id in [id, other] {
+        drive(pause(id), &env.ctx).await.unwrap();
+    }
+
+    // An approver who is deactivated counts as gone, and so does one without the admin role.
+    let user = User {
+        user_id: env.owner.user_id,
+        name: "former".into(),
+        subject_ids: Vec::new(),
+        alias_user_ids: HashSet::new(),
+        attributes: HashMap::from([(DEACTIVATED_ATTRIBUTE.into(), "1".into())]),
+    };
+    let former = env.owner.user_id.to_bytes().to_vec();
+    let row = user.to_bytes(&env.actor()).unwrap();
+    env.write_row(USER_KEYSPACE, former.clone(), row).await;
+    let nobody = UserId::local(Ulid::from(9_u128), env.realm);
+    for (id, denied) in [(id, nobody), (other, env.owner.user_id)] {
+        env.replace_admins(&[env.owner.user_id, env.stranger.user_id], denied)
+            .await;
+        let before = env.read_row(AUTOMATIONS_KEYSPACE, &record_key(id)).await;
+        let refused = drive(resume(id, &env.member), &env.ctx).await;
+        assert_eq!(refused, Err(AutomationError::Forbidden));
+        let after = env.read_row(AUTOMATIONS_KEYSPACE, &record_key(id)).await;
+        assert_eq!(after, before, "a refused start writes nothing");
+
+        let started = drive(resume(id, &env.stranger), &env.ctx).await.unwrap();
+        assert_eq!(started.lifecycle, Lifecycle::Active);
+        assert_eq!(started.approved_by, Some(env.stranger.user_id));
+        assert!(!started.needs_identity_sync());
+        let paths = started
+            .role_paths(env.realm, env.node)
+            .into_iter()
+            .collect();
+        assert_eq!(env.group_auth().await.roles[&id].permissions, paths);
+        let mut row = user.clone();
+        row.attributes.clear();
+        let row = row.to_bytes(&env.actor()).unwrap();
+        env.write_row(USER_KEYSPACE, former.clone(), row).await;
     }
 }

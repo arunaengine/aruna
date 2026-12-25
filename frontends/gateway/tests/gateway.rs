@@ -32,6 +32,7 @@ async fn host(headers: HeaderMap, Path(host): Path<String>) -> axum::response::R
         "guest.apps.test" => (PUBLIC_ID, "public", "live", true),
         "private.apps.test" => (PRIVATE_ID, "private", "live", false),
         "gone.apps.test" => (PUBLIC_ID, "public", "gone", false),
+        "paused.apps.test" => (PRIVATE_ID, "public", "paused", false),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     Json(serde_json::json!({
@@ -361,6 +362,29 @@ async fn preview_frames_portal() {
     )
     .await;
     assert_eq!(unsigned.status(), StatusCode::NOT_FOUND);
+}
+
+// A chosen version of a paused applet is shown to its previewers, to nobody else.
+#[tokio::test]
+async fn paused_shows_pick() {
+    let base = start().await;
+    let host = "paused.apps.test";
+    let started = visit(&base, host, "/_aruna/auth/start?return=%2F", &[]).await;
+    let portal = url::Url::parse(&header(&started, LOCATION)).expect("portal URL");
+    let params: HashMap<_, _> = portal.query_pairs().into_owned().collect();
+    let (value, state) = (&params["state"], cookie(&started, "__Host-aruna-state"));
+    for (pick, status) in [
+        ("&version=1", StatusCode::OK),
+        ("", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let back = format!("/_aruna/auth/callback?code=preview&state={value}&return=/{pick}");
+        let back = visit(&base, host, &back, &[("cookie", &state)]).await;
+        let session = cookie(&back, "__Host-aruna-preview");
+        let page = visit(&base, host, "/", &[("cookie", &session)]).await;
+        assert_eq!(page.status(), status, "{pick}");
+    }
+    let page = visit(&base, host, "/", &[]).await;
+    assert_eq!(page.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]

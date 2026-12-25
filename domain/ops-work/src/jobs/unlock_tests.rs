@@ -453,6 +453,7 @@ async fn unlock_resumes_rewrite() {
         realm_id: realm,
         node_id: node,
         caller: UserId::new(Ulid::from_bytes([5; 16]), realm),
+        accounts: vec![UserId::new(Ulid::from_bytes([5; 16]), realm)],
         key,
         duration: Some(duration),
         now_ms: aruna_core::time::unix_timestamp_millis(),

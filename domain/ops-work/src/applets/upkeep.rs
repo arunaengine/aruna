@@ -1,5 +1,5 @@
 //! One upkeep pass over hosted applets: expires drafts, prunes versions, rechecks domains,
-//! repairs accounts, refreshes holder copies, and drops stale counters and notices.
+//! repairs accounts, refreshes holder copies, and drops stale counters, notices and guest files.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -19,6 +19,7 @@ use tracing::warn;
 use super::AppletError;
 use super::change::{AppletChange, WriteChangeOperation};
 use super::domains::VerifyDomainOperation;
+use super::expiry::ExpireGuestsOperation;
 use super::identity::SyncIdentityOperation;
 use super::replica::ReplicateAppletOperation;
 
@@ -55,6 +56,7 @@ enum Task {
     Identity,
     Replicate,
     Counters(Option<Key>),
+    Guests,
 }
 
 #[derive(Debug, PartialEq)]
@@ -141,6 +143,7 @@ impl UpkeepOperation {
         }
         tasks.push_back(Task::Replicate);
         tasks.push_back(Task::Counters(None));
+        tasks.push_back(Task::Guests);
         tasks
     }
 
@@ -155,7 +158,9 @@ impl UpkeepOperation {
                 let write = WriteChangeOperation::node(id, AppletChange::Prune, applet.created_by);
                 IoCall::retry(write, &id.to_bytes())
             }
-            Task::Verify(host) => IoCall::child(VerifyDomainOperation::new(None, (id, host))),
+            Task::Verify(host) => {
+                IoCall::child(VerifyDomainOperation::new(None, (id, host), self.local.0))
+            }
             Task::Identity => IoCall::child(SyncIdentityOperation::new(applet, self.local)),
             Task::Replicate => IoCall::child(ReplicateAppletOperation::new(applet, self.local)),
             Task::Counters(after) => IoCall::Page {
@@ -164,6 +169,11 @@ impl UpkeepOperation {
                 after: after.clone(),
                 limit: PAGE,
             },
+            Task::Guests => IoCall::child(ExpireGuestsOperation::new(
+                applet,
+                self.local.1,
+                self.now_ms,
+            )),
         };
         self.phase = Phase::Task(task);
         Ok(call)
@@ -213,7 +223,7 @@ impl UpkeepOperation {
                     self.current = Some(applet);
                 })
             }
-            Task::Replicate => result.child::<usize, AppletError>()?.map(drop),
+            Task::Replicate | Task::Guests => result.child::<usize, AppletError>()?.map(drop),
             Task::Counters(_) => {
                 let (rows, next) = result.page()?;
                 let ended: Vec<_> = (rows.into_iter())
@@ -254,7 +264,7 @@ mod tests {
     use ulid::Ulid;
 
     // Only due domains are checked again, pruning runs only with something to drop, and every
-    // hosted applet is copied to the holders and has its counters swept.
+    // hosted applet is copied to the holders and has its counters and guest files swept.
     #[test]
     fn plans_due_work() {
         let mut applet = applet();
@@ -262,7 +272,7 @@ mod tests {
         let upkeep = UpkeepOperation::new(local, DOMAIN_CHECK_MS + 10);
         assert_eq!(
             upkeep.plan(&applet),
-            VecDeque::from([Task::Replicate, Task::Counters(None)])
+            VecDeque::from([Task::Replicate, Task::Counters(None), Task::Guests])
         );
         for (host, checked_at_ms) in [("due.lab.org", 10), ("fresh.lab.org", DOMAIN_CHECK_MS)] {
             applet.domains.push(CustomDomain {
@@ -290,7 +300,8 @@ mod tests {
                 Task::Prune,
                 Task::Verify("due.lab.org".into()),
                 Task::Replicate,
-                Task::Counters(None)
+                Task::Counters(None),
+                Task::Guests
             ]
         );
     }

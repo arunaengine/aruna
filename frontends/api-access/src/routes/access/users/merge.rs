@@ -137,8 +137,8 @@ that account. Both prove control; a matching email or name is never enough.
   holds one, the merge answers 409, code `secrets_present`: first store a copy of each in the
   caller's account, then delete the originals in the other account, the one to be merged.
 - Sealed key copies of encrypted buckets stay with the other account. The copied vault opens them
-  for the primary once it is a key holder itself, by a moved group admin role or by a grant. The
-  creator right and the grants of the other account do not move.
+  for the primary, which counts as key holder where the other account made the bucket or was
+  granted its key.
 - Service accounts and deactivated accounts are never merged. At most 6 attempts per minute."#,
     request_body(
         content = MergeAccountRequest,
