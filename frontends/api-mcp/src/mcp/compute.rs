@@ -1106,7 +1106,8 @@ async fn session_probe(
     let id = extras.params.get("id").map(String::as_str);
     let record =
         match crate::jobs::owned_session_job(&server.state, auth, id.unwrap_or_default()).await {
-            Ok((record, _)) => record,
+            Ok((record, Some(_))) if record.owner_node_id == server.state.get_node_id() => record,
+            Ok(_) => return Ok(()),
             Err(NotFound | BadRequest | BadRequestMessage(_)) => return Ok(()),
             Err(error) => return Err(job_error(error.into())),
         };

@@ -258,7 +258,7 @@ pub(crate) async fn authorize_self(
 ) -> Result<(), crate::error::ServerError> {
     let own = format!("u/{}", auth.user_id);
     ask_policies(state, auth, own, &permission, extras.clone()).await?;
-    for scope in owners::named_scopes(state, auth, &extras).await? {
+    for scope in owners::named_scopes(state, auth, &extras.params).await? {
         ask_policies(state, auth, scope, &permission, extras.clone()).await?;
     }
     Ok(())
