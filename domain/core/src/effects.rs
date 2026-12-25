@@ -1186,8 +1186,8 @@ pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
 /// Encoded bytes of one output record, which names every result of its execution.
 pub const OUTPUT_RECORD_BYTES: usize = 4 * 1024 * 1024;
 
-/// Encoded bytes of one fetched record page, enough for the largest record and others beside it.
-pub const JOB_PAGE_BYTES: usize = 2 * OUTPUT_RECORD_BYTES;
+/// Encoded bytes of one fetched record page: the largest record and the count before it.
+pub const JOB_PAGE_BYTES: usize = OUTPUT_RECORD_BYTES + 1;
 
 /// Why a bounded policy-fetch or job-record frame was refused. Every bound holds
 /// at construction and again at decode, because a peer supplies bytes.
