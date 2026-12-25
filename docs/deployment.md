@@ -1391,8 +1391,9 @@ downloads, is a memory-backed tmpfs sized by `ARUNA_WORKFLOW_DISK_BYTES` (4 GiB 
 counts against `ARUNA_WORKFLOW_MEMORY_BYTES` (2 GiB by default). Raise the memory for workflows
 with large outputs, and both values when the outputs do not fit the folder.
 `ARUNA_WORKFLOW_WALLTIME` limits one coordinator attempt, in seconds (86400, one day, by default).
-The next attempt goes on where the last one stopped. A run ends without a result after five attempts
-in a row that finished no step and delivered no output, so raise the value when one step takes days.
+The next attempt goes on where the last one stopped. A run that finishes no step and delivers no
+output ends without a result after five attempts; an attempt that got further leaves four more after
+it. Raise the value when one step takes days.
 
 Realm admins enable or disable portal and node features in the portal or via
 `PUT /api/v1/system/realm/features` (applets and automations are disabled by default; automations
