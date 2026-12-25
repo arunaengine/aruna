@@ -273,8 +273,11 @@ fn destination(snapshot: &RoutingSnapshot, bucket: &str, encoded: bool) -> Bucke
     let whole = rules.filter(|rule| rule.bucket == bucket && rule.key_prefix.is_empty());
     let link = snapshot.open_rule(bucket);
     let link = link.or_else(|| whole.max_by_key(|rule| rule.import_id));
+    // A bucket linked 1:1 takes no upload elsewhere, so it keeps its link.
     let active = link.filter(|rule| {
-        !encoded && matches!(backend, Ok(BackendRef::Group(id)) if id == rule.write_backend())
+        !encoded
+            && (snapshot.mapped(bucket)
+                || matches!(backend, Ok(BackendRef::Group(id)) if id == rule.write_backend()))
     });
     if let Some(rule) = active {
         return BucketStorage {
@@ -493,6 +496,36 @@ mod tests {
         assert_eq!(
             (found.backend_id, found.folder.as_deref(), found.shared),
             (Some(other), None, true)
+        );
+    }
+
+    #[test]
+    fn mapped_keeps_link() {
+        // A bucket linked 1:1 refuses uploads that a rule sends elsewhere, so it shows its link.
+        let other = Ulid::from_parts(9, 9);
+        let catalog = BackendCatalog::new("default").with_backend("default", None);
+        let mut whole = link("genes", "genes/", "");
+        whole.write_backend_id = None;
+        whole.write_prefix = None;
+        whole.backend_prefix = "genes-bucket/".to_string();
+        let inputs = GroupRoutingInputs {
+            backend_ids: [BACKEND, other].into(),
+            imports: vec![whole],
+            ..GroupRoutingInputs::default()
+        };
+        let rule = StorageRoutingRule {
+            key_prefix: String::new(),
+            exact: false,
+            target: RoutingTarget::Backend(BackendRef::Group(other)),
+        };
+        let snapshot = RoutingSnapshot::new(Ulid::from_parts(1, 1), catalog)
+            .with_group_inputs(inputs)
+            .with_bucket_rules(vec![rule]);
+        assert!(snapshot.mapped("genes"));
+        let found = destination(&snapshot, "genes", false);
+        assert_eq!(
+            (found.backend_id, found.folder.as_deref(), found.shared),
+            (Some(BACKEND), Some("genes-bucket/"), false)
         );
     }
 }
