@@ -440,6 +440,14 @@ fn map_task_resources(task: &TesTask) -> Result<ComputeResources, TesError> {
     {
         return Err(TesError::bad_request("resource zones are not supported"));
     }
+    if task.resources.as_ref().is_some_and(|resources| {
+        resources.backend_parameters_strict == Some(true)
+            && !resources.backend_parameters.is_empty()
+    }) {
+        return Err(TesError::bad_request(
+            "backend_parameters are not supported under backend_parameters_strict",
+        ));
+    }
 
     let ram_bytes = task
         .resources
