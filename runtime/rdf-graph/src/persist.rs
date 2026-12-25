@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread;
 use std::time::Instant;
 
 use aruna_core::metadata::{MetadataEffect, MetadataError, MetadataRequestDurability};
@@ -151,48 +150,27 @@ pub(crate) fn schedule_deferred_persist(
         return;
     }
 
-    let worker_inner = inner.clone();
-    let worker_graph_iri = graph_iri.clone();
-    let spawn_result = thread::Builder::new()
-        .name("metadata-deferred-persist".to_string())
-        .spawn(move || {
-            loop {
-                while worker_inner
-                    .deferred_persist_requested
-                    .swap(false, Ordering::AcqRel)
-                {
-                    run_deferred_flush(&worker_inner, effect_name, worker_graph_iri.as_deref());
-                }
-
-                worker_inner
-                    .deferred_persist_running
-                    .store(false, Ordering::Release);
-                if !worker_inner
-                    .deferred_persist_requested
-                    .load(Ordering::Acquire)
-                {
-                    break;
-                }
-                if worker_inner
-                    .deferred_persist_running
-                    .swap(true, Ordering::AcqRel)
-                {
-                    break;
-                }
+    // The runtime waits for this work when it ends, so the store is never held longer than that.
+    tokio::task::spawn_blocking(move || {
+        loop {
+            while inner
+                .deferred_persist_requested
+                .swap(false, Ordering::AcqRel)
+            {
+                run_deferred_flush(&inner, effect_name, graph_iri.as_deref());
             }
-        });
 
-    if let Err(error) = spawn_result {
-        inner
-            .deferred_persist_running
-            .store(false, Ordering::Release);
-        warn!(
-            event = "metadata.backend.deferred_persist.spawn_failed",
-            effect = effect_name,
-            error = %error,
-            "Failed to spawn deferred metadata persist"
-        );
-    }
+            inner
+                .deferred_persist_running
+                .store(false, Ordering::Release);
+            if !inner.deferred_persist_requested.load(Ordering::Acquire) {
+                break;
+            }
+            if inner.deferred_persist_running.swap(true, Ordering::AcqRel) {
+                break;
+            }
+        }
+    });
 }
 
 fn run_deferred_flush(inner: &GraphInner, effect_name: &'static str, graph_iri: Option<&str>) {
