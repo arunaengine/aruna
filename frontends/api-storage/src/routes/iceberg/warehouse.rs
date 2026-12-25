@@ -9,7 +9,9 @@ use aruna_core::query::{GrantOwner, IcebergInput};
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::backend_import::TokenGrant;
-use aruna_core::structs::storage::blob::{BlobHeadKey, BucketInfo, object_permission_path};
+use aruna_core::structs::storage::blob::{
+    BlobHeadKey, BucketInfo, bucket_permission_path, object_permission_path,
+};
 use aruna_core::structs::storage::encryption::EncryptionMode;
 use aruna_core::structs::storage::table_bucket::{
     TABLES_PREFIX, TableBucket, TableClass, TablePointer, TableWrite, namespace_key, pointer_key,
@@ -83,6 +85,10 @@ impl<'a> Warehouse<'a> {
         let context = state.get_ctx();
         let registration = drive(ReadTableOperation::new(bucket), context.as_ref()).await;
         let Some(registration) = registration.map_err(internal)? else {
+            // The bucket's kind stays hidden from a caller who may not read the bucket.
+            let (realm, node) = (state.get_realm_id(), state.get_node_id());
+            let path = bucket_permission_path(realm, info.group_id, node, bucket);
+            ensure_permission(state, auth, path, Permission::READ).await?;
             return Err(IcebergError::bad(format!("{bucket} is no table bucket")));
         };
         Ok(Self {

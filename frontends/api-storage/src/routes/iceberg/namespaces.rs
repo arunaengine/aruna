@@ -176,6 +176,24 @@ mod tests {
     use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
     use aruna_core::structs::storage::table_bucket::{TableBucket, TablePointer, pointer_key};
 
+    // Only a caller who may read an ordinary bucket learns that it holds no tables.
+    #[tokio::test]
+    async fn hides_bucket_kind() {
+        let node = node_state().await;
+        for (caller, status) in [
+            (node.owner, StatusCode::BAD_REQUEST),
+            (node.stranger, StatusCode::FORBIDDEN),
+        ] {
+            let listed = list(
+                State(node.state.clone()),
+                RealmAuth(caller),
+                Path(BUCKET.into()),
+                Query(ListQuery::default()),
+            );
+            assert_eq!(listed.await.unwrap_err().status, status);
+        }
+    }
+
     #[tokio::test]
     async fn pages_catalog_children() {
         let node = node_state().await;
