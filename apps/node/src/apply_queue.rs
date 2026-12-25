@@ -113,7 +113,7 @@ impl ApplyQueue {
     /// Takes in how the pass over `topics` ended.
     pub(crate) fn finished(&mut self, topics: Vec<TopicId>, end: PassEnd, now: Instant) {
         match end {
-            PassEnd::Applied { left, failed } => {
+            PassEnd::Applied { mut left, failed } => {
                 self.broken = None;
                 let reduced = self.share.is_some();
                 self.share = (self.share.map(|share| share * 2)).filter(|share| *share < SHARE_END);
@@ -127,6 +127,7 @@ impl ApplyQueue {
                         self.fail(topic_id, now);
                     }
                 }
+                left.retain(|topic_id| !self.failed.contains_key(topic_id));
                 // A smaller pass has left topics out, and these come before more of the same.
                 match reduced {
                     true => self.put_behind(left),
@@ -179,9 +180,7 @@ impl ApplyQueue {
     fn put_back(&mut self, topics: Vec<TopicId>) {
         self.ready.retain(|ready| !topics.contains(ready));
         for topic_id in topics.into_iter().rev() {
-            if !self.failed.contains_key(&topic_id) {
-                self.ready.push_front(topic_id);
-            }
+            self.ready.push_front(topic_id);
         }
     }
 
@@ -388,6 +387,30 @@ mod tests {
             queue.finished(batch, end, now);
         }
         assert!(taken.contains(&topics([3])[0]), "{taken:?}");
+    }
+
+    // The same two, and a failed topic whose next try is due. It must not end up in every lost pass.
+    #[test]
+    fn due_try_applies() {
+        let (mut queue, now) = (ApplyQueue::default(), Instant::now());
+        let [busy, conflicted, due] = [1, 2, 3].map(|byte| topics([byte])[0]);
+        queue.add(vec![due], now);
+        assert_eq!(queue.next(now), NextPass::Run(vec![due]));
+        queue.finished(vec![due], PassEnd::Lost, now);
+        let now = now + Duration::from_millis(retry_delay_ms(0));
+        queue.add(vec![conflicted, busy], now);
+        for _ in 0..12 {
+            let NextPass::Run(batch) = queue.next(now) else {
+                panic!("ready topics stopped");
+            };
+            let end = match batch.contains(&conflicted) {
+                true => PassEnd::Conflict,
+                false if batch.contains(&due) => return,
+                false => applied(vec![busy], Vec::new()),
+            };
+            queue.finished(batch, end, now);
+        }
+        panic!("the due try never applied");
     }
 
     // A pass over another topic meets the same bad event again. The failed topic still gets its
