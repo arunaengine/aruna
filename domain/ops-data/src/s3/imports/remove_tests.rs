@@ -283,33 +283,31 @@ fn planned(import_id: Ulid) -> IoResult {
 
 #[test]
 fn waits_for_releases() {
-    // The release deletes an unversioned file only by the ETag in the rule's row, so the rows stay
-    // until it was tried. One that the provider refused is tried again without them.
+    // The release deletes an unversioned file only by the ETag in the rule's row, and the provider
+    // bucket goes only without files, so both stay as long as a release is queued.
     let own = Ulid::from_parts(2, 2);
     let resume = |import_id| {
         let mut operation = RemoveImportOperation::resume(own);
         operation.first().unwrap();
         let mark: Value = marked(Some(cleanup())).into();
         operation.next(IoResult::Values(vec![Some(mark)])).unwrap();
-        let turn = operation.next(planned(import_id));
-        (operation, turn)
+        operation.next(planned(import_id))
     };
-    let scans = |turn: &RemoveTurn| matches!(turn, Ok(Next::Call(IoCall::Page { space, .. })) if *space == IMPORTED_OBJECT_KEYSPACE);
-    assert!(scans(&resume(Ulid::from_parts(8, 8)).1));
-    for (claim, waits) in [(None, true), (Some(Value::from(vec![1])), false)] {
-        let (mut operation, turn) = resume(own);
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
-        let turn = operation.next(IoResult::Values(vec![claim]));
-        assert_eq!((turn.is_err(), scans(&turn)), (waits, !waits));
-    }
+    assert!(resume(own).is_err());
+    assert!(matches!(
+        resume(Ulid::from_parts(8, 8)),
+        Ok(Next::Call(IoCall::Page {
+            space: IMPORTED_OBJECT_KEYSPACE,
+            ..
+        }))
+    ));
 
     // A person who removes the link is not kept waiting: the schedule goes on.
     let mut removal = RemoveImportOperation::new(Ulid::from_parts(1, 1), own);
     removal.first().unwrap();
     let dropped = child(Ok::<_, ImportRuleError>("bucket".to_string()));
     removal.next(dropped).unwrap();
-    removal.next(planned(own)).unwrap();
-    let turn = removal.next(IoResult::Values(vec![None]));
+    let turn = removal.next(planned(own));
     assert!(matches!(turn, Ok(Next::Then { calls, .. }) if calls.len() == 1));
 }
 
