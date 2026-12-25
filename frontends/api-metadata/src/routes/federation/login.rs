@@ -94,7 +94,7 @@ fn admit_login(limiter: &DefaultKeyedRateLimiter<IpAddr>, ip: IpAddr) -> ServerR
         .map_err(|denied| ServerError::Limited {
             code: "rate_limited",
             message: "too many federated login attempts".to_string(),
-            retry_after: denied.wait_time_from(now).as_secs(),
+            retry_after: denied.wait_time_from(now).as_secs_f64().ceil() as u64,
         })
 }
 

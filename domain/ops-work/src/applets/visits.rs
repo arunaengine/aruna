@@ -35,6 +35,11 @@ impl CountVisitOperation {
         }
     }
 
+    /// Counts in the hour and day of `now_ms`, not in those of its own run.
+    pub fn at(self, now_ms: u64) -> Self {
+        Self { now_ms, ..self }
+    }
+
     /// Takes one action counted at `counted_ms` off again, in the hour and day it was counted.
     pub fn giving_back(applet_id: Ulid, visitor: &str, counted_ms: u64) -> Self {
         Self {
@@ -54,7 +59,7 @@ impl Operation for CountVisitOperation {
     }
 
     fn stamp(&mut self, now_ms: u64) {
-        if !self.give_back {
+        if self.now_ms == 0 {
             self.now_ms = now_ms;
         }
     }
@@ -91,7 +96,8 @@ impl Operation for CountVisitOperation {
                 "today for the whole applet",
             ),
         ];
-        for ((cap, window, span), count) in caps.into_iter().zip(&counts) {
+        // Of several used up limits the one that lasts longest names the wait.
+        for ((cap, window, span), count) in caps.into_iter().zip(&counts).rev() {
             if cap.is_some_and(|cap| *count >= cap) {
                 let left_ms = window.span_ms() - self.now_ms % window.span_ms();
                 return Err(AppletError::Limited(
@@ -137,8 +143,8 @@ mod tests {
     #[test]
     fn gives_count_back() {
         let id = Ulid::from_bytes([1; 16]);
-        let mut count = CountVisitOperation::new(id, "ab", Caps::default());
-        count.stamp(5);
+        let mut count = CountVisitOperation::new(id, "ab", Caps::default()).at(5);
+        count.stamp(2 * Window::Day.span_ms());
         let mut back = CountVisitOperation::giving_back(id, "ab", 5);
         back.stamp(2 * Window::Day.span_ms());
         assert_eq!(back.first(), count.first());
@@ -165,7 +171,13 @@ mod tests {
             turn(caps, [1, 2, 9]),
             Ok(Next::Call(IoCall::Write(_)))
         ));
-        for (stored, wait) in [([2, 2, 0], 3600), ([1, 3, 0], 86400), ([0, 0, 10], 86400)] {
+        let used = [
+            ([2, 2, 0], 3600),
+            ([1, 3, 0], 86400),
+            ([0, 0, 10], 86400),
+            ([2, 3, 0], 86400),
+        ];
+        for (stored, wait) in used {
             let refused = turn(caps, stored);
             assert!(matches!(refused, Err(AppletError::Limited(_, left)) if left == wait));
         }

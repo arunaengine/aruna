@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::limits::{LOCAL_PERMITS, TABLE_LIMIT};
+use crate::limits::{LOCAL_PERMITS, TABLE_LIMIT, whole_seconds};
 use crate::slots::SlotTable;
 use crate::{LocalKey, LocalLease, LocalPermit, RateLimits, VfsLimits};
 use aruna_core::structs::identity::realm::RealmId;
@@ -26,6 +26,15 @@ const ADDRESSES: [IpAddr; 3] = [
 
 /// Slot keys of [`slot_key`]: users, their query workers and addresses.
 const KEYS: usize = 11;
+
+#[test]
+fn waits_round_up() {
+    let waits = [(0, 1), (400, 1), (1_000, 1), (1_800, 2), (2_001, 3)];
+    for (wait, seconds) in waits {
+        let wait = std::time::Duration::from_millis(wait);
+        assert_eq!(whole_seconds(wait), seconds, "{wait:?}");
+    }
+}
 
 fn user(number: u128) -> UserId {
     UserId::local(Ulid::from(number), RealmId([1u8; 32]))

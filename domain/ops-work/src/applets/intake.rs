@@ -211,6 +211,7 @@ impl Operation for IntakeOperation {
                 let caps = caps(&self.applet, self.visit.guest);
                 let count =
                     CountVisitOperation::new(self.applet.applet_id, &self.visit.pseudonym, caps);
+                let count = count.at(self.now_ms);
                 self.counted_ms = self.now_ms;
                 self.step = IntakeStep::Count;
                 Ok(Next::Call(IoCall::child(count)))
