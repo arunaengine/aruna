@@ -726,6 +726,42 @@ fn reads_long_list() {
     assert_eq!(limits, expected);
 }
 
+// An empty output has no last part to read. It is empty all the same, so the logs of the container
+// never stand in for it.
+#[test]
+fn keeps_empty_output() {
+    use aruna_core::bucket_read::GetBucketError;
+    use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectResult};
+
+    let run = sample_run();
+    let mut read = ControlFilesOperation::new(&run, "results".into(), "control/".into());
+    read.first().unwrap();
+    let bucket = BucketInfo {
+        group_id: run.group_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: run.created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    let mut next = read.next(child(Ok::<_, GetBucketError>(bucket))).unwrap();
+    // The two streams come last.
+    for name in [
+        "exit", "start", "end", "manifest", "usage", "stdout", "stderr",
+    ] {
+        let error = match name {
+            "stdout" => GetObjectError::InvalidRange,
+            _ => GetObjectError::NoSuchKey,
+        };
+        next = read.next(child(Err::<GetObjectResult, _>(error))).unwrap();
+    }
+    let empty = BTreeMap::from([("stdout".to_owned(), Vec::new())]);
+    assert_eq!(next, Next::Done(empty));
+}
+
 // A list of results above the limit ends the task with an error, never as an empty success.
 #[test]
 fn refuses_long_list() {
