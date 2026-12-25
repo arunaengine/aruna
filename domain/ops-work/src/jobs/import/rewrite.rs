@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use url::Url;
 
-use crate::jobs::rocrate_jsonld::{JsonLdKeywords, RDF_TYPE_IRI, is_file_type};
+use aruna_core::rocrate_jsonld::{JsonLdKeywords, RDF_TYPE_IRI, is_file_type};
 
 const JSONLD_BASE_IRI: &str = "https://craqle.invalid/";
 const SCHEMA_CONTENT_IRI: &str = "http://schema.org/contentUrl";

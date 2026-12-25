@@ -10,5 +10,6 @@ pub mod git_state;
 pub mod profile_shapes;
 pub mod repo_layout;
 pub mod rocrate_archive;
+pub mod rocrate_jsonld;
 pub mod search;
 pub mod search_enrichment;

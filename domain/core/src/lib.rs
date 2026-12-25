@@ -59,7 +59,7 @@ pub use access::{
 };
 pub use catalog::{
     archive_path, crate_merge, entity_patch, git, git_state, profile_shapes, repo_layout,
-    rocrate_archive, search, search_enrichment,
+    rocrate_archive, rocrate_jsonld, search, search_enrichment,
 };
 pub use network::{
     alpn, backoff, dht_protocol, egress, extra_roots, listener, member_read, native_reference,
