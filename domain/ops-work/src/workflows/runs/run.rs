@@ -450,7 +450,7 @@ impl PrepareRunOperation {
         result: IoResult,
     ) -> PrepareNext {
         let own = pages_answer(result)?;
-        let resume = self.resume_of(&pages, &own);
+        let resume = self.resume_of(&pages);
         pages.extend(own);
         let session = session_name(self.spec.run_id);
         self.step = PrepareStep::Open {
@@ -466,15 +466,11 @@ impl PrepareRunOperation {
         })))
     }
 
-    /// The run a coordinator resumes: this run after an earlier attempt, or else the run it
-    /// resumes; `None` without any log.
-    fn resume_of(&self, lineage: &[RunLogPage], own: &[RunLogPage]) -> Option<String> {
-        let record = self.record.as_ref()?;
-        match (own.is_empty(), record.resumes_run_id) {
-            (false, _) => Some(record.run_id.to_string()),
-            (true, Some(source)) if !lineage.is_empty() => Some(source.to_string()),
-            _ => None,
-        }
+    /// The run that this one resumes, in every attempt; `None` without its log. What an earlier
+    /// attempt of this run did, the node itself answers.
+    fn resume_of(&self, lineage: &[RunLogPage]) -> Option<String> {
+        let source = self.record.as_ref()?.resumes_run_id?;
+        (!lineage.is_empty()).then(|| source.to_string())
     }
 
     /// Sends the next batch of the stored log to the coordinator, then the run's start.

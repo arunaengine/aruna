@@ -71,7 +71,10 @@ pub fn job_identity(task_key: &str) -> (&str, Option<&str>) {
 /// The `(occurrence, attempt)` that an old job name's idempotency key was built from.
 pub(crate) fn job_origin(run_id: Ulid, job: &str, fallback: (u64, u32)) -> (u64, u32) {
     let (base, _) = split_restarts(job);
-    let Some((identity, attempt)) = base.rsplit_once('-') else {
+    let prefix = format!("{run_id}-");
+    // Without the run id, which a step of digits alone would be split from.
+    let rest = base.strip_prefix(&prefix).unwrap_or(base);
+    let Some((identity, attempt)) = rest.rsplit_once('-') else {
         return fallback;
     };
     let Ok(attempt) = attempt.parse::<u32>() else {
@@ -82,7 +85,6 @@ pub(crate) fn job_origin(run_id: Ulid, job: &str, fallback: (u64, u32)) -> (u64,
     {
         return (task, attempt);
     }
-    let prefix = format!("{run_id}-");
     match base.starts_with(&prefix) {
         true => (named_task(base), attempt),
         false => fallback,

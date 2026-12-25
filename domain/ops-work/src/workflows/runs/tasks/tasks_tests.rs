@@ -11,6 +11,7 @@ use aruna_core::structs::execution::job::input::{
     InputMode, InputSelection, OutputDestination, WORKFLOW_CONTROL_TAG,
 };
 use aruna_core::structs::execution::job::local::OutputObject;
+use aruna_core::structs::execution::workflow_run::named_task;
 use aruna_core::structs::storage::node_info::{LOCATION_LABEL_KEY, NODE_LABEL_KEY};
 use aruna_workflow_contract::settings::StepPlacement;
 use aruna_workflow_contract::{ArunaStepSettings, HostToCoordinator};
@@ -1870,6 +1871,7 @@ fn retries_stopped_side() {
     };
     for (states, cancelled) in [
         (vec![JobState::Cancelled], false),
+        (vec![JobState::Cancelling, JobState::Cancelled], false),
         (vec![JobState::Running, JobState::Cancelled], true),
     ] {
         let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
@@ -1933,6 +1935,18 @@ fn adopts_queued_side() {
         assert!(matches!(adopted, Next::Call(IoCall::Child(_))));
         assert_eq!(task.step, TaskStep::Adopted(existing));
     }
+}
+
+// The number and attempt of an old job come from its name, also when the step is a number.
+#[test]
+fn reads_job_origin() {
+    let run_id = sample_run().run_id;
+    let fallback = (99, 9);
+    let origin = |job: &str| job_origin(run_id, &format!("{run_id}-{job}"), fallback);
+    assert_eq!(origin("align-reads-7-2.restart1"), (7, 2));
+    let digits = format!("{run_id}-12-1");
+    assert_eq!(origin("12-1"), (named_task(&digits), 1));
+    assert_eq!(job_origin(run_id, "other", fallback), fallback);
 }
 
 // When a retry had another command and broke during attempt 2, attempt 1 gets a fresh restart

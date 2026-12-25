@@ -917,7 +917,7 @@ async fn recovers_from_log() {
     assert_eq!(pages.len(), 1);
     assert_eq!(pages[0].entries.len(), 2);
     assert!(start.prior_log_pages.is_empty());
-    assert_eq!(start.resume_lineage, Some(record.run_id.to_string()));
+    assert_eq!(start.resume_lineage, None);
 
     // A new log line without a finished task is no progress, so this was the last attempt.
     let begin = RunLogEntry::Begin {
@@ -4619,16 +4619,20 @@ async fn sets_tasks_aside() {
     );
     assert_eq!(
         rows(context, RUN_LOG_KEYSPACE, side_prefix(run_id).to_vec()).await,
-        4
+        6
     );
     let side = drive(RunTasksOperation::side(run_id), context)
         .await
         .unwrap();
     let ids: Vec<u64> = side.iter().map(|task| task.task_id).collect();
-    assert_eq!(side.len(), 4);
-    for expected in [1, 2, 3, 7] {
+    assert_eq!(side.len(), 6);
+    for expected in [1, 2, 3, 5, 6, 7] {
         assert!(ids.contains(&expected), "{ids:?}");
     }
+    // A stopped job may still run, so it can be stopped again, but no task takes it over.
+    let probe = make(9, RunState::Queued, "k5/run-9-1", None);
+    let take = TakeSideOperation::new(run_id, "k5".into(), probe);
+    assert_eq!(drive(take, context).await.unwrap(), None);
     // The pre-change row without a job name is never taken over by TakeSideOperation.
     let probe = make(9, RunState::Queued, "legacy-key/run-9-1", None);
     let take = TakeSideOperation::new(run_id, "legacy-key".into(), probe);

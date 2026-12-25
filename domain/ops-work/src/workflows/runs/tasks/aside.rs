@@ -6,8 +6,8 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::workflow_run::{
-    RunState, WorkflowRunRecord, WorkflowTaskRecord, run_key, run_prefix, side_task_key,
-    side_task_prefix, task_key, work_key,
+    RunState, StepRecord, WorkflowRunRecord, WorkflowTaskRecord, run_key, run_prefix,
+    side_task_key, side_task_prefix, task_key, work_key,
 };
 use aruna_core::types::{Key, KeySpace};
 use byteview::ByteView;
@@ -16,7 +16,7 @@ use ulid::Ulid;
 use super::job_identity;
 use crate::workflows::CatalogError;
 use crate::workflows::runs::recover::finished_work;
-use crate::workflows::runs::{Writes, change_task, run_row};
+use crate::workflows::runs::{Writes, change_task, events, run_row};
 
 /// Task rows moved per write transaction when a run starts again.
 const SIDE_BATCH: usize = 256;
@@ -247,7 +247,14 @@ impl Operation for AsideBatchOperation {
                     writes.push((RUN_LOG_KEYSPACE, work_key(self.run_id), row));
                 }
                 if !record.steps.is_empty() {
-                    record.steps.clear();
+                    for step in std::mem::take(&mut record.steps) {
+                        let step = StepRecord {
+                            step: step.step,
+                            ..StepRecord::default()
+                        };
+                        let payload = events::step_json(self.run_id, &step);
+                        events::push(&mut record, "step", payload, &mut writes)?;
+                    }
                     writes.push(run_row(&record)?);
                 }
                 self.emit(writes, deletes, Some(Box::new(record)))
@@ -306,34 +313,20 @@ pub(crate) fn decode_work(bytes: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(raw))
 }
 
-/// Side key for a task row being moved out, or `None` when the row is dropped.
+/// Side key for a task row being moved out, or `None` when the row is dropped. A row that no task
+/// may take over, but whose job may still run, has an empty task key: it is only stopped.
 fn side_key_for(run_id: Ulid, round: u32, task: &WorkflowTaskRecord) -> Option<Key> {
+    use RunState::{Cancelled, Cancelling, Planning, Queued, Running, Succeeded, Unknown};
     let (key, job) = job_identity(&task.task_key);
-    if job.is_some() && !key.is_empty() {
-        let keep = match task.child_job_id {
-            Some(_) => matches!(
-                task.state,
-                RunState::Queued
-                    | RunState::Planning
-                    | RunState::Running
-                    | RunState::Cancelling
-                    | RunState::Succeeded
-            ),
-            None => task.state == RunState::Queued,
-        };
-        return keep.then(|| side_task_key(run_id, key, round, task.task_id));
+    let usable = match task.child_job_id {
+        Some(_) => matches!(task.state, Queued | Planning | Running | Succeeded),
+        None => task.state == Queued,
+    };
+    if job.is_some() && !key.is_empty() && usable {
+        return Some(side_task_key(run_id, key, round, task.task_id));
     }
-    // Rows without a job name are never taken over, only stopped on cancel or run end.
-    let live = task.child_job_id.is_some()
-        && matches!(
-            task.state,
-            RunState::Queued
-                | RunState::Planning
-                | RunState::Running
-                | RunState::Cancelling
-                | RunState::Cancelled
-        );
-    live.then(|| side_task_key(run_id, "", round, task.task_id))
+    let running = [Queued, Planning, Running, Cancelling, Cancelled, Unknown].contains(&task.state);
+    (task.child_job_id.is_some() && running).then(|| side_task_key(run_id, "", round, task.task_id))
 }
 
 /// Picks the best side row among candidates for one task key: finished, then active, then queued.

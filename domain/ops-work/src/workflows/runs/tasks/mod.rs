@@ -116,7 +116,7 @@ pub struct RunTaskOperation {
     waits: u32,
     pulls: usize,
     started: bool,
-    /// The child comes from an earlier start of the run and was not read yet.
+    /// The child comes from an earlier start of the run, and a stop of it does too.
     taken: bool,
     /// The realm or local store removed the child that was adopted.
     pruned: bool,
@@ -208,7 +208,7 @@ impl Operation for RunTaskOperation {
                         self.record(RunState::Queued),
                     );
                     self.step = TaskStep::Side;
-                    return Ok(Next::Call(IoCall::retry(take, &self.run.run_id.to_bytes())));
+                    return Ok(Next::Call(IoCall::retry(take, &self.task_id.to_be_bytes())));
                 }
                 self.lookup()
             }
@@ -952,7 +952,8 @@ impl RunTaskOperation {
         if let Some(placed) = Placed::of(&projection, &spec) {
             self.placed = Some(placed);
         }
-        let taken = std::mem::take(&mut self.taken);
+        let taken = self.taken;
+        self.taken &= projection.cancel_requested;
         match projection.state {
             LogicalJobState::Queued | LogicalJobState::Indeterminate => self.follow(job_id, family),
             LogicalJobState::Running if self.started => self.follow(job_id, family),
@@ -1006,7 +1007,8 @@ impl RunTaskOperation {
             mode: "local",
             staged_bytes: 0,
         });
-        let taken = std::mem::take(&mut self.taken);
+        let taken = self.taken;
+        self.taken &= record.cancel_requested || record.state == JobState::Cancelling;
         match record.state {
             // Spent attempts leave the child undecided, and nothing here runs it again.
             JobState::Indeterminate if record.locally_exhausted => {
