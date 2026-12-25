@@ -102,7 +102,10 @@ impl Operation for ExportOperation {
             ExportStage::Export => self.exported(result),
             ExportStage::Recheck => {
                 let current = live(result)?;
-                if current.last_event_id != self.record()?.last_event_id {
+                let record = self.record()?;
+                // An older change that closes the document leaves the id of the newest one.
+                if (current.last_event_id, current.public) != (record.last_event_id, record.public)
+                {
                     return Err(MetadataApiError::ServiceUnavailable);
                 }
                 self.stage = ExportStage::Rematerialized;
@@ -756,22 +759,27 @@ mod call_tests {
 
     #[test]
     fn full_rechecks_cursor() {
-        let (mut export, turn) = at_export(RoCrateExportView::Full);
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-        let full = answer(MetadataEvent::RoCrateExportResult {
-            graph_iri: record(5).graph_iri,
-            jsonld: "{}".to_string(),
-        });
-        assert!(matches!(
-            export.next(full),
-            Ok(Next::Call(IoCall::Child(_)))
-        ));
-        // A revision that landed during the export is refused.
-        let moved = child(Ok::<_, LiveRecordsError>(Some(record(6))));
-        assert_eq!(
-            export.next(moved),
-            Err(MetadataApiError::ServiceUnavailable)
-        );
+        // A revision that landed during the export is refused, and so is an older change that let
+        // fewer people in.
+        let mut closed = record(5);
+        closed.public = !closed.public;
+        for moved in [record(6), closed] {
+            let (mut export, turn) = at_export(RoCrateExportView::Full);
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+            let full = answer(MetadataEvent::RoCrateExportResult {
+                graph_iri: record(5).graph_iri,
+                jsonld: "{}".to_string(),
+            });
+            assert!(matches!(
+                export.next(full),
+                Ok(Next::Call(IoCall::Child(_)))
+            ));
+            let moved = child(Ok::<_, LiveRecordsError>(Some(moved)));
+            assert_eq!(
+                export.next(moved),
+                Err(MetadataApiError::ServiceUnavailable)
+            );
+        }
     }
 
     #[test]

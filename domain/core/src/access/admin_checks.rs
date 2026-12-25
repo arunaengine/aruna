@@ -14,6 +14,7 @@ use crate::structs::identity::realm::RealmId;
 use crate::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use crate::structs::identity::user::User;
 use crate::structs::storage::node_info::reserved_label;
+use crate::structured_id::clock_health::MAX_ID_SKEW;
 use crate::types::GroupId;
 use crate::user::id::UserId;
 use crate::user::validation::{DEACTIVATED_ATTRIBUTE, INSTALL_ATTRIBUTE, SERVICE_GROUP_ATTRIBUTE};
@@ -477,7 +478,7 @@ fn validate_config_shape(event: &AdminDocumentEvent, now_secs: u64) -> Result<()
             if !crate::auth::valid_token_hash(token_hash) {
                 return Err("revoked bearer token hash is malformed".to_string());
             }
-            if !valid_revocation_expiry(*expires_at, now_secs) {
+            if !received_expiry_valid(*expires_at, now_secs) {
                 return Err("revoked bearer token expiry exceeds the admission window".to_string());
             }
             // A token this realm issued may belong to a federated user of another realm.
@@ -488,6 +489,12 @@ fn validate_config_shape(event: &AdminDocumentEvent, now_secs: u64) -> Result<()
         _ => {}
     }
     Ok(())
+}
+
+/// As [`valid_revocation_expiry`], for a change of a node whose clock may be ahead of this one. The
+/// end of all logins of a blocked account reaches as far as that bound, so any lag would refuse it.
+fn received_expiry_valid(expires_at: u64, now_secs: u64) -> bool {
+    valid_revocation_expiry(expires_at, now_secs.saturating_add(MAX_ID_SKEW / 1_000))
 }
 
 /// Content rules that need no stored state: the target's set, the publisher as origin, the
@@ -752,7 +759,7 @@ pub fn validate_revocation_snapshot(
         token_owner,
     } = &event.op
         && (!crate::auth::valid_token_hash(token_hash)
-            || !valid_revocation_expiry(*expires_at, raw_now)
+            || !received_expiry_valid(*expires_at, raw_now)
             || token_owner.is_nil())
     {
         return Err("replicated revocation has invalid hash, expiry, or owner".to_string());

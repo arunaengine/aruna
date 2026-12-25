@@ -30,6 +30,8 @@ pub struct SyncBatchOperation {
     batch: Option<DrainSubBatch>,
     /// Each record's topic, admin origin and stamped lineage, in the order of the record keys.
     entries: Vec<(TopicId, Option<NodeId>, Option<[u8; 32]>)>,
+    /// Whether the sync failed, mostly because a peer is absent. The events are in the oplog then.
+    undelivered: bool,
     finishing: bool,
     started_ms: u64,
     now_ms: u64,
@@ -46,6 +48,7 @@ impl SyncBatchOperation {
                 .map(|(index, (topic, origin))| (topic, origin, batch.stamp(index).lineage))
                 .collect(),
             batch: Some(batch),
+            undelivered: false,
             finishing: false,
             started_ms: 0,
             now_ms: 0,
@@ -81,7 +84,11 @@ impl Operation for SyncBatchOperation {
                 for (index, &(topic, origin, lineage)) in self.entries.iter().enumerate() {
                     let outcome = &mut finished.outcome;
                     match lineage.filter(|_| !finished.lost.contains(&index)) {
-                        Some(lineage) => outcome.sync_waits.push((origin, topic, lineage)),
+                        Some(lineage) => {
+                            // An absent peer holds back its topic, not all that the origin sends.
+                            let origin = origin.filter(|_| !self.undelivered);
+                            outcome.sync_waits.push((origin, topic, lineage));
+                        }
                         None => {
                             outcome.blocked_topics.push(topic);
                             outcome.blocked_origins.extend(origin);
@@ -95,6 +102,7 @@ impl Operation for SyncBatchOperation {
             return Err(IoError::Unfinished);
         };
         let synced = result.child::<DocumentReconcileResult, ApplyError>()?;
+        self.undelivered = synced.is_err();
         let synced = DocumentNetEvent::reconciled(synced);
         let event = Event::Net(NetEvent::DocumentSync(synced));
         let elapsed = self.now_ms.saturating_sub(self.started_ms);
@@ -143,27 +151,35 @@ mod tests {
         }
     }
 
-    // A finished batch that must retry blocks no topic: its admin origins wait on other topics,
-    // and on its own only while it keeps the lineage the record was stamped with.
+    // A finished batch that must retry blocks no topic: later records go out on its own while it
+    // keeps the lineage the record was stamped with. On other topics its admin origins wait after a
+    // failure of this node, and go on if only a peer is absent.
     #[test]
     fn retried_batch_waits() {
         let local = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let origin = iroh::SecretKey::from_bytes(&[2; 32]).public();
         let serving = (local, RealmId::from_bytes([3; 32]));
-        let mut run = SyncBatchOperation::new(serving, Ulid::from_parts(1, 1), batch());
-        assert!(matches!(run.first(), Ok(Next::Call(IoCall::Child(_)))));
-        let failed = Err::<DocumentReconcileResult, _>(ApplyError::Failed("down".to_string()));
-        let finish = run.next(IoResult::Child(ChildOutcome::new(failed)));
-        assert!(matches!(finish, Ok(Next::Call(IoCall::Child(_)))));
-        let mut finished = FinishedBatch::default();
-        finished.outcome.retry_needed = true;
-        let finished = Ok::<_, IoError>(finished);
-        let Ok(Next::Done(done)) = run.next(IoResult::Child(ChildOutcome::new(finished))) else {
-            panic!("the batch finishes");
-        };
-        assert!(done.outcome.blocked_topics.is_empty() && done.outcome.blocked_origins.is_empty());
-        let peer = iroh::SecretKey::from_bytes(&[2; 32]).public();
-        let wait = (Some(peer), TopicId::hash(b"topic"), [5; 32]);
-        assert_eq!(done.outcome.sync_waits, vec![wait]);
+        let absent = Err(ApplyError::Failed("down".to_string()));
+        for (synced, waiting) in [
+            (absent, None),
+            (Ok(DocumentReconcileResult::default()), Some(origin)),
+        ] {
+            let mut run = SyncBatchOperation::new(serving, Ulid::from_parts(1, 1), batch());
+            assert!(matches!(run.first(), Ok(Next::Call(IoCall::Child(_)))));
+            let finish = run.next(IoResult::Child(ChildOutcome::new(synced)));
+            assert!(matches!(finish, Ok(Next::Call(IoCall::Child(_)))));
+            let mut finished = FinishedBatch::default();
+            finished.outcome.retry_needed = true;
+            let finished = Ok::<_, IoError>(finished);
+            let Ok(Next::Done(done)) = run.next(IoResult::Child(ChildOutcome::new(finished)))
+            else {
+                panic!("the batch finishes");
+            };
+            let outcome = done.outcome;
+            assert!(outcome.blocked_topics.is_empty() && outcome.blocked_origins.is_empty());
+            let wait = (waiting, TopicId::hash(b"topic"), [5; 32]);
+            assert_eq!(outcome.sync_waits, vec![wait]);
+        }
     }
 
     // A record without an admin origin leaves a wait on its topic too, so no later writer there

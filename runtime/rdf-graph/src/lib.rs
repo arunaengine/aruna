@@ -475,6 +475,65 @@ mod tests {
         ));
     }
 
+    // One node takes a part out while another writes to it, so nothing contains the part any more.
+    // Its links count as little when it has a blank name.
+    #[tokio::test]
+    async fn orphans_reference_nothing() {
+        use aruna_core::metadata::{
+            MetadataBatch, MetadataDot, MetadataEffect, MetadataEvent, MetadataQuadOp,
+        };
+
+        let dir = tempfile::tempdir().expect("graph dir");
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
+            .expect("graph opens");
+        let graph_iri = "https://w3id.org/aruna/orphans".to_string();
+        let root = format!("<{graph_iri}>");
+        let (actor, counter) = ([2; 32], 1);
+        let add = |(subject, predicate, object): (&str, &str, &str)| MetadataQuadOp::Add {
+            subject: subject.to_string(),
+            predicate: format!("<{predicate}>"),
+            object: object.to_string(),
+            dot: MetadataDot { actor, counter },
+        };
+        let mut triples = vec![(root.as_str(), "http://schema.org/hasPart", "_:part")];
+        for (part, link) in [
+            ("_:part", "<urn:part>"),
+            ("_:orphan", "<urn:blank>"),
+            ("<urn:orphan>", "<urn:named>"),
+        ] {
+            let dataset = "<http://schema.org/Dataset>";
+            triples.push((
+                part,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                dataset,
+            ));
+            triples.push((part, "http://schema.org/sameAs", link));
+        }
+        let batch = MetadataBatch {
+            graph_iri: graph_iri.clone(),
+            actor,
+            counter,
+            base_clock: Default::default(),
+            ops: triples.into_iter().map(add).collect(),
+            timestamp_millis: 0,
+        };
+        let merged = MetadataEffect::MergeBatch {
+            graph_iri: graph_iri.clone(),
+            batch,
+        };
+        let merged = graph.run(merged).await;
+        assert!(
+            matches!(merged, MetadataEvent::BatchMerged { applied: true, .. }),
+            "{merged:?}"
+        );
+        let references = graph.iri_references(graph_iri).await.expect("references");
+        let links = (references.iter())
+            .filter(|(_, predicate, _)| predicate.ends_with("sameAs"))
+            .map(|(subject, _, link)| (subject.as_str(), link.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(links, [("_:part", "urn:part")]);
+    }
+
     // Content that merges under an unchanged cursor shows at once.
     #[tokio::test]
     async fn merge_drops_summary() {

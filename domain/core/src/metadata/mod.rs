@@ -518,14 +518,27 @@ pub fn raw_upsert_entity(payload: &MetadataEventPayload) -> Option<(&str, (bool,
     }
 }
 
+/// The event whose whole text a replay of `events` starts from.
+fn raw_base(events: &[MetadataEventRecord]) -> Option<&MetadataEventRecord> {
+    let bases = events
+        .iter()
+        .filter(|event| raw_base_jsonld(&event.payload).is_some());
+    bases.max_by_key(|event| (event.record.updated_at_ms, event.event_id))
+}
+
+/// Whether the text that [`resolve_raw_revision`] makes of `events` holds a private change. One can
+/// be here before it closes the document.
+pub fn raw_holds_private(events: &[MetadataEventRecord]) -> bool {
+    raw_base(events).is_some_and(|base| {
+        let mut used = events.iter();
+        used.any(|event| !event.record.public && event.event_id >= base.event_id)
+    })
+}
+
 pub fn resolve_raw_revision(
     events: &[MetadataEventRecord],
 ) -> Result<Option<MetadataRawRevision>, MetadataError> {
-    let Some(base) = events
-        .iter()
-        .filter(|event| raw_base_jsonld(&event.payload).is_some())
-        .max_by_key(|event| (event.record.updated_at_ms, event.event_id))
-    else {
+    let Some(base) = raw_base(events) else {
         return Ok(None);
     };
     let Some(jsonld) = raw_base_jsonld(&base.payload) else {

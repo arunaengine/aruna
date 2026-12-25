@@ -15,7 +15,7 @@ use craqle::{
     GraphSearchRequest, QueryCancellation, QueryOptions, QueryRequest, QueryResults, SearchHit,
     SearchRequest,
 };
-use oxrdf::{NamedNode, Term};
+use oxrdf::Term;
 use tokio::sync::Semaphore;
 use tracing::{Span, warn};
 
@@ -407,7 +407,7 @@ fn snapshot_iri_references(
         .map_err(|error| MetadataError::Backend(error.to_string()))?
         .orphaned_entities
         .into_iter()
-        .map(|entity| craqle::EncodedTerm::from_named_node(&NamedNode::new_unchecked(entity)))
+        .map(|entity| craqle::EncodedTerm::from_subject_id(&entity))
         .collect::<HashSet<_>>();
     let mut references = Vec::new();
     for quad in snapshot.quads {

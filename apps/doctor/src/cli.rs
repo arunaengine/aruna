@@ -83,6 +83,9 @@ pub enum Commands {
     NodeState {
         #[arg(long)]
         database_path: String,
+        /// Also print the private keys and the ticket, which show as `[hidden]` otherwise.
+        #[arg(long)]
+        show_secrets: bool,
     },
     Import {
         snapshot_path: String,
