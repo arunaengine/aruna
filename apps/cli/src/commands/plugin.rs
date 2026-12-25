@@ -12,6 +12,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 use super::Context;
+use super::meta::report;
 use crate::args::{Language, PluginCommand};
 use crate::client::read_json;
 use crate::error::CliError;
@@ -66,9 +67,9 @@ pub async fn plugin(context: &mut Context<'_>, command: PluginCommand) -> Result
             let path = path.unwrap_or_else(|| PathBuf::from(&name));
             create(&name, language, &path)?;
             let shown = path.display();
-            context.out.line(format!(
-                "created {shown}; next: aruna-cli plugin build {shown}"
-            ))
+            let line = format!("created {shown}; next: aruna-cli plugin build {shown}");
+            let created = serde_json::json!({ "name": name, "path": path });
+            report(context, &created, &line)
         }
         PluginCommand::Publish { artifact } => publish(context, &artifact).await,
         PluginCommand::List { name } => list(context, name).await,
@@ -131,7 +132,8 @@ pub async fn plugin(context: &mut Context<'_>, command: PluginCommand) -> Result
                 .api()?
                 .delete(&format!("plugin-installs/{id}"))
                 .await?;
-            context.out.line(format!("removed {id}"))
+            let line = format!("removed {id}");
+            report(context, &serde_json::json!({ "id": id }), &line)
         }
         PluginCommand::Run { id, input } => {
             let input: Value = serde_json::from_str(input.as_deref().unwrap_or("{}"))

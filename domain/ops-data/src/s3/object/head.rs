@@ -325,6 +325,19 @@ pub(crate) fn match_head(head: Option<&BlobVersion>, condition: &ObjectIfMatch) 
     }
 }
 
+/// Checks the stored head version against the conditions of a write; `None` when the write may
+/// only create an object and one lives there.
+pub(crate) fn match_live(
+    version: Option<Value>,
+    create_only: bool,
+    if_match: Option<&ObjectIfMatch>,
+) -> Option<HeadMatch> {
+    let head = version.and_then(|bytes| BlobVersion::from_bytes(bytes.as_ref()).ok());
+    let live = head.as_ref().is_some_and(|version| !version.is_deleted());
+    let matched = |expected| match_head(head.as_ref(), expected);
+    (!(create_only && live)).then(|| if_match.map_or(HeadMatch::Matched, matched))
+}
+
 pub(crate) fn match_location(condition: &ObjectIfMatch, value: Option<Value>) -> bool {
     let actual = value
         .and_then(|raw| BackendLocation::from_bytes(raw.as_ref()).ok())

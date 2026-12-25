@@ -438,6 +438,18 @@ impl NativeMultipart {
         Ok((output.version_id().map(str::to_string), tag))
     }
 
+    /// Whether the storage still keeps the upload open, so it never completed. An unclear answer
+    /// counts as open.
+    pub async fn is_open(&self, path: &str, upload_id: &str) -> bool {
+        let request = self.client.list_parts().bucket(&self.bucket);
+        let request = request.key(self.key(path)).upload_id(upload_id);
+        let listed = request.max_parts(1).send().boxed();
+        match timeout(self.control_timeout, listed).await {
+            Ok(Err(error)) => error.code() != Some("NoSuchUpload"),
+            Ok(Ok(_)) | Err(_) => true,
+        }
+    }
+
     /// Frees the stored parts of one upload; an upload the backend no longer has is gone already.
     pub async fn abort(&self, path: &str, upload_id: &str) -> Result<(), BlobError> {
         match self

@@ -71,6 +71,15 @@ impl ReleaseFile {
         object_key(self.import_id, &self.location.backend_path)
     }
 
+    /// Frees the records of the location at once; `None` when it has none yet.
+    fn retire(&self, now_ms: u64) -> Option<IoCall> {
+        let key = self.location.location_key().ok()?;
+        let candidate = ReclaimCandidateKey::new(key.backend, key.encoding, key.blake3_hash);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_millis(now_ms);
+        let retire = ReclaimBlobOperation::new(candidate, now, now).forced();
+        Some(IoCall::child(retire))
+    }
+
     /// Reads the file's row and the count of its provider bucket, which only one with limits has.
     fn row_call(&self) -> IoCall {
         IoCall::Read(vec![
@@ -97,6 +106,7 @@ pub struct ReleaseRenamedOperation {
     file: ReleaseFile,
     claim: Option<Claim>,
     step: ReleaseStep,
+    now_ms: u64,
 }
 
 /// A delete claim and its entry under the file's rule.
@@ -114,6 +124,7 @@ enum ReleaseStep {
     Synced,
     Released,
     Cleared,
+    Retired,
 }
 
 impl Operation for ReleaseRenamedOperation {
@@ -122,9 +133,18 @@ impl Operation for ReleaseRenamedOperation {
 
     fn first(&mut self) -> Turn<bool> {
         let file = &self.file;
-        // Without a backend version only a file whose name carries the version's id may go.
+        // Without a backend version only a file whose name carries the version's id may go. Any
+        // other stays, and only its records go, whatever the storage's cleanup strategy.
         if file.version.is_empty() && !names_version(&file.location.backend_path, file.version_id) {
-            return Ok(Next::Done(true));
+            let retire = file
+                .location
+                .is_external()
+                .then(|| file.retire(self.now_ms));
+            let Some(retire) = retire.flatten() else {
+                return Ok(Next::Done(true));
+            };
+            self.step = ReleaseStep::Retired;
+            return Ok(Next::Call(retire));
         }
         let Ok(claim) = file.claim() else {
             return Ok(Next::Done(false));
@@ -163,7 +183,16 @@ impl Operation for ReleaseRenamedOperation {
                 result.done()?;
                 Ok(Next::Done(true))
             }
+            // Records that something else still uses stay for the ordinary reclaim.
+            ReleaseStep::Retired => {
+                let retired = result.child::<ReclaimVerdict, ReclaimBlobError>()?;
+                Ok(Next::Done(retired.is_ok()))
+            }
         }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
     }
 }
 
@@ -173,6 +202,7 @@ impl ReleaseRenamedOperation {
             file,
             claim: None,
             step: ReleaseStep::Claim,
+            now_ms: 0,
         }
     }
 
@@ -643,13 +673,10 @@ impl ReleaseClaimedOperation {
 
     /// The rename's own old location goes first, whatever the storage's cleanup strategy.
     fn retire(&mut self) -> Turn<Released> {
-        let Ok(key) = self.file.location.location_key() else {
+        let Some(retire) = self.file.retire(self.now_ms) else {
             return Ok(Next::Done(Released::Retry));
         };
-        let candidate = ReclaimCandidateKey::new(key.backend, key.encoding, key.blake3_hash);
-        let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
-        let retire = ReclaimBlobOperation::new(candidate, now, now).forced();
-        self.call(ClaimedStep::Retired, IoCall::child(retire))
+        self.call(ClaimedStep::Retired, retire)
     }
 
     fn retired(&mut self, verdict: Result<ReclaimVerdict, ReclaimBlobError>) -> Turn<Released> {

@@ -257,7 +257,8 @@ pub async fn session(
 **Behavior**
 - The file is written as the applet's own account, which holds WRITE only below the approved
   submission folder.
-- Each upload counts against the visitor's hourly and daily caps and the applet's daily cap;
+- Each upload counts against the visitor's hourly and daily caps and the applet's daily cap,
+  except one that full storage or a placement rule refuses;
   a guest is held to the guest policy's file size."#,
     params(
         ("applet_id" = String, Path, description = "Applet id; an unparseable id is 404"),

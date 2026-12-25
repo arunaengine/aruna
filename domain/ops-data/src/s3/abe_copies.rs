@@ -30,6 +30,7 @@ use aruna_core::structs::storage::encryption::{BucketEncryption, BucketKeyRef};
 use aruna_core::structs::storage::usage::UsageDelta;
 use aruna_core::types::{GroupId, Key, KeySpace, Value};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use thiserror::Error;
 use tracing::warn;
@@ -47,6 +48,42 @@ pub enum CopyOutcome {
     Locked,
     /// The copy or its pending row is gone.
     Gone,
+}
+
+/// A bucket's unfinished re-key pass, keyed by bucket id in `abe_rekeys`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RekeyProgress {
+    pub prefix: String,
+    /// The epoch of the new envelopes; a raise since then starts the pass again.
+    pub epoch: u64,
+    /// The last version row handled.
+    pub cursor: Vec<u8>,
+    pub rekeyed: u64,
+    /// Grows with every save and reset, so a reset of an empty pass still changes the row.
+    pub revision: u64,
+}
+
+impl RekeyProgress {
+    /// Decodes a stored pass; trailing bytes are refused.
+    pub fn decode(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        match postcard::take_from_bytes(bytes)? {
+            (progress, []) => Ok(progress),
+            _ => Err(postcard::Error::DeserializeBadEncoding),
+        }
+    }
+
+    /// The row of a pass that starts again, since `key` got another version under its old object
+    /// key; `None` when the pass does not cover it.
+    pub fn restarted(bytes: &[u8], key: &str) -> Result<Option<Vec<u8>>, postcard::Error> {
+        let mut progress = Self::decode(bytes)?;
+        if !key.starts_with(&progress.prefix) {
+            return Ok(None);
+        }
+        progress.cursor.clear();
+        progress.rekeyed = 0;
+        progress.revision = progress.revision.wrapping_add(1);
+        postcard::to_allocvec(&progress).map(Some)
+    }
 }
 
 type Step = Result<Next<CopyOutcome>, AbeError>;

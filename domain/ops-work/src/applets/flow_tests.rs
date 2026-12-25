@@ -142,13 +142,13 @@ async fn drafts_notices_caps() {
     drive(count("ab"), &context).await.unwrap();
     let limited = drive(count("ab"), &context).await;
     assert!(
-        matches!(limited, Err(AppletError::Limited(_))),
+        matches!(limited, Err(AppletError::Limited(..))),
         "{limited:?}"
     );
     drive(count("cd"), &context).await.unwrap();
     let applet_cap = drive(count("ef"), &context).await;
     assert!(
-        matches!(applet_cap, Err(AppletError::Limited(_))),
+        matches!(applet_cap, Err(AppletError::Limited(..))),
         "{applet_cap:?}"
     );
 }

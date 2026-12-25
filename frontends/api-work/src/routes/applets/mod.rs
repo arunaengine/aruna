@@ -60,11 +60,11 @@ pub(crate) fn applet_error(error: AppletError) -> ServerError {
         AppletError::FeatureOff(feature, resolved) => ServerError::FeatureOff(feature, resolved),
         AppletError::Invalid(reason) => ServerError::BadRequestReason(reason),
         AppletError::Conflict(reason) => ServerError::Conflict(reason),
-        AppletError::Limited(reason) => ServerError::Refused(
-            axum::http::StatusCode::TOO_MANY_REQUESTS,
-            "applet_limited",
-            reason,
-        ),
+        AppletError::Limited(message, retry_after) => ServerError::Limited {
+            code: "applet_limited",
+            message,
+            retry_after,
+        },
         AppletError::TooLarge(reason) => ServerError::PayloadTooLarge(reason),
         AppletError::Elsewhere(node) => ServerError::Conflict(format!(
             "the applet is hosted on node {node}; send changes there"

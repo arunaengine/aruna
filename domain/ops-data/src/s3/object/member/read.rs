@@ -708,7 +708,9 @@ impl Operation for MemberReadOperation {
                 Ok(body) => Self::remote(body, None),
                 // A replica may lag behind the coordinator, which is asked once.
                 Err(refusal)
-                    if refusal.status() == NOT_FOUND && self.holder != self.coordinator =>
+                    if (refusal.status() == NOT_FOUND
+                        || (self.pinned() && refusal.unreachable()))
+                        && self.holder != self.coordinator =>
                 {
                     self.step = ReadStep::Coordinating;
                     Ok(Next::Call(self.ask_coordinator()?))
@@ -868,12 +870,13 @@ impl MemberReadOperation {
 
     fn rest_answered(&mut self, answer: RestAnswer) -> ReadTurn {
         let more = !self.copies.is_empty();
+        let retry = |status| more && (status == NOT_FOUND || status >= FAILED_HERE);
         match answer {
             RestAnswer::Silent => self.next_rest(),
-            // A copy's miss goes on; the coordinator, asked last, decides.
-            RestAnswer::Body(body) if body.status == NOT_FOUND && more => self.next_rest(),
+            // A copy's miss or server error goes on; the coordinator, asked last, decides.
+            RestAnswer::Body(body) if retry(body.status) => self.next_rest(),
             RestAnswer::Body(body) => Self::remote(body, None),
-            RestAnswer::Refused { status, .. } if status == NOT_FOUND && more => self.next_rest(),
+            RestAnswer::Refused { status, .. } if retry(status) => self.next_rest(),
             RestAnswer::Refused { status, body } => {
                 let node_id = self.holder.ok_or(IoError::Unfinished)?;
                 let refusal = MemberRefusal::Refused {

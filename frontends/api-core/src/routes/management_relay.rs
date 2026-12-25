@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::{ensure_permission, require_unrestricted_auth};
-use crate::error::{ServerError, ServerResult};
+use crate::error::{Relayed, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::id::NodeId;
 use aruna_core::member_read::MemberMethod;
@@ -149,8 +149,9 @@ fn original_uri(request: &Request) -> Uri {
         .map_or_else(|| request.uri().clone(), |original| original.0.clone())
 }
 
-/// Sets `headers` on `response`, replacing what it holds under the same names.
+/// Sets the `headers` of a relayed `response`, replacing what it holds under the same names.
 pub fn add_headers(response: &mut Response, headers: &[(String, String)]) {
+    response.extensions_mut().insert(Relayed);
     for (name, value) in headers {
         let name = HeaderName::from_bytes(name.as_bytes());
         if let (Ok(name), Ok(value)) = (name, HeaderValue::from_str(value)) {
