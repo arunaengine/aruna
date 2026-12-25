@@ -2224,7 +2224,6 @@ fn cursor_merge(
 mod step_tests {
     use super::super::page::deliver::MetadataPages;
     use super::*;
-    use aruna_core::calls::ChildOutcome;
     use aruna_core::errors::StorageError;
     use aruna_core::structs::storage::encryption::BucketKeyRef;
     use aruna_core::structs::storage::replication_queue::{ReplicateScopeInput, ReplicationMode};
@@ -2348,5 +2347,268 @@ mod step_tests {
         let routing = NodeRouting::default();
         let mut batch = ProcessBatchOperation::new(MetadataPages, routing, None);
         assert!(matches!(batch.first(), Ok(Next::Call(IoCall::Child(_)))));
+    }
+
+    /// A copy of `key`, or of the whole bucket without one, to node `target` for the sync `link`.
+    fn copy_job(link: Option<u64>, target: u8, key: &str) -> Job {
+        let realm_id = RealmId::from_bytes([9; 32]);
+        let scope = match key {
+            "" => ReplicateScopeTarget::Bucket,
+            key => ReplicateScopeTarget::Object {
+                key: key.to_string(),
+            },
+        };
+        let input = ReplicateScopeInput {
+            bucket: "bucket".to_string(),
+            target: scope,
+            target_node_id: iroh::SecretKey::from_bytes(&[target; 32]).public(),
+            auth_context: AuthContext::anonymous(realm_id),
+            replicate_delete_markers: true,
+            mode: ReplicationMode::OnDemand,
+        };
+        let mut job = BlobJobRecord::new(input, None, 0, Ulid::generate());
+        job.relationship_id = link.map(|link| Ulid::from_parts(link, 1));
+        (blob_job_key(&job).unwrap().to_vec(), job)
+    }
+
+    fn copy_key(job: &BlobJobRecord) -> &str {
+        match &job.input.target {
+            ReplicateScopeTarget::Object { key } => key,
+            _ => "",
+        }
+    }
+
+    /// A drain whose jobs, delays and rounds end only when a test says so.
+    struct Window {
+        batch: ProcessBatchOperation<MetadataPages>,
+        emitted: usize,
+    }
+
+    impl Window {
+        /// The window over the jobs that the first round found.
+        fn open(jobs: Vec<Job>) -> Self {
+            let batch = ProcessBatchOperation::new(MetadataPages, NodeRouting::default(), None);
+            let mut window = Self { batch, emitted: 0 };
+            window.batch.first().unwrap();
+            let found = IoResult::Child(ChildOutcome::new(round_found(jobs)));
+            let turn = window.batch.next(found);
+            assert_eq!(window.took(turn), None);
+            assert!(window.batch.delay.is_some());
+            window
+        }
+
+        /// Counts the members a turn starts, or answers how the drain ended.
+        fn took(&mut self, turn: BatchTurn) -> Option<Result<BlobDrainResult, BlobQueueError>> {
+            match turn {
+                Ok(Next::Call(IoCall::Group(group))) => self.emitted += group.members.len(),
+                Ok(Next::Wait) => {}
+                Ok(Next::Done(result)) => return Some(Ok(result)),
+                Err(error) => return Some(Err(error)),
+                other => panic!("unexpected turn: {other:?}"),
+            }
+            assert_eq!(
+                self.batch.batch.next, self.emitted,
+                "indexes follow the members"
+            );
+            None
+        }
+
+        fn member(
+            &mut self,
+            index: usize,
+            event: Event,
+        ) -> Option<Result<BlobDrainResult, BlobQueueError>> {
+            let result = GroupResult::Done(Box::new(event));
+            let event = IoResult::Group(GroupEvent::Member { index, result });
+            let turn = self.batch.next(event);
+            self.took(turn)
+        }
+
+        /// Ends the running copy of `key`.
+        fn end(
+            &mut self,
+            key: &str,
+            done: Result<SingleDone, BlobQueueError>,
+        ) -> Option<Result<BlobDrainResult, BlobQueueError>> {
+            let running = self.batch.batch.running.iter();
+            let index = running.filter(|(_, lock)| lock.scope == LockScope::Key(key.to_string()));
+            let index = index
+                .map(|(index, _)| *index)
+                .min()
+                .expect("a running copy");
+            self.member(index, Event::Child(ChildOutcome::new(done)))
+        }
+
+        fn copied(&mut self, key: &str) -> Option<Result<BlobDrainResult, BlobQueueError>> {
+            let done = SingleDone {
+                succeeded: 1,
+                ..SingleDone::default()
+            };
+            self.end(key, Ok(done))
+        }
+
+        /// Runs the next further round over the queued `rows`, which holds back what clashes.
+        fn round(&mut self, rows: Vec<Job>) {
+            let delay = self.batch.delay.expect("a delay runs beside the copies");
+            assert_eq!(self.member(delay, Event::Delayed), None);
+            let round = self.batch.round.expect("a round follows the delay");
+            let room = REPLICATION_BATCH_SIZE - self.batch.batch.waiting.len();
+            let (found, _) = scan_round(self.batch.batch.locks(), room, rows);
+            assert_eq!(
+                self.member(
+                    round,
+                    Event::Child(ChildOutcome::new(Ok::<_, BlobQueueError>(found)))
+                ),
+                None
+            );
+        }
+
+        fn running(&self) -> Vec<String> {
+            let scopes = self
+                .batch
+                .batch
+                .running
+                .values()
+                .map(|lock| match &lock.scope {
+                    LockScope::Key(key) => key.clone(),
+                    _ => "bucket".to_string(),
+                });
+            let mut keys: Vec<String> = scopes.collect();
+            keys.sort();
+            keys
+        }
+    }
+
+    fn round_found(singles: Vec<Job>) -> Result<RoundOutput, BlobQueueError> {
+        Ok(RoundOutput {
+            jobs: singles.len(),
+            singles,
+            ..RoundOutput::default()
+        })
+    }
+
+    /// What a round hands back from the due `rows`, and how it moves the scan cursor.
+    fn scan_round(busy: Vec<JobLock>, room: usize, mut rows: Vec<Job>) -> (RoundOutput, IoCall) {
+        rows.sort_by(|left, right| left.0.cmp(&right.0));
+        let cursors = CatchUpCursors::default();
+        let mut round = DrainRoundOperation::new(MetadataPages, None, cursors, (busy, room), 0);
+        let scan = BlobJobScan {
+            jobs: rows,
+            generation: 3,
+            has_more_due: false,
+            next_due_ms: None,
+            next_cursor: ReplicationScanCursor {
+                generation: 4,
+                ..ReplicationScanCursor::default()
+            },
+        };
+        round.scanned(scan).unwrap();
+        let Ok(Next::Call(moved)) = round.delivered(PageReport::default()) else {
+            panic!("a round moves the cursor last");
+        };
+        (std::mem::take(&mut round.out), moved)
+    }
+
+    // A long copy holds only its own place: the others go on, and the drain ends with the last one.
+    #[test]
+    fn stalled_allows_others() {
+        let jobs = (0..6).map(|number| copy_job(None, number + 2, &format!("k{number}")));
+        let mut window = Window::open(jobs.collect());
+        assert_eq!(window.running(), ["k0", "k1", "k2", "k3"]);
+        for key in ["k1", "k2", "k3", "k4", "k5"] {
+            assert_eq!(window.copied(key), None);
+            assert!(window.running().len() <= PARALLEL_JOBS);
+        }
+        assert_eq!(window.running(), ["k0"]);
+        let ended = window.copied("k0").unwrap().unwrap();
+        assert_eq!((ended.processed, ended.succeeded, ended.failed), (6, 6, 0));
+    }
+
+    // Two copies of one key to one node, copies of one sync, and a copy of the whole bucket beside
+    // one of its files never run together.
+    #[test]
+    fn clashing_jobs_wait() {
+        let mut window = Window::open(vec![
+            copy_job(None, 2, "a"),
+            copy_job(None, 2, "a"),
+            copy_job(Some(1), 3, "b"),
+            copy_job(Some(1), 4, "c"),
+            copy_job(None, 3, ""),
+        ]);
+        assert_eq!(window.running(), ["a", "b"]);
+        assert_eq!(window.copied("a"), None);
+        assert_eq!(window.running(), ["a", "b"]);
+        assert_eq!(window.copied("b"), None);
+        assert_eq!(window.running(), ["a", "bucket", "c"]);
+    }
+
+    // A file that is queued while a long copy runs is copied beside it, and the row of the running
+    // copy, which is still due, does not start it again.
+    #[test]
+    fn late_job_starts() {
+        let long = copy_job(Some(1), 2, "long");
+        let mut window = Window::open(vec![long.clone()]);
+        window.round(vec![long.clone(), copy_job(Some(2), 3, "late")]);
+        assert_eq!(window.running(), ["late", "long"]);
+        assert_eq!(window.copied("late"), None);
+        window.round(vec![long]);
+        assert_eq!(window.running(), ["long"]);
+        let ended = window.copied("long").unwrap().unwrap();
+        assert_eq!((ended.processed, ended.succeeded), (2, 2));
+    }
+
+    // When the first of two long copies ends, the next file of its sync starts beside the other.
+    #[test]
+    fn overlap_frees_sync() {
+        let (first, second) = (copy_job(Some(1), 2, "a1"), copy_job(Some(2), 3, "b1"));
+        let next = copy_job(Some(1), 2, "a2");
+        let mut window = Window::open(vec![first.clone()]);
+        window.round(vec![first.clone(), second.clone()]);
+        window.round(vec![first, second.clone(), next.clone()]);
+        assert_eq!(window.running(), ["a1", "b1"]);
+        assert_eq!(window.copied("a1"), None);
+        window.round(vec![second, next]);
+        assert_eq!(window.running(), ["a2", "b1"]);
+    }
+
+    // After an error the waiting jobs stay queued, and later rounds go on while a copy runs.
+    #[test]
+    fn error_keeps_rounds() {
+        let (long, waits) = (copy_job(Some(1), 2, "long"), copy_job(Some(1), 2, "waits"));
+        let mut window = Window::open(vec![long.clone(), waits, copy_job(Some(2), 3, "fails")]);
+        let error = BlobQueueError::Storage(StorageError::KeyNotFound);
+        assert_eq!(window.end("fails", Err(error)), None);
+        assert!(window.batch.batch.waiting.is_empty());
+        window.round(vec![long, copy_job(Some(3), 4, "late")]);
+        assert_eq!(window.running(), ["late", "long"]);
+        assert_eq!(window.copied("late"), None);
+        assert!(window.copied("long").unwrap().is_err());
+    }
+
+    // What a round leaves out stays due: a clash, and what has no room behind the cursor.
+    #[test]
+    fn left_out_stays() {
+        let rows = vec![copy_job(Some(1), 2, "a"), copy_job(Some(2), 3, "b")];
+        let busy = vec![JobLock::of(&rows[0].1)];
+        let (found, _) = scan_round(busy, 64, rows.clone());
+        assert_eq!((found.jobs, copy_key(&found.singles[0].1)), (1, "b"));
+        assert!(found.has_more_due);
+
+        let moves = |generation, after| {
+            let cursor = ReplicationScanCursor {
+                generation,
+                after,
+                next_due_ms: None,
+            };
+            IoCall::child(AdvanceCursorOperation::new(cursor))
+        };
+        let (found, moved) = scan_round(Vec::new(), 1, rows.clone());
+        assert_eq!((found.jobs, found.singles.len()), (1, 1));
+        assert_eq!(moved, moves(3, Some(found.singles[0].0.clone())));
+        assert!(found.has_more_due);
+
+        let (found, moved) = scan_round(Vec::new(), 0, rows);
+        assert_eq!((found.jobs, found.singles.len()), (0, 0));
+        assert_eq!((found.has_more_due, moved), (true, moves(4, None)));
     }
 }
