@@ -202,7 +202,9 @@ impl ListVisibleOperation {
         // `next` can't carry on the count of the offset, so only the rounds behind it are limited.
         if self.skipped == self.offset {
             if self.rounds_left == 0 {
-                self.next = end;
+                // The end may name a document that the caller does not see, so it is the last way.
+                let shown = self.selected.last().map(|(_, record)| position_of(record));
+                self.next = shown.or(end);
                 return self.summaries();
             }
             self.rounds_left -= 1;
@@ -565,7 +567,7 @@ mod call_tests {
         let last = vec![empty(50), node_page(&[49, 60], false)];
         let page = listed(list.next(parts(last, MetadataFanoutStats::default())));
         assert_eq!(times(&page), vec![49], "60 waits behind the first node");
-        assert_eq!(page.next.map(|(_, id)| id.timestamp_ms()), Some(50));
+        assert_eq!(page.next.map(|(_, id)| id.timestamp_ms()), Some(49));
         assert_eq!(page.total_estimate, None, "no node could tell the total");
     }
 
