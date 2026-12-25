@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::job_request::LABEL_TAG_PREFIX;
-use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
 use aruna_core::structs::execution::job::family::{
     ExecutionRole, OutputSet, PhysicalExecutionState, ProjectedExecution,
 };
@@ -1697,154 +1696,282 @@ fn child_keeps_session() {
     }
 }
 
-// A run that started again may give the number of a task to another one. That one stops the job
-// of the first, replaces its record and has a job and files of its own, also after more starts.
+// A normal run without a break reads its task row, checks the cache directly, and submits under
+// the original job name and idempotency key without touching side rows.
 #[test]
-fn replaces_other_task() {
+fn keeps_normal_run() {
     let mut run = sample_run();
-    run.steps = vec![aruna_core::structs::execution::workflow_run::StepRecord {
-        step: "other".into(),
-        succeeded: 1,
-        ..Default::default()
-    }];
+    run.attempts = 1;
+    let mut start = start_task();
+    start.direct_inputs.clear();
+    start.staged_files.clear();
+    let key = task_key_of(&start.task_key_seed);
+
+    let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+    assert_eq!(
+        task.first(),
+        Ok(Next::Call(IoCall::Read(vec![(
+            WORKFLOW_TASK_KEYSPACE,
+            task_key(run.run_id, 7),
+        )])))
+    );
+    let lookup = task.next(IoResult::Values(vec![None]));
+    assert!(matches!(lookup, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(task.step, TaskStep::Lookup);
+
+    let miss = child(Ok::<Option<CacheHit>, CatalogError>(None));
+    let queued = task.next(miss).expect("queues the task");
+    let expected = task_record(&run, &start, &key, RunState::Queued);
+    assert_eq!(expected.task_key, format!("{key}/run-7-1"));
+    assert_eq!(
+        queued,
+        Next::Call(change_call(
+            run.run_id,
+            vec![RunChange::Task(Box::new(expected))]
+        ))
+    );
+
+    let submit = task.next(child(Ok::<_, CatalogError>(run.clone())));
+    assert!(matches!(submit, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(task.step, TaskStep::Submit);
+    assert_eq!(task.request.name, "run-7-1");
+
+    // A bulk stop on a normal run skips scanning side rows.
+    let serving = (run.node_id, run.realm_id);
+    let mut stop = StopTasksOperation::new(run.clone(), serving, None);
+    assert!(matches!(stop.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let empty = child(Ok::<Vec<WorkflowTaskRecord>, CatalogError>(Vec::new()));
+    assert_eq!(
+        stop.next(empty),
+        Ok(Next::Done(HostRpcResult::StopOrphans {
+            stopped: Vec::new()
+        }))
+    );
+}
+
+// When task numbers swap places after a break, each task takes its own side row by content key,
+// keeps the old job's folder, and preserves start and end times.
+#[test]
+fn swaps_task_numbers() {
+    use crate::jobs::records::project::ProjectedFamily;
+
+    let fixture = Family::new([1; 32]);
+    let mut run = sample_run();
+    run.attempts = 2;
+
+    let mut req_b = start_task();
+    req_b.task_id = Some(1);
+    req_b.name = "run-1-1".into();
+    req_b.task_key_seed = "seed-b".into();
+    let key_b = task_key_of(&req_b.task_key_seed);
+    let mut side_b = task_record(&run, &req_b, &key_b, RunState::Succeeded);
+    side_b.task_id = 2;
+    side_b.task_key = format!("{key_b}/run-2-1");
+    side_b.child_job_id = Some(fixture.job_id);
+    side_b.started_at_ms = Some(10);
+    side_b.finished_at_ms = Some(25);
+
+    let mut task_b = RunTaskOperation::new(run.clone(), ingress(), Box::new(req_b));
+    task_b.stamp(99);
+    task_b.first().expect("reads stored row");
+    task_b
+        .next(IoResult::Values(vec![None]))
+        .expect("checks side");
+    assert_eq!(task_b.step, TaskStep::Side);
+    let poll = task_b.next(child(Ok::<_, CatalogError>(Some(side_b))));
+    let read = FamilyProjectionOperation::new(fixture.job_id, 99).for_reader(run.created_by);
+    assert_eq!(poll, Ok(Next::Call(IoCall::child(read))));
+    assert_eq!(task_b.request.name, "run-2-1");
+
+    let projected = ProjectedFamily {
+        family: fixture.family(),
+        revision: 0,
+        projection: Some(projection(&fixture, run.node_id, Vec::new())),
+        truncated: false,
+        cached: false,
+    };
+    let control = task_b
+        .next(child(Ok::<_, JobRouteError>(Some((
+            projected,
+            fixture.spec(),
+        )))))
+        .expect("reads control files");
+    let expected_ctrl = ControlFilesOperation::new(
+        &run,
+        "results".into(),
+        format!("hello/.uwe/runs/{}/tasks/run-2-1/control/", run.run_id),
+    );
+    assert_eq!(control, Next::Call(IoCall::child(expected_ctrl)));
+
+    let files = BTreeMap::from([(String::from("exit"), b"0\n".to_vec())]);
+    let pin = task_b
+        .next(child(Ok::<_, CatalogError>(files)))
+        .expect("pins cache");
+    assert!(matches!(pin, Next::Call(IoCall::Child(_))));
+    let saved = task_b
+        .next(child(Ok::<Vec<RunFile>, CatalogError>(Vec::new())))
+        .expect("stores finished task");
+    let Next::Call(IoCall::Child(call)) = saved else {
+        panic!("expected ChangeRunOperation, got {saved:?}");
+    };
+    let text = format!("{call:?}");
+    assert!(text.contains("started_at_ms: Some(10)"), "{text}");
+    assert!(text.contains("finished_at_ms: Some(25)"), "{text}");
+    assert!(text.contains(&format!("{key_b}/run-2-1")), "{text}");
+
+    let mut req_a = start_task();
+    req_a.task_id = Some(2);
+    req_a.name = "run-2-1".into();
+    req_a.task_key_seed = "seed-a".into();
+    let key_a = task_key_of(&req_a.task_key_seed);
+    let job_a = JobId::from_bytes([8; 16]);
+    let mut side_a = task_record(&run, &req_a, &key_a, RunState::Running);
+    side_a.task_id = 1;
+    side_a.task_key = format!("{key_a}/run-1-1");
+    side_a.child_job_id = Some(job_a);
+    side_a.started_at_ms = Some(5);
+
+    let mut task_a = RunTaskOperation::new(run.clone(), ingress(), Box::new(req_a));
+    task_a.stamp(99);
+    task_a.first().expect("reads stored row");
+    task_a
+        .next(IoResult::Values(vec![None]))
+        .expect("checks side");
+    let poll_a = task_a.next(child(Ok::<_, CatalogError>(Some(side_a))));
+    let read_a = FamilyProjectionOperation::new(job_a, 99).for_reader(run.created_by);
+    assert_eq!(poll_a, Ok(Next::Call(IoCall::child(read_a))));
+    assert_eq!(task_a.request.name, "run-1-1");
+}
+
+// A job that was stopped before the run started again is no reason to end the run: the engine
+// tries the task again. A stop after that counts as before.
+#[test]
+fn retries_stopped_side() {
+    let mut run = sample_run();
+    run.attempts = 2;
+    run.local_only = true;
     let start = start_task();
     let key = task_key_of(&start.task_key_seed);
-    let job = JobId::from_bytes([9; 16]);
-    let merge = |old: &WorkflowTaskRecord, new: WorkflowTaskRecord| {
-        let change = vec![RunChange::Task(Box::new(new))];
-        let mut merge = super::super::ChangeRunOperation::new(run.run_id, change);
-        merge.first().expect("reads both rows");
-        let rows = [run.to_bytes().unwrap(), old.to_bytes().unwrap()];
-        let rows = rows.map(|row| Some(row.into())).to_vec();
-        let Ok(Next::Call(IoCall::Write(writes))) = merge.next(IoResult::Values(rows)) else {
-            panic!("the record is stored");
+    let job_id = JobId::from_bytes([8; 16]);
+    let mut side = task_record(&run, &start, &key, RunState::Running);
+    side.child_job_id = Some(job_id);
+    let job = |state: JobState| {
+        let payload = aruna_core::structs::execution::job::input::JobPayload::Probe {
+            steps: 1,
+            step_sleep_ms: 0,
+            fail_at: None,
+            panic_at: None,
+            cleanup_marker: None,
         };
-        let row = |space: &str| writes.iter().find(|(name, _, _)| *name == space);
-        let (_, _, task) = row(WORKFLOW_TASK_KEYSPACE).expect("task row");
-        let (_, _, run) = row(WORKFLOW_RUN_KEYSPACE).expect("run row");
-        (
-            WorkflowTaskRecord::from_bytes(task).unwrap(),
-            WorkflowRunRecord::from_bytes(run).unwrap(),
-        )
+        let owner = run.created_by;
+        let mut job = JobRecord::new(job_id, payload, owner, run.node_id, 1, 1, None);
+        job.state = state;
+        child(Ok::<_, JobMutationError>(Some(job)))
     };
-    let asked = |stored: &WorkflowTaskRecord| {
-        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
-        task.first().expect("reads the record");
-        let stored = Some(stored.to_bytes().unwrap().into());
-        let next = task.next(IoResult::Values(vec![stored]));
-        (task, next)
-    };
-    let mut other = task_record(&run, &start, "other-key", RunState::Succeeded);
-    other.step = "other".into();
-    other.child_job_id = Some(job);
-    // Another step may run the very same command, a number may change hands again, a row of an
-    // earlier version has no job name, and the first request may be a retry.
-    let mut same_command = other.clone();
-    same_command.task_key = format!("{key}/run-twin-7-1");
-    let mut again = other.clone();
-    again.task_key = "other-key/run-7-1.restart1".into();
-    let mut earlier = other.clone();
-    earlier.task_key = "other-key".into();
-    let mut running = other.clone();
-    (running.state, running.name) = (RunState::Running, "greet (1)".into());
-
-    for (old, name) in [
-        (&other, "run-7-1.restart1"),
-        (&same_command, "run-7-1.restart1"),
-        (&again, "run-7-1.restart2"),
-        (&earlier, "run-7-1.restart1"),
-        (&running, "run-7-1.restart1"),
+    for (states, cancelled) in [
+        (vec![JobState::Cancelled], false),
+        (vec![JobState::Running, JobState::Cancelled], true),
     ] {
-        let (mut task, next) = asked(old);
-        let serving = (ingress().local, ingress().realm_id);
-        let stop = StopTasksOperation::new(run.clone(), serving, None).replaced(old.clone());
-        assert_eq!(next, Ok(Next::Call(IoCall::child(stop))));
-        let stopped = HostRpcResult::TaskCancelled {
-            name: old.name.clone(),
-        };
-        task.next(child(Ok::<_, CatalogError>(stopped)))
-            .expect("looks for a finished result");
-        assert_eq!(task.step, TaskStep::Lookup);
-        let (mut stored, _) = merge(old, task.record(RunState::Queued));
-        assert_eq!(stored.task_key, format!("{key}/{name}"));
-        assert_eq!(
-            (stored.state, stored.child_job_id),
-            (RunState::Queued, None)
-        );
-
-        // The coordinator reports the task by the name that people see, and the next start of
-        // the run still finds the job and its files.
-        stored.child_job_id = Some(JobId::from_bytes([8; 16]));
-        let mut report = stored.clone();
-        report.name = "greet (2)".into();
-        report.task_key = String::new();
-        let (stored, _) = merge(&stored, report);
-        assert_eq!(stored.name, "greet (2)");
-        let (mut task, next) = asked(&stored);
-        let poll = FamilyProjectionOperation::new(JobId::from_bytes([8; 16]), 0);
-        let poll = poll.for_reader(run.created_by);
-        assert_eq!(next, Ok(Next::Call(IoCall::child(poll))));
-        assert_eq!(task.request.name, name);
-
-        // A job that the realm removed since is looked for once in the cache.
-        let gone = || child(Err::<Option<FamilyView>, _>(JobRouteError::Pruned));
-        task.next(gone()).expect("looks for a finished result");
-        assert_eq!(task.step, TaskStep::Lookup);
-        task.step = TaskStep::Poll(job);
-        task.next(gone()).expect("ends the attempt");
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+        task.first().expect("reads the stored row");
+        task.next(IoResult::Values(vec![None]))
+            .expect("looks for a job of an earlier start");
+        task.next(child(Ok::<_, CatalogError>(Some(side.clone()))))
+            .expect("reads the job");
+        for state in states {
+            task.step = TaskStep::Poll(job_id);
+            task.next(job(state)).expect("goes on");
+        }
         let TaskStep::Finished(finished) = &task.step else {
-            panic!("the engine tries again: {:?}", task.step);
+            panic!("the attempt ended: {:?}", task.step);
         };
-        assert!(finished.retryable);
+        assert_eq!(
+            (finished.cancelled, finished.retryable),
+            (cancelled, !cancelled)
+        );
     }
+}
 
-    let (queued, changed) = merge(&other, task_record(&run, &start, &key, RunState::Queued));
-    let counts = |step: &str| {
-        let step = changed.steps.iter().find(|known| known.step == step);
-        step.map(|step| (step.queued, step.succeeded))
-    };
-    assert_eq!(counts("other"), Some((0, 0)));
-    assert_eq!(counts(&queued.step), Some((1, 0)));
-    // A result that the engine took over by itself says nothing about the task that runs now.
-    let mut taken = other.clone();
-    taken.task_key = String::new();
-    let (queued, _) = merge(&taken, task_record(&run, &start, &key, RunState::Queued));
-    assert_eq!(
-        (queued.state, queued.child_job_id),
-        (RunState::Queued, None)
-    );
+// A Queued side row without a child id submits under the old job name and old idempotency key,
+// finds an existing job on conflict, and keeps the original origin across a third start.
+#[test]
+fn adopts_queued_side() {
+    for (attempts, side_task_id) in [(2, 7), (3, 3)] {
+        let mut run = sample_run();
+        run.attempts = attempts;
+        let mut start = start_task();
+        start.task_id = Some(3);
+        start.name = "run-3-1".into();
+        start.direct_inputs.clear();
+        start.staged_files.clear();
+        let key = task_key_of(&start.task_key_seed);
 
-    // A retry may have another command and stays the same task, unless the job of its number
-    // is of the same attempt.
-    let mut retry = start.clone();
-    (retry.attempt, retry.name) = (2, "run-7-2".into());
-    let retried = |old: &WorkflowTaskRecord| {
-        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(retry.clone()));
-        task.first().expect("reads the record");
-        let old = Some(old.to_bytes().unwrap().into());
-        task.next(IoResult::Values(vec![old]))
-            .expect("goes on with the task");
-        (task.step, task.request.name)
-    };
-    assert_eq!(retried(&other), (TaskStep::Lookup, "run-7-2".into()));
-    let mut second = other.clone();
+        let mut side = task_record(&run, &start, &key, RunState::Queued);
+        side.task_id = side_task_id;
+        side.attempt = 1;
+        side.task_key = format!("{key}/run-7-1");
+        side.child_job_id = None;
+
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+        task.first().expect("reads stored row");
+        task.next(IoResult::Values(vec![None]))
+            .expect("checks side");
+        let submitted = task
+            .next(child(Ok::<_, CatalogError>(Some(side))))
+            .expect("submits directly");
+        assert_eq!(task.step, TaskStep::Submit);
+        assert_eq!(task.request.name, "run-7-1");
+        let expected_key = child_key(run.run_id, &key, 7, 1);
+        let text = format!("{submitted:?}");
+        assert!(text.contains(&expected_key), "{text}");
+
+        let existing = JobId::from_bytes([6; 16]);
+        let conflict = Err::<AcceptedSubmission, _>(SubmitJobError::JobPlanConflict {
+            existing_job_id: existing,
+        });
+        let adopted = task.next(child(conflict)).expect("adopts existing job");
+        assert!(matches!(adopted, Next::Call(IoCall::Child(_))));
+        assert_eq!(task.step, TaskStep::Adopted(existing));
+    }
+}
+
+// When a retry had another command and broke during attempt 2, attempt 1 gets a fresh restart
+// name and attempt 2 takes over the side row by its own content key.
+#[test]
+fn adopts_retried_attempt() {
+    let mut run = sample_run();
+    run.attempts = 2;
+
+    let mut first = start_task();
+    first.task_id = Some(1);
+    first.attempt = 1;
+    first.name = "run-1-1".into();
+    first.task_key_seed = "cmd-attempt-1".into();
+    let mut op1 = RunTaskOperation::new(run.clone(), ingress(), Box::new(first));
+    op1.first().expect("reads stored");
+    op1.next(IoResult::Values(vec![None])).expect("checks side");
+    op1.next(child(Ok::<Option<WorkflowTaskRecord>, CatalogError>(None)))
+        .expect("looks up cache");
+    assert_eq!(op1.step, TaskStep::Lookup);
+    assert_eq!(op1.request.name, "run-1-1.restart1");
+
+    let mut second = start_task();
+    second.task_id = Some(1);
     second.attempt = 2;
-    let replaced = (TaskStep::Replaced, "run-7-2.restart1".into());
-    assert_eq!(retried(&second), replaced);
-    assert_eq!(retried(&running), replaced);
+    second.name = "run-1-2".into();
+    second.task_key_seed = "cmd-attempt-2".into();
+    let key2 = task_key_of(&second.task_key_seed);
+    let job2 = JobId::from_bytes([5; 16]);
+    let mut side2 = task_record(&run, &second, &key2, RunState::Running);
+    side2.task_id = 7;
+    side2.task_key = format!("{key2}/run-7-2");
+    side2.child_job_id = Some(job2);
 
-    // The coordinator stops a job by its name, whatever name people see.
-    let mut stop = StopTasksOperation::new(
-        run.clone(),
-        (ingress().local, ingress().realm_id),
-        Some("run-7-1".into()),
-    );
-    stop.first().expect("reads the tasks");
-    running.task_key = format!("{key}/run-7-1.restart1");
-    let tasks = child(Ok::<_, CatalogError>(vec![running]));
-    let cancel = stop.next(tasks);
-    assert!(
-        matches!(cancel, Ok(Next::Call(IoCall::Child(_)))),
-        "{cancel:?}"
-    );
+    let mut op2 = RunTaskOperation::new(run.clone(), ingress(), Box::new(second));
+    op2.first().expect("reads stored");
+    op2.next(IoResult::Values(vec![None])).expect("checks side");
+    let poll = op2.next(child(Ok::<_, CatalogError>(Some(side2))));
+    let read = FamilyProjectionOperation::new(job2, 0).for_reader(run.created_by);
+    assert_eq!(poll, Ok(Next::Call(IoCall::child(read))));
+    assert_eq!(op2.request.name, "run-7-2");
 }
