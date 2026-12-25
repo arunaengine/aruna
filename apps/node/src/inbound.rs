@@ -427,7 +427,10 @@ impl DocumentReconcileCoalescer {
                     coalescer.trigger(context.clone(), batch);
                     let retry_after = Duration::from_millis(retry_delay_ms(failures));
                     failures = failures.saturating_add(1);
-                    sleep(retry_after).await;
+                    tokio::select! {
+                        _ = sleep(retry_after) => {}
+                        _ = coalescer.shutdown.cancelled() => return,
+                    }
                 }
             }
         });
