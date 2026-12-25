@@ -241,8 +241,8 @@ external S3 storage, Zenodo or InvenioRDM, other nodes of the realm and the SMTP
 email profile. It trusts the system CA list, which is the Debian list in the image. Mail and the iroh
 relays use a list built into the node instead. `HTTPS_CA_PATH` changes neither list; it only completes
 the chain of the node's own certificate. When one of these servers has a certificate from a private
-CA, the connection fails. For the OIDC provider, every sign-in is then rejected with `401`, and the
-log of the node does not name the certificate as the reason.
+CA, the connection fails. If the node cannot ask the OIDC provider for this reason, it rejects
+sign-ins with `401`, and its log does not name the certificate.
 
 To trust your own root as well, create `/srv/aruna/ca`, put the root certificate in it as a PEM
 file, and add these lines to the `aruna` service in `compose.yaml`:
@@ -1472,13 +1472,15 @@ in builder previews.
 ### Realm registry
 
 Public realms register themselves in `https://registry.aruna-engine.org` every 6 hours unless opted
-out. The signed payloads carry only public facts of the realm: its ID, name and description,
-`API_PUBLIC_URL`, `PORTAL_PUBLIC_URL`, the contact address and the login providers if they are set,
-the numbers of datasets, groups and configured nodes, and the number and total size of all objects.
+out. The signed payloads carry the ID, name and description of the realm, `API_PUBLIC_URL`,
+`PORTAL_PUBLIC_URL`, the contact address and the login providers if they are set, and the number of
+configured nodes. As soon as the node knows them, the numbers of datasets, groups and objects and the
+total size of the objects are sent too. They count everything in the realm, also what is private,
+but name none of it.
 
-When a management node boots with no federation settings yet and public HTTPS URLs, registration
-enables automatically (plain HTTP, loopback/private addresses and local `just` clusters are
-skipped). To keep a deployment private, set `FEDERATION_REGISTRY_URL=` (empty) before its very first
+When the management node with the lowest ID boots with no federation settings yet and public HTTPS
+URLs, registration enables automatically (plain HTTP, loopback/private addresses and local `just`
+clusters are skipped). To keep a deployment private, set `FEDERATION_REGISTRY_URL=` (empty) before its very first
 boot, or provide your own registry URL. Later, realm admins can update or withdraw registration via
 `PUT /api/v1/system/realm/federation`: disabling registration sends up to three withdrawal notices,
 and clearing the registry URL lets the entry expire after 72 hours.
