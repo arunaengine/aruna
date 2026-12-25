@@ -403,7 +403,8 @@ impl Operation for CreateLinkOperation {
             source.node_id,
             object,
             HEAD_OPERATION,
-        );
+        )
+        .with_narrowing(self.caller.session_narrows);
         Ok(Next::Call(IoCall::child(read)))
     }
 
