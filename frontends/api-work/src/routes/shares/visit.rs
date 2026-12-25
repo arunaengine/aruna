@@ -427,9 +427,6 @@ pub async fn download_file(
         (Permission::READ, "share.read"),
     )
     .await?;
-    let ctx = state.get_ctx();
-    let spend = SpendNonceOperation::new(ticket.nonce, ticket.expires_at, now);
-    drive(spend, &ctx).await.map_err(|_| unavailable())?;
     let permit = download::admit(&state, LocalKey::Ip(ip)).map_err(|error| match error {
         AdmissionError::Total => {
             ServerError::ServiceUnavailableReason("download capacity exhausted".into())
@@ -440,6 +437,9 @@ pub async fn download_file(
             "too many downloads at once".to_string(),
         ),
     })?;
+    let ctx = state.get_ctx();
+    let spend = SpendNonceOperation::new(ticket.nonce, ticket.expires_at, now);
+    drive(spend, &ctx).await.map_err(|_| unavailable())?;
     // A key another member serves streams from there; the holder checks the creator again.
     let remote = match info.distribution.is_some() {
         true => {
