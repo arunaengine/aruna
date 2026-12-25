@@ -222,6 +222,48 @@ fn info_prevents_fallbacks() {
     assert_eq!(fields.last_modified, None);
 }
 
+// A GET of a link names the date of its target, as HEAD and the listings do, not its own.
+#[test]
+fn link_dates_target() {
+    use aruna_core::structs::storage::link::LinkTarget;
+    use aruna_core::structs::storage::replication::VersionedObjectArn;
+    use aruna_ops_data::s3::object::get::LinkedVersion;
+    let realm_id = RealmId([4u8; 32]);
+    let node_id = iroh::SecretKey::from_bytes(&[5u8; 32]).public();
+    let (_dir, service) = parser_service(realm_id, node_id);
+    let version = Ulid::from_parts(1_700_000_000_000, 1);
+    let target = LinkTarget {
+        arn: VersionedObjectArn {
+            realm_id,
+            node_id,
+            bucket: "bucket".to_string(),
+            key: "target".to_string(),
+            version,
+        },
+        group_id: Ulid::from_parts(1, 1),
+    };
+    let modified = UNIX_EPOCH + std::time::Duration::from_secs(10);
+    let linked = LinkedVersion {
+        version_id: version,
+        source: target.binding(),
+        recorded: aruna_core::structs::execution::source_access::SourceMetadata {
+            content_length: 12,
+            content_type: Some("text/plain".to_string()),
+            etag: Some(version.to_string()),
+            last_modified: Some(modified),
+            source_version: None,
+            digests: Default::default(),
+        },
+        last_refresh: modified + std::time::Duration::from_secs(60),
+        metadata: HashMap::new(),
+    };
+    let read = service.link_fields(&linked);
+    assert_eq!(read.last_modified, Some(modified.into()));
+    let (recorded, refreshed) = (Some(&linked.recorded), Some(linked.last_refresh));
+    let head = service.build_response_fields(None, None, None, recorded, refreshed, None);
+    assert_eq!(read.last_modified, head.last_modified);
+}
+
 #[test]
 fn reference_fields_present() {
     // Mountpoint refuses a listing entry without ETag or LastModified, so a
