@@ -311,10 +311,7 @@ mod tests {
             applet.to_bytes().unwrap(),
         )
         .await;
-        assert!(matches!(
-            previewed(&state, &headers, &id).await,
-            Err(ServerError::ServiceUnavailableReason(_))
-        ));
+        assert!(previewed(&state, &headers, &id).await.is_ok());
 
         applet.take_down(None).unwrap();
         write_value(

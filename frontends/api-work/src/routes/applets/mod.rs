@@ -198,8 +198,8 @@ pub(crate) async fn applet_body(
     Ok(wire::AppletBody::new(applet, serving, first))
 }
 
-/// Refuses files, drafts and source maps of an applet that is hosted elsewhere, gone or paused. A
-/// private one without a version of its own to show is gone for visitors, not for its previewers.
+/// Refuses files, drafts and source maps of an applet that is hosted elsewhere, taken down or
+/// switched off. A paused one, and a private one without a version yet, stay open to previewers.
 pub(crate) async fn readable(state: &ServerState, applet: &Applet) -> ServerResult<Serving> {
     if applet.host_node != state.get_node_id() {
         return Err(ServerError::NotFound);
@@ -210,8 +210,8 @@ pub(crate) async fn readable(state: &ServerState, applet: &Applet) -> ServerResu
     );
     match serving(state, applet).await? {
         Serving::Gone if !unpublished => Err(ServerError::NotFound),
-        Serving::Paused | Serving::FeaturePaused => Err(ServerError::ServiceUnavailableReason(
-            "the applet is paused".to_string(),
+        Serving::FeaturePaused => Err(ServerError::ServiceUnavailableReason(
+            "applets are switched off".to_string(),
         )),
         serving => Ok(serving),
     }

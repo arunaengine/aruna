@@ -13,7 +13,7 @@ use crate::Gateway;
 use crate::pages::{bare, not_found, redirect, unavailable};
 use crate::policy;
 use crate::session::{PREVIEW, Pick, Session, Site, now_seconds, set_cookie};
-use crate::upstream::{Serving, Upstream};
+use crate::upstream::Upstream;
 use crate::visit::{Visit, plain_id, query_params};
 
 /// The helper is served by the gateway and never stored with an applet's files.
@@ -57,13 +57,6 @@ pub async fn source_map(gateway: &Gateway, visit: &Visit) -> Response {
     else {
         return not_found(frame);
     };
-    match visit.answer.decision.serving {
-        Serving::Live | Serving::Preview => {}
-        Serving::Gone => return not_found(frame),
-        Serving::Paused | Serving::FeaturePaused => {
-            return bare(StatusCode::SERVICE_UNAVAILABLE, frame);
-        }
-    }
     let side_file = Upstream::with_query(&format!("{route}/file"), &[("path", SOURCE_MAP)]);
     for path in [format!("{route}/source-map"), side_file] {
         let sent = (gateway
