@@ -131,14 +131,15 @@ impl QueueFronts {
 
 impl FrontScan<'_> {
     /// Ends the scan at the first row it `found`: before it, and before every row stored since
-    /// the scan began, the queue is empty.
-    pub(super) fn finish(self, found: Option<&ByteView>) {
+    /// the scan began, the queue is empty. Answers whether one of those lies before its start.
+    pub(super) fn finish(self, found: Option<&ByteView>) -> bool {
         let mut fronts = self.fronts.0.lock();
         let front = &mut fronts[self.queue];
         let Some(at) = front.scans.iter().position(|(id, _)| *id == self.id) else {
-            return;
+            return false;
         };
         let (_, stored) = front.scans.swap_remove(at);
+        let missed = (stored.as_ref().zip(self.first.as_ref())).is_some_and(|(row, at)| row < at);
         let mut empty_before = found.cloned();
         if let Some(stored) = &stored {
             lower(&mut empty_before, stored);
@@ -147,6 +148,7 @@ impl FrontScan<'_> {
         if (front.first.as_ref()).is_none_or(|first| *first < empty_before) {
             front.first = Some(empty_before);
         }
+        missed
     }
 }
 

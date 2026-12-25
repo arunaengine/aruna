@@ -589,18 +589,38 @@ impl StorageHandle {
             {
                 self.read_batch(cache, reads).await
             }
-            mut effect => {
+            StorageEffect::Iter {
+                key_space,
+                prefix,
+                start: None,
+                limit,
+                txn_id: None,
+            } => {
+                let page = |start| StorageEffect::Iter {
+                    key_space,
+                    prefix: prefix.clone(),
+                    start,
+                    limit,
+                    txn_id: None,
+                };
+                let Some(queue) = scanned_queue(&page(None)) else {
+                    return self.dispatch_queued(page(None)).await;
+                };
                 // A queue is scanned from its front, which moves to the first row found.
-                let scan = scanned_queue(&effect).map(|queue| cache.fronts.begin_scan(queue));
-                if let (Some(scan), StorageEffect::Iter { start, .. }) = (&scan, &mut effect) {
-                    *start = scan.first.clone().map(IterStart::At);
+                let scan = cache.fronts.begin_scan(queue);
+                let front = scan.first.clone().map(IterStart::At);
+                let event = self.dispatch_queued(page(front)).await;
+                match &event {
+                    // A commit moved a row before the start meanwhile, and the scan missed it.
+                    StorageEvent::IterResult { values, .. }
+                        if scan.finish(values.first().map(|(key, _)| key)) =>
+                    {
+                        self.dispatch_queued(page(None)).await
+                    }
+                    _ => event,
                 }
-                let event = self.dispatch_queued(effect).await;
-                if let (Some(scan), StorageEvent::IterResult { values, .. }) = (scan, &event) {
-                    scan.finish(values.first().map(|(key, _)| key));
-                }
-                event
             }
+            effect => self.dispatch_queued(effect).await,
         }
     }
 

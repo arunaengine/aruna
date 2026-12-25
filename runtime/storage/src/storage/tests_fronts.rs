@@ -368,3 +368,26 @@ fn only_starts_count() {
         assert_eq!(scanned_queue(&effect), None, "{effect:?}");
     }
 }
+
+// One commit moves the only row before the place where a waiting scan starts. The queue was never
+// empty, so no answer says so.
+#[tokio::test]
+async fn scan_survives_move() {
+    every_kind(async |kind| {
+        let dir = tempdir().unwrap();
+        let handle = open_kind(kind, dir.path());
+        store(&handle, vec![(JOBS, key(2))], None).await;
+        assert_eq!(scanned(&handle, JOBS, b"").await, [key(2)]);
+
+        let calls = std::sync::Arc::new(super::joined::JoinedCalls::default());
+        let mut page = Box::pin(scanned(&handle, JOBS, b""));
+        calls.scope(super::tests::poll_queued(&mut page)).await;
+        let txn = change_attached(&handle, JOBS, Some(key(1)), Some(key(2))).await;
+        commit_transaction(&handle, txn).await;
+        handle.answer_set(calls.take()).await;
+
+        assert_eq!(page.await, [key(1)]);
+        assert_eq!(scanned(&handle, JOBS, b"").await, [key(1)]);
+    })
+    .await;
+}
