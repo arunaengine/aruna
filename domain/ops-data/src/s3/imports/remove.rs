@@ -10,19 +10,21 @@ use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::events::{BlobEvent, Event};
 use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
-    BUCKET_OVERFLOW_KEYSPACE, IMPORT_COUNT_KEYSPACE, IMPORT_DISCOVERY_KEYSPACE,
-    IMPORT_INTENT_KEYSPACE, IMPORT_PATTERN_KEYSPACE, IMPORT_REMOVAL_KEYSPACE,
-    IMPORTED_OBJECT_KEYSPACE, RENAMED_ROW_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
+    BUCKET_OVERFLOW_KEYSPACE, DELETE_CLAIM_KEYSPACE, IMPORT_COUNT_KEYSPACE,
+    IMPORT_DISCOVERY_KEYSPACE, IMPORT_INTENT_KEYSPACE, IMPORT_PATTERN_KEYSPACE,
+    IMPORT_REMOVAL_KEYSPACE, IMPORTED_OBJECT_KEYSPACE, RENAMED_ROW_KEYSPACE, S3_BUCKET_KEYSPACE,
+    STORAGE_BACKEND_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{PrefixPages, read_row, values};
 use aruna_core::structs::identity::group_delete::check_group_write;
 use aruna_core::structs::storage::backend_import::{
-    BackendImport, ProviderCleanup, RemovalMark, WriteIntent, import_key, object_prefix,
+    BackendImport, ProviderCleanup, RemovalMark, WriteIntent, claim_key, import_key, object_prefix,
 };
 use aruna_core::structs::storage::blob::{BackendRef, BlobCleanupWork, VersionKey};
 use aruna_core::structs::storage::group_backend::{BUCKET_DELETING, BUCKET_STATE, GroupStorage};
 use aruna_core::structs::storage::overflow::{count_key, overflow_key};
+use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_ops_identity::groups::backends::{backend_key, record_writes};
 use aruna_ops_identity::groups::fence::group_fence_key;
@@ -75,6 +77,7 @@ enum RemoveState {
     DropRule,
     ReadMark,
     Releases,
+    Claims,
     Scan,
     Purge,
     QueueMoves,
@@ -105,10 +108,11 @@ impl Operation for RemoveImportOperation {
         match self.state {
             RemoveState::DropRule => {
                 self.bucket = Some(result.child::<String, ImportRuleError>()??);
-                self.scan()
+                self.next_releases()
             }
             RemoveState::ReadMark => self.mark_read(result.value()?),
             RemoveState::Releases => self.releases_read(result),
+            RemoveState::Claims => self.claims_read(result.values()?),
             RemoveState::Scan => self.purge(result.page()?.0),
             RemoveState::Purge => {
                 result.done()?;
@@ -181,27 +185,55 @@ impl RemoveImportOperation {
             self.cleanup = mark.cleanup;
             self.bucket = Some(mark.bucket);
         }
-        self.call(RemoveState::Releases, self.releases.call())
+        self.next_releases()
     }
 
-    /// A purge releases its files after the bucket is gone and needs their rows for the ETag,
-    /// so the rows and the provider bucket wait for these releases.
+    /// A purge releases its files after it ended and needs their rows for the ETag, so the rows
+    /// and the provider bucket wait until each of these releases was tried once.
     fn releases_read(&mut self, result: IoResult) -> RemoveTurn {
-        let rows = self.releases.take(result)?;
-        let planned = rows
-            .iter()
-            .any(|(_, value)| match BlobCleanupWork::from_bytes(value) {
-                Ok(BlobCleanupWork::ReleasePlanned { import_id, .. }) => {
-                    import_id == self.import_id
-                }
-                _ => false,
-            });
-        match (planned, self.releases.done()) {
-            (true, _) => Err(ImportRuleError::Conflict(
+        let mut claims = Vec::new();
+        for (_, value) in self.releases.take(result)? {
+            // The queue itself drops a row that nobody can read.
+            if let Ok(BlobCleanupWork::ReleasePlanned {
+                import_id,
+                location,
+                version,
+                ..
+            }) = BlobCleanupWork::from_bytes(&value)
+                && import_id == self.import_id
+            {
+                claims.push((DELETE_CLAIM_KEYSPACE, claim_key(&location, &version)?));
+            }
+        }
+        match claims.is_empty() {
+            true => self.next_releases(),
+            false => self.call(RemoveState::Claims, IoCall::Read(claims)),
+        }
+    }
+
+    fn claims_read(&mut self, claims: Vec<Option<Value>>) -> RemoveTurn {
+        if claims.iter().all(Option::is_some) {
+            return self.next_releases();
+        }
+        match self.group_id {
+            // The rule is gone; the schedule finishes its removal from the mark.
+            Some(_) => Ok(Next::Then {
+                output: (),
+                calls: vec![IoCall::task(TaskEffect::ShortenTimer {
+                    key: TaskKey::RunBackendImports,
+                    after: std::time::Duration::ZERO,
+                })],
+            }),
+            None => Err(ImportRuleError::Conflict(
                 "purged files of the rule are not released yet".to_string(),
             )),
-            (false, true) => self.scan(),
-            (false, false) => Ok(Next::Call(self.releases.call())),
+        }
+    }
+
+    fn next_releases(&mut self) -> RemoveTurn {
+        match self.releases.done() {
+            true => self.scan(),
+            false => self.call(RemoveState::Releases, self.releases.call()),
         }
     }
 
