@@ -342,19 +342,32 @@ pub(super) async fn copy_object(
             .is_some_and(ETagCondition::is_any),
         if_match: req.input.if_match.as_ref().map(delete_if_match),
     };
+    let metadata_replace = req
+        .input
+        .metadata_directive
+        .as_ref()
+        .map(MetadataDirective::as_str)
+        == Some(MetadataDirective::REPLACE);
     // A link copy writes a link to the source's exact version instead of a copy.
     let mode = req
         .headers
         .get(aruna_core::structs::storage::link::COPY_MODE_HEADER);
     if mode.and_then(|value| value.to_str().ok()) == Some("link") {
         let source = (source_bucket.clone(), source_key.clone(), source_version_id);
+        let metadata = metadata_replace.then(|| {
+            object_metadata(
+                req.input.metadata.clone().unwrap_or_default(),
+                req.input.content_type.as_deref(),
+                &req.headers,
+            )
+        });
         let response = adapter
             .copy_link(
                 &req,
                 &user_access,
                 dest_bucket_info.as_ref(),
                 source,
-                condition,
+                (condition, metadata),
             )
             .await?;
         adapter
@@ -390,12 +403,6 @@ pub(super) async fn copy_object(
     let dest_bucket = req.input.bucket.clone();
     let dest_key = req.input.key.clone();
 
-    let metadata_replace = req
-        .input
-        .metadata_directive
-        .as_ref()
-        .map(MetadataDirective::as_str)
-        == Some(MetadataDirective::REPLACE);
     if source_bucket == dest_bucket
         && source_key == dest_key
         && source_version_id.is_none()

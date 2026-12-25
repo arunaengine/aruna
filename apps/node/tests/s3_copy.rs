@@ -375,6 +375,34 @@ async fn upload_headers_kept(seed: &SeedNode) -> TestResult<()> {
     let asked = client.get_object().bucket(bucket).key("page");
     let asked = asked.response_content_disposition("inline").send().await?;
     assert_eq!(asked.content_disposition(), Some("inline"));
+    let asked = client.head_object().bucket(bucket).key("page");
+    let asked = asked.response_content_disposition("inline").send().await?;
+    assert_eq!(asked.content_disposition(), Some("inline"));
+    assert_eq!(asked.cache_control(), Some("max-age=60"));
+
+    // A link that replaces the metadata brings headers of its own.
+    let link = copy("link").metadata_directive(MetadataDirective::Replace);
+    let link = link.content_disposition("inline").metadata("lab", "spire");
+    let link = link.customize().mutate_request(|request| {
+        request.headers_mut().insert("x-aruna-copy-mode", "link");
+    });
+    link.send().await?;
+    let head = client.head_object().bucket(bucket).key("link");
+    let head = head.send().await?;
+    let get = client
+        .get_object()
+        .bucket(bucket)
+        .key("link")
+        .send()
+        .await?;
+    for (disposition, metadata) in [
+        (head.content_disposition(), head.metadata()),
+        (get.content_disposition(), get.metadata()),
+    ] {
+        assert_eq!(disposition, Some("inline"));
+        let lab = metadata.and_then(|metadata| metadata.get("lab"));
+        assert_eq!(lab.map(String::as_str), Some("spire"));
+    }
     Ok(())
 }
 
