@@ -640,7 +640,7 @@ impl VfsHandle {
             if idle {
                 reclaim(&mut state, &request.scope, request.instance_id);
             }
-            (summary, cleared > 0)
+            (summary, idle || cleared > 0)
         };
         if cleared {
             let path = self.path(&stages::volatile_name(summary.instance_id));
