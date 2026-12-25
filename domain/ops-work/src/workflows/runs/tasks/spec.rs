@@ -42,6 +42,71 @@ pub fn task_number(request: &StartTask) -> u64 {
     request.task_id.unwrap_or_else(|| named_task(&request.name))
 }
 
+/// What marks the name of a job that was created after its run started again, with how often it
+/// had started again by then: it shares no key and no files with a job of an earlier start.
+const RESTART_MARK: &str = ".restart";
+
+/// A job name without its mark, and how often its run had started again.
+pub fn split_restarts(name: &str) -> (&str, u32) {
+    let split = name.rsplit_once(RESTART_MARK);
+    let split = split.and_then(|(name, count)| Some((name, count.parse().ok()?)));
+    split.unwrap_or((name, 0))
+}
+
+pub fn restarted_name(name: &str, restarts: u32) -> String {
+    match restarts {
+        0 => name.to_owned(),
+        _ => format!("{name}{RESTART_MARK}{restarts}"),
+    }
+}
+
+/// The task key and the job name that a record holds as its `task_key`.
+pub fn job_identity(task_key: &str) -> (&str, Option<&str>) {
+    match task_key.split_once('/') {
+        Some((key, job)) => (key, Some(job)),
+        None => (task_key, None),
+    }
+}
+
+/// The `(occurrence, attempt)` that an old job name's idempotency key was built from.
+pub(crate) fn job_origin(run_id: Ulid, job: &str, fallback: (u64, u32)) -> (u64, u32) {
+    let (base, _) = split_restarts(job);
+    let prefix = format!("{run_id}-");
+    // Without the run id, which a step of digits alone would be split from.
+    let rest = base.strip_prefix(&prefix).unwrap_or(base);
+    let Some((identity, attempt)) = rest.rsplit_once('-') else {
+        return fallback;
+    };
+    let Ok(attempt) = attempt.parse::<u32>() else {
+        return fallback;
+    };
+    if let Some((_, task)) = identity.rsplit_once('-')
+        && let Ok(task) = task.parse::<u64>()
+    {
+        return (task, attempt);
+    }
+    match base.starts_with(&prefix) {
+        true => (named_task(base), attempt),
+        false => fallback,
+    }
+}
+
+/// Whether `name` from a `CancelTask` request names `task` of the current start.
+pub(crate) fn named_match(run_id: Ulid, name: &str, task: &WorkflowTaskRecord) -> bool {
+    let prefix = format!("{run_id}-");
+    let rest = name.strip_prefix(&prefix).unwrap_or(name);
+    if let Some((identity, attempt)) = rest.rsplit_once('-')
+        && let Ok(attempt) = attempt.parse::<u32>()
+    {
+        let number = identity
+            .rsplit_once('-')
+            .and_then(|(_, num)| num.parse::<u64>().ok())
+            .unwrap_or_else(|| named_task(name));
+        return task.task_id == number && task.attempt == attempt;
+    }
+    task.name == name
+}
+
 /// The folder of one attempt's files in the run's area.
 pub(super) fn attempt_folder(record: &WorkflowRunRecord, name: &str) -> Option<(String, String)> {
     let (bucket, prefix) = area_of(record)?;
@@ -364,7 +429,7 @@ pub(crate) fn task_record(
     WorkflowTaskRecord {
         run_id: record.run_id,
         task_id: task_number(request),
-        task_key: task_key.to_owned(),
+        task_key: format!("{task_key}/{}", request.name),
         step: request.step_id.clone(),
         name: request.name.clone(),
         state,
@@ -465,9 +530,19 @@ fn task_image(request: &StartTask) -> Option<String> {
     })
 }
 
-/// Extracts secret-free command arguments from `spec_json`, replacing any leaked placeholders.
+const WDL_WORK: &str = "/@uwe@/";
+const WDL_HERE: &str =
+    "case $PWD in *[![:alnum:]._/+@%:=,-]*) uwe_here=;; *) uwe_here=$PWD/;; esac\n";
+const WDL_WORDS: &str =
+    "uwe_words=()\nfor uwe_word; do uwe_words+=(\"${uwe_word//\\/@uwe@\\//$uwe_here}\"); done\n";
+const WDL_EXEC: &str = "exec \"${uwe_words[@]}\"\n";
+const WDL_SET: &str = "set -- \"${uwe_words[@]}\"\n";
+const WDL_SED_END: &str = "printf '%s' \"$PWD\" > .wdl/folder\n";
+
+/// Extracts secret-free command arguments from `spec_json`, replacing placeholders and uwe's
+/// internal `/@uwe@/` work marker with the task's real work folder.
 fn task_command(request: &StartTask) -> Vec<String> {
-    (request.spec_json.get("arguments"))
+    let args = (request.spec_json.get("arguments"))
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
@@ -481,5 +556,37 @@ fn task_command(request: &StartTask) -> Vec<String> {
             }
             clean
         })
-        .collect()
+        .collect();
+    clean_command(args, &request.folders.work)
+}
+
+/// Strips uwe's WDL `/@uwe@/` rewrite wrappers and substitutes the real work folder path.
+fn clean_command(mut args: Vec<String>, work: &str) -> Vec<String> {
+    let base = work.trim_end_matches('/');
+    let prefix = match base.is_empty() {
+        true => String::new(),
+        false => format!("{base}/"),
+    };
+    let replace = |arg: String| arg.replace(WDL_WORK, &prefix);
+    if let [shell, flag, script, rest @ ..] = args.as_slice()
+        && (shell.as_str(), flag.as_str()) == ("bash", "-c")
+        && let Some(after_here) = script.strip_prefix(WDL_HERE)
+    {
+        if let Some(after_words) = after_here.strip_prefix(WDL_WORDS) {
+            if after_words == WDL_EXEC && rest.first().map(String::as_str) == Some("uwe") {
+                return rest[1..].iter().cloned().map(replace).collect();
+            }
+            if let Some(body) = after_words.strip_prefix(WDL_SET) {
+                args[2] = body.to_owned();
+                return args.into_iter().map(replace).collect();
+            }
+        }
+        if after_here.contains("sed \"s|/@uwe@/|$uwe_here|g\"")
+            && rest.first().map(String::as_str) == Some("uwe")
+            && let Some((_, runner)) = after_here.split_once(WDL_SED_END)
+        {
+            return vec!["bash".into(), "-c".into(), replace(runner.to_owned())];
+        }
+    }
+    args.into_iter().map(replace).collect()
 }

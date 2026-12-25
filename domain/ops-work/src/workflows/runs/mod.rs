@@ -30,14 +30,14 @@ mod tests;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
+use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{SourceEvent, finished_run_row, journal_entries};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::workflow::workflow_permission_path;
 use aruna_core::structs::execution::workflow_run::{
     FinishedRun, RunFile, RunOrigin, RunState, StepRecord, WorkflowRunRecord, WorkflowTaskRecord,
-    run_key, task_key,
+    run_key, side_prefix, task_key,
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::types::{Key, KeySpace, Value};
@@ -49,7 +49,7 @@ use super::{Access, CatalogError, GroupAccessOperation, Need, access_answer};
 /// Rows of one storage page of a run scan.
 const SCAN_ROWS: usize = 256;
 
-type Writes = Vec<(KeySpace, Key, Value)>;
+pub(crate) type Writes = Vec<(KeySpace, Key, Value)>;
 
 /// Reads a run and decides the caller's access through its group: a run the caller cannot read is
 /// not found, one it reads but may not change is forbidden for a write.
@@ -149,6 +149,8 @@ pub enum RunChange {
     Attempt { node_id: NodeId, claim: String },
     /// The newest attempt of one task.
     Task(Box<WorkflowTaskRecord>),
+    /// Replaces a pruned task row with a fresh attempt of the same number.
+    ReplaceTask(Box<WorkflowTaskRecord>),
     /// The job that drives the run on this node.
     Job(JobId),
     /// A file the run delivered to its output, and the origin it names when it has none yet.
@@ -171,6 +173,8 @@ pub enum RunChange {
 pub struct ChangeRunOperation {
     run_id: Ulid,
     changes: Vec<RunChange>,
+    /// The start that makes the changes; `None` when they hold in every start.
+    attempt: Option<u32>,
     now_ms: u64,
     reading: bool,
     record: Option<WorkflowRunRecord>,
@@ -181,6 +185,7 @@ impl ChangeRunOperation {
         Self {
             run_id,
             changes,
+            attempt: None,
             now_ms: 0,
             reading: true,
             record: None,
@@ -191,7 +196,7 @@ impl ChangeRunOperation {
     fn task_ids(&self) -> Vec<u64> {
         (self.changes.iter())
             .filter_map(|change| match change {
-                RunChange::Task(task) => Some(task.task_id),
+                RunChange::Task(task) | RunChange::ReplaceTask(task) => Some(task.task_id),
                 _ => None,
             })
             .collect()
@@ -204,6 +209,13 @@ impl ChangeRunOperation {
         let mut values = values.into_iter();
         let run = values.next().flatten().ok_or(CatalogError::NotFound)?;
         let mut record = WorkflowRunRecord::from_bytes(&run)?;
+        if self
+            .attempt
+            .is_some_and(|attempt| attempt < record.attempts)
+        {
+            let message = "a later start of the run began";
+            return Err(CatalogError::Conflict(message.into()));
+        }
         let mut stored = Vec::new();
         for value in values {
             stored.push(
@@ -219,6 +231,17 @@ impl ChangeRunOperation {
                 RunChange::Task(task) => {
                     let old = stored.next().flatten();
                     change_task(&mut record, old, *task, &mut writes)?;
+                }
+                RunChange::ReplaceTask(mut task) => {
+                    if let Some(old) = stored.next().flatten() {
+                        uncount_task(&mut record, &old);
+                        // The first name and place of the step stay, as in `keep_known`.
+                        if !old.step.is_empty() {
+                            task.step = old.step;
+                        }
+                        task.index = task.index.or(old.index);
+                    }
+                    change_task(&mut record, None, *task, &mut writes)?;
                 }
                 other => change_run(&mut record, other, self.now_ms, &mut writes)?,
             }
@@ -267,6 +290,14 @@ pub(crate) fn changed(result: IoResult) -> Result<WorkflowRunRecord, CatalogErro
 /// A change run as a child that reruns on a lost conflict, since tasks change runs in parallel.
 pub(crate) fn change_call(run_id: Ulid, changes: Vec<RunChange>) -> IoCall {
     IoCall::retry(ChangeRunOperation::new(run_id, changes), &run_id.to_bytes())
+}
+
+/// As [`change_call`], for what the start number `attempt` of the run reports. It is refused once
+/// a later start began.
+pub(crate) fn start_call(run_id: Ulid, attempt: Option<u32>, changes: Vec<RunChange>) -> IoCall {
+    let mut change = ChangeRunOperation::new(run_id, changes);
+    change.attempt = attempt;
+    IoCall::retry(change, &run_id.to_bytes())
 }
 
 fn change_run(
@@ -348,13 +379,13 @@ fn change_run(
             record.used_tools = tools;
             Ok(())
         }
-        RunChange::Task(_) => Ok(()),
+        RunChange::Task(_) | RunChange::ReplaceTask(_) => Ok(()),
     }
 }
 
 /// Stores the newest attempt of a task: an older attempt, or a running answer after the attempt
 /// ended, never replaces what is stored.
-fn change_task(
+pub(crate) fn change_task(
     record: &mut WorkflowRunRecord,
     old: Option<WorkflowTaskRecord>,
     mut task: WorkflowTaskRecord,
@@ -401,6 +432,14 @@ fn change_task(
     events::push(record, "step", step_payload, writes)
 }
 
+/// Takes a task whose row goes away out of the counts of its step.
+pub(crate) fn uncount_task(record: &mut WorkflowRunRecord, task: &WorkflowTaskRecord) {
+    if let Some(step) = (record.steps.iter_mut()).find(|step| step.step == task.step) {
+        step.count(Some(task.state), None);
+        step.cached = step.cached.saturating_sub(u64::from(task.cached));
+    }
+}
+
 /// Fills what a newer report of a task leaves out from what is stored: the coordinator and the
 /// child job each know only part of an attempt.
 fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
@@ -413,7 +452,6 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
     if !old.step.is_empty() {
         task.step.clone_from(&old.step);
     }
-    take(&mut task.task_key, &old.task_key);
     take(&mut task.name, &old.name);
     task.node_id = task.node_id.or(old.node_id);
     task.index = task.index.or(old.index);
@@ -424,7 +462,8 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
         task.inputs.clone_from(&old.inputs);
     }
     if task.attempt == old.attempt {
-        // A retry keeps no outcome, output, log or child of an earlier attempt.
+        // A retry keeps no job, outcome, output, log or child of an earlier attempt.
+        take(&mut task.task_key, &old.task_key);
         task.started_at_ms = task.started_at_ms.or(old.started_at_ms);
         task.finished_at_ms = task.finished_at_ms.or(old.finished_at_ms);
         task.exit_code = task.exit_code.or(old.exit_code);
@@ -467,25 +506,35 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
     }
 }
 
-/// Every task of a run, page by page, in task number order.
+/// Every task of a run, page by page, in task number order (or every side row under `side`).
 #[derive(Debug, PartialEq)]
 pub struct RunTasksOperation {
-    run_id: Ulid,
+    space: KeySpace,
+    prefix: Key,
     tasks: Vec<WorkflowTaskRecord>,
 }
 
 impl RunTasksOperation {
     pub fn new(run_id: Ulid) -> Self {
         Self {
-            run_id,
+            space: WORKFLOW_TASK_KEYSPACE,
+            prefix: run_key(run_id),
+            tasks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn side(run_id: Ulid) -> Self {
+        Self {
+            space: RUN_LOG_KEYSPACE,
+            prefix: side_prefix(run_id),
             tasks: Vec::new(),
         }
     }
 
     fn page(&self, after: Option<Key>) -> Next<Vec<WorkflowTaskRecord>> {
         Next::Call(IoCall::Page {
-            space: WORKFLOW_TASK_KEYSPACE,
-            prefix: run_key(self.run_id),
+            space: self.space,
+            prefix: self.prefix.clone(),
             after,
             limit: SCAN_ROWS,
         })

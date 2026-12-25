@@ -18,7 +18,8 @@ use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::{JobError, JobResultPayload};
 use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, ToolRecord};
 use aruna_core::structs::execution::workflow_run::{
-    RunState, WorkflowRunRecord, WorkflowRunSpec, WorkflowTaskRecord, encode_owed, run_key,
+    RunState, StepRecord, WorkflowRunRecord, WorkflowRunSpec, WorkflowTaskRecord, encode_owed,
+    run_key,
 };
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::routing::NodeRouting;
@@ -32,7 +33,7 @@ use aruna_workflow_contract::preflight::{
     ComposedLowering, RunLogEntry, RunLogPage, WorkflowLanguage, WorkflowSource,
 };
 use aruna_workflow_contract::settings::ArunaStepSettings;
-use aruna_workflow_contract::{ContractError, MAX_UPLOAD_BYTES, PreflightKind, PreflightResult};
+use aruna_workflow_contract::{ContractError, DATA_CHUNK_BYTES, PreflightKind, PreflightResult};
 use jsonptr::PointerBuf;
 use serde_json::{Map, Value};
 use tracing::warn;
@@ -45,8 +46,10 @@ use super::data::{
 use super::log::{AppendLogOperation, LineageLogOperation, LoadLogOperation, pages_answer};
 use super::provenance::WriteProvenanceOperation;
 use super::replica::{ReplicateLogOperation, SendReport};
-use super::tasks::{DirPageOperation, RunTaskOperation, StopTasksOperation};
-use super::{RunChange, change_call, changed, creator_auth};
+use super::tasks::{
+    DirPageOperation, RestoreSideOperation, RunTaskOperation, SetAsideOperation, StopTasksOperation,
+};
+use super::{RunChange, change_call, changed, creator_auth, start_call};
 use crate::jobs::fence::{FENCE_RECHECK, fence_read, fence_up};
 use crate::jobs::lifecycle::submit_external::IngressNode;
 use crate::workflows::import::{COMPOSED_ENTRY, WIR_ENTRY, catalog_tools, lowered_source};
@@ -70,9 +73,10 @@ pub fn claim_digest(claim_token: Ulid) -> String {
     format!("blake3:{}", hash.to_hex())
 }
 
-/// The session name of a run's coordinator attempt on this node.
-pub fn session_name(run_id: Ulid) -> String {
-    format!("run-{run_id}")
+/// The session name of the start of a run that `run` was read in. Every start has its own, so
+/// what a late call of an earlier start sends never reaches the coordinator of the next one.
+pub fn session_name(run: &WorkflowRunRecord) -> String {
+    format!("run-{}-{}", run.run_id, run.attempts)
 }
 
 pub(crate) fn workflow_call(effect: WorkflowEffect) -> IoCall {
@@ -199,7 +203,11 @@ impl Operation for PrepareRunOperation {
                 true => Ok(Next::Done(Prepared::Fenced)),
                 false => self.claim_attempt(),
             },
-            PrepareStep::Begin => self.read_version(result),
+            PrepareStep::Begin => self.after_claim(result),
+            PrepareStep::Aside => {
+                let record = result.child::<WorkflowRunRecord, CatalogError>()??;
+                self.read_version(record)
+            }
             PrepareStep::Version => match result.child::<VersionView, CatalogError>()? {
                 Ok(view) => self.versioned(view),
                 Err(CatalogError::NotFound | CatalogError::Forbidden) => {
@@ -316,9 +324,19 @@ impl PrepareRunOperation {
         Ok(Next::Call(change_call(self.spec.run_id, changes)))
     }
 
-    /// Reads the run's workflow version with its files, as the run's creator.
-    fn read_version(&mut self, result: IoResult) -> PrepareNext {
+    /// Sets earlier task rows aside on a further attempt, then reads the workflow version.
+    fn after_claim(&mut self, result: IoResult) -> PrepareNext {
         let record = changed(result)?;
+        if record.attempts > 1 {
+            let aside = SetAsideOperation::new(record.run_id, record.attempts);
+            self.step = PrepareStep::Aside;
+            return Ok(Next::Call(IoCall::child(aside)));
+        }
+        self.read_version(record)
+    }
+
+    /// Reads the run's workflow version with its files, as the run's creator.
+    fn read_version(&mut self, record: WorkflowRunRecord) -> PrepareNext {
         let read =
             GetVersionOperation::new(&creator_auth(&record), record.workflow_id, record.version)
                 .with_files();
@@ -438,9 +456,9 @@ impl PrepareRunOperation {
         result: IoResult,
     ) -> PrepareNext {
         let own = pages_answer(result)?;
-        let resume = self.resume_of(&pages, &own);
+        let resume = self.resume_of(&pages);
         pages.extend(own);
-        let session = session_name(self.spec.run_id);
+        let session = self.session()?;
         self.step = PrepareStep::Open {
             start,
             pages,
@@ -454,15 +472,16 @@ impl PrepareRunOperation {
         })))
     }
 
-    /// The run a coordinator resumes: this run after an earlier attempt, or else the run it
-    /// resumes; `None` without any log.
-    fn resume_of(&self, lineage: &[RunLogPage], own: &[RunLogPage]) -> Option<String> {
-        let record = self.record.as_ref()?;
-        match (own.is_empty(), record.resumes_run_id) {
-            (false, _) => Some(record.run_id.to_string()),
-            (true, Some(source)) if !lineage.is_empty() => Some(source.to_string()),
-            _ => None,
-        }
+    fn session(&self) -> Result<String, CatalogError> {
+        let record = self.record.as_ref().ok_or(IoError::Unfinished)?;
+        Ok(session_name(record))
+    }
+
+    /// The run that this one resumes, in every attempt; `None` without its log. What an earlier
+    /// attempt of this run did, the node itself answers.
+    fn resume_of(&self, lineage: &[RunLogPage]) -> Option<String> {
+        let source = self.record.as_ref()?.resumes_run_id?;
+        (!lineage.is_empty()).then(|| source.to_string())
     }
 
     /// Sends the next batch of the stored log to the coordinator, then the run's start.
@@ -472,7 +491,7 @@ impl PrepareRunOperation {
         mut queue: VecDeque<Vec<RunLogPage>>,
         resume: Option<String>,
     ) -> PrepareNext {
-        let session = session_name(self.spec.run_id);
+        let session = self.session()?;
         if let Some(pages) = queue.pop_front() {
             self.step = PrepareStep::Replay {
                 start,
@@ -567,6 +586,7 @@ enum PrepareStep {
     Run,
     Fence,
     Begin,
+    Aside,
     Version,
     Tools(Box<VersionView>),
     Lower(Box<VersionView>, WorkflowSource),
@@ -590,13 +610,13 @@ enum PrepareStep {
     Failed(String),
 }
 
-/// Restricts catalog tools to the versions resolved by the source run when resuming a composed
-/// workflow so newly imported tool versions cannot invalidate cached step digests.
+/// Restricts catalog tools to the versions that an earlier attempt of the run or the run it
+/// resumes used, so newly imported tool versions cannot invalidate cached step digests.
 pub(super) fn filter_tools(
     record: &WorkflowRunRecord,
     mut tools: Vec<ToolRecord>,
 ) -> Vec<ToolRecord> {
-    if record.resumes_run_id.is_some() && !record.used_tools.is_empty() {
+    if !record.used_tools.is_empty() {
         let pinned: std::collections::BTreeSet<&(String, String)> =
             record.used_tools.iter().collect();
         tools.retain(|tool| pinned.contains(&(tool.tool_id.clone(), tool.version.clone())));
@@ -747,6 +767,7 @@ pub enum Inbound {
     UploadStart {
         call_id: u64,
         address: String,
+        size: u64,
     },
     /// One chunk of an open upload.
     UploadChunk {
@@ -767,9 +788,11 @@ pub enum Inbound {
 pub fn inbound(frame: CoordinatorToHost) -> Inbound {
     match frame {
         CoordinatorToHost::RpcRequest { call_id, request } => match request {
-            HostRpcRequest::StorageUploadStart { address, .. } => {
-                Inbound::UploadStart { call_id, address }
-            }
+            HostRpcRequest::StorageUploadStart { address, size, .. } => Inbound::UploadStart {
+                call_id,
+                address,
+                size,
+            },
             HostRpcRequest::StorageUploadChunk {
                 upload_id,
                 seq,
@@ -805,7 +828,6 @@ pub struct CallNode {
 #[derive(Debug, PartialEq)]
 enum CallStep {
     Child,
-    Uploaded(u64),
     Logged(u64),
     Select(String),
     Pin,
@@ -820,7 +842,6 @@ pub struct AnswerCallOperation {
     node: CallNode,
     call_id: u64,
     request: Option<HostRpcRequest>,
-    upload: Option<(Target, Vec<u8>, u64)>,
     step: CallStep,
 }
 
@@ -829,16 +850,6 @@ impl Operation for AnswerCallOperation {
     type Error = CatalogError;
 
     fn first(&mut self) -> CallNext {
-        if let Some((target, bytes, seq)) = self.upload.take() {
-            let write = WriteObjectOperation::new(
-                (self.run.clone(), self.node.node_id),
-                self.node.routing.clone(),
-                target,
-                WriteBody::Bytes(bytes),
-            );
-            self.step = CallStep::Uploaded(seq);
-            return Ok(Next::Call(IoCall::child(write)));
-        }
         let request = self.request.take().ok_or(IoError::Unfinished)?;
         self.start(request)
     }
@@ -850,16 +861,6 @@ impl Operation for AnswerCallOperation {
                 self.answer(
                     answer.unwrap_or_else(|error| HostRpcResult::Failed(call_failure(error))),
                 )
-            }
-            CallStep::Uploaded(seq) => {
-                let answer = match result.child::<HostRpcResult, CatalogError>()? {
-                    Ok(HostRpcResult::UploadAck { receipt, .. }) => {
-                        HostRpcResult::UploadAck { seq, receipt }
-                    }
-                    Ok(other) => other,
-                    Err(error) => HostRpcResult::Failed(call_failure(error)),
-                };
-                self.answer(answer)
             }
             CallStep::Logged(seq) => {
                 let answer = match result.child::<(), CatalogError>()? {
@@ -914,24 +915,6 @@ impl AnswerCallOperation {
             node,
             call_id,
             request: Some(request),
-            upload: None,
-            step: CallStep::Child,
-        }
-    }
-
-    /// Stores the bytes of a finished upload and acknowledges its last chunk.
-    pub fn upload(
-        run: WorkflowRunRecord,
-        node: CallNode,
-        call_id: u64,
-        (target, bytes, seq): (Target, Vec<u8>, u64),
-    ) -> Self {
-        Self {
-            run,
-            node,
-            call_id,
-            request: None,
-            upload: Some((target, bytes, seq)),
             step: CallStep::Child,
         }
     }
@@ -952,7 +935,7 @@ impl AnswerCallOperation {
         }
         self.step = CallStep::Send(Box::new(result));
         Ok(Next::Call(workflow_call(WorkflowEffect::Send {
-            session: session_name(self.run.run_id),
+            session: session_name(&self.run),
             message,
         })))
     }
@@ -1129,7 +1112,7 @@ impl Operation for OpenUploadOperation {
             Err(error) => HostRpcResult::Failed(error),
         };
         Ok(Next::Call(workflow_call(WorkflowEffect::Send {
-            session: session_name(self.run.run_id),
+            session: session_name(&self.run),
             message: HostToCoordinator::RpcResponse {
                 call_id: self.call_id,
                 result,
@@ -1241,15 +1224,20 @@ enum FinishStep {
 #[derive(Debug, PartialEq)]
 pub struct FinishRunOperation {
     run_id: Ulid,
+    /// The start of the run that ended, and its session.
+    attempt: u32,
+    session: String,
     state: RunState,
     error: Option<String>,
     step: FinishStep,
 }
 
 impl FinishRunOperation {
-    pub fn new(run_id: Ulid, state: RunState, error: Option<String>) -> Self {
+    pub fn new(run: &WorkflowRunRecord, state: RunState, error: Option<String>) -> Self {
         Self {
-            run_id,
+            run_id: run.run_id,
+            attempt: run.attempts,
+            session: session_name(run),
             state,
             error,
             step: FinishStep::Record,
@@ -1257,18 +1245,18 @@ impl FinishRunOperation {
     }
 
     /// The end the coordinator reported.
-    pub fn reported(run_id: Ulid, finished: &RunFinishedPayload) -> Self {
+    pub fn reported(run: &WorkflowRunRecord, finished: &RunFinishedPayload) -> Self {
         let error = match finished_state(finished) {
             RunState::Succeeded => None,
             _ => finished.error.clone(),
         };
-        Self::new(run_id, finished_state(finished), error)
+        Self::new(run, finished_state(finished), error)
     }
 
     /// Ends a cancelled run whose coordinator failed to stop within [`CANCEL_GRACE`].
-    pub fn cancel_timed_out(run_id: Ulid) -> Self {
+    pub fn cancel_timed_out(run: &WorkflowRunRecord) -> Self {
         Self::new(
-            run_id,
+            run,
             RunState::Cancelled,
             Some(CANCEL_GRACE_REASON.to_owned()),
         )
@@ -1284,7 +1272,8 @@ impl Operation for FinishRunOperation {
             state: self.state,
             error: self.error.clone(),
         };
-        Ok(Next::Call(change_call(self.run_id, vec![change])))
+        let attempt = Some(self.attempt);
+        Ok(Next::Call(start_call(self.run_id, attempt, vec![change])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<WorkflowRunRecord>, CatalogError> {
@@ -1293,7 +1282,7 @@ impl Operation for FinishRunOperation {
                 let record = changed(result)?;
                 self.step = FinishStep::Close(Box::new(record));
                 Ok(Next::Call(workflow_call(WorkflowEffect::Close {
-                    session: session_name(self.run_id),
+                    session: std::mem::take(&mut self.session),
                 })))
             }
             // A session that is gone already is closed as far as this run is concerned.
@@ -1310,17 +1299,33 @@ impl Operation for FinishRunOperation {
 
 #[derive(Debug, PartialEq)]
 enum FinalizeStep {
+    Run,
+    Stop,
+    Tasks,
     Provenance,
     Replicate,
     Owe,
 }
 
-/// Writes the run's provenance crate (if terminal) and replicates its final run log to holders.
+/// The jobs that a [`FinalizeRunOperation`] stops first, as an ended run needs none of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stops {
+    /// None: all of them were stopped just before.
+    None,
+    /// Those of tasks that still run by the record: the coordinator reported the end.
+    Running,
+    /// Also those of cancelled tasks, which no coordinator stopped for sure.
+    All,
+}
+
+/// Restores the tasks that a continued run did not repeat, writes its provenance crate (if
+/// terminal) and replicates its final run log to holders.
 /// The holders that missed it go into the run's delivery row, which the prune pass works off.
 #[derive(Debug, PartialEq)]
 pub struct FinalizeRunOperation {
     run_id: Ulid,
     local: (NodeId, RealmId),
+    stops: Stops,
     step: FinalizeStep,
 }
 
@@ -1329,8 +1334,21 @@ impl FinalizeRunOperation {
         Self {
             run_id,
             local,
-            step: FinalizeStep::Provenance,
+            stops: Stops::Running,
+            step: FinalizeStep::Run,
         }
+    }
+
+    /// Which jobs are stopped first, here other than those that still run.
+    pub fn stops(mut self, stops: Stops) -> Self {
+        self.stops = stops;
+        self
+    }
+
+    fn restore(&mut self) -> Result<Next<()>, CatalogError> {
+        self.step = FinalizeStep::Tasks;
+        let restore = RestoreSideOperation::new(self.run_id);
+        Ok(Next::Call(IoCall::child(restore)))
     }
 }
 
@@ -1339,13 +1357,55 @@ impl Operation for FinalizeRunOperation {
     type Error = CatalogError;
 
     fn first(&mut self) -> Result<Next<()>, CatalogError> {
-        self.step = FinalizeStep::Provenance;
-        let write = WriteProvenanceOperation::new(self.run_id, self.local);
-        Ok(Next::Call(IoCall::child(write)))
+        if self.stops == Stops::None {
+            return self.restore();
+        }
+        self.step = FinalizeStep::Run;
+        Ok(Next::Call(super::read_run(self.run_id)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, CatalogError> {
         match std::mem::replace(&mut self.step, FinalizeStep::Replicate) {
+            FinalizeStep::Run => {
+                let left = |run: &WorkflowRunRecord| {
+                    let all = self.stops == Stops::All;
+                    // The counts tell it without a read of every task; side rows are not in them.
+                    let open = |step: &StepRecord| {
+                        step.queued + step.running > 0 || (all && step.cancelled > 0)
+                    };
+                    run.state.is_terminal() && (run.attempts > 1 || run.steps.iter().any(open))
+                };
+                let Some(run) = super::run_answer(result)?.filter(left) else {
+                    return self.restore();
+                };
+                self.step = FinalizeStep::Stop;
+                let stop = StopTasksOperation::new(run, self.local, None);
+                let stop = match self.stops {
+                    Stops::Running => stop.only_running(),
+                    Stops::None | Stops::All => stop,
+                };
+                Ok(Next::Call(IoCall::child(stop)))
+            }
+            FinalizeStep::Stop => {
+                match result.child::<HostRpcResult, CatalogError>()? {
+                    Ok(HostRpcResult::Failed(error)) => {
+                        warn!(%error, run = %self.run_id, "jobs of an ended run were not stopped");
+                    }
+                    Err(error) => {
+                        warn!(%error, run = %self.run_id, "jobs of an ended run were not stopped");
+                    }
+                    Ok(_) => {}
+                }
+                self.restore()
+            }
+            FinalizeStep::Tasks => {
+                if let Err(error) = result.child::<(), CatalogError>()? {
+                    warn!(%error, run = %self.run_id, "tasks of earlier starts were not restored");
+                }
+                self.step = FinalizeStep::Provenance;
+                let write = WriteProvenanceOperation::new(self.run_id, self.local);
+                Ok(Next::Call(IoCall::child(write)))
+            }
             FinalizeStep::Provenance => {
                 if let Err(error) = result.child::<WorkflowRunRecord, CatalogError>()? {
                     warn!(%error, run = %self.run_id, "the run crate was not written");
@@ -1381,6 +1441,8 @@ impl Operation for FinalizeRunOperation {
 #[derive(Debug, PartialEq)]
 pub struct ApplyEventOperation {
     run_id: Ulid,
+    /// The start of the run that the event came from.
+    attempt: Option<u32>,
     changes: Vec<RunChange>,
 }
 
@@ -1388,8 +1450,15 @@ impl ApplyEventOperation {
     pub fn new(run_id: Ulid, event: &LiveWorkflowEvent) -> Self {
         Self {
             run_id,
+            attempt: None,
             changes: event_changes(run_id, event),
         }
+    }
+
+    /// Refuses the event once a later start than `attempt` began.
+    pub fn of_start(mut self, attempt: u32) -> Self {
+        self.attempt = Some(attempt);
+        self
     }
 }
 
@@ -1403,7 +1472,7 @@ impl Operation for ApplyEventOperation {
             return Ok(Next::Done(None));
         }
         let changes = std::mem::take(&mut self.changes);
-        Ok(Next::Call(change_call(self.run_id, changes)))
+        Ok(Next::Call(start_call(self.run_id, self.attempt, changes)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CatalogError> {
@@ -1441,30 +1510,25 @@ impl SessionStep {
 
 impl SessionOperation {
     /// Waits for the next frame of the run's session.
-    pub fn receive(run_id: Ulid) -> Self {
+    pub fn receive(session: String) -> Self {
         Self {
-            effect: Some(WorkflowEffect::Receive {
-                session: session_name(run_id),
-            }),
+            effect: Some(WorkflowEffect::Receive { session }),
             step: SessionStep::Receive,
         }
     }
 
     /// Sends one message to the run's session.
-    pub fn send(run_id: Ulid, message: HostToCoordinator) -> Self {
+    pub fn send(session: String, message: HostToCoordinator) -> Self {
         Self {
-            effect: Some(WorkflowEffect::Send {
-                session: session_name(run_id),
-                message,
-            }),
+            effect: Some(WorkflowEffect::Send { session, message }),
             step: SessionStep::Send,
         }
     }
 
     /// Asks the coordinator to stop the run's tasks and end it as stopped.
-    pub fn cancel(run_id: Ulid, reason: impl Into<String>) -> Self {
+    pub fn cancel(session: String, reason: impl Into<String>) -> Self {
         Self::send(
-            run_id,
+            session,
             HostToCoordinator::Cancel {
                 reason: reason.into(),
             },
@@ -1472,11 +1536,9 @@ impl SessionOperation {
     }
 
     /// Ends the session and its coordinator attempt.
-    pub fn close(run_id: Ulid) -> Self {
+    pub fn close(session: String) -> Self {
         Self {
-            effect: Some(WorkflowEffect::Close {
-                session: session_name(run_id),
-            }),
+            effect: Some(WorkflowEffect::Close { session }),
             step: SessionStep::Close,
         }
     }
@@ -1503,52 +1565,88 @@ impl Operation for SessionOperation {
     }
 }
 
+#[derive(Debug)]
+struct OpenUpload {
+    next_seq: u64,
+    received: u64,
+    declared: u64,
+}
+
 /// The uploads of one session whose chunks are still arriving.
 #[derive(Debug, Default)]
 pub struct Uploads {
-    open: BTreeMap<String, (Target, Vec<u8>)>,
+    open: BTreeMap<String, OpenUpload>,
 }
 
 /// What the host does with one upload chunk.
 #[derive(Debug, PartialEq)]
 pub enum Chunk {
-    /// Send this answer now.
+    /// Send this answer now without touching any stream.
     Answer(HostRpcResult),
-    /// The upload is complete: store its bytes, then acknowledge chunk `seq`.
-    Store {
-        target: Target,
-        bytes: Vec<u8>,
-        seq: u64,
-    },
+    /// Drop and abort the open upload stream, then send this refusal.
+    Abort(ContractError),
+    /// Forward `bytes` into the open upload stream and acknowledge `seq`.
+    Forward { seq: u64, bytes: Vec<u8> },
+    /// Forward the final `bytes`, close the stream cleanly and reply once stored.
+    Finish { seq: u64, bytes: Vec<u8> },
 }
 
 impl Uploads {
-    /// Starts collecting the chunks of the upload opened by call `call_id`.
-    pub fn open(&mut self, call_id: u64, target: Target) {
-        self.open.insert(upload_id(call_id), (target, Vec::new()));
+    /// Starts tracking the chunks of the upload opened by call `call_id`.
+    pub fn open(&mut self, call_id: u64, declared: u64) {
+        self.open.insert(
+            upload_id(call_id),
+            OpenUpload {
+                next_seq: 0,
+                received: 0,
+                declared,
+            },
+        );
+    }
+
+    /// Drops tracking for an upload whose backing write failed early.
+    pub fn abort(&mut self, upload_id: &str) {
+        self.open.remove(upload_id);
     }
 
     pub fn chunk(&mut self, upload_id: &str, seq: u64, bytes: Vec<u8>, eof: bool) -> Chunk {
-        let Some((_, buffer)) = self.open.get_mut(upload_id) else {
+        let Some(state) = self.open.get_mut(upload_id) else {
             let refused = ContractError::invalid(format!("no open upload {upload_id}"));
             return Chunk::Answer(HostRpcResult::Failed(refused));
         };
-        if buffer.len() + bytes.len() > MAX_UPLOAD_BYTES {
+        if seq != state.next_seq {
+            let expected = state.next_seq;
             self.open.remove(upload_id);
-            let refused = ContractError::unsupported(format!(
-                "an upload may hold at most {MAX_UPLOAD_BYTES} bytes"
+            let refused = ContractError::invalid(format!(
+                "expected chunk {expected} of {upload_id}, got {seq}"
             ));
-            return Chunk::Answer(HostRpcResult::Failed(refused));
+            return Chunk::Abort(refused);
         }
-        buffer.extend_from_slice(&bytes);
+        if bytes.len() > DATA_CHUNK_BYTES || (bytes.is_empty() && !eof) {
+            self.open.remove(upload_id);
+            let refused =
+                ContractError::invalid(format!("chunk {seq} of {upload_id} is out of bounds"));
+            return Chunk::Abort(refused);
+        }
+        let Some(total) = state.received.checked_add(bytes.len() as u64) else {
+            self.open.remove(upload_id);
+            let refused = ContractError::invalid(format!("upload {upload_id} size overflows"));
+            return Chunk::Abort(refused);
+        };
+        let declared = state.declared;
+        if total > declared || (eof && total != declared) {
+            self.open.remove(upload_id);
+            let refused = ContractError::invalid(format!(
+                "upload {upload_id} size does not match declared length {declared}"
+            ));
+            return Chunk::Abort(refused);
+        }
+        state.next_seq += 1;
+        state.received = total;
         if !eof {
-            return Chunk::Answer(HostRpcResult::UploadAck { seq, receipt: None });
+            return Chunk::Forward { seq, bytes };
         }
-        match self.open.remove(upload_id) {
-            Some((target, bytes)) => Chunk::Store { target, bytes, seq },
-            None => Chunk::Answer(HostRpcResult::Failed(ContractError::internal(
-                "lost upload",
-            ))),
-        }
+        self.open.remove(upload_id);
+        Chunk::Finish { seq, bytes }
     }
 }

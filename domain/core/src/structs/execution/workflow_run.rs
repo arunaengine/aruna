@@ -516,7 +516,8 @@ impl From<&WorkflowRunRecord> for FinishedRun {
 pub struct WorkflowTaskRecord {
     pub run_id: Ulid,
     pub task_id: u64,
-    /// The key of uwe's canonical task specification; another key means another task.
+    /// The key of uwe's canonical task specification and the name of the job, `<key>/<job>`; empty
+    /// until the node was asked for the task. Rows of earlier versions have the key only.
     pub task_key: String,
     pub step: String,
     /// The unique name of the newest attempt, like `<run>-<task>-<attempt>`.
@@ -701,6 +702,44 @@ pub fn dir_page_key(run_id: Ulid, task_id: u64, attempt: u32, output_index: u32,
     Key::from(key)
 }
 
+/// Prefix of every task row set aside for a continued run under `RUN_LOG_KEYSPACE`.
+pub fn side_prefix(run_id: Ulid) -> Key {
+    let mut key = Vec::with_capacity(17);
+    key.extend_from_slice(&run_id.to_bytes());
+    key.push(b't');
+    Key::from(key)
+}
+
+/// Prefix of the side task rows of `run_id` that share one canonical `task_key`.
+pub fn side_task_prefix(run_id: Ulid, task_key: &str) -> Key {
+    let mut key = Vec::with_capacity(18 + task_key.len());
+    key.extend_from_slice(&run_id.to_bytes());
+    key.push(b't');
+    key.extend_from_slice(task_key.as_bytes());
+    key.push(0);
+    Key::from(key)
+}
+
+/// One side task row under `RUN_LOG_KEYSPACE`: run id, `b't'`, task key, NUL, round and task id.
+pub fn side_task_key(run_id: Ulid, task_key: &str, round: u32, task_id: u64) -> Key {
+    let mut key = Vec::with_capacity(30 + task_key.len());
+    key.extend_from_slice(&run_id.to_bytes());
+    key.push(b't');
+    key.extend_from_slice(task_key.as_bytes());
+    key.push(0);
+    key.extend_from_slice(&round.to_be_bytes());
+    key.extend_from_slice(&task_id.to_be_bytes());
+    Key::from(key)
+}
+
+/// How many finished tasks of earlier starts the current start of a run took over.
+pub fn work_key(run_id: Ulid) -> Key {
+    let mut key = Vec::with_capacity(17);
+    key.extend_from_slice(&run_id.to_bytes());
+    key.push(b'w');
+    Key::from(key)
+}
+
 /// The row of an idempotency key: the group, the caller, then the key with its length first.
 pub fn run_key_row(group_id: GroupId, created_by: UserId, key: &str) -> Key {
     let mut row = group_id.to_bytes().to_vec();
@@ -775,6 +814,15 @@ mod tests {
         assert_eq!(named_task("x"), named_task("x"));
         assert_ne!(cache_row("group:a", "bc"), cache_row("group:ab", "c"));
         assert_eq!(cache_row("realm", "k"), cache_row("realm", "k"));
+        let run = Ulid::from_bytes([4; 16]);
+        let one = side_task_key(run, "k", 2, 1);
+        assert!(one.starts_with(run_prefix(run)));
+        assert!(one.starts_with(side_prefix(run)));
+        assert!(one.starts_with(side_task_prefix(run, "k")));
+        assert!(!side_task_key(run, "k1", 2, 1).starts_with(side_task_prefix(run, "k")));
+        assert!(!side_task_key(run, "", 2, 1).starts_with(side_task_prefix(run, "k")));
+        assert!(work_key(run).starts_with(run_prefix(run)));
+        assert!(!work_key(run).starts_with(side_prefix(run)));
     }
 
     #[test]

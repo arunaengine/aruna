@@ -526,6 +526,10 @@ pub async fn upload_file(
     let mut seq = 0u64;
     let mut sent = 0u64;
     loop {
+        if rpc.cancel_token().is_cancelled() {
+            let reason = "the run was cancelled during an upload".into();
+            return Err(ContractError::Cancelled { reason });
+        }
         let read = read_full(&mut file, &mut buffer)?;
         sent += read as u64;
         let eof = read < buffer.len() || sent == size;
