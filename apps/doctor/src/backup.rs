@@ -132,14 +132,16 @@ pub(crate) fn publish_file(
     let bytes = partial.as_file().metadata()?.len();
     let mut reader = BackupReader::new(BufReader::new(File::open(partial.path())?))?;
     let (mut in_state, mut checkpoints) = (false, 0_u64);
-    let state = format!("{MAIN_PREFIX}{NFS_STATE_KEYSPACE}");
     // Only pending SMB close values are read whole, as only they need decoding.
     while let Some(record) = reader.next_with(|key| {
         let decoded = in_state && key.first() == Some(&CLOSE_TAG);
         Ok((!decoded).then(std::io::sink))
     })? {
         match record {
-            BackupRecord::Keyspace(name) => in_state = name == state,
+            // A raw snapshot of the database names its keyspaces without the prefix.
+            BackupRecord::Keyspace(name) => {
+                in_state = name.strip_prefix(MAIN_PREFIX).unwrap_or(&name) == NFS_STATE_KEYSPACE;
+            }
             BackupRecord::Entry { key, value } if in_state => {
                 checkpoints += u64::from(holds_checkpoint(&key, &value));
             }

@@ -161,12 +161,13 @@ mod tests {
         CheckLayoutOperation, DatabaseKind, DriverContext, FjallStorage, IdentityStore,
         LAYOUT_NUMBER, drive, import_new_database, load, snapshot_database,
     };
+    use crate::bundle::tests::insert;
     use crate::error::CliError;
     use crate::tests::fixtures::{
         built_kinds, env_lock, node_env, open_database, seed_node, start_node,
     };
     use aruna_core::keyspaces::{
-        API_STATE_KEYSPACE, AUTH_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
+        API_STATE_KEYSPACE, AUTH_KEYSPACE, GROUP_KEYSPACE, NFS_STATE_KEYSPACE, NODE_STATE_KEYSPACE,
         REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE, USER_ACCESS_KEYSPACE,
     };
     use aruna_core::testing::EnvGuard;
@@ -192,6 +193,28 @@ mod tests {
         }
         let staged = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(staged, 1, "only the snapshot file is left");
+    }
+
+    // A snapshot of the bare database does not hold the files of open saves either.
+    #[test]
+    fn refuses_open_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (database, target) = (
+            dir.path().join("database"),
+            dir.path().join("node.snapshot"),
+        );
+        let stage = [aruna_core::structs::storage::vfs::STAGE_TAG];
+        insert(
+            &open_database(&database),
+            NFS_STATE_KEYSPACE,
+            &stage,
+            b"stage",
+        );
+        let refused = snapshot_database(&database, &target)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("(count 1)"), "{refused}");
+        assert!(!target.exists());
     }
 
     // The snapshot holds the private node key, so no other user of the host may read the file.
