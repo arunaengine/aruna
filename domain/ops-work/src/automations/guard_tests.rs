@@ -95,7 +95,7 @@ fn run_spec(wf_id: Ulid) -> Spec {
     spec
 }
 
-fn manual_firing(
+pub(super) fn manual_firing(
     id: Ulid,
     auto: &aruna_core::automation::record::Automation,
     spec: &Spec,
