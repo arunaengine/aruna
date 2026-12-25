@@ -49,7 +49,7 @@ pub enum FetchError {
 }
 
 /// Fetches every planned remote version and writes it under its guard. Answers how many
-/// entries reached the disk.
+/// uploads its conflicted copies queued.
 #[derive(Debug, PartialEq)]
 pub struct ApplyDownloadsOperation {
     realm_id: RealmId,
@@ -57,7 +57,7 @@ pub struct ApplyDownloadsOperation {
     downloads: VecDeque<Download>,
     current: Option<Download>,
     step: DownloadStep,
-    applied: usize,
+    uploads: usize,
 }
 
 /// What the pending call of applying the downloads answers.
@@ -105,13 +105,13 @@ impl ApplyDownloadsOperation {
             downloads: downloads.into(),
             current: None,
             step: DownloadStep::Fetch,
-            applied: 0,
+            uploads: 0,
         }
     }
 
     fn next_download(&mut self) -> DownloadTurn {
         let Some(download) = self.downloads.pop_front() else {
-            return Ok(Next::Done(self.applied));
+            return Ok(Next::Done(self.uploads));
         };
         let fetch = FetchRemoteOperation::new(
             self.realm_id,
@@ -125,7 +125,7 @@ impl ApplyDownloadsOperation {
     }
 
     fn write(&mut self, blob: Blob) -> DownloadTurn {
-        let download = self.current.take().ok_or(IoError::Unfinished)?;
+        let download = self.current.clone().ok_or(IoError::Unfinished)?;
         let write = MaterializeEntryOperation::new(MaterializeInput {
             folder: self.folder.clone(),
             relative: download.relative.clone(),
@@ -137,6 +137,7 @@ impl ApplyDownloadsOperation {
             remote: None,
             synced: download.synced,
             audit: None,
+            upload: download.upload,
             blob,
         });
         self.step = DownloadStep::Write;
@@ -154,8 +155,10 @@ impl ApplyDownloadsOperation {
 
     fn written(&mut self, outcome: Result<MaterializeOutcome, MaterializeError>) {
         match outcome {
-            Ok(MaterializeOutcome::Written | MaterializeOutcome::Copied { .. }) => {
-                self.applied += 1;
+            Ok(MaterializeOutcome::Written) => {}
+            Ok(MaterializeOutcome::Copied { .. }) => {
+                let upload = (self.current.take()).and_then(|download| download.upload);
+                self.uploads += usize::from(upload.is_some());
             }
             Ok(MaterializeOutcome::Refused { reason }) => {
                 debug!(?reason, "Kept the local file");

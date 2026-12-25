@@ -676,6 +676,8 @@ pub enum StagingSourceEvent {
     /// the empty directory below its mount point.
     RootId {
         file_id: u64,
+        /// The paths below the directory that a drive is mounted at, known on Linux only.
+        mounts: std::collections::BTreeSet<String>,
     },
     Error {
         error: StagingSourceError,

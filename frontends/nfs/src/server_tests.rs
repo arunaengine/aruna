@@ -382,6 +382,30 @@ async fn oversized_record_closes() {
     assert!(!matches!(read, Ok(Some(_))));
 }
 
+// A client that vanishes sends no end of stream, so the kernel probes each quiet connection.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn quiet_peer_probed() {
+    let running = start(false).await;
+    let tcp = probe(running.address).await;
+    let client = tcp.local_addr().expect("address").port();
+    let ports = [running.address.port(), client].map(|port| format!(":{port:04X}"));
+    let timer = loop {
+        let table = std::fs::read_to_string("/proc/net/tcp").expect("socket table");
+        let timer = table.lines().find_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let found = fields[1].ends_with(&ports[0]) && fields[2].ends_with(&ports[1]);
+            found.then(|| fields[5].to_owned())
+        });
+        // Kind 1 is an answer the client has not acknowledged yet.
+        if let Some(timer) = timer.filter(|timer| !timer.starts_with("01:")) {
+            break timer;
+        }
+        std::thread::yield_now();
+    };
+    assert!(timer.starts_with("02:"), "no keepalive timer runs: {timer}");
+}
+
 #[tokio::test]
 async fn abort_releases_connections() {
     let mut running = start(false).await;

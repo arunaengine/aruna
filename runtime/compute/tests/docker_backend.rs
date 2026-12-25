@@ -334,6 +334,35 @@ async fn file_transfer() {
 
 #[tokio::test]
 #[ignore = "requires a running Docker daemon"]
+async fn replaces_folder_inputs() {
+    // A WDL task rewrites its script, which lies in a folder below the output folder.
+    let backend = daemon().await;
+    let cancel = CancellationToken::new();
+    let mut spec = sh(
+        &unique("replace"),
+        "cd /work/.wdl && sed s/old/new/ command.sh > command.sh.new \
+         && mv -f command.sh.new command.sh && cp command.sh /work/result.txt",
+    );
+    spec.inputs.push(TaskInput::from_bytes(
+        "/work/.wdl/command.sh",
+        b"old\n".to_vec(),
+    ));
+    spec.output_paths.push("/work/result.txt".to_string());
+    let attempt = spec.attempt.clone();
+
+    backend.submit(&spec, &cancel).await.unwrap();
+    let status = backend.wait(&attempt, &cancel).await.unwrap();
+    assert_eq!(status.phase, AttemptPhase::Exited { code: 0 });
+    assert_eq!(
+        read_output(&backend, &attempt, "/work/result.txt").await,
+        b"new\n"
+    );
+
+    let _ = backend.cleanup(&attempt).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Docker daemon"]
 async fn wildcard_outputs() {
     // A pattern selects the matching files of the terminal container only.
     let backend = daemon().await;

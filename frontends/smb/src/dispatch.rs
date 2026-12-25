@@ -6,12 +6,13 @@
 use std::sync::Arc;
 
 use aruna_admission::SlotPermit;
+use aruna_runner::driver::run_owned;
 use bytes::Bytes;
 
 use crate::access::{self, INFO_FILE, INFO_FILESYSTEM, INFO_SECURITY, Rights};
 use crate::backend::{
-    BasicChange, Credential, Disposition, FileInfo, InfoChange, LockRange, ObjectKind, OpenRequest,
-    Scope, ShareTarget, SmbBackend, TreeGrant, WriteRequest,
+    BackendError, BasicChange, Credential, Disposition, FileInfo, InfoChange, LockRange,
+    ObjectKind, OpenRequest, Scope, ShareTarget, SmbBackend, TreeGrant, WriteRequest,
 };
 use crate::info::{self, VolumeFacts, class};
 use crate::messages::{
@@ -194,7 +195,7 @@ impl<B: SmbBackend> Connection<B> {
     }
 
     /// Resolves the session credential, takes a per-principal work permit and runs live
-    /// admission; a failed admission expires the session.
+    /// admission. A lost right expires the session; any other error refuses this request only.
     async fn authorize(self: &Arc<Self>, session_id: u64) -> Result<(Credential, Authorized), u32> {
         let credential = self.state.lock().credential(session_id)?;
         let permit = self
@@ -204,9 +205,11 @@ impl<B: SmbBackend> Connection<B> {
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
         if let Err(error) = self.backend.admit(&credential).await {
             tracing::debug!(%error, "SMB session admission failed");
-            let closing = self.state.lock().expire_session(session_id);
-            self.close_all(closing).await;
-            return Err(status::NETWORK_SESSION_EXPIRED);
+            if error == BackendError::Revoked {
+                let closing = self.state.lock().expire_session(session_id);
+                self.close_all(closing).await;
+            }
+            return Err(error.status());
         }
         Ok((credential, Authorized { _permit: permit }))
     }
@@ -234,9 +237,16 @@ impl<B: SmbBackend> Connection<B> {
         Ok((view, authorized))
     }
 
-    /// Closes opens that `take_opens` removed. Each keeps its place under OPEN_LIMIT until the
-    /// backend closed it or took it into its orphan queue.
-    pub(crate) async fn close_all(&self, opens: Vec<(Scope, u64)>) {
+    /// Closes opens that `take_opens` removed on a task of their own, which ends each of them
+    /// also when the server stops meanwhile.
+    pub(crate) async fn close_all(self: &Arc<Self>, opens: Vec<(Scope, u64)>) {
+        let connection = Arc::clone(self);
+        run_owned(async move { connection.close_each(opens).await }).await
+    }
+
+    /// Each open keeps its place under OPEN_LIMIT until the backend closed it or took it into
+    /// its orphan queue.
+    async fn close_each(&self, opens: Vec<(Scope, u64)>) {
         let places: Vec<_> = opens
             .into_iter()
             .map(|open| (open, OpenReservation::new(&self.state)))
@@ -255,6 +265,13 @@ impl<B: SmbBackend> Connection<B> {
                 }
             }
         }
+    }
+
+    /// Closes `handle` on a task of its own, so a connection that ends meanwhile still leaves a
+    /// refused close to its retry.
+    async fn close_handle(&self, scope: &Scope, handle: u64) -> Result<FileInfo, BackendError> {
+        let (backend, scope) = (self.backend.clone(), scope.clone());
+        run_owned(async move { backend.close(&scope, handle).await }).await
     }
 
     async fn tree_connect(self: &Arc<Self>, element: &Element, context: Context) -> Outcome {
@@ -553,14 +570,14 @@ impl<B: SmbBackend> Connection<B> {
             open_entry.handle,
             open_entry.read_only,
         );
-        let admitted = self.authorize(context.session_id).await;
-        let closed = self.backend.close(&scope, handle).await;
+        // The close runs whatever the admission answers, so nothing waits before it.
+        let closed = self.close_handle(&scope, handle).await;
         if closed.is_err() && self.backend.holds_handle(&scope, handle) {
             place.fill(&mut self.state.lock(), file_id.volatile, open_entry);
         } else {
             drop(place);
         }
-        admitted?;
+        self.authorize(context.session_id).await?;
         let info = closed.map_err(backend_status)?;
         let times = file_times(&info, info::attributes(&info, read_only));
         let body = if request.flags & messages::CLOSE_POSTQUERY != 0 {

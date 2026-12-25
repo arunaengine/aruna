@@ -859,6 +859,126 @@ async fn tunnel_read_only() {
     handle.wait_until_released().await;
 }
 
+// A client that lost its network logs in on a new connection and names its old session. That
+// session ends with its locks before the login is answered; another user's login ends nothing.
+#[tokio::test]
+async fn previous_session_ends() {
+    let backend = MockBackend::new();
+    backend.put("a.txt", ObjectKind::File, b"x");
+    let other = (principal(2), SECRET.to_owned());
+    let known = "AKIA-other".to_owned();
+    backend.state.lock().credentials.insert(known, other);
+    let server =
+        SmbServer::new(backend.clone(), test_limits(), SmbConfig::default()).expect("server");
+    let (tunnel, _handle) = server.into_tunnel(CancellationToken::new());
+    let connect = || {
+        let (client, server_side) = tokio::io::duplex(1 << 20);
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let task = tunnel.try_serve(server_side, peer, false).expect("admit");
+        (TestClient::new(client), task)
+    };
+    let range = [(0, 8, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)];
+    let (mut lost, ended) = connect();
+    lost.login().await;
+    let held = lost.create("a.txt", FILE_WRITE_DATA, OPEN, 0).await;
+    let body = lock_body(held.file_id(), &range);
+    let taken = lost.call(Command::Lock, &body).await;
+    assert_eq!(taken.status(), status::SUCCESS);
+
+    let (mut stranger, _task) = connect();
+    stranger.previous_session = lost.session_id;
+    stranger.negotiate().await;
+    let login = stranger.setup("AKIA-other", SECRET, Wrapping::Spnego).await;
+    assert_eq!(login.status(), status::SUCCESS);
+    assert_eq!(backend.state.lock().handles.len(), 1, "the open stays");
+
+    let (mut back, _task) = connect();
+    back.previous_session = lost.session_id;
+    back.login().await;
+    let open = back.create("a.txt", FILE_WRITE_DATA, OPEN, 0).await;
+    let body = lock_body(open.file_id(), &range);
+    let taken = back.call(Command::Lock, &body).await;
+    assert_eq!(taken.status(), status::SUCCESS, "the old lock is gone");
+    ended.await.expect("the old connection ends");
+}
+
+// A lock the old session still waits for ends with it, also when another session holds the range
+// on the same connection. Else the closed file would take the range later.
+#[tokio::test(start_paused = true)]
+async fn previous_lock_ends() {
+    let backend = MockBackend::new();
+    backend.put("a.txt", ObjectKind::File, b"x");
+    let server =
+        SmbServer::new(backend.clone(), test_limits(), SmbConfig::default()).expect("server");
+    let (tunnel, _handle) = server.into_tunnel(CancellationToken::new());
+    let connect = || {
+        let (client, server_side) = tokio::io::duplex(1 << 20);
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let task = tunnel.try_serve(server_side, peer, false).expect("admit");
+        (TestClient::new(client), task)
+    };
+    let (mut lost, _task) = connect();
+    lost.login().await;
+    let held = lost.create("a.txt", FILE_WRITE_DATA, OPEN, 0).await;
+    let body = lock_body(held.file_id(), &[(0, 8, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)]);
+    let taken = lost.call(Command::Lock, &body).await;
+    assert_eq!(taken.status(), status::SUCCESS);
+
+    lost.session_id = 0;
+    let login = lost.setup(ACCESS_KEY, SECRET, Wrapping::Spnego).await;
+    assert_eq!(login.status(), status::SUCCESS);
+    lost.tree_id = lost.connect(BUCKET).await.header.tree_id;
+    let open = lost.create("a.txt", FILE_WRITE_DATA, OPEN, 0).await;
+    let body = lock_body(open.file_id(), &[(0, 8, LOCK_EXCLUSIVE)]);
+    let interim = lost.call(Command::Lock, &body).await;
+    assert_eq!(interim.status(), status::PENDING);
+
+    let (mut back, _task) = connect();
+    back.previous_session = lost.session_id;
+    back.login().await;
+    let answer = tokio::time::timeout(Duration::from_secs(60), lost.receive()).await;
+    let answer = answer.expect("the waiting LOCK ends").expect("answer");
+    assert_eq!(answer.status(), status::CANCELLED);
+}
+
+/// The kernel timer on the server's socket to `client`: its kind, 0 for none and 2 for the
+/// keepalive, and the hundredths of a second left.
+#[cfg(target_os = "linux")]
+fn socket_timer(server: SocketAddr, client: SocketAddr) -> (u8, u64) {
+    let (local, remote) = (server.port(), client.port());
+    let (local, remote) = (format!(":{local:04X}"), format!(":{remote:04X}"));
+    loop {
+        let table = std::fs::read_to_string("/proc/net/tcp").expect("socket table");
+        let timer = table.lines().find_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let found = fields[1].ends_with(&local) && fields[2].ends_with(&remote);
+            found.then(|| fields[5].split_once(':'))?
+        });
+        // Kind 1 is an answer the client has not acknowledged yet.
+        if let Some((kind, left)) = timer.filter(|(kind, _)| *kind != "01") {
+            let kind = kind.parse().expect("timer kind");
+            return (kind, u64::from_str_radix(left, 16).expect("timer"));
+        }
+        std::thread::yield_now();
+    }
+}
+
+// A client that vanishes sends no end of stream, so the kernel probes each quiet connection.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn quiet_peer_probed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let server =
+        SmbServer::new(MockBackend::new(), test_limits(), SmbConfig::default()).expect("server");
+    let (address, _handle) = server
+        .run_with_listener(listener, CancellationToken::new())
+        .expect("run");
+    let stream = tcp_negotiate(address).await;
+    let (kind, left) = socket_timer(address, stream.local_addr().expect("address"));
+    assert_eq!(kind, 2, "the keepalive timer runs");
+    assert!(left <= 6_000, "the first probe comes within a minute");
+}
+
 // A session still in its handshake names no usable session: CREATE on it is refused before
 // dispatch, where the handler would answer ACCESS_DENIED for an unfinished session.
 #[tokio::test]

@@ -6,11 +6,15 @@
 use std::sync::Arc;
 
 use aruna_admission::RateLimits;
+use aruna_nfs::types::share;
+use aruna_nfs::{AttributeChange, CreateMode, IoState, NfsBackend, NfsStat4, ObjectRef};
+use aruna_nfs::{OwnerKey, ShareRequest, StableHow};
+use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
 use super::nfs_client::{self, CREATOR, NfsClient, UNSTABLE};
-use super::{HostKey, Mounts, loopback_tls, server_tls, start_nfs};
-use crate::shared::TestResult;
+use super::{HostKey, Mounts, drop_publishing, loopback_tls, server_tls, start_nfs};
+use crate::shared::{TestResult, WAIT_CAP, wait_until};
 
 #[tokio::test]
 async fn nfs_loopback_lifecycle() -> TestResult<()> {
@@ -76,6 +80,72 @@ async fn lifecycle_steps(mounts: &Mounts) -> TestResult<()> {
         mounts.missing("dest/hello.txt").await,
         "REMOVE deleted the object"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nfs_dropped_close() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = dropped_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// A CLOSE whose connection ends while it publishes still ends its publication, so the next
+/// open and save of the file never wait for it without end.
+async fn dropped_steps(mounts: &Mounts) -> TestResult<()> {
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let context = mounts.seed.context.clone();
+    let (backend, caller) = mounts.nfs_caller(context.clone(), &mount).await?;
+    let root = ObjectRef {
+        mount_id: caller.export.mount_id,
+        object_id: caller.export.root,
+    };
+    let owner = OwnerKey {
+        client_id: 1,
+        owner: Bytes::from_static(b"writer"),
+    };
+    let request = ShareRequest {
+        owner: owner.clone(),
+        access: share::BOTH,
+        deny: 0,
+    };
+    let state = IoState::Open {
+        owner: owner.clone(),
+        lock_owner: None,
+    };
+    let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
+    let change = AttributeChange::default();
+    let created = backend
+        .create_file(
+            &caller,
+            root,
+            "saved.txt",
+            CreateMode::Guarded,
+            &request,
+            &change,
+        )
+        .await;
+    let file = created.map_err(failed)?.object;
+    for (index, data) in [&b"first"[..], b"later"].into_iter().enumerate() {
+        let open = backend.open(&caller, file, &request);
+        let opened = tokio::time::timeout(WAIT_CAP, open).await?;
+        opened.map_err(failed)?;
+        let data = Bytes::from_static(data);
+        let write = backend.write(&caller, file, &state, 0, data.clone(), StableHow::Unstable);
+        write.await.map_err(failed)?;
+        let close = backend.close(&caller, file, &owner);
+        if index == 0 {
+            drop_publishing(&context, close).await?;
+            // The engine asks for the release of the open again until it has ended.
+            let release = || async { backend.release_open(&caller, file, &owner).await.is_ok() };
+            wait_until("the dropped close ends", WAIT_CAP, release).await?;
+        } else {
+            let closed = tokio::time::timeout(WAIT_CAP, close).await?;
+            closed.map_err(failed)?;
+        }
+        assert_eq!(mounts.get("saved.txt").await?, data);
+    }
     Ok(())
 }
 
@@ -163,4 +233,120 @@ async fn exclusive_steps(mounts: &Mounts) -> TestResult<()> {
     handle.abort();
     handle.wait().await;
     result
+}
+
+// A folder uploaded over S3 has no marker, so its open handle rests on its first file. The
+// handle and those of the folders above it keep working after that file is removed or renamed.
+#[tokio::test]
+async fn nfs_empties_uploaded() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = emptied_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn emptied_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    for key in ["d/a", "d/b", "p/q/a", "p/q/b", "p/q/c"] {
+        mounts.put(key, b"uploaded").await?;
+    }
+    let mut client = nfs_client::plain(address).await?;
+    let root = client.export_root(&mount.mount_id).await?;
+    let folder = client.lookup(&root, "d").await?;
+    client.remove(&folder, "a").await?;
+    client.remove(&folder, "b").await?;
+    client.remove(&root, "d").await?;
+    let upper = client.lookup(&root, "p").await?;
+    let lower = client.lookup(&upper, "q").await?;
+    for name in ["a", "b", "c"] {
+        client.remove(&lower, name).await?;
+    }
+    client.remove(&upper, "q").await?;
+    client.remove(&root, "p").await?;
+    assert_eq!(client.listed(&root).await?, Vec::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn nfs_renames_uploaded() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = renamed_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn renamed_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    for key in ["d/a", "d/b", "p/q/a", "p/q/b", "p/q/c"] {
+        mounts.put(key, b"uploaded").await?;
+    }
+    let mut client = nfs_client::plain(address).await?;
+    let root = client.export_root(&mount.mount_id).await?;
+    // The move inside the folder leaves it its new name, the moves out of it a marker.
+    let folder = client.lookup(&root, "d").await?;
+    client.rename((&folder, "a"), (&folder, "z")).await?;
+    // A lookup finds another file first now, and after the upload once more another one.
+    client.lookup(&root, "d").await?;
+    mounts.put("d/0", b"uploaded").await?;
+    client.lookup(&root, "d").await?;
+    client.remove(&folder, "0").await?;
+    client.rename((&folder, "z"), (&root, "z")).await?;
+    client.rename((&folder, "b"), (&root, "b")).await?;
+    assert_eq!(client.listed(&folder).await?, Vec::new());
+    // A removal left a marker, and the file the handle rests on is still there. The marker is no
+    // entry of the folder, neither before nor after the next lookup.
+    mounts.put("m/b", b"uploaded").await?;
+    client.lookup(&root, "m").await?;
+    mounts.put("m/a", b"uploaded").await?;
+    let marked = client.lookup(&root, "m").await?;
+    client.remove(&marked, "b").await?;
+    client.modified(&marked).await?;
+    client.lookup(&root, "m").await?;
+    client.modified(&marked).await?;
+    // The marker a removal wrote is live when the file the handles rest on moves out.
+    let upper = client.lookup(&root, "p").await?;
+    let lower = client.lookup(&upper, "q").await?;
+    client.remove(&lower, "c").await?;
+    client.rename((&lower, "a"), (&upper, "a")).await?;
+    client.rename((&lower, "b"), (&upper, "b")).await?;
+    client.remove(&upper, "q").await?;
+    let names = client.listed(&upper).await?.into_iter();
+    assert_eq!(names.map(|(name, _)| name).collect::<Vec<_>>(), ["a", "b"]);
+    Ok(())
+}
+
+// An overwritten file shows the time of its current version, alone and in its folder.
+#[tokio::test]
+async fn nfs_overwrite_time() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = overwrite_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn overwrite_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let mut client = nfs_client::plain(address).await?;
+    let root = client.export_root(&mount.mount_id).await?;
+    mounts.put("x.txt", b"first").await?;
+    let file = client.lookup(&root, "x.txt").await?;
+    let created = client.modified(&file).await?;
+    let mut changed = created;
+    while changed <= created {
+        mounts.put("x.txt", b"other").await?;
+        changed = mounts.version_time("x.txt").await?;
+    }
+    assert_eq!(client.modified(&file).await?, changed);
+    let listed = client.listed(&root).await?;
+    assert_eq!(listed, [("x.txt".to_string(), changed)]);
+    // A write over NFS publishes a version of its own.
+    let (stateid, file) = client.open(&root, "x.txt", CREATOR).await?;
+    client.write(&file, &stateid, b"third", UNSTABLE).await?;
+    client.close(&file, &stateid).await?;
+    let published = mounts.version_time("x.txt").await?;
+    assert_eq!(client.modified(&file).await?, published);
+    Ok(())
 }

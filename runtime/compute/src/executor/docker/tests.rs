@@ -769,6 +769,22 @@ async fn staging_archive() {
 }
 
 #[test]
+fn replaces_folder_inputs() {
+    // A task may replace a file of its output folder, like the script of a WDL task,
+    // while the folders of other inputs stay closed.
+    let mut spec = TaskSpec::new(AttemptRef::new("j1", 0), "alpine");
+    for path in ["/data/sub/ref.fa", "/uwe/work/.wdl/command.sh"] {
+        spec.inputs.push(TaskInput::from_bytes(path, "echo"));
+    }
+    spec.output_paths.push("/uwe/work/**".to_string());
+    spec.workdir = Some("/uwe/work/run/deep".to_string());
+    let plan = ArchivePlan::new(&spec).unwrap();
+    assert_eq!(plan.directories[Path::new("data/sub")], 0o755);
+    assert_eq!(plan.directories[Path::new("uwe/work/run")], 0o777);
+    assert_eq!(plan.directories[Path::new("uwe/work/.wdl")], 0o777);
+}
+
+#[test]
 fn workdir_is_writable() {
     // Tools write caches relative to the workdir, so it plans as 0o777
     // even when the spec declares no output below it.

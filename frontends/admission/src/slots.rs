@@ -1,16 +1,23 @@
 //! Keyed concurrency slots: a bounded table of per-key semaphores whose empty entries are
-//! removed when the last permit drops.
+//! removed when the last permit drops, and the keepalive that frees a vanished peer's slot.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::user::id::UserId;
+use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Most permits one lease holds at a time.
 const LEASE_LIMIT: usize = 2;
+/// A quiet peer is probed after a minute and given up after four unanswered probes.
+const PROBE_AFTER: Duration = Duration::from_secs(60);
+const PROBE_EVERY: Duration = Duration::from_secs(15);
+const PROBE_LIMIT: u32 = 4;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum LocalKey {
@@ -146,4 +153,14 @@ impl LocalLease {
         drop(slot);
         drop(previous);
     }
+}
+
+/// Lets the system end a connection whose peer vanished without closing it, about two minutes
+/// after the peer was last heard. Without it such a connection stays until the node stops.
+pub fn enable_keepalive(socket: &TcpStream) -> std::io::Result<()> {
+    let probes = TcpKeepalive::new()
+        .with_time(PROBE_AFTER)
+        .with_interval(PROBE_EVERY)
+        .with_retries(PROBE_LIMIT);
+    SockRef::from(socket).set_tcp_keepalive(&probes)
 }

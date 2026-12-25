@@ -481,9 +481,10 @@ impl RetryStageOperation {
 pub(crate) enum Seal {
     /// The checkpoint holds every edit; publication is fenced at this edit.
     Current(u64),
-    /// Edits after the seal live only in the overlay and are sealed before publication.
+    /// Edits after the seal live only in the overlay or in the copy of a queued close, and are
+    /// sealed before publication.
     Stale,
-    /// A writer holds the instance, or it no longer carries this sealed generation.
+    /// A writer holds the instance, or it holds no seal.
     Held,
 }
 
@@ -522,8 +523,8 @@ pub(crate) fn seal_state(instance: &InstanceSummary, stage: &NfsStageRecord) -> 
     let bound =
         instance.stage_id == Some(stage.stage_id) && instance.generation == stage.generation;
     match instance.sealed_edit {
-        _ if instance.writer_count > 0 || !bound => Seal::Held,
-        Some(edit) if edit == instance.edit_generation => Seal::Current(edit),
+        _ if instance.writer_count > 0 => Seal::Held,
+        Some(edit) if bound && edit == instance.edit_generation => Seal::Current(edit),
         Some(_) => Seal::Stale,
         None => Seal::Held,
     }
