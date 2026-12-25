@@ -18,7 +18,7 @@ use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use super::super::events::time_text;
+use super::super::events::{ReadEventsOperation, time_text};
 use super::super::log::AppendLogOperation;
 use super::super::provenance::{
     PROCESS_PROFILE, PROVENANCE_PROFILE, RunCrateOperation, WORKFLOW_PROFILE,
@@ -509,6 +509,48 @@ fn merges_uwe_crate() {
     let reuse = by_id(&merged, "#task/7/aruna/cache-reuse");
     assert_eq!(reuse["value"], "reused");
     assert!(ids(&task["additionalProperty"]).contains(&"#task/7/aruna/cache-reuse".to_owned()));
+}
+
+// Each event lists all outputs so far, so a run with many files tells them ever more rarely while
+// it runs. When it ends, the stream has all of them.
+#[tokio::test]
+async fn many_outputs_told() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.clone();
+    let request = runs.request(None, json!({"message": "Hola"}));
+    let run = runs.start(&alice, request).await.unwrap().record;
+    let delivered = |number: usize| RunChange::Delivered {
+        file: RunFile {
+            name: format!("part-{number}.txt"),
+            ..RunFile::default()
+        },
+        origin: None,
+    };
+    let told = async || {
+        let read = ReadEventsOperation::new(&alice, run.run_id, 0, 500);
+        let batch = drive(read, context).await.unwrap();
+        (batch.events.iter())
+            .filter(|event| event.event_type == "state")
+            .filter_map(|event| {
+                let payload: Value = serde_json::from_str(&event.payload_json).unwrap();
+                payload["outputs"].as_array().map(Vec::len)
+            })
+            .collect::<Vec<_>>()
+    };
+    let change = ChangeRunOperation::new(run.run_id, (1..=41).map(delivered).collect());
+    drive(change, context).await.unwrap();
+    let mut expected: Vec<usize> = (1..=16).collect();
+    expected.extend([18, 20, 22, 24, 26, 28, 30, 32, 36, 40]);
+    assert_eq!(told().await, expected);
+
+    let run = ended_run(&runs, run.clone(), false).await;
+    expected.push(41);
+    assert_eq!(told().await, expected);
+    let late = ChangeRunOperation::new(run.run_id, vec![delivered(42)]);
+    drive(late, context).await.unwrap();
+    expected.push(42);
+    assert_eq!(told().await, expected, "a file after the end is told");
 }
 
 // The writer stores the crate of an ended run once, records how its publication went, and the

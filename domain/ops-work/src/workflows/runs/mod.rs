@@ -302,6 +302,10 @@ fn change_run(
                     let run = FinishedRun::from(&*record).to_bytes()?;
                     writes.push(finished_run_row(&event, run));
                 }
+                if record.outputs.len() > events::TOLD_OUTPUTS {
+                    let payload = events::outputs_json(record);
+                    events::push(record, "state", payload, writes)?;
+                }
             } else if state == RunState::Unknown {
                 record.error = error;
             }
@@ -320,6 +324,9 @@ fn change_run(
             record.outputs.push(file);
             if record.origin.is_none() {
                 record.origin = origin;
+            }
+            if !record.state.is_terminal() && !events::tells_outputs(record.outputs.len()) {
+                return Ok(());
             }
             let payload = events::outputs_json(record);
             events::push(record, "state", payload, writes)
