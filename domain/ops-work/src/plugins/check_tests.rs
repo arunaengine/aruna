@@ -197,3 +197,11 @@ fn refusals_share_reads() {
         (ErrorKind::Denied, ErrorKind::Denied)
     );
 }
+
+// An unavailable policy state stays retryable instead of cancelling a run as denied.
+#[test]
+fn policy_outage_retries() {
+    use aruna_ops_identity::auth::error::PolicyEnforcementError;
+    let outage = AuthorizeError::Policy(PolicyEnforcementError::Unavailable("down".into()));
+    assert_eq!(refusal(outage).0.kind, ErrorKind::Unavailable);
+}
