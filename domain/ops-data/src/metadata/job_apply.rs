@@ -454,7 +454,7 @@ impl MaterializationJobOperation {
                 let row = result.value()?.map(|row| postcard::from_bytes(&row));
                 let row: Option<MetadataRegistryRecord> =
                     row.transpose().map_err(ConversionError::from)?;
-                if row.is_none_or(|row| row.public || row.last_event_id != event.event_id) {
+                if row.is_none_or(|row| row.public) {
                     return self.export(graph_iri);
                 }
                 self.stage = JobStage::Parked;

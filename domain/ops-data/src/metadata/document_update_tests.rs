@@ -503,14 +503,18 @@ fn unnamed_changes(record: &MetadataRegistryRecord) -> [UpdateDocumentMutation; 
     [UpdateDocumentMutation::Checkpoint, edit]
 }
 
-// The change that opens a document is logged, but its graph is not built yet. A change that names
+// The change that may open a document is logged, but its graph is not built yet. A change that names
 // no visibility waits for it, as its own graph would show everybody the content from before. Only
-// one that names it as its base was planned on its graph.
+// the checkpoint of its own build was planned on its graph. Once it is built, the row decides.
 #[test]
 fn logged_opening_waits() {
     let stored = record(&actor());
     let opening = replacement(&stored, true);
-    let answer = |mutation, base| {
+    let mut built = MaterializationStatusRecord::pending(&opening, 1);
+    let waiting = encoded(&built);
+    built.state = MaterializationState::Materialized;
+    let built = encoded(&built);
+    let answer = |mutation, base, status: &Option<Value>| {
         let mut update = commit(&stored, mutation);
         update.config.public = None;
         update.config.expected_revision = base;
@@ -518,17 +522,24 @@ fn logged_opening_waits() {
         update.first().unwrap();
         let read = update.next(IoResult::Values(vec![encoded(&stored)]));
         assert!(matches!(read, Ok(Next::Call(_))));
-        update.next(logged(&opening)).err()
+        let mut read = update.next(logged(&opening));
+        let asked = materialization_status_key(stored.document_id);
+        if read == Ok(Next::Call(read_row(MATERIALIZATION_STATUS_KEYSPACE, asked))) {
+            read = update.next(IoResult::Values(vec![status.clone()]));
+        }
+        read?;
+        Ok(update.update_event()?.record.public)
     };
     let expected = opening.event_id;
-    let pending = || Some(UpdateDocumentError::GraphPending { expected });
-    for (base, refused) in [
-        (None, [pending(), pending()]),
-        (Some(stored.last_event_id), [pending(), pending()]),
-        (Some(expected), [None, None]),
+    let pending = || Err(UpdateDocumentError::GraphPending { expected });
+    for (base, status, expected) in [
+        (None, &None, [pending(), pending()]),
+        (Some(stored.last_event_id), &waiting, [pending(), pending()]),
+        (Some(expected), &waiting, [Ok(true), pending()]),
+        (None, &built, [Ok(false), Ok(false)]),
     ] {
-        let answers = unnamed_changes(&stored).map(|mutation| answer(mutation, base));
-        assert_eq!(answers, refused, "{base:?}");
+        let answers = unnamed_changes(&stored).map(|mutation| answer(mutation, base, status));
+        assert_eq!(answers, expected, "{base:?}");
     }
 }
 
@@ -1150,7 +1161,7 @@ fn holders_keep_changes() {
     assert_ne!(one, other, "the logs keep one of the changes");
 }
 
-/// The event of a change of `record` that the holder of `seed` starts and stores at these times.
+/// The event of a save of `record` that the holder of `seed` starts and stores at these times.
 fn holder_change(
     record: &MetadataRegistryRecord,
     seed: u8,
@@ -1158,7 +1169,8 @@ fn holder_change(
 ) -> MetadataEventRecord {
     let node_id = iroh::SecretKey::from_bytes(&[seed; 32]).public();
     let writer = Actor { node_id, ..actor() };
-    let mut operation = UpdateDocumentOperation::new(config(writer, record, upsert()));
+    let mut operation =
+        UpdateDocumentOperation::new(config(writer, record, replace(record, "Opened")));
     operation.stamp(fixed_ms() + started_ms);
     operation.seed(run_entropy(seed.into(), 1));
     operation.first().unwrap();
@@ -1173,7 +1185,7 @@ fn holder_change(
     let mut commit = operation.commit_operation().unwrap();
     commit.stamp(fixed_ms() + stored_ms);
     let rows = written(commit_rows(&mut commit, record, None));
-    update_event(&rows, is_data_upsert)
+    update_event(&rows, is_replace)
 }
 
 // Two holders open a closed document at once, and the change that started first is stored last.

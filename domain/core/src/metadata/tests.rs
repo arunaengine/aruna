@@ -43,6 +43,31 @@ fn compares_metadata_clocks() {
     );
 }
 
+// Only a create and a save of the whole crate say themselves who may read. Every other change
+// repeats what its author knew, so it closes nothing.
+#[test]
+fn whole_saves_close() {
+    let mut event = create_event(Ulid::from_parts(1, 1), Ulid::from_parts(2, 1));
+    let jsonld = "{}".to_string();
+    let saved = MetadataBatchSource::ReplaceRoCrate {
+        jsonld: jsonld.clone(),
+    };
+    let entry = MetadataBatchSource::UpsertContextualEntity { jsonld };
+    let checkpoint = MetadataEventPayload::Checkpoint { snapshot: None };
+    for (payload, closes) in [
+        (event.payload.clone(), true),
+        (batch_payload(saved), true),
+        (batch_payload(entry), false),
+        (checkpoint, false),
+    ] {
+        event.payload = payload;
+        for public in [false, true] {
+            event.record.public = public;
+            assert_eq!(event.closes(), closes && !public, "{:?}", event.payload);
+        }
+    }
+}
+
 #[test]
 fn metadata_query_variants() {
     assert_eq!(

@@ -9,6 +9,7 @@ use super::reads::realm_config;
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::{DocumentChange, DocumentTarget};
+use crate::id::NodeId;
 use crate::keyspaces::{
     CREATE_ACCEPTANCE_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE,
     GRAPH_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, ID_MAPPING_KEYSPACE,
@@ -18,6 +19,7 @@ use crate::metadata::{
     GraphLifecycleRecord, GraphPruneRecord, MetadataDeleteRecord, MetadataEventRecord,
     MetadataLifecycleRecord,
 };
+use crate::placement::resolve_shard_holders;
 use crate::row_plan::{PlanRows, Planned, RowPlan};
 use crate::storage_entries::{
     commit_message_entry, create_acceptance_entry, create_acceptance_key,
@@ -63,6 +65,8 @@ pub fn group_fence(rows: &mut PlanRows, group_id: Ulid) -> Step<bool> {
 /// Stores one replicated registry record, or repairs its sidecars when the stored row wins.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RegistryUpsertPlan {
+    /// This node, when it is known to the caller.
+    pub node: Option<NodeId>,
     pub record: MetadataRegistryRecord,
     pub primary_bytes: Vec<u8>,
 }
@@ -116,21 +120,35 @@ impl RowPlan for RegistryUpsertPlan {
         {
             return Ok(Planned::output(PlacementOutcome::Rejected));
         }
-        // A node with the graph lets new readers in once that graph shows the change itself. One that
-        // handed the document over never gets that change and waits too, so it shows no older text.
+        // On a node with the graph the change itself lets new readers in and takes them away. One
+        // that handed the document over never gets that change: it closes, but shows no older text.
         let status = materialization_status_key(record.document_id);
-        let opens = record.public
-            && existing.as_ref().is_some_and(|existing| !existing.public)
+        let changes = existing
+            .as_ref()
+            .is_some_and(|existing| existing.public != record.public)
             && rows
                 .read(MATERIALIZATION_STATUS_KEYSPACE, status)?
                 .is_some();
+        let waits = changes && (record.public || self.holds(rows)?);
         if let Some(existing) = existing.as_ref().filter(|existing| {
-            delete_present || opens || record.freshness() <= existing.freshness()
+            delete_present || waits || record.freshness() <= existing.freshness()
         }) {
             let repairs = sidecar_repairs(rows, existing)?;
             return Ok(Planned::changes(accepted, Vec::new(), repairs));
         }
         Ok(Planned::changes(accepted, Vec::new(), entries))
+    }
+}
+
+impl RegistryUpsertPlan {
+    /// Whether this node gets the changes of the document.
+    fn holds(&self, rows: &mut PlanRows) -> Step<bool> {
+        let config = realm_config(rows, self.record.realm_id)?;
+        Ok(self.node.is_some_and(|node| {
+            config.is_some_and(|config| {
+                resolve_shard_holders(&config, &self.record.placement).contains(&node)
+            })
+        }))
     }
 }
 
