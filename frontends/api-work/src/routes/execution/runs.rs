@@ -42,8 +42,8 @@ pub struct RunResponse {
     /// The run crate document, once written.
     pub run_crate: Option<String>,
     pub run_crate_iri: Option<String>,
-    /// The crate's state for the submitter: `pending`, `written`, `denied`, `failed` or `local`,
-    /// with a `message` when it was not written.
+    /// The crate's state for the submitter: `pending`, `written`, `protected`, `denied`, `failed`
+    /// or `local`, with a `message` when it was not written.
     #[schema(value_type = Option<Object>)]
     pub run_crate_status: Option<serde_json::Value>,
 }
@@ -65,7 +65,8 @@ restrictions; anyone else needs READ on the run crate with their own token.
 - Runs made before links were kept answer only while their job record exists.
 - A caller who may not see the run gets 404, as for job reads.
 - The submitter also gets `run_crate_status`, so a crate that is still being written
-  (`pending`), was denied, failed or is kept on a device says why instead of only being absent.
+  (`pending`), kept beside a protected run (`protected`), denied, failed or kept on a device
+  says why instead of only being absent.
 - A workflow run id of this node leads to the run's crate document too; anyone who reads the
   run sees it.
 
@@ -113,12 +114,16 @@ async fn workflow_run(
         Err(error) => return Err(ServerError::ServiceUnavailableReason(error.to_string())),
     };
     let creator = auth.user_id == record.created_by && auth.path_restrictions.is_none();
-    let status = (record.provenance_status.clone()).map(|status| {
-        serde_json::json!({
-            "status": status,
-            "resource": record.provenance_document_id.map(|id| id.to_string()),
-        })
-    });
+    let status = record
+        .provenance_status
+        .as_deref()
+        .or(record.provenance_crate.then_some("pending"))
+        .map(|status| {
+            serde_json::json!({
+                "status": status,
+                "resource": record.provenance_document_id.map(|id| id.to_string()),
+            })
+        });
     Ok(Some(RunResponse {
         run_id: record.run_id.to_string(),
         logical_job_id: (record.parent_job_id.filter(|_| creator)).map(|id| id.to_string()),

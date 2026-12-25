@@ -124,3 +124,106 @@ async fn node_reads_relay() {
     ));
     task.abort();
 }
+
+#[tokio::test]
+async fn workflow_crate_pending() {
+    use crate::tests::distributed::write;
+    use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
+    use aruna_core::structs::execution::workflow_run::{
+        CacheScope, RunState, WorkflowRunRecord, run_key,
+    };
+    use std::collections::BTreeMap;
+
+    let node = node_state().await;
+    let run_id = Ulid::from_bytes([11; 16]);
+    let mut record = WorkflowRunRecord {
+        run_id,
+        realm_id: node.state.get_realm_id(),
+        group_id: node.group_id,
+        workflow_id: Ulid::from_bytes([12; 16]),
+        workflow_name: "demo".to_string(),
+        version: 1,
+        lineage: run_id,
+        state: RunState::Running,
+        node_id: node.state.get_node_id(),
+        created_by: node.owner.user_id,
+        created_at_ms: 1_000,
+        finished_at_ms: None,
+        error: None,
+        values_json: "{}".to_string(),
+        inputs_json: None,
+        output: None,
+        outputs: Vec::new(),
+        provenance_crate: true,
+        provenance_document_id: None,
+        provenance_status: None,
+        last_event_seq: 1,
+        local_only: false,
+        origin: None,
+        parent_job_id: None,
+        claim_token_digest: None,
+        attempts: 1,
+        steps: Vec::new(),
+        resumes_run_id: None,
+        repeats_run_id: None,
+        cache_scope: CacheScope::Group,
+        placement_site: None,
+        protected: false,
+        started_at_ms: Some(1_100),
+        secrets: BTreeMap::new(),
+        path_restrictions: None,
+        captured_remote: Vec::new(),
+        directory_pins: Vec::new(),
+        directory_roots: Vec::new(),
+        used_tools: Vec::new(),
+        limits: None,
+        automation: None,
+        applet: None,
+        session: None,
+    };
+    let row = record.to_bytes().unwrap();
+    write(
+        &node.state,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(run_id).to_vec(),
+        row,
+    )
+    .await;
+    let own = get_run(
+        State(node.state.clone()),
+        RealmAuth(node.owner.clone()),
+        Extension(None),
+        HeaderMap::new(),
+        Path(run_id.to_string()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(
+        own.run_crate_status,
+        Some(serde_json::json!({ "status": "pending", "resource": null }))
+    );
+
+    let plain_id = Ulid::from_bytes([13; 16]);
+    record.run_id = plain_id;
+    record.provenance_crate = false;
+    let row = record.to_bytes().unwrap();
+    write(
+        &node.state,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(plain_id).to_vec(),
+        row,
+    )
+    .await;
+    let plain = get_run(
+        State(node.state.clone()),
+        RealmAuth(node.owner.clone()),
+        Extension(None),
+        HeaderMap::new(),
+        Path(plain_id.to_string()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(plain.run_crate_status, None);
+}
