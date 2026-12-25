@@ -959,6 +959,8 @@ mod pure_tests {
             Some(auth_doc.to_bytes(&actor).unwrap().into()),
             Some(reducer_state_entry(&reducer).unwrap().2),
             Some(config.to_bytes(&actor).unwrap().into()),
+            None,
+            None,
         ];
         let mut operation = JoinWrite::new(GroupJoinInput {
             actor: actor.clone(),
