@@ -67,7 +67,8 @@ pub struct SqlJobRequest {
     pub bucket: String,
     /// One read-only `SELECT`, `WITH` or `EXPLAIN` statement.
     pub sql: String,
-    /// The table names the statement may use: Parquet files, or Iceberg tables.
+    /// The table names the statement may use: tabular files (key or prefix and format), or Iceberg
+    /// tables.
     pub tables: BTreeMap<String, TableSource>,
     /// An ordinary bucket on this node the caller may write; the job's group is its group.
     pub output_bucket: String,
