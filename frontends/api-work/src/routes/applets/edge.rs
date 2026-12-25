@@ -296,7 +296,7 @@ token in `X-Aruna-Visitor` where the version needs a visitor.
         (status = 401, description = "No valid edge key", body = ErrorResponse),
         (status = 403, description = "The visitor may not see this version", body = ErrorResponse),
         (status = 404, description = "No such applet, version or file", body = ErrorResponse),
-        (status = 503, description = "The applet is paused or this node hosts no applets", body = ErrorResponse)
+        (status = 503, description = "Applets are switched off, or this node hosts none", body = ErrorResponse)
     )
 )]
 pub async fn version_file(
