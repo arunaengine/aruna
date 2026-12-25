@@ -529,11 +529,13 @@ mod tests {
     async fn rejections_answer_json() {
         use crate::rate_limit::ApiRateLimits;
         let (_, router) = node_router(false, ApiRateLimits::default()).await;
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
         let answer = async |method: Method, uri: &str, content_type: &str, body: &str| {
             let request = Request::builder()
                 .method(method)
                 .uri(uri)
                 .header(header::CONTENT_TYPE, content_type)
+                .extension(axum::extract::ConnectInfo(peer))
                 .body(Body::from(body.to_string()))
                 .unwrap();
             let response = router.clone().oneshot(request).await.unwrap();
