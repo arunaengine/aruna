@@ -285,6 +285,8 @@ fn step_names(workflow: &ComposedWorkflow, library: &ToolLibrary) -> BTreeMap<St
             Some(found) => {
                 names.push(found.definition.id.clone());
                 names.push(found.definition.title.clone());
+                // The process of a Nextflow tool, in the workflow that uwe writes for it.
+                names.push(format!("node_{}", found.definition.title));
             }
             None => {}
         }

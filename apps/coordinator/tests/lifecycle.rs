@@ -14,7 +14,10 @@ use aruna_workflow_contract::{
 use serde_json::{Map, Value, json};
 
 use crate::host::{FakeHost, MockNode, TaskMode, drive_run};
-use crate::workflows::{COMPOSED, EQUAL_FILES, REVERSE_TOOL, SHOUT_TOOL, SNAKEMAKE, source};
+use crate::workflows::{
+    COMPOSED, COMPOSED_NEXTFLOW, EQUAL_FILES, REVERSE_TOOL, SHOUT_PROCESS, SHOUT_TOOL, SNAKEMAKE,
+    source,
+};
 
 pub fn snakemake_start() -> RunStartPayload {
     RunStartPayload {
@@ -852,22 +855,18 @@ outputs:
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lowered_step_settings() {
+/// The start of a composed workflow in the form that a node stores it in.
+async fn lowered_start(uwe_yaml: &str, tool_files: &[(&str, &str)]) -> RunStartPayload {
     use aruna_workflow_contract::{PreflightKind, PreflightResult};
 
-    let tool_files = [
-        ("tools/reverse.yaml", REVERSE_TOOL),
-        ("tools/shout.yaml", SHOUT_TOOL),
-    ];
     let (mut host, _) = FakeHost::greeted(CoordinatorMode::Preflight, "pre-lower-run").await;
     let mut catalog_tools = Vec::new();
-    for entry in ["tools/reverse.yaml", "tools/shout.yaml"] {
+    for (entry, _) in tool_files {
         let extracted = host
             .preflight(PreflightKind::ExtractTools {
-                source: source(&tool_files),
+                source: source(tool_files),
                 language: None,
-                entrypoint: entry.into(),
+                entrypoint: (*entry).into(),
             })
             .await
             .expect("tool extracts");
@@ -878,9 +877,9 @@ async fn lowered_step_settings() {
     }
     let lowered = host
         .preflight(PreflightKind::LowerComposed {
-            uwe_yaml: COMPOSED.into(),
+            uwe_yaml: uwe_yaml.into(),
             catalog_tools,
-            tool_files: source(&tool_files),
+            tool_files: source(tool_files),
         })
         .await
         .expect("composed lowers");
@@ -891,7 +890,7 @@ async fn lowered_step_settings() {
 
     let wir = lowering.wir_json.expect("a wir document").to_string();
     let mut files = vec![("workflow.wir.json", wir.as_str())];
-    files.extend(tool_files);
+    files.extend(tool_files.iter().copied());
     let mut workflow = source(&files);
     workflow.files.extend(lowering.files);
     let mut start = snakemake_start();
@@ -902,7 +901,28 @@ async fn lowered_step_settings() {
     start.inputs = json!({"text": INPUT});
     start.step_settings = lowering.step_settings;
     start.step_names = lowering.step_names;
+    start
+}
 
+// The settings of a step also reach a tool that is a Nextflow process, for which uwe writes a
+// workflow of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nextflow_step_settings() {
+    let files = [("tools/shout.nf", SHOUT_PROCESS)];
+    let start = lowered_start(COMPOSED_NEXTFLOW, &files).await;
+    let node = finished_run("run-process", start, input_node()).await;
+    let cpus = (node.tasks.iter()).map(|task| (task.step_id.as_str(), task.resources.cpus));
+    let cpus: Vec<_> = cpus.collect();
+    assert_eq!(cpus, [("node_SHOUT", 2)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lowered_step_settings() {
+    let tool_files = [
+        ("tools/reverse.yaml", REVERSE_TOOL),
+        ("tools/shout.yaml", SHOUT_TOOL),
+    ];
+    let start = lowered_start(COMPOSED, &tool_files).await;
     let node = finished_run("run-lowered", start, input_node()).await;
     let first = node
         .tasks
