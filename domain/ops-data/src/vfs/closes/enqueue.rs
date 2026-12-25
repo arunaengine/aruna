@@ -171,22 +171,8 @@ impl EnqueueCloseOperation {
                     return self.insert_record();
                 }
                 let base = stage_base_of(&summary, self.record.version_id)?;
-                if let Some(stage_id) = summary.stage_id
-                    && summary.sealed_edit == Some(summary.edit_generation)
-                {
-                    self.record.sealed_checkpoint = Some(SealedClose {
-                        stage_id,
-                        generation: summary.generation,
-                        logical_size: summary.logical_size,
-                        base,
-                        handle_id: summary.handle_id,
-                    });
-                    return self.insert_record();
-                }
-                let (stage_id, generation) = match summary.stage_id {
-                    Some(existing) => (existing, summary.generation.saturating_add(1)),
-                    None => (self.ids.mint(self.now_ms), 1),
-                };
+                // Another row may name the checkpoint of the instance, so this close gets its own.
+                let (stage_id, generation) = (self.ids.mint(self.now_ms), 1);
                 self.publish_base = Some(base);
                 self.summary = Some(summary);
                 self.draft = Some((

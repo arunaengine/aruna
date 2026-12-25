@@ -317,6 +317,7 @@ serde-saphyr = "3.1.0"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
 smallvec = "1.16.6"
+socket2 = { version = "0.6.7", features = ["all"] }
 spareval = "0.2.10"
 spargebra = { version = "0.4.9", features = ["sparql-12"] }
 strsim = "0.11.1"

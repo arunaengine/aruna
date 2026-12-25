@@ -154,11 +154,13 @@ fn sealed_edit_gate() {
         ..instance()
     };
     assert_eq!(seal_state(&writing, &record), Seal::Held);
-    let rebound = InstanceSummary {
-        generation: 3,
+    // The instance rests on the copy of a queued close, which the row does not name.
+    let copied = InstanceSummary {
+        stage_id: Some(id(13)),
+        generation: 1,
         ..instance()
     };
-    assert_eq!(seal_state(&rebound, &record), Seal::Held);
+    assert_eq!(seal_state(&copied, &record), Seal::Stale);
     let unsealed = InstanceSummary {
         sealed_edit: None,
         ..instance()

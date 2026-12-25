@@ -3,11 +3,14 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::closes::is_transient_close;
 use super::handles::{Held, advance_witness, rests_on};
+use super::io::{CommitInput, VfsCommitOperation};
 use super::mutate::{RemoveInput, VfsRemoveOperation};
 use super::path::{export_holds, marker_key, split_parent};
 use super::policy::{VfsAccess, VfsAccessContext, VfsGrant, VfsRequest, authorize_call, grant_of};
 use super::recovery::{ReceiptInput, ReceiptOutcome, VfsReceiptOperation};
+use super::retry::{Seal, seal_state};
 use super::stage_key;
 use super::{
     VfsError, record_of, state_delete, state_key, state_read, state_row, unexpected, vfs_call,
@@ -361,6 +364,21 @@ impl VfsPublishOperation {
         if edited || written {
             return Err(VfsError::Conflict);
         }
+        // A save whose caller went away may have published these same edits while this one waited.
+        if self.input.expected_edit.is_some()
+            && !summary.dirty
+            && let Some(version_id) = summary.base_version
+            && let HandleIdentity::File(FileIdentity::Committed { life_id }) = summary.identity
+        {
+            let life_id = Some(life_id);
+            return Ok(Next::Then {
+                output: Published {
+                    version_id,
+                    life_id,
+                },
+                calls: self.held.release(),
+            });
+        }
         self.read_rows()
     }
 
@@ -522,6 +540,13 @@ impl VfsPublishOperation {
         };
         self.step = PublishStep::Finalized;
         let mut calls = self.held.release();
+        // The version replaces the checkpoint; one that a later edit still rests on refuses to go.
+        if let Some(stage) = &self.input.stage {
+            calls.push(vfs_call(VfsEffect::RemoveCheckpoint {
+                stage_id: stage.stage_id,
+                generation: stage.generation,
+            }));
+        }
         calls.push(self.completion(version_id)?);
         Ok(Next::Then { output, calls })
     }
@@ -822,6 +847,10 @@ pub struct VfsCloseOperation {
     keep_dirty: bool,
     /// Keeps a delete obligation pending while surviving opens still defer final deletion.
     keep_delete: bool,
+    /// The open never wrote, so a refusal of its rights says nothing about the staged bytes.
+    reader: bool,
+    /// This close has sealed all its edits, so newer ones belong to a writer that came later.
+    sealed: bool,
     /// The definitive final delete refusal the close reports after clearing the disposition.
     failure: Option<VfsError>,
     /// The disposition owner's live mount binding, checked before its host.
@@ -838,6 +867,8 @@ enum CloseStep {
     CheckRetained,
     Successor,
     Publish,
+    CheckSeal,
+    Seal,
     OwnerMount,
     OwnerHost,
     Remove,
@@ -875,6 +906,8 @@ impl Operation for VfsCloseOperation {
             CloseStep::CheckRetained => self.retained_checked(result),
             CloseStep::Successor => self.successor_admitted(result),
             CloseStep::Publish => self.published(result),
+            CloseStep::CheckSeal => self.seal_edits(result),
+            CloseStep::Seal => self.edits_sealed(result),
             CloseStep::OwnerMount => self.owner_mount(result),
             CloseStep::OwnerHost => self.owner_host(result),
             CloseStep::Remove => self.removed(result),
@@ -914,6 +947,8 @@ impl VfsCloseOperation {
             instance_id: None,
             keep_dirty: false,
             keep_delete: false,
+            reader: false,
+            sealed: false,
             failure: None,
             owner_binding: None,
             checkpoint: None,
@@ -944,6 +979,12 @@ impl VfsCloseOperation {
     /// Keeps a durable delete obligation pending while another live open still defers deletion.
     pub fn with_keep_delete(mut self) -> Self {
         self.keep_delete = true;
+        self
+    }
+
+    /// The open only read: staged bytes it may not publish stay in place for their writer.
+    pub fn with_reader(mut self) -> Self {
+        self.reader = true;
         self
     }
 
@@ -990,7 +1031,8 @@ impl VfsCloseOperation {
                 CloseOutcome::Closed
             }
         };
-        let Some(stage) = self.input.stage.clone() else {
+        // Only a writer hands a stage on; an open that read leaves it to the writers that stay.
+        let Some(stage) = self.input.stage.clone().filter(|_| !self.reader) else {
             return Ok(Next::Done(keep_outcome()));
         };
         if stage.owner.access_key != self.input.context.access_key {
@@ -1084,7 +1126,7 @@ impl VfsCloseOperation {
             && found.dirty
             && found.detached.is_none()
             && !found.delete_pending
-            && self.input.publish.is_some();
+            && (self.input.publish.is_some() || self.detach_unstable);
         if !pending && !detached_stage && !dirty {
             if self.keep_dirty && found.dirty && found.detached.is_none() {
                 return Ok(Next::Done(CloseOutcome::Pending));
@@ -1323,7 +1365,12 @@ impl VfsCloseOperation {
         };
         let kept = rows.next().flatten();
         let reason = self.reason.unwrap_or(DetachReason::LostLife);
-        if let Some(stage) = record_of::<NfsStageRecord>(live.as_ref())? {
+        let live = record_of::<NfsStageRecord>(live.as_ref())?;
+        if self.sealed {
+            self.input.stage = live.or(self.input.stage.take());
+            return self.check_seal();
+        }
+        if let Some(stage) = live {
             self.input.stage = Some(stage);
             self.failure = None;
             return self.retain(reason);
@@ -1377,7 +1424,11 @@ impl VfsCloseOperation {
 
     fn publish(&mut self) -> CloseTurn {
         let Some((input, put)) = self.input.publish.take() else {
-            return Ok(Next::Done(CloseOutcome::Pending));
+            // A revoked writer publishes nothing, but others may have saved into its open file.
+            return match self.detach_unstable && self.input.stage.is_some() {
+                true => self.check_seal(),
+                false => Ok(Next::Done(CloseOutcome::Pending)),
+            };
         };
         let publish = VfsPublishOperation::new(input, put);
         self.call(CloseStep::Publish, IoCall::child(publish))
@@ -1387,6 +1438,9 @@ impl VfsCloseOperation {
         match result.child::<Published, VfsError>()? {
             Ok(published) => Ok(Next::Done(CloseOutcome::Published(published))),
             Err(VfsError::QuotaExceeded) => self.quota_blocked(),
+            Err(VfsError::Denied | VfsError::ReadOnly) if self.reader => {
+                Ok(Next::Done(CloseOutcome::Closed))
+            }
             // With no durable checkpoint to keep, the refused publication is the close's error.
             Err(error) if self.input.stage.is_none() => Err(error),
             Err(
@@ -1396,9 +1450,57 @@ impl VfsCloseOperation {
                 | VfsError::Quarantined
                 | VfsError::ReadOnly
                 | VfsError::VaultLocked,
-            ) => self.retain(DetachReason::LostLife),
+            ) => self.check_seal(),
             // A transient failure keeps the operation and the last stable bytes.
             Err(error) => Err(error),
+        }
+    }
+
+    fn check_seal(&mut self) -> CloseTurn {
+        let summary = self.summary.as_ref().ok_or(VfsError::Conflict)?;
+        let (scope, instance_id) = (self.input.scope.clone(), summary.instance_id);
+        let lookup = VfsEffect::LookupById { scope, instance_id };
+        self.call(CloseStep::CheckSeal, vfs_call(lookup))
+    }
+
+    /// Recovery keeps only the checkpoint, so edits made after it are sealed into it first.
+    fn seal_edits(&mut self, result: IoResult) -> CloseTurn {
+        let found = match vfs_event(result)? {
+            VfsEvent::Instance(Some(found)) if found.detached.is_none() => found,
+            VfsEvent::Instance(_) => return self.retain(DetachReason::LostLife),
+            other => return Err(unexpected(&other)),
+        };
+        let stage = self.input.stage.clone().ok_or(VfsError::Conflict)?;
+        if matches!(seal_state(&found, &stage), Seal::Current(_)) {
+            return self.retain(DetachReason::LostLife);
+        }
+        // The live row holds all edits of this close; the later writer's close settles the file.
+        if std::mem::replace(&mut self.sealed, true) {
+            return Ok(Next::Done(CloseOutcome::Retained(stage.stage_id)));
+        }
+        let commit = VfsCommitOperation::new(CommitInput {
+            context: self.input.context.clone(),
+            instance_id: found.instance_id,
+            record: NfsStageRecord {
+                generation: found.generation.saturating_add(1),
+                ..stage.clone()
+            },
+            previous: Some(stage),
+        });
+        self.call(CloseStep::Seal, IoCall::child(commit.with_recovery()))
+    }
+
+    /// Retains the row as the seal left it; after a refusal for good, the older checkpoint.
+    fn edits_sealed(&mut self, result: IoResult) -> CloseTurn {
+        match result.child::<[u8; 8], VfsError>()? {
+            Ok(_) => {
+                let stage = self.input.stage.as_ref().ok_or(VfsError::Conflict)?;
+                let read = state_read(&self.stage_keys(stage.stage_id, Some(stage.handle_id)))?;
+                self.call(CloseStep::LiveStage, read)
+            }
+            Err(VfsError::VaultLocked) => self.retain(DetachReason::LostLife),
+            Err(error) if is_transient_close(&error) => Err(error),
+            Err(_) => self.retain(DetachReason::LostLife),
         }
     }
 
@@ -1422,7 +1524,14 @@ impl VfsCloseOperation {
                 .summary
                 .as_ref()
                 .is_some_and(|summary| summary.remaining_opens > 0 && summary.delete_pending);
-        let Some(stage) = self.input.stage.as_ref() else {
+        // A detached instance's handle may name the checkpoint of a newer instance by now.
+        let foreign = |stage: &&NfsStageRecord| {
+            let summary = self.summary.as_ref();
+            summary.is_some_and(|summary| {
+                summary.detached.is_some() && summary.stage_id != Some(stage.stage_id)
+            })
+        };
+        let Some(stage) = self.input.stage.as_ref().filter(|stage| !foreign(stage)) else {
             return Ok(Next::Done(if defer_delete {
                 CloseOutcome::DeleteDeferred
             } else {

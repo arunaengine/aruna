@@ -6,11 +6,12 @@
 use std::future::Future;
 
 use aruna_smb::messages::{LOCK_EXCLUSIVE, LOCK_IMMEDIATE, LOCK_UNLOCK};
-use aruna_smb::status;
+use aruna_smb::{Disposition, ObjectKind, OpenRequest, SmbBackend};
+use aruna_smb::{WriteMode, WriteRequest, status};
 
 use super::smb_client::{DELETE, DIRECTORY, FILE_CREATE, FILE_OPEN, FILE_OPEN_IF, NOT_DIRECTORY};
 use super::smb_client::{READ_ATTRIBUTES, READ_DATA, SmbClient, WRITER};
-use super::{BUCKET, Mounts};
+use super::{BUCKET, Mounts, drop_publishing};
 use crate::shared::{TestResult, WAIT_CAP, wait_until};
 
 /// Past the 1 MiB publication chunk, so FLUSH streams the image in more than one chunk.
@@ -106,6 +107,59 @@ async fn roundtrip_steps(mounts: &Mounts) -> TestResult<()> {
 }
 
 #[tokio::test]
+async fn dropped_flush_settles() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = dropped_steps(&mounts, false).await;
+    mounts.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn dropped_close_settles() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = dropped_steps(&mounts, true).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// A FLUSH or a CLOSE whose caller goes away while it publishes still ends its publication, so
+/// the next save and open of the bucket never wait for it without end.
+async fn dropped_steps(mounts: &Mounts, close: bool) -> TestResult<()> {
+    let context = &mounts.seed.context;
+    let (backend, scope) = mounts.smb_caller(context.clone()).await?;
+    let request = |disposition| OpenRequest {
+        path: "saved.txt".to_string(),
+        disposition,
+        kind: Some(ObjectKind::File),
+        granted: WRITER,
+        share_access: 0,
+        delete_on_close: false,
+    };
+    let write = |data: &'static [u8]| WriteRequest {
+        offset: Some(0),
+        data: data.into(),
+        mode: WriteMode::Overwrite,
+        through: false,
+    };
+    let created = backend.open(&scope, request(Disposition::Create)).await?;
+    let mut handle = created.handle;
+    backend.write(&scope, handle, write(b"first")).await?;
+    if close {
+        drop_publishing(context, backend.close(&scope, handle)).await?;
+        let open = backend.open(&scope, request(Disposition::Open));
+        handle = tokio::time::timeout(WAIT_CAP, open).await??.handle;
+    } else {
+        drop_publishing(context, backend.flush(&scope, handle)).await?;
+        tokio::time::timeout(WAIT_CAP, backend.flush(&scope, handle)).await??;
+    }
+    assert_eq!(mounts.get("saved.txt").await?, b"first");
+    backend.write(&scope, handle, write(b"later")).await?;
+    tokio::time::timeout(WAIT_CAP, backend.close(&scope, handle)).await??;
+    assert_eq!(mounts.get("saved.txt").await?, b"later");
+    Ok(())
+}
+
+#[tokio::test]
 async fn smb_ambiguous_spelling() -> TestResult<()> {
     let mounts = Mounts::start(true, None).await?;
     let result = spelling_steps(&mounts).await;
@@ -194,6 +248,48 @@ async fn marker_steps(mounts: &Mounts, at_create: bool) -> TestResult<()> {
         .open("implicit", READ_ATTRIBUTES, FILE_OPEN, DIRECTORY)
         .await?;
     client.close(parent).await?;
+    Ok(())
+}
+
+// The listing of an uploaded folder goes on after the file the folder rested on is deleted,
+// renamed, moved away or replaced.
+#[tokio::test]
+async fn smb_listing_continues() -> TestResult<()> {
+    let mounts = Mounts::start(true, None).await?;
+    let result = listing_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn listing_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.smb.ok_or("no SMB listener")?;
+    let mut client = SmbClient::login(address, &mounts.keys, BUCKET).await?;
+    mounts.put("new", b"new").await?;
+    for (folder, change) in [
+        ("deleted", None),
+        ("renamed", Some(("renamed\\a", "renamed\\z"))),
+        ("left", Some(("left\\a", "moved"))),
+        ("replaced", Some(("new", "replaced\\a"))),
+    ] {
+        for name in ["a", "b"] {
+            mounts.put(&format!("{folder}/{name}"), b"uploaded").await?;
+        }
+        let listed = client.open(folder, READ_DATA, FILE_OPEN, DIRECTORY).await?;
+        assert_eq!(client.next_name(listed).await?, "a");
+        let (source, target) = change.unzip();
+        let source = source.map_or(format!("{folder}\\a"), str::to_string);
+        let file = client
+            .open(&source, WRITER, FILE_OPEN, NOT_DIRECTORY)
+            .await?;
+        match target {
+            Some(target) => client.rename(file, target, true).await?,
+            None => client.dispose(file).await?,
+        }
+        client.close(file).await?;
+        let next = client.next_name(listed).await;
+        assert_eq!(next.map_err(|error| format!("{folder}: {error}"))?, "b");
+        client.close(listed).await?;
+    }
     Ok(())
 }
 

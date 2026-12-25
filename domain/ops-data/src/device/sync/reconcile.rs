@@ -45,6 +45,9 @@ pub struct Download {
     /// The synced bytes the entry already had, carried so a refused write
     /// cannot lose them.
     pub synced: Option<SyncedBytes>,
+    /// The outbox row of the local version. Its upload covers the remote one, so the row is
+    /// written only with the conflicted copy.
+    pub upload: Option<(&'static str, Key, Value)>,
 }
 
 /// What one reconciled page decided.
@@ -396,8 +399,11 @@ impl ReconcileFolderOperation {
                     local,
                     remote,
                 )?;
-                if upload && self.push_upload(index, relative, false, local, base.as_ref())? {
-                    self.plan.uploads += 1;
+                if upload
+                    && self.push_upload(index, relative, false, local, base.as_ref())?
+                    && let Some(download) = self.plan.downloads.last_mut()
+                {
+                    download.upload = self.writes.pop();
                 }
             }
             SyncAction::Report(entry) => {
@@ -461,6 +467,7 @@ impl ReconcileFolderOperation {
             conflicted: planned.conflicted,
             local: local.map(EntrySide::from_local),
             synced: base.synced.clone(),
+            upload: None,
         });
         self.push_base(
             relative,
@@ -483,11 +490,15 @@ impl ReconcileFolderOperation {
         local: Option<&Observed>,
         base: Option<&SyncBase>,
     ) -> Result<bool, ReconcileError> {
-        // A two-way delete is planned only when the remote head matches the synced base.
-        let remote_version = base
-            .filter(|_| deleted && self.input.folder.mode == FolderMode::TwoWay)
-            .and_then(|base| base.synced.as_ref())
-            .map(|synced| synced.remote_version_id);
+        // A two-way delete is planned only when the remote head matches the synced base; an
+        // upload names the head this pass listed, or the nil id for a key without one.
+        let synced = base.and_then(|base| base.synced.as_ref());
+        let listed = self.input.remote.get(relative);
+        let remote_version = match deleted {
+            true => synced.map(|synced| synced.remote_version_id),
+            false => Some(listed.map_or(Ulid::nil(), |head| head.version_id)),
+        }
+        .filter(|_| self.input.folder.mode == FolderMode::TwoWay);
         let upload = SyncUpload {
             folder_id: self.input.folder.folder_id,
             relative: relative.to_string(),
@@ -1014,7 +1025,7 @@ pub(super) mod pure_tests {
             blake3: Some([5u8; 32]),
             size: local.size,
             local_version: local.version_id,
-            remote_version: None,
+            remote_version: Some(Ulid::nil()),
             queued_at_ms: 1,
             state: UploadState::Failed {
                 reason: reason.to_string(),
@@ -1054,8 +1065,8 @@ pub(super) mod pure_tests {
 
     #[test]
     fn plans_conflict_copy() {
-        // Both sides changed: the local bytes are published and the remote
-        // version is only ever added beside them.
+        // Both sides changed: the remote version is only ever added beside the local bytes,
+        // which are published with that copy and never without it.
         let version = Ulid::from_bytes([3u8; 16]);
         let (operation, base) = operation(
             Some(observed("5-2-2-2")),
@@ -1063,10 +1074,16 @@ pub(super) mod pure_tests {
             Some(head(version, false)),
         );
         let plan = run(operation, base);
-        assert_eq!(plan.uploads, 1);
+        assert_eq!(plan.uploads, 0);
         assert_eq!(plan.downloads.len(), 1);
         assert!(plan.downloads[0].conflicted);
         assert_eq!(plan.downloads[0].guard, WriteGuard::MustNotExist);
+        let (_, _, row) = plan.downloads[0]
+            .upload
+            .as_ref()
+            .expect("the copy queues it");
+        let row = SyncUpload::from_bytes(row).expect("row decodes");
+        assert_eq!(row.remote_version, Some(version));
     }
 
     #[test]
@@ -1135,6 +1152,31 @@ pub(super) mod pure_tests {
             operation.push_upload(0, "paper.txt", true, None, Some(&synced)),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn upload_names_head() {
+        // A two-way upload names the head or delete marker it was planned on, or that there was
+        // none. An upload-only folder publishes over any head.
+        let version = Ulid::from_bytes([4u8; 16]);
+        let local = observed("5-2-2-2");
+        for (remote, named) in [
+            (Some(head(version, false)), version),
+            (Some(head(version, true)), version),
+            (None, Ulid::nil()),
+        ] {
+            for (mode, named) in [
+                (FolderMode::TwoWay, Some(named)),
+                (FolderMode::UploadOnly, None),
+            ] {
+                let (mut operation, _) = operation(None, None, remote.clone());
+                operation.input.folder.mode = mode;
+                let queued = operation.push_upload(0, "paper.txt", false, Some(&local), None);
+                assert_eq!(queued, Ok(true));
+                let row = SyncUpload::from_bytes(&operation.writes[0].2).expect("row decodes");
+                assert_eq!(row.remote_version, named);
+            }
+        }
     }
 
     #[test]

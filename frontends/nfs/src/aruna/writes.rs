@@ -25,7 +25,7 @@ use aruna_ops_data::vfs::{
     VfsLockOperation, VfsMkdirOperation, VfsOpenOperation, VfsReadOperation, VfsRemoveOperation,
     VfsRenameOperation, VfsWriteOperation, stage_scope,
 };
-use aruna_runner::driver::drive;
+use aruna_runner::driver::{drive, drive_owned};
 use bytes::Bytes;
 use tracing::debug;
 use ulid::Ulid;
@@ -205,7 +205,7 @@ impl ArunaNfsBackend {
             return Ok(());
         }
         let (close, detached) = self.close_input(binding, object, &slot).await?;
-        let status = match drive(close, &self.context).await {
+        let status = match drive_owned(close, &self.context).await {
             Ok(outcome) => close_status(outcome, detached),
             // An earlier attempt ended the open, but its outcome never reached the client.
             Err(VfsError::Vfs(VfsFailure::NotFound)) => Err(NfsStat4::Io),
@@ -227,6 +227,18 @@ impl ArunaNfsBackend {
         object: ObjectRef,
         slot: &OpenSlot,
     ) -> Result<(), NfsStat4> {
+        let marker = self.marker_template(binding).await?;
+        // Others may have saved into this open file, so recovery gets all it holds now.
+        let found = self.shared_of(binding, object, slot).await?;
+        let unsealed = found
+            .is_some_and(|found| found.dirty && found.sealed_edit != Some(found.edit_generation));
+        if slot.write
+            && unsealed
+            && let Err(status @ (NfsStat4::Delay | NfsStat4::NoSpace | NfsStat4::Io)) =
+                self.live_commit(binding, object).await
+        {
+            return Err(status);
+        }
         let scope = bucket_scope(binding).map_err(status_of)?;
         let read = LiveStageOperation::new(scope.clone(), object.object_id);
         let stage = drive(read, &self.context).await.map_err(status_of)?;
@@ -239,12 +251,17 @@ impl ArunaNfsBackend {
         };
         // Unstable bytes without a checkpoint leave the name inside the close, under the same
         // state lock, so no writer of another mount joins them in between.
-        let mut close = VfsCloseOperation::new(input)
-            .with_detach_unstable()
-            .with_instance(slot.instance_id);
-        if let Some(put) = self.marker_template(binding).await? {
+        let mut close = VfsCloseOperation::new(input).with_instance(slot.instance_id);
+        if slot.write {
+            close = close.with_detach_unstable();
+        } else {
+            close = close.with_reader();
+        }
+        if let Some(put) = marker {
             close = close.with_parent_marker(put);
         }
+        // An open that only read leaves waiting changes to their writer.
+        let stage = stage.filter(|_| slot.write);
         let stage = match drive(close, &self.context).await {
             Ok(CloseOutcome::Pending) => stage,
             // An earlier attempt ended the open; a live checkpoint of this binding stays.
@@ -270,7 +287,7 @@ impl ArunaNfsBackend {
         slot: OpenSlot,
     ) -> Result<(), NfsStat4> {
         let (close, detached) = self.close_input(binding, object, &slot).await?;
-        let closed = drive(close, &self.context).await;
+        let closed = drive_owned(close, &self.context).await;
         close_status(closed.map_err(status_of)?, detached)
     }
 
@@ -332,6 +349,9 @@ impl ArunaNfsBackend {
             stage,
         };
         let mut close = VfsCloseOperation::new(input).with_instance(slot.instance_id);
+        if !slot.write {
+            close = close.with_reader();
+        }
         if let Some(put) = marker {
             close = close.with_parent_marker(put);
         }
@@ -409,12 +429,9 @@ impl ArunaNfsBackend {
         let scope = bucket_scope(binding).map_err(status_of)?;
         let read = LiveStageOperation::new(scope, object.object_id);
         let previous = drive(read, &self.context).await.map_err(status_of)?;
-        let summary = self.shared_of(binding, object, slot).await?;
         let now_ms = aruna_clock::unix_timestamp_millis();
         let owner = stage_owner(binding);
-        let known = previous.as_ref().map_or(0, |record| record.generation);
-        let running = summary.as_ref().map_or(0, |summary| summary.generation);
-        let generation = known.max(running) + 1;
+        let generation = previous.as_ref().map_or(0, |record| record.generation) + 1;
         let record = match previous.clone() {
             Some(mut record) => {
                 record.generation = generation;
@@ -424,9 +441,7 @@ impl ArunaNfsBackend {
                 record
             }
             None => NfsStageRecord {
-                stage_id: summary
-                    .and_then(|summary| summary.stage_id)
-                    .unwrap_or_else(Ulid::generate),
+                stage_id: Ulid::generate(),
                 handle_id: object.object_id,
                 owner,
                 key: slot.key.clone(),

@@ -14,7 +14,7 @@ pub use remove::{RemoveInput, VfsRemoveOperation};
 pub use rename::{JOINT_MOVE, RenameInput, VfsRenameOperation};
 
 use super::handles::{position_key, retire_rows};
-use super::path::split_parent;
+use super::path::{ancestors, marker_key, split_parent};
 use super::policy::{VfsAccessContext, VfsGrant, grant_of};
 use super::publish::refusal;
 use super::{
@@ -31,7 +31,7 @@ use aruna_core::structs::storage::vfs::{
     decode_handle_id, encode_handle_id,
 };
 use aruna_core::types::{Key, Value};
-use aruna_core::vfs_effects::VfsEvent;
+use aruna_core::vfs_effects::{VfsEvent, WitnessUpdate};
 use ulid::Ulid;
 
 fn bucket_of(context: &VfsAccessContext) -> Result<String, VfsError> {
@@ -129,6 +129,35 @@ fn identity_present(
         head.as_ref(),
         token,
     ))
+}
+
+/// A live object by its head key and life.
+type LiveObject = (String, Ulid);
+
+/// Every directory above `gone` that rests on it takes the first object of `left` below it.
+fn parent_updates(gone: &LiveObject, left: &[LiveObject]) -> Vec<WitnessUpdate> {
+    let mut updates = Vec::new();
+    for key in ancestors(&gone.0) {
+        let below = marker_key(&key);
+        if let Some(kept) = left.iter().find(|(kept, _)| kept.starts_with(&below)) {
+            updates.push(WitnessUpdate {
+                handle_id: None,
+                witness: witness_of(&below, kept),
+                replaced: Some(witness_of(&below, gone)),
+                key,
+            });
+        }
+    }
+    updates
+}
+
+/// How a live object proves the directory whose marker key is `marker`.
+fn witness_of(marker: &str, (key, life_id): &LiveObject) -> DirectoryWitness {
+    let (key, life_id) = (key.clone(), *life_id);
+    match key == marker {
+        true => DirectoryWitness::Marker { life_id },
+        false => DirectoryWitness::Descendant { key, life_id },
+    }
 }
 
 /// The handle rows of an unlink: an instance with opens stays readable as detached, any other
