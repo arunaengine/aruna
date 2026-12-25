@@ -12,9 +12,7 @@ use crate::routes::access::credentials::{
 use crate::server::state::ServerState;
 use aruna_api_core::routes::management_relay::relay_management;
 use aruna_clock::unix_timestamp_secs;
-use aruna_core::structs::identity::auth::{
-    Actor, AuthContext, PathRestriction, Permission, SessionKind,
-};
+use aruna_core::structs::identity::auth::{Actor, AuthContext, PathRestriction, SessionKind};
 use aruna_core::structs::identity::user::session::UserSession;
 use aruna_ops_identity::session::create::{CreateSessionConfig, bound_session_expiry};
 use aruna_ops_identity::session::limit::MakeRoomOperation;
@@ -91,14 +89,6 @@ pub(crate) async fn session_restrictions(
         .await?
         .map(|narrowed| serialize_restrictions(&narrowed))
         .unwrap_or_default();
-    if narrowed
-        .iter()
-        .all(|restriction| restriction.permission == Permission::DENY)
-    {
-        return Err(ServerError::BadRequestReason(
-            "path restrictions need at least one read or write scope".to_string(),
-        ));
-    }
     Ok(Some(narrowed))
 }
 
@@ -328,7 +318,7 @@ mod tests {
     use crate::auth::handle_token;
     use crate::error::TokenError;
     use crate::tests::realms::member_state;
-    use aruna_core::structs::identity::auth::SessionRef;
+    use aruna_core::structs::identity::auth::{Permission, SessionRef};
     use aruna_core::user::id::UserId;
     use axum::response::IntoResponse;
     use tempfile::TempDir;

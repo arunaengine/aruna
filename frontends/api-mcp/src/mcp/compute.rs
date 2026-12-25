@@ -422,7 +422,7 @@ impl McpServer {
             extras,
         )
         .await
-        .map_err(|error| job_error(error.into()))?;
+        .map_err(|error| submit_error(error.into()))?;
         accepted_payload(&self.state, response).await
     }
 
@@ -1048,7 +1048,8 @@ fn submit_error(error: crate::error::ServerError) -> CallToolResult {
         ),
         crate::error::ServerError::Forbidden => explained(
             error,
-            "the caller needs write permission on the group and on the workspace bucket",
+            "the caller needs write permission on the group, on the workspace bucket and on each \
+             mounted folder",
         ),
         error => server_error(error),
     }

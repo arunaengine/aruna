@@ -55,8 +55,8 @@ pub struct SyncStatusSnapshot {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-/// Target conflicts follow the replication manifest timeline: the greatest
-/// `(generation, version_id)` pair is the current version.
+/// Target conflicts follow the head order: only a strictly greater
+/// `(epoch, generation)` replaces the current version; ties keep the existing head.
 pub struct SyncRelationship {
     pub id: Ulid,
     pub source: ArunaArn,

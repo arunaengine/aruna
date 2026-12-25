@@ -1205,8 +1205,8 @@ impl CurrentVersionPointer {
         Ok(Self::new_with_generation(version_id, generation).with_epoch(epoch))
     }
 
-    /// True for an identical replay or a later (original epoch, generation). Different versions
-    /// of one order cannot occur: one coordinator writes each epoch of a key.
+    /// True for an identical replay or a strictly greater (original epoch, generation).
+    /// A different version of equal order keeps the existing head.
     pub fn supersedes(&self, current: Option<&Self>) -> bool {
         current.is_none_or(|current| self == current || self.order() > current.order())
     }

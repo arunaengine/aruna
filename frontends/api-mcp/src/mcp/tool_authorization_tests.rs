@@ -598,3 +598,33 @@ async fn profile_group_scope() {
     let unscoped = unscoped.expect("one group holds the slug").0.0;
     assert_eq!(unscoped["document_id"], ids[2]);
 }
+
+#[tokio::test]
+async fn session_refusal_explains() {
+    let fixture = fixture().await;
+    let input = crate::mcp::compute::StartSessionInput {
+        group_id: fixture.group_id.to_string(),
+        bucket: "lab-data".to_string(),
+        runtime: "python-notebook".to_string(),
+        name: None,
+        idle_after_ms: None,
+        cpu_cores: None,
+        ram_bytes: None,
+        mount_prefix: None,
+        mount_path: None,
+    };
+    let refused = fixture
+        .server
+        .start_session(
+            Extension(crate::mcp::caller(&stranger(&fixture))),
+            Parameters(input),
+        )
+        .await;
+    let body = denied_body(refused, "a non-member cannot start a session");
+    let message = body["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("write permission on the group, on the workspace bucket"),
+        "{message}"
+    );
+    assert!(!message.contains("own that job"), "{message}");
+}

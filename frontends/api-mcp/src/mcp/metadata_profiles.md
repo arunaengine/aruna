@@ -24,25 +24,22 @@ Every Turtle artifact of one Profile is compiled into a single shapes graph.
 
 ## Referring to a Profile
 
-Two IRI forms address the same registered Profile and pin the same revision:
+A registered Profile is addressed by its public IRI:
+`https://w3id.org/aruna/profile/{id}`.
 
-| Form   | Template                              |
-| ------ | ------------------------------------- |
-| Public | `https://w3id.org/aruna/profile/{id}` |
-| Legacy | `https://w3id.org/aruna/{id}`         |
-
-A Dataset opts in by naming one of them in the root entity's `conformsTo`. An
-RO-Crate specification IRI such as `https://w3id.org/ro/crate/1.3` and the
-RO-Crate community profiles under `https://w3id.org/ro/wfrun/` and
-`https://w3id.org/workflowhub/workflow-ro-crate/` are never Profile tags.
+A Dataset opts in by naming a Profile IRI in the root entity's `conformsTo`. An
+RO-Crate specification IRI such as `https://w3id.org/ro/crate/1.3`, the
+community profiles under `https://w3id.org/workflowhub/workflow-ro-crate/`, and
+other IRIs under `https://w3id.org/ro/wfrun/` are not Profile tags.
 Exactly one Profile tag is supported; more than one is rejected.
 
-The built-in repository requirement Profiles need no registered document:
+The built-in Profiles need no registered document:
+`https://w3id.org/ro/wfrun/process/0.5` (Process Run Crate),
 `https://w3id.org/aruna/profiles/repository/zenodo` (the DataCite fields) and
 `https://w3id.org/aruna/profiles/repository/invenio` (the DataCite fields and a
 publisher). Naming one in `conformsTo` validates the Dataset on every write
 with the shapes the node ships; their revision is `builtin`.
-`GET /metadata/repository/kinds` returns these shapes.
+`GET /metadata/repository/kinds` returns the repository requirement shapes.
 
 ## Validation on writes
 

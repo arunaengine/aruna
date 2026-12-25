@@ -694,7 +694,7 @@ administrative path or on the realm group-administration path.
   it already stored.
 
 **Limits**
-- The name is trimmed and must be 1 to 256 characters.
+- The name is trimmed and must be 1 to 256 bytes.
 - Names need not be unique."#,
     request_body(
         content = UpdateGroupRequest,
@@ -728,7 +728,7 @@ administrative path or on the realm group-administration path.
                 ]
             })
         ),
-        (status = 400, description = "Malformed body, the path segment is not a valid ULID, or the name is empty or longer than 256 characters", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the path segment is not a valid ULID, or the name is empty or longer than 256 bytes", body = ErrorResponse),
         (status = 403, description = "Token is path-restricted or belongs to another realm, or the caller administers neither the group nor the realm's groups", body = ErrorResponse),
         (status = 404, description = "No such group on this node", body = ErrorResponse),
         (status = 409, description = "This node is a device, a concurrent write conflicted, or the group's bucket cut over; the latter two are retryable unchanged", body = ErrorResponse)
@@ -1115,8 +1115,8 @@ bucket level and READ on the bucket or listed prefix inside one.
 **Behavior**
 - Entries are folders ending at the delimiter and objects as leaves, scoped to this node, so a
   prefix belonging to another node is rejected.
-- Bucket names are globally unique: naming a bucket owned by another group returns an empty page
-  instead of an error.
+- Bucket names are node-local: naming a bucket owned by another group on this node returns an empty
+  page instead of an error.
 - Only what the caller may read shows, so a page can hold fewer entries than `limit`, also none.
 - Paging is forward-only through an opaque token that must be echoed back unchanged; a response
   without one is the last page."#,
@@ -2072,7 +2072,7 @@ async fn list_bucket_objects(
 ) -> ServerResult<DataPathsResponse> {
     let realm_id = state.get_realm_id();
     let node_id = state.get_node_id();
-    // Bucket names are globally unique; refuse to enumerate a bucket owned by
+    // Bucket names are node-local; refuse to enumerate a bucket owned by
     // another group to avoid leaking its keys under this group's path.
     if get_bucket_group(state, bucket).await? != Some(group_id) {
         return Ok(DataPathsResponse {
