@@ -250,8 +250,8 @@ fn resumed(value: Option<Vec<u8>>) -> (RemoveImportOperation, RemoveTurn) {
     (operation, turn)
 }
 
-/// The planned release of a purged file of rule `import_id`.
-fn planned(import_id: Ulid) -> IoResult {
+/// The queued release of a file of rule `import_id`, which a purge planned or a write replaced.
+fn queued(import_id: Ulid, purged: bool) -> IoResult {
     use aruna_core::structs::storage::blob::BackendLocation;
     let location = BackendLocation {
         backend: BackendRef::Group(cleanup().backend_id),
@@ -268,12 +268,21 @@ fn planned(import_id: Ulid) -> IoResult {
         blob_size: 3,
         hashes: Default::default(),
     };
-    let work = BlobCleanupWork::ReleasePlanned {
-        job_id: Ulid::from_parts(6, 6),
-        location,
-        import_id,
-        version_id: Ulid::from_parts(7, 7),
-        version: String::new(),
+    let (version_id, version) = (Ulid::from_parts(7, 7), String::new());
+    let work = match purged {
+        true => BlobCleanupWork::ReleasePlanned {
+            job_id: Ulid::from_parts(6, 6),
+            location,
+            import_id,
+            version_id,
+            version,
+        },
+        false => BlobCleanupWork::ReleaseRenamed {
+            location,
+            import_id,
+            version_id,
+            version,
+        },
     };
     IoResult::Page {
         rows: vec![(Key::from(vec![1]), work.to_bytes().unwrap().into())],
@@ -286,16 +295,17 @@ fn waits_for_releases() {
     // The release deletes an unversioned file only by the ETag in the rule's row, and the provider
     // bucket goes only without files, so both stay as long as a release is queued.
     let own = Ulid::from_parts(2, 2);
-    let resume = |import_id| {
+    let resume = |import_id, purged| {
         let mut operation = RemoveImportOperation::resume(own);
         operation.first().unwrap();
         let mark: Value = marked(Some(cleanup())).into();
         operation.next(IoResult::Values(vec![Some(mark)])).unwrap();
-        operation.next(planned(import_id))
+        operation.next(queued(import_id, purged))
     };
-    assert!(resume(own).is_err());
+    assert!(resume(own, true).is_err());
+    assert!(resume(own, false).is_err());
     assert!(matches!(
-        resume(Ulid::from_parts(8, 8)),
+        resume(Ulid::from_parts(8, 8), true),
         Ok(Next::Call(IoCall::Page {
             space: IMPORTED_OBJECT_KEYSPACE,
             ..
@@ -307,7 +317,7 @@ fn waits_for_releases() {
     removal.first().unwrap();
     let dropped = child(Ok::<_, ImportRuleError>("bucket".to_string()));
     removal.next(dropped).unwrap();
-    let turn = removal.next(planned(own));
+    let turn = removal.next(queued(own, true));
     assert!(matches!(turn, Ok(Next::Then { calls, .. }) if calls.len() == 1));
 }
 

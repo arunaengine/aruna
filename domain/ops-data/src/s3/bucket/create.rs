@@ -25,7 +25,9 @@ use aruna_core::structs::identity::group_delete::check_group_write;
 use aruna_core::structs::storage::backend_import::BackendImport;
 use aruna_core::structs::storage::backend_import::PLAIN_PATTERN;
 use aruna_core::structs::storage::blob::{BackendRef, BucketInfo};
-use aruna_core::structs::storage::group_backend::{GroupStorage, template_bucket, valid_bucket};
+use aruna_core::structs::storage::group_backend::{
+    BUCKET_DELETING, GroupStorage, template_bucket, valid_bucket,
+};
 use aruna_core::structs::storage::overflow::{BucketLimits, BucketOverflow, overflow_key};
 use aruna_core::structs::storage::routing::{GroupStorageRouting, RoutingTarget};
 use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key, group_key};
@@ -316,6 +318,14 @@ impl CreateBucketOperation {
                 return Err(CreateBucketError::ProviderBucket(ImportRuleError::Invalid(
                     reason,
                 )));
+            }
+            // The check would make the bucket again or leave a test object in it.
+            if storage.bucket_state(&provider) == Some(BUCKET_DELETING) {
+                let reason =
+                    format!("Bucket `{provider}` is still being removed. Try again in a minute.");
+                return Err(CreateBucketError::ProviderBucket(
+                    ImportRuleError::Conflict(reason),
+                ));
             }
             self.provider = Some((storage.backend_id, provider.clone()));
             if self.preflight {

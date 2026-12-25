@@ -285,10 +285,15 @@ impl GroupStorage {
         buckets
     }
 
-    /// Where the parts of an upload wait: the default bucket, else the first checked bucket.
+    /// Where the parts of an upload wait: the default bucket, else the first checked bucket that
+    /// is not being removed.
     pub fn parts_bucket(&self) -> Option<&str> {
-        self.default_bucket()
-            .or_else(|| self.checked_buckets().min())
+        let checked = self.checked_buckets();
+        self.default_bucket().or_else(|| {
+            checked
+                .filter(|bucket| self.bucket_state(bucket) != Some(BUCKET_DELETING))
+                .min()
+        })
     }
 
     /// Folders where Aruna keeps its own objects: the container, or on a storage without a
@@ -478,6 +483,14 @@ mod tests {
         assert!(!record.is_reserved("lab-raw/_parts/a.csv"));
         assert!(record.is_reserved("lab-new/_aruna_backend_probe/01"));
         assert_eq!(record.parts_bucket(), Some("lab-default"));
+        // Without a default bucket no part goes to one that is being removed.
+        let mut split = record.clone();
+        split.public_config.remove(super::DEFAULT_BUCKET);
+        let leaving = super::BUCKET_DELETING.to_string();
+        split
+            .public_config
+            .insert("bucket:lab-a".to_string(), leaving);
+        assert_eq!(split.parts_bucket(), Some("lab-raw"));
         record
             .public_config
             .insert("bucket".to_string(), "fixed".to_string());
