@@ -129,7 +129,7 @@ pub fn supervisor(attempt_dir: &Path) -> Result<(), BackendError> {
     }
     let oom_killed = !cancelled && !timed_out && cgroup_oom(&launch.cgroup);
     let phase = log_failure.unwrap_or_else(|| {
-        if oom_killed && status.code() == Some(0) {
+        if oom_killed && matches!(status.code(), None | Some(0)) {
             AttemptPhase::Failed {
                 reason: OOM_KILLED.to_string(),
             }
