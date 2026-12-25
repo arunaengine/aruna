@@ -109,12 +109,14 @@ impl Operation for RecordCountsOperation {
                     return Ok(Next::Done(Arc::new(counts)));
                 }
                 match kept {
-                    Some((counts, true)) => Ok(Next::Done(counts)),
-                    Some((counts, false)) => Ok(Next::Then {
+                    Some((counts, true)) if self.is_large(&counts) => Ok(Next::Done(counts)),
+                    Some((counts, false)) if self.is_large(&counts) => Ok(Next::Then {
                         output: counts,
                         calls: vec![IoCall::background(CountScanOperation::new())],
                     }),
-                    None => Ok(Next::Call(IoCall::child(CountScanOperation::new()))),
+                    _ => Ok(Next::Call(IoCall::child(CountScanOperation::for_group(
+                        self.group_id,
+                    )))),
                 }
             }
             CountStage::Scan => Ok(Next::Done(result.child::<Counts, MetadataError>()??)),
@@ -144,6 +146,8 @@ enum ScanStage {
 pub struct CountScanOperation {
     pages: PrefixPages,
     counts: Counts,
+    /// A group already seen past one page; a table that still shows it small cannot answer.
+    large_group: Option<GroupId>,
     began_ms: u64,
     now_ms: u64,
     stage: ScanStage,
@@ -151,9 +155,14 @@ pub struct CountScanOperation {
 
 impl CountScanOperation {
     pub fn new() -> Self {
+        Self::for_group(None)
+    }
+
+    fn for_group(large_group: Option<GroupId>) -> Self {
         Self {
             pages: count_pages(None),
             counts: Counts::default(),
+            large_group,
             began_ms: 0,
             now_ms: 0,
             stage: ScanStage::Cached,
@@ -190,7 +199,11 @@ impl Operation for CountScanOperation {
     fn next(&mut self, result: IoResult) -> CountTurn {
         match self.stage {
             ScanStage::Cached => {
-                if let Some((counts, true)) = kept_counts(result)? {
+                if let Some((counts, true)) = kept_counts(result)?
+                    && (self.large_group).is_none_or(|group_id| {
+                        counts.of_group(group_id, None).total() > COUNT_PAGE as u64
+                    })
+                {
                     return Ok(Next::Done(counts));
                 }
                 self.began_ms = self.now_ms;
@@ -214,5 +227,68 @@ impl Operation for CountScanOperation {
                 Ok(Next::Done(std::mem::take(&mut self.counts)))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::metadata_api::metadata_test;
+    use aruna_core::storage_entries::group_updated_key;
+    use aruna_runner::driver::drive;
+    use aruna_runner::testing::write_entries;
+    use aruna_storage::storage::handle::StorageHandle;
+    use ulid::Ulid;
+
+    async fn seed_group(storage: &StorageHandle, group_id: GroupId, count: u64) {
+        let mut value = [0u8; 21];
+        value[0] = 1;
+        let value = Value::from(value.to_vec());
+        let entries = (1..=count)
+            .map(|at| {
+                (
+                    GROUP_UPDATED_KEYSPACE,
+                    group_updated_key(group_id, at, Ulid::from_parts(at, 1)),
+                    value.clone(),
+                )
+            })
+            .collect();
+        write_entries(storage, entries).await;
+    }
+
+    // A group that grows past COUNT_PAGE while the kept table is fresh must trigger a rescan
+    // instead of returning the old small count from the kept table.
+    #[tokio::test]
+    async fn grown_group_recounts() {
+        let test = metadata_test();
+        let storage = &test.context.storage_handle;
+        let large = COUNT_PAGE as u64 + 10;
+        let first = Ulid::from_parts(1, 1);
+        let second = Ulid::from_parts(2, 1);
+        let third = Ulid::from_parts(3, 1);
+        seed_group(storage, first, large).await;
+
+        let initial = drive(RecordCountsOperation::new(None), &test.context)
+            .await
+            .expect("initial count");
+        assert_eq!(initial.of_group(first, None).total(), large);
+
+        seed_group(storage, second, large).await;
+        let grown = drive(RecordCountsOperation::new(Some(second)), &test.context)
+            .await
+            .expect("grown group count");
+        assert_eq!(grown.of_group(second, None).total(), large);
+
+        // The same holds when the kept table is already expired.
+        test.context
+            .graph_handle
+            .as_ref()
+            .expect("graph handle")
+            .expire_caches();
+        seed_group(storage, third, large).await;
+        let expired = drive(RecordCountsOperation::new(Some(third)), &test.context)
+            .await
+            .expect("expired grown group count");
+        assert_eq!(expired.of_group(third, None).total(), large);
     }
 }
