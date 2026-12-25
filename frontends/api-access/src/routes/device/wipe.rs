@@ -66,7 +66,8 @@ for.
   exits 80: data may still be on disk, so the device must not be treated as erased.
 - Every configured node-local filesystem backend is erased, including one relocated outside the
   store root. A backend this process cannot erase, such as object storage, is known before the wipe
-  runs: the answer carries `incomplete_reason` and `exit_code` 80.
+  runs: the answer carries `incomplete_reason` and `exit_code` 80. The same holds for the folder in
+  which Apptainer or Slurm keeps job logs, when it lies outside the erased roots.
 - A container job or session that runs on this device is never stopped by a wipe. While one runs,
   nothing is erased: `incomplete_reason` names it and `exit_code` is 80. Cancel it, or let it end,
   and send the request again once the node is back.
