@@ -130,7 +130,7 @@ impl CoordinatorBackend {
                 return Err(ExecutorError::Cancelled);
             }
         };
-        let finished = match answer {
+        let mut finished = match answer {
             Ok(HostRpcResult::TaskFinished(finished)) => *finished,
             Ok(other) => return Err(engine_error(format!("unexpected answer {other:?}"))),
             Err(ContractError::Cancelled { .. }) => return Err(ExecutorError::Cancelled),
@@ -140,10 +140,12 @@ impl CoordinatorBackend {
             return Err(ExecutorError::Cancelled);
         }
         if let Some(error) = &finished.error {
-            return Err(match finished.retryable {
-                true => engine_error(error.clone()),
-                false => ExecutorError::Unsupported(error.clone()),
-            });
+            match (finished.retryable, finished.exit_code) {
+                (true, _) => return Err(engine_error(error.clone())),
+                (false, None) => return Err(ExecutorError::Unsupported(error.clone())),
+                // A killed task has a code, so the rules of its workflow say what comes next.
+                (false, Some(_)) => finished.stderr_tail.extend(format!("{error}\n").bytes()),
+            }
         }
         self.collect(job.name, finished).await
     }

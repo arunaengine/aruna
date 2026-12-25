@@ -790,6 +790,27 @@ fn failed_child_logs() {
     }
 }
 
+// The code of a child that was killed reaches the engine, whatever its wrapper still wrote.
+#[test]
+fn killed_child_code() {
+    let fixture = Family::new([1; 32]);
+    let mut ran = projection(&fixture, node(2), Vec::new());
+    ran.state = LogicalJobState::Failed;
+    for exit in [None, Some("0"), Some("137")] {
+        let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
+        let mut summary = ChildSummary::from_projection(&ran);
+        summary.exit_code = Some(137);
+        let files = exit.map(|code| ("exit".to_owned(), code.as_bytes().to_vec()));
+        task.collected(summary, files.into_iter().collect())
+            .unwrap();
+        let code = match &task.step {
+            TaskStep::Finished(finished) => finished.exit_code,
+            _ => None,
+        };
+        assert_eq!(code, Some(137), "{exit:?}: {:?}", task.step);
+    }
+}
+
 /// What a task does with a refused child submission.
 #[derive(Debug, PartialEq)]
 enum Outcome {

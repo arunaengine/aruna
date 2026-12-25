@@ -457,6 +457,49 @@ outputs:
     host.finished().await.expect("a clean end");
 }
 
+const GROWING: &str = r#"process GROW {
+    container 'debian:stable-slim'
+    memory { 1.GB * task.attempt }
+    errorStrategy { task.exitStatus == 137 ? 'retry' : 'terminate' }
+    maxRetries 1
+
+    output:
+    path 'grown.txt'
+
+    script:
+    'touch grown.txt'
+}
+
+workflow {
+    GROW()
+}
+"#;
+
+// A step that the cluster killed for lack of memory follows the rules of its workflow: this one
+// tries again with more, once. The run then ends with the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retries_killed_step() {
+    for (killed, success) in [(1, true), (2, false)] {
+        let mut start = snakemake_start();
+        start.source = source(&[("main.nf", GROWING)]);
+        start.entrypoint = "main.nf".into();
+        start.language = Some(WorkflowLanguage::Nextflow);
+        let (mut host, _) = FakeHost::greeted(CoordinatorMode::Run, "run-killed").await;
+        let mut node = MockNode::new(TaskMode::Succeed);
+        node.killed = killed;
+        host.send(&HostToCoordinator::RunStart(start)).await;
+        let finished = drive_run(&mut host, &mut node, None).await;
+        assert_eq!(finished.success, success, "{:?}", finished.error);
+        let memory = (node.tasks.iter()).map(|task| task.resources.memory_bytes);
+        assert_eq!(memory.collect::<Vec<_>>(), [Some(1 << 30), Some(2 << 30)]);
+        if !success {
+            let error = finished.error.expect("the reason");
+            assert!(error.contains("exit status (137)"), "{error}");
+        }
+        host.finished().await.expect("a clean end");
+    }
+}
+
 const PRINTING: &str = r#"process SAY {
     container 'debian:stable-slim'
 

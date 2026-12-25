@@ -1350,10 +1350,14 @@ impl RunTaskOperation {
             task.finished_at_ms = Some(self.now_ms);
             task.stdout_tail = tail("stdout", summary.stdout.as_ref());
             task.stderr_tail = tail("stderr", summary.stderr.as_ref());
+            let mut codes = [exit_code, summary.exit_code].into_iter().flatten();
+            task.exit_code = codes.find(|code| *code != 0);
             let finished = TaskFinished {
-                exit_code: exit_code.filter(|code| *code != 0),
+                exit_code: task.exit_code,
                 error: Some(error),
                 retryable: false,
+                stdout_tail: task.stdout_tail.clone(),
+                stderr_tail: task.stderr_tail.clone(),
                 ..TaskFinished::default()
             };
             return self.change(task, TaskStep::Finished(Box::new(finished)));

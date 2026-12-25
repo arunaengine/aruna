@@ -205,6 +205,8 @@ pub struct MockNode {
     pub away: bool,
     /// The content of every output, in place of one that names its task.
     pub content: Option<&'static str>,
+    /// How many tasks the cluster kills first, as they need more memory.
+    pub killed: usize,
     /// What every Nextflow task prints, of which the node answers only the end.
     pub printed: Option<String>,
     pub files: HashMap<String, Vec<u8>>,
@@ -233,6 +235,7 @@ impl MockNode {
             accepted_code: None,
             away: false,
             content: None,
+            killed: 0,
             printed: None,
             files: HashMap::new(),
             uploads: HashMap::new(),
@@ -462,6 +465,14 @@ impl MockNode {
 
     /// Ends a task with 0 and one made-up file per expected output.
     fn finish(&mut self, task: &StartTask) -> TaskFinished {
+        if self.killed > 0 {
+            self.killed -= 1;
+            return TaskFinished {
+                exit_code: Some(137),
+                error: Some("backend failure: oom-killed".into()),
+                ..TaskFinished::default()
+            };
+        }
         let mut outputs = Vec::new();
         let mut stdout_tail = format!("ran {}\n", task.name).into_bytes();
         if let Some(printed) = &self.printed {

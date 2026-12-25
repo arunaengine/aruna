@@ -13,8 +13,8 @@ use aruna_core::compute::runtimes::{SESSION_CLIENT_MODE, SESSION_HELPER_PATH};
 use aruna_core::compute::{
     AdoptableEvidence, ArtifactEvidence, AttemptPhase, AttemptRef, AttemptStatus, BackendError,
     CancelEvidence, ExecutorKind, FenceContext, GrantedResources, LogLimits, LogTails, NOBODY,
-    NetworkAccess, OutputMatcher, ReconcileEvidence, ResumePoint, StagingMode, TaskOutput,
-    TaskSpec, TombstoneEvidence, TombstoneSpec, UserSpec, literal_prefix,
+    NetworkAccess, OOM_KILLED, OutputMatcher, ReconcileEvidence, ResumePoint, StagingMode,
+    TaskOutput, TaskSpec, TombstoneEvidence, TombstoneSpec, UserSpec, literal_prefix,
 };
 use async_trait::async_trait;
 use bollard::container::{StartContainerResult, StopContainerResult};
@@ -1506,7 +1506,7 @@ fn inspect_to_status(inspect: ContainerInspectResponse) -> AttemptStatus {
             if state.oom_killed == Some(true) && matches!(exit_code, None | Some(0)) =>
         {
             AttemptPhase::Failed {
-                reason: "oom-killed".to_string(),
+                reason: OOM_KILLED.to_string(),
             }
         }
         // No exit code is no evidence about the payload itself, so the daemon,
