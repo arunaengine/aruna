@@ -131,7 +131,8 @@ async fn init_realm(
                 node_location: config.node_location.clone(),
                 node_weight: config.node_weight,
                 node_labels: config.node_labels.clone(),
-            }),
+            })
+            .with_replication_factor(config.metadata_replication_factor),
             driver_ctx.as_ref(),
         )
         .await?;
@@ -400,15 +401,15 @@ async fn replay_until_stopped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_ops_identity::document_repository::GetConfigOperation;
     use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 
-    // A stop accepted before preparation starts must return cleanly without
-    // touching storage or the network, so the caller can release the acquired
-    // resources and report a startup cancellation.
-    #[tokio::test]
-    async fn cancel_stops_preparation() {
+    /// The settings of a first start with `extra` ones, and a context without discovery.
+    async fn first_start(
+        extra: &[(&str, &str)],
+    ) -> (tempfile::TempDir, Config, NetHandle, Arc<DriverContext>) {
         let temp = tempfile::tempdir().expect("temp dir");
-        let map: std::collections::BTreeMap<String, String> = [
+        let mut map: std::collections::BTreeMap<String, String> = [
             (
                 "DATABASE_DIR".to_string(),
                 temp.path().to_str().expect("utf8 path").to_string(),
@@ -422,6 +423,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
+        map.extend((extra.iter()).map(|(name, value)| (name.to_string(), value.to_string())));
         let (config, storage) = crate::startup::resources::resolve_settings(
             aruna_config::settings::read_settings_from(&map).expect("settings parse"),
         )
@@ -452,6 +454,34 @@ mod tests {
             jobs_runtime: None,
             query_handle: None,
         });
+        (temp, config, net, driver_ctx)
+    }
+
+    #[tokio::test]
+    async fn realm_takes_factor() {
+        let (_temp, config, net, driver_ctx) =
+            first_start(&[("METADATA_REPLICATION_FACTOR", "5")]).await;
+        let stop = tokio_util::sync::CancellationToken::new();
+
+        let created = init_realm(&config, &driver_ctx, "Realm", &stop).await;
+
+        assert!(created.expect("the realm is created").is_some());
+        let read = GetConfigOperation::new(config.realm_id);
+        let realm = drive(read, driver_ctx.as_ref())
+            .await
+            .expect("realm config");
+        assert_eq!(realm.metadata_replication.default_replication_factor, 5);
+        let default = (realm.strategies.iter()).find(|strategy| strategy.name == "default");
+        assert_eq!(default.expect("default strategy").replica_count, Some(5));
+        net.shutdown().await;
+    }
+
+    // A stop accepted before preparation starts must return cleanly without
+    // touching storage or the network, so the caller can release the acquired
+    // resources and report a startup cancellation.
+    #[tokio::test]
+    async fn cancel_stops_preparation() {
+        let (_temp, config, net, driver_ctx) = first_start(&[]).await;
         let stop = tokio_util::sync::CancellationToken::new();
         stop.cancel();
 

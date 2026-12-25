@@ -12,7 +12,9 @@ use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE, PROMOTED_KEY_ROW};
-use aruna_core::onboarding::{OnboardingMode, OnboardingPhase, OnboardingSecretError};
+use aruna_core::onboarding::{
+    OnboardingMode, OnboardingPhase, OnboardingSecret, OnboardingSecretError,
+};
 use aruna_core::structs::identity::auth::NodeCapabilities;
 use aruna_core::structs::identity::node_state::{
     BootOrigin, PersistedNodeIdentity, PersistedNodeState, PersistedNodeStatus,
@@ -59,6 +61,9 @@ pub enum IdentityError {
     UnexpectedStorageEvent(String),
 }
 
+/// Prefix of the `NODE_STATE_KEYSPACE` row that keeps the keys of an unanswered enrollment.
+const ENROLLMENT_KEYS_ROW: &[u8] = b"enrollment_keys/";
+
 /// The persisted identity boundary.
 pub struct IdentityStore<H: Handle> {
     storage: H,
@@ -75,6 +80,32 @@ impl<H: Handle> IdentityStore<H> {
 
     pub async fn persist(&self, state: &PersistedNodeState) -> Result<(), IdentityError> {
         persist_node_state(&self.storage, state).await
+    }
+
+    /// The node and issuer key of an enrollment, stored before its first call: the realm may list
+    /// the node although the answer is lost, so a repeat must name the same one.
+    pub(crate) async fn enrollment_keys(
+        &self,
+        secret: &OnboardingSecret,
+    ) -> Result<[SigningKey; 2], IdentityError> {
+        let row = enrollment_row(secret);
+        if let Some(bytes) = read_row(&self.storage, NODE_STATE_KEYSPACE, &row).await? {
+            let keys: [[u8; 32]; 2] =
+                postcard::from_bytes(&bytes).map_err(ConversionError::from)?;
+            return Ok(keys.map(|key| SigningKey::from_bytes(&key)));
+        }
+        let keys = [fresh_signing_key(), fresh_signing_key()];
+        let bytes = keys.each_ref().map(SigningKey::to_bytes);
+        write_row(&self.storage, &row, &bytes).await?;
+        Ok(keys)
+    }
+
+    /// Drops the kept keys of an enrollment once the identity row holds them.
+    pub(crate) async fn drop_enrollment(
+        &self,
+        secret: &OnboardingSecret,
+    ) -> Result<(), IdentityError> {
+        delete_row(&self.storage, &enrollment_row(secret)).await
     }
 
     /// Mints a fresh realm management identity. Only a first boot with no
@@ -130,16 +161,25 @@ impl<H: Handle> IdentityStore<H> {
             }
             PersistedNodeIdentity::Management { .. } | PersistedNodeIdentity::User { .. } => state,
         };
-        let delete = StorageEffect::Delete {
-            key_space: NODE_STATE_KEYSPACE,
-            key: ByteView::from(PROMOTED_KEY_ROW),
-            txn_id: None,
-        };
-        match self.storage.send_effect(Effect::Storage(delete)).await {
-            Event::Storage(StorageEvent::DeleteResult { .. }) => Ok(state),
-            Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
-            other => Err(IdentityError::UnexpectedStorageEvent(format!("{other:?}"))),
-        }
+        delete_row(&self.storage, PROMOTED_KEY_ROW).await?;
+        Ok(state)
+    }
+}
+
+fn enrollment_row(secret: &OnboardingSecret) -> Vec<u8> {
+    [ENROLLMENT_KEYS_ROW, &secret.enrollment_id.to_bytes()].concat()
+}
+
+async fn delete_row(storage: &impl Handle, key: &[u8]) -> Result<(), IdentityError> {
+    let delete = StorageEffect::Delete {
+        key_space: NODE_STATE_KEYSPACE,
+        key: ByteView::from(key),
+        txn_id: None,
+    };
+    match storage.send_effect(Effect::Storage(delete)).await {
+        Event::Storage(StorageEvent::DeleteResult { .. }) => Ok(()),
+        Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
+        other => Err(IdentityError::UnexpectedStorageEvent(format!("{other:?}"))),
     }
 }
 
@@ -275,11 +315,19 @@ pub(crate) async fn persist_node_state(
     storage: &impl Handle,
     node_state: &PersistedNodeState,
 ) -> Result<(), IdentityError> {
-    let value = postcard::to_allocvec(node_state).map_err(ConversionError::from)?;
+    write_row(storage, NODE_STATE_KEY, node_state).await
+}
+
+async fn write_row(
+    storage: &impl Handle,
+    key: &[u8],
+    row: &impl serde::Serialize,
+) -> Result<(), IdentityError> {
+    let value = postcard::to_allocvec(row).map_err(ConversionError::from)?;
     match storage
         .send_effect(Effect::Storage(StorageEffect::Write {
             key_space: NODE_STATE_KEYSPACE,
-            key: ByteView::from(NODE_STATE_KEY),
+            key: ByteView::from(key),
             value: ByteView::from(value),
             txn_id: None,
         }))
