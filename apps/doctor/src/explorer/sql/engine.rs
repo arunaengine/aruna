@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::ffi::{CStr, CString, c_int};
 use std::ops::Bound;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -35,14 +36,16 @@ pub(super) struct Engine {
 impl Engine {
     /// Creates the tables and views, then refuses every statement that is not a read.
     pub(super) fn open(reader: Reader) -> Result<Self, ExplorerError> {
-        const MODULE: Module<'static, KeyspaceTable> = Module::read_only_module();
+        const MODULE: Module<KeyspaceTable> = Module::read_only_module();
         let tables = list_tables(&reader).into_iter().map(Arc::new);
         let source = Arc::new(Source {
             tables: tables.collect(),
             reader,
         });
         let mut connection = Connection::open_in_memory()?;
-        connection.create_module(MODULE_NAME, &MODULE, Some(source.clone()))?;
+        // The source only reads, so a caught panic leaves nothing half changed.
+        let shared = AssertUnwindSafe(source.clone());
+        connection.create_module(MODULE_NAME, &MODULE, Some(shared))?;
         connection.execute_batch(
             "BEGIN; CREATE TABLE tables \
              (name TEXT, stored NUMERIC, raw_value TEXT, hidden_reason TEXT);",
@@ -201,21 +204,23 @@ impl KeyspaceTable {
     }
 }
 
+// SAFETY: only `base` holds raw pointers, and SQLite uses it through the owning connection alone.
+unsafe impl Send for KeyspaceTable {}
+
 // SAFETY: the struct is `repr(C)` and starts with the `sqlite3_vtab` base SQLite expects.
-unsafe impl<'vtab> VTab<'vtab> for KeyspaceTable {
-    type Aux = Arc<Source>;
-    type Cursor = RowCursor;
+unsafe impl VTab for KeyspaceTable {
+    type Aux = AssertUnwindSafe<Arc<Source>>;
+    type Cursor<'a> = RowCursor;
 
     fn connect(
         _db: &mut VTabConnection,
         aux: Option<&Self::Aux>,
-        _module: &[u8],
-        _database: &[u8],
-        table_name: &[u8],
-        _args: &[&[u8]],
+        _module: &str,
+        _database: &str,
+        name: &str,
+        _args: &[&str],
     ) -> rusqlite::Result<(Cow<'static, CStr>, Self)> {
-        let name = String::from_utf8_lossy(table_name);
-        let found = aux.and_then(|source| Some((source.clone(), source.table(&name)?.clone())));
+        let found = aux.and_then(|source| Some((source.0.clone(), source.table(name)?.clone())));
         let (source, table) =
             found.ok_or_else(|| Error::ModuleError(format!("no keyspace {name}")))?;
         let columns = table.columns().map(|column| {
@@ -253,7 +258,7 @@ unsafe impl<'vtab> VTab<'vtab> for KeyspaceTable {
         Ok(true)
     }
 
-    fn open(&'vtab mut self) -> rusqlite::Result<Self::Cursor> {
+    fn open(&self) -> rusqlite::Result<RowCursor> {
         Ok(RowCursor {
             base: sqlite3_vtab_cursor::default(),
             source: self.source.clone(),
@@ -264,7 +269,7 @@ unsafe impl<'vtab> VTab<'vtab> for KeyspaceTable {
     }
 }
 
-impl CreateVTab<'_> for KeyspaceTable {
+impl CreateVTab for KeyspaceTable {
     const KIND: VTabKind = VTabKind::Default;
 }
 
@@ -309,7 +314,7 @@ unsafe impl VTabCursor for RowCursor {
     fn filter(
         &mut self,
         number: c_int,
-        _text: Option<&str>,
+        _text: Option<&CStr>,
         arguments: &Filters<'_>,
     ) -> rusqlite::Result<()> {
         // No comparison with NULL holds, so a join on an empty cell reads nothing.
