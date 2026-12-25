@@ -17,9 +17,7 @@ use run_database::{
 };
 use workflow_graph::ExecutionGraph;
 
-use crate::changes::{
-    LoggedChange, LoggedStart, Relocation, end_runs, logged_starts, replay_pages, timed,
-};
+use crate::changes::{LoggedChange, LoggedStart, Relocation, end_runs, replay_pages, timed};
 use crate::protocol::RpcClient;
 
 /// Forwards each write to the host before it applies it to its own database, so that the

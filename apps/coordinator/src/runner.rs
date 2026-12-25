@@ -93,7 +93,7 @@ async fn prepare_and_run(
     let relocation = Relocation {
         root: workspace.path().to_owned(),
     };
-    // A run that started before resumes nothing in uwe, which refuses a known id: the node
+    // A run that started before takes over nothing in uwe, which refuses a known id: the node
     // answers its finished tasks by their content and goes on with the running ones.
     let (starts, last) = logged_starts(&run_id, &payload.prior_log_pages);
     store.follow_changes(last);
@@ -133,6 +133,7 @@ async fn prepare_and_run(
     settings.cache_namespace = payload.cache_namespace;
     let resumed = payload.resume_lineage.filter(|_| starts == 0);
     settings.resume = resumed.map(uwe::Resume::Run);
+    settings.cache = starts == 0;
     settings.max_pending = payload.max_pending.map(|pending| pending as usize);
     if payload.network_isolated {
         settings.network = Some(NetworkRule {
