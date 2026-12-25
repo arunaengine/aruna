@@ -72,6 +72,7 @@ enum IntakeStep {
     Bucket,
     Allowed(Box<BucketInfo>),
     Put,
+    GiveBack(String),
     Receipt(Box<StoredObject>),
 }
 
@@ -91,6 +92,7 @@ pub struct IntakeOperation {
     auth: Option<AuthContext>,
     key: String,
     now_ms: u64,
+    counted_ms: u64,
     step: IntakeStep,
 }
 
@@ -114,6 +116,7 @@ impl IntakeOperation {
             auth: None,
             key: String::new(),
             now_ms: 0,
+            counted_ms: 0,
             step: IntakeStep::Feature,
         }
     }
@@ -208,6 +211,7 @@ impl Operation for IntakeOperation {
                 let caps = caps(&self.applet, self.visit.guest);
                 let count =
                     CountVisitOperation::new(self.applet.applet_id, &self.visit.pseudonym, caps);
+                self.counted_ms = self.now_ms;
                 self.step = IntakeStep::Count;
                 Ok(Next::Call(IoCall::child(count)))
             }
@@ -265,9 +269,17 @@ impl Operation for IntakeOperation {
                 Ok(Next::Call(IoCall::child(write)))
             }
             IntakeStep::Put => {
-                let stored = result
-                    .child::<StoredObject, GitError>()?
-                    .map_err(git_error)?;
+                let stored = match result.child::<StoredObject, GitError>()? {
+                    // A full group or a placement rule is not the visitor's doing.
+                    Err(GitError::WriteRefused(reason)) => {
+                        let (id, visitor) = (self.applet.applet_id, &self.visit.pseudonym);
+                        let give_back =
+                            CountVisitOperation::giving_back(id, visitor, self.counted_ms);
+                        self.step = IntakeStep::GiveBack(reason);
+                        return Ok(Next::Call(IoCall::retry(give_back, &id.to_bytes())));
+                    }
+                    stored => stored.map_err(git_error)?,
+                };
                 if self.submission.is_none() {
                     return Ok(Next::Done(stored));
                 }
@@ -309,6 +321,11 @@ impl Operation for IntakeOperation {
                 self.step = IntakeStep::Receipt(Box::new(stored));
                 Ok(Next::Call(IoCall::Write(writes)))
             }
+            IntakeStep::GiveBack(reason) => {
+                // The visitor hears why the file was refused also when the count stays.
+                let _ = result.child::<(), AppletError>()?;
+                Err(AppletError::Conflict(reason))
+            }
             IntakeStep::Receipt(stored) => {
                 result.done()?;
                 Ok(Next::Done(*stored))
@@ -324,6 +341,75 @@ impl Operation for IntakeOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_core::calls::ChildOutcome;
+    use aruna_core::stream::BackendStream;
+    use aruna_core::structs::storage::format::Compression;
+    use aruna_core::structs::storage::routing::NodeRouting;
+    use aruna_core::user::id::UserId;
+    use aruna_ops_identity::auth::error::AuthorizeError;
+    use aruna_ops_identity::realm::feature_gate::FeatureGateError;
+    use std::time::UNIX_EPOCH;
+    use ulid::Ulid;
+
+    /// What the write of a hand-in leads to that ended with `written`.
+    fn after_write(
+        written: GitError,
+    ) -> (IntakeOperation, Result<Next<StoredObject>, AppletError>) {
+        let realm = RealmId([2; 32]);
+        let account = UserId::new(Ulid::from_bytes([9; 16]), realm);
+        let mut applet = super::super::change::tests::applet();
+        applet.account = Some(account);
+        applet.role_id = Some(Ulid::from_bytes([8; 16]));
+        applet.grants.submissions = Some(Folder {
+            bucket: "uploads".into(),
+            prefix: String::new(),
+        });
+        let node = GitNode {
+            ids: Some((applet.host_node, realm)),
+            routing: NodeRouting::default(),
+        };
+        let visit = Visit {
+            pseudonym: "ab".into(),
+            guest: false,
+        };
+        let bucket = BucketInfo {
+            group_id: applet.group_id,
+            created_at: UNIX_EPOCH,
+            created_by: account,
+            cors_configuration: None,
+            storage_routing: Vec::new(),
+            placement_policies: Vec::new(),
+            placement_policy_generation: 0,
+            compression: Compression::Off,
+            distribution: None,
+        };
+        let file = ("a.txt", 4, BackendStream::empty());
+        let mut intake = IntakeOperation::new(&node, &applet, visit, file);
+        intake.first().unwrap();
+        for answer in [
+            ChildOutcome::new(Ok::<(), FeatureGateError>(())),
+            ChildOutcome::new(Ok::<(), AppletError>(())),
+            ChildOutcome::new(Ok::<_, GetBucketError>(bucket)),
+            ChildOutcome::new(Ok::<(), AuthorizeError>(())),
+        ] {
+            let next = intake.next(IoResult::Child(answer));
+            assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))), "{next:?}");
+        }
+        let written = ChildOutcome::new(Err::<StoredObject, _>(written));
+        let next = intake.next(IoResult::Child(written));
+        (intake, next)
+    }
+
+    // A full group is not the visitor's doing, so the try is given back; a broken upload counts.
+    #[test]
+    fn refused_write_uncounted() {
+        let (mut intake, next) = after_write(GitError::WriteRefused("full".into()));
+        assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))), "{next:?}");
+        let given = ChildOutcome::new(Ok::<(), AppletError>(()));
+        let refused = AppletError::Conflict("full".into());
+        assert_eq!(intake.next(IoResult::Child(given)), Err(refused));
+        assert!(after_write(GitError::Invalid).1.is_err());
+    }
 
     #[test]
     fn keys_stay_inside() {

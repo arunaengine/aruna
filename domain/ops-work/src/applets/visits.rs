@@ -13,12 +13,13 @@ use super::AppletError;
 
 /// Counts one action of `visitor` (a pseudonym) in one write transaction, so two edges never
 /// both take the last allowed action.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CountVisitOperation {
     applet_id: Ulid,
     visitor: String,
     caps: Caps,
     now_ms: u64,
+    give_back: bool,
     rows: Vec<Key>,
 }
 
@@ -29,7 +30,17 @@ impl CountVisitOperation {
             visitor: visitor.to_string(),
             caps,
             now_ms: 0,
+            give_back: false,
             rows: Vec::new(),
+        }
+    }
+
+    /// Takes one action counted at `counted_ms` off again, in the hour and day it was counted.
+    pub fn giving_back(applet_id: Ulid, visitor: &str, counted_ms: u64) -> Self {
+        Self {
+            now_ms: counted_ms,
+            give_back: true,
+            ..Self::new(applet_id, visitor, Caps::default())
         }
     }
 }
@@ -43,7 +54,9 @@ impl Operation for CountVisitOperation {
     }
 
     fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+        if !self.give_back {
+            self.now_ms = now_ms;
+        }
     }
 
     fn first(&mut self) -> Result<Next<()>, AppletError> {
@@ -90,7 +103,11 @@ impl Operation for CountVisitOperation {
         let writes = (std::mem::take(&mut self.rows).into_iter())
             .zip(counts)
             .map(|(row, count)| {
-                let value = Value::from((count + 1).to_be_bytes().to_vec());
+                let count = match self.give_back {
+                    true => count.saturating_sub(1),
+                    false => count + 1,
+                };
+                let value = Value::from(count.to_be_bytes().to_vec());
                 (APPLETS_KEYSPACE, row, value)
             })
             .collect();
@@ -114,6 +131,26 @@ mod tests {
             .map(|count| Some(Value::from(count.to_be_bytes().to_vec())))
             .collect();
         count.next(IoResult::Values(values))
+    }
+
+    // A refused action leaves the hour and day it was counted in, also when they are over.
+    #[test]
+    fn gives_count_back() {
+        let id = Ulid::from_bytes([1; 16]);
+        let mut count = CountVisitOperation::new(id, "ab", Caps::default());
+        count.stamp(5);
+        let mut back = CountVisitOperation::giving_back(id, "ab", 5);
+        back.stamp(2 * Window::Day.span_ms());
+        assert_eq!(back.first(), count.first());
+        let stored = [2u32, 1, 0].map(|count| Some(Value::from(count.to_be_bytes().to_vec())));
+        let Ok(Next::Call(IoCall::Write(writes))) = back.next(IoResult::Values(stored.into()))
+        else {
+            panic!("the counters are written");
+        };
+        let left: Vec<u32> = (writes.iter())
+            .map(|(_, _, value)| usage_count(Some(value.as_ref())))
+            .collect();
+        assert_eq!(left, [1, 0, 0]);
     }
 
     // Each cap refuses once its window is used up; no cap counts without limit.
