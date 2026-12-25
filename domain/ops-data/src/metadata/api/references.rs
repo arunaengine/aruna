@@ -175,10 +175,9 @@ enum ReferencesStage {
     Graph,
 }
 
-/// Reads one local page of the documents naming the request's IRI as an object, by document id
-/// after `after`; each must be live at the posting's cursor and readable. The read goes on past
-/// hidden documents, and its cursor names a document of the page. An empty first page for a known
-/// graph IRI, or `resolve`, returns one predicate-less summary.
+/// Reads one local page of the live and readable documents that name the request's IRI, by id after
+/// `after`. It goes on past hidden ones, and its cursor names a document of the page. An empty
+/// first page for a known graph IRI, or `resolve`, returns one predicate-less summary.
 #[derive(Debug, PartialEq)]
 pub struct ReferencesOperation {
     realm_id: RealmId,
