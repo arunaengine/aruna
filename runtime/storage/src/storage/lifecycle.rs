@@ -93,6 +93,7 @@ impl FjallStorage {
 
         let (mut sender, receivers) = StorageHandle::new();
         sender.author_series = read_series(&db)?;
+        let usage_shadow = running_rebuild(&db)?;
         sender.cache = Some(Arc::new(HotCache::default()));
         sender.staged = Some(Arc::default());
         let database = db.clone();
@@ -100,6 +101,7 @@ impl FjallStorage {
             .database
             .set(OpenDatabase(Arc::new(move || database.clone())));
         let mut storage = Self::new(Store::new(db), policy, &sender, slow_after, pools);
+        storage.usage_shadow = usage_shadow;
         let channel_closed = sender.metrics.channel_closed.clone();
 
         let worker = thread::spawn(move || {
@@ -157,7 +159,6 @@ impl FjallStorage {
             EFFECT_QUEUE_CAPACITY,
         );
         pool_threads.extend(bulk_threads);
-        let usage_shadow = running_rebuild(&store);
         flush_empty(&store);
         Self {
             store,
@@ -178,7 +179,7 @@ impl FjallStorage {
             txn_parts: HashMap::new(),
             failed_txns: HashMap::new(),
             config_txns: HashSet::new(),
-            usage_shadow,
+            usage_shadow: HashSet::new(),
             usage_views: HashSet::new(),
             txn_rows: HashMap::new(),
             cache: CacheWriter::new(handle.cache.clone()),

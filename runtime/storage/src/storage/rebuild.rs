@@ -13,29 +13,24 @@ use aruna_core::structs::storage::usage::{
     USAGE_SHADOW_PREFIX, UsageDelta, dirty_share_key, global_shard_keys, usage_shadow_key,
 };
 use byteview::ByteView;
-use commonstorage::Readable;
+use commonstorage::{Database, Readable};
 use tracing::warn;
 use ulid::Ulid;
 
 use super::transactions::{CounterChange, PendingChanges, warn_clamped};
-use super::worker::{FjallStorage, Store, iterate_page};
+use super::worker::{FjallStorage, iterate_page};
 
 /// Rows read per page while a rebuild clears or replaces counter rows.
 const REBUILD_PAGE: usize = 1024;
 
 /// The usage keyspace whose rebuild was begun before the last stop and saved its progress.
-pub(super) fn running_rebuild(store: &Store) -> HashSet<&'static str> {
-    let marker = store
-        .existing_keyspace(USAGE_STATS_KEYSPACE)
-        .ok()
-        .flatten()
-        .and_then(|keyspace| store.db.snapshot().get(&keyspace, USAGE_PROGRESS_KEY).ok())
-        .flatten();
-    marker
-        .filter(|value| RebuildProgress::from_bytes(value.as_ref()).is_ok())
-        .map(|_| USAGE_STATS_KEYSPACE)
-        .into_iter()
-        .collect()
+pub(super) fn running_rebuild(db: &Database) -> commonstorage::Result<HashSet<&'static str>> {
+    let marker = match db.existing_keyspace(USAGE_STATS_KEYSPACE)? {
+        Some(rows) => rows.get(USAGE_PROGRESS_KEY)?,
+        None => None,
+    };
+    let running = marker.filter(|value| RebuildProgress::from_bytes(value.as_ref()).is_ok());
+    Ok(running.map(|_| USAGE_STATS_KEYSPACE).into_iter().collect())
 }
 
 /// True for the rebuild marker and the rebuild rows, which are never copied themselves.
