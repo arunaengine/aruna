@@ -36,6 +36,8 @@ pub struct StopTasksOperation {
     run: WorkflowRunRecord,
     serving: (NodeId, aruna_core::structs::identity::realm::RealmId),
     name: Option<String>,
+    /// Leaves out cancelled tasks, whose jobs may still run when their own stop failed.
+    only_running: bool,
     stopped: Vec<String>,
     running: Vec<JobId>,
     failed: bool,
@@ -56,12 +58,18 @@ impl StopTasksOperation {
             run,
             serving,
             name,
+            only_running: false,
             stopped: Vec::new(),
             running: Vec::new(),
             failed: false,
             now_ms: 0,
             step: StopStep::Tasks,
         }
+    }
+
+    pub(crate) fn only_running(mut self) -> Self {
+        self.only_running = true;
+        self
     }
 
     fn cancel_next(&mut self, mut tasks: Vec<WorkflowTaskRecord>) -> StopNext {
@@ -127,11 +135,11 @@ impl Operation for StopTasksOperation {
         match std::mem::replace(&mut self.step, StopStep::Tasks) {
             StopStep::Tasks => {
                 let name = self.name.clone();
+                let bulk = name.is_none() && !self.only_running;
                 // A cancelled task keeps its child when the task's own stop did not reach it.
                 let tasks: Vec<WorkflowTaskRecord> = (tasks_answer(result)?.into_iter())
                     .filter(|task| {
-                        !task.state.is_terminal()
-                            || (name.is_none() && task.state == RunState::Cancelled)
+                        !task.state.is_terminal() || (bulk && task.state == RunState::Cancelled)
                     })
                     .filter(|task| {
                         name.as_ref()
@@ -150,7 +158,8 @@ impl Operation for StopTasksOperation {
                 let mut seen: BTreeSet<JobId> =
                     tasks.iter().filter_map(|task| task.child_job_id).collect();
                 for task in tasks_answer(result)? {
-                    let active = !task.state.is_terminal() || task.state == RunState::Cancelled;
+                    let active = !task.state.is_terminal()
+                        || (!self.only_running && task.state == RunState::Cancelled);
                     if active && task.child_job_id.is_some_and(|job| seen.insert(job)) {
                         tasks.push(task);
                     }

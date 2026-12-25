@@ -51,7 +51,7 @@ use aruna_ops_work::jobs::{FLUSH_INTERVAL_MS, JOB_HEARTBEAT_MS, JOB_MAX_ATTEMPTS
 use aruna_ops_work::workflows::runs::admit::{ReconcileRunOperation, ReconciledRun};
 use aruna_ops_work::workflows::runs::cancel::CancelRunOperation;
 use aruna_ops_work::workflows::runs::recover::{InterruptRunOperation, UnattachedRunsOperation};
-use aruna_ops_work::workflows::runs::run::FinalizeRunOperation;
+use aruna_ops_work::workflows::runs::run::{FinalizeRunOperation, Stops};
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::effect_adapters::job::{JobHost, with_job_host};
 use aruna_runner::jobs::context::JobContext;
@@ -641,7 +641,7 @@ async fn end_run(context: &DriverContext, record: &JobRecord) {
             let interrupt = InterruptRunOperation::new(run_id, true, PROCESS_ENDED);
             match drive(interrupt, context).await {
                 Ok(_) => {
-                    let finalize = FinalizeRunOperation::new(run_id, local).stopping();
+                    let finalize = FinalizeRunOperation::new(run_id, local).stops(Stops::All);
                     drive(finalize, context).await
                 }
                 Err(error) => Err(error),

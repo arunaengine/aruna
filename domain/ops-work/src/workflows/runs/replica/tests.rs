@@ -30,7 +30,7 @@ use ulid::Ulid;
 
 use super::super::control::{Follow, FollowRunOperation};
 use super::super::log::{LineageLogOperation, LoadLogOperation};
-use super::super::run::FinalizeRunOperation;
+use super::super::run::{FinalizeRunOperation, Stops};
 use super::super::tests::runs;
 use super::write::WriteStep;
 use super::*;
@@ -1221,7 +1221,7 @@ fn finalize_owes_copy() {
     let local = (record.node_id, record.realm_id);
     let away = BTreeSet::from([aruna_ops_identity::testing::node(7)]);
     for missed in [Some(away.clone()), Some(BTreeSet::new()), None] {
-        let mut finalize = FinalizeRunOperation::new(record.run_id, local);
+        let mut finalize = FinalizeRunOperation::new(record.run_id, local).stops(Stops::None);
         assert!(matches!(finalize.first(), Ok(Next::Call(IoCall::Child(_)))));
         let restored = ChildOutcome::new(Ok::<_, CatalogError>(()));
         let write = finalize.next(IoResult::Child(restored));

@@ -24,7 +24,7 @@ use aruna_ops_work::workflows::runs::replica::ReplicateLogOperation;
 use aruna_ops_work::workflows::runs::run::{
     AnswerCallOperation, ApplyEventOperation, CANCEL_GRACE, CallNode, Chunk, FinalizeRunOperation,
     FinishRunOperation, Inbound, OpenUploadOperation, PrepareRunOperation, REPLICATE_EVERY,
-    SessionOperation, Uploads, call_failure, claim_digest, finish_outcome, inbound,
+    SessionOperation, Stops, Uploads, call_failure, claim_digest, finish_outcome, inbound,
     prepared_outcome, upload_id,
 };
 use aruna_runner::driver::{DriverContext, drive, drive_owned, node_routing};
@@ -78,7 +78,7 @@ pub(crate) async fn run_workflow(ctx: &JobContext, spec: &WorkflowRunSpec) -> Jo
         // The job settles only once every holder has the final copy or the run's delivery row.
         let mut finalize = FinalizeRunOperation::new(spec.run_id, local);
         if !reported {
-            finalize = finalize.stopping();
+            finalize = finalize.stops(Stops::All);
         }
         if let Err(error) = drive(finalize, &ctx.driver).await {
             return JobRunOutcome::Failed(JobError::retryable(error.to_string()));

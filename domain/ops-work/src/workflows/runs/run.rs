@@ -1294,6 +1294,17 @@ enum FinalizeStep {
     Owe,
 }
 
+/// The jobs that a [`FinalizeRunOperation`] stops first, as an ended run needs none of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stops {
+    /// None: all of them were stopped just before.
+    None,
+    /// Those of tasks that still run by the record: the coordinator reported the end.
+    Running,
+    /// Also those of cancelled tasks, which no coordinator stopped for sure.
+    All,
+}
+
 /// Restores the tasks that a continued run did not repeat, writes its provenance crate (if
 /// terminal) and replicates its final run log to holders.
 /// The holders that missed it go into the run's delivery row, which the prune pass works off.
@@ -1301,8 +1312,7 @@ enum FinalizeStep {
 pub struct FinalizeRunOperation {
     run_id: Ulid,
     local: (NodeId, RealmId),
-    /// First stops the jobs that a run without success still has.
-    stops: bool,
+    stops: Stops,
     step: FinalizeStep,
 }
 
@@ -1311,14 +1321,14 @@ impl FinalizeRunOperation {
         Self {
             run_id,
             local,
-            stops: false,
+            stops: Stops::Running,
             step: FinalizeStep::Run,
         }
     }
 
-    /// For a run that ended before or without a coordinator, which stops the jobs otherwise.
-    pub fn stopping(mut self) -> Self {
-        self.stops = true;
+    /// Which jobs are stopped first, here other than those that still run.
+    pub fn stops(mut self, stops: Stops) -> Self {
+        self.stops = stops;
         self
     }
 
@@ -1334,7 +1344,7 @@ impl Operation for FinalizeRunOperation {
     type Error = CatalogError;
 
     fn first(&mut self) -> Result<Next<()>, CatalogError> {
-        if !self.stops {
+        if self.stops == Stops::None {
             return self.restore();
         }
         self.step = FinalizeStep::Run;
@@ -1344,16 +1354,16 @@ impl Operation for FinalizeRunOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<()>, CatalogError> {
         match std::mem::replace(&mut self.step, FinalizeStep::Replicate) {
             FinalizeStep::Run => {
-                let lost = |run: &WorkflowRunRecord| match run.state {
-                    RunState::Cancelled => true,
-                    RunState::Failed => run.attempts > 1,
-                    _ => false,
-                };
-                let Some(run) = super::run_answer(result)?.filter(lost) else {
+                let Some(run) = super::run_answer(result)?.filter(|run| run.state.is_terminal())
+                else {
                     return self.restore();
                 };
                 self.step = FinalizeStep::Stop;
                 let stop = StopTasksOperation::new(run, self.local, None);
+                let stop = match self.stops {
+                    Stops::Running => stop.only_running(),
+                    Stops::None | Stops::All => stop,
+                };
                 Ok(Next::Call(IoCall::child(stop)))
             }
             FinalizeStep::Stop => {
