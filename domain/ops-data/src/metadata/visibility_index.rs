@@ -422,9 +422,8 @@ impl VisiblePageOperation {
 }
 
 /// The datestamp of the oldest anonymously visible record, for `earliestDatestamp`. Follows
-/// continuations so denied leading candidates do not report an empty repository, and fails
-/// closed once the walk budget is spent without a record. Spent behind one, it answers a day that
-/// is surely not too late.
+/// continuations past denied leading candidates. A walk whose budget is spent fails closed without
+/// a record; behind one it answers a day that is surely not too late.
 #[derive(Debug, PartialEq, Default)]
 pub struct EarliestVisibleOperation {
     pages: usize,
