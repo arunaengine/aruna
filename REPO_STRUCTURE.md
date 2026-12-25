@@ -119,11 +119,11 @@ only lower ones. Each keeps the module paths of the former single crate (`routes
 The operations domains form three groups, one per crate. A domain may use its own
 group and lower groups, and never forms a cycle inside its group:
 
-1. Identity and realm (`domain/ops-identity`): realm, auth, users, groups, session, device, onboarding,
+1. Identity and realm (`domain/ops-identity`): realm, auth, users, groups, session, device node, onboarding,
    secrets, abe, placement, shard, sync, owner index, document repository,
-   endpoint screening, forward, vaults, tasks.
+   endpoint screening, forward, vaults.
 2. Data (`domain/ops-data`): s3, blob, staging, connectors, replication, distribution, metadata,
-   git, shares, vfs.
+   git, device, shares, vfs.
 3. Work and integrations (`domain/ops-work`): jobs, plugins, assistant, notifications, federation,
    harvest, node, workflows, applets, automations.
 
@@ -202,10 +202,10 @@ crates remain forbidden even as dev-dependencies. The current state:
 1. Put a REST handler in `frontends/api-<family>/src/routes/<domain>/<feature>.rs` for the
    execution, access and storage domains (other domains stay flat) and register
    it in that module's `router()` with a `#[utoipa::path]` attribute.
-   `frontends/api/src/routes/mod.rs::rest_api` merges the routers, so the runtime router
+   `frontends/api/src/routes.rs::rest_api` merges the routers, so the runtime router
    and the OpenAPI document cannot diverge.
 2. Put an MCP tool in `frontends/api-mcp/src/mcp/<area>.rs` and register the area router in
-   `frontends/api-mcp/src/mcp/mod.rs::router`. Reuse the operation call of the REST route.
+   `frontends/api-mcp/src/mcp/mod.rs::toolsets`. Reuse the operation call of the REST route.
 3. Map operation errors to responses explicitly, with a `From<Error> for ServerError`
    impl in the route family's file in `frontends/api-core/src/` (for example
    `storage_errors.rs`), since `ServerError` lives there. Test allowed, denied and
