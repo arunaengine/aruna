@@ -127,6 +127,12 @@ async fn serve(
     let head = method == Method::HEAD;
     match (method, param("uploadId")) {
         (Method::GET, _) if param("list-type").is_some() => listed(&fake, &key, param("prefix")),
+        (Method::GET, Some(upload)) => match fake.uploads.contains_key(&upload) {
+            true => {
+                xml("<ListPartsResult><IsTruncated>false</IsTruncated></ListPartsResult>".into())
+            }
+            false => refuse(StatusCode::NOT_FOUND, "NoSuchUpload"),
+        },
         (Method::HEAD | Method::GET, _) => {
             let Some(found) = fake.objects.get(&key) else {
                 return refuse(StatusCode::NOT_FOUND, "NoSuchKey");
@@ -668,6 +674,21 @@ async fn upload_late_write() {
             aruna_core::structs::checksum::Hasher::new_with_bytes(b"uploaded bytes").to_map()
         );
     }
+}
+
+#[tokio::test]
+async fn same_parts_refused() {
+    // A file of another writer with the very same parts is not this upload's own.
+    let (_context, handler, resolved, fake) = tenant().await;
+    let (upload, part) = opened(&handler, &resolved, "raw/a.bin").await;
+    let mut foreign = stored(b"uploaded bytes", &[]);
+    foreign.etag = format!("{}-1", md5_hex(&md5::compute(b"uploaded bytes").0));
+    place(&fake, "tenant/raw/a.bin", foreign);
+    let completed = handler.complete_upload(upload, vec![part], &[], Compression::Off, true);
+    assert!(matches!(
+        completed.await,
+        BlobEvent::Error(BlobError::PathTaken)
+    ));
 }
 
 #[tokio::test]

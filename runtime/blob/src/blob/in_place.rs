@@ -622,6 +622,13 @@ impl BlobHandler {
                     etag = tag;
                 }
                 Err(error) => {
+                    // An upload that is still open left nothing at a tenant path: a file with the
+                    // same parts there is another writer's.
+                    if upload.location.is_external()
+                        && native.is_open(&path, &upload.upload_id).await
+                    {
+                        return Err(error);
+                    }
                     // A completion whose answer was lost leaves the object. Only the ETag of
                     // exactly these parts proves it is this selection, not an earlier one.
                     let expected = multipart_etag(&etags);
