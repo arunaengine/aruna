@@ -147,11 +147,16 @@ impl std::fmt::Debug for ShareLink {
 }
 
 impl ShareLink {
-    /// Whether the link can have been made for `bucket`: one that was created later under the same
-    /// name is another bucket.
-    pub fn knows(&self, bucket: &BucketInfo) -> bool {
-        let created = (bucket.created_at).duration_since(SystemTime::UNIX_EPOCH);
-        created.map_or(0, |created| created.as_secs()) <= self.created_at
+    /// Whether the link can have been made for `bucket`: one that this node created later under the
+    /// same name is another bucket. The id of its `creation` tells the time, as the date of a bucket
+    /// can be that of its first file; a bucket from before such ids has only the date.
+    pub fn knows(&self, bucket: &BucketInfo, creation: Option<Ulid>) -> bool {
+        let created_ms = creation.map(|creation| u128::from(creation.timestamp_ms()));
+        let created_ms = created_ms.unwrap_or_else(|| {
+            let created = (bucket.created_at).duration_since(SystemTime::UNIX_EPOCH);
+            created.map_or(0, |created| created.as_millis())
+        });
+        created_ms <= u128::from(self.id.timestamp_ms())
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {

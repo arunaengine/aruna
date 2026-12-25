@@ -617,17 +617,16 @@ async fn ended_link_refused() {
     assert_eq!(code(listed), "share_unavailable");
 }
 
-/// Dates the bucket on member `on` as created `secs` from now.
-async fn created_later(shared: &Shared, on: usize, secs: u64) {
-    use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
+/// Makes the bucket on member `on` one that was created there after the link.
+async fn created_later(shared: &Shared, on: usize) {
+    use aruna_core::keyspaces::BUCKET_CREATION_KEYSPACE;
     let node = &shared.members.nodes[on];
     let capabilities = NodeCapabilities::user_node(shared.members.realm_id).unwrap();
     let (context, realm_id) = (node.context.clone(), shared.members.realm_id);
     let state = test_state(context, realm_id, node.node_id(), capabilities).await;
-    let mut info = bucket_info(&state, BUCKET).await.unwrap();
-    info.created_at = std::time::SystemTime::now() + std::time::Duration::from_secs(secs);
-    let (key, row) = (BUCKET.as_bytes().to_vec(), info.to_bytes().unwrap());
-    crate::tests::distributed::write(&state, S3_BUCKET_KEYSPACE, key, row).await;
+    let creation = Ulid::from_parts(Ulid::generate().timestamp_ms() + 5_000, 1);
+    let (key, row) = (BUCKET.as_bytes().to_vec(), creation.to_bytes().to_vec());
+    crate::tests::distributed::write(&state, BUCKET_CREATION_KEYSPACE, key, row).await;
 }
 
 // A member whose bucket is newer than the link, as one that joined later, still serves its keys.
@@ -637,11 +636,11 @@ async fn later_member_serves() {
     let shared = shared().await;
     put(&shared, 1, "y.txt", "far").await;
     let (_, opened) = visit(&shared, ShareModeBody::ReadUpload).await;
-    created_later(&shared, 1, 5).await;
+    created_later(&shared, 1).await;
     let issued = ticket(&shared, &opened, "y.txt").await.unwrap();
     assert_eq!(fetch(&shared, &issued).await.unwrap(), b"far");
     let issued = ticket(&shared, &opened, "y.txt").await.unwrap();
-    created_later(&shared, 0, 5).await;
+    created_later(&shared, 0).await;
     for refused in [
         fetch(&shared, &issued).await.map(drop),
         ticket(&shared, &opened, "y.txt").await.map(drop),

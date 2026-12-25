@@ -935,7 +935,7 @@ async fn real_run(
     use aruna_ops_work::jobs::lifecycle::submit_external::IngressNode;
     use aruna_ops_work::workflows::runs::run::{
         AnswerCallOperation, ApplyEventOperation, CallNode, FinishRunOperation, Inbound,
-        PrepareRunOperation, Prepared, SessionOperation, inbound,
+        PrepareRunOperation, Prepared, SessionOperation, inbound, session_name,
     };
     use aruna_runner::driver::drive;
 
@@ -980,7 +980,7 @@ async fn real_run(
         disabled: Default::default(),
     };
     loop {
-        let frame = drive(SessionOperation::receive(run_id), &context).await;
+        let frame = drive(SessionOperation::receive(session_name(&record)), &context).await;
         let frame = frame
             .expect("the session answers")
             .expect("the run ends before the channel");
@@ -996,7 +996,7 @@ async fn real_run(
                     .unwrap();
             }
             Inbound::Finished(finished) => {
-                break drive(FinishRunOperation::reported(run_id, &finished), &context)
+                break drive(FinishRunOperation::reported(&record, &finished), &context)
                     .await
                     .unwrap();
             }

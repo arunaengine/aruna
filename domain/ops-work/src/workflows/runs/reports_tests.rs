@@ -73,7 +73,7 @@ async fn ended_run(runs: &Runs, run: WorkflowRunRecord, logged: bool) -> Workflo
                 .unwrap();
         }
     }
-    let finish = FinishRunOperation::new(run.run_id, RunState::Succeeded, None);
+    let finish = FinishRunOperation::new(&run, RunState::Succeeded, None);
     drive(finish, context).await.unwrap()
 }
 

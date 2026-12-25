@@ -11,6 +11,7 @@ use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowError, Workfl
 use aruna_workflow::{
     Attempt, AttemptGuard, Connection, CoordinatorTransport, WorkflowRuntime, WorkflowSettings,
 };
+use aruna_workflow_contract::host::HostRpcResult;
 use aruna_workflow_contract::preflight::WorkflowSource;
 use aruna_workflow_contract::{
     ContractError, CoordinatorMode, CoordinatorToHost, HostRpcRequest, HostToCoordinator,
@@ -297,6 +298,44 @@ async fn drives_run_sessions() {
     let gone = runtime.serve(receive()).await;
     let unknown = WorkflowError::UnknownSession("run-1".into());
     assert_eq!(gone, WorkflowAnswer::Received(Err(unknown)));
+}
+
+// A new start of a run ends the coordinator of the earlier one: what is sent to that one late
+// reaches nobody. A report of the same run goes on.
+#[tokio::test]
+async fn new_start_replaces() {
+    let transport = Scripted::new(&[]);
+    let runtime = WorkflowRuntime::new(transport.clone(), &settings(10));
+    let open = |session: &str, mode| WorkflowEffect::Open {
+        session: session.into(),
+        mode,
+        run_id: "1".into(),
+        claim_token_digest: "digest".into(),
+    };
+    let send = |session: &str| WorkflowEffect::Send {
+        session: session.into(),
+        message: HostToCoordinator::RpcResponse {
+            call_id: 1,
+            result: HostRpcResult::StorageStat { entry: None },
+        },
+    };
+    for (session, mode) in [
+        ("report-1", CoordinatorMode::Report),
+        ("run-1-1", CoordinatorMode::Run),
+        ("run-1-2", CoordinatorMode::Run),
+    ] {
+        let opened = runtime.serve(open(session, mode)).await;
+        assert_eq!(opened, WorkflowAnswer::Opened(Ok(())));
+    }
+    let gone = WorkflowError::UnknownSession("run-1-1".into());
+    let late = runtime.serve(send("run-1-1")).await;
+    assert_eq!(late, WorkflowAnswer::Sent(Err(gone)));
+    for session in ["report-1", "run-1-2"] {
+        let sent = runtime.serve(send(session)).await;
+        assert_eq!(sent, WorkflowAnswer::Sent(Ok(())));
+    }
+    runtime.shutdown().await;
+    assert_eq!(transport.closed.load(Ordering::SeqCst), 3);
 }
 
 // A shutdown closes every idle preflight worker and open session through its guard, and the

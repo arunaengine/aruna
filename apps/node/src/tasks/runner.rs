@@ -51,7 +51,7 @@ use aruna_ops_work::jobs::{FLUSH_INTERVAL_MS, JOB_HEARTBEAT_MS, JOB_MAX_ATTEMPTS
 use aruna_ops_work::workflows::runs::admit::{ReconcileRunOperation, ReconciledRun};
 use aruna_ops_work::workflows::runs::cancel::CancelRunOperation;
 use aruna_ops_work::workflows::runs::recover::{InterruptRunOperation, UnattachedRunsOperation};
-use aruna_ops_work::workflows::runs::run::FinalizeRunOperation;
+use aruna_ops_work::workflows::runs::run::{FinalizeRunOperation, Stops};
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::effect_adapters::job::{JobHost, with_job_host};
 use aruna_runner::jobs::context::JobContext;
@@ -94,6 +94,12 @@ pub fn spawn_job(runtime: &Arc<JobsRuntime>, context: Arc<DriverContext>, record
     let shutdown = runtime.shutdown_signal();
     let turns = runtime.turns();
     tokio::spawn(async move {
+        let _ended = slot.ended;
+        // A run has one coordinator and one start at a time. The earlier start notices within a
+        // flush that its claim is lost, and only then this one touches the run.
+        if let (JobPayload::WorkflowRun(_), Some(earlier)) = (&record.payload, slot.earlier) {
+            earlier.cancelled().await;
+        }
         // Only builds that unwind get past a panic: `supervise` fails the attempt and this guard
         // frees the slot. A release build aborts, and the next start counts the attempt.
         let _ = AssertUnwindSafe(run_job(
@@ -289,12 +295,17 @@ pub async fn recover_until_stopped(
         }
     }
 
+    let holder = context.net_handle.as_ref().map(|net| net.node_id());
     let mut recovered = 0;
     for job_id in job_ids {
         if stopped() {
             break;
         }
-        let recovery = drive(RecoverJobOperation::new(job_id, now_ms), context)
+        let mut recover = RecoverJobOperation::new(job_id, now_ms);
+        if let Some(holder) = holder {
+            recover = recover.for_holder(holder);
+        }
+        let recovery = drive(recover, context)
             .await
             .map_err(|error| error.to_string())?;
         match recovery {
@@ -635,7 +646,10 @@ async fn end_run(context: &DriverContext, record: &JobRecord) {
         Err(error) if CancelRunOperation::expected_error(&error) => {
             let interrupt = InterruptRunOperation::new(run_id, true, PROCESS_ENDED);
             match drive(interrupt, context).await {
-                Ok(_) => drive(FinalizeRunOperation::new(run_id, local), context).await,
+                Ok(_) => {
+                    let finalize = FinalizeRunOperation::new(run_id, local).stops(Stops::All);
+                    drive(finalize, context).await
+                }
                 Err(error) => Err(error),
             }
         }

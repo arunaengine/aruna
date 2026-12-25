@@ -127,7 +127,16 @@ pub fn supervisor(attempt_dir: &Path) -> Result<(), BackendError> {
         kill_cgroup(&launch.cgroup)?;
         wait_empty(&launch.cgroup, Duration::from_secs(5))?;
     }
-    let phase = log_failure.unwrap_or_else(|| exit_phase(status, cancelled, timed_out));
+    let oom_killed = !cancelled && !timed_out && cgroup_oom(&launch.cgroup);
+    let phase = log_failure.unwrap_or_else(|| {
+        if oom_killed && status.code() == Some(0) {
+            AttemptPhase::Failed {
+                reason: "oom-killed".to_string(),
+            }
+        } else {
+            exit_phase(status, cancelled, timed_out)
+        }
+    });
     write_json(
         &attempt_dir.join("status.json"),
         &StatusRecord {
@@ -363,6 +372,17 @@ fn kill_cgroup(cgroup: &Path) -> Result<(), BackendError> {
     }
 }
 
+fn cgroup_oom(cgroup: &Path) -> bool {
+    let Ok(events) = std::fs::read_to_string(cgroup.join("memory.events")) else {
+        return false;
+    };
+    events.lines().any(|line| {
+        line.strip_prefix("oom_kill ")
+            .and_then(|count| count.trim().parse::<u64>().ok())
+            .is_some_and(|count| count > 0)
+    })
+}
+
 fn exit_phase(status: ExitStatus, cancelled: bool, timed_out: bool) -> AttemptPhase {
     if cancelled {
         AttemptPhase::Cancelled
@@ -537,5 +557,15 @@ mod tests {
         assert!(punch_result(Err(Errno::OPNOTSUPP)).unwrap());
         assert!(punch_result(Err(Errno::NOSYS)).unwrap());
         assert!(punch_result(Err(Errno::IO)).is_err());
+    }
+
+    #[test]
+    fn reads_cgroup_oom() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!cgroup_oom(dir.path()));
+        std::fs::write(dir.path().join("memory.events"), "low 0\noom_kill 0\n").unwrap();
+        assert!(!cgroup_oom(dir.path()));
+        std::fs::write(dir.path().join("memory.events"), "oom 1\noom_kill 2\n").unwrap();
+        assert!(cgroup_oom(dir.path()));
     }
 }

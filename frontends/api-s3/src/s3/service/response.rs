@@ -23,7 +23,8 @@ use aruna_ops_data::s3::object::put::PutObjectResult;
 use aruna_runner::driver::{DriverContext, drive};
 use s3s::dto::{
     CompleteMultipartUploadOutput, DeleteObjectOutput, DeleteObjectsOutput, DeletedObject, ETag,
-    Error as S3DeleteError, GetObjectOutput, HeadObjectOutput, LastModified, PutObjectOutput,
+    Error as S3DeleteError, GetObjectOutput, HeadObjectInput, HeadObjectOutput, LastModified,
+    PutObjectOutput, TimestampFormat,
 };
 use s3s::{S3ErrorCode, S3Response, S3Result, s3_error};
 use std::str::FromStr;
@@ -83,6 +84,35 @@ macro_rules! apply_kept {
 }
 
 apply_kept!(GetObjectOutput, HeadObjectOutput);
+
+/// Sets the headers that a HEAD asked for, as `response-content-disposition`: the S3 library does
+/// this for a GET only.
+pub(super) fn apply_asked(output: &mut HeadObjectOutput, asked: HeadObjectInput) {
+    let expires = asked.response_expires.and_then(|expires| {
+        let mut text = Vec::new();
+        expires.format(TimestampFormat::HttpDate, &mut text).ok()?;
+        String::from_utf8(text).ok()
+    });
+    for (field, value) in [
+        (&mut output.cache_control, asked.response_cache_control),
+        (
+            &mut output.content_disposition,
+            asked.response_content_disposition,
+        ),
+        (
+            &mut output.content_encoding,
+            asked.response_content_encoding,
+        ),
+        (
+            &mut output.content_language,
+            asked.response_content_language,
+        ),
+        (&mut output.content_type, asked.response_content_type),
+        (&mut output.expires, expires),
+    ] {
+        *field = value.or(field.take());
+    }
+}
 
 /// What an object keeps of its upload: the metadata of the user and the headers for its readers.
 pub(super) fn object_metadata(

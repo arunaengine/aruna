@@ -7,17 +7,18 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::id::NodeId;
 use aruna_core::jobs::JobRunOutcome;
-use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
+use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::JobError;
-use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord};
+use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord, work_key};
 use aruna_core::types::Key;
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect};
 use ulid::Ulid;
 
 use super::run::{ended_outcome, session_name, wake_call, workflow_answer};
-use super::{RunChange, change_call, changed};
+use super::tasks::decode_work;
+use super::{RunChange, changed, start_call};
 use crate::workflows::CatalogError;
 
 /// What an interrupted attempt leaves behind.
@@ -62,6 +63,7 @@ pub fn interrupt_outcome(
 #[derive(Debug, PartialEq)]
 enum RecoverStep {
     Read,
+    Work(Box<WorkflowRunRecord>),
     Change,
     Close(Interrupted),
 }
@@ -75,6 +77,8 @@ pub struct InterruptRunOperation {
     reason: String,
     /// The finished work the attempt found when it began; `None` when it never began.
     begun: Option<u64>,
+    /// The number of the attempt; one that a later attempt replaced changes nothing.
+    attempt: Option<u32>,
     progressed: bool,
     step: RecoverStep,
 }
@@ -86,6 +90,7 @@ impl InterruptRunOperation {
             final_attempt,
             reason: reason.into(),
             begun: None,
+            attempt: None,
             progressed: false,
             step: RecoverStep::Read,
         }
@@ -94,7 +99,32 @@ impl InterruptRunOperation {
     /// Lets an attempt that began with `begun` go on past the last one when it finished more work.
     pub fn since(mut self, begun: Option<&WorkflowRunRecord>) -> Self {
         self.begun = begun.map(finished_work);
+        self.attempt = begun.map(|begun| begun.attempts);
         self
+    }
+
+    fn settle(
+        &mut self,
+        record: &WorkflowRunRecord,
+        repeated: u64,
+    ) -> Result<Next<Interrupted>, CatalogError> {
+        let old = self.begun.map(|begun| begun + repeated);
+        self.progressed = old.is_some_and(|old| finished_work(record) > old);
+        let last = self.final_attempt && !self.progressed;
+        let state = interrupted_state(record, last);
+        let error = match state {
+            RunState::Unknown => Some(format!(
+                "the coordinator ended without a result: {}",
+                self.reason
+            )),
+            _ => None,
+        };
+        self.step = RecoverStep::Change;
+        Ok(Next::Call(start_call(
+            self.run_id,
+            self.attempt,
+            vec![RunChange::State { state, error }],
+        )))
     }
 }
 
@@ -111,24 +141,30 @@ impl Operation for InterruptRunOperation {
         match std::mem::replace(&mut self.step, RecoverStep::Change) {
             RecoverStep::Read => {
                 let record = super::run_answer(result)?.ok_or(CatalogError::NotFound)?;
+                if self
+                    .attempt
+                    .is_some_and(|attempt| attempt < record.attempts)
+                {
+                    return Ok(Next::Done(Interrupted::Retry));
+                }
                 if record.state.is_terminal() {
                     self.step = RecoverStep::Close(Interrupted::Ended(record.state));
-                    return Ok(Next::Call(close(self.run_id)));
+                    return Ok(Next::Call(close(&record)));
                 }
-                self.progressed = (self.begun).is_some_and(|begun| finished_work(&record) > begun);
-                let last = self.final_attempt && !self.progressed;
-                let state = interrupted_state(&record, last);
-                let error = match state {
-                    RunState::Unknown => Some(format!(
-                        "the coordinator ended without a result: {}",
-                        self.reason
-                    )),
-                    _ => None,
-                };
-                Ok(Next::Call(change_call(
-                    self.run_id,
-                    vec![RunChange::State { state, error }],
-                )))
+                if record.attempts > 1 && self.begun.is_some() {
+                    self.step = RecoverStep::Work(Box::new(record));
+                    return Ok(Next::Call(IoCall::Read(vec![(
+                        RUN_LOG_KEYSPACE,
+                        work_key(self.run_id),
+                    )])));
+                }
+                self.settle(&record, 0)
+            }
+            RecoverStep::Work(record) => {
+                // A further start repeats what earlier ones finished, by their jobs or the cache.
+                let taken = result.value()?.and_then(|bytes| decode_work(&bytes));
+                let cached: u64 = record.steps.iter().map(|step| step.cached).sum();
+                self.settle(&record, taken.unwrap_or(0) + cached)
             }
             RecoverStep::Change => {
                 let record = changed(result)?;
@@ -139,7 +175,7 @@ impl Operation for InterruptRunOperation {
                     _ => Interrupted::Retry,
                 };
                 self.step = RecoverStep::Close(outcome);
-                Ok(Next::Call(close(self.run_id)))
+                Ok(Next::Call(close(&record)))
             }
             // The run's state is settled before this step. A failed close only means this node
             // holds no such session or runs no coordinator, so every close result ends it.
@@ -213,9 +249,9 @@ impl Operation for UnattachedRunsOperation {
     }
 }
 
-fn close(run_id: Ulid) -> IoCall {
+fn close(run: &WorkflowRunRecord) -> IoCall {
     let effect = WorkflowEffect::Close {
-        session: session_name(run_id),
+        session: session_name(run),
     };
     IoCall::Effect(Box::new(Effect::Workflow(Box::new(effect))))
 }
