@@ -85,6 +85,8 @@ pub struct PlanRunOperation {
     request: RunRequest,
     source: Option<(WorkflowSource, String, Option<WorkflowLanguage>)>,
     settings: BTreeMap<String, ArunaStepSettings>,
+    /// The names that the tasks of each step of a composed workflow carry.
+    step_names: BTreeMap<String, Vec<String>>,
     pending_inputs: Vec<PinnedInput>,
     plan: RunPlan,
     tasks: Vec<SimTask>,
@@ -185,7 +187,8 @@ impl Operation for PlanRunOperation {
                     return Ok(Next::Done(std::mem::take(&mut self.plan)));
                 };
                 self.source = Some((source, WIR_ENTRY.into(), Some(WorkflowLanguage::Wir)));
-                self.settings = named_settings(lowering.step_settings, &lowering.step_names);
+                self.settings = lowering.step_settings;
+                self.step_names = lowering.step_names;
                 self.next_input()
             }
             PlanStep::Inputs => {
@@ -264,6 +267,7 @@ impl PlanRunOperation {
             request,
             source: None,
             settings: BTreeMap::new(),
+            step_names: BTreeMap::new(),
             pending_inputs,
             plan: RunPlan::default(),
             tasks: Vec::new(),
@@ -417,7 +421,7 @@ impl PlanRunOperation {
                 self.markers.insert(id);
             }
             let step = task["step"].as_str().unwrap_or_default().to_owned();
-            let settings = self.settings.get(&step);
+            let settings = self.settings_for(&step);
             let vault = self.vault_need(task);
             self.tasks.push(SimTask {
                 id,
@@ -485,9 +489,24 @@ impl PlanRunOperation {
         VaultNeed::Known(bound)
     }
 
+    /// The settings of the tasks named `step`, found as a run finds them. Steps that share a name
+    /// but not their settings give none, and a run refuses them.
+    fn settings_for(&self, step: &str) -> Option<&ArunaStepSettings> {
+        let named = |name: &String| {
+            let prefix = step.strip_suffix(name.as_str());
+            prefix.is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(['.', ':']))
+        };
+        let steps = (self.step_names.iter()).filter(|(_, names)| names.iter().any(named));
+        let own: Vec<_> = steps.map(|(step, _)| self.settings.get(step)).collect();
+        match own.as_slice() {
+            [] => self.settings.get(step),
+            [first, rest @ ..] => first.filter(|_| rest.iter().all(|other| other == first)),
+        }
+    }
+
     fn preview_key(&self, task: &SimTask) -> PreviewKey {
         let local = self.node.local;
-        let settings = self.settings.get(&task.step);
+        let settings = self.settings_for(&task.step);
         let tags = site_tags(None, settings, self.request.placement_site.clone());
         let network_open = settings.is_some_and(|s| s.execution.network == Some(true));
         let vault = match &task.vault {
@@ -534,7 +553,7 @@ impl PlanRunOperation {
                 description: None,
             })
             .collect();
-        let settings = self.settings.get(&task.step);
+        let settings = self.settings_for(&task.step);
         let mut tags: BTreeMap<String, String> =
             site_tags(None, settings, self.request.placement_site.clone())
                 .into_iter()
@@ -840,20 +859,6 @@ fn pinned_reads(task: &Value, pins: &[(String, PinnedInput)]) -> Vec<(String, Pi
         reads.push((path, pin.clone()));
     }
     reads
-}
-
-/// The settings of each step, also under the names that the tasks of its tool carry.
-fn named_settings(
-    settings: BTreeMap<String, ArunaStepSettings>,
-    names: &BTreeMap<String, Vec<String>>,
-) -> BTreeMap<String, ArunaStepSettings> {
-    let mut named = settings.clone();
-    for (step, own) in settings {
-        for name in names.get(&step).into_iter().flatten() {
-            named.entry(name.clone()).or_insert_with(|| own.clone());
-        }
-    }
-    named
 }
 
 /// The ceilings of a simulated task; the step's `aruna` settings win over the workflow's.
