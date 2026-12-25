@@ -124,9 +124,21 @@ impl BlobHandler {
         }
         let path = self.object_path(location)?;
         let operator = self.operator_from_location(location)?;
-        self.delete_path(&operator, &path).await?;
-        Box::pin(self.abort_uploads(location, &path)).await?;
+        self.drop_unfinished(&operator, location, &path).await?;
         self.release_reservation(location).await
+    }
+
+    /// Deletes the object of an unfinished write at Aruna's own `path` and aborts its provider
+    /// uploads; each is tried also when the provider refuses the other.
+    pub(super) async fn drop_unfinished(
+        &self,
+        operator: &opendal::Operator,
+        location: &BackendLocation,
+        path: &str,
+    ) -> Result<(), BlobError> {
+        let deleted = self.delete_path(operator, path).await;
+        let aborted = Box::pin(self.abort_uploads(location, path)).await;
+        deleted.and(aborted)
     }
 
     /// Aborts the provider uploads under an in-place target and keeps any object there.
@@ -200,8 +212,13 @@ impl BlobHandler {
             }
             Err(error) => return BlobEvent::Error(error),
         }
+        // Until the target row replaces the reservation, a cleanup would take it for a leftover.
+        let held = self.hold_reservation(ulid);
         let reserved = match plain {
             Some(_) => Ok(template),
+            None if held.is_none() => Err(BlobError::WriteError(
+                "too many active blob reservations".to_string(),
+            )),
             None => self.reserve_bucket(&resolved.backend, &template).await,
         };
         let location = match reserved {
@@ -784,14 +801,18 @@ impl BlobHandler {
                 .map_err(|_| BlobError::DeleteError("timed out aborting the upload".into()))??;
             // A tenant path keeps what it holds but this upload's own reservation where the storage
             // keeps versions; only Aruna's own target is deleted.
-            match upload.location.is_external() {
-                true => (native.unreserve(&path, &upload.location.ulid.to_string())).await?,
+            let cleaned = match upload.location.is_external() {
+                true => (native.unreserve(&path, &upload.location.ulid.to_string())).await,
                 false => {
                     let operator = self.operator_from_location(&upload.location)?;
-                    self.delete_path(&operator, &path).await?;
+                    self.delete_path(&operator, &path).await
                 }
+            };
+            // The provider ended the upload, so it never opens again; the queue repeats the rest.
+            match cleaned {
+                Ok(()) => self.release_reservation(&upload.location).await?,
+                Err(error) => tracing::warn!(%error, "The target of an aborted upload stays"),
             }
-            self.release_reservation(&upload.location).await?;
             // After the release, which removes the reservation row, so this work stays queued.
             self.queue_discard(&upload).await
         }

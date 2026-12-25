@@ -103,6 +103,8 @@ pub struct AbortUploadOperation {
     skip_status_check: bool,
     resume_abort: bool,
     idle_ms: Option<u64>,
+    /// The provider ended the upload and dropped its parts.
+    ended: bool,
     cleanup: WriteCleanup<AbortUploadError>,
 }
 
@@ -173,6 +175,7 @@ impl AbortUploadOperation {
             skip_status_check: false,
             resume_abort: false,
             idle_ms: None,
+            ended: false,
             cleanup: WriteCleanup::default(),
         }
     }
@@ -204,8 +207,12 @@ impl AbortUploadOperation {
         }
     }
 
-    /// Reopens the upload, then reports `error`.
+    /// Reopens the upload, then reports `error`. One that ended at the provider stays aborting,
+    /// and the upload sweep finishes it.
     fn reset(&mut self, error: AbortUploadError) -> Turn<()> {
+        if self.ended {
+            return Err(error);
+        }
         self.cleanup.set_error(error);
         self.state = AbortUploadState::ResetUpload;
         let reset = ResetUpload {
@@ -231,7 +238,10 @@ impl AbortUploadOperation {
 
     fn backend_aborted(&mut self, event: Event) -> Turn<()> {
         match event.into_blob() {
-            Ok(BlobEvent::UploadAborted) => self.read_upload_parts(),
+            Ok(BlobEvent::UploadAborted) => {
+                self.ended = true;
+                self.read_upload_parts()
+            }
             Ok(BlobEvent::Error(error)) => self.reset(error.into()),
             _ => self.reset(AbortUploadError::InvalidOperationState),
         }
@@ -710,7 +720,18 @@ mod pure_tests {
 
             let turn = operation.next(IoResult::Event(Box::new(Event::blob(answer))));
             match aborted {
-                true => assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. })))),
+                true => {
+                    assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
+                    // Its provider parts are gone, so a later failure does not reopen it.
+                    let empty = IoResult::Page {
+                        rows: Vec::new(),
+                        next: None,
+                    };
+                    operation.next(empty).unwrap();
+                    let failed = AbortUploadError::StorageError(StorageError::CommitFailed);
+                    let failed = ChildOutcome::new(Err::<(), _>(failed));
+                    assert!(operation.next(IoResult::Child(failed)).is_err());
+                }
                 false => {
                     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
                     assert_eq!(operation.state, AbortUploadState::ResetUpload);
