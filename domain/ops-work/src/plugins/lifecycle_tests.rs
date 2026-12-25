@@ -4,10 +4,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::plugins::account::{AccountChange, EnsureRole, Teardown};
+use crate::plugins::account::{AccountChange, EnsureAccount, EnsureRole, Teardown};
 use crate::plugins::calls::*;
 use crate::plugins::grants::role_paths;
 use crate::plugins::test_support::{group_role, install_as, install_request};
+use aruna_core::plugin_installs::InstallGuard;
 use aruna_core::structs::identity::admin_audit::AuditIndex;
 use aruna_core::structs::identity::auth::{PathRestriction, Permission as Access};
 use aruna_core::time::{unix_timestamp_millis, unix_timestamp_secs};
@@ -359,6 +360,22 @@ async fn keeps_admin_deactivation() {
     drive(stop, ctx).await.unwrap();
     assert!(!repair_install(ctx, node, realm, &installed).await.unwrap());
     assert!(fixture.account(&installed).await.unwrap().is_deactivated());
+
+    // So it does if it comes while a repair runs. Only what a person asks for switches it on.
+    let mut change = AccountChange::of((actor, &auth), &installed, 1);
+    let asked = change.guard;
+    let (install_id, revision) = (installed.install_id, installed.revision);
+    let repair = InstallGuard::Repair {
+        install_id,
+        revision,
+    };
+    for (guard, stays) in [(repair, true), (asked, false)] {
+        change.guard = guard;
+        let ensure = EnsureAccount::new(change.clone(), "plugin".to_string());
+        assert_eq!(drive(ensure, ctx).await.is_err(), stays);
+        let account = fixture.account(&installed).await.unwrap();
+        assert_eq!(account.is_deactivated(), stays);
+    }
 }
 
 #[tokio::test]
