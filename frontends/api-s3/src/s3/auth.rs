@@ -259,7 +259,8 @@ impl S3Access for AuthProvider {
         }
 
         // Reuse this request context for ordinary and per-object policy checks.
-        let extras = request_extras(cx, &operation_name);
+        let narrows = user_access.session.is_some();
+        let extras = request_extras(cx, &operation_name, narrows);
 
         // DeleteObjects checks its body keys in the handler after these credential checks.
         if cx.s3_op().name() != "DeleteObjects" {
@@ -291,7 +292,7 @@ impl S3Access for AuthProvider {
         }
         // The tags are answered from a HEAD, so a policy that denies a HEAD denies them too.
         if operation_name == "GetObjectTagging" {
-            let head = request_extras(cx, "HeadObject");
+            let head = request_extras(cx, "HeadObject", narrows);
             let permission = &required_permission;
             let admit =
                 AuthorizeOperation::new(self.realm_id, &auth_context, &path, permission, head);
@@ -357,7 +358,11 @@ pub(super) fn map_authorize_error(error: AuthorizeError) -> s3s::S3Error {
 /// Threads the S3 operation, query parameters (last value wins), and an
 /// allowlisted, lowercased header subset into the policy context. Object bytes
 /// are never buffered, so the body stays absent.
-fn request_extras(cx: &S3AccessContext<'_>, operation_name: &str) -> PolicyRequestExtras {
+fn request_extras(
+    cx: &S3AccessContext<'_>,
+    operation_name: &str,
+    session_narrows: bool,
+) -> PolicyRequestExtras {
     let mut params = BTreeMap::new();
     if let Some(query) = cx.uri().query() {
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
@@ -378,6 +383,7 @@ fn request_extras(cx: &S3AccessContext<'_>, operation_name: &str) -> PolicyReque
         params,
         headers,
         body: None,
+        session_narrows,
     }
 }
 
@@ -824,8 +830,11 @@ impl AuthProvider {
             };
             routed.map_err(|error| crate::s3::error::guard_error(&error))?;
         }
-        // The issuer signs the credential id, so a share link's visit stays a share session.
-        let session = (delegation.credential_id)
+        // The issuer signs the credential id: it names the session of the caller's key, and a
+        // share link's visit stays a share session.
+        let (access_key, key_session) =
+            (delegation.credential()).map_err(|error| denied(&error.to_string()))?;
+        let share = (delegation.credential_id)
             .strip_prefix(SHARE_CREDENTIAL_PREFIX)
             .map(|sid| SessionRef {
                 sid: sid.to_string(),
@@ -837,7 +846,7 @@ impl AuthProvider {
             user_id: delegation.user_id,
             realm_id: self.realm_id,
             path_restrictions: delegation.restrictions.clone(),
-            session,
+            session: share.clone().or_else(|| key_session.clone()),
         };
         let path = match listing {
             true => {
@@ -851,14 +860,14 @@ impl AuthProvider {
                 &key,
             ),
         };
-        let extras = request_extras(cx, operation);
+        let extras = request_extras(cx, operation, key_session.is_some());
         // A forwarded listing needs READ, every forwarded write WRITE, on this node's path.
         let required = match action {
             Action::Read => Permission::READ,
             Action::Write => Permission::WRITE,
         };
         let user_access = UserAccess {
-            access_key: delegation.credential_id.clone(),
+            access_key: access_key.to_string(),
             user_identity: delegation.user_id,
             group_id: delegation.group_id,
             secret: EncryptedS3Secret::empty(),
@@ -866,6 +875,7 @@ impl AuthProvider {
             path_restrictions: delegation.restrictions.clone(),
             issued_by: *delegation.issuer.as_bytes(),
             revoked_at: None,
+            session: key_session,
         };
         let authorized = drive(
             AuthorizeOperation::new(
@@ -895,7 +905,7 @@ impl AuthProvider {
             nonce: delegation.nonce,
             payload: delegation.payload.clone(),
             copy_read,
-            share: auth_context.session.is_some().then_some(auth_context),
+            share: share.is_some().then_some(auth_context),
         });
         cx.extensions_mut().insert(user_access);
         Ok(())
@@ -927,7 +937,7 @@ impl AuthProvider {
 
         let path = object_permission_path(self.realm_id, group_id, self.node_id, &bucket, &key);
 
-        let extras = request_extras(cx, cx.s3_op().name());
+        let extras = request_extras(cx, cx.s3_op().name(), false);
         drive(
             AuthorizeOperation::new(
                 self.realm_id,
@@ -954,6 +964,7 @@ impl AuthProvider {
             path_restrictions: None,
             issued_by: *self.node_id.as_bytes(),
             revoked_at: None,
+            session: None,
         });
         Ok(())
     }
@@ -1103,6 +1114,7 @@ impl AuthProvider {
             path_restrictions: grant.auth.path_restrictions.clone(),
             issued_by: *self.node_id.as_bytes(),
             revoked_at: None,
+            session: None,
         };
         Ok((user_access, permit, grant))
     }

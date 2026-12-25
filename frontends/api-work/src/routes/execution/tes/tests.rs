@@ -75,6 +75,7 @@ fn credential(group_id: Ulid) -> UserAccess {
         path_restrictions: None,
         issued_by: *node_id().as_bytes(),
         revoked_at: None,
+        session: None,
     }
 }
 

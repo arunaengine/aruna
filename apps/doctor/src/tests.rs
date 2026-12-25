@@ -234,6 +234,7 @@ pub(crate) mod fixtures {
                     expiry: SystemTime::now() + DEFAULT_CREDENTIAL_TTL,
                     path_restrictions: None,
                     issued_by: *config.node_id.as_bytes(),
+                    session: None,
                 },
                 node.net.credential_encryption_key(),
             ),

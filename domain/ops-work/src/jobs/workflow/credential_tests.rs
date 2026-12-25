@@ -88,6 +88,7 @@ fn stored(spec: &ExecutionSpec, record: &JobRecord, expiry: SystemTime) -> UserA
         path_restrictions: Some(operation.restrictions),
         issued_by: *node().as_bytes(),
         revoked_at: None,
+        session: None,
     };
     access
         .encrypt_secret(&key(), "stored secret", [3; 24])

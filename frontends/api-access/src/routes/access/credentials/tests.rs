@@ -86,6 +86,7 @@ async fn revoke_state() -> (TempDir, Arc<ServerState>, AuthContext, String) {
                 expiry: SystemTime::now() + Duration::from_secs(3600),
                 path_restrictions: None,
                 issued_by: *node_id.as_bytes(),
+                session: None,
             },
             state.credential_encryption_key().clone(),
         ),

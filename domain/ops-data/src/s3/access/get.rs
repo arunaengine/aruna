@@ -93,6 +93,7 @@ mod test {
             path_restrictions: None,
             issued_by: [0u8; 32],
             revoked_at: None,
+            session: None,
         };
 
         let _ = storage_handle
