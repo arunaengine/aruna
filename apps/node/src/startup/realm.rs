@@ -197,28 +197,32 @@ async fn join_realm(
         .first()
         .map(|endpoint| endpoint.id)
         .or_else(|| config.peer_nodes.first().copied());
-    if matches!(phase, OnboardingPhase::Bootstrapped) {
-        fetch_core_documents(
+    let waits = async {
+        if matches!(phase, OnboardingPhase::Bootstrapped) {
+            fetch_core_documents(
+                driver_ctx,
+                &config.node_state,
+                &config.realm_id,
+                bootstrap_peer,
+                config.onboarding_sync_timeout(),
+            )
+            .await?;
+        }
+        wait_for_placement(
             driver_ctx,
-            &config.node_state,
-            &config.realm_id,
+            config.realm_id,
+            config.node_id,
+            config.device_owner(),
             bootstrap_peer,
             config.onboarding_sync_timeout(),
         )
-        .await?;
-    }
-    if stop.is_cancelled() {
+        .await
+    };
+    // A peer that does not answer can take minutes; the next start asks it again.
+    let Some(joined) = stop.run_until_cancelled(waits).await else {
         return Ok(None);
-    }
-    wait_for_placement(
-        driver_ctx,
-        config.realm_id,
-        config.node_id,
-        config.device_owner(),
-        bootstrap_peer,
-        config.onboarding_sync_timeout(),
-    )
-    .await?;
+    };
+    joined?;
     if stop.is_cancelled() {
         return Ok(None);
     }
@@ -402,6 +406,7 @@ async fn replay_until_stopped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_core::structs::identity::node_state::PersistedNodeIdentity;
     use aruna_ops_identity::document_repository::GetConfigOperation;
     use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 
@@ -489,6 +494,25 @@ mod tests {
         let result = prepare(&config, &driver_ctx, &net, &stop).await;
 
         assert!(matches!(result, Ok(None)));
+        net.shutdown().await;
+    }
+
+    // A stop ends a join whose bootstrap peer never answers, however long it may still wait.
+    #[tokio::test]
+    async fn stop_ends_join() {
+        let (_temp, mut config, net, driver_ctx) = first_start(&[]).await;
+        let owner = UserId::nil(config.realm_id);
+        config.node_state.identity = PersistedNodeIdentity::User { owner };
+        config.peer_nodes = vec![iroh::SecretKey::from_bytes(&[7u8; 32]).public()];
+        let stop = tokio_util::sync::CancellationToken::new();
+        let phase = OnboardingPhase::Bootstrapped;
+
+        // The join is polled first, so the stop comes while it waits for its peer.
+        let join = join_realm(&config, &driver_ctx, &net, &phase, &stop);
+        let stopped = async { tokio::join!(join, async { stop.cancel() }) };
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), stopped).await;
+
+        assert!(matches!(ended, Ok((Ok(None), ()))), "the join went on");
         net.shutdown().await;
     }
 

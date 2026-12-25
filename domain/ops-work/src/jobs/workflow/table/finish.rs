@@ -325,14 +325,15 @@ impl FinishTableOperation {
             Ok(false) => {
                 let (realm_id, _) = self.ids;
                 let cutoff = UserCutoffOperation::new(realm_id, &self.finish.job.auth.user_id);
-                self.call(Step::Cutoff, IoCall::child(cutoff.sessions()))
+                self.call(Step::Cutoff, IoCall::child(cutoff))
             }
             Ok(true) => Err(refused("the job's owner is deactivated")),
             Err(error) => Err(retry(error)),
         }
     }
 
-    /// A cutoff after the admitting token revokes the job; its lifetime alone does not.
+    /// An end of all access after the admitting token revokes the job; its lifetime and other
+    /// sign-outs do not.
     fn cutoff_checked(&mut self, result: IoResult) -> FinishNext {
         let job = &self.finish.job;
         match result.child::<Option<u64>, ArunaBearerError>()? {

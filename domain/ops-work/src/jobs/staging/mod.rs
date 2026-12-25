@@ -135,6 +135,8 @@ pub(super) enum ItemFailure {
     System(String),
     /// Ends the whole job, such as a replaced destination bucket.
     Lasting(String),
+    /// The job was stopped while the file was copied; a later run copies it again.
+    Stopped(String),
 }
 
 impl From<IoError> for ItemFailure {
@@ -162,7 +164,7 @@ impl From<ItemFailure> for PageFailure {
     /// A system failure retries the page; any other ends the job.
     fn from(failure: ItemFailure) -> Self {
         match failure {
-            ItemFailure::System(message) => Self::Retry(message),
+            ItemFailure::System(message) | ItemFailure::Stopped(message) => Self::Retry(message),
             ItemFailure::Denied(message)
             | ItemFailure::Stage(message)
             | ItemFailure::Lasting(message) => Self::Permanent(message),

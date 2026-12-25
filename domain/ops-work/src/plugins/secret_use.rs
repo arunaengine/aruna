@@ -326,6 +326,7 @@ impl ReleaseSecret {
             headers: BTreeMap::new(),
             body: None,
             session: None,
+            session_narrows: false,
         })
     }
 

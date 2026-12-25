@@ -425,9 +425,20 @@ impl JoinWrite {
                 }
             }
         };
-        let request_id = match &op {
-            AdminDocumentOperation::GroupJoinRequested { request } => request.request_id,
+        let (request_id, notice_event) = match &op {
+            AdminDocumentOperation::GroupJoinRequested { request } => (
+                request.request_id,
+                Some(ResourceEvent::GroupJoinRequested {
+                    group_id: self.input.group_id,
+                    request_id: request.request_id,
+                    actor_user_id: self.input.actor.user_id,
+                }),
+            ),
             AdminDocumentOperation::GroupJoinDecided { decision } => {
+                let was_member = auth
+                    .roles
+                    .values()
+                    .any(|role| role.assigned_users.contains(&decision.user_id));
                 for role_id in &decision.role_ids {
                     let role = auth
                         .roles
@@ -437,17 +448,21 @@ impl JoinWrite {
                     // A newly assigned DENY rule can narrow the member's existing READ scopes.
                     self.deny |= added && role.permissions.values().any(|p| *p == Permission::DENY);
                 }
-                decision.request_id
+                let notice = (matches!(decision.kind, JoinDecisionKind::Approved)
+                    && !was_member
+                    && !decision.role_ids.is_empty())
+                .then_some(ResourceEvent::GroupMemberAdded {
+                    group_id: self.input.group_id,
+                    affected_user: decision.user_id,
+                    actor_user_id: self.input.actor.user_id,
+                });
+                (decision.request_id, notice)
             }
             _ => return Err(GroupJoinError::UnexpectedEvent),
         };
-        let notifications = if matches!(op, AdminDocumentOperation::GroupJoinRequested { .. }) {
-            route_resource_event(
-                &ResourceEvent::GroupJoinRequested {
-                    group_id: self.input.group_id,
-                    request_id,
-                    actor_user_id: self.input.actor.user_id,
-                },
+        let notifications = match notice_event {
+            Some(notice_event) => route_resource_event(
+                &notice_event,
                 RoutingContext {
                     group_auth: Some(&auth),
                     realm_auth: None,
@@ -455,9 +470,8 @@ impl JoinWrite {
                 },
                 self.input.now_ms,
                 &mut self.ids,
-            )
-        } else {
-            Vec::new()
+            ),
+            None => Vec::new(),
         };
         let event =
             state.apply_operation(&self.input.actor, op, self.ids.mint(self.input.now_ms))?;
@@ -529,7 +543,7 @@ impl JoinWrite {
     }
 
     /// Wakes the document outbox drain after the commit, and the notification drain when a
-    /// request notified the owners; a failed timer leaves the durable outbox retryable.
+    /// request or approval emitted notices; a failed timer leaves the durable outbox retryable.
     fn finish(&mut self) -> Result<Next<JoinRequestState>, GroupJoinError> {
         let output = self.result.take().ok_or(GroupJoinError::NotFinished)?;
         let mut calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
@@ -865,5 +879,118 @@ mod pure_tests {
         }
         let (_, turn) = decide(values);
         assert!(matches!(turn, Ok(Next::Done(_))));
+    }
+
+    #[test]
+    fn approval_notifies_member() {
+        let realm_id = RealmId::from_bytes([27; 32]);
+        let group_id = Ulid::from_bytes([23; 16]);
+        let actor = Actor {
+            node_id: iroh::SecretKey::from_bytes(&[21; 32]).public(),
+            user_id: UserId::local(Ulid::from_bytes([21; 16]), realm_id),
+            realm_id,
+        };
+        let member = Actor {
+            user_id: UserId::local(Ulid::from_bytes([22; 16]), realm_id),
+            ..actor.clone()
+        };
+        let auth_doc =
+            GroupAuthorizationDocument::default_group_doc(actor.user_id, realm_id, group_id);
+        let group = Group {
+            group_id,
+            realm_id,
+            display_name: "Group".into(),
+            owner: actor.user_id,
+            roles: auth_doc.roles.keys().copied().collect(),
+        };
+        let mut reducer = AdminDocumentState::new(AdminDocumentTarget::Group { group_id });
+        reducer
+            .apply_operation(
+                &actor,
+                AdminDocumentOperation::GroupCreated {
+                    realm_id,
+                    display_name: "Group".into(),
+                    owner: actor.user_id,
+                },
+                Ulid::generate(),
+            )
+            .unwrap();
+        for role in auth_doc.roles.values() {
+            reducer
+                .apply_operation(
+                    &actor,
+                    AdminDocumentOperation::GroupRoleCreated {
+                        role: AdminRoleDefinition::from(role),
+                    },
+                    Ulid::generate(),
+                )
+                .unwrap();
+        }
+        let request_id = Ulid::from_bytes([25; 16]);
+        reducer
+            .apply_operation(
+                &member,
+                AdminDocumentOperation::GroupJoinRequested {
+                    request: JoinRequest {
+                        request_id,
+                        group_id,
+                        user_id: member.user_id,
+                        message: None,
+                        created_at: 1,
+                    },
+                },
+                Ulid::generate(),
+            )
+            .unwrap();
+        let config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+        let values: Vec<Option<Value>> = vec![
+            Some(group.to_bytes(&actor).unwrap().into()),
+            Some(auth_doc.to_bytes(&actor).unwrap().into()),
+            Some(reducer_state_entry(&reducer).unwrap().2),
+            Some(config.to_bytes(&actor).unwrap().into()),
+        ];
+        let mut operation = JoinWrite::new(GroupJoinInput {
+            actor: actor.clone(),
+            auth: AuthContext {
+                user_id: actor.user_id,
+                realm_id,
+                path_restrictions: None,
+                session: None,
+            },
+            group_id,
+            action: JoinAction::Decide {
+                request_id,
+                approve: true,
+                role_ids: BTreeSet::new(),
+                reason: None,
+            },
+            now_ms: 2,
+        });
+        operation.first().unwrap();
+        let Ok(Next::Call(IoCall::Write(writes))) = operation.next(IoResult::Values(values)) else {
+            panic!("expected one atomic write batch");
+        };
+        let notices: Vec<_> = writes
+            .iter()
+            .filter(|(space, _, _)| *space == aruna_core::keyspaces::NOTIFICATION_OUTBOX_KEYSPACE)
+            .collect();
+        assert_eq!(notices.len(), 1);
+        let record = NotificationOutboxRecord::from_bytes(&notices[0].2).unwrap();
+        assert_eq!(record.record.recipient, member.user_id);
+        assert!(matches!(
+            record.record.kind,
+            aruna_core::structs::execution::notification::NotificationKind::AddedToGroup {
+                group_id: notified_group,
+                actor_user_id,
+            } if notified_group == group_id && actor_user_id == actor.user_id
+        ));
+        let mut turn = operation.next(IoResult::Done);
+        if let Ok(Next::Call(IoCall::Delete(_))) = turn {
+            turn = operation.next(IoResult::Done);
+        }
+        let Ok(Next::Then { calls, .. }) = turn else {
+            panic!("expected post-commit drain calls: {turn:?}");
+        };
+        assert_eq!(calls.len(), 2);
     }
 }

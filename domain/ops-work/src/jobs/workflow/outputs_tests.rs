@@ -1211,3 +1211,18 @@ fn area_skips_journal() {
         assert!(printed.contains(&expected), "{printed}");
     }
 }
+
+// Output capture keeps the job record's stored session for request policies.
+#[test]
+fn capture_keeps_session() {
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+    let mut scope = scope_of(spec(), true);
+    let session = Some(SessionRef {
+        sid: "sess-1".to_string(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    });
+    Arc::make_mut(&mut scope.record).session = session.clone();
+    assert_eq!(scope.auth().session, session);
+}

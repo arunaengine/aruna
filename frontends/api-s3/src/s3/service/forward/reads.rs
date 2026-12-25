@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use aruna_core::member_read::MemberBody;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use aruna_core::structs::storage::distribution::DistributionBinding;
+use aruna_core::structs::storage::distribution::delegation::credential_id;
 use aruna_ops_data::s3::object::member::read::{
     MemberCallOperation, MemberFailure, MemberKey, MemberRead, MemberReadOperation, MemberRefusal,
     MemberTextOperation,
@@ -90,7 +91,7 @@ pub fn delegated_caller(user: &UserAccess) -> DelegatedCaller {
     DelegatedCaller {
         user_id: user.user_identity,
         group_id: user.group_id,
-        credential_id: user.access_key.clone(),
+        credential_id: credential_id(user),
         restrictions: user.path_restrictions.clone(),
         credential_expiry: unix_secs(user.expiry),
     }
