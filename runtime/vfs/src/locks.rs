@@ -136,6 +136,15 @@ fn unlock(held: &mut Vec<ByteLock>, released: &ByteLock) -> Result<(), VfsFailur
     Ok(())
 }
 
+/// Adds a granted lock: an NFS one replaces what its owner held in its range, SMB locks stack.
+fn hold(held: &mut Vec<ByteLock>, lock: ByteLock) -> Result<(), VfsFailure> {
+    if lock.protocol == VfsProtocol::Nfs {
+        unlock(held, &lock)?;
+    }
+    held.push(lock);
+    Ok(())
+}
+
 fn piece(lock: &ByteLock, start: u64, end: u64) -> ByteLock {
     let length = match end {
         u64::MAX => u64::MAX,
@@ -165,7 +174,7 @@ impl VfsHandle {
                 if let Some(holder) = conflict(&trial, lock)? {
                     return Ok(VfsEvent::LockConflict { holder });
                 }
-                trial.push(*lock);
+                hold(&mut trial, *lock)?;
             }
             instance.locks = trial;
             return Ok(VfsEvent::Done);
@@ -174,7 +183,7 @@ impl VfsHandle {
             if let Some(holder) = conflict(&instance.locks, &lock)? {
                 return Ok(VfsEvent::LockConflict { holder });
             }
-            instance.locks.push(lock);
+            hold(&mut instance.locks, lock)?;
         }
         Ok(VfsEvent::Done)
     }
