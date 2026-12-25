@@ -592,6 +592,38 @@ async fn rebind_keeps_edits() {
     assert_eq!(read(&handle, instance_id, 0, 8).await, vec![base]);
 }
 
+// A saved file that nobody has open leaves neither its state nor its working file behind, also
+// when it was cut to zero bytes before the save.
+#[tokio::test]
+async fn saved_file_reclaimed() {
+    for size in [0, 3] {
+        let (folder, handle) = booted(MIB).await;
+        let (instance_id, open_id) = open_request(&handle, "s.txt", unpublished(), 0).await;
+        write(&handle, instance_id, 0, b"abc").await;
+        truncate(&handle, instance_id, size).await;
+        close(&handle, open_id).await;
+        let volatile = (folder.path().join("stage")).join(format!("vol-{instance_id}.tmp"));
+        assert!(volatile.exists(), "the write has no file");
+        let rebind = VfsEffect::RebindInstance(RebindRequest {
+            scope: scope(),
+            instance_id,
+            key: "s.txt".to_string(),
+            handle_id: None,
+            identity: committed(),
+            base_size: Some(size),
+            clear_dirty: true,
+            stage_id: None,
+            generation: None,
+            base_version: Some(Ulid::generate()),
+            expected_edit: None,
+        });
+        let saved = handle.execute(rebind).await;
+        assert!(matches!(saved, VfsEvent::Instance(Some(_))), "{saved:?}");
+        assert_eq!(by_id(&handle, instance_id).await, None, "size {size}");
+        assert!(!volatile.exists(), "size {size}: the working file was kept");
+    }
+}
+
 #[tokio::test]
 async fn sealed_edit_stays() {
     let (_folder, handle) = booted(MIB).await;

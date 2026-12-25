@@ -11,7 +11,7 @@ use aruna_nfs::record::{read_record, write_record};
 use aruna_nfs::rpc::{COMPOUND_PROCEDURE, NFS_PROGRAM, NFS_VERSION, NULL_PROCEDURE};
 use aruna_nfs::rpc::{RPC_VERSION, STARTTLS, flavor};
 use aruna_nfs::tls::SUNRPC_ALPN;
-use aruna_nfs::types::{NfsOp4, Stateid, share};
+use aruna_nfs::types::{NfsOp4, Stateid, attribute, share};
 use aruna_nfs::xdr::{XdrReader, XdrWriter};
 use bytes::Bytes;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -94,6 +94,13 @@ fn accepted(record: Bytes, xid: u32) -> TestResult<(Bytes, XdrReader)> {
     }
 }
 
+/// The attribute request for the modify time alone.
+fn ask_modified(writer: &mut XdrWriter) {
+    for word in [2, 0, 1 << (attribute::TIME_MODIFY - 32)] {
+        writer.put_u32(word);
+    }
+}
+
 fn put_stateid(writer: &mut XdrWriter, stateid: &Stateid) {
     writer.put_u32(stateid.seqid);
     writer.put_fixed(&stateid.other);
@@ -169,6 +176,14 @@ impl Results {
             seqid: self.reader.u32()?,
             other: self.reader.array::<12>()?,
         })
+    }
+
+    /// The modify time in milliseconds of attributes asked for with `ask_modified`.
+    fn modified(&mut self) -> TestResult<u64> {
+        self.skip_bitmap()?;
+        self.reader.u32()?;
+        let seconds = u64::try_from(self.reader.i64()?)?;
+        Ok(seconds * 1000 + u64::from(self.reader.u32()? / 1_000_000))
     }
 
     fn handle(&mut self) -> TestResult<Vec<u8>> {
@@ -321,6 +336,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NfsClient<S> {
         results.next(NfsOp4::Putfh)?;
         results.next(NfsOp4::Lookup)?;
         results.handle()
+    }
+
+    /// The modify time of one handle in milliseconds.
+    pub(crate) async fn modified(&mut self, handle: &[u8]) -> TestResult<u64> {
+        let compound = self.sequenced().putfh(handle);
+        let compound = compound.op(NfsOp4::Getattr, ask_modified);
+        let mut results = self.run_sequenced(compound).await?;
+        results.next(NfsOp4::Putfh)?;
+        results.next(NfsOp4::Getattr)?;
+        results.modified()
+    }
+
+    /// The names of one small directory with their modify times in milliseconds.
+    pub(crate) async fn listed(&mut self, directory: &[u8]) -> TestResult<Vec<(String, u64)>> {
+        let compound = self.sequenced().putfh(directory);
+        let compound = compound.op(NfsOp4::Readdir, |ops| {
+            ops.put_u64(0);
+            ops.put_fixed(&[0; 8]);
+            ops.put_u32(4096);
+            ops.put_u32(4096);
+            ask_modified(ops);
+        });
+        let mut results = self.run_sequenced(compound).await?;
+        results.next(NfsOp4::Putfh)?;
+        results.next(NfsOp4::Readdir)?;
+        results.reader.fixed(8)?;
+        let mut entries = Vec::new();
+        while results.reader.bool()? {
+            results.reader.u64()?;
+            entries.push((results.reader.string(1024)?, results.modified()?));
+        }
+        Ok(entries)
     }
 
     pub(crate) async fn mkdir(&mut self, parent: &[u8], name: &str) -> TestResult<Vec<u8>> {

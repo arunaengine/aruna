@@ -833,6 +833,47 @@ async fn close_failure_retains() {
     let _ = second;
 }
 
+// A server that stops while a CLOSE waits for its admission still closes the file.
+#[tokio::test]
+async fn stopped_close_ends() {
+    stop_during(crate::testing::ACCESS_KEY, Command::Close).await;
+}
+
+// A server that stops between two opens of a tree disconnect still closes both.
+#[tokio::test]
+async fn stopped_disconnect_ends() {
+    stop_during("a.txt", Command::TreeDisconnect).await;
+}
+
+/// Opens a file twice, stops the server once `command` waits at `gated` and checks that every
+/// open the command took out of its table is closed.
+async fn stop_during(gated: &str, command: Command) {
+    let (mut client, harness, backend) = logged_in().await;
+    backend.put("a.txt", ObjectKind::File, b"abc");
+    let file = open(&mut client, "a.txt", FILE_READ_DATA).await;
+    open(&mut client, "a.txt", FILE_READ_DATA).await;
+    let (body, left) = match command {
+        Command::Close => (close_body(file, 0), 1),
+        _ => (vec![4, 0, 0, 0], 0),
+    };
+    backend.state.lock().gated = Some(gated.to_owned());
+    let header = client.header(command, 1);
+    let request = TestClient::message(&header, &body);
+    client.send_sealed(&request).await;
+    backend.reached.notified().await;
+    harness.abort.cancel();
+    harness.task.await.expect("the connection ends");
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    let closed = async {
+        while backend.state.lock().handles.len() > left {
+            tokio::task::yield_now().await;
+        }
+    };
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(60), closed).await;
+    assert!(closed.is_ok(), "{command:?} left an open behind");
+}
+
 /// Offsets and lengths around zero, i64::MAX and u64::MAX.
 fn edge_u64() -> impl Strategy<Value = u64> {
     let signed = i64::MAX as u64;
@@ -1157,6 +1198,32 @@ async fn disconnect_keeps_places() {
         vec![status::SUCCESS, status::SUCCESS]
     );
     open(&mut client, "kept", FILE_WRITE_DATA).await;
+}
+
+// A storage error in the live admission refuses that one request. The session and its opens stay,
+// also when the error meets the check after missed revocations.
+#[tokio::test]
+async fn admission_error_passes() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("a.txt", ObjectKind::File, b"");
+    let file = open(&mut client, "a.txt", FILE_WRITE_DATA).await;
+    backend.state.lock().fail_admit = true;
+    let refused = write(&mut client, file, 0, b"one").await;
+    assert_eq!(refused.status(), status::INTERNAL_ERROR);
+    backend.state.lock().fail_admit = false;
+    let answer = write(&mut client, file, 0, b"one").await;
+    assert_eq!(answer.status(), status::SUCCESS, "the open still writes");
+    backend.state.lock().fail_admit = true;
+    // One more than the queue holds, so the connection misses the first.
+    for _ in 0..=16 {
+        backend.revoke("AKIA-other");
+    }
+    let echo = client.call(Command::Echo, &messages::empty_body()).await;
+    assert_eq!(echo.status(), status::SUCCESS);
+    backend.state.lock().fail_admit = false;
+    let answer = write(&mut client, file, 3, b"two").await;
+    assert_eq!(answer.status(), status::SUCCESS, "the open outlives a lag");
+    assert_eq!(backend.data("a.txt"), Some(b"onetwo".to_vec()));
 }
 
 // A session holds TREE_LIMIT trees: one more is refused before the backend sees the share, and

@@ -3,10 +3,14 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::time::Duration;
 
-use crate::frames::{BUILD_ID, Hello, WorkerReply, WorkerRequest, read_frame, write_frame};
+use aruna_core::query::QueryError;
+
+use crate::frames::{
+    BUILD_ID, FrameError, Hello, WorkerReply, WorkerRequest, read_frame, write_frame,
+};
 
 /// The argument the node re-executes itself with.
 pub const WORKER_COMMAND: &str = "query-worker";
@@ -15,6 +19,8 @@ pub const WORKER_COMMAND: &str = "query-worker";
 const EXIT_PIPE: i32 = 2;
 const EXIT_ORPHANED: i32 = 3;
 const EXIT_RUNTIME: i32 = 4;
+/// The watchdog's own code: an abort is also how a panic ends the worker.
+pub(crate) const EXIT_MEMORY: i32 = 5;
 
 /// How often the watchdog samples the resident size.
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
@@ -56,19 +62,31 @@ pub fn run() -> i32 {
         return EXIT_RUNTIME;
     };
     let reply: WorkerReply = runtime.block_on(crate::execute::execute(&request));
-    match write_frame(&mut output, &reply) {
+    match answer(&mut output, &reply) {
         Ok(()) => 0,
         Err(_) => EXIT_PIPE,
     }
 }
 
-/// Aborts the worker before its resident size passes `limit`, so an oversized query ends only
+/// Sends `reply`; nothing of one too large for a frame went out, so the reason follows instead.
+fn answer(output: &mut impl Write, reply: &WorkerReply) -> Result<(), FrameError> {
+    match write_frame(output, reply) {
+        Err(FrameError::TooLarge(_)) => {
+            let reason = "the answer is too large; ask for fewer rows or store the result";
+            let reply: WorkerReply = Err(QueryError::Failed(reason.to_string()));
+            write_frame(output, &reply)
+        }
+        sent => sent,
+    }
+}
+
+/// Ends the worker before its resident size passes `limit`, so an oversized query ends only
 /// itself. Where the size cannot be read, the memory pool and the supervisor deadline remain.
 fn watch_resident(limit: u64) {
     loop {
         if resident_bytes().is_some_and(|bytes| bytes > limit) {
             eprintln!("query worker exceeded its resident limit of {limit} bytes");
-            std::process::abort();
+            std::process::exit(EXIT_MEMORY);
         }
         std::thread::sleep(WATCH_INTERVAL);
     }
@@ -92,5 +110,21 @@ fn raise_oom_score() {
     #[cfg(target_os = "linux")]
     {
         let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frames::MAX_FRAME;
+
+    #[test]
+    fn large_answers_refused() {
+        // The node gets a reason instead of an ended pipe, which reads as a missing worker.
+        let large = Err(QueryError::Failed("x".repeat(MAX_FRAME as usize)));
+        let mut pipe = Vec::new();
+        answer(&mut pipe, &large).unwrap();
+        let reply: WorkerReply = read_frame(&mut pipe.as_slice()).unwrap();
+        assert!(matches!(reply, Err(QueryError::Failed(reason)) if reason.contains("too large")));
     }
 }

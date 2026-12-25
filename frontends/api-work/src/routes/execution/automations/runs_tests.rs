@@ -296,6 +296,64 @@ async fn runs_and_visitors() {
     assert!(other.runs.is_empty());
 }
 
+// The runs of a deleted automation stay readable for its group, and nobody changes them any more.
+#[tokio::test]
+async fn deleted_runs_open() {
+    let h = Harness::new().await;
+    h.set_features(true, true).await;
+    let body = json!({
+        "group_id": h.group.to_string(),
+        "name": "gone",
+        "spec": h.base_spec()
+    });
+    let (_, created) = h
+        .call(&h.owner, "POST", "/compute/automations", Some(body))
+        .await;
+    let id = created["automation_id"].as_str().unwrap();
+    let automation = format!("/compute/automations/{id}");
+    let mut started = json!(null);
+    for step in ["request-approval", "approve", "start"] {
+        let uri = format!("{automation}/{step}");
+        (_, started) = h.call(&h.owner, "POST", &uri, Some(json!({}))).await;
+    }
+    let run = format!(
+        "/compute/automation-runs/{}",
+        started["firing_id"].as_str().unwrap()
+    );
+    let step = StepFiringsOperation::new((h.node, h.realm));
+    drive(step, &h.state.get_ctx()).await.unwrap();
+    // Only an automation without open runs is deleted.
+    let cancel = format!("{run}/cancel");
+    let (status, _) = h.call(&h.owner, "POST", &cancel, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = h.call(&h.owner, "DELETE", &automation, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let list = format!("/compute/automation-runs?group_id={}", h.group);
+    let (found, hidden) = (StatusCode::OK, StatusCode::NOT_FOUND);
+    for (caller, expected) in [(&h.owner, found), (&h.member, found), (&h.stranger, hidden)] {
+        let (listed, page) = h.call(caller, "GET", &list, None).await;
+        let (read, body) = h.call(caller, "GET", &run, None).await;
+        assert_eq!((listed, read), (expected, expected), "{body}");
+        if expected == found {
+            assert_eq!(page["items"][0]["firing_id"], body["firing_id"]);
+        }
+    }
+    let stage = json!({"stage": "gate", "done": true});
+    let changes = [
+        ("cancel", None),
+        ("resume", None),
+        ("resolve", Some(stage)),
+        ("stages/gate/approve", Some(json!({}))),
+        ("stages/gate/reject", Some(json!({}))),
+    ];
+    for (change, body) in changes {
+        let uri = format!("{run}/{change}");
+        let (status, answer) = h.call(&h.owner, "POST", &uri, body).await;
+        assert_eq!(status, hidden, "{change}: {answer}");
+    }
+}
+
 #[tokio::test]
 async fn mcp_tools_safe() {
     let tools = mcp_auto::toolset().list_all();

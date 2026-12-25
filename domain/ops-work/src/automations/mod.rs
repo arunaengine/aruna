@@ -124,6 +124,8 @@ impl From<ConversionError> for AutomationError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
     Read,
+    /// As `Read`, also of a removed automation, whose runs its group still lists.
+    History,
     Write,
 }
 
@@ -413,10 +415,10 @@ impl Operation for AutomationAccessOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutomationError> {
         let Some(record) = self.record.take() else {
             let record = auto_answer(result)?
-                .filter(|item| item.lifecycle != Lifecycle::Removed)
+                .filter(|item| item.lifecycle != Lifecycle::Removed || self.need == Need::History)
                 .ok_or(AutomationError::NotFound)?;
             let perm = match self.need {
-                Need::Read => Permission::READ,
+                Need::Read | Need::History => Permission::READ,
                 Need::Write => Permission::WRITE,
             };
             let path = group_permission_path(self.auth.realm_id, record.group_id, self.local);
@@ -425,7 +427,7 @@ impl Operation for AutomationAccessOperation {
         };
         if !allowed(result)? {
             return Err(match self.need {
-                Need::Read => AutomationError::NotFound,
+                Need::Read | Need::History => AutomationError::NotFound,
                 Need::Write => AutomationError::Forbidden,
             });
         }

@@ -64,7 +64,10 @@ pub const JOB_STOP_DOMAIN: &[u8] = b"aruna-job-stop-v1";
 pub const JOB_ENVELOPE_DOMAIN: &[u8] = b"aruna-job-envelope-v1";
 
 /// Objects one execution may publish in its immutable output record.
-pub const MAX_EXECUTION_OUTPUTS: usize = 1024;
+pub const MAX_EXECUTION_OUTPUTS: usize = 10_000;
+
+/// Outputs one submission may declare. They stand in its spec record, which is smaller.
+pub const MAX_DECLARED_OUTPUTS: usize = 1024;
 
 /// Bytes of the free-text diagnostic on a terminal execution update.
 pub const MAX_MESSAGE_BYTES: usize = 4096;

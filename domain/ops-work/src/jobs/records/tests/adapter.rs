@@ -8,8 +8,11 @@ use aruna_core::document::DocumentTarget;
 use aruna_core::effects::{Effect, JobRecordFrame, LaunchFrame, PageLimit, StorageEffect};
 use aruna_core::events::{JobRecordRejection, LaunchDecline};
 use aruna_core::handle::Handle;
-use aruna_core::structs::execution::job::family::JobFamilyRecord;
+use aruna_core::keyspaces::FAMILY_RECORD_KEYSPACE;
+use aruna_core::structs::execution::job::family::{JobFamilyRecord, OutputSet};
 use aruna_core::structs::execution::job::pages::{InputPage, PageManifest};
+use aruna_core::structs::execution::job::record_keys::record_key;
+use aruna_core::structs::execution::job::record_rows::to_bytes;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_p2p::NetHandle;
@@ -21,6 +24,7 @@ use tempfile::TempDir;
 use crate::tests::records::{Family, REALM, secret, serve_job_record, serve_launch_offer, user};
 use aruna_core::metadata::protocol::MetadataTransportMessage;
 use aruna_runner::driver::DriverContext;
+use aruna_runner::testing::write_entries;
 
 pub(super) async fn fixture() -> (TempDir, Arc<DriverContext>, NetHandle, Family) {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -411,5 +415,53 @@ async fn refuses_page_mismatch() {
             result: Err(JobRecordRejection::Invalid),
         }
     );
+    net.shutdown().await;
+}
+
+// Records that are too large together for one page reach the asking node in several pages, each
+// record once and in key order.
+#[tokio::test]
+async fn splits_large_page() {
+    let (_dir, context, net, family) = fixture().await;
+    let launch = family.launch(&family.spec(), family.holder.public(), 0);
+    let mut stored = Vec::new();
+    let mut writes = Vec::new();
+    for execution in 1..=10 {
+        let mut record = family.output(&family.receipt(&launch, execution));
+        let mut objects = record.outputs.into_inner();
+        objects[0].key = "k".repeat(1_000_000);
+        record.outputs = OutputSet::canonical(objects).expect("canonical outputs");
+        let envelope = family.sign(&family.target, JobFamilyRecord::Output(Box::new(record)));
+        let bytes = to_bytes(&envelope).expect("record encodes");
+        writes.push((
+            FAMILY_RECORD_KEYSPACE,
+            record_key(&envelope.key()),
+            bytes.into(),
+        ));
+        stored.push(envelope.key());
+    }
+    write_entries(&context.storage_handle, writes).await;
+    stored.sort();
+
+    let (mut read, mut cursor) = (Vec::new(), None);
+    while read.len() < stored.len() {
+        let request = MetadataTransportMessage::ForwardRecordPage {
+            placement: family.placement,
+            submission_id: family.submission_id,
+            request_digest: Some(family.request_digest),
+            cursor,
+            limit: PageLimit::default(),
+            left_in: None,
+        };
+        let reply = serve_job_record(&context, crate::tests::records::node(2), request).await;
+        let MetadataTransportMessage::ForwardedRecordPage { result: Ok(reply) } = reply else {
+            panic!("the holder answers a page, not {reply:?}");
+        };
+        let records = reply.page.records().iter();
+        read.extend(records.map(|record| record.envelope().key()));
+        cursor = reply.next;
+        assert_eq!(cursor.is_none(), read.len() == stored.len());
+    }
+    assert_eq!(read, stored);
     net.shutdown().await;
 }

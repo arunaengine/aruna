@@ -115,12 +115,13 @@ connector's source path, both checked against the concrete path rather than a pr
                 "last_modified": "2026-04-09T14:23:11.123+00:00"
             })
         ),
-        (status = 400, description = "Malformed body, the group or connector id does not parse, or the source path is empty, absolute or contains a `.` or `..` segment", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the group or connector id does not parse, the source path is empty, absolute or contains a `.` or `..` segment, the key is too long for the group's storage, or a placement rule refuses this node (`placement_policy_denied`)", body = ErrorResponse),
         (status = 403, description = "Token from another realm, no WRITE on the target key or READ on the source path, or the snapshot would exceed the group's quota ceiling", body = ErrorResponse),
         (status = 404, description = "The bucket is unknown to this node or belongs to another group, the connector does not exist, or the source object is absent", body = ErrorResponse),
+        (status = 409, description = "The storage behind the bucket is full, another write took the key meanwhile, or the bucket is being deleted", body = ErrorResponse),
         (status = 501, description = "The `sync` strategy is declared but not implemented", body = ErrorResponse),
         (status = 502, description = "The source connector could not be read; nothing was staged and the caller may retry", body = ErrorResponse),
-        (status = 503, description = "The coordinator of the key's distributed range is unreachable or the bucket is not active yet", body = ErrorResponse)
+        (status = 503, description = "The coordinator of the key's distributed range is unreachable, the bucket is not active yet, a permanent deletion suspends its writes, a placement rule cannot be read, or the usage is being counted anew; retry later", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

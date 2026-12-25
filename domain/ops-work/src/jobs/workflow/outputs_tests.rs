@@ -5,8 +5,10 @@
 use std::collections::HashMap;
 
 use aruna_core::compute::BackendError;
+use aruna_core::effects::JobRecordFrame;
 use aruna_core::keyspaces::REPLICATION_OBLIGATION_KEYSPACE;
 use aruna_core::stream::BackendStream;
+use aruna_core::structs::execution::job::family::{JobFamilyRecord, OutputSet};
 use aruna_core::structs::execution::job::input::{
     InputMode, InputSelection, InputSource, OutputDestination, WORKFLOW_CONTROL_TAG,
     run_area_bucket,
@@ -30,6 +32,7 @@ use super::super::fixtures::{
     EPOCH, child, compute, control, fence, is_child, job, node, realm, record, spec, stops,
 };
 use super::*;
+use crate::tests::records::Family;
 
 const NOW: u64 = 11;
 const PATH: &str = "/out/a.txt";
@@ -272,6 +275,74 @@ fn wildcard_listed_first() {
     }
 }
 
+/// The capture of a job that left `files` in the folder `/out`.
+fn folder_capture(files: &[String]) -> CaptureOutputsOperation {
+    let mut folder = output("/out/**", node());
+    folder.path_prefix = Some("/out".to_string());
+    let mut capture = capture_of(folder, false);
+    capture.first().unwrap();
+    let listed = ComputeAnswer::Outputs(Ok(files.to_vec()));
+    let next = capture.next(compute(listed));
+    assert!(next.is_ok(), "{next:?}");
+    capture
+}
+
+// More results than the 1,024 a submission may declare are all kept.
+#[test]
+fn keeps_many_files() {
+    let files: Vec<_> = (0..1_025)
+        .map(|index| format!("/out/{index:05}.txt"))
+        .collect();
+    let capture = folder_capture(&files);
+    let saved = capture
+        .selections
+        .iter()
+        .map(|output| &output.container_path);
+    assert!(saved.eq(&files));
+    assert_eq!(capture.captured.excess, None);
+}
+
+// Files whose names are too long together for one output record are cut like too many files, so
+// the record of the kept ones can be published.
+#[test]
+fn long_names_cut() {
+    let files: Vec<_> = (0..9_000)
+        .map(|index| format!("/out/{index:05}-{}.txt", "n".repeat(400)))
+        .collect();
+    let capture = folder_capture(&files);
+    let kept = capture.selections.len();
+    let excess = capture.captured.excess.expect("some files are missing");
+    assert_eq!(excess.kind, JobErrorKind::Permanent);
+    assert_eq!(
+        excess.message,
+        format!(
+            "the job has 9000 output files, but the list of results holds at most 4 MiB, so \
+             {kept} are kept: only the first ones in sorted order were saved, the others are missing"
+        )
+    );
+
+    let family = Family::new([1; 32]);
+    let receipt = family.receipt(&family.launch(&family.spec(), family.holder.public(), 0), 1);
+    let published = |count: usize| {
+        let outputs = files[..count].iter().map(|path| OutputObject {
+            node_id: node(),
+            bucket: "out".to_string(),
+            key: format!("a.txt/{}", &path["/out/".len()..]),
+            version_id: version(),
+            execution_id: execution(),
+            container_path: path.clone(),
+            size: u64::MAX,
+            digest: Some("0".repeat(64)),
+        });
+        let mut record = family.output(&receipt);
+        record.outputs = OutputSet::canonical(outputs.collect()).unwrap();
+        let record = JobFamilyRecord::Output(Box::new(record));
+        JobRecordFrame::new(family.sign(&family.target, record))
+    };
+    assert!(published(kept).is_ok());
+    assert!(published(kept + 2).is_err());
+}
+
 // Of a folder with too many files the first ones in sorted order are saved, and the error names
 // the real number; a staged input in the folder does not count.
 #[test]
@@ -304,7 +375,8 @@ fn captures_large_folder() {
     };
     let excess = captured.excess.expect("the run wrote too many files");
     assert_eq!(excess.kind, JobErrorKind::Permanent);
-    assert!(excess.message.contains("1029 output files"), "{excess:?}");
+    let found = format!("{} output files", MAX_EXECUTION_OUTPUTS + 5);
+    assert!(excess.message.contains(&found), "{excess:?}");
 }
 
 // Every declared file is opened before one is saved or the number is told: a missing one fails the
@@ -362,7 +434,8 @@ fn cut_result_opened() {
     let read = GetBucketOperation::new("out".to_string());
     assert_eq!(next, Ok(Next::Call(IoCall::child(read))));
     let excess = capture.captured.excess.expect("some files are missing");
-    assert!(excess.message.contains("1026 output files"), "{excess:?}");
+    let found = format!("{} output files", MAX_EXECUTION_OUTPUTS + 2);
+    assert!(excess.message.contains(&found), "{excess:?}");
 }
 
 /// The capture of a step whose control folder holds the files `control`, and its turn after that
@@ -404,11 +477,14 @@ fn control_call(name: &str) -> CaptureNext {
     Ok(Next::Call(attempt_call("docker", &fence(), request)))
 }
 
-/// The work files a step saves of its results and of 1,100 temporary files.
+/// More temporary files than a job keeps.
+const TEMPORARY: usize = MAX_EXECUTION_OUTPUTS + 76;
+
+/// The work files a step saves of its results and of its temporary files.
 fn step_saves(capture: &mut CaptureOutputsOperation) -> Vec<String> {
     let results = ["out.txt", "plots/deep/a.png", "sub/b.txt", "sub/b.txt.log"];
     let files = results.into_iter().map(str::to_string);
-    let files = files.chain((0..1100).map(|index| format!("tmp/{index:04}")));
+    let files = files.chain((0..TEMPORARY).map(|index| format!("tmp/{index:05}")));
     let listed = files.map(|name| format!("/uwe/work/{name}")).collect();
     let next = capture.next(compute(ComputeAnswer::Outputs(Ok(listed))));
     assert!(next.is_ok(), "{next:?}");
@@ -499,9 +575,10 @@ fn failed_step_kept() {
         }
         let saved = step_saves(&mut capture);
         assert_eq!(saved.len(), MAX_EXECUTION_OUTPUTS - 2);
-        assert_eq!(saved[4], "/uwe/work/tmp/0000");
+        assert_eq!(saved[4], "/uwe/work/tmp/00000");
         let excess = capture.captured.excess.expect("some files are missing");
-        assert!(excess.message.contains("1106 output files"), "{excess:?}");
+        let found = format!("{} output files", TEMPORARY + 6);
+        assert!(excess.message.contains(&found), "{excess:?}");
     }
     let lost = BackendError::Unavailable("lost".to_string());
     let (mut capture, _) = step_capture(&["exit"]);
@@ -512,7 +589,9 @@ fn failed_step_kept() {
 // A result folder at an absolute path is copied below the control folder, before the logs in order.
 #[test]
 fn logs_outlast_folders() {
-    let copied: Vec<_> = (0..1100).map(|index| format!("root/{index:04}")).collect();
+    let copied: Vec<_> = (0..TEMPORARY)
+        .map(|index| format!("root/{index:05}"))
+        .collect();
     let mut control: Vec<_> = copied.iter().map(String::as_str).collect();
     control.extend(["stderr", "stdout"]);
     let (mut capture, _) = step_capture(&control);
@@ -522,7 +601,7 @@ fn logs_outlast_folders() {
         (capture.selections.iter()).any(|output| output.container_path == path)
     };
     assert_eq!(capture.selections.len(), MAX_EXECUTION_OUTPUTS);
-    assert!(kept("stderr") && kept("stdout") && kept("root/0000"));
+    assert!(kept("stderr") && kept("stdout") && kept("root/00000"));
 }
 
 // A local destination's bucket is read for its hint; a remote one has none here.

@@ -106,7 +106,7 @@ pub async fn get_firing(
     Path(id): Path<String>,
 ) -> ServerResult<Json<FiringBody>> {
     let id = path_id(&id)?;
-    let op = GetFiringOperation::new(&auth, id, state.get_node_id());
+    let op = GetFiringOperation::new(&auth, id, state.get_node_id()).history();
     let (firing, _) = drive(op, &state.get_ctx()).await.map_err(auto_error)?;
     Ok(Json(FiringBody::from_domain(&firing)))
 }

@@ -9,6 +9,8 @@ use aruna_smb::crypto::{
     self, CIPHER_AES128_GCM, Cipher, HASH_SHA512, PreauthHash, SIGNING_CMAC, Sealer, SessionKeys,
     Signing,
 };
+use aruna_smb::info::class;
+use aruna_smb::messages::SINGLE_ENTRY;
 use aruna_smb::ntlm;
 use aruna_smb::status;
 use aruna_smb::wire::{self, Command, FileId, HEADER_SIZE, Header, utf16_bytes};
@@ -708,6 +710,22 @@ impl SmbClient {
         let reply = self.set_info(file, RENAME_CLASS, &buffer.0).await?;
         reply.checked(&format!("rename to {target}"))?;
         Ok(())
+    }
+
+    /// The next name of the listing the open directory `folder` runs.
+    pub(crate) async fn next_name(&mut self, folder: FileId) -> TestResult<String> {
+        let body = Body::default()
+            .u16(33)
+            .u8(class::NAMES)
+            .u8(SINGLE_ENTRY)
+            .u32(0);
+        let body = body.file(folder).u16(0).u16(0).u32(4096).u8(0);
+        let reply = self.call(Command::QueryDirectory, &body.0).await?;
+        let reply = reply.checked("QUERY_DIRECTORY")?;
+        let start = half(reply.body(), 2);
+        let length = word(&reply.raw, start + 8) as usize;
+        let name = &reply.raw[start + 12..start + 12 + length];
+        wire::utf16_text(name).ok_or_else(|| "the listed name is no UTF-16".into())
     }
 
     /// Marks the open `file` delete-pending, so its last close removes it.

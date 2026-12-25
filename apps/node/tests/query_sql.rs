@@ -470,7 +470,7 @@ async fn worker_death_tolerated(seed: &SeedNode, tenant: &Tenant) -> TestResult<
     };
     let ended = tiny.run(WorkClass::Interactive, grant, task).await;
     assert!(
-        matches!(ended, Err(QueryError::Unavailable(_))),
+        matches!(&ended, Err(QueryError::Failed(reason)) if reason.contains("memory")),
         "{ended:?}"
     );
     assert_eq!(workers.keys.live_count(), 0);

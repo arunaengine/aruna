@@ -136,6 +136,8 @@ pub(crate) struct Waiting {
     pub token: CancellationToken,
     /// A waiting LOCK, which a disconnect cancels since it may wait on opens cleanup releases.
     pub lock: bool,
+    /// Whether a CANCEL of the client ends the request.
+    pub cancellable: bool,
 }
 
 /// Granted MessageIds: `[start, end)` minus the ones already used. Each request consumes

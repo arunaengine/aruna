@@ -17,7 +17,7 @@ use proptest::prelude::{ProptestConfig, Strategy, any};
 use proptest::sample::Index;
 #[cfg(test)]
 use proptest::test_runner::RngSeed;
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 use ulid::Ulid;
 
 use crate::backend::{
@@ -71,11 +71,15 @@ pub struct MockState {
     pub calls: usize,
     /// Closes that still fail with DELAY before one ends its open.
     pub close_failures: usize,
+    /// An object whose close waits for `gate` after notifying `reached`.
+    pub gated: Option<u64>,
 }
 
 pub struct MockBackend {
     pub state: Mutex<MockState>,
     pub events: broadcast::Sender<Revocation>,
+    pub gate: Notify,
+    pub reached: Notify,
 }
 
 /// The ids a test needs: the enrolled host and its two exports.
@@ -157,6 +161,8 @@ impl MockBackend {
         let backend = Arc::new(Self {
             state: Mutex::new(state),
             events,
+            gate: Notify::new(),
+            reached: Notify::new(),
         });
         let fixture = Fixture {
             host,
@@ -507,6 +513,11 @@ impl NfsBackend for MockBackend {
         owner: &OwnerKey,
     ) -> Result<(), NfsStat4> {
         self.state.lock().calls += 1;
+        let gated = self.state.lock().gated == Some(object.object_id);
+        if gated {
+            self.reached.notify_one();
+            self.gate.notified().await;
+        }
         let mut state = self.state.lock();
         state.closes += 1;
         if state.close_failures > 0 {

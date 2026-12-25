@@ -50,6 +50,18 @@ async fn finds_bucket_notebooks() {
     assert_eq!(sessions["jobs"], serde_json::json!([]), "{sessions}");
 }
 
+// A search of every bucket says how many realm nodes did not answer; their notebooks are missing.
+#[tokio::test]
+async fn failed_nodes_counted() {
+    let node = node_state().await;
+    let server = McpServer::new(node.state.clone());
+    let input = ListNotebooksInput::default();
+    let found = server.list_notebooks(Extension(caller(&node.owner)), Parameters(input));
+    let found = serde_json::to_value(found.await.unwrap().0).unwrap();
+    assert_eq!(found["next_cursor"], serde_json::Value::Null, "{found}");
+    assert_eq!(found["nodes_failed"], 1, "{found}");
+}
+
 // A search over a range a copy listed while its coordinator could not answer names that range.
 #[tokio::test]
 async fn notebook_search_stale() {
@@ -88,6 +100,7 @@ fn scan_position_resumes() {
         buckets: Some("page".to_string()),
         index: 2,
         objects: Some("key".to_string()),
+        nodes_failed: 1,
     };
     let text = aruna_core::cursor::encode_value(&position).unwrap();
     let read: ScanPosition = aruna_core::cursor::decode_value(text).unwrap();

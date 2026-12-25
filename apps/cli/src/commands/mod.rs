@@ -17,8 +17,10 @@ use crate::client::Api;
 use crate::config::{Config, Profile};
 use crate::error::CliError;
 use crate::output::Output;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::io::Write;
+
+const GROUP_PAGE: usize = 1000;
 
 /// The state one command runs with.
 pub struct Context<'a> {
@@ -109,10 +111,33 @@ struct GroupList {
     groups: Vec<GroupEntry>,
 }
 
-#[derive(Debug, Deserialize)]
-struct GroupEntry {
-    group_id: String,
-    display_name: String,
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct GroupEntry {
+    pub(super) group_id: String,
+    pub(super) display_name: String,
+}
+
+/// Reads every page of the realm's groups.
+pub(super) async fn list_groups(api: &Api) -> Result<Vec<GroupEntry>, CliError> {
+    let mut groups = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let page: GroupList = api
+            .get(
+                "access/groups",
+                &[
+                    ("limit", GROUP_PAGE.to_string()),
+                    ("offset", offset.to_string()),
+                ],
+            )
+            .await?;
+        let count = page.groups.len();
+        groups.extend(page.groups);
+        if count < GROUP_PAGE {
+            return Ok(groups);
+        }
+        offset += count;
+    }
 }
 
 /// A group id as given, or the id of the one group with this display name.
@@ -120,11 +145,8 @@ pub async fn resolve_group(api: &Api, raw: &str) -> Result<String, CliError> {
     if is_ulid(raw) {
         return Ok(raw.to_ascii_uppercase());
     }
-    let list: GroupList = api
-        .get("access/groups", &[("limit", "1000".to_string())])
-        .await?;
-    let matches: Vec<&GroupEntry> = list
-        .groups
+    let groups = list_groups(api).await?;
+    let matches: Vec<&GroupEntry> = groups
         .iter()
         .filter(|group| group.display_name.eq_ignore_ascii_case(raw))
         .collect();
@@ -154,5 +176,59 @@ mod tests {
         assert!(is_ulid("01JABCDEF0123456789ABCDEFG"));
         assert!(!is_ulid("lab-group"));
         assert!(!is_ulid("01JABCDEF0123456789ABCDEFU"));
+    }
+
+    #[tokio::test]
+    async fn resolves_paged_group() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let first: Vec<serde_json::Value> = (0..1000)
+            .map(|i| {
+                serde_json::json!({
+                    "group_id": format!("01J0000000000000000000{i:04}"),
+                    "display_name": format!("group-{i}"),
+                })
+            })
+            .collect();
+        let page_one = serde_json::json!({ "groups": first }).to_string();
+        let page_two = serde_json::json!({
+            "groups": [{
+                "group_id": "01JABCDEF0123456789ABCDEFZ",
+                "display_name": "late-group",
+            }]
+        })
+        .to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                }
+                let head = String::from_utf8_lossy(&raw);
+                let body = if head.contains("offset=1000") {
+                    &page_two
+                } else {
+                    &page_one
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let api = Api::new(&format!("http://{addr}"), None).unwrap();
+        let id = resolve_group(&api, "late-group").await.unwrap();
+        assert_eq!(id, "01JABCDEF0123456789ABCDEFZ");
+        server.abort();
     }
 }

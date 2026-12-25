@@ -162,7 +162,7 @@ enum SubmitStep {
     Config,
     /// Looks for a family admitted here under the variant of the key at this index.
     Variants(Box<RealmConfigDocument>, Vec<(String, SubmissionId)>, usize),
-    /// The group of the next bucket the run writes is confirmed before the bucket is guarded.
+    /// The group and the caller's write of the next bucket are confirmed before its guard.
     Owner(Box<RealmConfigDocument>, VecDeque<String>, String),
     Guard(Box<RealmConfigDocument>, VecDeque<String>),
     Labels(Box<RealmConfigDocument>),
@@ -418,6 +418,10 @@ impl SubmitExternalOperation {
     }
 
     fn guard_writes(&mut self, config: RealmConfigDocument) -> SubmitNext {
+        // The holder checks its own buckets; one of the same name here is another bucket.
+        if is_device(&config, self.node()?.local) {
+            return self.forward_device(&config);
+        }
         let submission = &self.submission;
         let written = written_buckets(
             &submission.spec,
@@ -427,22 +431,21 @@ impl SubmitExternalOperation {
         self.guard(config, written)
     }
 
-    /// Refuses the run when a bucket it writes is a table bucket of its group, one bucket per turn.
+    /// Refuses the run when the caller may not write a bucket, then when it is a table bucket.
     /// A missing bucket and another group's are left to the output check, which answers both alike.
     fn guard(&mut self, config: RealmConfigDocument, mut buckets: VecDeque<String>) -> SubmitNext {
         let Some(bucket) = buckets.pop_front() else {
             return self.guarded(config);
         };
-        let scope = (self.submission.spec.group_id, self.node()?.local);
-        let owner = OutputAccessOperation::new(None, scope, &bucket);
+        let node = self.node()?;
+        let writer = self.output_writer(node.realm_id);
+        let scope = (self.submission.spec.group_id, node.local);
+        let owner = OutputAccessOperation::new(Some(writer), scope, &bucket);
         self.step = SubmitStep::Owner(Box::new(config), buckets, bucket);
         Ok(Next::Call(IoCall::child(owner)))
     }
 
     fn guarded(&mut self, config: RealmConfigDocument) -> SubmitNext {
-        if is_device(&config, self.node()?.local) {
-            return self.forward_device(&config);
-        }
         if self.labels.is_empty() {
             return self.resolve(config);
         }
@@ -715,7 +718,7 @@ mod tests {
         );
     }
 
-    // Only a bucket of the run's group is guarded: a table bucket of the group is refused before
+    // Only a bucket the caller may write is guarded: a table bucket of the group is refused before
     // any input is resolved; a missing bucket and another group's reach the output check alike.
     #[test]
     fn table_writes_refused() {
@@ -740,7 +743,8 @@ mod tests {
         };
         let scope = (payload().group_id, local_ingress().local);
         let owner = |bucket: &str| -> SubmitNext {
-            let check = OutputAccessOperation::new(None, scope, bucket);
+            let writer = OutputWriter::submitter(AuthContext::new(user(), REALM));
+            let check = OutputAccessOperation::new(Some(writer), scope, bucket);
             Ok(Next::Call(IoCall::child(check)))
         };
         let absent = |bucket: &str| {
@@ -851,7 +855,9 @@ mod tests {
         calls_child(submit.first());
         let config = Family::new([4; 32]).config;
         let scope = (submit.submission.spec.group_id, local_ingress().local);
-        let owner = IoCall::child(OutputAccessOperation::new(None, scope, &held));
+        let submitter = OutputWriter::submitter(AuthContext::new(user(), REALM));
+        let owner = OutputAccessOperation::new(Some(submitter.clone()), scope, &held);
+        let owner = IoCall::child(owner);
         let configured = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
         assert_eq!(configured, Ok(Next::Call(owner)));
         let guard = IoCall::child(BucketGuardOperation::new(held.clone()));
@@ -859,7 +865,6 @@ mod tests {
         assert_eq!(guarding, Ok(Next::Call(guard)));
         let resolving = submit.next(child(Ok::<(), BucketGuardError>(())));
         let keyed = SubmissionScope::Keyed("k".to_string());
-        let submitter = OutputWriter::submitter(AuthContext::new(user(), REALM));
         let scope = (local_ingress().resolve_scope(user(), &keyed, 1000, None))
             .with_config(&config)
             .with_writer(submitter);
@@ -1180,8 +1185,8 @@ mod tests {
         }
     }
 
-    // A device holds no output bucket, so it forwards the run without a write check; the holder
-    // that resolves the run checks it.
+    // A device that holds no bucket of the output's name forwards the run; the holder that
+    // resolves the run checks the write.
     #[test]
     fn device_forwards_outputs() {
         let mut held = submission(Some(AuthToken::bearer("token").expect("bearer token")));
@@ -1201,11 +1206,7 @@ mod tests {
         let mut submit = SubmitExternalOperation::new(held, Some(device));
         calls_child(submit.first());
         let config = Family::new([4; 32]).config;
-        let owner = OutputAccessOperation::new(None, (payload().group_id, node(9)), "dest");
-        let configured = submit.next(child(Ok::<_, GetConfigError>(config)));
-        assert_eq!(configured, Ok(Next::Call(IoCall::child(owner))));
-        let absent = OutputAccessError::NotFound("dest".to_string());
-        calls_child(submit.next(child(Err::<BucketInfo, _>(absent))));
+        calls_child(submit.next(child(Ok::<_, GetConfigError>(config))));
         assert_eq!(submit.step, SubmitStep::Accept);
     }
 

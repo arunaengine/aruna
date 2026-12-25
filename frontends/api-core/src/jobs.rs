@@ -13,7 +13,7 @@ use aruna_core::compute::session::{SessionAnswer, SessionError, SessionRequest};
 use aruna_core::id::NodeId;
 use aruna_core::job_request::{SubmissionScope, SubmitJobError};
 use aruna_core::request_policy::PolicyRequestExtras;
-use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
+use aruna_core::structs::execution::job::family::MAX_DECLARED_OUTPUTS;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::{
     CollisionPolicy, CompositionError, ComputeResources, ExecutionSpec, InputMode, InputSelection,
@@ -23,6 +23,7 @@ use aruna_core::structs::execution::job::key_wait::KeyWait;
 use aruna_core::structs::execution::job::local::{JobRecord, WorkspaceMode};
 use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities, Permission};
 use aruna_core::structs::identity::features::{Feature, Resolved};
+use aruna_core::structs::identity::group_delete::GroupWriteError;
 use aruna_core::structs::storage::blob::{
     bucket_permission_path, group_permission_path, object_permission_path,
 };
@@ -156,7 +157,10 @@ impl JobRequestError {
             | SubmitJobError::InputDenied(_)
             | SubmitJobError::OutputDenied(_) => Self::Forbidden,
             SubmitJobError::RunsOff => Self::Forbidden,
-            error @ SubmitJobError::TableBucket(_) => Self::Conflict(error.to_string()),
+            error @ (SubmitJobError::TableBucket(_)
+            | SubmitJobError::GroupWrite(
+                GroupWriteError::Frozen | GroupWriteError::Deleted,
+            )) => Self::Conflict(error.to_string()),
             other => Self::InternalError(other.to_string()),
         }
     }
@@ -268,7 +272,7 @@ pub async fn admit_execution(
         .await
         .map_err(JobRequestError::from_server)?;
 
-    if command.outputs.len() > MAX_EXECUTION_OUTPUTS {
+    if command.outputs.len() > MAX_DECLARED_OUTPUTS {
         return Err(JobRequestError::BadRequest);
     }
     // Destination-key overlaps are the composition's collision policy to resolve.

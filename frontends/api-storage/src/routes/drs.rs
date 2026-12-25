@@ -17,7 +17,6 @@ pub use self::service::{get_authorizations, get_service_info};
 use super::routes_at;
 use crate::auth::require_realm_auth;
 use crate::server::state::ServerState;
-use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::blob::BackendLocation;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
@@ -37,7 +36,6 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 const DATA_PREFIX: &str = "https://w3id.org/aruna/data/";
-const ACCESS_ID_HTTPS: &str = "https";
 /// Whole-request budget for the routed probes one call may need, however many
 /// identifiers it names.
 const DRS_ROUTED_TIMEOUT: Duration = Duration::from_secs(5);
@@ -148,7 +146,6 @@ pub struct DrsAccessUrl {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DrsAccessMethod {
-    access_id: String,
     #[serde(rename = "type")]
     kind: String,
     region: Option<String>,
@@ -223,7 +220,7 @@ struct ResolvedObject {
     size: u64,
     /// Ordered, so the same object always reports its checksums in one order.
     hashes: BTreeMap<String, Vec<u8>>,
-    source_metadata: Option<SourceMetadata>,
+    content_type: Option<String>,
     /// Present only when the bytes live here; a routed resolve reports metadata.
     location: Option<BackendLocation>,
     /// The owning node's published base URL when the bytes live there.

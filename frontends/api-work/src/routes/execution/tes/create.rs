@@ -88,17 +88,17 @@ belong to that group. Basic authentication takes the group from the credential a
   `aruna-engine.org/plugin-` (set only on plugin tasks), is refused with error code `reserved_tag`.
 - Input urls must be `s3://bucket/key` or a versioned object ARN, output urls `s3://bucket/key`;
   container paths must be absolute, canonical and
-  may not overlap between inputs and outputs; at most 1024 outputs, the same bound the immutable
-  output record carries.
+  may not overlap between inputs and outputs; at most 1024 declared outputs.
 - A `DIRECTORY` input names an `s3://bucket/prefix`; admission pins every object below the prefix
   at its current version and places it below the input path.
 - An output path with POSIX wildcards additionally requires `path_prefix`, the literal ancestor
   stripped from each match before it is appended to the destination url. Such outputs may share
   one url. A pattern that matches a directory captures every file below it, and a staged input it
   matches is never captured. A `DIRECTORY` output captures every file below its path under its url.
-  A task that leaves more than 1024 output files is not refused here: when its program ends with
-  exit code 0, it keeps the first 1024 in sorted order and then ends as `SYSTEM_ERROR`, and its
-  system log names the real number.
+  A task that leaves more than 10000 output files, or whose list of results exceeds 4 MiB because
+  of long names, is not refused here: when its program ends with exit code 0, it keeps the first
+  ones that fit in sorted order and then ends as `SYSTEM_ERROR`, and its system log names the
+  limit and the real number.
   Within a pattern, brace alternatives such as `*.{bam,bai}` select each listed form and a `**`
   component spans any number of directories, as in Nextflow.
 - An `aruna-engine.org/idempotency-key` tag value that starts with `workflow-task/`, which only a
@@ -168,10 +168,10 @@ belong to that group. Basic authentication takes the group from the credential a
             "status_code": 400, "msg": "s3://results: output bucket not found"
         })),
         (status = 401, description = "Missing or invalid bearer token or basic credential", body = TesErrorPayload),
-        (status = 403, description = "No WRITE permission on the target group or on a bucket an output names, a role DENY or a request policy refusing such a bucket write, also for a path-restricted credential, a group tag contradicting the credential, a path-restricted credential outside its scope, a routed authority refusing the submission, or a local task from someone other than this device's owner", body = TesErrorPayload, example = json!({
+        (status = 403, description = "No WRITE permission on the target group or on a bucket an output names, a role DENY or a request policy refusing such a bucket write, also for a path-restricted credential, a group tag contradicting the credential, a path-restricted credential outside its scope, a routed authority refusing the submission, runs that are turned off, or a local task from someone other than this device's owner", body = TesErrorPayload, example = json!({
             "status_code": 403, "msg": "forbidden"
         })),
-        (status = 409, description = "The idempotency key tag is already bound to a different task, the composition conflicts on a staged key, or this device's compute plane is paused, absent or at its run ceiling. The group's standing compute quota also refuses this admission when its demand view understates the group, exactly as an exceeded cap does", body = TesErrorPayload),
+        (status = 409, description = "The idempotency key tag is already bound to a different task, the composition conflicts on a staged key, an output bucket is a table bucket, the group is being deleted, or this device's compute plane is paused, absent or at its run ceiling. The group's standing compute quota also refuses this admission when its demand view understates the group, exactly as an exceeded cap does", body = TesErrorPayload),
         (status = 503, description = "Retryable admission failure, and the caller may create the task again with the same idempotency key: an unreachable family holder, an output bucket record that could not be read or a write check that decided nothing, a demand view that could not be read or did not settle, admission losing three transactions in a row to concurrent submissions of the same group, or an unhealthy id clock. A task forwarded from a device whose referenced inputs sit on no holder of its family answers the same 503 and retrying does not clear it; submit from a node that holds the inputs, or replicate them first", body = TesErrorPayload, example = json!({
             "status_code": 503, "msg": "job_placement_unavailable"
         }))

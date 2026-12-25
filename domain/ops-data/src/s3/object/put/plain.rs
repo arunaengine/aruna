@@ -14,7 +14,7 @@ use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BACKEND_VERSION_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
     FILE_PROOF_KEYSPACE, IMPORT_COUNT_KEYSPACE, IMPORT_INTENT_KEYSPACE, IMPORTED_OBJECT_KEYSPACE,
 };
-use aruna_core::rows::read_row;
+use aruna_core::rows::{HeldChange, read_row};
 use aruna_core::structs::storage::backend_import::{
     ImportedObject, PlainPath, WriteIntent, WritePrecondition, import_key, intent_key, object_key,
     tagged_path, version_key,
@@ -359,6 +359,8 @@ impl PutObjectOperation {
             .filter(|_| !self.written_intent.is_empty())?;
         let (plain, written) = (self.plain.as_ref()?, self.get_written_location()?);
         intent.written = Some(written.get_blake3()?.try_into().ok()?);
+        // The version of bytes written ahead may still be refused, and no import may revive it.
+        intent.refused = self.ahead;
         let key = intent_key(
             plain.target.import_id,
             &written.backend_path,
@@ -414,8 +416,12 @@ impl PutObjectOperation {
         }
         let space = IMPORT_INTENT_KEYSPACE;
         let deletes = (self.written_intent.iter()).map(|key| (space, key.clone()));
-        let call = IoCall::Delete(deletes.collect());
-        self.call(PutObjectState::DropIntent, call)
+        // A save that writes its bytes ahead has read rows before, so a transaction deletes them.
+        let change = HeldChange {
+            deletes: deletes.collect(),
+            ..HeldChange::default()
+        };
+        self.call(PutObjectState::DropIntent, change.into_call())
     }
 
     /// Rows committed with the version only while the import rule `import_id` exists.

@@ -29,6 +29,7 @@ fn download(relative: &str) -> Download {
         conflicted: false,
         local: None,
         synced: None,
+        upload: Some(("outbox", vec![1u8].into(), vec![2u8].into())),
     }
 }
 
@@ -97,15 +98,18 @@ fn failed_fetch_continues() {
     assert_eq!(apply.current.as_ref().unwrap().relative, "b.txt");
 }
 
-// Written and copied entries count; refused and failed writes do not.
+// Only a written copy queues the upload that waited for it; a failed one does not.
 #[test]
-fn counts_written_entries() {
+fn counts_queued_uploads() {
     let mut apply = ApplyDownloadsOperation::new(realm(), folder(), vec![download("a.txt")]);
     apply.first().unwrap();
     apply.next(child(Ok::<_, FetchError>(blob()))).unwrap();
     assert_eq!(apply.step, DownloadStep::Write);
-    let written = child(Ok::<_, MaterializeError>(MaterializeOutcome::Written));
-    assert_eq!(apply.next(written), Ok(Next::Done(1)));
+    let copied = MaterializeOutcome::Copied {
+        relative: "a (conflicted copy).txt".to_string(),
+    };
+    let copied = child(Ok::<_, MaterializeError>(copied));
+    assert_eq!(apply.next(copied), Ok(Next::Done(1)));
     let mut failed = ApplyDownloadsOperation::new(realm(), folder(), vec![download("a.txt")]);
     failed.first().unwrap();
     failed.next(child(Ok::<_, FetchError>(blob()))).unwrap();

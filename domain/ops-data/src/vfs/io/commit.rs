@@ -53,6 +53,8 @@ pub struct VfsCommitOperation {
     draft: Option<(Ulid, u64, Option<u64>)>,
     /// The leftover claim already settled once, which must not come back.
     reconciled: Option<(Ulid, u64)>,
+    /// The node keeps the staged bytes for recovery, also when their writer lost its rights.
+    recovery: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,7 +192,14 @@ impl VfsCommitOperation {
             failure: None,
             draft: None,
             reconciled: None,
+            recovery: false,
         }
+    }
+
+    /// Seals bytes a refused close leaves: they only reach recovery, and nothing else is read.
+    pub(crate) fn with_recovery(mut self) -> Self {
+        self.recovery = true;
+        self
     }
 
     fn call(&mut self, step: CommitStep, call: IoCall) -> CommitTurn {
@@ -336,7 +345,10 @@ impl VfsCommitOperation {
     /// A clean instance has nothing to make durable except a new unpublished file's initial
     /// checkpoint; otherwise a dirty instance reads its live stage row.
     fn authorized(&mut self, result: IoResult) -> CommitTurn {
-        self.grant = Some(grant_of(result)?);
+        self.grant = match grant_of(result) {
+            Err(VfsError::Denied) if self.recovery => None,
+            grant => Some(grant?),
+        };
         let initial_create =
             matches!(self.input.record.base, StageBase::Unpublished { .. }) && !self.has_stage;
         if !self.dirty && !initial_create {
@@ -367,10 +379,8 @@ impl VfsCommitOperation {
             instance_id: self.input.instance_id,
             stage_id: record.stage_id,
             generation: record.generation,
-            group_id: (self.grant.as_ref())
-                .ok_or(VfsError::Denied)?
-                .bucket
-                .group_id,
+            // The file server charges the group of the instance itself.
+            group_id: (self.grant.as_ref()).map_or(Ulid::nil(), |grant| grant.bucket.group_id),
         };
         self.call(CommitStep::Begin, vfs_call(effect))
     }

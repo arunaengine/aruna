@@ -11,7 +11,7 @@ use super::{
 use crate::error::ServerError;
 use crate::routes::relay::{node_directed, rest_target};
 use crate::routes::staging::queue_live_replication;
-use crate::routes::storage::writes::put_server_error;
+use crate::storage_errors::put_server_error;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};

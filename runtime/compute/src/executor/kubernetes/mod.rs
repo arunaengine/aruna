@@ -1143,7 +1143,8 @@ fn validate_output(job: &Job, path: &str) -> Result<(), BackendError> {
         .map_err(|error| BackendError::Conflict(format!("invalid Job outputs: {error}")))?;
     let declared = OutputMatcher::new(outputs.iter().map(String::as_str))
         .map_err(BackendError::InvalidSpec)?;
-    if !declared.is_match(path) {
+    // A pattern with braces or brackets does not match itself.
+    if !outputs.iter().any(|output| output == path) && !declared.is_match(path) {
         return Err(BackendError::InvalidSpec(
             "output path was not declared".to_string(),
         ));

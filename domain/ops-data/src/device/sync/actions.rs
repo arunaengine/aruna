@@ -460,6 +460,7 @@ impl EntryActionOperation {
             remote: base.remote,
             synced: base.synced,
             audit: self.record.clone(),
+            upload: None,
             blob,
         });
         self.step = EntryStep::Write;

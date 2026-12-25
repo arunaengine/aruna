@@ -505,6 +505,28 @@ async fn unread_control_fails() {
     }
 }
 
+// A control file that the child stored and that is gone now leaves open what the task made.
+#[test]
+fn lost_control_retries() {
+    for name in ["exit", "manifest", "usage"] {
+        let mut stored = work_output(node(2), "results", "control/file");
+        stored.container_path = format!("/uwe/control/{name}");
+        let ran = projection(&Family::new([1; 32]), node(2), vec![stored]);
+        let texts = ["exit", "manifest", "usage"].map(|file| (file.to_owned(), b"0\n".to_vec()));
+        let mut files = BTreeMap::from(texts);
+        for there in [true, false] {
+            if !there {
+                files.remove(name);
+            }
+            let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
+            let summary = ChildSummary::from_projection(&ran);
+            let _ = task.collected(summary, files.clone()).unwrap();
+            let again = matches!(&task.step, TaskStep::Finished(end) if end.retryable);
+            assert_eq!(again, !there, "{name}: {:?}", task.step);
+        }
+    }
+}
+
 // A task with secrets gives back its usage file, and nothing fails where the wrapper wrote none:
 // only a pattern may match no file. The output streams stay out.
 #[test]

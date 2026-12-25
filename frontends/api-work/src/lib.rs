@@ -9,7 +9,7 @@
 // The shared modules keep the paths these routes had inside the former single API crate.
 use aruna_api_core::{
     auth, download, egress, error, features, forwarded, job_service, jobs, lookup, metadata,
-    object_key, openapi, rate_limit, server,
+    object_key, openapi, rate_limit, server, storage_errors,
 };
 use aruna_api_s3::s3;
 

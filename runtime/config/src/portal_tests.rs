@@ -234,6 +234,23 @@ async fn startup_ignores_sibling() {
     );
 }
 
+#[tokio::test]
+async fn foreign_directory_first() {
+    // A directory with other files is refused before anything is downloaded.
+    let tempdir = tempdir().unwrap();
+    let target = tempdir.path().join("portal");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("notes.txt"), "mine").unwrap();
+    let mut config = config(&target);
+    config.artifact_url = Some("http://127.0.0.1:0/portal.tar.gz".to_string());
+
+    let status = prepare_artifact_status(config, &ExtraRoots::default()).await;
+
+    let refused = PortalArtifactError::InvalidPortalDirectory(target.clone()).to_string();
+    assert_eq!(status.last_error, Some(refused));
+    assert!(target.join("notes.txt").is_file());
+}
+
 #[test]
 fn replace_keeps_backup() {
     // An operator's backup at the recovery name stays, and so does the live portal.

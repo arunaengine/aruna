@@ -135,6 +135,27 @@ async fn dead_worker_reported() {
 }
 
 #[tokio::test]
+async fn names_memory_limit() {
+    // Only the watchdog's own code means memory: a panic aborts too, and a kill may come from
+    // outside, so those stay worth another try.
+    for (end, limited) in [
+        ("exit 5", true),
+        ("kill -ABRT $$", false),
+        ("kill -KILL $$", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = node_supervisor(&dir, end, SupervisorConfig::server);
+        let answer = (supervisor.run(WorkClass::Interactive, grant(), task())).await;
+        let matched = match &answer {
+            Err(QueryError::Failed(reason)) => limited && reason.contains("memory"),
+            Err(QueryError::Unavailable(_)) => !limited,
+            _ => false,
+        };
+        assert!(matched, "{end}: {answer:?}");
+    }
+}
+
+#[tokio::test]
 async fn full_slots_refuse() {
     let dir = tempfile::tempdir().unwrap();
     let (supervisor, registrar) = supervisor(&dir, "exec /bin/sleep 30", 1);

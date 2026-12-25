@@ -66,7 +66,7 @@ impl Permits {
     }
 
     /// The lowest unfinished attempt touching any of `instances`.
-    fn pending(&self, instances: &[u64]) -> Option<Ulid> {
+    pub(crate) fn pending(&self, instances: &[u64]) -> Option<Ulid> {
         self.attempts
             .iter()
             .filter(|(_, attempt)| instances.iter().any(|id| attempt.instances.contains(id)))

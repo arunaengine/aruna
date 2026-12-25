@@ -5,6 +5,7 @@
 use crate::error::ServerError;
 use aruna_core::errors::StorageError;
 use aruna_core::structs::execution::job::input::CompositionError;
+use aruna_core::structs::identity::group_delete::GroupWriteError;
 use aruna_core::structs::synced_folder::SyncRefusal;
 use aruna_ops_identity::document_repository::GetConfigError;
 use aruna_ops_identity::realm::set_compute::SetComputeError;
@@ -153,8 +154,13 @@ impl From<aruna_core::job_request::SubmitJobError> for ServerError {
             SubmitJobError::QuotaDenied(denied) => ServerError::ComputeQuotaDenied(denied),
             SubmitJobError::AuthorityDenied
             | SubmitJobError::InputDenied(_)
-            | SubmitJobError::OutputDenied(_) => ServerError::Forbidden,
-            running @ SubmitJobError::SourceRunning => ServerError::Conflict(running.to_string()),
+            | SubmitJobError::OutputDenied(_)
+            | SubmitJobError::RunsOff => ServerError::Forbidden,
+            refused @ (SubmitJobError::SourceRunning
+            | SubmitJobError::TableBucket(_)
+            | SubmitJobError::GroupWrite(
+                GroupWriteError::Frozen | GroupWriteError::Deleted,
+            )) => ServerError::Conflict(refused.to_string()),
             moving @ SubmitJobError::RangeMoving(_) => {
                 ServerError::ServiceUnavailableReason(moving.to_string())
             }

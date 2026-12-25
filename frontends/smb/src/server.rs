@@ -4,11 +4,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use aruna_admission::RateLimits;
+use aruna_admission::{RateLimits, enable_keepalive};
 use aruna_core::metrics::{NodeMetrics, SmbMetrics};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
-use crate::backend::{Revocation, SmbBackend};
+use crate::backend::{BackendError, Revocation, SmbBackend};
 use crate::crypto::{self, unseal};
 use crate::dispatch::{Context, Element, Reply};
 use crate::metrics::{RequestTimer, record_session};
@@ -44,7 +44,7 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// One client connection and everything it owns.
 pub(crate) struct Connection<B> {
     pub backend: Arc<B>,
-    pub shared: Arc<Shared>,
+    pub shared: Arc<Shared<B>>,
     pub peer: IpAddr,
     pub force_read_only: bool,
     pub state: Mutex<ConnectionState>,
@@ -215,38 +215,43 @@ impl<B: SmbBackend> Connection<B> {
                 _ => work.push(element),
             }
         }
-        if work.len() == 1 && may_wait(work[0].header.command) {
-            self.spawn_waiting(work.remove(0), session_id);
-            return Ok(());
-        }
         if work.is_empty() {
             return Ok(());
         }
         let lock = Command::Lock.code();
-        if work.iter().any(|element| element.header.command == lock) {
-            self.spawn_compound(work, session_id);
-            return Ok(());
+        let locks = work.iter().any(|element| element.header.command == lock);
+        let changes = work.iter().any(|element| may_copy(element.header.command));
+        let task = if work.len() == 1 && (changes || may_wait(work[0].header.command)) {
+            self.spawn_waiting(work.remove(0), session_id)
+        } else if locks || changes {
+            self.spawn_compound(work, session_id)
+        } else {
+            return self.run_compound(session_id, work).await;
+        };
+        if changes && !locks {
+            // Quick changes keep their order; only a long one lets the next requests overtake it.
+            let _ = tokio::time::timeout(self.shared.config.interim_delay, task).await;
         }
-        self.run_compound(session_id, work).await
+        Ok(())
     }
 
-    /// A compound with a LOCK runs on its own task, so the connection still reads CANCEL and
-    /// the end of the stream while the lock waits; each LOCK is cancellable by its MessageId.
-    fn spawn_compound(self: &Arc<Self>, elements: Vec<Element>, session_id: u64) {
-        let locks: Vec<u64> = elements
-            .iter()
-            .filter(|element| element.header.command == Command::Lock.code())
+    /// A compound that may take long runs on its own task, so the connection still reads CANCEL
+    /// and the end of the stream meanwhile; each LOCK is cancellable by its MessageId.
+    fn spawn_compound(self: &Arc<Self>, elements: Vec<Element>, session_id: u64) -> JoinHandle<()> {
+        let mut state = self.state.lock();
+        let owed: Vec<u64> = (elements.iter())
             .map(|element| element.header.message_id)
             .collect();
-        let mut state = self.state.lock();
-        for message_id in &locks {
+        for element in &elements {
+            let lock = element.header.command == Command::Lock.code();
             let waiting = Waiting {
                 session_id,
                 async_id: None,
                 token: CancellationToken::new(),
-                lock: true,
+                lock,
+                cancellable: lock,
             };
-            state.waiting.insert(*message_id, waiting);
+            state.waiting.insert(element.header.message_id, waiting);
         }
         drop(state);
         let connection = Arc::clone(self);
@@ -258,7 +263,7 @@ impl<B: SmbBackend> Connection<B> {
                 result = connection.run_compound(session_id, elements) => result,
             };
             let mut state = connection.state.lock();
-            for message_id in &locks {
+            for message_id in &owed {
                 state.waiting.remove(message_id);
             }
             drop(state);
@@ -266,7 +271,7 @@ impl<B: SmbBackend> Connection<B> {
                 debug!(reason, "closing SMB connection");
                 connection.closing.cancel();
             }
-        });
+        })
     }
 
     /// Runs compound elements in order, propagating SessionId, TreeId and the created
@@ -329,7 +334,7 @@ impl<B: SmbBackend> Connection<B> {
         Ok(())
     }
 
-    fn spawn_waiting(self: &Arc<Self>, element: Element, session_id: u64) {
+    fn spawn_waiting(self: &Arc<Self>, element: Element, session_id: u64) -> JoinHandle<()> {
         let token = CancellationToken::new();
         self.state.lock().waiting.insert(
             element.header.message_id,
@@ -338,6 +343,7 @@ impl<B: SmbBackend> Connection<B> {
                 async_id: None,
                 token: token.clone(),
                 lock: element.header.command == Command::Lock.code(),
+                cancellable: !may_copy(element.header.command),
             },
         );
         let connection = Arc::clone(self);
@@ -348,7 +354,7 @@ impl<B: SmbBackend> Connection<B> {
                 _ = abort.cancelled() => {}
                 _ = connection.run_waiting(element, session_id, token) => {}
             }
-        });
+        })
     }
 
     /// Answers at once when the work finishes within the interim delay; otherwise sends an
@@ -376,6 +382,10 @@ impl<B: SmbBackend> Connection<B> {
             None => {
                 let async_id = self.interim(&element.header, session_id).await;
                 let Some(async_id) = async_id else {
+                    // The client is gone, but a change that began runs to its end.
+                    if may_copy(element.header.command) {
+                        work.await;
+                    }
                     self.state.lock().waiting.remove(&message_id);
                     return;
                 };
@@ -455,12 +465,12 @@ impl<B: SmbBackend> Connection<B> {
                 .get(&header.message_id)
                 .filter(|waiting| waiting.session_id == session_id)
         };
-        if let Some(waiting) = target {
+        if let Some(waiting) = target.filter(|waiting| waiting.cancellable) {
             waiting.token.cancel();
         }
     }
 
-    async fn revoked(&self, revocation: Option<Revocation>) {
+    async fn revoked(self: &Arc<Self>, revocation: Option<Revocation>) {
         match revocation {
             Some(revocation) => {
                 let opens = self.state.lock().expire_key(&revocation.access_key);
@@ -481,12 +491,48 @@ impl<B: SmbBackend> Connection<B> {
                         .collect()
                 };
                 for (session_id, credential) in sessions {
-                    if self.backend.admit(&credential).await.is_err() {
+                    // Another error ends nothing: the next request is admitted again.
+                    if self.backend.admit(&credential).await == Err(BackendError::Revoked) {
                         let opens = self.state.lock().expire_session(session_id);
                         self.close_all(opens).await;
                     }
                 }
             }
+        }
+    }
+
+    /// Ends the session that the login of `session_id` names as its previous one, on whichever
+    /// connection it still runs, so its files are free once the login is answered.
+    pub(crate) async fn end_previous(&self, session_id: u64, previous: u64) {
+        if previous == 0 || previous == session_id {
+            return;
+        }
+        let Ok(credential) = self.state.lock().credential(session_id) else {
+            return;
+        };
+        let connections = self.shared.connections.lock().clone();
+        for connection in connections.iter().filter_map(Weak::upgrade) {
+            let opens = {
+                let mut state = connection.state.lock();
+                // Only a login with the credential of a session may end it.
+                if state.credential(previous).as_ref() != Ok(&credential) {
+                    continue;
+                }
+                let opens = state.expire_session(previous);
+                // A LOCK that still waits would take its range for a file that is closed.
+                for waiting in state.waiting.values() {
+                    if waiting.lock && waiting.session_id == previous {
+                        waiting.token.cancel();
+                    }
+                }
+                // Its client left this connection, which ends unless another session is live.
+                let live = |held: &u64| state.credential(*held).is_ok();
+                if !state.sessions.keys().any(live) {
+                    connection.closing.cancel();
+                }
+                opens
+            };
+            connection.close_all(opens).await;
         }
     }
 
@@ -576,7 +622,7 @@ impl<B: SmbBackend> Connection<B> {
 /// An embedded SMB 3.1.1 server over one backend.
 pub struct SmbServer<B> {
     backend: Arc<B>,
-    shared: Arc<Shared>,
+    shared: Arc<Shared<B>>,
 }
 
 impl<B: SmbBackend> SmbServer<B> {
@@ -646,7 +692,8 @@ impl<B: SmbBackend> SmbServer<B> {
                     drop(socket);
                     continue;
                 };
-                if let Err(error) = socket.set_nodelay(true) {
+                let options = socket.set_nodelay(true);
+                if let Err(error) = options.and_then(|()| enable_keepalive(&socket)) {
                     debug!(%error, "SMB socket option failed");
                 }
                 let backend = backend.clone();
@@ -824,7 +871,7 @@ pub enum TunnelError {
 /// Serves tunneled SMB byte streams through the same backend, limits and drain tracker as TCP.
 pub struct SmbTunnel<B> {
     backend: Arc<B>,
-    shared: Arc<Shared>,
+    shared: Arc<Shared<B>>,
     connections: TaskTracker,
     shutdown: CancellationToken,
     abort: CancellationToken,
@@ -885,14 +932,16 @@ impl<B> std::fmt::Debug for SmbTunnel<B> {
 pub(crate) struct Fatal(pub &'static str);
 
 /// Settings shared by every connection of one server.
-pub(crate) struct Shared {
+pub(crate) struct Shared<B> {
     pub config: SmbConfig,
     pub limits: Arc<RateLimits>,
     pub server_guid: [u8; 16],
     pub metrics: SmbMetrics,
+    /// The running connections, where a login finds the previous session it names.
+    connections: Mutex<Vec<Weak<Connection<B>>>>,
 }
 
-impl Shared {
+impl<B> Shared<B> {
     pub fn new(config: SmbConfig, limits: Arc<RateLimits>) -> Result<Self, SmbServerError> {
         let server_guid = random_bytes().map_err(|_| SmbServerError::Random)?;
         Ok(Self {
@@ -900,6 +949,7 @@ impl Shared {
             limits,
             server_guid,
             metrics: SmbMetrics::default(),
+            connections: Mutex::new(Vec::new()),
         })
     }
 
@@ -917,7 +967,7 @@ impl Shared {
 /// in-flight work, then close every open) or `abort` (stop at once).
 pub(crate) async fn serve_stream<B, S>(
     backend: Arc<B>,
-    shared: Arc<Shared>,
+    shared: Arc<Shared<B>>,
     stream: S,
     peer: IpAddr,
     force_read_only: bool,
@@ -979,6 +1029,11 @@ pub(crate) async fn serve_stream<B, S>(
         closing: CancellationToken::new(),
         abort: abort.clone(),
     });
+    {
+        let mut connections = connection.shared.connections.lock();
+        connections.retain(|held| held.strong_count() > 0);
+        connections.push(Arc::downgrade(&connection));
+    }
     let mut revocations = Some(backend.revocations());
     loop {
         tokio::select! {
@@ -1052,6 +1107,15 @@ fn may_wait(command: u16) -> bool {
     matches!(
         Command::from_code(command),
         Some(Command::Read | Command::Write | Command::Lock | Command::Flush)
+    )
+}
+
+/// Commands that may copy a whole file or wait for the bucket. They change files, so they answer
+/// like [`may_wait`] ones but run to their end whatever the client cancels.
+fn may_copy(command: u16) -> bool {
+    matches!(
+        Command::from_code(command),
+        Some(Command::Create | Command::Close | Command::SetInfo)
     )
 }
 

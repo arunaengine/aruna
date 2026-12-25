@@ -4,9 +4,10 @@
 
 use std::collections::HashMap;
 
+use chrono::Datelike;
 use serde_json::{Map, Value};
 
-use crate::harvest::oai_pmh::parse::{OaiRecord, parse_datestamp_ms};
+use crate::harvest::oai_pmh::parse::OaiRecord;
 
 /// RO-Crate context the metadata registry validates against.
 const ROCRATE_CONTEXT: &str = "https://w3id.org/ro/crate/1.2/context";
@@ -90,10 +91,9 @@ fn date_published(record: &OaiRecord) -> String {
         .dc
         .iter()
         .filter(|(name, _)| name == "date")
-        .map(|(_, value)| value.clone())
-        .chain(std::iter::once(record.header.datestamp.clone()))
-        .find(|value| parse_datestamp_ms(value).is_some())
-        .and_then(|value| crate_date(&value))
+        .map(|(_, value)| value.as_str())
+        .chain(std::iter::once(record.header.datestamp.as_str()))
+        .find_map(crate_date)
         .unwrap_or_else(|| UNKNOWN_DATE.to_string())
 }
 
@@ -103,7 +103,7 @@ fn crate_date(value: &str) -> Option<String> {
         return Some(instant.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
     }
     let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
-    Some(date.to_string())
+    (0..=9999).contains(&date.year()).then(|| date.to_string())
 }
 
 /// Element local names in first-seen order, without duplicates.
@@ -421,6 +421,19 @@ mod pure_tests {
             .dc
             .push(("date".to_string(), "2020-05-06".to_string()));
         assert_eq!(root(&dc_to_jsonld(&record))["datePublished"], "2020-05-06");
+    }
+
+    // Dates before 1970 stay as datePublished and pass the crate check.
+    #[test]
+    fn pre_epoch_dates() {
+        for date in ["1955-03-01", "1955-03-01T10:00:00Z"] {
+            let mut record = record();
+            record.dc.push(("date".to_string(), date.to_string()));
+            let jsonld = dc_to_jsonld(&record);
+            let checked = craqle::validate_rocrate_jsonld(&jsonld);
+            assert!(checked.is_ok(), "{date}: {checked:?}");
+            assert_eq!(root(&jsonld)["datePublished"], date);
+        }
     }
 
     // a date with a space or without leading zeros is stored in a form the crate check takes

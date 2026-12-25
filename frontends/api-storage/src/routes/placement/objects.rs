@@ -231,10 +231,10 @@ operation.
             ]
         })),
         (status = 400, description = "Malformed body, an id, version id or reference could not be parsed, a referenced rule is owned by another group, or a placement rule refuses the destination under a fixed reason that names no policy, reference or node", body = ErrorResponse),
-        (status = 403, description = "Token from another realm, or neither realm-configuration write nor admin write on the bucket's group", body = ErrorResponse),
+        (status = 403, description = "Token from another realm, neither realm-configuration write nor admin write on the bucket's group, or the new version would exceed the group's storage quota (`quota_exceeded`)", body = ErrorResponse),
         (status = 404, description = "No such bucket, or the expected head version no longer exists", body = ErrorResponse),
         (status = 409, description = "The head moved, the bucket changed, the mutation id was reused with other parameters, or the assigned version id is taken", body = ErrorResponse),
-        (status = 503, description = "A referenced policy could not be authenticated, this node advertises no placement subject or is not admitting governed data, or its subject moved during the mutation; nothing was written and the call may be retried", body = ErrorResponse)
+        (status = 503, description = "A referenced policy could not be authenticated, this node advertises no placement subject or is not admitting governed data, its subject moved during the mutation, a permanent deletion suspends the bucket's writes, the key's range moves to another node, or the usage is being counted anew; nothing was written and the call may be retried", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

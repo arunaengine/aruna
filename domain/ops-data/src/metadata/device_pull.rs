@@ -426,6 +426,9 @@ impl Operation for CommitPullOperation {
                 let written = result.child::<PutObjectResult, PutObjectError>();
                 let written = match written {
                     Ok(Ok(written)) => written,
+                    Ok(Err(PutObjectError::HeadChanged)) => {
+                        return self.failed(SyncRefusal::HeadChanged);
+                    }
                     Ok(Err(error)) => {
                         debug!(error = %error, "A forwarded sync pull could not be written");
                         return self.failed(SyncRefusal::Unavailable);
@@ -539,7 +542,7 @@ impl CommitPullOperation {
         };
         let (auth, request) = (&self.auth, &self.request);
         let node_id = self.node.0;
-        let put = PutObjectOperation::new(PutObjectConfig {
+        let mut put = PutObjectOperation::new(PutObjectConfig {
             user_id: auth.user_id,
             group_id: self.bucket.group_id,
             realm_id: auth.realm_id,
@@ -562,6 +565,10 @@ impl CommitPullOperation {
         .with_metadata(pull_tags(request))
         .with_version_origin(Some(pull_origin(node_id, request)))
         .with_fence(guards, receipts);
+        // A two-way upload never covers a head the device did not know when it planned it.
+        if let Some(head) = request.expected_head {
+            put = put.with_expected_head(Some(head).filter(|head| !head.is_nil()));
+        }
         self.stage = CommitStage::Written;
         Ok(Next::Call(IoCall::child(put)))
     }

@@ -65,11 +65,12 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
             "content_type": "text/markdown",
             "node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978"
         })),
-        (status = 400, description = "Malformed body, or the key is not a valid object key", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the key is not a valid object key or too long for the group's storage, or a placement rule refuses this node (`placement_policy_denied`)", body = ErrorResponse),
         (status = 403, description = "No WRITE on the object's path, or the bucket is a read-only offered directory", body = ErrorResponse),
         (status = 404, description = "No such bucket", body = ErrorResponse),
+        (status = 409, description = "The group's quota or the storage behind the bucket is full, or the bucket is being deleted", body = ErrorResponse),
         (status = 413, description = "The text is larger than 1 MiB", body = ErrorResponse),
-        (status = 503, description = "The coordinator of the key's range is unreachable or the bucket is not active yet", body = ErrorResponse)
+        (status = 503, description = "The coordinator of the key's range is unreachable, the bucket is not active yet, a permanent deletion suspends its writes, a placement rule cannot be read, or the usage is being counted anew; retry later", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

@@ -32,7 +32,7 @@ use super::super::offered_directory::{
     OfferedDirectoryError, WithdrawOfferInput,
 };
 use super::observe::{ObserveFileOperation, TombstoneOperation, entry_fingerprint};
-use super::root_guard::{GuardRootOperation, RootGuard, root_answer, root_call};
+use super::root_guard::{GuardRootOperation, RootGuard, RootLook, root_answer, root_call};
 
 type OfferError = OfferedDirectoryError;
 
@@ -63,8 +63,8 @@ pub struct OfferDirectoryOperation {
     pub(crate) recover_kept: bool,
     /// Set for a synced folder, whose missing files must be the owner's doing.
     pub(crate) guard: Option<RootGuard>,
-    /// The file id of a guarded root before the walk.
-    opened: Option<u64>,
+    /// A guarded root before the walk.
+    opened: Option<RootLook>,
     input: OfferDirectoryInput,
     step: OfferStep,
     entries: Vec<SourceEntry>,
@@ -168,7 +168,7 @@ impl OfferDirectoryOperation {
         if next_cursor.is_some() {
             return self.list(next_cursor);
         }
-        let Some((guard, opened)) = self.guard.zip(self.opened) else {
+        let Some((guard, opened)) = self.guard.zip(self.opened.take()) else {
             return self.register();
         };
         self.step = OfferStep::Guard;

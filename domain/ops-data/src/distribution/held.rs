@@ -150,6 +150,8 @@ pub struct PullRequest {
     /// The caller; every holder checks it on its own path.
     pub auth: AuthContext,
     pub held: HeldElsewhere,
+    /// Streams the bytes and keeps none here, whatever this member does otherwise.
+    pub streamed: bool,
 }
 
 /// Whether a kept copy of `size` bytes may be fetched: a cache entry must fit the cache.

@@ -5,6 +5,7 @@
 use aruna_core::applet::record::{SubmissionReceipt, submission_key};
 use aruna_core::automation::firing::TriggerPayload;
 use aruna_core::automation::record::{Lifecycle, PauseReason, Trigger};
+use aruna_core::automation::rules::Condition;
 use aruna_core::automation::scope::Limits;
 use aruna_core::keyspaces::{APPLETS_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
 use aruna_core::plugin_runs::SourceEvent;
@@ -661,4 +662,94 @@ async fn deleted_run_fires() {
             .iter()
             .any(|(key, _)| [AUTO_PENDING_ROW, FINISHED_RUN_ROW].contains(&key[0]))
     );
+}
+
+#[tokio::test]
+async fn keeps_started_replay() {
+    use super::AutomationError;
+    use aruna_core::automation::keys::kept_key;
+    use aruna_core::automation::record::KeptEvent;
+    use aruna_core::keyspaces::AUTOMATIONS_KEYSPACE;
+
+    let env = Env::new().await;
+    let mut spec = env.base_spec();
+    spec.triggers = vec![Trigger::DataUploaded {
+        bucket: "raw".into(),
+        prefix: "in/".into(),
+        pattern: None,
+    }];
+    spec.conditions.items = vec![Condition::File {
+        pattern: None,
+        min_bytes: Some(10),
+        max_bytes: None,
+    }];
+    spec.scope.limits.max_active_firings = Some(1);
+    let auto = env.create_active(spec).await;
+
+    let loc = (env.realm, env.group, env.node);
+    let path = group_permission_path(env.realm, env.group, env.node);
+    let mut ids = Vec::new();
+    for (seed, name, size) in [
+        (101u8, "in/a.csv", 12),
+        (102u8, "in/b.csv", 12),
+        (103u8, "in/tiny.csv", 1),
+    ] {
+        let event_id = Ulid::from_bytes([seed; 16]);
+        let version_id = Ulid::from_bytes([seed + 10; 16]);
+        let kept = KeptEvent {
+            event_id,
+            automation_id: auto.automation_id,
+            event: SourceEvent::data_uploaded(
+                loc,
+                ("raw", name),
+                version_id,
+                Some(env.owner.user_id),
+                u64::from(seed),
+            ),
+            reason: "rate_limited".into(),
+            kept_at_ms: u64::from(seed),
+            payload: TriggerPayload::DataUploaded {
+                bucket: "raw".into(),
+                key: name.into(),
+                version_id,
+                path: format!("{path}/raw/{name}"),
+                size_bytes: Some(size),
+            },
+        };
+        env.write_row(
+            AUTOMATIONS_KEYSPACE,
+            kept_key(auto.automation_id, event_id),
+            kept.to_bytes().unwrap(),
+        )
+        .await;
+        ids.push(event_id);
+    }
+
+    let started = drive(
+        StartEventsOperation::new(&env.owner, auto.automation_id, env.node, ids[..2].to_vec()),
+        &env.ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(started.len(), 1);
+    let remaining = drive(
+        ListEventsOperation::new(&env.owner, auto.automation_id, env.node, 10),
+        &env.ctx,
+    )
+    .await
+    .unwrap();
+    let remaining: Vec<_> = remaining.iter().map(|kept| kept.event_id).collect();
+    assert_eq!(remaining, [ids[2], ids[1]]);
+    // An event whose conditions fail starts nothing, so the refusal of the next one stays.
+    let blocked = drive(
+        StartEventsOperation::new(
+            &env.owner,
+            auto.automation_id,
+            env.node,
+            vec![ids[2], ids[1]],
+        ),
+        &env.ctx,
+    )
+    .await;
+    assert!(matches!(blocked, Err(AutomationError::Limited { .. })));
 }

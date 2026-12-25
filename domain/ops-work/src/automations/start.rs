@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use aruna_core::automation::firing::{Firing, TriggerPayload};
+use aruna_core::automation::firing::{Firing, FiringState, TriggerPayload};
 use aruna_core::automation::keys::{firing_key, kept_key, replay_key};
 use aruna_core::automation::record::{Automation, KeptEvent};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -227,6 +227,15 @@ impl StartEventsOperation {
             }
         }
     }
+
+    /// Earlier admissions already committed; return them instead of hiding them behind an error.
+    fn refused(&mut self, error: AutomationError) -> Result<Next<Vec<Firing>>, AutomationError> {
+        let skipped = |firing: &Firing| firing.state == FiringState::Skipped;
+        if self.started.iter().all(skipped) {
+            return Err(error);
+        }
+        Ok(Next::Done(std::mem::take(&mut self.started)))
+    }
 }
 
 impl Operation for StartEventsOperation {
@@ -306,27 +315,25 @@ impl Operation for StartEventsOperation {
                 }
                 self.next_item()
             }
-            ReplayStep::Admit => {
-                match result.child::<AdmitOutcome, AutomationError>()?? {
+            ReplayStep::Admit => match result.child::<AdmitOutcome, AutomationError>()? {
+                Ok(
                     AdmitOutcome::Created(firing)
                     | AdmitOutcome::Existing(firing)
-                    | AdmitOutcome::Skipped(firing) => {
-                        self.started.push(firing);
-                    }
-                    AdmitOutcome::Unmatched => {
-                        return Err(AutomationError::Conflict(
-                            "kept event no longer matches this automation's triggers".into(),
-                        ));
-                    }
-                    AdmitOutcome::ChainDepth => {
-                        return Err(AutomationError::Conflict(
-                            "kept event exceeds max_chain_depth".into(),
-                        ));
-                    }
-                    AdmitOutcome::AlreadySeen => {}
+                    | AdmitOutcome::Skipped(firing),
+                ) => {
+                    self.started.push(firing);
+                    self.next_item()
                 }
-                self.next_item()
-            }
+                Ok(AdmitOutcome::AlreadySeen) => self.next_item(),
+                Ok(AdmitOutcome::Unmatched) => self.refused(AutomationError::Conflict(
+                    "kept event no longer matches this automation's triggers".into(),
+                )),
+                Ok(AdmitOutcome::ChainDepth) => self.refused(AutomationError::Conflict(
+                    "kept event exceeds max_chain_depth".into(),
+                )),
+                Err(error) if error.is_expected() => self.refused(error),
+                Err(error) => Err(error),
+            },
         }
     }
 

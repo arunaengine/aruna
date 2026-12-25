@@ -480,7 +480,8 @@ pub(super) async fn copy_object(
         bucket: source_bucket.clone(),
         key: source_key.clone(),
         version_id: source_version_id,
-    });
+    })
+    .with_records();
     let head = drive(head, &adapter.state)
         .await
         .map_err(IntoS3Error::into_s3_error)?;

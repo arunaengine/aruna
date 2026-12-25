@@ -214,6 +214,9 @@ impl<B: SmbBackend> Connection<B> {
                 Reply::fail(code)
             }
         };
+        if reply.signed {
+            self.end_previous(session_id, request.previous).await;
+        }
         reply.session_id = Some(session_id);
         Ok(reply)
     }

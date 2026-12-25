@@ -7,6 +7,7 @@ use super::{
     SuccessorOutcome, SuccessorPlan, successor_version,
 };
 use crate::s3::purge_fence::PurgeFenceError;
+use crate::s3::usage::QuotaGate;
 use aruna_core::blob_records::HeadAliasContext;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
@@ -814,6 +815,25 @@ fn refuses_over_ceiling() {
             limit: 1,
             usage: location().blob_size,
         }
+    );
+}
+
+#[test]
+fn rebuild_is_retryable() {
+    // Counters that are being rebuilt prove no full quota, so the caller is told to come back.
+    let mut mint = SuccessorMint::new(plan(Vec::new(), PolicyRefMode::Replace));
+    let mut gate = QuotaGate::new(10, 1, Ulid::from_bytes([2; 16]), node_id());
+    gate.start_calls();
+    mint.quota_gate = Some(gate);
+    mint.state = MintState::EnforceQuota;
+    mint.step_calls(read(Some(Vec::new())))
+        .expect("a usage rebuild runs");
+    let error = mint
+        .step_calls(read(None))
+        .expect_err("no earlier rebuild completed the counters");
+    assert_eq!(
+        error.to_string(),
+        "usage counters are being rebuilt; retry later"
     );
 }
 

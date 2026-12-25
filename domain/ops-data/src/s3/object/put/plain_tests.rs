@@ -7,7 +7,8 @@ use super::*;
 
 use crate::s3::object::delete::DeleteIfMatch;
 use crate::s3::object::put::test::{asked, event, read_spaces, values, written};
-use aruna_core::calls::ChildOutcome;
+use aruna_core::calls::{ChildOutcome, IoError};
+use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, DELETE_TRAIL_KEYSPACE,
 };
@@ -25,6 +26,7 @@ use aruna_core::structs::storage::routing::{
 };
 use aruna_core::structs::storage::usage::BucketDelta;
 use aruna_core::user::id::UserId;
+use aruna_runner::testing::child_changes;
 use std::collections::{BTreeSet, HashMap};
 use std::time::SystemTime;
 
@@ -894,6 +896,37 @@ fn records_written_hash() {
 }
 
 #[test]
+fn ahead_intent_refused() {
+    // Bytes written ahead may still lose their version, so no import takes their file over.
+    for ahead in [false, true] {
+        let mut operation = operation(DEFAULT_PATTERN);
+        begin(&mut operation).unwrap();
+        past_intent(&mut operation).unwrap();
+        let id = operation.version_id.unwrap();
+        let path = format!("raw/x/one.csv~{id}");
+        let written = event(Event::blob(BlobEvent::PlainWritten {
+            location: written_at(path.clone(), id),
+            version: None,
+            etag: None,
+        }));
+        let mut ids = IdMint::new(1);
+        let turn = match ahead {
+            true => operation.write_ahead(Some(written), (1, &mut ids)),
+            false => match operation.next(written) {
+                Ok(Next::Call(call)) => Ok(Some(call)),
+                other => panic!("expected the stored hash, got {other:?}"),
+            },
+        };
+        let mut intent = operation.plain_intent().unwrap();
+        (intent.written, intent.refused) = (Some([7; 32]), ahead);
+        let key = intent_key(Ulid::from_bytes([4u8; 16]), &path, id);
+        let rows = intent_rows(&[key], &intent).unwrap();
+        let fence = FencedWrite::new(operation.rule_fence().unwrap(), rows);
+        assert_eq!(turn, Ok(Some(IoCall::child(fence))), "ahead {ahead}");
+    }
+}
+
+#[test]
 fn stores_with_rule() {
     // A removed rule gets no intent: the fenced write stores nothing and fails the write.
     let mut operation = operation(DEFAULT_PATTERN);
@@ -913,18 +946,19 @@ fn taken_path_fails() {
     // Another upload took the free path first; nothing at the path is deleted.
     let taken = Event::blob(BlobEvent::Error(BlobError::PathTaken));
     let turn = operation.next(event(taken));
-    // The refused write moved no byte, so its intent goes first.
+    // The refused write moved no byte, so its intent goes first, in a transaction of its own.
     let id = operation.version_id.unwrap();
-    let Ok(Next::Call(IoCall::Delete(deletes))) = turn else {
+    let Ok(Next::Call(call)) = turn else {
         panic!("expected the intent delete, got {turn:?}")
     };
+    let deletes = child_changes(call, |_| None).deletes;
     // A free path may go to its tagged path on a backend without conditional writes.
     let keys = intent_keys(Ulid::from_bytes([4u8; 16]), "raw/x/one.csv", id, true);
     assert_eq!(keys.len(), 2);
     let found: Vec<_> = deletes.iter().map(|(_, key)| key.clone()).collect();
     assert_eq!(found, keys);
     // The write fails as taken only once the delete is on disk.
-    let turn = operation.next(IoResult::Done);
+    let turn = operation.next(IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true))));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Sync))));
     let turn = operation.next(IoResult::Done);
     assert_eq!(

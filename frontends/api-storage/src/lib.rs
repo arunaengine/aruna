@@ -13,7 +13,7 @@
 // The shared modules keep the paths these routes had inside the former single API crate.
 use aruna_api_core::{
     auth, download, error, features, forwarded, job_service, jobs, lookup, metadata, object_key,
-    rate_limit, server,
+    rate_limit, server, storage_errors,
 };
 
 pub mod routes;

@@ -226,6 +226,7 @@ async fn asks_range_holders() {
             set_id: snapshot.set_id(),
             ..held(9)
         },
+        streamed: false,
     };
 
     let member = drive(PullMemberOperation::new(request.clone()), &context(&handle))
@@ -274,6 +275,22 @@ fn pull_request(size: u64) -> PullRequest {
             session: None,
         },
         held: held(size),
+        streamed: false,
+    }
+}
+
+#[test]
+fn conditional_copy_streams() {
+    // A copy whose conditions wait for the holder's answer keeps no file here before that.
+    for (streamed, step) in [(true, PullStep::Serve), (false, PullStep::Fill)] {
+        let request = PullRequest {
+            streamed,
+            ..pull_request(9)
+        };
+        let mut pull = PullThroughOperation::new(request);
+        pull.first().unwrap();
+        pull.next(child(Ok::<_, GetObjectError>(member()))).unwrap();
+        assert_eq!(pull.step, step);
     }
 }
 

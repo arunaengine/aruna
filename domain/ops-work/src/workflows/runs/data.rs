@@ -53,6 +53,7 @@ use ulid::Ulid;
 
 use super::remote::{self, RemoteReadOperation};
 use super::{RunChange, change_call, changed, creator_auth};
+use crate::jobs::copy::source_length;
 use crate::workflows::CatalogError;
 
 /// The scheme of uploads only the coordinator held; they land in the run's area.
@@ -646,10 +647,7 @@ impl ReadDataOperation {
                     .or(head.version_id);
                 let entry = StorageEntry {
                     directory: false,
-                    size: head
-                        .location
-                        .as_ref()
-                        .map_or(0, |location| location.blob_size),
+                    size: source_length(&head).unwrap_or_default(),
                     modified_ms: (head.version_created_at)
                         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                         .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok()),

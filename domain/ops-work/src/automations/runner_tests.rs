@@ -2,18 +2,24 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use aruna_core::automation::firing::{Firing, FiringState, StageState, TriggerPayload};
 use aruna_core::automation::keys::{active_key, kept_key};
 use aruna_core::automation::record::{KeptEvent, Spec, Stage, StageKind, Trigger, When};
 use aruna_core::automation::scope::{Audience, Scope};
 use aruna_core::keyspaces::{
-    AUTOMATION_RUNS_KEYSPACE, AUTOMATIONS_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE,
-    WORKFLOW_RUN_KEYSPACE,
+    AUTH_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, AUTOMATIONS_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE,
+    USER_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
 use aruna_core::plugin_runs::SourceEvent;
+use aruna_core::structs::execution::notification::{NotificationKind, NotificationOutboxRecord};
 use aruna_core::structs::execution::workflow_run::{RunState, run_key};
+use aruna_core::structs::identity::auth::Role;
+use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+use aruna_core::structs::identity::user::User;
+use aruna_core::user::id::UserId;
+use aruna_core::user::validation::{INSTALL_ATTRIBUTE, SERVICE_GROUP_ATTRIBUTE};
 use aruna_runner::driver::drive;
 use ulid::Ulid;
 
@@ -667,4 +673,70 @@ async fn pinned_spec_cancel() {
             .await
             .is_none()
     );
+}
+
+// A notice reaches people and hand-made service accounts, never the account of an automation or a
+// plugin; someone whose user row is missing or unreadable still gets it.
+#[tokio::test]
+async fn skips_machine_accounts() {
+    let env = Env::new().await;
+    let mut spec = env.base_spec();
+    spec.stages[0].kind = StageKind::Notify {
+        audience: Audience::GroupMembers,
+        message: "done".into(),
+    };
+    spec.scope.audiences = vec![Audience::GroupMembers];
+    let auto = env.create_active(spec).await;
+    let other = env.create_active(env.base_spec()).await;
+    let user = |seed: u8| UserId::local(Ulid::from_bytes([seed; 16]), env.realm);
+    let (plugin, service, broken) = (user(20), user(21), user(22));
+    let account = |user_id, marks: &[(&str, Ulid)]| {
+        let attributes = (marks.iter()).map(|(key, id)| (key.to_string(), id.to_string()));
+        let row = User {
+            user_id,
+            name: "account".into(),
+            subject_ids: Vec::new(),
+            alias_user_ids: HashSet::new(),
+            attributes: attributes.collect(),
+        };
+        row.to_bytes(&env.actor()).unwrap()
+    };
+    let group = (SERVICE_GROUP_ATTRIBUTE, env.group);
+    let install = (INSTALL_ATTRIBUTE, Ulid::from_bytes([23; 16]));
+    for (user_id, row) in [
+        (plugin, account(plugin, &[group, install])),
+        (service, account(service, &[group])),
+        (broken, b"broken".to_vec()),
+    ] {
+        env.write_row(USER_KEYSPACE, user_id.to_bytes(), row).await;
+    }
+    let key = env.group.to_bytes();
+    let stored = env.read_row(AUTH_KEYSPACE, &key).await.unwrap();
+    let mut auth = GroupAuthorizationDocument::from_bytes(&stored).unwrap();
+    let accounts = (auth.roles.values()).flat_map(|role| role.assigned_users.iter());
+    assert!(accounts.copied().any(|user| Some(user) == other.account));
+    let role_id = Ulid::from_bytes([46; 16]);
+    let role = Role {
+        role_id,
+        name: "accounts".into(),
+        permissions: Default::default(),
+        assigned_users: HashSet::from([plugin, service, broken]),
+    };
+    auth.roles.insert(role_id, role);
+    let row = auth.to_bytes(&env.actor()).unwrap();
+    env.write_row(AUTH_KEYSPACE, key.to_vec(), row).await;
+
+    let start = StartManualOperation::new(&env.owner, auto.automation_id, env.node, "{}".into());
+    let started = drive(start, &env.ctx).await.unwrap();
+    assert!(matches!(started, ManualStart::Started(_)));
+    let step = StepFiringsOperation::new((env.node, env.realm));
+    drive(step, &env.ctx).await.unwrap();
+    let sent = env.scan_rows(NOTIFICATION_OUTBOX_KEYSPACE).await;
+    let told: BTreeSet<UserId> = (sent.iter())
+        .map(|(_, row)| NotificationOutboxRecord::from_bytes(row).unwrap().record)
+        .filter(|notice| matches!(notice.kind, NotificationKind::AutomationNotice { .. }))
+        .map(|notice| notice.recipient)
+        .collect();
+    let people = [env.owner.user_id, env.member.user_id, service, broken];
+    assert_eq!(told, BTreeSet::from(people));
 }

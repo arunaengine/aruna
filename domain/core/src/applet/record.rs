@@ -348,6 +348,8 @@ pub enum TransitionError {
     NotLive,
     #[error("the applet is not paused by its owner")]
     NotPaused,
+    #[error("no version is live; roll back to an approved version or get a new one approved first")]
+    NoLiveVersion,
 }
 
 impl Applet {
@@ -484,6 +486,9 @@ impl Applet {
     pub fn resume(&mut self) -> Result<(), TransitionError> {
         if self.lifecycle != Lifecycle::Paused {
             return Err(TransitionError::NotPaused);
+        }
+        if self.live.is_none() {
+            return Err(TransitionError::NoLiveVersion);
         }
         self.lifecycle = Lifecycle::Live;
         Ok(())

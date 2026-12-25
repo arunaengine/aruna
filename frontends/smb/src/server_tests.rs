@@ -4,19 +4,22 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::access::{FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, GENERIC_WRITE};
+use crate::access::{
+    DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, GENERIC_WRITE, INFO_FILE,
+};
 use crate::backend::ObjectKind;
 use crate::crypto::{
     CIPHER_AES128_CCM, CIPHER_AES256_CCM, CIPHER_AES256_GCM, Cipher, HASH_SHA512, SIGNING_HMAC,
     Signing,
 };
+use crate::info::class;
 use crate::messages::{LOCK_EXCLUSIVE, LOCK_IMMEDIATE, LOCK_UNLOCK};
 use crate::spnego::{ClientToken, NTLMSSP_OID, parse_client};
 use crate::testing::{
     ACCESS_KEY, BUCKET, MockBackend, Response, SECRET, TestClient, Wrapping, close_body,
     connect_body, create_body, default_contexts, list_context, lock_body, logged_in,
-    negotiate_request, ntlm_negotiate, principal, read_body, runtime, seeded, setup_body, start,
-    test_limits, tight_limits, write_body,
+    negotiate_request, ntlm_negotiate, principal, read_body, rename_buffer, runtime, seeded,
+    set_body, setup_body, start, test_limits, tight_limits, write_body,
 };
 use crate::wire::{FLAG_SIGNED, FileId, RELATED_FILE, utf16_bytes};
 use proptest::collection::vec;
@@ -606,6 +609,128 @@ async fn compound_lock_cancel() {
     assert_eq!(statuses, vec![status::SUCCESS, status::CANCELLED]);
 }
 
+/// Runs `command` on a file whose backend call waits. The client gets an interim answer, an ECHO
+/// is answered meanwhile, and a CANCEL does not end the work.
+async fn slow_change(command: Command) {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("slow", ObjectKind::File, b"data");
+    let access = DELETE | FILE_WRITE_DATA;
+    let file = client.create("slow", access, OPEN, 0).await.file_id();
+    backend.state.lock().gated = Some("slow".to_owned());
+    let body = match command {
+        Command::Close => close_body(file, 0),
+        Command::SetInfo => {
+            let target = rename_buffer(false, "moved");
+            set_body(INFO_FILE, class::RENAME, file, &target)
+        }
+        _ => create_body("slow", access, OPEN, 0),
+    };
+    let answer = tokio::time::timeout(Duration::from_secs(60), client.call(command, &body)).await;
+    let interim = answer.unwrap_or_else(|_| panic!("a slow {command:?} gets no interim answer"));
+    assert_eq!(interim.status(), status::PENDING);
+    let cancel = Header {
+        command: Command::Cancel.code(),
+        flags: FLAG_ASYNC,
+        message_id: interim.header.message_id,
+        async_id: interim.header.async_id,
+        session_id: client.session_id,
+        ..Header::default()
+    };
+    let empty = crate::messages::empty_body();
+    client
+        .send_sealed(&TestClient::message(&cancel, &empty))
+        .await;
+    let echo = client.call(Command::Echo, &empty).await;
+    assert_eq!(echo.header.command, Command::Echo.code());
+    assert_eq!(echo.status(), status::SUCCESS);
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    let last = client.receive().await.expect("final response");
+    assert_eq!(last.header.message_id, interim.header.message_id);
+    assert_eq!(
+        last.status(),
+        status::SUCCESS,
+        "{command:?} runs to its end"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_close_waits() {
+    slow_change(Command::Close).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_rename_waits() {
+    slow_change(Command::SetInfo).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_create_waits() {
+    slow_change(Command::Create).await;
+}
+
+/// A change goes on to its end when the interim answer no longer reaches the client.
+#[tokio::test(start_paused = true)]
+async fn lost_client_finishes() {
+    let (mut client, harness, backend) = logged_in().await;
+    backend.put("slow", ObjectKind::File, b"data");
+    let access = DELETE | FILE_WRITE_DATA;
+    let file = client.create("slow", access, OPEN, 0).await.file_id();
+    backend.state.lock().gated = Some("slow".to_owned());
+    let echo = client.header(Command::Echo, 1);
+    let empty = crate::messages::empty_body();
+    client
+        .send_sealed(&TestClient::message(&echo, &empty))
+        .await;
+    let rename = client.header(Command::SetInfo, 1);
+    let target = rename_buffer(false, "moved");
+    let body = set_body(INFO_FILE, class::RENAME, file, &target);
+    client
+        .send_sealed(&TestClient::message(&rename, &body))
+        .await;
+    drop(client);
+    backend.reached.notified().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    harness.task.await.expect("connection ends");
+    assert_eq!(backend.data("moved"), Some(b"data".to_vec()));
+}
+
+/// A client that renames with one compound still gets its other requests answered meanwhile.
+#[tokio::test(start_paused = true)]
+async fn slow_compound_waits() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("slow", ObjectKind::File, b"data");
+    backend.state.lock().gated = Some("slow".to_owned());
+    let header = client.header(Command::Create, 1);
+    let create = TestClient::message(&header, &create_body("slow", DELETE, OPEN, 0));
+    let target = rename_buffer(false, "moved");
+    let body = set_body(INFO_FILE, class::RENAME, RELATED_FILE, &target);
+    let rename = related(&mut client, Command::SetInfo, &body);
+    let close = related(&mut client, Command::Close, &close_body(RELATED_FILE, 0));
+    client
+        .send_sealed(&wire::join_compound(vec![create, rename, close]))
+        .await;
+    let empty = crate::messages::empty_body();
+    let echo = client.call(Command::Echo, &empty);
+    let echo = tokio::time::timeout(Duration::from_secs(60), echo).await;
+    let echo = echo.expect("a slow compound leaves the connection free");
+    assert_eq!(echo.header.command, Command::Echo.code());
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    let response = client.receive().await.expect("compound response");
+    let parts = wire::split_compound(&response.raw).expect("compound splits");
+    assert_eq!(parts.len(), 3);
+    for part in parts {
+        assert_eq!(
+            Header::decode(part).expect("header").status,
+            status::SUCCESS
+        );
+    }
+    assert_eq!(backend.data("moved"), Some(b"data".to_vec()));
+}
+
 #[tokio::test]
 async fn revocation_expires_session() {
     let (mut client, _harness, backend) = logged_in().await;
@@ -857,6 +982,126 @@ async fn tunnel_read_only() {
     drop(client);
     shutdown.cancel();
     handle.wait_until_released().await;
+}
+
+// A client that lost its network logs in on a new connection and names its old session. That
+// session ends with its locks before the login is answered; another user's login ends nothing.
+#[tokio::test]
+async fn previous_session_ends() {
+    let backend = MockBackend::new();
+    backend.put("a.txt", ObjectKind::File, b"x");
+    let other = (principal(2), SECRET.to_owned());
+    let known = "AKIA-other".to_owned();
+    backend.state.lock().credentials.insert(known, other);
+    let server =
+        SmbServer::new(backend.clone(), test_limits(), SmbConfig::default()).expect("server");
+    let (tunnel, _handle) = server.into_tunnel(CancellationToken::new());
+    let connect = || {
+        let (client, server_side) = tokio::io::duplex(1 << 20);
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let task = tunnel.try_serve(server_side, peer, false).expect("admit");
+        (TestClient::new(client), task)
+    };
+    let range = [(0, 8, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)];
+    let (mut lost, ended) = connect();
+    lost.login().await;
+    let held = lost.create("a.txt", FILE_WRITE_DATA, OPEN, 0).await;
+    let body = lock_body(held.file_id(), &range);
+    let taken = lost.call(Command::Lock, &body).await;
+    assert_eq!(taken.status(), status::SUCCESS);
+
+    let (mut stranger, _task) = connect();
+    stranger.previous_session = lost.session_id;
+    stranger.negotiate().await;
+    let login = stranger.setup("AKIA-other", SECRET, Wrapping::Spnego).await;
+    assert_eq!(login.status(), status::SUCCESS);
+    assert_eq!(backend.state.lock().handles.len(), 1, "the open stays");
+
+    let (mut back, _task) = connect();
+    back.previous_session = lost.session_id;
+    back.login().await;
+    let open = back.create("a.txt", FILE_WRITE_DATA, OPEN, 0).await;
+    let body = lock_body(open.file_id(), &range);
+    let taken = back.call(Command::Lock, &body).await;
+    assert_eq!(taken.status(), status::SUCCESS, "the old lock is gone");
+    ended.await.expect("the old connection ends");
+}
+
+// A lock the old session still waits for ends with it, also when another session holds the range
+// on the same connection. Else the closed file would take the range later.
+#[tokio::test(start_paused = true)]
+async fn previous_lock_ends() {
+    let backend = MockBackend::new();
+    backend.put("a.txt", ObjectKind::File, b"x");
+    let server =
+        SmbServer::new(backend.clone(), test_limits(), SmbConfig::default()).expect("server");
+    let (tunnel, _handle) = server.into_tunnel(CancellationToken::new());
+    let connect = || {
+        let (client, server_side) = tokio::io::duplex(1 << 20);
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let task = tunnel.try_serve(server_side, peer, false).expect("admit");
+        (TestClient::new(client), task)
+    };
+    let (mut lost, _task) = connect();
+    lost.login().await;
+    let held = lost.create("a.txt", FILE_WRITE_DATA, OPEN, 0).await;
+    let body = lock_body(held.file_id(), &[(0, 8, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)]);
+    let taken = lost.call(Command::Lock, &body).await;
+    assert_eq!(taken.status(), status::SUCCESS);
+
+    lost.session_id = 0;
+    let login = lost.setup(ACCESS_KEY, SECRET, Wrapping::Spnego).await;
+    assert_eq!(login.status(), status::SUCCESS);
+    lost.tree_id = lost.connect(BUCKET).await.header.tree_id;
+    let open = lost.create("a.txt", FILE_WRITE_DATA, OPEN, 0).await;
+    let body = lock_body(open.file_id(), &[(0, 8, LOCK_EXCLUSIVE)]);
+    let interim = lost.call(Command::Lock, &body).await;
+    assert_eq!(interim.status(), status::PENDING);
+
+    let (mut back, _task) = connect();
+    back.previous_session = lost.session_id;
+    back.login().await;
+    let answer = tokio::time::timeout(Duration::from_secs(60), lost.receive()).await;
+    let answer = answer.expect("the waiting LOCK ends").expect("answer");
+    assert_eq!(answer.status(), status::CANCELLED);
+}
+
+/// The kernel timer on the server's socket to `client`: its kind, 0 for none and 2 for the
+/// keepalive, and the hundredths of a second left.
+#[cfg(target_os = "linux")]
+fn socket_timer(server: SocketAddr, client: SocketAddr) -> (u8, u64) {
+    let (local, remote) = (server.port(), client.port());
+    let (local, remote) = (format!(":{local:04X}"), format!(":{remote:04X}"));
+    loop {
+        let table = std::fs::read_to_string("/proc/net/tcp").expect("socket table");
+        let timer = table.lines().find_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let found = fields[1].ends_with(&local) && fields[2].ends_with(&remote);
+            found.then(|| fields[5].split_once(':'))?
+        });
+        // Kind 1 is an answer the client has not acknowledged yet.
+        if let Some((kind, left)) = timer.filter(|(kind, _)| *kind != "01") {
+            let kind = kind.parse().expect("timer kind");
+            return (kind, u64::from_str_radix(left, 16).expect("timer"));
+        }
+        std::thread::yield_now();
+    }
+}
+
+// A client that vanishes sends no end of stream, so the kernel probes each quiet connection.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn quiet_peer_probed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let server =
+        SmbServer::new(MockBackend::new(), test_limits(), SmbConfig::default()).expect("server");
+    let (address, _handle) = server
+        .run_with_listener(listener, CancellationToken::new())
+        .expect("run");
+    let stream = tcp_negotiate(address).await;
+    let (kind, left) = socket_timer(address, stream.local_addr().expect("address"));
+    assert_eq!(kind, 2, "the keepalive timer runs");
+    assert!(left <= 6_000, "the first probe comes within a minute");
 }
 
 // A session still in its handshake names no usable session: CREATE on it is refused before

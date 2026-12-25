@@ -5,7 +5,7 @@
 use aruna_core::calls::{IoCall, Next};
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
-use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
+use aruna_core::structs::execution::job::family::MAX_DECLARED_OUTPUTS;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::{
     ExecutionSpec, ImportMetadataTarget, ImportRoCrateSource, ImportRoCrateSpec,
@@ -140,7 +140,7 @@ async fn caps_declared_outputs() {
         backend: None,
         inputs: Vec::new(),
         file_outputs: Vec::new(),
-        workspace_outputs: (0..=MAX_EXECUTION_OUTPUTS)
+        workspace_outputs: (0..=MAX_DECLARED_OUTPUTS)
             .map(
                 |index| aruna_core::structs::execution::job::input::WorkspaceOutput {
                     container_path: format!("/out/{index}"),
@@ -158,7 +158,7 @@ async fn caps_declared_outputs() {
     assert!(matches!(
         error,
         SubmitJobError::TooManyOutputs {
-            limit: MAX_EXECUTION_OUTPUTS
+            limit: MAX_DECLARED_OUTPUTS
         }
     ));
 

@@ -234,6 +234,40 @@ fn lists_workflow_patterns() {
     }
 }
 
+#[test]
+fn lists_brace_patterns() {
+    let patterns = ["/out/*.{bam,bai}", "/out/*.bam{,.bai}", "/out/[ab].txt"];
+    let declared = serde_json::to_string(&patterns).expect("encodes");
+    let job: Job = serde_json::from_value(json!({
+        "apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {
+            "name": "aruna-job-a1", "namespace": "compute",
+            "annotations": {"aruna-engine.org/output-paths": declared}
+        }
+    }))
+    .expect("build job");
+
+    let refused: Vec<_> = patterns
+        .into_iter()
+        .filter_map(|pattern| {
+            validate_output(&job, pattern)
+                .err()
+                .map(|error| (pattern, error))
+        })
+        .collect();
+    assert!(refused.is_empty(), "declared patterns refused: {refused:?}");
+
+    assert!(validate_output(&job, "/out/sample.bam").is_ok());
+    assert!(validate_output(&job, "/out/sample.bai").is_ok());
+    assert!(validate_output(&job, "/out/sample.bam.bai").is_ok());
+    assert!(validate_output(&job, "/out/a.txt").is_ok());
+    assert!(validate_output(&job, "/out/sample.sam").is_err());
+    assert!(validate_output(&job, "/out/c.txt").is_err());
+    assert!(validate_output(&job, "/out/*.sam").is_err());
+    assert!(validate_output(&job, "/out/*.{bam,sam}").is_err());
+    assert!(validate_output(&job, "/out/[ac].txt").is_err());
+}
+
 fn listing(paths: &[&[u8]]) -> Vec<u8> {
     let mut listing = Vec::new();
     for path in paths {

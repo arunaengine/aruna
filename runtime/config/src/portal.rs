@@ -83,6 +83,13 @@ async fn download_and_install(
         .artifact_url
         .clone()
         .ok_or(PortalArtifactError::MissingArtifactUrl)?;
+    // A directory that the portal must not replace is refused before the download.
+    let target = portal_dir(&config);
+    tokio::task::spawn_blocking(move || {
+        validate_install_target(&target)?;
+        existing_install(&target)
+    })
+    .await??;
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(DOWNLOAD_TIMEOUT)

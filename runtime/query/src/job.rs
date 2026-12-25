@@ -17,7 +17,7 @@ use datafusion::parquet::arrow::async_writer::ParquetObjectWriter;
 use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
 use datafusion::parquet::schema::types::ColumnPath;
 use datafusion::prelude::{DataFrame, SQLOptions, SessionContext};
-use futures::{TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::arrow::ArrowReaderBuilder;
 use iceberg::io::FileIOBuilder;
 use iceberg::spec::TableMetadata;
@@ -160,8 +160,11 @@ pub async fn run_job(
             let frame = context.sql_with_options(sql, options).await;
             let frame = frame.map_err(|error| QueryError::Refused(error.to_string()))?;
             let properties = WriterProperties::builder().build();
-            let batches = frame_stream(frame).await?;
-            write_stream(batches, &output, ("result", u64::MAX), properties).await
+            let (schema, batches) = frame_stream(frame).await?;
+            // An empty batch at the end opens the result file of a query without rows.
+            let empty = schema.clone().map(RecordBatch::new_empty).map(Ok);
+            let batches = Box::pin(batches.chain(stream::iter(empty)));
+            write_stream((schema, batches), &output, ("result", u64::MAX), properties).await
         }
         JobTask::Ingest {
             source,

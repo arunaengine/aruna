@@ -199,6 +199,32 @@ async fn pending_mutation_handoff() {
 }
 
 #[tokio::test]
+async fn lookup_shows_save() {
+    let (_folder, handle) = booted().await;
+    let instance_id = opened(&handle, request("a.txt", committed(), reader())).await;
+    let saving = || async {
+        let (scope, key) = (scope(), "a.txt".to_string());
+        let lookup = VfsEffect::LookupInstance { scope, key };
+        match handle.execute(lookup).await {
+            VfsEvent::Instance(Some(summary)) => summary.saving,
+            answer => panic!("unexpected answer {answer:?}"),
+        }
+    };
+    assert!(!saving().await);
+    let attempt_id = Ulid::generate();
+    let begin = VfsEffect::BeginAttempt {
+        scope: scope(),
+        attempt_id,
+        instances: vec![instance_id],
+    };
+    handle.execute(begin).await;
+    assert!(saving().await);
+    let finish = VfsEffect::FinishAttempt { attempt_id };
+    handle.execute(finish).await;
+    assert!(!saving().await);
+}
+
+#[tokio::test]
 async fn share_conflict_symmetric() {
     let (_folder, handle) = booted().await;
     let writer = ShareMode {
@@ -411,6 +437,43 @@ async fn atomic_locks_rollback() {
     let far = lock(6, 1 << 40, 1, VfsProtocol::Nfs);
     let answer = handle.execute(test(far)).await;
     assert_eq!(answer, VfsEvent::LockConflict { holder: to_end });
+}
+
+/// A second NFS lock of an owner replaces its first one where both overlap, as POSIX locks do.
+#[tokio::test]
+async fn nfs_lock_replaced() {
+    for atomic in [true, false] {
+        let (_folder, handle) = booted().await;
+        let instance_id = opened(&handle, request("a.txt", committed(), reader())).await;
+        let take = |lock| VfsEffect::LockRanges {
+            scope: scope(),
+            instance_id,
+            locks: vec![lock],
+            atomic,
+        };
+        let shared = |owner, offset, length| ByteLock {
+            exclusive: false,
+            ..lock(owner, offset, length, VfsProtocol::Nfs)
+        };
+        let whole = lock(1, 0, 20, VfsProtocol::Nfs);
+        assert_eq!(handle.execute(take(whole)).await, VfsEvent::Done);
+        let answer = handle.execute(take(shared(1, 0, 10))).await;
+        assert_eq!(answer, VfsEvent::Done);
+        let answer = handle.execute(take(shared(2, 0, 10))).await;
+        assert_eq!(answer, VfsEvent::Done, "another reader shares the range");
+        let answer = handle.execute(take(shared(2, 10, 10))).await;
+        let rest = lock(1, 10, 10, VfsProtocol::Nfs);
+        assert_eq!(answer, VfsEvent::LockConflict { holder: rest });
+        let answer = handle.execute(take(whole)).await;
+        let holder = shared(2, 0, 10);
+        assert_eq!(answer, VfsEvent::LockConflict { holder }, "no upgrade");
+        let answer = handle.execute(take(shared(3, 0, 10))).await;
+        assert_eq!(
+            answer,
+            VfsEvent::Done,
+            "a refused upgrade keeps the shared lock"
+        );
+    }
 }
 
 #[tokio::test]
