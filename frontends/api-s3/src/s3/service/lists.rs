@@ -7,6 +7,7 @@ use super::listing::{ObjectListingPage, marker_continuation_token, next_marker_f
 use super::view::InputView;
 use super::{ArunaS3Service, URL_ENCODE_SET, forward, link};
 use crate::s3::auth::DelegatedRequest;
+use crate::s3::error::internal_error;
 use crate::s3::scope::SubpathScope;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess, object_permission_path};
 use aruna_ops_data::s3::object::list::{ListBucketInput, ListBucketOperation};
@@ -113,7 +114,7 @@ pub(super) async fn list_objects_v2(
                 &adapter.state,
             )
             .await
-            .map_err(|error| s3_error!(InternalError, "{error}"))?,
+            .map_err(internal_error)?,
         ),
         None => None,
     };
@@ -209,6 +210,12 @@ pub(super) async fn list_objects(
     adapter: &ArunaS3Service,
     req: S3Request<ListObjectsInput>,
 ) -> S3Result<S3Response<ListObjectsOutput>> {
+    if req.extensions.get::<InputView>().is_some() {
+        return Err(s3_error!(
+            NotImplemented,
+            "The inputs of a run are listed with ListObjectsV2"
+        ));
+    }
     debug!(
         bucket = %req.input.bucket,
         prefix = ?req.input.prefix,
@@ -368,6 +375,12 @@ pub(super) async fn list_object_versions(
     adapter: &ArunaS3Service,
     req: S3Request<ListObjectVersionsInput>,
 ) -> S3Result<S3Response<ListObjectVersionsOutput>> {
+    if req.extensions.get::<InputView>().is_some() {
+        return Err(s3_error!(
+            NotImplemented,
+            "The inputs of a run have no list of versions"
+        ));
+    }
     debug!(
         bucket = %req.input.bucket,
         prefix = ?req.input.prefix,

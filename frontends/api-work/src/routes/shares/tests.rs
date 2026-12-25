@@ -908,3 +908,42 @@ async fn cutoff_closes_links() {
     let visit = open(&node, &new.token, None).await.unwrap();
     assert!(upload(&node, &visit, "b.txt", "x").await.is_ok());
 }
+
+#[tokio::test]
+async fn ticket_survives_busy() {
+    use crate::rate_limit::LocalKey;
+
+    let node = node_state().await;
+    put_text(&node, "shared/data.txt", "hello").await;
+    let created = create(
+        &node,
+        &node.owner,
+        folder_request("shared/", ShareModeBody::Read),
+    )
+    .await
+    .unwrap();
+    let visit = open(&node, &created.token, None).await.unwrap();
+    let Json(issued) = create_ticket(
+        State(node.state.clone()),
+        share_headers(&visit),
+        JsonBody(TicketRequest {
+            name: "data.txt".to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    let ticket = issued.path.split_once("ticket=").unwrap().1.to_string();
+    let permits: Vec<_> = std::iter::from_fn(|| {
+        node.state
+            .rate_limits()
+            .try_acquire_local(LocalKey::Ip(peer().0.ip()))
+    })
+    .collect();
+    assert!(!permits.is_empty());
+    assert_eq!(
+        code(fetch(&node, &ticket).await.unwrap_err()),
+        "rate_limited"
+    );
+    drop(permits);
+    assert_eq!(fetch(&node, &ticket).await.unwrap(), b"hello");
+}

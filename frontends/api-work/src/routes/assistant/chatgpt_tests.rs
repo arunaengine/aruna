@@ -439,3 +439,33 @@ fn static_model_efforts() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_refreshes_fresh() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let router = Router::new().route(
+        "/oauth/token",
+        post(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async { StatusCode::UNAUTHORIZED }
+        }),
+    );
+    let (base_url, handle) = spawn_mock(router).await;
+    let (_dir, state, auth) = setup_state().await;
+    let state = Arc::new(state.with_chatgpt_urls(base_url.clone(), base_url.clone()));
+    let provider = seed_ready(&state, &auth, base_url, unix_timestamp_secs()).await;
+    let (status, Json(body)) = super::super::test_provider(
+        State(state.clone()),
+        UnrestrictedAuth(auth),
+        Path(provider.provider_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.ok);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    handle.abort();
+}

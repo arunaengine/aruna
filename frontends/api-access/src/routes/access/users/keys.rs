@@ -176,7 +176,8 @@ pub async fn publish_key(
 **Behavior**
 - The records are read from the holders of the user's vault placement.
 - A user of another realm has keys here only when they published them in this realm.
-- An empty list means the user has published no key.
+- An empty list means that no key was found. The user may still have one when this node keeps no
+  record yet and the other holders cannot be asked.
 - 503 means no holder answered; it never means the user has no key."#,
     params(("id" = String, Path, description = "User id in the form `<ulid>@<realm>`")),
     responses(

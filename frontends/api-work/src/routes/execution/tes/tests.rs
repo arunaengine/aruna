@@ -2717,3 +2717,19 @@ fn maps_backend_tag() {
     let tag = projected.get("aruna-engine.org/compute-backend");
     assert_eq!(tag.map(String::as_str), Some("lab"));
 }
+
+#[test]
+fn rejects_strict_parameters() {
+    let group = Ulid::from_bytes([5u8; 16]);
+    let mut value = serde_json::to_value(sample_task(group)).unwrap();
+    value["resources"]["backend_parameters"] = serde_json::json!({ "queue": "x" });
+    value["resources"]["backend_parameters_strict"] = serde_json::json!(true);
+    let strict: TesTask = serde_json::from_value(value.clone()).unwrap();
+    let error = map_execution_spec(&strict, None, ExecutionTarget::Realm)
+        .expect_err("strict backend_parameters must be refused");
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+
+    value["resources"]["backend_parameters_strict"] = serde_json::json!(false);
+    let relaxed: TesTask = serde_json::from_value(value).unwrap();
+    assert!(map_execution_spec(&relaxed, None, ExecutionTarget::Realm).is_ok());
+}

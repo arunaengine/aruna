@@ -137,7 +137,7 @@ impl Operation for ReadVaultOperation {
                     Event::Net(NetEvent::VaultFetch(fetched)) => match self.fetched(fetched) {
                         Ok(records) => Ok(Next::Done(records)),
                         Err(ReadVaultError::Unavailable(_) | ReadVaultError::Denied)
-                            if self.stage == Stage::FallbackFetch =>
+                            if self.stage == Stage::FallbackFetch && !self.reads_heads() =>
                         {
                             Ok(Next::Done(VaultRecords::Keys(Vec::new())))
                         }
@@ -217,6 +217,13 @@ impl ReadVaultOperation {
         let (rows, next) = result.page()?;
         let keys = match decode_page(self.reads_heads(), rows)? {
             VaultRecords::Keys(keys) => keys,
+            VaultRecords::Heads(heads) if heads.is_empty() => {
+                if let Ok(holders) = HolderList::new(std::mem::take(&mut self.peer_holders)) {
+                    self.stage = Stage::FallbackFetch;
+                    return Ok(Next::Call(self.fetch_call(holders)));
+                }
+                return Ok(Next::Done(VaultRecords::Heads(heads)));
+            }
             heads => return Ok(Next::Done(heads)),
         };
         self.keys.extend(keys);

@@ -440,6 +440,33 @@ fn rejects_source_count() {
 }
 
 #[test]
+fn accepts_five_sources() {
+    // A five-step sync chain reaches hop_count 4 with five upstream sources.
+    let mut manifest = make_manifest();
+    manifest.origin = Some(SyncOrigin {
+        relationship_id: Ulid::from(8u128),
+        hop_count: 4,
+    });
+    manifest.upstream_sources = (1u8..=5)
+        .map(|seed| {
+            ArunaArn::s3_bucket(
+                test_realm_id(),
+                iroh::SecretKey::from_bytes(&[seed; 32]).public(),
+                format!("source-{seed}"),
+            )
+            .unwrap()
+        })
+        .collect();
+    let message = VersionReplicationMessage::VersionManifest(manifest);
+    let bytes = message.to_bytes().unwrap();
+
+    assert_eq!(
+        VersionReplicationMessage::from_bytes(&bytes).unwrap(),
+        message
+    );
+}
+
+#[test]
 fn rejects_metadata_size() {
     let mut manifest = make_manifest();
     manifest

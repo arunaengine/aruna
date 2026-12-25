@@ -529,6 +529,9 @@ pub async fn set_group_policies(
         SetGroupError::StaleHash => {
             ServerError::Conflict("stored group policy set changed".to_string())
         }
+        SetGroupError::PlacementFenced => {
+            ServerError::Conflict("the group moved to a new holder set; retry".to_string())
+        }
         SetGroupError::StorageError(error) => error.into(),
         other => ServerError::InternalError(other.into()),
     })?;

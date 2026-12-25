@@ -9,7 +9,7 @@ use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
 use crate::storage::unix_now;
 use aruna_core::keyspaces::RETIRED_KEYSPACES;
-use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX};
+use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, skips_git};
 use commonstorage::backup::{BackupError, BackupStats, BackupWriter};
 use commonstorage::{Database, DatabaseKind, ErrorKind, OpenOptions};
 use std::collections::BTreeSet;
@@ -89,7 +89,7 @@ pub fn write_bundle(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
             Ok(meta) if meta.file_type().is_dir() => {
-                writer.tree(&git, |name| name.ends_with(".lock"), |_| ())?;
+                writer.tree(&git, skips_git, |_| ())?;
             }
             Ok(_) => {
                 return Err(std::io::Error::new(

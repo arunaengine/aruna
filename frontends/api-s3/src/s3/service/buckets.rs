@@ -7,7 +7,7 @@ use super::ArunaS3Service;
 use super::bucket::bound_refusal;
 use super::view::InputView;
 use crate::s3::cors::{map_bucket_cors, parse_bucket_cors};
-use crate::s3::error::{IntoS3Error, guard_error};
+use crate::s3::error::{IntoS3Error, guard_error, internal_error};
 use aruna_core::bucket_read::GetBucketOperation;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
@@ -349,7 +349,7 @@ pub(super) async fn put_bucket_replication(
             &adapter.state,
         )
         .await
-        .map_err(|error| s3_error!(InternalError, "{}", error))?;
+        .map_err(internal_error)?;
         if let Err(error) = adapter
             .create_sync_mirror(&user_access, relationship, &extras)
             .await
@@ -385,7 +385,7 @@ pub(super) async fn put_bucket_replication(
             &relationship.id.to_bytes(),
         )
         .await
-        .map_err(|error| s3_error!(InternalError, "{}", error.to_string()))
+        .map_err(internal_error)
         {
             let mut rollback = stored.clone();
             rollback.push(relationship.clone());
@@ -425,7 +425,7 @@ pub(super) async fn put_bucket_replication(
             &adapter.state,
         )
         .await
-        .map_err(|error| s3_error!(InternalError, "{}", error))?;
+        .map_err(internal_error)?;
         adapter
             .delete_sync_relationship(relationship.clone(), SyncRelationshipDirection::Outgoing)
             .await?;
@@ -480,7 +480,7 @@ pub(super) async fn delete_bucket_replication(
             &adapter.state,
         )
         .await
-        .map_err(|error| s3_error!(InternalError, "{}", error))?;
+        .map_err(internal_error)?;
         adapter
             .delete_sync_relationship(relationship.clone(), SyncRelationshipDirection::Outgoing)
             .await?;

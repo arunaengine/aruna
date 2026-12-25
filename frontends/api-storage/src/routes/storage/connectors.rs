@@ -775,8 +775,8 @@ because the body carries credentials the node then opens a connection with.
 - The probe outcome is reported inside a 200 response: `{"ok": true, "latency_ms": ...}` when the
   source answered, `{"ok": false, "error": ...}` when it did not. A failed check is never an HTTP
   error status.
-- An `http` source counts as reachable as soon as the endpoint answers, including with a 404 for the
-  probe path.
+- An `http` source counts as reachable when the endpoint answers the probe path with success or
+  404; a 401 or 403 refusal is reported as `connector is unreachable`.
 - Nothing is stored: the credentials in the body serve this request only.
 
 **Errors**: a failure `error` comes from a fixed set.

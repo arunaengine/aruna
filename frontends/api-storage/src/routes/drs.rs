@@ -295,10 +295,12 @@ impl DrsError {
         }
     }
 
-    fn internal(message: impl Into<String>) -> Self {
+    /// Logs `cause`, which the caller never learns.
+    fn internal(cause: impl Into<String>) -> Self {
+        tracing::error!(cause = %cause.into(), "DRS internal error");
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: message.into(),
+            message: "internal server error".to_string(),
         }
     }
 

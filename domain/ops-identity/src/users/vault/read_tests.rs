@@ -443,3 +443,49 @@ fn fallback_handles_unavailable() {
         Err(ReadVaultError::ForeignRecords)
     );
 }
+
+#[test]
+fn fallback_fetches_heads() {
+    // An empty local vault page asks peer holders, and quiet peers stay unavailable.
+    let query = VaultQuery::Heads { auth_token: None };
+    let (mut operation, turn, _) = started(true, query.clone());
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
+    let next = operation.next(IoResult::Page {
+        rows: Vec::new(),
+        next: None,
+    });
+    assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))));
+    let secret = iroh::SecretKey::from_bytes(&[2; 32]);
+    let mut head = VaultRevision {
+        realm_id: user(7).realm_id,
+        user_id: user(7),
+        revision_id: Ulid::from_bytes([1; 16]),
+        predecessors: Vec::new(),
+        payload: Some("sealed".to_string()),
+        node_id: secret.public(),
+        placement: PlacementRef::NIL,
+        created_at_ms: 1,
+        signature: None,
+    };
+    head.signature = Some(secret.sign(&head.signing_bytes().unwrap()));
+    let answer = VaultFetchEvent::Fetched {
+        holder: node(2),
+        records: Box::new(VaultRecords::Heads(vec![head.clone()])),
+    };
+    assert_eq!(
+        fetched(&mut operation, answer),
+        Ok(Next::Done(VaultRecords::Heads(vec![head])))
+    );
+    let (mut unavailable, _, _) = started(true, query);
+    let _ = unavailable.next(IoResult::Page {
+        rows: Vec::new(),
+        next: None,
+    });
+    assert_eq!(
+        fetched(
+            &mut unavailable,
+            VaultFetchEvent::Unavailable("down".to_string()),
+        ),
+        Err(ReadVaultError::Unavailable("down".to_string()))
+    );
+}

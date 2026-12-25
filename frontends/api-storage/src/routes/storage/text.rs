@@ -10,7 +10,7 @@ use aruna_core::structs::storage::blob::object_permission_path;
 use aruna_ops_data::s3::bucket::write_guard::BucketGuardOperation;
 use aruna_ops_data::staging::offered_directory::OfferedDirectoryError;
 use aruna_runner::driver::drive;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::HeaderMap;
 use axum::{Extension, Json};
 use utoipa_axum::router::OpenApiRouter;
@@ -28,9 +28,13 @@ use crate::server::state::ServerState;
 
 /// The largest text body one write stores, as for the MCP text tool.
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
+/// Room for JSON framing and worst-case `\uXXXX` escapes around a 1 MiB text body.
+const MAX_TEXT_BODY: usize = MAX_TEXT_BYTES * 6 + 64 * 1024;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
-    OpenApiRouter::new().routes(routes!(write_text_object))
+    OpenApiRouter::new()
+        .routes(routes!(write_text_object))
+        .layer(DefaultBodyLimit::max(MAX_TEXT_BODY))
 }
 
 #[utoipa::path(

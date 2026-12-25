@@ -333,6 +333,9 @@ where
             }
             _ => None,
         };
+        if self.input.max_keys == Some(0) {
+            return self.finish(None);
+        }
         let prefix = self.input.prefix.clone().unwrap_or_default();
         let ranges = (self.snapshot()?.listed_ranges(&prefix).into_iter())
             .filter(|range| {
@@ -719,6 +722,9 @@ impl<S: MarkerSource> MergedMarkersOperation<S> {
     }
 
     fn plan(&mut self) -> MarkerTurn<S::Part> {
+        if self.max == 0 {
+            return self.finish();
+        }
         let prefix = self.source.prefix().unwrap_or_default().to_string();
         let marker = self.source.key_marker().filter(|marker| !marker.is_empty());
         let ranges = (self.snapshot()?.listed_ranges(&prefix).into_iter())

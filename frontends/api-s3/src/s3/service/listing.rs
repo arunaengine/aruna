@@ -5,7 +5,7 @@
 use super::link::link_error;
 use super::{ArunaS3Service, URL_ENCODE_SET};
 use crate::s3::checksum::{ChecksumSelection, encode_checksums};
-use crate::s3::error::IntoS3Error;
+use crate::s3::error::{IntoS3Error, internal_error};
 use crate::s3::scope::SubpathScope;
 use crate::s3::util::{map_checksum_algorithm, map_checksum_type};
 use aruna_core::structs::checksum::HASH_MD5;
@@ -53,10 +53,7 @@ impl ArunaS3Service {
         token: Option<&ListContinuationToken>,
     ) -> S3Result<Option<String>> {
         token
-            .map(|token| {
-                encode_list_token(token)
-                    .map_err(|err| s3_error!(InternalError, "{}", err.to_string()))
-            })
+            .map(|token| encode_list_token(token).map_err(internal_error))
             .transpose()
     }
 
@@ -116,7 +113,7 @@ impl ArunaS3Service {
                     s3_error!(InternalError, "The listing cursor was not sealed")
                 }
                 VisibleError::Unopened => s3_error!(InvalidArgument, "Invalid continuation token"),
-                VisibleError::Io(error) => s3_error!(InternalError, "{error}"),
+                VisibleError::Io(error) => internal_error(error),
             })?;
         let (continuation_token, sealed) = match page.next {
             Some(NextPage::After(token)) => (Some(token), None),

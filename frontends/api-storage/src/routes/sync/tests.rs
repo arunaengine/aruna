@@ -449,6 +449,26 @@ async fn resume_queues_backfill() {
 }
 
 #[tokio::test]
+async fn refuses_paused_run() {
+    // A paused relationship must be resumed first rather than queuing a job the drain retires.
+    let (_storage_dir, state, auth, _) = test_state().await;
+    let mut relationship = local_relationship(state.get_node_id());
+    relationship.state = SyncState::Paused;
+    store_link(&state, &relationship).await;
+
+    let error = run_sync(
+        State(state.clone()),
+        UnrestrictedAuth(auth),
+        Path(relationship.id.to_string()),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(error, ServerError::Conflict(_)));
+    assert_eq!(load_job_stats(&state, relationship.id).await.unwrap().0, 0);
+}
+
+#[tokio::test]
 async fn edit_skips_backfill() {
     // An enabled relationship already queues its own work, so an unrelated
     // edit must not enqueue a full pass over its scope.

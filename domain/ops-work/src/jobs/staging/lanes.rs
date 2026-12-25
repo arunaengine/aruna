@@ -624,7 +624,12 @@ impl SplitPlan {
             return self.probe();
         };
         self.found.push(first);
-        match char::from_u32(u32::from(first) + 1) {
+        // After a leading dot, `'/'` normalizes back to the parent prefix in OpenDAL.
+        let next = match first {
+            '.' if self.shared.is_empty() || self.shared.ends_with('/') => Some('0'),
+            _ => char::from_u32(u32::from(first) + 1),
+        };
+        match next {
             Some(after) => {
                 self.lower = format!("{}{after}", self.shared);
                 self.probe()

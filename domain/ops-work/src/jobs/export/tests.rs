@@ -1056,6 +1056,22 @@ fn rejects_path_collision() {
 }
 
 #[test]
+fn separates_key_versions() {
+    let realm_id = RealmId::from_bytes([24; 32]);
+    let document = crate_document(&[
+        stored_file(1, "s3://reads/data.csv"),
+        stored_file(2, "s3://reads/data.csv"),
+    ]);
+
+    let paths = planned_paths(realm_id, &document).unwrap();
+
+    assert_eq!(paths.len(), 2);
+    assert_eq!(paths[0], "data.csv");
+    assert!(paths[1].starts_with("data/"));
+    assert_ne!(paths[0], paths[1]);
+}
+
+#[test]
 fn keeps_reserved_names() {
     let realm_id = RealmId::from_bytes([25; 32]);
     let document = crate_document(&[stored_file(1, &format!("s3://reads/{METADATA_PATH}"))]);

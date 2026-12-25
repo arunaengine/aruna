@@ -122,6 +122,9 @@ impl IntoS3Error for PutObjectError {
             PutObjectError::RoutingFailed(RoutingError::BackendFull(backend)) => {
                 backend_full_error(&backend.to_string())
             }
+            PutObjectError::RoutingFailed(error @ RoutingError::GroupEgressDisabled) => {
+                s3_error!(InvalidRequest, "{error}")
+            }
             PutObjectError::IncompleteBody => incomplete_body_error(),
             PutObjectError::WriteFailed(message) => write_failed_error(&message, "PutObject"),
             PutObjectError::PolicyGate(ref error) => policy_gate_error(error, "PutObject"),
@@ -162,6 +165,9 @@ impl IntoS3Error for CreateMultipartError {
             error @ CreateMultipartError::Unmapped => s3_error!(InvalidArgument, "{error}"),
             CreateMultipartError::RoutingFailed(RoutingError::BackendFull(backend)) => {
                 backend_full_error(&backend.to_string())
+            }
+            CreateMultipartError::RoutingFailed(error @ RoutingError::GroupEgressDisabled) => {
+                s3_error!(InvalidRequest, "{error}")
             }
             CreateMultipartError::PurgeFence(PurgeFenceError::Suspended) => purge_progress_error(),
             CreateMultipartError::PurgeFence(PurgeFenceError::Distribution(ref error)) => {
@@ -945,8 +951,13 @@ fn part_store_error(error: &dyn Display) -> S3Error {
     )
 }
 
-fn internal_error<E: Display>(err: E) -> S3Error {
-    s3_error!(InternalError, "{}", err)
+/// Logs the cause of a fault inside the node, which the caller only learns as an internal error.
+pub(super) fn internal_error<E: Display>(err: E) -> S3Error {
+    tracing::error!(error = %err, "S3 internal error");
+    s3_error!(
+        InternalError,
+        "We encountered an internal error. Please try again."
+    )
 }
 
 #[cfg(test)]

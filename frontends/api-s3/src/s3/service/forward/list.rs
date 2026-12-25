@@ -21,7 +21,7 @@ use ulid::Ulid;
 
 use super::reads::delegated_caller;
 use crate::s3::auth::DelegatedRequest;
-use crate::s3::error::{IntoS3Error, guard_error};
+use crate::s3::error::{IntoS3Error, guard_error, internal_error};
 use crate::s3::scope::SubpathScope;
 use crate::s3::service::link::link_error;
 use crate::s3::service::listing::{ObjectListingPage, ScopedKeys};
@@ -63,8 +63,7 @@ pub(in crate::s3::service) fn encode_bound(
                 query: query_digest(prefix, delimiter),
                 position: position.clone(),
             };
-            aruna_core::cursor::encode_value(&token)
-                .map_err(|error| s3_error!(InternalError, "{error}"))
+            aruna_core::cursor::encode_value(&token).map_err(internal_error)
         })
         .transpose()
 }
@@ -201,8 +200,8 @@ impl ArunaS3Service {
             MergeError::Listing(VisibleError::Unopened) => {
                 s3_error!(InvalidArgument, "Invalid continuation token")
             }
-            MergeError::Listing(VisibleError::Io(error)) => s3_error!(InternalError, "{error}"),
-            MergeError::Failed(reason) => s3_error!(InternalError, "{reason}"),
+            MergeError::Listing(VisibleError::Io(error)) => internal_error(error),
+            MergeError::Failed(reason) => internal_error(reason),
         }
     }
 

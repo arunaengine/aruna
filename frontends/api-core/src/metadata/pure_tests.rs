@@ -26,6 +26,35 @@ fn maps_conflict_409() {
 }
 
 #[test]
+fn maps_retryable_writes() {
+    // Cutover fences answer 503 and lost write conflicts answer 409 across create, update, delete.
+    for error in [
+        ServerError::from(CreateDocumentError::PlacementFenced),
+        ServerError::from(UpdateDocumentError::PlacementFenced),
+        ServerError::from(MetadataWriteError::Delete(
+            DeleteDocumentError::PlacementFenced,
+        )),
+    ] {
+        assert!(matches!(error, ServerError::ServiceUnavailableReason(_)));
+        assert_eq!(
+            error.status_code(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    for error in [
+        ServerError::from(UpdateDocumentError::StorageError(
+            StorageError::TransactionConflict,
+        )),
+        ServerError::from(MetadataWriteError::Delete(
+            DeleteDocumentError::StorageError(StorageError::TransactionConflict),
+        )),
+    ] {
+        assert!(matches!(error, ServerError::Conflict(_)));
+        assert_eq!(error.status_code(), axum::http::StatusCode::CONFLICT);
+    }
+}
+
+#[test]
 fn rejects_unknown_order() {
     use axum::response::IntoResponse;
     assert!(matches!(
@@ -206,4 +235,15 @@ fn create_names_field() {
     );
     let rocrate = parse(json!({ "path": "datasets/run-42", "rocrate": {} }));
     assert!(rocrate.to_string().contains("group_id"), "{rocrate}");
+}
+
+#[test]
+fn replace_refuses_unknown() {
+    // A mistyped guard field such as expectedRevision must fail instead of dropping the guard.
+    let error = serde_json::from_value::<ReplaceRoCrateRequest>(json!({
+        "rocrate": {},
+        "expectedRevision": "01JEVENT00123456789ABCDEFG"
+    }))
+    .unwrap_err();
+    assert!(error.to_string().contains("expectedRevision"), "{error}");
 }

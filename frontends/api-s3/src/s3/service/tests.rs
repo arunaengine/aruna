@@ -4130,3 +4130,47 @@ async fn fetch_owner_group() {
         .collect();
     assert_eq!(owners, vec![group_id.to_string()]);
 }
+
+// The inputs of a run have no bucket record, so a request their view does not serve says so; an
+// empty list would read as a run without inputs.
+#[tokio::test]
+async fn refuses_view_requests() {
+    use super::view::InputView;
+    use aruna_core::structs::execution::job::identity::JobId;
+    use aruna_core::structs::placement::record::FIRST_GRANTABLE_HANDLE;
+    use aruna_core::structured_id::{BucketId, PlacementHandle};
+    use s3s::dto::{GetObjectAttributesInput, ListObjectVersionsInput, ListObjectsInput};
+
+    fn request<T>(input: T, access: &UserAccess, job_id: JobId) -> S3Request<T> {
+        let mut extensions = Extensions::new();
+        extensions.insert(access.clone());
+        extensions.insert(InputView { job_id });
+        S3Request {
+            input,
+            method: Method::GET,
+            uri: Uri::from_static("/"),
+            headers: HeaderMap::new(),
+            extensions,
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
+    }
+
+    let (_storage_dir, service, access, _) = subpath_node().await;
+    let handle = PlacementHandle::new(FIRST_GRANTABLE_HANDLE).unwrap();
+    let job_id = JobId::from_parts(1, handle, BucketId::new(0).unwrap(), 1).unwrap();
+    let list = request(ListObjectsInput::default(), &access, job_id);
+    let versions = request(ListObjectVersionsInput::default(), &access, job_id);
+    let attributes = request(GetObjectAttributesInput::default(), &access, job_id);
+    let refused = [
+        service.list_objects(list).await.err(),
+        service.list_object_versions(versions).await.err(),
+        service.get_object_attributes(attributes).await.err(),
+    ];
+    for error in refused {
+        let error = error.expect("the view does not serve the request");
+        assert_eq!(*error.code(), S3ErrorCode::NotImplemented);
+    }
+}

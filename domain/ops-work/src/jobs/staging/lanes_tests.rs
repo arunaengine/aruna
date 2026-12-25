@@ -90,6 +90,37 @@ fn plan_needs_forks() {
     assert!(SplitPlan::new("p/", 1).begin().is_none());
 }
 
+#[test]
+fn splits_after_dot() {
+    let mut root = SplitPlan::new("", 4);
+    assert_eq!(root.begin().as_deref(), Some(""));
+    assert_eq!(root.answer(Some(".a/1".to_string())).as_deref(), Some("0"));
+
+    let mut folder = SplitPlan::new("p/", 4);
+    assert_eq!(folder.begin().as_deref(), Some("p/"));
+    assert_eq!(
+        folder.answer(Some("p/.a/1".to_string())).as_deref(),
+        Some("p/0")
+    );
+
+    let mut stem = SplitPlan::new("a", 4);
+    assert_eq!(stem.begin().as_deref(), Some("a"));
+    assert_eq!(
+        stem.answer(Some("a.txt".to_string())).as_deref(),
+        Some("a/")
+    );
+
+    // OpenDAL collapses a probe of `/` or `p//` to the parent and returns an empty 1-key page.
+    let keys = [".a/1", "a/1", "b/1", "c/1"];
+    let mut plan = SplitPlan::new("", 4);
+    let mut lower = plan.begin();
+    while let Some(at) = lower {
+        let first = (!at.ends_with('/')).then(|| keys.iter().find(|key| **key >= at.as_str()));
+        lower = plan.answer(first.flatten().map(|key| key.to_string()));
+    }
+    assert_eq!(plan.splits(), ["a", "b", "c"]);
+}
+
 fn stops(cancelled: bool) -> IoResult {
     let stops = JobStops {
         cancelled,

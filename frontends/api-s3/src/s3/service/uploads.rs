@@ -14,7 +14,7 @@ use crate::s3::checksum::{
     ApplyChecksums, ChecksumSelection, encode_checksums, parse_completion_checksum,
     parse_upload_checksum, validate_part_count, validate_trailing_checksum, verify_trailer_stream,
 };
-use crate::s3::error::{IntoS3Error, gate_context_error, routing_inputs_error};
+use crate::s3::error::{IntoS3Error, gate_context_error, internal_error, routing_inputs_error};
 use crate::s3::multipart_join::{
     CompletionFailure, CompletionRequest, DeclaredChecksum, await_completion,
     conflicting_completion,
@@ -410,7 +410,8 @@ pub(super) async fn upload_part_copy(
         let upload: String =
             url::form_urlencoded::byte_serialize(req.input.upload_id.as_bytes()).collect();
         let query = format!("partNumber={}&uploadId={upload}", req.input.part_number);
-        return match adapter
+        let touched = (source_bucket.clone(), source_key.clone());
+        let response = match adapter
             .copy_path(
                 &source_bucket_info,
                 (&source_key, source_version_id.is_some()),
@@ -461,7 +462,11 @@ pub(super) async fn upload_part_copy(
                     .await?;
                 adapter.delegated_part(response).await
             }
-        };
+        }?;
+        adapter
+            .record_touch(&user_access.access_key, &touched.0, &touched.1, "read")
+            .await;
+        return Ok(response);
     }
     adapter
         .ensure_source(
@@ -475,8 +480,8 @@ pub(super) async fn upload_part_copy(
     let result = drive(
         PartCopyOperation::new(
             UploadPartCopyData {
-                source_bucket,
-                source_key,
+                source_bucket: source_bucket.clone(),
+                source_key: source_key.clone(),
                 source_version_id,
                 source_group_id: source_bucket_info.group_id,
                 dest_bucket: req.input.bucket,
@@ -496,6 +501,9 @@ pub(super) async fn upload_part_copy(
     .await
     .map_err(IntoS3Error::into_s3_error)?;
 
+    adapter
+        .record_touch(&user_access.access_key, &source_bucket, &source_key, "read")
+        .await;
     Ok(copy_part_response(result))
 }
 
@@ -546,7 +554,16 @@ pub(super) async fn complete_multipart_upload(
         let response = adapter
             .forward_write(&user_access, &forward, request)
             .await?;
-        return adapter.forwarded_complete(response).await;
+        let output = adapter.forwarded_complete(response).await?;
+        adapter
+            .record_touch(
+                &user_access.access_key,
+                &req.input.bucket,
+                &req.input.key,
+                "write",
+            )
+            .await;
+        return Ok(output);
     }
     // A forwarded completion lists exactly the parts the issuer bound.
     if let Some(delegated) = req.extensions.get::<DelegatedRequest>() {
@@ -688,11 +705,15 @@ pub(super) async fn complete_multipart_upload(
     // cancel it, and a retry joins it instead of racing a second one.
     let bucket = req.input.bucket.clone();
     let key = req.input.key.clone();
+    let access_key = user_access.access_key.clone();
     let service = adapter.clone();
     let deadline = tokio::time::Instant::now() + COMPLETION_DEADLINE;
     let work = async move {
         let outcome = match drive_until(operation, &service.state, deadline).await {
             Ok(result) => {
+                service
+                    .record_touch(&access_key, &bucket, &key, "write")
+                    .await;
                 service
                     .complete_put(
                         replication_auth,
@@ -777,7 +798,7 @@ pub(super) async fn abort_multipart_upload(
     let state = adapter.state.clone();
     tokio::spawn(async move { drive(operation, &state).await }.in_current_span())
         .await
-        .map_err(|error| s3_error!(InternalError, "{}", error))?
+        .map_err(internal_error)?
         .map_err(IntoS3Error::into_s3_error)?;
 
     Ok(S3Response::new(AbortMultipartUploadOutput::default()))

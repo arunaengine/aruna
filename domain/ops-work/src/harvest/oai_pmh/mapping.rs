@@ -137,11 +137,12 @@ const DC_ELEMENT_ORDER: [&str; 15] = [
 ];
 
 /// schema.org property (local name) -> Dublin Core element crosswalk.
-const SCHEMA_CROSSWALK: [(&str, &str); 14] = [
+const SCHEMA_CROSSWALK: [(&str, &str); 15] = [
     ("name", "title"),
     ("description", "description"),
     ("author", "creator"),
     ("creator", "creator"),
+    ("contributor", "contributor"),
     ("datePublished", "date"),
     ("dateCreated", "date"),
     ("license", "rights"),
@@ -276,7 +277,7 @@ fn named_values(entities: &HashMap<&str, &Value>, element: &str, value: &Value) 
 /// The name of a person, publisher or license that `id` links to. A license keeps its web
 /// address, which catalogues recognize.
 fn linked_name(entities: &HashMap<&str, &Value>, element: &str, id: &str) -> Option<String> {
-    let named = matches!(element, "creator" | "publisher")
+    let named = matches!(element, "creator" | "publisher" | "contributor")
         || (element == "rights" && url::Url::parse(id).is_err());
     // An export writes the id of a file of the crate with a leading `./`.
     let entity = (entities
@@ -562,6 +563,48 @@ mod pure_tests {
         let creators = pairs.iter().filter(|(element, _)| element == "creator");
         let creators: Vec<&str> = creators.map(|(_, value)| value.as_str()).collect();
         assert_eq!(creators, ["Alice", "Carol"]);
+    }
+
+    // Linked contributor entities resolve to their names in both schema.org and DCMI crates.
+    #[test]
+    fn contributor_uses_name() {
+        let jsonld = serde_json::json!({
+            "@graph": [
+                {
+                    "@id": "./",
+                    "@type": "Dataset",
+                    "name": "Flat crate",
+                    "contributor": [
+                        { "@id": "#carol" },
+                        { "@id": "https://orcid.org/0000-0002-1825-0097" }
+                    ]
+                },
+                { "@id": "#carol", "@type": "Person", "name": "Carol" },
+                { "@id": "https://orcid.org/0000-0002-1825-0097", "name": "Bob" }
+            ]
+        });
+        let pairs = jsonld_to_dc(&jsonld.to_string(), "urn:fallback");
+        let names: Vec<&str> = pairs
+            .iter()
+            .filter(|(element, _)| element == "contributor")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(names, ["Carol", "Bob"]);
+
+        let contributor = format!("{DC_ELEMENTS}contributor");
+        let dcmi = serde_json::json!({
+            "@graph": [
+                { "@id": "./", contributor: { "@id": "#carol" } },
+                { "@id": "#carol", "@type": "Person", "name": "Carol" }
+            ]
+        });
+        let pairs = jsonld_to_dc(&dcmi.to_string(), "urn:fallback");
+        let names: Vec<&str> = pairs
+            .iter()
+            .filter(|(element, _)| element == "contributor")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(names, ["Carol"]);
     }
 
     // malformed JSON-LD still yields a title

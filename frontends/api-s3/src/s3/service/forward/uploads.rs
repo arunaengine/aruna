@@ -17,11 +17,11 @@ use s3s::dto::{
     ChecksumAlgorithm, ChecksumType, CommonPrefix, Initiator, ListMultipartUploadsInput,
     ListMultipartUploadsOutput, MultipartUpload as S3MultipartUpload, Owner, StorageClass,
 };
-use s3s::{S3Response, S3Result, s3_error};
+use s3s::{S3Response, S3Result};
 use ulid::Ulid;
 
 use super::list::timestamp;
-use crate::s3::error::guard_error;
+use crate::s3::error::{guard_error, internal_error};
 use crate::s3::service::ArunaS3Service;
 use crate::s3::service::listing::list_uploads_output;
 
@@ -52,7 +52,7 @@ impl ArunaS3Service {
         });
         let result = drive(operation, &self.state)
             .await
-            .map_err(|error| s3_error!(InternalError, "The upload listing failed: {error}"))?;
+            .map_err(|error| internal_error(format!("The upload listing failed: {error}")))?;
         let listed: Vec<(String, Ulid)> = (result.uploads.iter())
             .map(|upload| (upload.key.clone(), upload.upload_id))
             .collect();

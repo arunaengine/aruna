@@ -17,6 +17,13 @@ pub const METADATA_PREFIX: &str = "craqle/";
 /// Pseudo keyspace holding the Git repositories: relative path to file bytes, `/` ends a directory.
 pub const GIT_KEYSPACE: &str = "git";
 
+/// Whether a backup leaves out this path below the Git folder. It is a lock or the link of a
+/// repository to the program of the node, which makes it again before it serves the repository.
+pub fn skips_git(path: &str) -> bool {
+    let inner = path.split_once('/').map(|(_, inner)| inner);
+    path.ends_with(".lock") || inner == Some("hooks/pre-receive")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

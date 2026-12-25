@@ -2,7 +2,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::auth::REVOCATION_GRACE_SECS;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::AuthorizationError;
 use aruna_core::events::{Event, SubOperationEvent};
@@ -16,7 +15,7 @@ use crate::auth::check_permissions::authorization_event;
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
 use crate::auth::error::ArunaBearerError;
 use crate::auth::revoke_token::RevokeTokenOperation;
-use crate::auth::revoke_token::owner_cutoff;
+use crate::auth::revoke_token::{latest_issue, owner_cutoff};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RevokeAllConfig {
@@ -63,11 +62,8 @@ impl RevokeAllOperation {
 
     /// Moves the cutoff past now and past `ahead`, where a deactivation or a sign-out put one.
     fn cutoff(&self, ahead: Option<u64>) -> Next<()> {
-        let now = self.config.now;
-        // The revocation set takes no cutoff that lies further ahead than the grace.
-        let latest = now.saturating_add(REVOCATION_GRACE_SECS - 1);
-        let issued = ahead.unwrap_or_default().clamp(now, latest);
-        let config = owner_cutoff(self.config.actor.clone(), self.config.target, issued, now);
+        let (actor, now) = (self.config.actor.clone(), self.config.now);
+        let config = owner_cutoff(actor, self.config.target, latest_issue(ahead, now), now);
         let child = boxed_suboperation(RevokeTokenOperation::new(config), |result| {
             Event::SubOperation(SubOperationEvent::TokenRevoked {
                 result: result.map(|_| ()).map_err(|error| error.to_string()),

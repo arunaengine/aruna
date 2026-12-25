@@ -284,16 +284,19 @@ fn unplanned_join_refused() {
     let plan = MetadataEvent::RowsMerged {
         result: Ok(MergeOutput::Sides(None)),
     };
-    assert_eq!(
+    assert!(matches!(
         query.next(metadata(plan)),
-        Err(MetadataApiError::BadRequest)
-    );
+        Err(MetadataApiError::InvalidQuery(_))
+    ));
 }
 
 #[test]
 fn request_checks_form() {
     let mut query = query(ApiQueryMode::Local, "CONSTRUCT WHERE { ?s ?p ?o }", None);
-    assert!(matches!(query.first(), Err(MetadataApiError::BadRequest)));
+    assert!(matches!(
+        query.first(),
+        Err(MetadataApiError::InvalidQuery(_))
+    ));
 }
 
 #[test]

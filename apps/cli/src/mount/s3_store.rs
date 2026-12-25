@@ -53,8 +53,20 @@ impl CloudBackend {
 
     /// Lists direct child folders and files under `relative_dir`.
     pub async fn list_dir(&self, relative_dir: &str) -> Result<Vec<CloudEntry>, CliError> {
+        let (entries, skipped) = self.list_counted(relative_dir).await?;
+        if skipped > 0 {
+            eprintln!(
+                "warning: left out {skipped} file(s) in /{relative_dir}, such as links, as they have no \
+                 fixed checksum to read them by"
+            );
+        }
+        Ok(entries)
+    }
+
+    async fn list_counted(&self, relative_dir: &str) -> Result<(Vec<CloudEntry>, usize), CliError> {
         let prefix = dir_prefix(&self.prefix, relative_dir)?;
         let mut entries: BTreeMap<String, CloudEntry> = BTreeMap::new();
+        let mut skipped = 0usize;
         let mut continuation: Option<String> = None;
 
         loop {
@@ -119,10 +131,16 @@ impl CloudBackend {
                 } else {
                     let (size, modified_secs, etag) = match etag {
                         Some(etag) if is_strong_etag(&etag) => (size, modified_secs, etag),
-                        Some(_) => continue,
+                        Some(_) => {
+                            skipped += 1;
+                            continue;
+                        }
                         None => match self.head_file(key).await? {
                             Some(meta) => meta,
-                            None => continue,
+                            None => {
+                                skipped += 1;
+                                continue;
+                            }
                         },
                     };
                     entries.insert(
@@ -149,7 +167,7 @@ impl CloudBackend {
             }
         }
 
-        Ok(entries.into_values().collect())
+        Ok((entries.into_values().collect(), skipped))
     }
 
     async fn head_file(&self, key: &str) -> Result<Option<(u64, i64, String)>, CliError> {
@@ -760,5 +778,64 @@ mod tests {
         assert_eq!(child_name("a.txt", "").as_deref(), Some("a.txt"));
         assert_eq!(child_name("rawx/a.txt", "raw/"), None);
         assert_eq!(child_name("raw//", "raw/"), None);
+    }
+
+    #[tokio::test]
+    async fn skips_weak_etags() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+            "<Name>lab</Name><Prefix></Prefix><KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys>",
+            "<IsTruncated>false</IsTruncated>",
+            "<Contents><Key>weak.bin</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified>",
+            "<ETag>W/&quot;weak-1&quot;</ETag><Size>10</Size></Contents>",
+            "<Contents><Key>strong.bin</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified>",
+            "<ETag>&quot;d41d8cd98f00b204e9800998ecf8427e&quot;</ETag><Size>5</Size></Contents>",
+            "</ListBucketResult>",
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut seen = Vec::new();
+            while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buf).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buf[..read]);
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let config = aws_sdk_s3::config::Builder::new()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .endpoint_url(format!("http://{addr}"))
+            .force_path_style(true)
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "ak", "sk", None, None, "test",
+            ))
+            .build();
+        let client = aws_sdk_s3::Client::from_conf(config);
+        let backend = CloudBackend::new(
+            S3Source::from_client(client),
+            "lab".to_string(),
+            String::new(),
+            true,
+        );
+
+        let (entries, skipped) = backend.list_counted("").await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "strong.bin");
+        assert_eq!(skipped, 1);
     }
 }

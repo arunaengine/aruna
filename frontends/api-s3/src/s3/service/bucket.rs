@@ -5,7 +5,7 @@
 use super::ArunaS3Service;
 use super::object::restrictions_reach;
 use crate::s3::auth::map_authorize_error;
-use crate::s3::error::IntoS3Error;
+use crate::s3::error::{IntoS3Error, internal_error};
 use crate::s3::scope::resolve_scope;
 use aruna_core::bucket_read::GetBucketOperation;
 use aruna_core::live_version::LiveVersionInput;
@@ -74,9 +74,7 @@ impl ArunaS3Service {
         .await
         {
             Ok(()) => Ok(true),
-            Err(AuthorizeError::CheckFailed(message)) => {
-                Err(s3_error!(InternalError, "{}", message))
-            }
+            Err(AuthorizeError::CheckFailed(message)) => Err(internal_error(message)),
             Err(error @ AuthorizeError::Storage(_)) => Err(map_authorize_error(error)),
             // A member whose roles reach only a folder inside this bucket still
             // owns the bucket holding it, so it stays visible.
@@ -262,7 +260,7 @@ impl ArunaS3Service {
             &self.state,
         )
         .await
-        .map_err(|error| s3_error!(InternalError, "{}", error.to_string()))?;
+        .map_err(internal_error)?;
 
         Ok(relationships
             .into_iter()
@@ -289,7 +287,7 @@ impl ArunaS3Service {
         )
         .await
         .map(|_| ())
-        .map_err(|error| s3_error!(InternalError, "{}", error.to_string()))
+        .map_err(internal_error)
     }
 
     pub(super) async fn delete_sync_relationship(
@@ -302,7 +300,7 @@ impl ArunaS3Service {
             &self.state,
         )
         .await
-        .map_err(|error| s3_error!(InternalError, "{}", error.to_string()))
+        .map_err(internal_error)
     }
 
     pub(super) async fn create_sync_mirror(
@@ -384,7 +382,7 @@ impl ArunaS3Service {
                 {
                     bound_refusal()
                 }
-                error => s3_error!(InternalError, "Replication target error: {}", error),
+                error => internal_error(format!("Replication target error: {error}")),
             })
     }
 

@@ -4,13 +4,14 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 // Every concrete object path still goes through an ordinary permission check.
 
+use crate::s3::error::internal_error;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::UserAccess;
 use aruna_ops_identity::auth::request_authorization::rules_operation;
 use aruna_runner::driver::DriverContext;
 use aruna_runner::driver::drive;
-use s3s::{S3Result, s3_error};
+use s3s::S3Result;
 
 pub(super) use aruna_ops_identity::auth::scope::SubpathScope;
 
@@ -31,6 +32,5 @@ pub(super) async fn resolve_scope(
     };
     let rules = drive(rules_operation(&auth_context, root), context).await;
     let restrictions = user_access.path_restrictions.as_deref();
-    SubpathScope::resolve(rules, restrictions, root)
-        .map_err(|error| s3_error!(InternalError, "{}", error.to_string()))
+    SubpathScope::resolve(rules, restrictions, root).map_err(internal_error)
 }

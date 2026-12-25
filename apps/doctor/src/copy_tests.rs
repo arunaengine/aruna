@@ -193,8 +193,7 @@ fn keeps_only_hooks() {
     let sources = stopped_node(dir.path());
     let from = &sources.database_dir;
     let hooks = from.join("git/one.git/hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    symlink("/run/aruna", hooks.join("pre-receive")).unwrap();
+    assert!(hooks.join("pre-receive").is_symlink());
     symlink("/etc", from.join("craqle/search/outside")).unwrap();
 
     let to = dir.path().join("copy");

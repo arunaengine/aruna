@@ -1184,6 +1184,19 @@ async fn root_marker_browse() {
     assert_eq!(pages, [vec![".a", ".b", ".h", "a"]]);
 }
 
+#[tokio::test]
+async fn skips_empty_dir() {
+    let keys = &["data/", "data/.a/1", "data//x", "data/a/1", "data/b.txt"];
+    let server = ListingServer::bind(keys).await;
+    let operator = server.rooted_operator("data");
+
+    let pages = all_pages(&operator, "", list_request(10, false, false)).await;
+    assert_eq!(pages, [vec![".a", "a", "b.txt"]]);
+
+    let single = all_pages(&operator, "", list_request(1, false, false)).await;
+    assert_eq!(single, [vec![".a"], vec!["a"], vec!["b.txt"], Vec::new()]);
+}
+
 #[test]
 fn resolves_one_region() {
     // Both S3 clients take the configured region, else the region variables opendal reads.

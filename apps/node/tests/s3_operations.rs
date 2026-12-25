@@ -999,3 +999,262 @@ async fn conditional_reads(seed: &SeedNode) -> TestResult<()> {
     }
     Ok(())
 }
+
+struct TouchBackend;
+
+#[async_trait::async_trait]
+impl aruna_compute::executor::ExecutorBackend for TouchBackend {
+    fn kind(&self) -> aruna_core::compute::ExecutorKind {
+        aruna_core::compute::ExecutorKind::Docker
+    }
+    fn run_identity(&self) -> aruna_core::compute::UserSpec {
+        aruna_core::compute::NOBODY
+    }
+    async fn health(&self) -> Result<(), aruna_core::compute::BackendError> {
+        Ok(())
+    }
+    async fn resolve_image(
+        &self,
+        image: &str,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, aruna_core::compute::BackendError> {
+        Ok(image.to_string())
+    }
+    async fn fence(
+        &self,
+        _context: &aruna_core::compute::FenceContext,
+    ) -> Result<(), aruna_core::compute::BackendError> {
+        Ok(())
+    }
+    async fn submit(
+        &self,
+        _context: &aruna_core::compute::FenceContext,
+        _spec: &aruna_core::compute::TaskSpec,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<aruna_core::compute::AttemptStatus, aruna_core::compute::BackendError> {
+        Err(aruna_core::compute::BackendError::InvalidSpec(
+            "unused".into(),
+        ))
+    }
+    async fn status(
+        &self,
+        _context: &aruna_core::compute::FenceContext,
+    ) -> Result<aruna_core::compute::AttemptStatus, aruna_core::compute::BackendError> {
+        Err(aruna_core::compute::BackendError::InvalidSpec(
+            "unused".into(),
+        ))
+    }
+    async fn cancel(
+        &self,
+        _context: &aruna_core::compute::FenceContext,
+    ) -> Result<aruna_core::compute::CancelEvidence, aruna_core::compute::BackendError> {
+        Ok(aruna_core::compute::CancelEvidence::AlreadyGone)
+    }
+    async fn fetch_logs(
+        &self,
+        _context: &aruna_core::compute::FenceContext,
+        _limits: &aruna_core::compute::LogLimits,
+    ) -> Result<aruna_core::compute::LogTails, aruna_core::compute::BackendError> {
+        Ok(Default::default())
+    }
+    async fn fetch_output(
+        &self,
+        _context: &aruna_core::compute::FenceContext,
+        _path: &str,
+    ) -> Result<aruna_core::compute::TaskOutput, aruna_core::compute::BackendError> {
+        Err(aruna_core::compute::BackendError::InvalidSpec(
+            "unused".into(),
+        ))
+    }
+    async fn reconcile(
+        &self,
+        _context: &aruna_core::compute::FenceContext,
+    ) -> aruna_core::compute::ReconcileEvidence {
+        aruna_core::compute::ReconcileEvidence::Absent
+    }
+    async fn cleanup(
+        &self,
+        _context: &aruna_core::compute::FenceContext,
+    ) -> Result<(), aruna_core::compute::BackendError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn records_copy_touch() -> TestResult<()> {
+    use aruna_compute::registry::ExecutorRegistry;
+    use aruna_compute::session::SessionConfig;
+    use aruna_core::compute::session::{EndReason, TouchedObject};
+    use aruna_core::compute::{AttemptRef, FenceContext};
+    use aruna_core::structs::execution::job::local::workspace_credential_id;
+    use aruna_core::structs::placement::record::FIRST_GRANTABLE_HANDLE;
+    use aruna_core::structured_id::{BucketId, PlacementHandle};
+    use aruna_ops_data::s3::access::create::{CreateUserConfig, CreateUserOperation};
+    use aruna_ops_data::testing::fresh_job_id;
+    use aruna_runner::driver::drive;
+    use shared::{S3Credentials, spawn_compute_seed};
+    use std::sync::Arc;
+    use std::time::SystemTime;
+
+    let compute = Arc::new(ExecutorRegistry::new());
+    let seed = spawn_compute_seed(compute.clone()).await?;
+    let result = async {
+        let token = create_bearer_token(
+            seed.context.as_ref(),
+            seed.user_id,
+            seed.realm_id,
+            seed.capabilities.clone(),
+        )
+        .await?;
+        let group = create_group_http(&seed.base_url, &token, "s3-ops-touch").await?;
+        let group_id = Ulid::from_string(&group.group_id)?;
+        let job_id = fresh_job_id(
+            PlacementHandle::new(FIRST_GRANTABLE_HANDLE)?,
+            BucketId::new(0)?,
+        )?;
+        let bucket = "s3-ops-touch";
+        let session = compute.sessions().open(
+            SessionConfig {
+                job_id: job_id.to_string(),
+                public_job_id: job_id.to_string(),
+                runtime: "python-notebook".to_string(),
+                workspace_bucket: bucket.to_string(),
+                executor_node_id: seed.api.get_node_id().to_string(),
+                idle_after_ms: 600_000,
+                credential_expires_ms: u64::MAX,
+            },
+            Arc::new(TouchBackend),
+            FenceContext {
+                attempt: AttemptRef::new(job_id.to_string().to_lowercase(), 1),
+                attempt_epoch: 1,
+                controller_generation: 1,
+            },
+        );
+        let (access_key, secret, _) = drive(
+            CreateUserOperation::new_with_key(
+                CreateUserConfig {
+                    user_identity: seed.user_id,
+                    group_id,
+                    expiry: SystemTime::now() + Duration::from_secs(3600),
+                    path_restrictions: None,
+                    issued_by: *seed.api.get_node_id().as_bytes(),
+                },
+                workspace_credential_id(job_id),
+                seed.net.credential_encryption_key(),
+            ),
+            seed.context.as_ref(),
+        )
+        .await?;
+        let endpoint = seed.s3.as_ref().ok_or("missing S3 endpoint")?;
+        let client = s3_client(
+            endpoint,
+            &S3Credentials {
+                access_key_id: access_key,
+                access_secret: secret.expose().to_string(),
+            },
+        );
+        client.create_bucket().bucket(bucket).send().await?;
+        client
+            .put_object()
+            .bucket(bucket)
+            .key("src.bin")
+            .body(ByteStream::from_static(b"hello"))
+            .send()
+            .await?;
+        let created = client
+            .create_multipart_upload()
+            .bucket(bucket)
+            .key("multi.bin")
+            .send()
+            .await?;
+        let upload_id = created.upload_id().ok_or("no upload id")?;
+        let part = client
+            .upload_part()
+            .bucket(bucket)
+            .key("multi.bin")
+            .upload_id(upload_id)
+            .part_number(1)
+            .body(ByteStream::from_static(b"parts"))
+            .send()
+            .await?;
+        let completed = CompletedMultipartUpload::builder()
+            .parts(
+                CompletedPart::builder()
+                    .part_number(1)
+                    .set_e_tag(part.e_tag().map(str::to_string))
+                    .build(),
+            )
+            .build();
+        client
+            .complete_multipart_upload()
+            .bucket(bucket)
+            .key("multi.bin")
+            .upload_id(upload_id)
+            .multipart_upload(completed)
+            .send()
+            .await?;
+        client
+            .copy_object()
+            .bucket(bucket)
+            .key("copied.bin")
+            .copy_source(format!("{bucket}/src.bin"))
+            .send()
+            .await?;
+        let copied = client
+            .create_multipart_upload()
+            .bucket(bucket)
+            .key("part-copy.bin")
+            .send()
+            .await?;
+        let copy_id = copied.upload_id().ok_or("no upload id")?;
+        let part_copy = client
+            .upload_part_copy()
+            .bucket(bucket)
+            .key("part-copy.bin")
+            .upload_id(copy_id)
+            .part_number(1)
+            .copy_source(format!("{bucket}/copied.bin"))
+            .send()
+            .await?;
+        let done_copy = CompletedMultipartUpload::builder()
+            .parts(
+                CompletedPart::builder()
+                    .part_number(1)
+                    .set_e_tag(
+                        part_copy
+                            .copy_part_result()
+                            .and_then(|result| result.e_tag())
+                            .map(str::to_string),
+                    )
+                    .build(),
+            )
+            .build();
+        client
+            .complete_multipart_upload()
+            .bucket(bucket)
+            .key("part-copy.bin")
+            .upload_id(copy_id)
+            .multipart_upload(done_copy)
+            .send()
+            .await?;
+        let touched = session.touched();
+        let has = |key: &str, op: &str| {
+            touched.contains(&TouchedObject {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                operation: op.to_string(),
+            })
+        };
+        assert!(has("multi.bin", "write"), "{touched:?}");
+        assert!(has("src.bin", "read"), "{touched:?}");
+        assert!(has("copied.bin", "write"), "{touched:?}");
+        assert!(has("copied.bin", "read"), "{touched:?}");
+        assert!(has("part-copy.bin", "write"), "{touched:?}");
+        session.end(EndReason::Ended);
+        compute.sessions().close(&session);
+        Ok(())
+    }
+    .await;
+    seed.shutdown().await;
+    result
+}
