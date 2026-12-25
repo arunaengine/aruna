@@ -207,6 +207,7 @@ pub struct ReferencesOperation {
     auth: Option<AuthContext>,
     request: ReferencePageRequest,
     shards: Option<ShardSet>,
+    budget: LinkBudget,
     references: Vec<MetadataReferenceEntry>,
     stage: ReferencesStage,
 }
@@ -222,6 +223,7 @@ impl ReferencesOperation {
             auth,
             request,
             shards,
+            budget: REFERENCE_BUDGET,
             references: Vec::new(),
             stage: ReferencesStage::Backlinks,
         }
@@ -229,6 +231,21 @@ impl ReferencesOperation {
 
     fn caller(&self) -> (RealmId, Option<AuthContext>) {
         (self.realm_id, self.auth.clone())
+    }
+
+    fn backlinks(
+        &mut self,
+        after: Option<Ulid>,
+    ) -> Result<Next<MetadataReferencesExecution>, MetadataApiError> {
+        let request = &self.request;
+        let limit = request.limit.clamp(1, REFERENCES_MAX_LIMIT);
+        let read = BacklinksOperation::new(
+            (&request.iri, request.predicate.as_deref()),
+            (after, limit),
+            self.budget,
+        );
+        self.stage = ReferencesStage::Backlinks;
+        Ok(Next::Call(IoCall::child(read)))
     }
 
     fn graph(
@@ -271,8 +288,14 @@ impl ReferencesOperation {
         &mut self,
         next_after: Option<Ulid>,
     ) -> Result<Next<MetadataReferencesExecution>, MetadataApiError> {
-        if self.references.is_empty() && self.request.after.is_none() && next_after.is_none() {
-            return self.graph(next_after);
+        if self.references.is_empty() {
+            // Keep paging past hidden or stale backlinks so a lone graph summary is not dropped.
+            if let Some(after) = next_after {
+                return self.backlinks(Some(after));
+            }
+            if self.request.after.is_none() {
+                return self.graph(None);
+            }
         }
         Ok(Next::Done(self.done(next_after)))
     }
@@ -305,13 +328,7 @@ impl Operation for ReferencesOperation {
         if self.request.resolve {
             return self.graph(None);
         }
-        let request = &self.request;
-        let read = BacklinksOperation::new(
-            (&request.iri, request.predicate.as_deref()),
-            (request.after, request.limit.clamp(1, REFERENCES_MAX_LIMIT)),
-            REFERENCE_BUDGET,
-        );
-        Ok(Next::Call(IoCall::child(read)))
+        self.backlinks(self.request.after)
     }
 
     fn next(
@@ -321,7 +338,8 @@ impl Operation for ReferencesOperation {
         match std::mem::replace(&mut self.stage, ReferencesStage::Backlinks) {
             ReferencesStage::Backlinks => {
                 let read = result.child::<(BacklinkPage, LinkBudget), BacklinkError>()?;
-                let (page, _) = read.map_err(|_| MetadataApiError::ServiceUnavailable)?;
+                let (page, left) = read.map_err(|_| MetadataApiError::ServiceUnavailable)?;
+                self.budget = left;
                 self.documents(page)
             }
             ReferencesStage::Documents(next_after) => {
@@ -357,6 +375,7 @@ pub struct ListReferencesOperation {
     realm_id: RealmId,
     /// This node on the network; without one the node lists what it has itself.
     local_node: Option<NodeId>,
+    limit: usize,
     calls: Option<ReferenceCalls>,
 }
 
@@ -367,14 +386,17 @@ impl ListReferencesOperation {
     ) -> Self {
         let auth_token = fanout_bearer(request.bearer_token.as_deref())
             .or_else(|| request.auth.clone().map(AuthToken::internal));
-        let limit = request.limit.unwrap_or(REFERENCES_LIMIT);
+        let limit = request
+            .limit
+            .unwrap_or(REFERENCES_LIMIT)
+            .clamp(1, REFERENCES_MAX_LIMIT);
         let calls = ReferenceCalls {
             caller: (realm_id, request.auth),
             auth_token,
             request: ReferencePageRequest {
                 iri: request.iri,
                 predicate: request.predicate,
-                limit: limit.clamp(1, REFERENCES_MAX_LIMIT),
+                limit,
                 resolve: request.resolve,
                 after: request.after,
             },
@@ -382,14 +404,18 @@ impl ListReferencesOperation {
         Self {
             realm_id,
             local_node,
+            limit,
             calls: Some(calls),
         }
     }
 
     /// The parts up to the document every node read to. The summary of the graph the IRI names
     /// only stands when no document references it.
-    fn merged(pages: Vec<MetadataReferencesExecution>) -> MetadataReferencesExecution {
-        let next_after = pages.iter().filter_map(|page| page.next_after).min();
+    fn merged(
+        pages: Vec<MetadataReferencesExecution>,
+        limit: usize,
+    ) -> MetadataReferencesExecution {
+        let mut next_after = pages.iter().filter_map(|page| page.next_after).min();
         let end = next_after.map(|end| end.to_string());
         let mut references: Vec<_> = (pages.into_iter())
             .flat_map(|page| page.references)
@@ -399,6 +425,21 @@ impl ListReferencesOperation {
             references.retain(|entry| entry.predicate.is_some());
         }
         references.sort_by(|left, right| left.document_id.cmp(&right.document_id));
+        let (mut kept, mut last, mut cut) = (0usize, None::<String>, false);
+        references.retain(|entry| {
+            if last.as_deref() != Some(entry.document_id.as_str()) {
+                if kept == limit {
+                    cut = true;
+                    return false;
+                }
+                kept += 1;
+                last = Some(entry.document_id.clone());
+            }
+            true
+        });
+        if cut {
+            next_after = last.as_deref().and_then(|id| Ulid::from_string(id).ok());
+        }
         MetadataReferencesExecution {
             references,
             next_after,
@@ -439,7 +480,7 @@ impl Operation for ListReferencesOperation {
         type Parts = FanoutParts<MetadataReferencesExecution>;
         let (parts, _) = result.child::<Parts, MetadataApiError>()??;
         let pages = parts.into_iter().map(|(_, page)| page).collect();
-        Ok(Next::Done(Self::merged(pages)))
+        Ok(Next::Done(Self::merged(pages, self.limit)))
     }
 }
 
