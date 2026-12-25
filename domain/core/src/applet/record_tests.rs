@@ -141,7 +141,10 @@ fn rollback_needs_approved() {
     assert_eq!(applet.live, Some(2));
     applet.take_down(Some(2)).unwrap();
     assert_eq!((applet.live, applet.lifecycle), (None, Lifecycle::Paused));
+    applet.live = Some(2);
     applet.take_down(None).unwrap();
+    // The end is for good, also when the version that was live is taken down afterwards.
+    assert_eq!(applet.take_down(Some(2)), Err(TransitionError::TakenDown));
     assert_eq!(applet.serving(true, true), Serving::Gone);
     assert_eq!(applet.rollback(2), Err(TransitionError::TakenDown));
     assert_eq!(

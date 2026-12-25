@@ -508,6 +508,7 @@ impl Applet {
             self.pending = None;
             return Ok(());
         };
+        self.alive()?;
         let entry = (self.versions.iter_mut())
             .find(|entry| entry.version == version)
             .ok_or(TransitionError::NoVersion)?;
