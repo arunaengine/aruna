@@ -553,3 +553,23 @@ fn rest_miss_forwards() {
     assert_eq!(read.holder, Some(node(2)));
     assert_eq!(read.step, ReadStep::RestAnswer);
 }
+
+#[test]
+fn rest_retries_outage() {
+    // A replica answering 5xx must fall over to the remaining holders.
+    let mut json = rest_read(false);
+    rest_routed(&mut json, vec![node(1), node(3), node(2)]);
+    let refused = RestAnswer::Refused {
+        status: 503,
+        body: r#"{"error":"busy"}"#.to_string(),
+    };
+    json.next(rest_answer(refused)).unwrap();
+    assert_eq!(json.holder, Some(node(2)));
+
+    let mut stream = rest_read(true);
+    rest_routed(&mut stream, vec![node(3)]);
+    let mut busy = body();
+    busy.status = 503;
+    stream.next(rest_answer(RestAnswer::Body(busy))).unwrap();
+    assert_eq!(stream.holder, Some(node(2)));
+}
