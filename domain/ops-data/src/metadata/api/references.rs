@@ -395,6 +395,7 @@ pub struct ListReferencesOperation {
     realm_id: RealmId,
     /// This node on the network; without one the node lists what it has itself.
     local_node: Option<NodeId>,
+    limit: usize,
     calls: Option<ReferenceCalls>,
 }
 
@@ -405,14 +406,17 @@ impl ListReferencesOperation {
     ) -> Self {
         let auth_token = fanout_bearer(request.bearer_token.as_deref())
             .or_else(|| request.auth.clone().map(AuthToken::internal));
-        let limit = request.limit.unwrap_or(REFERENCES_LIMIT);
+        let limit = request
+            .limit
+            .unwrap_or(REFERENCES_LIMIT)
+            .clamp(1, REFERENCES_MAX_LIMIT);
         let calls = ReferenceCalls {
             caller: (realm_id, request.auth),
             auth_token,
             request: ReferencePageRequest {
                 iri: request.iri,
                 predicate: request.predicate,
-                limit: limit.clamp(1, REFERENCES_MAX_LIMIT),
+                limit,
                 resolve: request.resolve,
                 after: request.after,
             },
@@ -420,14 +424,18 @@ impl ListReferencesOperation {
         Self {
             realm_id,
             local_node,
+            limit,
             calls: Some(calls),
         }
     }
 
     /// The parts up to the document every node read to. The summary of the graph the IRI names
     /// only stands when no document references it.
-    fn merged(pages: Vec<MetadataReferencesExecution>) -> MetadataReferencesExecution {
-        let next_after = pages.iter().filter_map(|page| page.next_after).min();
+    fn merged(
+        pages: Vec<MetadataReferencesExecution>,
+        limit: usize,
+    ) -> MetadataReferencesExecution {
+        let mut next_after = pages.iter().filter_map(|page| page.next_after).min();
         let end = next_after.map(|end| end.to_string());
         let mut references: Vec<_> = (pages.into_iter())
             .flat_map(|page| page.references)
@@ -437,6 +445,21 @@ impl ListReferencesOperation {
             references.retain(|entry| entry.predicate.is_some());
         }
         references.sort_by(|left, right| left.document_id.cmp(&right.document_id));
+        let (mut kept, mut last, mut cut) = (0usize, None::<String>, false);
+        references.retain(|entry| {
+            if last.as_deref() != Some(entry.document_id.as_str()) {
+                if kept == limit {
+                    cut = true;
+                    return false;
+                }
+                kept += 1;
+                last = Some(entry.document_id.clone());
+            }
+            true
+        });
+        if cut {
+            next_after = last.as_deref().and_then(|id| Ulid::from_string(id).ok());
+        }
         MetadataReferencesExecution {
             references,
             next_after,
@@ -477,7 +500,7 @@ impl Operation for ListReferencesOperation {
         type Parts = FanoutParts<MetadataReferencesExecution>;
         let (parts, _) = result.child::<Parts, MetadataApiError>()??;
         let pages = parts.into_iter().map(|(_, page)| page).collect();
-        Ok(Next::Done(Self::merged(pages)))
+        Ok(Next::Done(Self::merged(pages, self.limit)))
     }
 }
 

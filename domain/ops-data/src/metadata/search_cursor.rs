@@ -146,15 +146,14 @@ impl SignedCursor<SearchCursorPayload> {
     }
 
     pub fn resume_positions(&self) -> HashMap<NodeId, u32> {
-        self.payload
-            .resume
-            .iter()
-            .filter_map(|(bytes, position)| {
-                NodeId::from_bytes(bytes)
-                    .ok()
-                    .map(|node_id| (node_id, *position))
-            })
-            .collect()
+        let mut positions = HashMap::new();
+        for (bytes, position) in &self.payload.resume {
+            if let Ok(node_id) = NodeId::from_bytes(bytes) {
+                let entry = positions.entry(node_id).or_insert(0u32);
+                *entry = entry.saturating_add(*position);
+            }
+        }
+        positions
     }
 }
 
@@ -358,6 +357,24 @@ pub fn paginate(
     page_size: usize,
     max_depth: usize,
 ) -> SearchPage {
+    // One node may answer more than one shard round; combine its hits so its resume is unique.
+    let node_results =
+        node_results
+            .into_iter()
+            .fold(Vec::<NodeSearchResult>::new(), |mut combined, part| {
+                match combined
+                    .iter_mut()
+                    .find(|node| node.node_id == part.node_id)
+                {
+                    Some(node) => {
+                        node.hits.extend(part.hits);
+                        node.saturated |= part.saturated;
+                    }
+                    None => combined.push(part),
+                }
+                combined
+            });
+
     let merged = merge_search_hits(
         node_results
             .iter()

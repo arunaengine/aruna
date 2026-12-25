@@ -199,11 +199,14 @@ impl ListVisibleOperation {
             return self.summaries();
         }
         self.after = end;
-        if self.rounds_left == 0 {
-            self.next = end;
-            return self.summaries();
+        // `next` can't carry on the count of the offset, so only the rounds behind it are limited.
+        if self.skipped == self.offset {
+            if self.rounds_left == 0 {
+                self.next = end;
+                return self.summaries();
+            }
+            self.rounds_left -= 1;
         }
-        self.rounds_left -= 1;
         self.ask()
     }
 
@@ -564,6 +567,30 @@ mod call_tests {
         assert_eq!(times(&page), vec![49], "60 waits behind the first node");
         assert_eq!(page.next.map(|(_, id)| id.timestamp_ms()), Some(50));
         assert_eq!(page.total_estimate, None, "no node could tell the total");
+    }
+
+    // Rounds without a document to skip don't end the listing before its offset, however many there
+    // are: the page would start too early and the next one would not know what is left to skip.
+    #[test]
+    fn offset_outlasts_rounds() {
+        let mut list = distributed(ListVisibleRequest {
+            limit: Some(2),
+            offset: Some(3),
+            ..request(None)
+        });
+        let empty = |place: u64| DocumentNodePage {
+            end: Some((0, Ulid::from_parts(place, 3))),
+            ..DocumentNodePage::default()
+        };
+        for place in 1..=3 * EXTRA_ROUNDS as u64 {
+            let pages = vec![empty(place), empty(place + 100)];
+            let turn = list.next(parts(pages, MetadataFanoutStats::default()));
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        }
+        let last = vec![node_page(&[50, 51, 52, 53, 54, 55], true)];
+        let page = listed(list.next(parts(last, MetadataFanoutStats::default())));
+        assert_eq!(times(&page), vec![53, 54]);
+        assert!(page.next.is_some());
     }
 
     // The next request starts where the last page ended, whatever was created before it.
