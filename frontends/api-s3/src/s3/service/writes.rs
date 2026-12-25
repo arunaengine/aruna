@@ -15,7 +15,7 @@ use crate::s3::error::{IntoS3Error, gate_context_error, internal_error, routing_
 use crate::s3::server::body::DeleteObjectsBody;
 use crate::s3::util::{
     check_sse, convert_input, declared_trailer_algorithm, parse_copy_source, parse_version_id,
-    validate_object_key,
+    reject_lock, validate_object_key,
 };
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::query::QueryGrant;
@@ -68,6 +68,10 @@ pub(super) async fn put_object(
         error!(error = "Missing user context");
         s3_error!(UnexpectedContent, "Missing user context")
     })?;
+    reject_lock(
+        req.input.object_lock_mode.is_some() || req.input.object_lock_retain_until_date.is_some(),
+        req.input.object_lock_legal_hold_status.as_ref(),
+    )?;
     let encrypted = adapter.bucket_encrypted(&req.input.bucket).await?;
     check_sse(
         req.input.server_side_encryption.as_ref(),
@@ -308,6 +312,10 @@ pub(super) async fn copy_object(
         error!(error = "Missing user context");
         s3_error!(UnexpectedContent, "Missing user context")
     })?;
+    reject_lock(
+        req.input.object_lock_mode.is_some() || req.input.object_lock_retain_until_date.is_some(),
+        req.input.object_lock_legal_hold_status.as_ref(),
+    )?;
     let encrypted = adapter.bucket_encrypted(&req.input.bucket).await?;
     check_sse(
         req.input.server_side_encryption.as_ref(),

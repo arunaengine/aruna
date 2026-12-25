@@ -6,7 +6,10 @@ use crate::shared;
 
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, MetadataDirective};
+use aws_sdk_s3::types::{
+    CompletedMultipartUpload, CompletedPart, MetadataDirective, ObjectLockLegalHoldStatus,
+    ObjectLockMode,
+};
 use shared::{SeedNode, TestResult, run_step, s3_group, spawn_complete_seed};
 
 fn service_error_code<T, E>(result: &Result<T, aws_sdk_s3::error::SdkError<E>>) -> Option<String>
@@ -29,6 +32,7 @@ async fn shared_node_scenario() -> TestResult<()> {
         run_step("version_copy_old", version_copy_old(&seed)).await?;
         run_step("metadata_roundtrip", metadata_roundtrip(&seed)).await?;
         run_step("upload_headers_kept", upload_headers_kept(&seed)).await?;
+        run_step("locks_are_refused", locks_are_refused(&seed)).await?;
         run_step("link_copy_metadata", link_copy_metadata(&seed)).await?;
         run_step("matching_etag_rejected", matching_etag_rejected(&seed)).await?;
         run_step("range_copy_assembles", range_copy_assembles(&seed)).await?;
@@ -371,6 +375,43 @@ async fn upload_headers_kept(seed: &SeedNode) -> TestResult<()> {
     let asked = client.get_object().bucket(bucket).key("page");
     let asked = asked.response_content_disposition("inline").send().await?;
     assert_eq!(asked.content_disposition(), Some("inline"));
+    Ok(())
+}
+
+// Nothing here keeps a file from deletion, so every request for a lock is refused, not ignored.
+async fn locks_are_refused(seed: &SeedNode) -> TestResult<()> {
+    let bucket = "s3-copy-locks";
+    let client = s3_group(seed, bucket).await?;
+    let locked = client.create_bucket().bucket(bucket);
+    let locked = locked.object_lock_enabled_for_bucket(true).send().await;
+    let refused = Some("NotImplemented");
+    assert_eq!(service_error_code(&locked).as_deref(), refused);
+    client.create_bucket().bucket(bucket).send().await?;
+    let put = |key: &str| {
+        let put = client.put_object().bucket(bucket).key(key);
+        put.body(ByteStream::from_static(b"kept"))
+    };
+    let until = DateTime::from_secs(4_102_444_800);
+    let retained = put("kept")
+        .object_lock_mode(ObjectLockMode::Compliance)
+        .object_lock_retain_until_date(until);
+    let retained = retained.send().await;
+    assert_eq!(service_error_code(&retained).as_deref(), refused);
+    let held = put("kept").object_lock_legal_hold_status(ObjectLockLegalHoldStatus::On);
+    let held = held.send().await;
+    assert_eq!(service_error_code(&held).as_deref(), refused);
+    put("free").send().await?;
+    let copy = client.copy_object().bucket(bucket).key("kept");
+    let copy = copy.copy_source(format!("{bucket}/free"));
+    let copy = copy.object_lock_legal_hold_status(ObjectLockLegalHoldStatus::On);
+    let copy = copy.send().await;
+    assert_eq!(service_error_code(&copy).as_deref(), refused);
+    let parts = client.create_multipart_upload().bucket(bucket).key("kept");
+    let parts = parts.object_lock_legal_hold_status(ObjectLockLegalHoldStatus::On);
+    let parts = parts.send().await;
+    assert_eq!(service_error_code(&parts).as_deref(), refused);
+    let kept = client.head_object().bucket(bucket).key("kept").send().await;
+    assert!(kept.is_err());
     Ok(())
 }
 

@@ -13,10 +13,10 @@ use aruna_ops_data::s3::object::put::PutObjectInput as BlobPutObjectInput;
 use base64::prelude::*;
 use http::HeaderMap;
 use s3s::dto::ChecksumAlgorithm as S3ChecksumAlgorithm;
-use s3s::dto::ServerSideEncryption;
 use s3s::dto::{
     ChecksumType, CompletedPart, CopySource, CreateMultipartUploadInput, PartNumber, PutObjectInput,
 };
+use s3s::dto::{ObjectLockLegalHoldStatus, ServerSideEncryption};
 use s3s::{S3Error, S3ErrorCode, S3Result, s3_error};
 use ulid::Ulid;
 
@@ -56,6 +56,18 @@ pub(crate) fn reject_sse(requested: bool) -> S3Result<()> {
             NotImplemented,
             "Server-side encryption is not supported"
         ));
+    }
+    Ok(())
+}
+
+/// Nothing locks a file against deletion, so a request for a lock is refused: its sender would
+/// count on a protection that does not exist.
+pub(crate) fn reject_lock(
+    retained: bool,
+    hold: Option<&ObjectLockLegalHoldStatus>,
+) -> S3Result<()> {
+    if retained || hold.is_some_and(|hold| hold.as_str() == ObjectLockLegalHoldStatus::ON) {
+        return Err(s3_error!(NotImplemented, "Object lock is not supported"));
     }
     Ok(())
 }
@@ -640,6 +652,22 @@ mod tests {
     fn accepts_valid_names() {
         for name in ["abc", "my-bucket", "my.bucket-1", &"a".repeat(63)] {
             assert_eq!(bucket_name_reason(name), None, "rejected {name}");
+        }
+    }
+
+    #[test]
+    fn locks_are_refused() {
+        use super::{ObjectLockLegalHoldStatus, reject_lock};
+        let hold = |state| ObjectLockLegalHoldStatus::from_static(state);
+        let (on, off) = (
+            hold(ObjectLockLegalHoldStatus::ON),
+            hold(ObjectLockLegalHoldStatus::OFF),
+        );
+        assert!(reject_lock(false, None).is_ok());
+        assert!(reject_lock(false, Some(&off)).is_ok());
+        for (retained, hold) in [(true, None), (false, Some(&on)), (true, Some(&off))] {
+            let refused = reject_lock(retained, hold).unwrap_err();
+            assert_eq!(refused.code().as_str(), "NotImplemented");
         }
     }
 

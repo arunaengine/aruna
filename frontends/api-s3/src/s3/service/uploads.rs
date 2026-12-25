@@ -22,7 +22,7 @@ use crate::s3::multipart_join::{
 use crate::s3::util::{
     check_sse, checked_size, declared_trailer_algorithm, map_checksum_type, parse_checksum_hint,
     parse_checksum_type, parse_completed_part, parse_copy_source, parse_part_number,
-    parse_source_range, reject_sse, sse_header, stored_encrypted, validate_object_key,
+    parse_source_range, reject_lock, reject_sse, sse_header, stored_encrypted, validate_object_key,
 };
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::query::QueryGrant;
@@ -74,6 +74,10 @@ pub(super) async fn create_multipart_upload(
         error!(error = "Missing user context");
         s3_error!(UnexpectedContent, "Missing user context")
     })?;
+    reject_lock(
+        req.input.object_lock_mode.is_some() || req.input.object_lock_retain_until_date.is_some(),
+        req.input.object_lock_legal_hold_status.as_ref(),
+    )?;
     let encrypted = adapter.bucket_encrypted(&req.input.bucket).await?;
     check_sse(
         req.input.server_side_encryption.as_ref(),
