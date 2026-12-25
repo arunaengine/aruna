@@ -228,11 +228,11 @@ from the node to:
 - external S3 storage, Zenodo or InvenioRDM (if used), and the global realm registry (if enabled)
 
 Outbound requests that pass the node's egress screen are refused when they resolve to a loopback,
-private or platform-internal address. Two destinations do not pass that screen, because only the
-node operator or a realm administrator can set them: the OIDC provider endpoints (discovery and
-token) and the SMTP host of the realm email profile. Both may point at internal addresses, for
-example a mail relay on the same network. Give the realm administrator role only to people you
-trust with that reach.
+private or platform-internal address. Some destinations do not pass that screen, because only the
+node operator or a realm administrator can set them: the endpoints of the OIDC provider, the SMTP
+host of the realm email profile, the storage backends in `backends.toml`, and the addresses that the
+realm publishes for its own nodes. They may point at internal addresses, for example a mail relay on
+the same network. Give the realm administrator role only to people you trust with that reach.
 
 ### Private CAs for outgoing connections
 
@@ -241,8 +241,8 @@ external S3 storage, Zenodo or InvenioRDM, other nodes of the realm and the SMTP
 email profile. It trusts the system CA list, which is the Debian list in the image. Mail and the iroh
 relays use a list built into the node instead. `HTTPS_CA_PATH` changes neither list; it only completes
 the chain of the node's own certificate. When one of these servers has a certificate from a private
-CA, the connection fails. For the OIDC provider, every sign-in is rejected with `401` and the node logs
-`invalid peer certificate: UnknownIssuer`.
+CA, the connection fails. For the OIDC provider, every sign-in is then rejected with `401`, and the
+log of the node does not name the certificate as the reason.
 
 To trust your own root as well, create `/srv/aruna/ca`, put the root certificate in it as a PEM
 file, and add these lines to the `aruna` service in `compose.yaml`:
@@ -964,7 +964,9 @@ the number the database holds, and then it ends with an error because no node an
 is expected. `recover-admin`, `view-token` and `create-token --bootstrap-secret` refuse a database
 of another layout in the same way as the node. They work only on a node that has started once:
 they refuse a folder without a node database, such as an empty one, and write nothing there. Check
-`DATABASE_DIR` when they report that no node database was found. `topic purge`,
+`DATABASE_DIR` when they report that no node database was found. With an OIDC provider in the
+settings, `create-token --bootstrap-secret` asks the running node instead and reads no database.
+`topic purge`,
 `metadata repair-cursor` and `reclaim seed` refuse a database that a newer release wrote.
 `heartbeat repair-floor` refuses it too; it replaces an unreadable heartbeat floor row, which stops
 the node's heartbeats, with a value from the wall clock that is safe when the host clock is about
@@ -1372,7 +1374,8 @@ with several nodes, add a rule for `aruna_peer_inbound_connected{kind="infrastru
 no metric. Watch them through your container platform or a host exporter.
 
 Set `LOG_FORMAT=json`
-and `RUST_LOG` (`info` by default) for log shippers, and `OTEL_EXPORTER_OTLP_ENDPOINT` for
+for log shippers. `RUST_LOG` sets the log filter; without it the node logs errors of all parts, and
+`info` or `debug` messages of its own ones. Set `OTEL_EXPORTER_OTLP_ENDPOINT` for
 OpenTelemetry traces. Run `/run/aruna-doctor info` (pass `--token` or `ARUNA_TOKEN` to inspect realm
 topology) on a live node, or `/run/aruna-doctor report --database-path /data` when stopped.
 
@@ -1413,8 +1416,8 @@ require workflows). Node operators can hard-disable features per node with `ARUN
 ## Applet hosting
 
 Applet hosting is disabled when `APPLETS_DOMAIN` is unset. When enabled, each applet loads from its
-own origin (`https://<slug>.<APPLETS_DOMAIN>`) served by the stateless `aruna-gateway` binary, which
-calls the node's `/api/v1/edge/v1/*` routes using a shared edge secret.
+own origin (`https://<slug>.<APPLETS_DOMAIN>`) served by the stateless gateway `aruna applet-gateway`,
+which calls the node's `/api/v1/edge/v1/*` routes using a shared edge secret.
 
 ### Use a separate registered domain
 
@@ -1443,7 +1446,7 @@ APPLETS_EMBEDDING=false
 APPLETS_MAX_ORIGINS=8
 ```
 
-Gateway (`aruna-gateway`):
+Gateway (`aruna applet-gateway`):
 
 ```dotenv
 APPLETS_EDGE_KEY=<random-shared-secret>
@@ -1457,7 +1460,7 @@ Each comma-separated entry in `ARUNA_GATEWAY_UPSTREAMS` accepts either a bare no
 `http://aruna:3000` (which appends `/api/v1` automatically) or an explicit path used as written;
 entries containing queries or fragments fail startup.
 
-Terminate TLS for `*.<APPLETS_DOMAIN>` at your reverse proxy and forward requests to `aruna-gateway`
+Terminate TLS for `*.<APPLETS_DOMAIN>` at your reverse proxy and forward requests to the gateway
 with the original `Host` header. For Caddy `on_demand_tls` with custom domains, point the ask check
 at `http://<gateway>:8090/_edge/tls-check`. Block `/_edge/*` from external traffic on your public
 ingress so `/_edge/health` and `/_edge/tls-check` stay internal. When `APPLETS_DOMAIN` is set, the
@@ -1469,13 +1472,14 @@ in builder previews.
 ### Realm registry
 
 Public realms register themselves in `https://registry.aruna-engine.org` every 6 hours unless opted
-out. The signed payload carries only public realm metadata (realm ID, name, description,
-`API_PUBLIC_URL`, `PORTAL_PUBLIC_URL`) and three counts (datasets, groups, configured nodes).
+out. The signed payloads carry only public facts of the realm: its ID, name and description,
+`API_PUBLIC_URL`, `PORTAL_PUBLIC_URL`, the contact address and the login providers if they are set,
+the numbers of datasets, groups and configured nodes, and the number and total size of all objects.
 
-When a management node boots with no federation settings yet and public HTTP/HTTPS URLs, registration
-enables automatically (loopback/private addresses and local `just` clusters are skipped). To keep a
-deployment private, set `FEDERATION_REGISTRY_URL=` (empty) before its very first boot, or provide
-your own registry URL. Later, realm admins can update or withdraw registration via
+When a management node boots with no federation settings yet and public HTTPS URLs, registration
+enables automatically (plain HTTP, loopback/private addresses and local `just` clusters are
+skipped). To keep a deployment private, set `FEDERATION_REGISTRY_URL=` (empty) before its very first
+boot, or provide your own registry URL. Later, realm admins can update or withdraw registration via
 `PUT /api/v1/system/realm/federation`: disabling registration sends up to three withdrawal notices,
 and clearing the registry URL lets the entry expire after 72 hours.
 
