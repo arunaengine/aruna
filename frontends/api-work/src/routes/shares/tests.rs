@@ -337,6 +337,32 @@ async fn visit_stays_scoped() {
     assert_eq!(code(error), "read_only");
 }
 
+// A link belongs to the bucket it was made for: once another one has its name, the link has ended
+// for new visits and for one that goes on, and nothing tells that the new bucket is there. The
+// date of the bucket does not count: a dataset or a sync gives it an older one.
+#[tokio::test]
+async fn later_bucket_ends() {
+    use aruna_core::keyspaces::BUCKET_CREATION_KEYSPACE;
+    let node = node_state().await;
+    put_text(&node, "a.txt", "alpha").await;
+    let request = bucket_request(ShareModeBody::ReadUpload);
+    let link = create(&node, &node.owner, request).await.unwrap();
+    let visit = open(&node, &link.token, None).await.unwrap();
+    assert_eq!(list(&node, &visit, "").await.unwrap(), ["a.txt"]);
+
+    let creation = Ulid::from_parts(Ulid::generate().timestamp_ms() + 5_000, 1);
+    let (key, row) = (BUCKET.as_bytes().to_vec(), creation.to_bytes().to_vec());
+    crate::tests::distributed::write(&node.state, BUCKET_CREATION_KEYSPACE, key, row).await;
+    for refused in [
+        open(&node, &link.token, None).await.map(drop),
+        list(&node, &visit, "").await.map(drop),
+        download(&node, &visit, "a.txt").await.map(drop),
+        upload(&node, &visit, "b.txt", "x").await.map(drop),
+    ] {
+        assert_eq!(code(refused.unwrap_err()), "share_unavailable");
+    }
+}
+
 fn bucket_request(mode: ShareModeBody) -> CreateShareRequest {
     CreateShareRequest {
         target: ShareTargetBody::Bucket {

@@ -152,8 +152,8 @@ pub(super) async fn list(
     Path((prefix, namespace)): Path<(String, String)>,
     Query(query): Query<ListQuery>,
 ) -> Answer<Json<Value>> {
-    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     let namespace = namespace_name(std::slice::from_ref(&namespace))?;
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     warehouse.require_namespace(namespace).await?;
     let (names, token) = warehouse.children(Some(namespace), query).await?;
     let identifiers: Vec<_> = names
@@ -176,7 +176,6 @@ pub(super) async fn create(
     Path((prefix, namespace)): Path<(String, String)>,
     Json(request): Json<Value>,
 ) -> Answer<Json<Value>> {
-    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     let table = request["name"].as_str().unwrap_or_default().to_string();
     let (namespace, table) = names(&namespace, &table)?;
     if request["stage-create"].as_bool() == Some(true) {
@@ -187,6 +186,7 @@ pub(super) async fn create(
             "the catalog chooses every table location",
         ));
     }
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     warehouse
         .allow(&table_path(namespace, table), Permission::WRITE)
         .await?;
@@ -248,8 +248,8 @@ pub(super) async fn load(
     RealmAuth(auth): RealmAuth,
     Path((prefix, namespace, table)): TablePath,
 ) -> Answer<Json<Value>> {
-    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     let (namespace, table) = read_names(&namespace, &table)?;
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     warehouse
         .allow(&table_path(namespace, table), Permission::READ)
         .await?;
@@ -265,8 +265,8 @@ pub(super) async fn exists(
     RealmAuth(auth): RealmAuth,
     Path((prefix, namespace, table)): TablePath,
 ) -> Answer<StatusCode> {
-    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     let (namespace, table) = read_names(&namespace, &table)?;
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     warehouse
         .allow(&table_path(namespace, table), Permission::READ)
         .await?;
@@ -285,8 +285,8 @@ pub(super) async fn commit(
     Path((prefix, namespace, table)): TablePath,
     Json(request): Json<Value>,
 ) -> Answer<Json<Value>> {
-    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     let (namespace, table) = names(&namespace, &table)?;
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     warehouse
         .allow(&table_path(namespace, table), Permission::WRITE)
         .await?;
@@ -438,8 +438,8 @@ pub(super) async fn drop(
     Path((prefix, namespace, table)): TablePath,
     Query(params): Query<DropParams>,
 ) -> Answer<StatusCode> {
-    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     let (namespace, table) = names(&namespace, &table)?;
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     warehouse
         .allow(&table_path(namespace, table), Permission::WRITE)
         .await?;

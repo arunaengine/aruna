@@ -39,6 +39,35 @@ pub const HIDDEN_BLOB_PREFIX: &str = "_jobs";
 /// share a namespace with tenant-written keys.
 pub const MULTIPART_PART_PREFIX: &str = "_parts";
 pub const CONTENT_TYPE_KEY: &str = "aruna.internal.content-type";
+/// Headers of an upload that each read of the object answers with, beside its content type, and the
+/// metadata keys that hold them. Their prefix hides them on a node that does not know them.
+pub const KEPT_HEADERS: [(&str, &str); 5] = [
+    ("cache-control", "aruna-engine.org/cache-control"),
+    (
+        "content-disposition",
+        "aruna-engine.org/content-disposition",
+    ),
+    ("content-encoding", "aruna-engine.org/content-encoding"),
+    ("content-language", "aruna-engine.org/content-language"),
+    ("expires", "aruna-engine.org/expires"),
+];
+
+/// The metadata that keeps these headers of an upload; `header` looks one up by its name.
+pub fn kept_headers<'a>(header: impl Fn(&str) -> Option<&'a str>) -> Vec<(String, String)> {
+    let kept = |(name, key): &(&str, &str)| {
+        let value = header(name)?;
+        // `aws-chunked` only frames the body on its way here.
+        let value = match *name {
+            "content-encoding" => (value.split(',').map(str::trim))
+                .filter(|coding| !coding.eq_ignore_ascii_case("aws-chunked"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => value.trim().to_string(),
+        };
+        (!value.is_empty()).then(|| (key.to_string(), value))
+    };
+    KEPT_HEADERS.iter().filter_map(kept).collect()
+}
 
 /// MIME type implied by a key's extension, for writers that have no declared
 /// type. A captured `chart.png` must serve as an image rather than a download.

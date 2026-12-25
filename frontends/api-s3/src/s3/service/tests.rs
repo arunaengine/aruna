@@ -6,7 +6,7 @@ use super::bucket::MAX_REPLICATION_TARGETS;
 use super::listing::next_marker_of;
 use super::listing::{marker_continuation_token, next_marker_for};
 use super::multipart::parse_upload_marker;
-use super::response::{attach_reference_refresh, object_metadata};
+use super::response::{ApplyKept, attach_reference_refresh, object_metadata};
 use super::*;
 use crate::s3::checksum::UploadChecksumRequest;
 use crate::s3::scope::resolve_scope;
@@ -114,6 +114,42 @@ fn parser_service(realm_id: RealmId, node_id: NodeId) -> (TempDir, ArunaS3Servic
     )
 }
 
+// The headers of an upload come back with each read, without the coding that only framed the sent
+// body, and show no trace among the metadata of the user.
+#[test]
+fn keeps_upload_headers() {
+    let realm_id = RealmId([1u8; 32]);
+    let node_id = iroh::SecretKey::from_bytes(&[2u8; 32]).public();
+    let (_dir, service) = parser_service(realm_id, node_id);
+    let read = |encoding: &str| {
+        let mut headers = http::HeaderMap::new();
+        for (name, value) in [
+            ("cache-control", "max-age=60"),
+            ("content-disposition", "attachment; filename=\"a.csv\""),
+            ("content-encoding", encoding),
+            ("content-language", "de"),
+            ("expires", "Fri, 25 Dec 2026 12:00:00 GMT"),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        let metadata = object_metadata(HashMap::new(), None, &headers);
+        let fields = service.build_response_fields(None, None, Some(&metadata), None, None, None);
+        assert_eq!(fields.metadata, None);
+        let mut output = s3s::dto::HeadObjectOutput::default();
+        output.apply_kept(fields.kept);
+        output
+    };
+    let output = read("aws-chunked, gzip");
+    assert_eq!(output.content_encoding.as_deref(), Some("gzip"));
+    assert_eq!(output.cache_control.as_deref(), Some("max-age=60"));
+    let disposition = Some("attachment; filename=\"a.csv\"");
+    assert_eq!(output.content_disposition.as_deref(), disposition);
+    assert_eq!(output.content_language.as_deref(), Some("de"));
+    let expires = Some("Fri, 25 Dec 2026 12:00:00 GMT");
+    assert_eq!(output.expires.as_deref(), expires);
+    assert_eq!(read("aws-chunked").content_encoding, None);
+}
+
 #[test]
 fn tracks_content_type() {
     let realm_id = RealmId([1u8; 32]);
@@ -122,6 +158,7 @@ fn tracks_content_type() {
     let metadata = object_metadata(
         HashMap::from([("user".to_string(), "value".to_string())]),
         Some("application/vnd.eln+zip"),
+        &http::HeaderMap::new(),
     );
 
     let fields = service.build_response_fields(None, None, Some(&metadata), None, None, None);

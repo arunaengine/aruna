@@ -15,7 +15,7 @@ use crate::s3::error::{IntoS3Error, gate_context_error, internal_error, routing_
 use crate::s3::server::body::DeleteObjectsBody;
 use crate::s3::util::{
     check_sse, convert_input, declared_trailer_algorithm, parse_copy_source, parse_version_id,
-    validate_object_key,
+    reject_lock, validate_object_key,
 };
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::query::QueryGrant;
@@ -68,6 +68,10 @@ pub(super) async fn put_object(
         error!(error = "Missing user context");
         s3_error!(UnexpectedContent, "Missing user context")
     })?;
+    reject_lock(
+        req.input.object_lock_mode.is_some() || req.input.object_lock_retain_until_date.is_some(),
+        req.input.object_lock_legal_hold_status.as_ref(),
+    )?;
     let encrypted = adapter.bucket_encrypted(&req.input.bucket).await?;
     check_sse(
         req.input.server_side_encryption.as_ref(),
@@ -169,6 +173,7 @@ pub(super) async fn put_object(
     let metadata = object_metadata(
         req.input.metadata.clone().unwrap_or_default(),
         req.input.content_type.as_deref(),
+        &req.headers,
     );
     // A forwarded copy keeps its source's placement refs and origin, as a local copy does.
     let copied = forward::copy_context(&req.extensions, &req.headers)?;
@@ -307,6 +312,10 @@ pub(super) async fn copy_object(
         error!(error = "Missing user context");
         s3_error!(UnexpectedContent, "Missing user context")
     })?;
+    reject_lock(
+        req.input.object_lock_mode.is_some() || req.input.object_lock_retain_until_date.is_some(),
+        req.input.object_lock_legal_hold_status.as_ref(),
+    )?;
     let encrypted = adapter.bucket_encrypted(&req.input.bucket).await?;
     check_sse(
         req.input.server_side_encryption.as_ref(),
@@ -333,19 +342,32 @@ pub(super) async fn copy_object(
             .is_some_and(ETagCondition::is_any),
         if_match: req.input.if_match.as_ref().map(delete_if_match),
     };
+    let metadata_replace = req
+        .input
+        .metadata_directive
+        .as_ref()
+        .map(MetadataDirective::as_str)
+        == Some(MetadataDirective::REPLACE);
     // A link copy writes a link to the source's exact version instead of a copy.
     let mode = req
         .headers
         .get(aruna_core::structs::storage::link::COPY_MODE_HEADER);
     if mode.and_then(|value| value.to_str().ok()) == Some("link") {
         let source = (source_bucket.clone(), source_key.clone(), source_version_id);
+        let metadata = metadata_replace.then(|| {
+            object_metadata(
+                req.input.metadata.clone().unwrap_or_default(),
+                req.input.content_type.as_deref(),
+                &req.headers,
+            )
+        });
         let response = adapter
             .copy_link(
                 &req,
                 &user_access,
                 dest_bucket_info.as_ref(),
                 source,
-                condition,
+                (condition, metadata),
             )
             .await?;
         adapter
@@ -381,12 +403,6 @@ pub(super) async fn copy_object(
     let dest_bucket = req.input.bucket.clone();
     let dest_key = req.input.key.clone();
 
-    let metadata_replace = req
-        .input
-        .metadata_directive
-        .as_ref()
-        .map(MetadataDirective::as_str)
-        == Some(MetadataDirective::REPLACE);
     if source_bucket == dest_bucket
         && source_key == dest_key
         && source_version_id.is_none()
@@ -445,6 +461,7 @@ pub(super) async fn copy_object(
                     object_metadata(
                         req.input.metadata.clone().unwrap_or_default(),
                         req.input.content_type.as_deref(),
+                        &req.headers,
                     )
                 });
                 let target = (dest_bucket, dest_key);
@@ -471,6 +488,7 @@ pub(super) async fn copy_object(
                     object_metadata(
                         req.input.metadata.clone().unwrap_or_default(),
                         req.input.content_type.as_deref(),
+                        &req.headers,
                     )
                 });
                 let target = (dest_bucket, dest_key);
@@ -553,6 +571,7 @@ pub(super) async fn copy_object(
                     object_metadata(
                         req.input.metadata.clone().unwrap_or_default(),
                         req.input.content_type.as_deref(),
+                        &req.headers,
                     )
                 }),
                 source_auth_context,
