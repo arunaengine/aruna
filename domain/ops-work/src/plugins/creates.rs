@@ -32,7 +32,7 @@ use aruna_ops_data::metadata::forward::pinned::PinnedCreate;
 use aruna_ops_data::metadata::forward::routed::read::RoutedReadOperation;
 use aruna_ops_data::metadata::forward::write::MetadataWriteError;
 use aruna_ops_data::metadata::update_document::UpdateDocumentError;
-use aruna_ops_identity::auth::error::AuthorizeError;
+use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
 
 /// How the key row of a create was found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,7 +264,8 @@ fn create_outcome(error: CreateAuthorizedError) -> CallEnd {
         CreateAuthorizedError::EmptyPath => none(ErrorKind::Invalid, error.to_string()),
         CreateAuthorizedError::Forbidden
         | CreateAuthorizedError::Authorize(
-            AuthorizeError::PermissionDenied | AuthorizeError::Policy(_),
+            AuthorizeError::PermissionDenied
+            | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }),
         ) => none(ErrorKind::Denied, error.to_string()),
         CreateAuthorizedError::Authorize(_) | CreateAuthorizedError::Api(_) => {
             CallEnd::None(unavailable(error.to_string()))
