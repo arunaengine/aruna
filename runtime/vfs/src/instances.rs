@@ -70,6 +70,11 @@ pub(crate) struct Instance {
 
 impl Instance {
     pub(crate) fn new(id: u64, key: String, identity: HandleIdentity, group_id: GroupId) -> Self {
+        // A new file is saved also when nobody writes to it.
+        let dirty = matches!(
+            identity,
+            HandleIdentity::File(FileIdentity::Unpublished { .. })
+        );
         Self {
             id,
             key,
@@ -84,7 +89,7 @@ impl Instance {
             disposition_owner: None,
             detached: None,
             group_id,
-            dirty: false,
+            dirty,
             restored: false,
             change: 0,
             stage: Stage::default(),
