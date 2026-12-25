@@ -12,7 +12,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     DEVICE_FENCE_KEYSPACE, DEVICE_INTAKE_KEYSPACE, DEVICE_REPLICA_KEYSPACE,
 };
-use aruna_core::metadata::{AuthToken, MetadataActor, MetadataError};
+use aruna_core::metadata::{AuthToken, MetadataActor, MetadataError, ProfileValidationFinding};
 use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::{outside_answer, outside_call, read_row, values};
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
@@ -641,14 +641,16 @@ fn permanent(error: &MetadataWriteError) -> bool {
         | MetadataWriteError::Forbidden
         | MetadataWriteError::NotFound => true,
         MetadataWriteError::Create(CreateDocumentError::MetadataError(error))
-        | MetadataWriteError::Update(UpdateDocumentError::MetadataError(error)) => {
-            matches!(
-                error,
-                MetadataError::InvalidInput(_)
-                    | MetadataError::Validation(_)
-                    | MetadataError::ProfileValidation(_)
-            ) && !error.is_transient()
-        }
+        | MetadataWriteError::Update(UpdateDocumentError::MetadataError(error)) => match error {
+            MetadataError::InvalidInput(_) | MetadataError::Validation(_) => true,
+            // The record of a new Profile may still be on its way to the holder.
+            MetadataError::ProfileValidation(findings) => {
+                let waits =
+                    |finding: &ProfileValidationFinding| finding.code == "profile_not_registered";
+                !error.is_transient() && !findings.iter().any(waits)
+            }
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -1085,10 +1087,9 @@ mod tests {
 
     #[test]
     fn invalid_create_fails() {
-        // Structural and Profile rejections fail permanently; unavailable Profiles still retry.
+        // Structural and Profile rejections fail permanently; a Profile that may still arrive is waited for.
         use aruna_core::metadata::{
-            MetadataValidationViolation, ProfileValidationCompleteness, ProfileValidationFinding,
-            ProfileValidationSeverity,
+            MetadataValidationViolation, ProfileValidationCompleteness, ProfileValidationSeverity,
         };
         let violation = MetadataValidationViolation {
             code: "missing_root".to_string(),
@@ -1112,13 +1113,13 @@ mod tests {
             MetadataError::ProfileValidation(vec![finding("constraint_violation")]),
         )
         .into();
-        let transient: MetadataWriteError = CreateDocumentError::MetadataError(
-            MetadataError::ProfileValidation(vec![finding("profile_unavailable")]),
-        )
-        .into();
+        let waiting = ["profile_unavailable", "profile_not_registered"].map(|code| {
+            let findings = MetadataError::ProfileValidation(vec![finding(code)]);
+            MetadataWriteError::from(CreateDocumentError::MetadataError(findings))
+        });
         assert!(permanent(&validation));
         assert!(permanent(&profile));
-        assert!(!permanent(&transient));
+        assert!(!waiting.iter().any(permanent));
 
         let mut draft = entry();
         let document_id = Ulid::from_bytes([4; 16]);
