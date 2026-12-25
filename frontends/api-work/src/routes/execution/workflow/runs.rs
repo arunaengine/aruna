@@ -437,8 +437,8 @@ pub async fn get_run(
 **Authentication**: realm bearer token with WRITE on the group's workflows.
 
 **Behavior**
-- Only this node's rows are removed; replicated copies on other holders stay until their retention
-  ends.
+- Only this node's rows are removed, copies on other nodes stay. They go with the retention of the
+  run, except for a run whose end is `unknown`.
 - The files the run wrote stay in their buckets.
 
 **Errors**

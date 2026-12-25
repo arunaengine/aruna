@@ -87,7 +87,8 @@ belong to that group. Basic authentication takes the group from the credential a
   `aruna-engine.org/job-id`, `aruna-engine.org/logical-state`, `aruna-engine.org/executor-kind`,
   `aruna-engine.org/estimated-transfer-bytes`, `aruna-engine.org/node-id` and
   `aruna-engine.org/waiting-for`; naming one, or any tag starting with `aruna-engine.org/plugin-`
-  (set only on plugin tasks), is refused with error code `reserved_tag`.
+  (set only on plugin tasks) or `aruna-engine.org/workflow-` (set only on jobs the node starts), is
+  refused with error code `reserved_tag`.
 - Input urls must be `s3://bucket/key` or a versioned object ARN, output urls `s3://bucket/key`;
   container paths must be absolute, canonical and
   may not overlap between inputs and outputs; at most 1024 declared outputs.
