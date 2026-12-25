@@ -8,6 +8,7 @@ use crate::bundle::{check_target_path, node_id, open_node};
 use crate::error::CliError;
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use crate::storage::{STAGING_PREFIX, ensure_target_path};
+use aruna_storage::key_index::RANGE_INDEX_DIR;
 use aruna_storage::snapshot::BACKUP_SOCKET;
 use blake3::Hasher;
 use commonstorage::backup::BackupError;
@@ -19,8 +20,14 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-/// Entries of a node folder that a node creates again.
-const TEMPORARY_ENTRIES: [&str; 3] = ["spool", "query-spill", BACKUP_SOCKET];
+/// Entries of a node folder and of its metadata folder that a node creates again.
+const TEMPORARY_ENTRIES: [&str; 5] = [
+    "spool",
+    "query-spill",
+    BACKUP_SOCKET,
+    RANGE_INDEX_DIR,
+    "profile-validation",
+];
 /// The link to the node's program in each Git repository, the only link a copy accepts.
 #[cfg(unix)]
 const RECEIVE_HOOK: &str = "pre-receive";
@@ -47,7 +54,7 @@ pub struct CopyOutput {
     search: Option<FileCopy>,
     /// Why the full text index was left out, when it could not be copied.
     search_error: Option<String>,
-    /// Entries of the node folder that the operator has to look at.
+    /// Entries of the node folder and of its metadata folder that the operator has to look at.
     left_behind: Vec<String>,
     #[serde(skip)]
     next_steps: Vec<String>,
@@ -119,10 +126,16 @@ fn copy_node(request: &CopyRequest) -> Result<CopyOutput, BackupError> {
         name.ends_with(".lock")
     })?;
     let vfs_stage = copy_folder(&from.join("vfs-stage"), &copy.join("vfs-stage"), |_| false)?;
-    let (search, search_error) =
-        copy_search(&craqle_path.join("search"), &copy.join("craqle/search"))?;
-    let copied = [from.join("git"), from.join("vfs-stage"), craqle_path];
-    let left_behind = left_behind(from, source.kind(), &copied)?;
+    let index = craqle_path.join("search");
+    let (search, search_error) = copy_search(&index, &copy.join("craqle/search"))?;
+    let folders = [from.as_path(), &craqle_path];
+    let copied = [
+        &from.join("git"),
+        &from.join("vfs-stage"),
+        &craqle_path,
+        &index,
+    ];
+    let left_behind = left_behind(folders, source.kind(), &copied)?;
     staging.publish()?;
     let mut output = CopyOutput {
         from: from.display().to_string(),
@@ -161,6 +174,10 @@ fn next_steps(request: &CopyRequest, output: &CopyOutput) -> Vec<String> {
             path.display()
         ));
     }
+    steps.push(format!(
+        "Folders outside {from} that settings name, such as ARUNA_VFS_STAGE_DIR, were not copied. \
+         Keep them and the settings as they are."
+    ));
     steps.push(format!(
         "Set ARUNA_DATABASE={} and start the node.",
         output.database
@@ -281,6 +298,8 @@ fn copy_tree(
             return Err(unsupported_entry(&entry.path()));
         }
     }
+    // Last, since the folder of the source may take no new entries.
+    std::fs::set_permissions(target, std::fs::metadata(source)?.permissions())?;
     Ok(())
 }
 
@@ -289,9 +308,9 @@ fn copy_file(source: &Path, target: &Path) -> Result<u64, BackupError> {
     let mut reader = File::open(source)?;
     let mut file = File::create_new(target)?;
     let bytes = std::io::copy(&mut reader, &mut file)?;
-    file.sync_all()?;
-    // Git keeps its objects read-only, so the permissions come last.
+    // Git keeps its objects read-only, so the permissions come after the content.
     file.set_permissions(reader.metadata()?.permissions())?;
+    file.sync_all()?;
     drop(file);
     if file_hash(source)? != file_hash(target)? {
         let message = format!("the copy of {} differs from it", source.display());
@@ -314,22 +333,26 @@ fn unsupported_entry(path: &Path) -> BackupError {
     std::io::Error::new(ErrorKind::Unsupported, message).into()
 }
 
-/// Names the entries of the node folder `from` that are neither files of its database of `kind`
-/// nor `copied` nor temporary.
+/// Names the entries of the node folder and its metadata folder that are neither files of its
+/// database of `kind` nor `copied` nor temporary.
 fn left_behind(
-    from: &Path,
+    folders: [&Path; 2],
     kind: DatabaseKind,
-    copied: &[PathBuf],
+    copied: &[&PathBuf],
 ) -> std::io::Result<Vec<String>> {
     let copied: Vec<_> = (copied.iter().flat_map(std::fs::canonicalize)).collect();
     let mut left = Vec::new();
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let is_copied =
-            std::fs::canonicalize(entry.path()).is_ok_and(|path| copied.contains(&path));
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !kind.owns_file(&name) && !is_copied && !TEMPORARY_ENTRIES.contains(&name.as_str()) {
-            left.push(name);
+    // A node with its index in memory may have no metadata folder.
+    for folder in folders.into_iter().filter(|folder| folder.exists()) {
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let path = entry.path();
+            let is_copied = std::fs::canonicalize(&path).is_ok_and(|path| copied.contains(&path));
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !kind.owns_file(&name) && !is_copied && !TEMPORARY_ENTRIES.contains(&name.as_str()) {
+                let shown = path.strip_prefix(folders[0]).unwrap_or(&path);
+                left.push(shown.display().to_string());
+            }
         }
     }
     left.sort();

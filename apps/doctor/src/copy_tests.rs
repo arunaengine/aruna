@@ -10,6 +10,8 @@ use crate::tests::fixtures::{open_database, open_graphs, open_sync};
 use commonstorage::backup::BackupError;
 use commonstorage::{Database, DatabaseKind, ErrorKind, KeyspaceOptions};
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// Every row of a node, by keyspace and key.
@@ -115,7 +117,9 @@ fn copies_node_files() {
     let from = &sources.database_dir;
     std::fs::create_dir_all(from.join("vfs-stage")).unwrap();
     std::fs::write(from.join("vfs-stage/stage.lock"), "open write").unwrap();
-    for folder in ["spool", "query-spill", "config", "craqle/range-indexes"] {
+    let stages = Path::new("craqle").join("stages");
+    let made = ["spool", "query-spill", "config", "craqle/range-indexes"].map(Path::new);
+    for folder in made.into_iter().chain([stages.as_path()]) {
         std::fs::create_dir_all(from.join(folder)).unwrap();
     }
     let object = from.join("git/one.git/object");
@@ -123,6 +127,10 @@ fn copies_node_files() {
     let mut permissions = std::fs::metadata(&object).unwrap().permissions();
     permissions.set_readonly(true);
     std::fs::set_permissions(&object, permissions).unwrap();
+    #[cfg(unix)]
+    let private = PermissionsExt::from_mode(0o710);
+    #[cfg(unix)]
+    std::fs::set_permissions(from.join("git/one.git/refs"), private).unwrap();
 
     let to = dir.path().join("copy");
     let output = copy_node(&request(from, to.clone(), named_kind())).unwrap();
@@ -140,6 +148,10 @@ fn copies_node_files() {
     );
     let copied = std::fs::metadata(git.join("object")).unwrap();
     assert!(copied.permissions().readonly());
+    #[cfg(unix)]
+    let folder = std::fs::metadata(git.join("refs")).unwrap();
+    #[cfg(unix)]
+    assert_eq!(folder.permissions().mode() & 0o777, 0o710);
     assert!(!git.join("index.lock").exists(), "Git locks stay behind");
     assert_eq!(
         output.vfs_stage,
@@ -159,13 +171,15 @@ fn copies_node_files() {
         std::fs::read(to.join(index_id)).unwrap(),
         std::fs::read(from.join(index_id)).unwrap()
     );
-    assert_eq!(output.left_behind, ["blobstore", "config"]);
+    let stages = stages.display().to_string();
+    assert_eq!(output.left_behind, ["blobstore", "config", &stages]);
     for absent in ["blobstore", "spool", "query-spill", "craqle/range-indexes"] {
         assert!(!to.join(absent).exists(), "{absent}");
     }
     assert!(output.next_steps[1].contains("blobstore, config"));
+    assert!(output.next_steps[2].contains("ARUNA_VFS_STAGE_DIR"));
     let setting = format!("ARUNA_DATABASE={}", named_kind());
-    assert!(output.next_steps[2].contains(&setting));
+    assert!(output.next_steps[3].contains(&setting));
 }
 
 // The node's own hook link is kept as a link. Any other link stops the copy, but in the full
