@@ -7,6 +7,7 @@ use crate::auth::RealmAuth;
 use crate::routes::storage::overflow::tests::register_storage;
 use crate::tests::storage_routing::setup_state;
 use aruna_api::openapi::ApiDoc;
+use aruna_ops_identity::groups::storage_routing::PutGroupError;
 
 fn class_rule(class: &str) -> RoutingRuleRequest {
     RoutingRuleRequest {
@@ -139,6 +140,30 @@ async fn group_default_roundtrip() {
     .await
     .unwrap();
     assert_eq!(cleared.default_target, None);
+}
+
+// The right went away after the check of the route. The write asks again and stores nothing.
+#[tokio::test]
+async fn lost_right_refused() {
+    let test = setup_state().await;
+    let (state, group_id, now) = (&test.state, test.group_id, SystemTime::now());
+    let backend_id = register_storage(&test, &[("bucket", "data")]).await;
+    for (auth, is_stored) in [(&test.other_auth, false), (&test.auth, true)] {
+        let check = admin_check(state, auth, group_id);
+        let class = Some(RoutingTarget::Class("cold".to_string()));
+        let class = PutGroupOperation::new(group_id, class, auth.user_id, now);
+        let class = drive(class.with_check(check.clone()), &state.get_ctx()).await;
+        let storage = PutDefaultOperation::new(group_id, backend_id, None, auth.user_id, now);
+        let storage = drive(storage.with_check(check), &state.get_ctx()).await;
+        for answer in [class, storage] {
+            match is_stored {
+                true => assert!(answer.is_ok(), "{answer:?}"),
+                false => assert_eq!(answer, Err(PutGroupError::Unauthorized)),
+            }
+        }
+        let stored = drive(GroupRoutingOperation::new(group_id), &state.get_ctx()).await;
+        assert_eq!(stored.unwrap().is_some(), is_stored);
+    }
 }
 
 #[tokio::test]

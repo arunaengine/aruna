@@ -32,7 +32,7 @@ use aruna_workflow_contract::preflight::{
     ComposedLowering, RunLogEntry, RunLogPage, WorkflowLanguage, WorkflowSource,
 };
 use aruna_workflow_contract::settings::ArunaStepSettings;
-use aruna_workflow_contract::{ContractError, PreflightKind, PreflightResult};
+use aruna_workflow_contract::{ContractError, MAX_UPLOAD_BYTES, PreflightKind, PreflightResult};
 use jsonptr::PointerBuf;
 use serde_json::{Map, Value};
 use tracing::warn;
@@ -526,6 +526,7 @@ impl PrepareRunOperation {
             prior_log_pages: pages,
             step_settings: start.step_settings,
             output_prefix,
+            gathers_files: true,
         })
     }
 
@@ -1497,10 +1498,6 @@ impl Operation for SessionOperation {
         answer.map(Next::Done).map_err(CatalogError::Coordinator)
     }
 }
-
-/// The most bytes the host holds for one upload until its last chunk; larger files belong in a
-/// bucket the task reads directly.
-pub const MAX_UPLOAD_BYTES: usize = 256 << 20;
 
 /// The uploads of one session whose chunks are still arriving.
 #[derive(Debug, Default)]

@@ -35,7 +35,7 @@ pub struct RawEventPlan {
     pub revision: Option<MetadataRawRevision>,
     pub rebuild: bool,
     pub state_write: (&'static str, ByteView, ByteView),
-    state: RawRevisionState,
+    pub(super) state: RawRevisionState,
 }
 
 impl RawEventPlan {

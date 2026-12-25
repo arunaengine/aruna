@@ -3813,7 +3813,7 @@ checksum = "30b9f04a4970cc59c15c401fb35321a8d06f73fb0ff856dacdd515265dcda337"
 [[package]]
 name = "craqle"
 version = "0.3.2"
-source = "git+https://github.com/arunaengine/craqle?rev=9d6a79b1b37fc166d3cfd931fd5ebbae7ca7a303#9d6a79b1b37fc166d3cfd931fd5ebbae7ca7a303"
+source = "git+https://github.com/arunaengine/craqle?rev=b83a3c4d6f3009a5edf9f47a991e881017b59409#b83a3c4d6f3009a5edf9f47a991e881017b59409"
 dependencies = [
  "blake3",
  "chrono",
