@@ -4822,14 +4822,15 @@ async fn resets_steps_aside() {
     (req.state, req.child_job_id) = (RunState::Queued, None);
     let take = TakeSideOperation::new(run_id, "k1".into(), req);
     assert!(drive(take, context).await.unwrap().is_some());
+    // The second start is outdated, so its end changes nothing, not even as the last attempt.
+    let late = InterruptRunOperation::new(run_id, true, "late").since(Some(&second));
+    assert_eq!(drive(late, context).await.unwrap(), Interrupted::Retry);
+    let stored = stored_run(&runs, run_id).await;
+    assert_eq!((stored.state, stored.attempts), (third.state, 3));
     let new = RunChange::Task(Box::new(make(12, "k3", 3)));
     drive(ChangeRunOperation::new(run_id, vec![new]), context)
         .await
         .unwrap();
-    // The second start is outdated, so its end changes nothing, not even as the last attempt.
-    let late = InterruptRunOperation::new(run_id, true, "late").since(Some(&second));
-    assert_eq!(drive(late, context).await.unwrap(), Interrupted::Retry);
-    assert_eq!(stored_run(&runs, run_id).await.state, third.state);
     let interrupt = InterruptRunOperation::new(run_id, false, "lost").since(Some(&third));
     let verdict = drive(interrupt, context).await.unwrap();
     assert_eq!(verdict, Interrupted::Progressed);
@@ -4846,11 +4847,13 @@ async fn end_stops_jobs() {
     use aruna_core::structs::execution::job::input::JobPayload;
     use aruna_core::structs::execution::job::local::JobRecord;
 
-    for (stops, stopped) in [
+    let kinds = [
         (Stops::None, [false, false]),
         (Stops::Running, [true, false]),
         (Stops::All, [true, true]),
-    ] {
+    ];
+    // A first start has its tasks in the list, a further one has those of the first set aside.
+    for ((stops, stopped), attempts) in kinds.into_iter().flat_map(|kind| [(kind, 1), (kind, 2)]) {
         let runs = runs().await;
         let (context, node) = (&runs.fixture.context, runs.fixture.node);
         let run_id = runs.started().await.run_id;
@@ -4859,7 +4862,7 @@ async fn end_stops_jobs() {
             write(context, WORKFLOW_RUN_KEYSPACE, key, row).await;
         };
         let mut record = stored_run(&runs, run_id).await;
-        (record.local_only, record.attempts, record.state) = (true, 2, RunState::Running);
+        (record.local_only, record.attempts, record.state) = (true, attempts, RunState::Running);
         store(&record).await;
 
         let jobs = [12, 13].map(|seed| JobId::from_bytes([seed; 16]));
@@ -4885,8 +4888,11 @@ async fn end_stops_jobs() {
         drive(ChangeRunOperation::new(run_id, changes), context)
             .await
             .unwrap();
-        let aside = SetAsideOperation::new(run_id, 2);
-        let mut record = drive(aside, context).await.unwrap();
+        let mut record = stored_run(&runs, run_id).await;
+        if attempts > 1 {
+            let aside = SetAsideOperation::new(run_id, attempts);
+            record = drive(aside, context).await.unwrap();
+        }
         record.state = RunState::Failed;
         store(&record).await;
 
@@ -4895,11 +4901,12 @@ async fn end_stops_jobs() {
         for (job_id, stopped) in jobs.into_iter().zip(stopped) {
             let job = drive(read_job_record(job_id), context).await.unwrap();
             let ended = job.expect("the job").state == JobState::Cancelled;
-            assert_eq!(ended, stopped, "{stops:?} {job_id}");
+            assert_eq!(ended, stopped, "{stops:?} {attempts} {job_id}");
         }
         let tasks = drive(super::RunTasksOperation::new(run_id), context);
         let tasks = tasks.await.unwrap();
-        assert!(tasks.len() == 2 && tasks.iter().all(|task| task.state == RunState::Cancelled));
+        let ended = |task: &WorkflowTaskRecord| task.state == RunState::Cancelled;
+        assert!(tasks.len() == 2 && (attempts == 1 || tasks.iter().all(ended)));
     }
 }
 

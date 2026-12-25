@@ -18,7 +18,8 @@ use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::{JobError, JobResultPayload};
 use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, ToolRecord};
 use aruna_core::structs::execution::workflow_run::{
-    RunState, WorkflowRunRecord, WorkflowRunSpec, WorkflowTaskRecord, encode_owed, run_key,
+    RunState, StepRecord, WorkflowRunRecord, WorkflowRunSpec, WorkflowTaskRecord, encode_owed,
+    run_key,
 };
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::routing::NodeRouting;
@@ -1354,8 +1355,15 @@ impl Operation for FinalizeRunOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<()>, CatalogError> {
         match std::mem::replace(&mut self.step, FinalizeStep::Replicate) {
             FinalizeStep::Run => {
-                let Some(run) = super::run_answer(result)?.filter(|run| run.state.is_terminal())
-                else {
+                let left = |run: &WorkflowRunRecord| {
+                    let all = self.stops == Stops::All;
+                    // The counts tell it without a read of every task; side rows are not in them.
+                    let open = |step: &StepRecord| {
+                        step.queued + step.running > 0 || (all && step.cancelled > 0)
+                    };
+                    run.state.is_terminal() && (run.attempts > 1 || run.steps.iter().any(open))
+                };
+                let Some(run) = super::run_answer(result)?.filter(left) else {
                     return self.restore();
                 };
                 self.step = FinalizeStep::Stop;
