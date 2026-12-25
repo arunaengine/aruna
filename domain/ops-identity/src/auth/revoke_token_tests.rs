@@ -8,8 +8,13 @@ use super::{
     reducer_state_key,
 };
 use crate::document_repository::GetConfigOperation;
+use crate::realm::claim_admin::{ClaimInitialInput, ClaimInitialOperation};
 use crate::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
 use crate::sync::outbox::record::admin_outbox_prefix;
+use crate::users::account_status::{AccountStatusConfig, AccountStatusOperation};
+use aruna_core::admin_checks::{
+    AdminOperationFamily, validate_revocation_snapshot, validate_shape,
+};
 use aruna_core::admin_documents::AdminDocumentOperation;
 use aruna_core::auth::MAX_TOKEN_LIFETIME;
 use aruna_core::auth::bearer_token_hash;
@@ -20,8 +25,9 @@ use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{OUTBOX_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::storage_entries::reducer_state_entry;
-use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structured_id::clock_health::MAX_ID_SKEW;
 use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
@@ -754,4 +760,48 @@ async fn rejects_long_expiry() {
     )
     .await;
     assert!(matches!(result, Err(RevokeTokenError::InvalidTokenExpiry)));
+}
+
+// The end of all logins of a blocked account reaches as far ahead as a revocation may. A node whose
+// clock is behind takes it too, within the skew that the realm allows.
+#[tokio::test]
+async fn late_clock_accepts() {
+    let (_dir, context, actor) = setup_realm().await;
+    let claim = ClaimInitialInput {
+        actor: actor.clone(),
+    };
+    let claim = ClaimInitialOperation::new(claim);
+    drive(claim, &context).await.unwrap();
+    let (realm_id, now) = (actor.realm_id, 1_000_000);
+    let block = AccountStatusConfig {
+        actor: actor.clone(),
+        auth_context: AuthContext {
+            user_id: actor.user_id,
+            realm_id,
+            path_restrictions: None,
+            session: None,
+        },
+        target: UserId::local(Ulid::from_bytes([7u8; 16]), RealmId([32u8; 32])),
+        active: false,
+        now,
+    };
+    let block = AccountStatusOperation::new(block).cutoff_only();
+    drive(block, &context).await.unwrap();
+    let records = token_records(&context, &actor).await;
+    let [record] = &records[..] else {
+        panic!("one revocation is sent, got {records:?}");
+    };
+    let DocumentOutboxEvent::AdminOperation { event, .. } = &record.event else {
+        panic!("a revocation is an admin operation");
+    };
+    let config = drive(GetConfigOperation::new(realm_id), &context);
+    let config = config.await.unwrap();
+    let skew = MAX_ID_SKEW / 1_000;
+    for (behind, taken) in [(0, true), (5, true), (skew, true), (skew + 1, false)] {
+        let now = now - behind;
+        let shape = validate_shape(AdminOperationFamily::RealmConfig, event, now);
+        assert_eq!(shape.is_ok(), taken, "{behind} seconds behind: {shape:?}");
+        let stored = validate_revocation_snapshot(Some(&config), None, event, realm_id, now);
+        assert_eq!(stored.is_ok(), taken, "{behind} seconds behind: {stored:?}");
+    }
 }
