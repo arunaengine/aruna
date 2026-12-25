@@ -10,7 +10,7 @@ use crate::auth::ValidatedBearer;
 use crate::auth::{RealmAuth, UnrestrictedAuth};
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
-use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
+use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, SessionRef};
 use aruna_core::structs::identity::s3_session::{S3Session, SESSION_ACCESS_PREFIX};
 use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_ops_data::s3::session::create::{CreateS3Config, CreateS3Operation};
@@ -120,6 +120,7 @@ pub async fn create_s3_session(
                 expiry,
                 path_restrictions: restrictions,
                 issued_by: *state.get_node_id().as_bytes(),
+                session: auth.session.as_ref().map(SessionRef::id_and_kind),
             },
             state.credential_encryption_key().clone(),
         ),

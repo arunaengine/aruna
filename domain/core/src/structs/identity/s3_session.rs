@@ -7,7 +7,7 @@ use crate::credential_encryption::{
     CredentialEncryptionKey, EncryptedS3Secret, EncryptionError, credential_aad,
 };
 use crate::errors::ConversionError;
-use crate::structs::identity::auth::PathRestriction;
+use crate::structs::identity::auth::{PathRestriction, SessionRef};
 use crate::structs::storage::blob::UserAccess;
 use crate::types::GroupId;
 use crate::user::id::UserId;
@@ -32,6 +32,9 @@ pub struct S3Session {
     pub last_used_at: Option<SystemTime>,
     /// The pair a refresh replaced, kept until its own expiry for requests signed before.
     pub previous: Option<PreviousCredential>,
+    /// The login session that asked for this one, only its id and kind; kept behind the row.
+    #[serde(skip)]
+    pub session: Option<SessionRef>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -59,11 +62,12 @@ impl S3Session {
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
-        Ok(postcard::to_allocvec(self)?)
+        Ok(SessionRef::append_to(self.session.as_ref(), self)?)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
-        Ok(postcard::from_bytes(bytes)?)
+        let (row, session) = SessionRef::split_from::<Self>(bytes)?;
+        Ok(Self { session, ..row })
     }
 
     pub fn is_expired(&self, now: SystemTime) -> bool {
@@ -140,6 +144,7 @@ impl S3Session {
             path_restrictions: self.path_restrictions.clone(),
             issued_by: self.issued_by,
             revoked_at: None,
+            session: self.session.clone(),
         }
     }
 
@@ -168,6 +173,7 @@ mod tests {
             issued_by: [4u8; 32],
             last_used_at: None,
             previous: None,
+            session: None,
         }
     }
 
@@ -195,6 +201,31 @@ mod tests {
         let session = session(SystemTime::UNIX_EPOCH + Duration::from_secs(2_000));
         assert!(session.token_matches(&S3Session::hash_token("token"), now));
         assert!(!session.token_matches(&S3Session::hash_token("Token"), now));
+    }
+
+    // The login session is kept behind the row, reaches the credential and is optional.
+    #[test]
+    fn login_follows_row() {
+        use crate::structs::identity::auth::SessionKind;
+        let plain = session(SystemTime::UNIX_EPOCH);
+        let earlier = postcard::to_allocvec(&plain).unwrap();
+        assert_eq!(plain.to_bytes().unwrap(), earlier);
+        assert_eq!(S3Session::from_bytes(&earlier).unwrap(), plain);
+        let login = SessionRef {
+            sid: "assistant-session".to_string(),
+            kind: SessionKind::Assistant,
+            name: None,
+            via: None,
+        };
+        let kept = S3Session {
+            session: Some(login.clone()),
+            ..plain
+        };
+        let stored = kept.to_bytes().unwrap();
+        assert!(stored.starts_with(&earlier));
+        let read = S3Session::from_bytes(&stored).unwrap();
+        assert_eq!(read, kept);
+        assert_eq!(read.as_user_access().session, Some(login));
     }
 
     #[test]

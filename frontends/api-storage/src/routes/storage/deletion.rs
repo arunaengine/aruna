@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::job_service::submit_purge_job;
+use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{
@@ -1226,7 +1227,11 @@ async fn hidden_links(
         } = item
             && let Some(target) = LinkTarget::of(link, auth.realm_id)
         {
-            let check = AuthorizeTargetOperation::new(auth, &target, HEAD_OPERATION);
+            let check = AuthorizeTargetOperation::new(
+                auth,
+                &target,
+                PolicyRequestExtras::operation(HEAD_OPERATION),
+            );
             if let Err(error) = drive(check, &state.get_ctx()).await {
                 if error != LinkError::Denied {
                     return Err(ServerError::InternalError(error.into()));

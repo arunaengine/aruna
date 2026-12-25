@@ -455,6 +455,7 @@ pub async fn members(count: u8, boundaries: &[&str], replicas: usize) -> Members
         path_restrictions: None,
         issued_by: [0; 32],
         revoked_at: None,
+        session: None,
     };
     Members {
         realm_id,

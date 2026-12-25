@@ -13,6 +13,7 @@ use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::pkcs8::EncodePublicKey;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use ulid::Ulid;
@@ -145,6 +146,28 @@ impl SessionRef {
             name: None,
             via: None,
         }
+    }
+
+    /// The bytes of `row` and behind them the session it was made in, if one is known.
+    pub fn append_to<T: Serialize>(
+        session: Option<&Self>,
+        row: &T,
+    ) -> Result<Vec<u8>, postcard::Error> {
+        let mut bytes = postcard::to_allocvec(row)?;
+        if let Some(session) = session {
+            bytes.extend(postcard::to_allocvec(session)?);
+        }
+        Ok(bytes)
+    }
+
+    /// Splits what [`Self::append_to`] wrote. A row from before sessions were kept ends without
+    /// one, so its session is unknown.
+    pub fn split_from<T: DeserializeOwned>(
+        bytes: &[u8],
+    ) -> Result<(T, Option<Self>), postcard::Error> {
+        let (row, rest) = postcard::take_from_bytes(bytes)?;
+        let session = (!rest.is_empty()).then(|| postcard::from_bytes(rest));
+        Ok((row, session.transpose()?))
     }
 }
 

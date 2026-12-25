@@ -18,7 +18,7 @@ use aruna_core::credential_encryption::{
 };
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::permission_path::{RestrictionLimitError, validate_restriction_limits};
-use aruna_core::structs::identity::auth::PathRestriction;
+use aruna_core::structs::identity::auth::{PathRestriction, SessionRef};
 use aruna_core::structs::identity::s3_session::{S3Session, SESSION_ACCESS_PREFIX};
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
@@ -202,6 +202,7 @@ struct NewSession {
     expiry: SystemTime,
     path_restrictions: Option<Vec<PathRestriction>>,
     issued_by: [u8; 32],
+    session: Option<SessionRef>,
 }
 
 fn build_session(
@@ -217,6 +218,7 @@ fn build_session(
         expiry,
         path_restrictions,
         issued_by,
+        session: login,
     } = session;
     if let Some(restrictions) = path_restrictions.as_deref() {
         validate_restriction_limits(restrictions)?;
@@ -238,6 +240,7 @@ fn build_session(
         issued_by,
         last_used_at: None,
         previous: None,
+        session: login,
     };
     session.encrypt_secret(encryption_key, secret_access_key.expose(), nonce)?;
     Ok(S3SessionCredentials {

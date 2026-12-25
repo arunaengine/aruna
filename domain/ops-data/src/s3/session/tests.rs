@@ -13,6 +13,7 @@ use crate::s3::access::list::{ListUserInput, ListUserOperation};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{SESSION_EXPIRY_KEYSPACE, SESSION_OWNER_KEYSPACE};
+use aruna_core::structs::identity::auth::SessionKind;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::identity::s3_session::SESSION_MAX_TTL;
 use aruna_runner::driver::{DriverContext, drive};
@@ -55,6 +56,7 @@ fn session_config(
         expiry,
         path_restrictions: None,
         issued_by,
+        session: None,
     }
 }
 
@@ -212,11 +214,16 @@ async fn refresh_keeps_previous() {
     let issuer = [4u8; 32];
     let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
     let expiry = start + SESSION_MAX_TTL;
+    let mut config = session_config(user, group, start, expiry, issuer);
+    config.session = Some(SessionRef {
+        sid: "assistant-session".to_string(),
+        kind: SessionKind::Assistant,
+        name: None,
+        via: None,
+    });
+    let login = config.session.clone();
     let issued = drive(
-        CreateS3Operation::new(
-            session_config(user, group, start, expiry, issuer),
-            encryption_key.clone(),
-        ),
+        CreateS3Operation::new(config, encryption_key.clone()),
         &context,
     )
     .await
@@ -259,6 +266,9 @@ async fn refresh_keeps_previous() {
     drive(touch(&refreshed.session_token, later), &context)
         .await
         .unwrap();
+    let stored = drive(GetS3Operation::new(issued.access_key_id.clone()), &context).await;
+    let stored = stored.unwrap().expect("the session is stored");
+    assert_eq!(stored.session, login, "a refresh keeps the first session");
     // A second rotation would evict the first pair before its expiry.
     let error = drive(refresh(later, expiry + Duration::from_secs(120)), &context)
         .await
@@ -346,6 +356,7 @@ async fn sessions_bypass_cap() {
                     expiry: far_future,
                     path_restrictions: None,
                     issued_by: [4u8; 32],
+                    session: None,
                 },
                 CredentialEncryptionKey::derive(&[7u8; 32]),
             ),

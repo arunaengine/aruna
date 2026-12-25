@@ -42,7 +42,7 @@ impl ArunaS3Service {
                 user_id: user_access.user_identity,
                 realm_id: self.realm_id,
                 path_restrictions: user_access.path_restrictions.clone(),
-                session: None,
+                session: user_access.session.clone(),
             }
         } else {
             AuthContext::anonymous(self.realm_id)

@@ -282,7 +282,7 @@ pub fn build_authorization_path(request: PathRequest<'_>) -> Result<Authorizatio
         user_id: access.user_identity,
         realm_id,
         path_restrictions: access.path_restrictions.clone(),
-        session: None,
+        session: access.session.clone(),
     };
     let Some(bucket) = bucket else {
         let path = group_permission_path(realm_id, access.group_id, node_id);
@@ -304,6 +304,7 @@ pub fn build_authorization_path(request: PathRequest<'_>) -> Result<Authorizatio
             access.user_identity = UserId::nil(realm_id);
             access.group_id = info.group_id;
             access.path_restrictions = None;
+            access.session = None;
             swapped = true;
             info.group_id
         }

@@ -166,6 +166,7 @@ fn issued_access(provider: &AuthProvider, issued_by: [u8; 32]) -> UserAccess {
         path_restrictions: None,
         issued_by,
         revoked_at: None,
+        session: None,
     };
     access
         .encrypt_secret(
@@ -190,6 +191,7 @@ fn issued_session(provider: &AuthProvider, issued_by: [u8; 32], expiry: SystemTi
         issued_by,
         last_used_at: None,
         previous: None,
+        session: None,
     };
     session
         .encrypt_secret(
@@ -321,6 +323,30 @@ async fn revoked_spends_nothing() {
     assert_eq!(error.code(), &s3s::S3ErrorCode::AccessDenied);
 
     assert!(provider.admit_credential(&live).is_ok());
+}
+
+// A key stored before keys named a session is its row alone: it admits its owner as before.
+#[tokio::test]
+async fn earlier_key_admits() {
+    use aruna_core::structs::identity::realm::RealmConfigDocument;
+    let provider = provider();
+    let node = *provider.node_id.as_bytes();
+    let config = RealmConfigDocument::new(provider.realm_id, Vec::new(), 3);
+    store_realm(&provider, config).await;
+    let access = issued_access(&provider, node);
+    assert_eq!(
+        access.to_bytes().unwrap(),
+        postcard::to_allocvec(&access).unwrap()
+    );
+    store_access(&provider, &access).await;
+    let key = &access.access_key;
+    let secret = provider.get_secret_key(key).await.unwrap();
+    assert_eq!(secret.expose(), "plaintext-secret");
+    let stored = provider.query_user_access(key).await.unwrap();
+    assert_eq!(stored, access);
+    provider.admit_credential(&stored).unwrap();
+    let owner = &stored.user_identity;
+    provider.admit_owner(key, owner, node, true).await.unwrap();
 }
 
 #[tokio::test]

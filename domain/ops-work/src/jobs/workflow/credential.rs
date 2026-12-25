@@ -393,6 +393,7 @@ impl MintCredentialOperation {
                 expiry: self.life.expiry(self.now, self.walltime),
                 path_restrictions: Some(std::mem::take(&mut self.restrictions)),
                 issued_by: *self.run.node_id.as_bytes(),
+                session: None,
             },
             key_id,
             encryption_key,

@@ -375,6 +375,42 @@ async fn put_if_absent() {
     put_new(&members, 0, "k/forwarded").await.unwrap();
 }
 
+// The session a key was made in goes with a forwarded write, so the coordinator's rules see it
+// there; a key without one, as every earlier key, is still served.
+#[tokio::test]
+async fn forwards_key_session() {
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+    let members = members(3, &["h", "p"], 0).await;
+    let rule = "permission == 'write' && request.session.kind == 'assistant'";
+    members.deny_on(1, rule).await;
+    let node = &members.nodes[0];
+    for (kind, refused) in [
+        (None, false),
+        (Some(SessionKind::Portal), false),
+        (Some(SessionKind::Assistant), true),
+    ] {
+        let mut user = members.user_on(0);
+        user.session = kind.map(|kind| SessionRef {
+            sid: "01J00000000000000000000000".to_string(),
+            kind,
+            name: None,
+            via: None,
+        });
+        let input = PutObjectInput {
+            bucket: BUCKET.to_string(),
+            key: "k/forwarded".to_string(),
+            content_length: Some(3),
+            body: Some(StreamingBlob::from(bytes::Bytes::from_static(b"new"))),
+            ..Default::default()
+        };
+        let put = request(input, Method::PUT, user, node.bucket().await);
+        let answer = node.service.put_object(put).await.map(drop);
+        let code = answer.err().map(|error| error.code().clone());
+        let expected = refused.then_some(s3s::S3ErrorCode::AccessDenied);
+        assert_eq!(code, expected, "a key made in {kind:?}");
+    }
+}
+
 // Every member checks the caller on its own node path: a grant for this node only is
 // refused by the coordinator, and the answer says that node globs fix it.
 #[tokio::test]

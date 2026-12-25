@@ -81,6 +81,7 @@ async fn shared_node_scenario() -> TestResult<()> {
         )
         .await?;
         run_step("tags_need_head", tags_need_head(&seed)).await?;
+        run_step("session_rule_refuses", session_rule_refuses(&seed)).await?;
         Ok(())
     }
     .await;
@@ -385,6 +386,67 @@ async fn tags_need_head(seed: &SeedNode) -> TestResult<()> {
             let code = service_error_code(&tags.send().await);
             assert_eq!(code.as_deref(), expected, "{denied} {key}");
         }
+    }
+    Ok(())
+}
+
+// A rule about sessions holds for the key a session made, in single and in bulk requests. The
+// same key without a session, as every key from before is stored, keeps its rights.
+async fn session_rule_refuses(seed: &SeedNode) -> TestResult<()> {
+    use aruna_core::effects::StorageEffect;
+    use aruna_core::keyspaces::USER_ACCESS_KEYSPACE;
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+    use aruna_ops_data::s3::access::get::GetAccessOperation;
+    use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+
+    let bucket = "s3-sec-session";
+    let (token, credentials) = security_setup(seed, bucket).await?;
+    let client = client(seed, &credentials)?;
+    client.create_bucket().bucket(bucket).send().await?;
+    let stored = GetAccessOperation::new(credentials.access_key_id.clone());
+    let mut access = aruna_runner::driver::drive(stored, seed.context.as_ref()).await?;
+    assert_eq!(access.session, None, "this token names no session");
+    let policies = format!(
+        "{}/api/v1/access/policies/group/{}",
+        seed.base_url, access.group_id
+    );
+    let policy = serde_json::json!({"policies": [{
+        "name": "assistant-reads", "kind": "deny", "enabled": true,
+        "expression": "permission == 'write' && request.session.kind == 'assistant'",
+    }]});
+    let set = reqwest::Client::new().put(&policies).bearer_auth(&token);
+    set.json(&policy).send().await?.error_for_status()?;
+
+    for refused in [false, true] {
+        if refused {
+            access.session = Some(SessionRef {
+                sid: ulid::Ulid::generate().to_string(),
+                kind: SessionKind::Assistant,
+                name: None,
+                via: None,
+            });
+            let write = StorageEffect::Write {
+                key_space: USER_ACCESS_KEYSPACE,
+                key: access.access_key.as_bytes().into(),
+                value: access.to_bytes()?.into(),
+                txn_id: None,
+            };
+            let storage = &seed.context.storage_handle;
+            storage.send_storage_effect(write).await;
+        }
+        let expected = refused.then_some("AccessDenied");
+        let body = ByteStream::from_static(b"kept");
+        let put = client.put_object().bucket(bucket).key("kept").body(body);
+        let code = service_error_code(&put.send().await);
+        assert_eq!(code.as_deref(), expected, "one write");
+        let get = client.get_object().bucket(bucket).key("kept").send().await;
+        assert!(get.is_ok(), "the rule is about writes only");
+        let object = ObjectIdentifier::builder().key("other").build()?;
+        let delete = Delete::builder().objects(object).build()?;
+        let bulk = client.delete_objects().bucket(bucket).delete(delete);
+        let output = bulk.send().await?;
+        let codes: Vec<_> = output.errors().iter().map(|error| error.code()).collect();
+        assert_eq!(codes, Vec::from_iter(expected.map(Some)), "a bulk delete");
     }
     Ok(())
 }

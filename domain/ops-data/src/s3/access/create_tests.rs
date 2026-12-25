@@ -44,6 +44,7 @@ fn make_config(user_identity: UserId, group_id: GroupId) -> CreateUserConfig {
         expiry: active_expiry(),
         path_restrictions: None,
         issued_by: test_issuer(),
+        session: None,
     }
 }
 
@@ -57,6 +58,7 @@ fn stored(access_key: &str, user_identity: UserId, expiry: SystemTime) -> Value 
         path_restrictions: None,
         issued_by: test_issuer(),
         revoked_at: None,
+        session: None,
     };
     access.to_bytes().unwrap().into()
 }

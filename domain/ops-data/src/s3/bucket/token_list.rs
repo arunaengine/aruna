@@ -208,6 +208,7 @@ mod tests {
             path_restrictions: None,
             issued_by: [0; 32],
             revoked_at,
+            session: None,
         };
         let credentials = [access("ACTIVE", None), access("REVOKED", Some(now))];
         for (key_space, key, value) in writes

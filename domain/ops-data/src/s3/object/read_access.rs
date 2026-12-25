@@ -69,6 +69,8 @@ pub struct SourceReadOperation {
     auth: AuthContext,
     object: SourceObject,
     group_id: Option<GroupId>,
+    /// See [`PolicyRequestExtras::session_narrows`].
+    session_narrows: bool,
     compiling: bool,
 }
 
@@ -96,8 +98,15 @@ impl SourceReadOperation {
             auth,
             object,
             group_id: None,
+            session_narrows: false,
             compiling: false,
         }
+    }
+
+    /// Marks the session of the caller as the one its S3 key was made in.
+    pub fn with_narrowing(mut self, session_narrows: bool) -> Self {
+        self.session_narrows = session_narrows;
+        self
     }
 
     /// The same check for an object whose bucket group is already known.
@@ -106,6 +115,7 @@ impl SourceReadOperation {
             auth,
             object,
             group_id: Some(group_id),
+            session_narrows: false,
             compiling: false,
         }
     }
@@ -153,7 +163,10 @@ impl SourceReadOperation {
             &check.path,
             &Permission::READ,
             Some(&self.auth),
-            PolicyRequestExtras::operation(&self.object.operation),
+            PolicyRequestExtras {
+                session_narrows: self.session_narrows,
+                ..PolicyRequestExtras::operation(&self.object.operation)
+            },
         );
         evaluator.evaluate(&request).map_err(policy_failure)?;
         Ok(Next::Done(group_id))
@@ -258,6 +271,7 @@ mod storage_tests {
 
     use super::*;
     use aruna_core::id::NodeId;
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::storage::read_grant::READ_OPERATION;
     use aruna_runner::driver::{DriverContext, drive};
@@ -323,13 +337,21 @@ mod storage_tests {
             expression: "path.endsWith('/blocked.txt')".to_string(),
             enabled: true,
         };
+        let portal = RequestPolicy {
+            policy_id: Ulid::from_parts(4, 4),
+            name: "portal-only".to_string(),
+            kind: PolicyKind::Require,
+            when: Some("path.contains('/portal/')".to_string()),
+            expression: "request.session.kind == 'portal'".to_string(),
+            enabled: true,
+        };
         let open = path("open/**");
         let owner = seed_open_access(
             &context,
             scope(),
             &path("secret/**"),
             public.then_some(open.as_str()),
-            vec![policy],
+            vec![policy, portal],
         )
         .await;
         let info = BucketInfo {
@@ -392,6 +414,24 @@ mod storage_tests {
             read(&context, &owner, "a/blocked.txt").await,
             Err(SourceReadError::Denied)
         );
+    }
+
+    // The session of an S3 key fulfils no rule that demands one, the login itself does.
+    #[tokio::test]
+    async fn key_session_narrows() {
+        let (_directory, context, mut owner) = setup(false).await;
+        owner.session = Some(SessionRef {
+            sid: "s1".to_string(),
+            kind: SessionKind::Portal,
+            name: None,
+            via: None,
+        });
+        for (narrows, expected) in [(false, Ok(scope().1)), (true, Err(SourceReadError::Denied))] {
+            let object = (BUCKET, "portal/a");
+            let check = SourceReadOperation::of_object(&owner, scope().2, object, READ_OPERATION);
+            let read = drive(check.with_narrowing(narrows), &context).await;
+            assert_eq!(read, expected, "{narrows}");
+        }
     }
 
     #[tokio::test]

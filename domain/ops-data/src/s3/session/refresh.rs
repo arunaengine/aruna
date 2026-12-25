@@ -174,6 +174,7 @@ impl RefreshS3Operation {
             expiry: self.config.expiry,
             path_restrictions: self.config.path_restrictions.clone(),
             issued_by: self.config.issued_by,
+            session: session.session.clone(),
         };
         let drawn = self.drawn.take().ok_or(S3SessionError::Failed)?;
         let nonce = aruna_core::id_mint::id_nonce(self.ids.mint(self.now_ms));

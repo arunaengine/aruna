@@ -301,6 +301,7 @@ async fn exact_key_spelling() {
         path_restrictions: None,
         issued_by: *node().as_bytes(),
         revoked_at: None,
+        session: None,
     };
     access
         .encrypt_secret(&server.credential_key, "secret", [3; 24])

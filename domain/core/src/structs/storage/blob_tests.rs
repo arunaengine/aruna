@@ -213,6 +213,7 @@ fn access_status_predicates() {
         path_restrictions: None,
         issued_by: [0u8; 32],
         revoked_at: None,
+        session: None,
     };
     assert!(!base.is_expired(now));
     assert!(!base.is_revoked());
@@ -244,6 +245,7 @@ fn secret_binds_record() {
         path_restrictions: None,
         issued_by: issuer,
         revoked_at: None,
+        session: None,
     };
     access.encrypt_secret(&key, "the-secret", [3; 24]).unwrap();
     assert_eq!(access.open_secret(&key).unwrap(), "the-secret");
@@ -254,6 +256,46 @@ fn secret_binds_record() {
     let mut moved = access.clone();
     moved.group_id = Ulid::generate();
     assert!(moved.open_secret(&key).is_err());
+}
+
+// A credential of the earlier form is its row alone. It keeps those bytes and names no session.
+#[test]
+fn session_follows_row() {
+    use super::UserAccess;
+    use crate::structs::identity::auth::{SessionKind, SessionRef};
+
+    let mut access = UserAccess {
+        access_key: "AKIA".into(),
+        user_identity: UserId::local(Ulid::from_bytes([2; 16]), RealmId::from_bytes([1; 32])),
+        group_id: Ulid::from_bytes([3; 16]),
+        secret: crate::credential_encryption::EncryptedS3Secret::empty(),
+        expiry: SystemTime::UNIX_EPOCH,
+        path_restrictions: None,
+        issued_by: [4; 32],
+        revoked_at: None,
+        session: None,
+    };
+    let earlier = postcard::to_allocvec(&(
+        (&access.access_key, access.user_identity, access.group_id),
+        (&access.secret, access.expiry, &access.path_restrictions),
+        (access.issued_by, access.revoked_at),
+    ))
+    .unwrap();
+    assert_eq!(access.to_bytes().unwrap(), earlier);
+    assert_eq!(UserAccess::from_bytes(&earlier).unwrap(), access);
+
+    access.session = Some(SessionRef {
+        sid: "assistant-session".to_string(),
+        kind: SessionKind::Assistant,
+        name: None,
+        via: None,
+    });
+    let stored = access.to_bytes().unwrap();
+    assert_eq!(UserAccess::from_bytes(&stored).unwrap(), access);
+    // An earlier version reads the row and ignores what follows it.
+    assert!(stored.starts_with(&earlier));
+    // A cut off session is an error, never a credential without one.
+    assert!(UserAccess::from_bytes(&stored[..stored.len() - 1]).is_err());
 }
 
 #[test]

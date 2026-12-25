@@ -56,7 +56,7 @@ impl ArunaS3Service {
             user_id: access.user_identity,
             realm_id: self.realm_id,
             path_restrictions: access.path_restrictions.clone(),
-            session: None,
+            session: access.session.clone(),
         });
         if let Some(job_id) = credential_job_id(&access.access_key)
             && let Ok(Some(record)) = crate::job_service::read_job_record(&self.state, job_id).await
@@ -121,8 +121,11 @@ impl ArunaS3Service {
             // range is weighed: here the local check decides; elsewhere the target opens a read.
             match target.arn.node_id == self.node_id {
                 true => {
-                    let check =
-                        AuthorizeTargetOperation::new(&caller.auth, &target, READ_OPERATION);
+                    let check = AuthorizeTargetOperation::new(
+                        &caller.auth,
+                        &target,
+                        caller.extras(READ_OPERATION),
+                    );
                     drive(check, &self.state).await
                 }
                 false => {
@@ -242,6 +245,7 @@ impl ArunaS3Service {
             None => LinkCaller {
                 auth: AuthContext::anonymous(self.realm_id),
                 credential: (String::new(), ulid::Ulid::nil(), u64::MAX),
+                session_narrows: false,
             },
         }
     }
