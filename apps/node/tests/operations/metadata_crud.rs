@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aruna::tasks::incoming::restore::start_task_queues;
+use aruna_clock::testing::poll_until;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
 use aruna_core::document_apply::PlacementOutcome;
@@ -44,15 +45,19 @@ use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNo
 use aruna_core::structs::placement::record::{NodePlacementEntry, PlacementRef};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::StructuredId;
+use aruna_ops_data::metadata::api::export_types::GetVisibleRequest;
 use aruna_ops_data::metadata::checkpoint_window::{CheckpointWindowOperation, due};
 use aruna_ops_data::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentError, CreateDocumentOperation, mint_local_document,
 };
 use aruna_ops_data::metadata::delete_document::DeleteDocumentOperation;
+use aruna_ops_data::metadata::forward::routed::status::LocalStatusOperation;
 use aruna_ops_data::metadata::get_document::{GetDocumentError, GetDocumentOperation};
+use aruna_ops_data::metadata::iri_index::ReferenceLookupOperation;
 use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
 use aruna_ops_data::metadata::local_query::LocalQueryOperation;
 use aruna_ops_data::metadata::materialization_queue::RequeueParkedOperation;
+use aruna_ops_data::metadata::profile::validation::ValidationStatusOperation;
 use aruna_ops_data::metadata::registry_cache::RegistryReadOperation;
 use aruna_ops_data::metadata::text_search::LocalSearchOperation;
 use aruna_ops_data::metadata::update_document::{
@@ -435,6 +440,169 @@ async fn replaced_words_go() -> Result<(), Box<dyn std::error::Error>> {
     let objects = snapshot.quads.iter().map(|quad| quad.object.0.as_str());
     let names: Vec<&str> = objects.filter(|name| name.contains("Crate ")).collect();
     assert_eq!(names, ["\"Crate 2\""]);
+    Ok(())
+}
+
+/// A file of a crate that names what it is based on.
+fn based_file(id: &str, source: &str) -> MetadataBatchSource {
+    let jsonld = format!(
+        r#"{{"@id": "{id}", "@type": "File", "name": "{id}", "isBasedOn": {{"@id": "{source}"}}}}"#
+    );
+    MetadataBatchSource::UpsertDataEntity { jsonld }
+}
+
+/// How many documents name `object` through this property of schema.org.
+async fn naming(
+    test: &TestContext,
+    property: &str,
+    object: &str,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let property = format!("http://schema.org/{property}");
+    let lookup = ReferenceLookupOperation::new((&property, object), (None, 10));
+    Ok(drive(lookup, test.context.as_ref()).await?.0.len())
+}
+
+// Another node changed a document before this node did, and its changes arrive afterwards. A search
+// by reference then finds what they named, not what one of them took back, and still all the rest.
+#[tokio::test]
+async fn late_references_found() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/late-references").await?;
+    let mut other = SecondNode::join(context, &record).await;
+    let (kept, gone) = ("https://example.org/kept", "https://example.org/gone");
+    let removal = MetadataBatchSource::RemoveDataEntity {
+        id: "gone.txt".to_string(),
+    };
+    let mut changes = Vec::new();
+    for source in [
+        based_file("kept.txt", kept),
+        based_file("gone.txt", gone),
+        removal,
+    ] {
+        changes.push(other.change(source).await);
+    }
+
+    replace_crate(&test, &record, (false, "Crate 1")).await?;
+    process_materialization_batch(context).await?;
+    let license = "https://creativecommons.org/licenses/by/4.0/";
+    assert_eq!(naming(&test, "license", license).await?, 1);
+    deliver_changes(context, changes).await;
+    assert_eq!(naming(&test, "license", license).await?, 1, "as before");
+    assert_eq!(naming(&test, "isBasedOn", kept).await?, 1, "merged late");
+    assert_eq!(naming(&test, "isBasedOn", gone).await?, 0, "taken back");
+    Ok(())
+}
+
+// More changes arrive late than one finish usually takes, and the last one takes back what the one
+// before it named. They still count together.
+#[tokio::test]
+async fn late_batch_whole() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/late-batch").await?;
+    let mut other = SecondNode::join(context, &record).await;
+    let mut changes = Vec::new();
+    for index in 0..255 {
+        let source = based_file("kept.txt", &format!("https://example.org/{index}"));
+        changes.push(other.change(source).await);
+    }
+    let gone = "https://example.org/gone";
+    changes.push(other.change(based_file("gone.txt", gone)).await);
+    let removal = MetadataBatchSource::RemoveDataEntity {
+        id: "gone.txt".to_string(),
+    };
+    changes.push(other.change(removal).await);
+
+    replace_crate(&test, &record, (false, "Crate 1")).await?;
+    process_materialization_batch(context).await?;
+    deliver_changes(context, changes).await;
+    let kept = "https://example.org/254";
+    assert_eq!(naming(&test, "isBasedOn", kept).await?, 1, "merged late");
+    assert_eq!(naming(&test, "isBasedOn", gone).await?, 0, "taken back");
+    Ok(())
+}
+
+// The verdict on a document counts for the crate with the change that was merged late. It covers a
+// later private change as well, so an entry from before that one does not show it.
+#[tokio::test]
+async fn late_verdict_counts() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/late-verdict").await?;
+    let mut other = SecondNode::join(context, &record).await;
+    let late = other.change(based_file("late.txt", "https://example.org/late"));
+    let late = late.await;
+
+    let open = replace_crate(&test, &record, (true, "Crate 1")).await?;
+    process_materialization_batch(context).await?;
+    let private = replace_crate(&test, &record, (false, "Crate 2")).await?;
+    process_materialization_batch(context).await?;
+    let stale = async |record: &MetadataRegistryRecord| {
+        let verdict = ValidationStatusOperation::new(record.clone());
+        drive(verdict, context)
+            .await
+            .map(|verdict| verdict.stale_reason)
+    };
+    assert_eq!(stale(&private).await?, None);
+
+    deliver_changes(context, vec![late]).await;
+    assert_eq!(
+        stale(&private).await?,
+        None,
+        "the verdict of the merged crate"
+    );
+    let changed = Some("dataset_revision_changed".to_string());
+    assert_eq!(stale(&open).await?, changed, "a verdict of a later change");
+    Ok(())
+}
+
+// A private change is built late, while the one that opens the document again waits for a change in
+// between. Everybody then keeps the verdict from before, until the opening is built as well.
+#[tokio::test]
+async fn pending_reopen_waits() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/pending-reopen").await?;
+    seed_group(&test, record.group_id).await?;
+    let open = replace_crate(&test, &record, (true, "Visible")).await?;
+    process_materialization_batch(context).await?;
+    let mut events = read_create_events(&test, open.document_id).await?;
+    let replacement = events.pop().ok_or("the replacement")?.payload;
+    let MetadataEventPayload::ApplyBatch { authored, .. } = replacement else {
+        return Err("a replacement is a batch".into());
+    };
+
+    let mut other = SecondNode::join(context, &open).await;
+    let private = authored.jsonld().replace("Visible", "Private");
+    let private = MetadataBatchSource::ReplaceRoCrate { jsonld: private };
+    let mut closed = other.change(private).await;
+    closed.record.public = false;
+    let between = based_file("between.txt", "https://example.org/between");
+    let between = other.change(between).await;
+    let reopened = other.change(authored).await;
+    let opening = reopened.event_id;
+
+    let shown = async || {
+        let request = GetVisibleRequest {
+            document_id: open.document_id,
+            auth: None,
+        };
+        let read = LocalStatusOperation::new((test.actor.realm_id, None), request, None, false);
+        let verdict = drive(read, context).await?;
+        Ok::<_, Box<dyn std::error::Error>>((verdict.dataset_revision, verdict.stale_reason))
+    };
+    deliver_changes(context, vec![reopened, closed]).await;
+    assert_eq!(shown().await?.0, open.last_event_id, "the one from before");
+
+    deliver_changes(context, vec![between]).await;
+    let built = poll_until(Duration::from_secs(30), async || {
+        process_materialization_batch(context).await.ok()?;
+        (shown().await.ok()? == (opening, None)).then_some(())
+    });
+    built.await.ok_or("the verdict of the opened document")?;
+    let license = "https://creativecommons.org/licenses/by/4.0/";
+    assert_eq!(naming(&test, "license", license).await?, 1);
     Ok(())
 }
 

@@ -124,8 +124,10 @@ impl Operation for InstallEntryOperation {
         if self.config.auth_context.realm_id != self.config.actor.realm_id || !self.matches() {
             return Err(RecordError::Mismatch);
         }
-        let reads = self.check().reads();
-        let reads = reads.map_err(|_| RecordError::Unauthorized)?;
+        let mut reads = Vec::new();
+        for check in self.checks() {
+            reads.extend(check.reads().map_err(|_| RecordError::Unauthorized)?);
+        }
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
@@ -195,24 +197,37 @@ impl InstallEntryOperation {
         })
     }
 
-    fn check(&self) -> CheckPermissionsConfig {
-        CheckPermissionsConfig {
+    /// The right for the group of the record and for each other group that it has to be proven for.
+    fn checks(&self) -> impl Iterator<Item = CheckPermissionsConfig> {
+        let own = self.config.group_id;
+        let others = self
+            .config
+            .proven
+            .iter()
+            .filter(move |group| **group != own);
+        let check = |group_id| CheckPermissionsConfig {
             auth_context: self.config.auth_context.clone(),
-            path: group_admin_path(self.config.actor.realm_id, self.config.group_id),
+            path: group_admin_path(self.config.actor.realm_id, group_id),
             required_permission: Permission::WRITE,
-        }
+        };
+        std::iter::once(own).chain(others.copied()).map(check)
     }
 
     /// Decides on rows of this transaction, so a right lost before the commit stops the write.
     fn authorized(&mut self, result: IoResult) -> Result<IoCall, RecordError> {
-        match self.check().allowed(result.values()?) {
-            Ok(true) => Ok(self.read()),
-            Ok(false) => Err(RecordError::Unauthorized),
-            Err(error) => {
-                warn!(%error, "Plugin install authorization check failed");
-                Err(RecordError::Unauthorized)
+        let mut values = result.values()?.into_iter();
+        for check in self.checks() {
+            let rows = check.reads().map_or(0, |reads| reads.len());
+            match check.allowed(values.by_ref().take(rows).collect()) {
+                Ok(true) => {}
+                Ok(false) => return Err(RecordError::Unauthorized),
+                Err(error) => {
+                    warn!(%error, "Plugin install authorization check failed");
+                    return Err(RecordError::Unauthorized);
+                }
             }
         }
+        Ok(self.read())
     }
 
     /// The record as written; the outbox drain wakes once the write committed.

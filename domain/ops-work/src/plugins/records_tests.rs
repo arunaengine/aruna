@@ -32,12 +32,16 @@ fn config(expected: Option<u64>) -> InstallEntryConfig {
 
 /// The rows of the check: the rights of the realm and those of the group, whose admin is `admin`.
 fn rights(admin: UserId) -> IoResult {
+    IoResult::Values(group_rights(config(None).group_id, admin))
+}
+
+fn group_rights(group_id: GroupId, admin: UserId) -> Vec<Option<Value>> {
     let config = config(None);
     let (actor, realm_id) = (&config.actor, config.actor.realm_id);
     let realm = RealmAuthorizationDocument::default_realm_doc(realm_id);
-    let group = GroupAuthorizationDocument::default_group_doc(admin, realm_id, config.group_id);
+    let group = GroupAuthorizationDocument::default_group_doc(admin, realm_id, group_id);
     let rows = [realm.to_bytes(actor), group.to_bytes(actor)];
-    IoResult::Values(rows.map(|row| Some(row.unwrap().into())).into())
+    rows.map(|row| Some(row.unwrap().into())).into()
 }
 
 #[test]
@@ -110,6 +114,36 @@ fn removed_path_refused() {
     );
     let live = InstallEntry::Settled(Some(Box::new(sample_install(Ulid::from_parts(1, 1)))));
     assert_eq!(entry_admits(&live, true, &none), Ok(()));
+}
+
+// A deletion that settles a conflict between groups needs the right for each of them, still in the
+// transaction that stores it.
+#[test]
+fn checks_every_group() {
+    let admin = config(None).actor.user_id;
+    let stranger = UserId::local(Ulid::from_parts(9, 9), config(None).actor.realm_id);
+    for (second, is_allowed) in [(admin, true), (stranger, false)] {
+        let mut config = config(None);
+        config.install = None;
+        let groups = [config.group_id, Ulid::from_bytes([8; 16])];
+        config.proven = groups.into();
+        let mut write = InstallEntryOperation::new(config);
+        let Ok(Next::Call(IoCall::Read(reads))) = write.first() else {
+            panic!("the check reads the rights");
+        };
+        assert_eq!(reads.len(), 4);
+        let rows = [
+            group_rights(groups[0], admin),
+            group_rights(groups[1], second),
+        ];
+        match write.next(IoResult::Values(rows.concat())) {
+            Ok(Next::Call(IoCall::Read(_))) => assert!(is_allowed),
+            answer => assert_eq!(
+                (answer, is_allowed),
+                (Err(RecordError::Unauthorized), false)
+            ),
+        }
+    }
 }
 
 #[test]

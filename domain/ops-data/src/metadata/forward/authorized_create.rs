@@ -239,8 +239,9 @@ impl AuthorizedCreateOperation {
             .config
             .clone()
             .ok_or(MetadataApiError::ServiceUnavailable)?;
-        let operation = CreateDocumentOperation::new_generated_id(config)
+        let mut operation = CreateDocumentOperation::new_generated_id(config)
             .with_message(self.create.commit_message.clone());
+        operation.refusable = true;
         let local_node = self.networked.then_some(self.local_node);
         self.stage = AuthorizedStage::Route;
         let route = RouteCreateOperation::new(operation, local_node, self.auth_token.clone());

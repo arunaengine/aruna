@@ -6,13 +6,14 @@ use crate::auth::RealmAuth;
 use crate::auth::parse_group_id;
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::inventory::InventoryQuery;
-use crate::routes::storage::routing::ensure_group_admin;
+use crate::routes::storage::routing::{admin_check, ensure_group_admin};
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::blob::BackendRef;
 use aruna_core::structs::storage::cleanup::CleanupStrategy;
 use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage, valid_bucket};
 use aruna_ops_data::blob::reclaim_sweep::BackendStatusOperation;
+use aruna_ops_identity::auth::checked_write::CheckedWrite;
 use aruna_ops_identity::groups::backends::create::{CreateBackendInput, CreateBackendOperation};
 use aruna_ops_identity::groups::backends::disable::{SetDisabledError, SetDisabledOperation};
 use aruna_ops_identity::groups::backends::query::{
@@ -324,6 +325,7 @@ pub async fn create_group_backend(
         CreateBackendOperation::new(CreateBackendInput {
             group_id,
             created_by: auth.user_id,
+            check: Some(admin_check(&state, &auth, group_id)),
             name: request.name,
             kind,
             public_config: request.public_config,
@@ -649,6 +651,7 @@ pub async fn replace_group_backend(
             CreateBackendInput {
                 group_id,
                 created_by: auth.user_id,
+                check: Some(admin_check(&state, &auth, group_id)),
                 name: request.name,
                 kind,
                 public_config: request.public_config,
@@ -960,18 +963,18 @@ async fn set_disabled(
     backend_id: &str,
     disabled: bool,
 ) -> ServerResult<GroupStorage> {
-    let (group_id, _) = admin_of_group(state, auth, group_id).await?;
+    let (group_id, auth) = admin_of_group(state, auth, group_id).await?;
     let backend_id = Ulid::from_str(backend_id).map_err(|_| ServerError::BadRequest)?;
 
-    drive(
-        SetDisabledOperation::new(group_id, backend_id, disabled),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|error| match error {
-        SetDisabledError::NotFound => ServerError::NotFound,
-        other => ServerError::InternalError(other.into()),
-    })
+    let write = SetDisabledOperation::new(group_id, backend_id, disabled);
+    let write = CheckedWrite::new(Some(admin_check(state, &auth, group_id)), write);
+    let stored = drive(write, &state.get_ctx())
+        .await
+        .map_err(|error| match error {
+            SetDisabledError::NotFound => ServerError::NotFound,
+            other => ServerError::InternalError(other.into()),
+        })?;
+    stored.ok_or(ServerError::Forbidden)
 }
 
 #[cfg(test)]
