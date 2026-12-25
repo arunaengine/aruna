@@ -11,8 +11,9 @@ use aruna_api::routes::storage::nfs::{MountView, StagePage};
 use aruna_nfs::types::share;
 use aruna_nfs::{ArunaNfsBackend, Caller, IoState, NfsBackend, NfsStat4, ObjectRef, OwnerKey};
 use aruna_nfs::{ShareRequest, StableHow};
+use aruna_ops_data::vfs::SweepVfsOperation;
 use aruna_ops_data::vfs::recovery::{ColdStart, ColdStartOperation};
-use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_smb::{ArunaSmbBackend, Disposition, ObjectKind, OpenRequest, Scope, SmbBackend};
 use aruna_smb::{WriteMode, WriteRequest, status};
 use aruna_vfs::{VfsConfig, VfsHandle};
@@ -467,6 +468,41 @@ async fn recovery_steps(mounts: &Mounts) -> TestResult<()> {
         report.corrupt.contains(&stage_id),
         "startup fails closed: {report:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn restored_file_published() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = restored_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// An NFS client writes a file for good and does not come back after a restart to close it. The
+/// sweep then publishes the file, so S3 has what the mounts show.
+async fn restored_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let mut client = nfs_client::plain(address).await?;
+    let root = client.export_root(&mount.mount_id).await?;
+    let (stateid, file) = client.open(&root, "draft.bin", CREATOR).await?;
+    client.write(&file, &stateid, b"written", FILE_SYNC).await?;
+    let (context, report) = cold_start(mounts, &stage_dir).await?;
+    assert_eq!(report.restored, 1, "{report:?}");
+    let serving = (mounts.seed.net.node_id(), mounts.seed.realm_id);
+    let sweep =
+        |now_ms| SweepVfsOperation::new(now_ms, None, Some(serving), node_routing(&context));
+    let now_ms = aruna_clock::unix_timestamp_millis();
+    drive(sweep(now_ms), &context).await?;
+    assert!(mounts.missing("draft.bin").await, "its client may return");
+    drive(sweep(now_ms + 60 * 60 * 1000), &context).await?;
+    assert!(
+        mounts.exists("draft.bin").await,
+        "nobody published the file"
+    );
+    assert_eq!(mounts.get("draft.bin").await?, b"written");
     Ok(())
 }
 
