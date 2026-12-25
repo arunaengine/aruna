@@ -544,6 +544,14 @@ async fn many_outputs_told() {
     expected.extend([18, 20, 22, 24, 26, 28, 30, 32, 36, 40]);
     assert_eq!(told().await, expected);
 
+    // An end that nobody knows closes the stream as well, and a run can go on from it.
+    for state in [RunState::Unknown, RunState::Running] {
+        let change = RunChange::State { state, error: None };
+        let change = ChangeRunOperation::new(run.run_id, vec![change]);
+        drive(change, context).await.unwrap();
+    }
+    expected.push(41);
+    assert_eq!(told().await, expected);
     let run = ended_run(&runs, run.clone(), false).await;
     expected.push(41);
     assert_eq!(told().await, expected);

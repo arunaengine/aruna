@@ -302,12 +302,13 @@ fn change_run(
                     let run = FinishedRun::from(&*record).to_bytes()?;
                     writes.push(finished_run_row(&event, run));
                 }
-                if record.outputs.len() > events::TOLD_OUTPUTS {
-                    let payload = events::outputs_json(record);
-                    events::push(record, "state", payload, writes)?;
-                }
             } else if state == RunState::Unknown {
                 record.error = error;
+            }
+            // The stream of a run that ends here, also as unknown, has all of its outputs.
+            if !state.is_active() && record.outputs.len() > events::TOLD_OUTPUTS {
+                let payload = events::outputs_json(record);
+                events::push(record, "state", payload, writes)?;
             }
             let payload = events::state_json(record);
             events::push(record, "state", payload, writes)
@@ -325,7 +326,7 @@ fn change_run(
             if record.origin.is_none() {
                 record.origin = origin;
             }
-            if !record.state.is_terminal() && !events::tells_outputs(record.outputs.len()) {
+            if record.state.is_active() && !events::tells_outputs(record.outputs.len()) {
                 return Ok(());
             }
             let payload = events::outputs_json(record);
