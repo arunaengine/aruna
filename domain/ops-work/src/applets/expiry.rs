@@ -338,3 +338,7 @@ fn handed_in(receipt: &SubmissionReceipt) -> impl Iterator<Item = MembershipQuer
         version_id,
     })
 }
+
+#[cfg(test)]
+#[path = "expiry_tests.rs"]
+mod tests;
