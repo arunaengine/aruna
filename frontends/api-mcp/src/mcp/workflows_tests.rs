@@ -87,3 +87,105 @@ async fn serves_lifecycle_tools() {
     let resumed = server.resume_workflow_run(owner(), Parameters(run()));
     assert_eq!(code(crate::mcp::refused(resumed.await)), "Not found");
 }
+
+#[tokio::test]
+async fn inspect_returns_form() {
+    use crate::tests::distributed::write;
+    use aruna_core::keyspaces::{
+        WORKFLOW_KEYSPACE, WORKFLOW_SOURCE_KEYSPACE, WORKFLOW_VERSION_KEYSPACE,
+    };
+    use aruna_core::structs::execution::workflow::{
+        StoredFile, StoredWorkflowLanguage, WorkflowFiles, WorkflowInspection, WorkflowRecord,
+        WorkflowVersionRecord, WorkflowVisibility, version_key, workflow_key,
+    };
+    use aruna_ops_work::workflows::{CheckReport, GraphView};
+    use std::collections::BTreeMap;
+
+    let node = node_state().await;
+    let server = McpServer::new(node.state.clone());
+    let workflow_id = ulid::Ulid::generate();
+    let source_text = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n";
+    let schema = json!({
+        "type": "object",
+        "required": ["message"],
+        "properties": {"message": {"type": "string"}}
+    });
+    let workflow = WorkflowRecord {
+        workflow_id,
+        group_id: node.group_id,
+        name: "hello".into(),
+        description: None,
+        language: StoredWorkflowLanguage::Cwl,
+        visibility: WorkflowVisibility::Group,
+        version_count: 1,
+        edam_formats: Vec::new(),
+        created_by: node.owner.user_id,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        automation_id: None,
+    };
+    let version = WorkflowVersionRecord {
+        workflow_id,
+        version: 1,
+        language: StoredWorkflowLanguage::Cwl,
+        entrypoint: "hello.cwl".into(),
+        files: vec!["hello.cwl".into()],
+        commit: None,
+        digest: "sha256:00".into(),
+        created_by: node.owner.user_id,
+        created_at_ms: 1,
+        message: None,
+        uwe_yaml: None,
+        images: BTreeMap::new(),
+        inspection: WorkflowInspection {
+            check: Some(serde_json::to_string(&CheckReport::default()).unwrap()),
+            schema: Some(schema.to_string()),
+            graph: Some(serde_json::to_string(&GraphView::default()).unwrap()),
+            tools: None,
+        },
+    };
+    let files = WorkflowFiles {
+        files: vec![StoredFile {
+            path: "hello.cwl".into(),
+            content: source_text.as_bytes().to_vec(),
+            executable: false,
+        }],
+    };
+    write(
+        &node.state,
+        WORKFLOW_KEYSPACE,
+        workflow_key(workflow_id).to_vec(),
+        workflow.to_bytes().unwrap(),
+    )
+    .await;
+    write(
+        &node.state,
+        WORKFLOW_VERSION_KEYSPACE,
+        version_key(workflow_id, 1).to_vec(),
+        version.to_bytes().unwrap(),
+    )
+    .await;
+    write(
+        &node.state,
+        WORKFLOW_SOURCE_KEYSPACE,
+        version_key(workflow_id, 1).to_vec(),
+        files.to_bytes().unwrap(),
+    )
+    .await;
+
+    let input = VersionInput {
+        workflow_id: workflow_id.to_string(),
+        version: "1".into(),
+    };
+    let inspected = server
+        .inspect_workflow(Extension(caller(&node.owner)), Parameters(input))
+        .await
+        .unwrap()
+        .0
+        .0;
+    assert_eq!(inspected["schema"], schema, "{inspected}");
+    assert_eq!(
+        inspected["files"]["files"][0]["content"], source_text,
+        "{inspected}"
+    );
+}
