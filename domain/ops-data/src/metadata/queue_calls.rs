@@ -1034,9 +1034,8 @@ fn requeue_drops_orphan() {
     assert_eq!(requeue.next(IoResult::Done), Ok(Next::Done(false)));
 }
 
-// A later change does not hold what an earlier merge adds. So the merge is tried on beside it. Only
-// the public save of a whole document, which may never be built, is given up after about a day. An
-// earlier create is dropped as before.
+// A later change does not hold what an earlier merge adds, so the merge is tried on beside it. Only
+// a public save of the whole document is given up, after about a day and once a later one is built.
 #[test]
 fn passed_merge_kept() {
     let batch = |authored: MetadataBatchSource| {
@@ -1055,24 +1054,31 @@ fn passed_merge_kept() {
     let jsonld = || "{}".to_string();
     let merge = batch(MetadataBatchSource::UpsertDataEntity { jsonld: jsonld() });
     let whole = batch(MetadataBatchSource::ReplaceRoCrate { jsonld: jsonld() });
-    let later = MaterializationStatusRecord {
-        event_id: Ulid::from_parts(32, 1),
-        state: MaterializationState::Materialized,
-        ..MaterializationStatusRecord::pending(&event(), 1)
+    let later = |state| {
+        let later = MaterializationStatusRecord {
+            event_id: Ulid::from_parts(32, 1),
+            state,
+            ..MaterializationStatusRecord::pending(&event(), 1)
+        };
+        Some(materialization_status_entry(&later).unwrap().2)
     };
-    let later = || Some(materialization_status_entry(&later).unwrap().2);
-    for (event, parks, kept) in [
-        (&merge, u32::MAX, true),
-        (&whole, PASSED_PARKS - 1, true),
-        (&whole, PASSED_PARKS, false),
-        (&event(), 1, false),
+    let (built, failed) = (
+        MaterializationState::Materialized,
+        MaterializationState::Failed,
+    );
+    for (event, parks, state, kept) in [
+        (&merge, u32::MAX, built, true),
+        (&whole, PASSED_PARKS - 1, built, true),
+        (&whole, PASSED_PARKS, built, false),
+        (&whole, PASSED_PARKS, failed, true),
+        (&event(), 1, built, false),
     ] {
         let mut letter = dead_letter(1);
         letter.parks = parks;
         let mut requeue = RequeueJobOperation::new(letter);
         requeue.first().unwrap();
         let row = create_event_entry(event).unwrap().2;
-        let spaces = match requeue.next(IoResult::Values(vec![Some(row), later()])) {
+        let spaces = match requeue.next(IoResult::Values(vec![Some(row), later(state)])) {
             Ok(Next::Call(IoCall::Write(rows))) => rows.iter().map(|(space, ..)| *space).collect(),
             Ok(Next::Call(IoCall::Delete(_))) => Vec::new(),
             other => panic!("expected a new try or a removal, got {other:?}"),
@@ -1090,7 +1096,7 @@ fn passed_merge_kept() {
             merge,
         }]);
         commit.first().unwrap();
-        let spaces: Vec<_> = match commit.next(IoResult::Values(vec![later(), None])) {
+        let spaces: Vec<_> = match commit.next(IoResult::Values(vec![later(built), None])) {
             Ok(Next::Call(IoCall::Write(rows))) => rows.iter().map(|(space, ..)| *space).collect(),
             Ok(Next::Call(IoCall::Delete(_))) => Vec::new(),
             other => panic!("expected the finish, got {other:?}"),

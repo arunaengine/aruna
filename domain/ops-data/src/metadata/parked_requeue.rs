@@ -231,7 +231,9 @@ impl RequeueJobOperation {
         // A later change does not hold what an earlier merge adds, so that merge is tried again.
         let passed = merges(&event)
             && (superseding.as_ref()).is_some_and(|current| current.event_id > job.event_id);
-        if passed && may_open(&event) && job.parks >= PASSED_PARKS {
+        let built = (superseding.as_ref())
+            .is_some_and(|current| current.state == MaterializationState::Materialized);
+        if passed && built && may_open(&event) && job.parks >= PASSED_PARKS {
             warn!(
                 event = "materialization.deadletter.given_up",
                 document_id = %job.document_id,
