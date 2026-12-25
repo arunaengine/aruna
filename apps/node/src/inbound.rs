@@ -407,7 +407,7 @@ impl DocumentReconcileCoalescer {
         let coalescer = self.clone();
         self.shutdown.spawn(async move {
             let mut failures = 0u32;
-            loop {
+            while !coalescer.shutdown.is_triggered() {
                 let batch: Vec<irokle::TopicId> = {
                     let mut state = coalescer
                         .state
