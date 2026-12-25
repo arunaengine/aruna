@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::ChildOutcome;
-use aruna_core::structs::execution::job::family::LAUNCH_WINDOW_MS;
+use aruna_core::structs::execution::job::family::{JobRecordBody, LAUNCH_WINDOW_MS};
 
 use super::*;
 use crate::tests::records::{Family, REALM, node};
@@ -673,12 +673,24 @@ fn fresh_family_scheduled() {
 fn failed_launch_declines() {
     let fixture = Family::new([35u8; 32]);
     let (mut operation, launch) = launched(&fixture, 1_000);
-    let receipt = JobFamilyRecord::Receipt(Box::new(fixture.receipt(&launch, 1)));
+    let receipt = fixture.receipt(&launch, 1);
+    let previous = receipt.digest().unwrap();
+    let error = fixture.update(&receipt, 0, previous, PhysicalExecutionState::Error, None);
+    let received = JobFamilyRecord::Receipt(Box::new(receipt));
+    let claim = JobFamilyRecord::Claim(fixture.claim(&fixture.spec()));
     let facts = operation.facts().unwrap();
-    facts.records.push(fixture.sign(&fixture.target, receipt));
+    facts.records.push(fixture.sign(&fixture.holder, claim));
+    facts.records.push(fixture.sign(&fixture.target, received));
     let base_ms = facts.base_ms;
     facts.window_ms = base_ms + 300_000;
     operation.now_ms = 1_000 + base_ms;
+    // A node that is only silent may still run it, so its launch is offered again.
+    operation.explained(None).expect("the round goes on");
+    assert_eq!(operation.step, RoundStep::Offered);
+
+    let facts = operation.facts().unwrap();
+    let error = JobFamilyRecord::Update(Box::new(error));
+    facts.records.push(fixture.sign(&fixture.target, error));
     assert!(is_child(&operation.explained(None)));
     assert_eq!(operation.step, RoundStep::AmendRead);
 }

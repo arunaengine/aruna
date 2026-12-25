@@ -470,7 +470,7 @@ impl WitnessRoundOperation {
     }
 
     fn explained(&mut self, stored: Option<WitnessExplain>) -> RoundNext {
-        let (local, now_ms) = (self.node()?.local, self.now_ms);
+        let (family, local, now_ms) = (self.family, self.node()?.local, self.now_ms);
         let facts = self.facts()?;
         let mine = own_launches(&facts.records, local);
         let explain = stored.unwrap_or(WitnessExplain {
@@ -496,13 +496,14 @@ impl WitnessRoundOperation {
             .cloned();
         let expired = lost_target_expired(launch.created_at_ms, now_ms, window_ms);
         let received = received(&facts.records, launch.launch_id);
+        let failed = failed(family, &facts.records, launch.launch_id);
         let left = facts.not_run.launches.contains(&launch.launch_id);
         let (frame, launch) = (JobRecordFrame::new((*envelope).clone()), launch.clone());
         let answer = explain.answer;
         facts.explain = Some(explain);
         match deferral {
             // An accepted launch is no temporary answer; its target stays declined.
-            _ if received => self.decline(target),
+            _ if failed || (expired && received) => self.decline(target),
             None if expired => {
                 let kind = answer.unwrap_or(DeferKind::Silent);
                 let entry = DeferredTarget {
@@ -1067,6 +1068,25 @@ pub(crate) fn suppressed(
     projection.executions.iter().any(|execution| {
         execution.state != PhysicalExecutionState::Error
             && (execution.state.is_terminal() || !silent.contains(&execution.executor_node_id))
+    })
+}
+
+/// Whether the execution of the launch recorded an error; a silent one may still run.
+fn failed(family: JobFamilyId, records: &[JobRecordEnvelope], launch_id: Ulid) -> bool {
+    let Ok(Some(projection)) = reduce_family(family, records) else {
+        return false;
+    };
+    let errored = |id| {
+        let mut executions = projection.executions.iter();
+        executions.any(|execution| {
+            execution.execution_id == id && execution.state == PhysicalExecutionState::Error
+        })
+    };
+    records.iter().any(|envelope| match &envelope.record {
+        JobFamilyRecord::Receipt(receipt) => {
+            receipt.launch_id == launch_id && errored(receipt.execution_id)
+        }
+        _ => false,
     })
 }
 
