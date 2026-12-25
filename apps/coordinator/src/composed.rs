@@ -267,8 +267,8 @@ fn stripped_errors(lowering: &ComposedLowering) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepMatch {
     pub step: String,
-    /// The step id, and for a composed step the id and title of its tool, as uwe names the
-    /// tasks of a tool after its process, rule or template.
+    /// The step id, and for a step that wraps a workflow the id and title of its tool, as uwe
+    /// names such tasks after their process, rule or template.
     pub names: Vec<String>,
     pub settings: ArunaStepSettings,
 }
@@ -276,10 +276,17 @@ pub struct StepMatch {
 fn step_names(workflow: &ComposedWorkflow, library: &ToolLibrary) -> BTreeMap<String, Vec<String>> {
     let named = workflow.graph.nodes.iter().map(|node| {
         let mut names = vec![node.id.clone()];
-        if let Some(found) = library.get(&node.tool, Some(&node.version)) {
-            let definition = &found.definition;
-            names.push(definition.id.clone());
-            names.push(definition.title.clone());
+        match library.get(&node.tool, Some(&node.version)) {
+            // A tool with a command of its own runs as a task that is named after its step.
+            Some(found) if found.definition.runs_command() => {
+                let own = sanitized_name(&node.id);
+                names.extend((own != node.id).then_some(own));
+            }
+            Some(found) => {
+                names.push(found.definition.id.clone());
+                names.push(found.definition.title.clone());
+            }
+            None => {}
         }
         (node.id.clone(), names)
     });

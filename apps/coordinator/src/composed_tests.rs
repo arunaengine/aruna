@@ -163,6 +163,8 @@ outputs:
         .filter(|item| item.severity == Severity::Error)
         .collect();
     assert!(errors.is_empty(), "{errors:?}");
+    // Two steps may use one such tool with other settings, so its own names do not count.
+    assert_eq!(lowered.step_names["run"], ["run"]);
     let wir = lowered.wir_json.expect("lowers container command tool");
     let task = &wir["graphs"][0]["ops"][0]["kind"]["task"];
     assert_eq!(task["replaces_entrypoint"], serde_json::json!(true));
