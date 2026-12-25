@@ -390,7 +390,12 @@ impl SubmitExternalOperation {
         if let SubmissionScope::Keyed(key) = &self.submission.scope
             && (self.local_family || restricted)
         {
-            let variants = key_variants(&config, self.submission.created_by, key);
+            let named = |n| match self.local_family {
+                true => format!("{key}/{n}"),
+                // A caller may name `key/1` itself, but nothing in the reserved namespace.
+                false => format!("{WORKFLOW_KEY_PREFIX}token/{n}/{key}"),
+            };
+            let variants = key_variants(&config, self.submission.created_by, key, named);
             return self.find_variant(config, variants, 0);
         }
         self.guard_writes(config)
@@ -569,12 +574,13 @@ pub(super) fn check_namespace(scope: &SubmissionScope) -> Result<(), SubmitJobEr
 const KEY_ROUNDS: u64 = 64;
 
 /// The variants of `key` a family choice can take, at most one per job family shard: `key`
-/// itself, then `key/1`, `key/2` and on, each where it falls into a shard no earlier one did.
+/// itself, then as `named` for 1, 2 and on, each where it falls into a shard no earlier one did.
 /// Empty while the family placement is undecided.
 fn key_variants(
     config: &RealmConfigDocument,
     created_by: UserId,
     key: &str,
+    named: impl Fn(u64) -> String,
 ) -> Vec<(String, SubmissionId)> {
     let Some(strategy) = config.strategy(&config.family_strategy_id) else {
         return Vec::new();
@@ -585,7 +591,7 @@ fn key_variants(
     for variant in 0..shards.saturating_mul(KEY_ROUNDS) {
         let candidate = match variant {
             0 => key.to_owned(),
-            n => format!("{key}/{n}"),
+            n => named(n),
         };
         let submission_id = submission_of(created_by, &SubmissionScope::Keyed(candidate.clone()));
         let Ok(placement) = config.family_placement(submission_id) else {
@@ -1414,6 +1420,9 @@ mod tests {
                 panic!("the submission is keyed");
             };
             assert!(holds(&config, local, key), "{key}");
+            // No key of a caller can name the same job.
+            let scope = SubmissionScope::Keyed(key.clone());
+            assert!(key.len() == 26 || check_namespace(&scope).is_err(), "{key}");
         }
     }
 
