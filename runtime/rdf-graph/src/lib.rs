@@ -562,7 +562,7 @@ mod tests {
         };
 
         let dir = tempfile::tempdir().expect("graph dir");
-        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
             .expect("graph opens");
         let graph_iri = "https://w3id.org/aruna/orphans".to_string();
         let root = format!("<{graph_iri}>");
