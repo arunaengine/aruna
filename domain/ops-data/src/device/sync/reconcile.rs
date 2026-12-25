@@ -234,6 +234,14 @@ impl ReconcileFolderOperation {
         })
     }
 
+    /// Whether a hidden change is not the one that this file was last decided for.
+    fn unseen_change(&self, index: usize) -> bool {
+        let base = self.bases.get(index).and_then(Option::as_ref);
+        let noted = base.and_then(|base| base.local.as_ref()?.blake3);
+        let local = self.input.local.get(&self.paths[index]);
+        self.hidden_change(index) && noted != local.and_then(|local| local.blake3)
+    }
+
     /// Whether the version of a file was published with other bytes than it has now: the realm
     /// would answer it with the receipt of those. A version that was made for these bytes stands in
     /// the waiting upload or in the base.
@@ -243,12 +251,18 @@ impl ReconcileFolderOperation {
         };
         let made = |blake3, version| blake3 == local.blake3 && version == local.version_id;
         let queued = self.queued.get(index).and_then(Option::as_ref);
+        // The realm may have taken an unanswered upload with the bytes that it was queued for.
+        let sent = queued.is_some_and(|queued| {
+            queued.local_version.is_some()
+                && queued.local_version == local.version_id
+                && (queued.blake3.zip(local.blake3)).is_some_and(|(sent, now)| sent != now)
+        });
         let base = self.bases.get(index).and_then(Option::as_ref);
         let noted = base.and_then(|base| base.local.as_ref());
+        let made = queued.is_some_and(|queued| made(queued.blake3, queued.local_version))
+            || noted.is_some_and(|noted| made(noted.blake3, noted.version_id));
         self.input.folder.mode != FolderMode::DownloadOnly
-            && self.hidden_change(index)
-            && !queued.is_some_and(|queued| made(queued.blake3, queued.local_version))
-            && !noted.is_some_and(|noted| made(noted.blake3, noted.version_id))
+            && (sent || self.hidden_change(index) && !made)
     }
 
     /// Gives the next file with a stale version a new one, then goes on to the decisions.
@@ -303,7 +317,7 @@ impl ReconcileFolderOperation {
                     .is_some_and(|base| base.entry == EntryState::LocalDeleted);
             // So is a file whose bytes changed behind the same size and times.
             if !reopened
-                && !self.hidden_change(index)
+                && !self.unseen_change(index)
                 && base
                     .as_ref()
                     .is_some_and(|base| base.holds_pending(local.as_ref(), remote.as_ref()))
@@ -1201,9 +1215,26 @@ pub(super) mod pure_tests {
             }),
             ..synced.clone()
         });
-        assert!(pass.hidden_change(0) && !pass.stale_version(0));
+        // An entry that was decided for these bytes waits on, or each pass adds one more copy.
+        assert!(pass.hidden_change(0) && !pass.stale_version(0) && !pass.unseen_change(0));
+        let earlier = pass.bases[0].as_mut().and_then(|base| base.local.as_mut());
+        earlier.unwrap().blake3 = Some([9u8; 32]);
+        assert!(pass.unseen_change(0));
         pass.settle().unwrap();
         assert_eq!(pass.plan.uploads, 1);
+
+        // Behind an upload whose answer is missing, the bytes changed once more: its version may
+        // stand for the first ones, whatever the base last confirmed.
+        let mut queued = failed_upload(&local, "", true);
+        queued.local_version = Some(version);
+        let mut pass = hashed(None);
+        pass.input.local.get_mut("paper.txt").unwrap().version_id = Some(version);
+        pass.bases[0] = Some(base("4-1-1-1", Some(Ulid::from_bytes([4u8; 16]))));
+        for (sent, stale) in [([9u8; 32], true), ([5u8; 32], false)] {
+            queued.blake3 = Some(sent);
+            pass.queued[0] = Some(queued.clone());
+            assert_eq!(pass.stale_version(0), stale);
+        }
     }
 
     #[test]
