@@ -397,3 +397,120 @@ async fn revoke_scoped_node() {
         .unwrap();
     assert!(listed.sessions.is_empty());
 }
+
+#[tokio::test]
+async fn session_rule_holds() {
+    use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+    use aruna_core::request_policy::{PolicyKind, PolicyRequestExtras, RequestPolicy};
+    use aruna_core::structs::identity::auth::{Permission, SessionKind, SessionRef};
+    use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmConfigDocument};
+    use aruna_core::structs::storage::blob::UserAccess;
+    use aruna_ops_data::s3::access::admit::{PathRequest, build_authorization_path};
+    use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
+    let (_directory, state, mut auth) = setup_node().await;
+    let realm_id = auth.realm_id;
+    let group_id = Ulid::from_bytes([3u8; 16]);
+    let actor = Actor {
+        node_id: state.get_node_id(),
+        user_id: auth.user_id,
+        realm_id,
+    };
+    let mut rules = GroupAuthorizationDocument::default_group_doc(auth.user_id, realm_id, group_id);
+    rules.policies = vec![RequestPolicy {
+        policy_id: Ulid::generate(),
+        name: "assistant-reads-only".to_string(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: "permission == 'write' && request.session.kind == 'assistant'".to_string(),
+        enabled: true,
+    }];
+    let group = Group {
+        display_name: "session-group".to_string(),
+        group_id,
+        realm_id,
+        roles: rules.roles.keys().copied().collect(),
+        owner: auth.user_id,
+    };
+    let realm_config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    let realm_rules = RealmAuthorizationDocument::default_realm_doc(realm_id);
+    let (realm_key, group_key) = (realm_id.as_bytes().to_vec(), group_id.to_bytes().to_vec());
+    for (key_space, key, value) in [
+        (
+            REALM_CONFIG_KEYSPACE,
+            realm_key.clone(),
+            realm_config.to_bytes(&actor),
+        ),
+        (AUTH_KEYSPACE, realm_key, realm_rules.to_bytes(&actor)),
+        (AUTH_KEYSPACE, group_key.clone(), rules.to_bytes(&actor)),
+        (GROUP_KEYSPACE, group_key, group.to_bytes(&actor)),
+    ] {
+        let value = value.unwrap();
+        let effect = StorageEffect::Write {
+            key_space,
+            key: key.into(),
+            value: value.into(),
+            txn_id: None,
+        };
+        state
+            .get_ctx()
+            .storage_handle
+            .send_storage_effect(effect)
+            .await;
+    }
+    auth.session = Some(SessionRef {
+        sid: "assistant-session".to_string(),
+        kind: SessionKind::Assistant,
+        name: None,
+        via: None,
+    });
+    let bucket = aruna_ops_identity::testing::group_bucket(group_id, auth.user_id);
+    let write = async |context: &AuthContext, path: &str| {
+        let extras = PolicyRequestExtras::default();
+        let check = AuthorizeOperation::new(realm_id, context, path, &Permission::WRITE, extras);
+        drive(check, &state.get_ctx()).await
+    };
+    let root = group_permission_path(realm_id, group_id, state.get_node_id());
+    let member = AuthContext::new(auth.user_id, realm_id);
+    let plain = write(&member, &format!("{root}/study/a.txt")).await;
+    assert_eq!(plain, Ok(()), "the member itself may write");
+    let direct = write(&auth, &format!("{root}/study/a.txt")).await;
+    assert!(direct.is_err(), "the rule refuses the assistant itself");
+
+    let bearer = ValidatedBearer::new_for_test("token");
+    let request = S3SessionRequest {
+        group_id: group_id.to_string(),
+    };
+    let exchanged = create_s3_session(
+        State(state.clone()),
+        RealmAuth(auth.clone()),
+        Extension(Some(bearer)),
+        JsonBody(request),
+    );
+    let (_, Json(issued)) = exchanged.await.expect("the exchange passes");
+    let session = stored_session(&state, &issued.access_key_id).await;
+    let access = session.unwrap().as_user_access();
+    let request = PathRequest {
+        realm_id,
+        node_id: state.get_node_id(),
+        access: &access,
+        bucket: Some("study"),
+        bucket_info: Some(&bucket),
+        key: Some("a.txt"),
+        operation: "PutObject",
+    };
+    let built = build_authorization_path(request).unwrap();
+    let signed = write(&built.context, &built.path).await;
+    assert!(signed.is_err(), "the rule refuses the assistant over S3");
+    // Access that names no session, as every stored one from before, keeps its rights.
+    let earlier = UserAccess {
+        session: None,
+        ..access.clone()
+    };
+    let request = PathRequest {
+        access: &earlier,
+        ..request
+    };
+    let built = build_authorization_path(request).unwrap();
+    let signed = write(&built.context, &built.path).await;
+    assert_eq!(signed, Ok(()), "the owner may write as before");
+}

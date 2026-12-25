@@ -69,6 +69,8 @@ pub struct LinkCaller {
     pub auth: AuthContext,
     /// The verified credential's id, group and expiry in Unix seconds, for delegations.
     pub credential: (String, GroupId, u64),
+    /// The session comes from the S3 key, so it only narrows what the rules allow.
+    pub session_narrows: bool,
 }
 
 impl LinkCaller {
@@ -81,6 +83,15 @@ impl LinkCaller {
         Self {
             auth,
             credential: (access.access_key.clone(), access.group_id, expiry),
+            session_narrows: access.session.is_some(),
+        }
+    }
+
+    /// The rule context of one read `operation` of this caller.
+    pub fn extras(&self, operation: &str) -> PolicyRequestExtras {
+        PolicyRequestExtras {
+            session_narrows: self.session_narrows,
+            ..PolicyRequestExtras::operation(operation)
         }
     }
 }
@@ -123,7 +134,7 @@ impl Operation for AuthorizeTargetOperation {
 }
 
 impl AuthorizeTargetOperation {
-    pub fn new(auth: &AuthContext, target: &LinkTarget, operation: &str) -> Self {
+    pub fn new(auth: &AuthContext, target: &LinkTarget, extras: PolicyRequestExtras) -> Self {
         let arn = &target.arn;
         let path = object_permission_path(
             auth.realm_id,
@@ -132,7 +143,6 @@ impl AuthorizeTargetOperation {
             &arn.bucket,
             &arn.key,
         );
-        let extras = PolicyRequestExtras::operation(operation);
         let check = AuthorizeOperation::new(auth.realm_id, auth, &path, &Permission::READ, extras);
         Self { check: Some(check) }
     }
@@ -158,7 +168,11 @@ impl Operation for HeadTargetOperation {
     }
 
     fn first(&mut self) -> LinkTurn<()> {
-        let check = AuthorizeTargetOperation::new(&self.caller.auth, &self.target, HEAD_OPERATION);
+        let check = AuthorizeTargetOperation::new(
+            &self.caller.auth,
+            &self.target,
+            self.caller.extras(HEAD_OPERATION),
+        );
         Ok(Next::Call(IoCall::child(check)))
     }
 
@@ -253,7 +267,11 @@ impl Operation for ReadTargetOperation {
     }
 
     fn first(&mut self) -> LinkTurn<ByteStream> {
-        let check = AuthorizeTargetOperation::new(&self.caller.auth, &self.target, READ_OPERATION);
+        let check = AuthorizeTargetOperation::new(
+            &self.caller.auth,
+            &self.target,
+            self.caller.extras(READ_OPERATION),
+        );
         Ok(Next::Call(IoCall::child(check)))
     }
 
@@ -714,6 +732,7 @@ mod tests {
         let caller = LinkCaller {
             auth,
             credential: ("key".to_string(), group_id, u64::MAX),
+            session_narrows: false,
         };
         let target = |node_id| LinkTarget {
             arn: VersionedObjectArn {
@@ -744,6 +763,7 @@ mod tests {
         let caller = |auth| LinkCaller {
             auth,
             credential: (String::new(), Ulid::from_parts(2, 2), 0),
+            session_narrows: false,
         };
         let now = 1_000;
         let visitor = delegation(&caller(AuthContext::anonymous(realm_id)), target, now);
@@ -770,6 +790,7 @@ mod tests {
         let caller = LinkCaller {
             auth,
             credential: ("key".to_string(), group_id, u64::MAX),
+            session_narrows: false,
         };
         let source = LinkSource {
             node_id: remote,
@@ -793,6 +814,7 @@ mod tests {
         let caller = LinkCaller {
             auth: AuthContext::anonymous(realm_id),
             credential: (String::new(), Ulid::from_parts(2, 2), 0),
+            session_narrows: false,
         };
         let target = LinkTarget {
             arn: VersionedObjectArn {

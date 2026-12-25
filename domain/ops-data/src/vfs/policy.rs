@@ -116,6 +116,7 @@ pub fn vfs_policy_extras(
         params,
         headers,
         body: None,
+        session_narrows: false,
     }
 }
 
@@ -292,7 +293,14 @@ impl AuthorizeVfsOperation {
         let request = &self.request;
         let prefix = request.prefix.as_deref();
         let (version_id, length) = (request.version_id, request.length);
-        vfs_policy_extras(request.access, prefix, version_id, length, request.range)
+        let extras = vfs_policy_extras(request.access, prefix, version_id, length, request.range);
+        PolicyRequestExtras {
+            session_narrows: self
+                .access
+                .as_ref()
+                .is_some_and(|key| key.session.is_some()),
+            ..extras
+        }
     }
 
     /// The export confines every key it serves by whole components.
@@ -461,7 +469,9 @@ impl AuthorizeVfsOperation {
     }
 
     fn granted(&mut self) -> AuthTurn {
-        let (path, context, access) = self.built.take().ok_or(VfsError::Denied)?;
+        let (path, mut context, access) = self.built.take().ok_or(VfsError::Denied)?;
+        // What a write queues for replication runs without the session, as for an S3 PUT.
+        context.session = None;
         let owner = self.access.as_ref().map(|access| access.user_identity);
         Ok(Next::Done(VfsGrant {
             access,
