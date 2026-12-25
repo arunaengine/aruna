@@ -193,7 +193,7 @@ impl Env {
 
     /// Makes `admins` the group's only administrators in place of `owner`; a role takes the
     /// admin path away from `denied`.
-    async fn replace_admins(&self, admins: &[UserId], denied: UserId) {
+    pub(super) async fn replace_admins(&self, admins: &[UserId], denied: UserId) {
         let mut auth = self.group_auth().await;
         for role in auth.roles.values_mut().filter(|role| role.name == "admin") {
             role.assigned_users = admins.iter().copied().collect();

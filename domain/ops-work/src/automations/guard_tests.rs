@@ -1465,6 +1465,35 @@ async fn change_ends_rights() {
 }
 
 #[tokio::test]
+async fn others_narrow_rights() {
+    // After the approver has left, another administrator can still take rights away from an
+    // active automation, and the account loses them at once.
+    let env = Env::new().await;
+    let path = |prefix| {
+        let path = object_permission_path(env.realm, env.group, env.node, "out", prefix);
+        format!("{path}/**")
+    };
+    let mut spec = run_spec(Ulid::from_bytes([63; 16]));
+    spec.scope.write = vec![path("runs"), path("more")];
+    let id = env.create_active(spec.clone()).await.automation_id;
+    let admins = [env.owner.user_id, env.stranger.user_id];
+    env.replace_admins(&admins, env.owner.user_id).await;
+    spec.scope.write.pop();
+    let update = AutomationChange::Update {
+        name: None,
+        description: None,
+        spec: Some(spec),
+        workflow_id: None,
+    };
+    let change = ChangeAutomationOperation::new(&env.stranger, (id, None), update, env.node);
+    let narrowed = drive(change, &env.ctx).await.unwrap();
+    assert!(!narrowed.needs_identity_sync());
+    let held = &env.group_auth().await.roles[&id].permissions;
+    let holds = |prefix| held.contains_key(&path(prefix));
+    assert_eq!((holds("runs"), holds("more")), (true, false));
+}
+
+#[tokio::test]
 async fn pause_restores_nothing() {
     // A role that an administrator took away comes back with a resume, not with a pause.
     let env = Env::new().await;

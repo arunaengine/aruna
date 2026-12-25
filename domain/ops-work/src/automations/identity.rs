@@ -171,6 +171,13 @@ impl SyncIdentityOperation {
         if self.trims && self.paths == stored {
             return Ok(Next::Done(self.auto.clone()));
         }
+        // A change that adds no right needs no approver either, so any administrator of the group
+        // may finish it after the approver has left.
+        let covered = |(path, wanted): (&String, &Permission)| {
+            (stored.get(path)).is_some_and(|held| held == wanted || *held == Permission::WRITE)
+        };
+        let known = self.auto.account.is_some() && self.auto.role_id.is_some();
+        self.trims |= self.auto.wants_account() && known && own.iter().all(covered);
         if !self.trims {
             widen(&mut self.paths, own);
         }
