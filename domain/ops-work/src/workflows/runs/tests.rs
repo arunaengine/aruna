@@ -1980,6 +1980,16 @@ async fn keeps_newest_attempt() {
         (changed.steps[0].succeeded, changed.steps[0].running),
         (1, 0)
     );
+    // The engine may spell the step in another way than the child job; the task counts once.
+    let mut respelled = changed_task(&record, RunState::Running);
+    respelled.state = RunState::Succeeded;
+    respelled.step = "echo:other".into();
+    let changes = vec![RunChange::Task(Box::new(respelled))];
+    let changed = drive(ChangeRunOperation::new(record.run_id, changes), context)
+        .await
+        .unwrap();
+    let counts: Vec<_> = changed.steps.iter().map(|step| step.succeeded).collect();
+    assert_eq!(counts, [1]);
     let read = super::reads::GetTaskOperation::new(&runs.fixture.alice, record.run_id, 7);
     let stored = drive(read, context).await.unwrap();
     assert_eq!(stored.state, RunState::Succeeded);

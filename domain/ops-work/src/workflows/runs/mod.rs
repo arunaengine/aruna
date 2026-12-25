@@ -401,6 +401,10 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
             new.clone_from(old);
         }
     };
+    // The engine and the child job may spell a step differently; the first name stays.
+    if !old.step.is_empty() {
+        task.step.clone_from(&old.step);
+    }
     take(&mut task.task_key, &old.task_key);
     take(&mut task.name, &old.name);
     task.node_id = task.node_id.or(old.node_id);
