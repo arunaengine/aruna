@@ -73,14 +73,18 @@ pub struct NotebooksOutput {
     /// there recently may be missing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_ranges: Vec<String>,
+    /// Realm nodes that did not name their buckets; notebooks on them are missing.
+    pub nodes_failed: usize,
 }
 
-/// Where a notebook search stopped: a page of buckets, a bucket in it and a key in that bucket.
+/// Where a notebook search stopped: a page of buckets, a bucket in it and a key in that bucket,
+/// with the most nodes that failed on one page so far.
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq)]
 struct ScanPosition {
     buckets: Option<String>,
     index: usize,
     objects: Option<String>,
+    nodes_failed: usize,
 }
 
 pub(crate) fn toolset() -> rmcp::handler::server::router::tool::ToolRouter<McpServer> {
@@ -142,7 +146,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Find Jupyter notebooks (keys ending in .ipynb) in one bucket, or in every bucket the caller may read, optionally under a key prefix. Each hit carries bucket, key, version_id, size, last_modified and node_id; read one with read_object, or open it in a session started with start_session. stale_ranges names key ranges a copy listed while their coordinator could not answer, so recent notebooks there may be missing. One call searches a bounded number of keys; pass the answer's next_cursor as cursor to search on until it is absent.",
+        description = "Find Jupyter notebooks (keys ending in .ipynb) in one bucket, or in every bucket the caller may read, optionally under a key prefix. Each hit carries bucket, key, version_id, size, last_modified and node_id; read one with read_object, or open it in a session started with start_session. stale_ranges names key ranges a copy listed while their coordinator could not answer, so recent notebooks there may be missing; nodes_failed above zero means notebooks of an unreachable node may be missing. One call searches a bounded number of keys; pass the answer's next_cursor as cursor to search on until it is absent.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -172,6 +176,7 @@ impl McpServer {
                     notebooks,
                     next_cursor: None,
                     stale_ranges,
+                    nodes_failed: position.nodes_failed,
                 }));
             };
             let listing = ListObjectsInput {
@@ -208,6 +213,7 @@ impl McpServer {
             notebooks,
             next_cursor: Some(next_cursor),
             stale_ranges,
+            nodes_failed: position.nodes_failed,
         }))
     }
 }
@@ -229,6 +235,7 @@ impl McpServer {
             };
             let page = self.list_buckets(Extension(parts.clone()), Parameters(listing));
             let page = page.await?.0;
+            position.nodes_failed = position.nodes_failed.max(page.nodes_failed);
             if let Some(bucket) = page.buckets.get(position.index) {
                 return Ok(Some((bucket.bucket.clone(), Some(bucket.node_id.clone()))));
             }
@@ -239,6 +246,7 @@ impl McpServer {
                 buckets: Some(next),
                 index: 0,
                 objects: None,
+                nodes_failed: position.nodes_failed,
             };
         }
     }

@@ -263,12 +263,23 @@ async fn redacts_internal_detail() {
 }
 
 #[test]
+fn logs_server_cause() {
+    let logs = aruna_test_harness::logs::logged(|| {
+        let error = ServerError::InternalError("hidden submit failure".into());
+        let response = TesError::from_server(error).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    });
+    assert!(logs.contains("hidden submit failure"), "{logs}");
+}
+
+#[test]
 fn maps_submit_errors() {
     // A TES client retries 500, so every non-retryable admission refusal
     // must keep the status the native submit surface answers with.
     use aruna_core::compute::quota::{QuotaDenied, QuotaDimension, QuotaScope};
     use aruna_core::job_request::SubmitJobError;
     use aruna_core::structs::execution::job::input::CompositionError;
+    use aruna_core::structs::identity::group_delete::GroupWriteError;
     use aruna_core::structured_id::clock_health::ClockHealthError;
 
     let cases = [
@@ -319,10 +330,26 @@ fn maps_submit_errors() {
             }),
             StatusCode::SERVICE_UNAVAILABLE,
         ),
+        (
+            SubmitJobError::TableBucket("lake".to_string()),
+            StatusCode::CONFLICT,
+        ),
+        (SubmitJobError::RunsOff, StatusCode::FORBIDDEN),
+        (
+            SubmitJobError::GroupWrite(GroupWriteError::Frozen),
+            StatusCode::CONFLICT,
+        ),
+        (
+            SubmitJobError::GroupWrite(GroupWriteError::Deleted),
+            StatusCode::CONFLICT,
+        ),
     ];
     for (error, expected) in cases {
         assert_eq!(TesError::from_submit(error).status, expected);
     }
+    let frozen = SubmitJobError::GroupWrite(GroupWriteError::Frozen);
+    let native = ServerError::from(crate::jobs::JobRequestError::from_submit(frozen));
+    assert_eq!(native.status_code(), StatusCode::CONFLICT);
 
     // An input refusal names the input and the reason, so the caller can fix it.
     let invalid = TesError::from_submit(SubmitJobError::InvalidWorkspace(
@@ -2017,6 +2044,25 @@ fn output_task(group: Ulid, url: &str) -> TesTask {
     task
 }
 
+/// Registers `bucket` as a table bucket on the node.
+async fn register_table(state: &ServerState, bucket: &str, created_by: UserId) {
+    use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
+    use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+    let row = TableBucket {
+        incarnation: 1,
+        created_at_ms: 1,
+        created_by,
+    };
+    let effect = StorageEffect::Write {
+        key_space: TABLE_BUCKET_KEYSPACE,
+        key: bucket_key(bucket).into(),
+        value: row.to_bytes().unwrap().into(),
+        txn_id: None,
+    };
+    let context = state.get_ctx();
+    let _ = context.storage_handle.send_storage_effect(effect).await;
+}
+
 /// `owner` narrowed to its group on the realm server and to the folder `out` of `dest`.
 fn folder_only(owner: &AuthContext, group: Ulid) -> AuthContext {
     use aruna_core::structs::identity::auth::{PathRestriction, Permission};
@@ -2040,7 +2086,7 @@ fn folder_only(owner: &AuthContext, group: Ulid) -> AuthContext {
 
 // A caller kept from writing into an output bucket, by a DENY grant or by a request policy, is
 // refused by the run's operation, also with a credential narrowed to a folder of the bucket, and
-// TES answers the 403 that REST and MCP give.
+// TES answers the 403 that REST and MCP give. The answer never tells that it is a table bucket.
 #[tokio::test]
 async fn refuses_unwritable_output() {
     use aruna_core::structs::storage::blob::bucket_permission_path;
@@ -2051,8 +2097,11 @@ async fn refuses_unwritable_output() {
         (denied.as_str(), Vec::new()),
         ("none/**", vec![dest_policy()]),
     ] {
-        for narrowed in [false, true] {
+        for (narrowed, table) in [(false, false), (true, false), (false, true), (true, true)] {
             let (_dir, state, owner) = realm_server(group, refusal.clone()).await;
+            if table {
+                register_table(&state, "dest", owner.user_id).await;
+            }
             let owner = match narrowed {
                 true => folder_only(&owner, group),
                 false => owner,
@@ -2098,8 +2147,6 @@ async fn refuses_unknown_bucket() {
 // record, so the caller learns neither that it exists nor what it is, also beside a missing bucket.
 #[tokio::test]
 async fn hides_foreign_buckets() {
-    use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
-    use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
     use aruna_runner::testing::seed_bucket;
 
     let (group, other) = (Ulid::from_bytes([5u8; 16]), Ulid::from_bytes([6u8; 16]));
@@ -2112,18 +2159,7 @@ async fn hides_foreign_buckets() {
                 seed_bucket(&context, "lake", other, owner.user_id, Vec::new()).await;
             }
             if table {
-                let row = TableBucket {
-                    incarnation: 1,
-                    created_at_ms: 1,
-                    created_by: owner.user_id,
-                };
-                let effect = StorageEffect::Write {
-                    key_space: TABLE_BUCKET_KEYSPACE,
-                    key: bucket_key("lake").into(),
-                    value: row.to_bytes().unwrap().into(),
-                    txn_id: None,
-                };
-                let _ = context.storage_handle.send_storage_effect(effect).await;
+                register_table(&state, "lake", owner.user_id).await;
             }
             let mut task = output_task(group, "s3://lake/out/report.txt");
             if beside {

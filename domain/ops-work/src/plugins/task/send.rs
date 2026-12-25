@@ -365,7 +365,8 @@ pub fn classify(answer: Result<AcceptedSubmission, SubmitJobError>, family: JobF
             error @ (SubmitJobError::InvalidWorkspace(_)
             | SubmitJobError::QuotaDenied(_)
             | SubmitJobError::AuthorityDenied
-            | SubmitJobError::InputDenied(_)),
+            | SubmitJobError::InputDenied(_)
+            | SubmitJobError::RunsOff),
         ) => Sent::Refused(error.to_string()),
         Err(error) => Sent::Uncertain(error.to_string()),
     }

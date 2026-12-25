@@ -381,3 +381,38 @@ async fn ingest_keeps_text() {
     let barcode = barcode.as_any().downcast_ref::<StringArray>().unwrap();
     assert_eq!(barcode.value(0), "00123");
 }
+
+#[tokio::test]
+async fn empty_sql_writes() {
+    // A query without a match leaves one readable file with its columns, never no file.
+    let inputs = Arc::new(InMemory::new());
+    inputs
+        .put(&Path::from("query/f0"), parquet(vec![1, 2]).into())
+        .await
+        .unwrap();
+    let spec = JobSpec {
+        protocol: JOB_PROTOCOL,
+        inputs: vec![input(0, 1, "v1")],
+        task: JobTask::Sql {
+            sql: "SELECT id FROM t WHERE false".to_string(),
+            tables: vec![JobTable {
+                alias: "t".to_string(),
+                source: files(vec![0]),
+            }],
+        },
+    };
+    let output = Arc::new(InMemory::new());
+    let written = run_job(&spec, inputs, output.clone()).await.unwrap();
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].records, 0);
+    let bytes = output
+        .get(&Path::from(written[0].path.as_str()))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+    assert_eq!(reader.schema().fields().len(), 1);
+    assert_eq!(reader.schema().field(0).name(), "id");
+}

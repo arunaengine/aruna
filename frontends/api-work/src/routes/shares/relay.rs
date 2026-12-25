@@ -15,7 +15,9 @@ use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use aruna_core::structs::storage::share::{SHARE_CREDENTIAL_PREFIX, ShareLink};
 use aruna_ops_data::s3::object::member::read::{MemberFailure, MemberRefusal};
+use aruna_ops_data::s3::object::put::PutObjectError;
 use aruna_ops_data::s3::object::range_list::MemberAccess;
+use aruna_ops_data::s3::purge_fence::PurgeFenceError;
 use axum::http::StatusCode;
 use bytes::Bytes;
 use s3s::dto::StreamingBlob;
@@ -24,6 +26,7 @@ use super::visit::{range_unavailable, unavailable};
 use crate::error::ServerError;
 use crate::s3::service::forward::reads::delegated_caller;
 use crate::server::state::ServerState;
+use crate::storage_errors::put_server_error;
 
 /// What a visit sends other members about `info`'s bucket: the creator narrowed as `auth` is,
 /// until `expiry` (Unix seconds). No stored credential and no secret; holders check it there.
@@ -107,6 +110,17 @@ pub(crate) fn counted_blob(stream: UploadStream, counted: Arc<AtomicU64>) -> Str
         }
         item
     }))
+}
+
+/// This node's refusal of a visitor's upload; like a coordinator's, it names no member.
+pub(crate) fn store_refusal(error: PutObjectError) -> ServerError {
+    match error {
+        PutObjectError::Distribution(_)
+        | PutObjectError::PurgeFence(PurgeFenceError::Distribution(_)) => {
+            range_unavailable("takes no uploads")
+        }
+        error => put_server_error(error),
+    }
 }
 
 /// A coordinator's refusal of a visitor's upload as the visitor's answer.

@@ -655,3 +655,32 @@ async fn metrics_absent_public() {
         );
     }
 }
+
+// A node that takes the connection and never answers counts as a failure: the next one is asked.
+#[tokio::test]
+async fn silent_node_skipped() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = silent.local_addr().expect("address");
+    let held = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            sockets.push(socket);
+        }
+    });
+    let hosting = Router::new()
+        .route("/edge/v1/hosts/{host}", get(host))
+        .route("/edge/v1/applets/{id}/versions/{version}/file", get(file));
+    let hosting = serve(Router::new().nest("/api/v1", hosting)).await;
+    let base = gateway(vec![
+        format!("http://{address}"),
+        format!("http://{hosting}"),
+    ])
+    .await;
+    let limit = std::time::Duration::from_secs(60);
+    let page = tokio::time::timeout(limit, visit(&base, "pub.apps.test", "/", &[])).await;
+    held.abort();
+    let page = page.expect("the silent node holds the visit");
+    assert_eq!(page.text().await.expect("body"), PAGE);
+}

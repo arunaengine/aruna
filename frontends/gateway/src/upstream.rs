@@ -112,7 +112,7 @@ impl Upstream {
         let mut failure = None;
         for node in 0..self.bases.len() {
             let sent = self.request(node, Method::GET, &format!("/edge/v1/hosts/{host}"));
-            let response = match sent.send().await {
+            let response = match sent.timeout(CONNECT_TIMEOUT).send().await {
                 Ok(response) => response,
                 Err(error) => {
                     failure = Some(error.to_string());

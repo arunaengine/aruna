@@ -5,10 +5,10 @@
 use super::holders::pin_holder;
 use super::resolve::resolve_object;
 use super::{
-    ACCESS_ID_HTTPS, BULK_PROBE_CONCURRENCY, DATA_PREFIX, DRS_ROUTED_TIMEOUT, DrsAccessMethod,
-    DrsAccessUrl, DrsBulk, DrsBulkBody, DrsBulkItem, DrsChecksum, DrsError, DrsErrorPayload,
-    DrsObjectResponse, DrsPartOf, MAX_OBJECT_IDS, ResolveOutcome, ResolvedObject, drs_auth,
-    drs_denied_error, drs_json_response, encode_component, routed_deadline,
+    BULK_PROBE_CONCURRENCY, DATA_PREFIX, DRS_ROUTED_TIMEOUT, DrsAccessMethod, DrsAccessUrl,
+    DrsBulk, DrsBulkBody, DrsBulkItem, DrsChecksum, DrsError, DrsErrorPayload, DrsObjectResponse,
+    DrsPartOf, MAX_OBJECT_IDS, ResolveOutcome, ResolvedObject, drs_auth, drs_denied_error,
+    drs_json_response, encode_component, routed_deadline,
 };
 use crate::forwarded::{DirectOrigin, external_base_url};
 use crate::server::state::ServerState;
@@ -81,7 +81,6 @@ anonymous caller resolves only publicly readable objects.
                         "aliases": [],
                         "access_methods": [
                             {
-                                "access_id": "https",
                                 "type": "https",
                                 "region": null,
                                 "access_url": {
@@ -242,7 +241,6 @@ objects.
             "aliases": [],
             "access_methods": [
                 {
-                    "access_id": "https",
                     "type": "https",
                     "region": null,
                     "access_url": {
@@ -334,11 +332,6 @@ pub(super) fn build_object_response(
         "{base_url}/api/v1/ga4gh/drs/v1/objects/{}",
         encode_component(&resolved.requested_id)
     );
-    let hash = resolved
-        .canonical_w3id
-        .strip_prefix(DATA_PREFIX)
-        .unwrap_or_default();
-    let name = format!("content-{}", &hash[..hash.len().min(12)]);
     let checksums = resolved
         .hashes
         .iter()
@@ -363,7 +356,6 @@ pub(super) fn build_object_response(
     let access_methods = origin
         .into_iter()
         .map(|(origin, pin)| DrsAccessMethod {
-            access_id: ACCESS_ID_HTTPS.to_string(),
             kind: "https".to_string(),
             region: None,
             access_url: Some(DrsAccessUrl {
@@ -379,17 +371,34 @@ pub(super) fn build_object_response(
     DrsObjectResponse {
         id: resolved.requested_id.clone(),
         self_uri,
-        name,
+        name: object_name(resolved),
         description: None,
         size: Some(resolved.size),
         checksums,
-        mime_type: resolved
-            .source_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.content_type.clone()),
+        mime_type: resolved.content_type.clone(),
         aliases,
         access_methods,
         contents: None,
         is_part_of: None,
+    }
+}
+
+/// A file name of the characters DRS allows: the start of a content hash, or the end of the key,
+/// because the ids of all versions of a realm start the same.
+fn object_name(resolved: &ResolvedObject) -> String {
+    // A hash found through a distributed bucket answers with the id of a version.
+    let ids = [&resolved.canonical_w3id, &resolved.requested_id];
+    let mut ids = ids
+        .into_iter()
+        .filter_map(|id| id.strip_prefix(DATA_PREFIX));
+    if let Some(hash) = ids.find(|id| !id.contains(['/', ':'])) {
+        return format!("content-{}", &hash[..hash.len().min(12)]);
+    }
+    match resolved.key.rsplit('/').next().unwrap_or_default() {
+        "" | "." | ".." => format!("content-{}", resolved.version_id),
+        file => file.replace(
+            |ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '_' | '-'),
+            "_",
+        ),
     }
 }

@@ -31,6 +31,7 @@ aruna-ops-work = { workspace = true }
 aruna-runner = { workspace = true }
 base64 = { workspace = true }
 hex = { workspace = true }
+percent-encoding = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ulid = { workspace = true }

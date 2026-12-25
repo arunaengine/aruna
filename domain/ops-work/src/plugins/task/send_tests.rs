@@ -68,6 +68,7 @@ fn classifies_answers() {
     ));
     let invalid = SubmitJobError::InvalidWorkspace("past its deadline".to_string());
     assert!(matches!(sorted(invalid), Sent::Refused(_)));
+    assert!(matches!(sorted(SubmitJobError::RunsOff), Sent::Refused(_)));
     let lost = SubmitJobError::PlacementUnavailable("no answer".to_string());
     assert!(matches!(sorted(lost), Sent::Uncertain(_)));
     // Another request already holds the key: something was admitted.

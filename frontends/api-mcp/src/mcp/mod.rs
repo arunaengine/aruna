@@ -194,6 +194,7 @@ pub(crate) fn tool_extras<T: serde::Serialize>(
 }
 
 pub(crate) fn server_error(error: crate::error::ServerError) -> CallToolResult {
+    error.log_internal();
     error_result(error.response_body())
 }
 
@@ -545,5 +546,14 @@ mod tests {
             );
             check_schema(&output, &format!("{name} outputSchema"));
         }
+    }
+
+    #[test]
+    fn logs_internal_cause() {
+        let logs = aruna_test_harness::logs::logged(|| {
+            let body = error_body(super::internal_error("unexpected session answer"));
+            assert_eq!(body["error"], "Internal server error");
+        });
+        assert!(logs.contains("unexpected session answer"), "{logs}");
     }
 }
