@@ -744,8 +744,8 @@ missing. Objects written after the database backup stay in S3 without a file ver
 
 The node keeps its state in `DATABASE_DIR`, by default in [Fjall](https://github.com/fjall-rs/fjall),
 an embedded key-value store, or in SQLite with `ARUNA_DATABASE=sqlite`. The values are binary records
-in both. `aruna-doctor` reads them, also with SQL. These commands open the
-database read-only, so stop the node first, or run them on a backup restored into a new folder:
+in both. `aruna-doctor` reads them, also with SQL. These commands change no row. Stop the node first,
+or run them on a backup restored into a new folder:
 
 ```bash
 cd /srv/aruna
@@ -1053,9 +1053,9 @@ configuration and before any background work starts. If the number is missing or
 release expects, the node does not start. It exits with code 81 and a message like this one:
 
 ```text
-The database at /data holds storage layout 2, and this release expects layout 3. This build has
-no upgrade path before the beta: start the release that wrote the data, or start a new node on an
-empty folder.
+The database at /data holds storage layout 2, and this release expects layout 3. Only data of
+release 3.0.0-alpha.159 can be brought here, with `aruna-doctor migrate`. For any other, start the
+release that wrote the data, or start a new node on an empty folder.
 ```
 
 For data of a release from before layout numbers the message says that the database has no

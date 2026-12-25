@@ -269,8 +269,8 @@ pub enum Commands {
         keyspaces: Vec<String>,
     },
     /// Print the node report, one section per subject; its first section counts job records.
-    /// Writes no records and creates no keyspace; it opens the database like `explore` and
-    /// `export`, so stop the node first.
+    /// Writes no records and creates no keyspace; it opens the database like `explore`, so stop
+    /// the node first.
     Report {
         #[arg(long)]
         database_path: String,
