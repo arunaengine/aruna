@@ -405,7 +405,8 @@ pub(super) fn reserved_version(
     control
         .output_commits
         .iter()
-        .find(|commit| commit.node_id == node_id && commit.bucket == bucket && commit.key == key)
+        // The key goes first: it differs between commits, and comparing a node id is slow.
+        .find(|commit| commit.key == key && commit.bucket == bucket && commit.node_id == node_id)
         .map(|commit| commit.version_id)
 }
 

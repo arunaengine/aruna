@@ -13,7 +13,7 @@ use aruna_core::compute::session::{SessionAnswer, SessionError, SessionRequest};
 use aruna_core::id::NodeId;
 use aruna_core::job_request::{SubmissionScope, SubmitJobError};
 use aruna_core::request_policy::PolicyRequestExtras;
-use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
+use aruna_core::structs::execution::job::family::MAX_DECLARED_OUTPUTS;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::{
     CollisionPolicy, CompositionError, ComputeResources, ExecutionSpec, InputMode, InputSelection,
@@ -268,7 +268,7 @@ pub async fn admit_execution(
         .await
         .map_err(JobRequestError::from_server)?;
 
-    if command.outputs.len() > MAX_EXECUTION_OUTPUTS {
+    if command.outputs.len() > MAX_DECLARED_OUTPUTS {
         return Err(JobRequestError::BadRequest);
     }
     // Destination-key overlaps are the composition's collision policy to resolve.

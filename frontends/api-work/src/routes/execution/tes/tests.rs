@@ -41,7 +41,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::request_policy::{PolicyKind, RequestPolicy};
 use aruna_core::structs::execution::job::family::{
-    JobFamilyId, MAX_EXECUTION_OUTPUTS, PhysicalExecutionResult, ResultMessage, SubmissionId,
+    JobFamilyId, MAX_DECLARED_OUTPUTS, PhysicalExecutionResult, ResultMessage, SubmissionId,
 };
 use aruna_core::structs::execution::job::local::{
     JobError, JobRecord, JobResultPayload, OutputObject, WorkspaceMode,
@@ -382,7 +382,7 @@ fn caps_task_io() {
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 
     let mut task = sample_task(group);
-    task.outputs = vec![task.outputs[0].clone(); MAX_EXECUTION_OUTPUTS + 1];
+    task.outputs = vec![task.outputs[0].clone(); MAX_DECLARED_OUTPUTS + 1];
     let error = map_execution_spec(&task, None, ExecutionTarget::Realm).unwrap_err();
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 }

@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::effect::{ComputeAnswer, ComputeRequest, OutputBody, OutputFailure};
 use aruna_core::compute::{FenceContext, has_wildcard, normalize_container_path};
-use aruna_core::effects::{BlobEffect, Effect};
+use aruna_core::effects::{BlobEffect, Effect, OUTPUT_RECORD_BYTES};
 use aruna_core::events::{BlobEvent, Event};
 use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobEffect, JobEvent};
@@ -46,8 +46,8 @@ use super::credential::RunIdentity;
 use super::workspace::{
     bucket_lookup_error, capture_cancelled, destination_of, distinct_selections, expand_selection,
     gate_error, gate_stopped, output_metadata, output_object, output_read_error,
-    output_replication_error, output_stage_bucket, put_object_error, routing_error,
-    write_check_error,
+    output_replication_error, output_stage_bucket, put_object_error, reserved_version,
+    routing_error, write_check_error,
 };
 use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::store::job_calls::reserve_output_commits;
@@ -114,6 +114,9 @@ type CaptureNext = Result<Next<Captured>, JobError>;
 
 /// The largest list of results that is read of a step, by its capture and by its run.
 pub(crate) const CONTROL_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// Bytes kept free in an output record for everything beside its list: ids, digests, signature.
+const RECORD_HEAD_BYTES: usize = 1024;
 
 /// Exports every declared file output under one write-ahead commit reservation, so an
 /// interrupted capture replays into the same versions.
@@ -304,7 +307,7 @@ impl CaptureOutputsOperation {
     fn plan(&mut self) -> CaptureNext {
         let mut selections = distinct_selections(std::mem::take(&mut self.selections))?;
         let found = selections.len();
-        if found > MAX_EXECUTION_OUTPUTS {
+        if recorded_count(&selections)? < found {
             // The logs of a step lie right in its control folder and are kept before all else.
             let control = self.scope.spec.tags.get(WORKFLOW_CONTROL_TAG);
             let rank = |output: &OutputSelection| {
@@ -314,14 +317,22 @@ impl CaptureOutputsOperation {
                 (copied, output.container_path.clone())
             };
             selections.sort_by_cached_key(rank);
-            selections.truncate(MAX_EXECUTION_OUTPUTS);
+            let kept = recorded_count(&selections)?;
+            selections.truncate(kept);
             // The listed files exist, but a declared one may be missing, and then none is saved.
             let mut declared = self.scope.spec.file_outputs.clone();
             declared.retain(|output| !has_wildcard(&output.container_path));
             self.declared = declared.into();
+            let limit = match kept < MAX_EXECUTION_OUTPUTS {
+                true => format!(
+                    "the list of results holds at most {} MiB, so {kept} are kept",
+                    OUTPUT_RECORD_BYTES >> 20
+                ),
+                false => format!("at most {MAX_EXECUTION_OUTPUTS} are kept"),
+            };
             self.captured.excess = Some(JobError::permanent(format!(
-                "the job has {found} output files, but at most {MAX_EXECUTION_OUTPUTS} are kept: \
-                 only the first ones in sorted order were saved, the others are missing"
+                "the job has {found} output files, but {limit}: only the first ones in sorted \
+                 order were saved, the others are missing"
             )));
         }
         self.destinations = selections
@@ -419,9 +430,7 @@ impl CaptureOutputsOperation {
         let Some((output, (node, bucket, key))) = self.queue.pop_front() else {
             return Ok(Next::Done(std::mem::take(&mut self.captured)));
         };
-        let version_id = (control.output_commits.iter())
-            .find(|commit| commit.node_id == node && commit.bucket == bucket && commit.key == key)
-            .map(|commit| commit.version_id)
+        let version_id = reserved_version(control, node, &bucket, &key)
             .ok_or_else(|| JobError::retryable("output commit reservation lost"))?;
         let put = PutOutputOperation::new(
             self.scope.clone(),
@@ -987,6 +996,32 @@ enum PutStep {
     DeleteCopy,
     DeleteStage,
     Announce,
+}
+
+/// How many of the first `selections` one output record can name. The version, size and digest of
+/// a file are known only once it is saved, so the longest ones count.
+fn recorded_count(selections: &[OutputSelection]) -> Result<usize, JobError> {
+    let mut bytes = RECORD_HEAD_BYTES;
+    for (index, selection) in selections.iter().enumerate() {
+        let (node_id, bucket, key) = destination_of(selection)?;
+        let output = OutputObject {
+            node_id,
+            bucket,
+            key,
+            version_id: Ulid(u128::MAX),
+            execution_id: Ulid(u128::MAX),
+            container_path: selection.container_path.clone(),
+            size: u64::MAX,
+            digest: Some("0".repeat(64)),
+        };
+        let encoded = postcard::to_allocvec(&output)
+            .map_err(|error| JobError::permanent(format!("output does not encode: {error}")))?;
+        bytes += encoded.len();
+        if index == MAX_EXECUTION_OUTPUTS || bytes > OUTPUT_RECORD_BYTES {
+            return Ok(index);
+        }
+    }
+    Ok(selections.len())
 }
 
 /// The files and folders below `work` that the manifest of a step's wrapper names. A result at an
