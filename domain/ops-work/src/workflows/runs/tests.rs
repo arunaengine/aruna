@@ -4660,6 +4660,12 @@ async fn tool_policy_start() {
     assert_eq!(mcp_keys, ["dir/a.txt"]);
     let rest_run = start(dir_req(), None).await.unwrap().record;
     assert_eq!(rest_run.directory_pins.len(), 2);
+
+    // A rule about the name of the folder alone keeps neither the folder nor its entries out.
+    let name_rule = mcp_deny("operation.startsWith('mcp:') && path.endsWith('/shared/dir')");
+    seed_shared_policy(&runs, vec![name_rule]).await;
+    let named = start(dir_req(), Some("mcp:start_workflow_run".into())).await;
+    assert_eq!(named.unwrap().record.directory_pins.len(), 2);
 }
 
 // A link in a bucket that allows assistants does not lead one into a group that forbids them, as a

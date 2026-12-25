@@ -779,13 +779,13 @@ impl StartRunOperation {
             if retained {
                 continue;
             }
+            // The tool was asked for the path as it was named, and is for each entry below.
             let access = ObjectAccessOperation::new(
                 &self.auth,
                 self.node.0,
                 (&bucket, key.trim_end_matches('/')),
                 Permission::READ,
-            )
-            .for_tool(self.tool.clone());
+            );
             self.step = AdmitStep::DirBucket {
                 view: Box::new(view),
                 bucket,
