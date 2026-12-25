@@ -425,7 +425,7 @@ pub async fn set_embedding(
 - `expiry_days` is how long the files of guests are kept. They are deleted for good at the
   earliest that many days after the upload, and never before the days were shown for as long.
 - `guest_deletion_at` in the answer for an applet is the first moment of a deletion. It is
-  set as soon as guests are switched on.
+  set as soon as guests are switched on. An applet that is taken down refuses the change.
 - A lower number counts from the moment it is shown; until then the earlier number holds. A higher
   number holds at once. With guests switched off, the last number goes on. 0 days are refused.
 - Files stay while a release pins them, an unfinished run names files of the guest, or the
@@ -437,7 +437,8 @@ pub async fn set_embedding(
         (status = 400, description = "A malformed body", body = ErrorResponse),
         (status = 403, description = "The caller lacks the right the change needs", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
-        (status = 409, description = "A stale revision, a change the lifecycle refuses, or an applet hosted elsewhere", body = ErrorResponse)
+        (status = 409, description = "A stale revision, a change the lifecycle refuses, or an applet hosted elsewhere", body = ErrorResponse),
+        (status = 503, description = "The clock of this node is behind the applet's creation", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

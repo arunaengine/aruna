@@ -183,8 +183,10 @@ fn takedown_blocks_versions() {
         2,
     );
     assert!(matches!(added, Err(AppletError::Conflict(_))));
-    let resumed = apply(&mut applet, AppletChange::Resume, user(1), 2);
-    assert!(matches!(resumed, Err(AppletError::Conflict(_))));
+    for change in [AppletChange::Resume, AppletChange::Guests(None)] {
+        let refused = apply(&mut applet, change, user(1), 2);
+        assert!(matches!(refused, Err(AppletError::Conflict(_))));
+    }
 }
 
 // Creation claims the host once and needs WRITE on the group's data; a stale revision is a

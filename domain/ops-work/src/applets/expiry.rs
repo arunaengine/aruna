@@ -14,7 +14,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     APPLETS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{PrefixPages, decode, decoded, encoded_row, read_row, values};
 use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
 use aruna_core::structs::identity::admin_audit::{AdminAuditAction, AdminAuditRecord};
@@ -64,6 +64,8 @@ pub struct ExpireGuestsOperation {
 #[derive(Debug, PartialEq)]
 enum Step {
     Record,
+    /// The stored note takes in the days shown now, after which the pass ends.
+    Noted,
     Receipts,
     Runs,
     /// Collects the rows of the automation runs that go on.
@@ -73,7 +75,7 @@ enum Step {
     Versions(String, BucketInfo, Vec<MembershipQuery>),
     Purge,
     Receipted,
-    /// The write of the changed note or of the audit row, after which the pass ends.
+    /// The write of the audit row, after which the pass ends.
     Written,
 }
 
@@ -97,6 +99,10 @@ impl Operation for ExpireGuestsOperation {
     fn next(&mut self, result: IoResult) -> Turn {
         match std::mem::replace(&mut self.step, Step::Written) {
             Step::Record => self.record_read(values(result)?),
+            Step::Noted => {
+                result.child::<(), AppletError>()??;
+                Ok(Next::Done(0))
+            }
             Step::Receipts => self.receipts_read(result),
             Step::Runs => self.runs_read(result),
             Step::Active(reads) => self.active_read(reads, result),
@@ -148,20 +154,19 @@ impl ExpireGuestsOperation {
     /// deletes nothing.
     fn record_read(&mut self, [record, note]: [Option<Value>; 2]) -> Turn {
         let id = self.applet.applet_id;
-        let applet = record.as_deref().map(Applet::from_bytes).transpose()?;
-        let Some(applet) = applet.filter(|applet| applet.lifecycle != Lifecycle::TakenDown) else {
+        let Some((shown, changed)) = shown_note([&record, &note], self.now_ms)? else {
             return Ok(Next::Done(0));
         };
-        // A clock behind the applet's creation is wrong and would start the note too early.
-        if self.now_ms < applet.created_at_ms {
-            return Ok(Next::Done(0));
+        if changed {
+            let write = NoteDaysOperation {
+                applet_id: id,
+                now_ms: self.now_ms,
+                writing: false,
+            };
+            self.step = Step::Noted;
+            return Ok(Next::Call(IoCall::retry(write, &id.to_bytes())));
         }
-        self.note = (note.as_deref().map(decode).transpose()?).unwrap_or_default();
-        let days = applet.guests.map_or(0, |policy| policy.expiry_days);
-        if days > 0 && self.note.show(days, self.now_ms) {
-            let row = encoded_row(APPLETS_KEYSPACE, note_key(id), &self.note)?;
-            return Ok(Next::Call(IoCall::Write(vec![row])));
-        }
+        self.note = shown;
         self.fences = vec![
             (APPLETS_KEYSPACE, applet_key(id), record),
             (APPLETS_KEYSPACE, note_key(id), note),
@@ -336,6 +341,61 @@ impl ExpireGuestsOperation {
         let mut row = AdminAuditRecord::new(audit_id, action, self.account, self.account);
         row.group_id = Some(self.applet.group_id);
         Ok(Next::Call(IoCall::Write(row.entries()?)))
+    }
+}
+
+/// The note of an applet with its present days taken in, and whether that changed it; `None` for
+/// one that is taken down and for a clock behind its creation, which would start it too early.
+fn shown_note(
+    [record, note]: [&Option<Value>; 2],
+    now_ms: u64,
+) -> Result<Option<(GuestNote, bool)>, AppletError> {
+    let applet = record.as_deref().map(Applet::from_bytes).transpose()?;
+    let applet = applet.filter(|applet| applet.lifecycle != Lifecycle::TakenDown);
+    let Some(applet) = applet.filter(|applet| applet.created_at_ms <= now_ms) else {
+        return Ok(None);
+    };
+    let mut note: GuestNote = note.as_deref().map(decode).transpose()?.unwrap_or_default();
+    let days = applet.guests.map_or(0, |policy| policy.expiry_days);
+    let changed = days > 0 && note.show(days, now_ms);
+    Ok(Some((note, changed)))
+}
+
+/// Takes the present days into the note. It reads both rows again, so a policy that a person
+/// sets meanwhile is never overwritten.
+#[derive(Clone, Debug, PartialEq)]
+struct NoteDaysOperation {
+    applet_id: Ulid,
+    now_ms: u64,
+    writing: bool,
+}
+
+impl Operation for NoteDaysOperation {
+    type Output = ();
+    type Error = AppletError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<()>, AppletError> {
+        let id = self.applet_id;
+        let rows = [applet_key(id), note_key(id)].map(|key| (APPLETS_KEYSPACE, key));
+        Ok(Next::Call(IoCall::Read(rows.into())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, AppletError> {
+        if self.writing {
+            result.done()?;
+            return Ok(Next::Done(()));
+        }
+        let [record, note] = values(result)?;
+        let Some((note, true)) = shown_note([&record, &note], self.now_ms)? else {
+            return Ok(Next::Done(()));
+        };
+        self.writing = true;
+        let row = encoded_row(APPLETS_KEYSPACE, note_key(self.applet_id), &note)?;
+        Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }
 

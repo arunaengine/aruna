@@ -11,7 +11,7 @@ use aruna_core::applet::record::{
 };
 use aruna_core::automation::keys::{active_key, firing_key};
 use aruna_core::bucket_read::GetBucketError;
-use aruna_core::calls::{ChildOutcome, IoResult};
+use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::{
     ADMIN_AUDIT_KEYSPACE, APPLETS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, BLOB_HEAD_KEYSPACE,
     BLOB_VERSIONS_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
@@ -40,6 +40,7 @@ use aruna_runner::testing::{
 use bytes::Bytes;
 use ulid::Ulid;
 
+use super::super::AppletError;
 use super::super::change::tests::applet;
 use super::super::change::{AppletChange, WriteChangeOperation};
 use super::super::identity::identity_ids;
@@ -168,6 +169,18 @@ impl Env {
 
     async fn receipted(&self, version_id: Ulid) -> bool {
         has_receipt(&self.context, &self.applet, version_id).await
+    }
+
+    /// Sets the guest policy as a person does, at the present time.
+    async fn change(&self, guests: Option<GuestPolicy>) -> Result<Applet, AppletError> {
+        let change = AppletChange::Guests(guests);
+        let write = WriteChangeOperation::node(self.applet.applet_id, change, self.member);
+        drive(write, &self.context).await
+    }
+
+    async fn note(&self) -> Option<Value> {
+        let key = note_key(self.applet.applet_id).to_vec();
+        read_value(&self.context.storage_handle, APPLETS_KEYSPACE, key).await
     }
 
     /// The applets and file numbers of the audit rows of the group.
@@ -346,14 +359,48 @@ async fn raised_days_hold() {
     let (key, version) = env.hand_in(("ab12", true), START, &[]).await;
     env.pass(START).await;
     for guests in [Some(policy(env.member, 30)), None] {
-        let change = AppletChange::Guests(guests);
-        let write = WriteChangeOperation::node(env.applet.applet_id, change, env.member);
-        drive(write, &env.context).await.unwrap();
+        env.change(guests).await.unwrap();
     }
     env.pass(START + 29 * DAY).await;
     assert!(env.stored(&key, version).await);
     env.pass(START + 30 * DAY).await;
     assert!(!env.stored(&key, version).await);
+}
+
+/// Runs one call of another operation on its own.
+#[derive(Debug, PartialEq)]
+struct RunCall(Option<IoCall>);
+
+impl Operation for RunCall {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        Ok(Next::Call(self.0.take().unwrap()))
+    }
+
+    fn next(&mut self, _: IoResult) -> Result<Next<()>, IoError> {
+        Ok(Next::Done(()))
+    }
+}
+
+// A pass that read the rows before a person raised the days leaves the note of that change.
+#[tokio::test]
+async fn late_pass_yields() {
+    let mut env = Env::new().await;
+    env.set_days(7).await;
+    let record = Value::from(env.applet.to_bytes().unwrap());
+    let mut pass = ExpireGuestsOperation::new(&env.applet, REALM, START);
+    pass.first().unwrap();
+    let rows = IoResult::Values(vec![Some(record), None]);
+    let Next::Call(call) = pass.next(rows).unwrap() else {
+        panic!("the pass must take the days into the note");
+    };
+    env.change(Some(policy(env.member, 30))).await.unwrap();
+    let noted = env.note().await;
+    assert!(noted.is_some());
+    drive(RunCall(Some(call)), &env.context).await.unwrap();
+    assert_eq!(env.note().await, noted);
 }
 
 // A lower number starts its own note; a higher one holds at once.
@@ -466,8 +513,8 @@ async fn running_work_keeps() {
     assert!(!env.stored(&key, version).await);
 }
 
-// A run that ended without a known result does not keep the files for good, and a clock behind
-// the creation of the applet starts no note.
+// A run that ended without a known result does not keep the files for good. A clock behind the
+// creation of the applet starts no note, neither in a pass nor by a change.
 #[tokio::test]
 async fn wrong_clock_waits() {
     let mut env = Env::new().await;
@@ -480,6 +527,10 @@ async fn wrong_clock_waits() {
     assert!(env.stored(&key, version).await);
     env.pass(START + 62 * DAY).await;
     assert!(!env.stored(&key, version).await);
+    env.applet.created_at_ms = u64::MAX;
+    env.save().await;
+    let refused = env.change(None).await;
+    assert!(matches!(refused, Err(AppletError::Unavailable(_))));
 }
 
 // The last number goes on for a paused applet without guests; one that is taken down keeps all.

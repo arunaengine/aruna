@@ -10,7 +10,7 @@ use aruna_core::applet::hosts::{HostKind, HostRow, host_key};
 use aruna_core::applet::notices::{Notice, notice_key};
 use aruna_core::applet::record::{
     Access, Applet, ApprovalRequest, CustomDomain, DomainState, Draft, Grants, GuestPolicy,
-    Lifecycle, PinnedObject, VersionRef, VersionState, applet_key,
+    Lifecycle, PinnedObject, TransitionError, VersionRef, VersionState, applet_key,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
@@ -384,6 +384,12 @@ impl Operation for WriteChangeOperation {
         let moves = apply(&mut applet, self.change.clone(), self.actor, self.now_ms)?;
         let mut writes = record_rows(&applet)?;
         if matches!(self.change, AppletChange::Guests(_)) {
+            // A clock behind the applet's creation is wrong and would start the note too early.
+            if self.now_ms < applet.created_at_ms {
+                return Err(AppletError::Unavailable(
+                    "the clock of this node is behind; try again later".into(),
+                ));
+            }
             // The number before is noted too: it goes on when guests are switched off.
             let mut note: GuestNote = note.as_deref().map(decode).transpose()?.unwrap_or_default();
             let mut changed = false;
@@ -449,9 +455,7 @@ pub fn apply(
     actor: UserId,
     now_ms: u64,
 ) -> Result<HostMoves, AppletError> {
-    let invalid = |error: aruna_core::applet::record::TransitionError| {
-        AppletError::Conflict(error.to_string())
-    };
+    let invalid = |error: TransitionError| AppletError::Conflict(error.to_string());
     let mut moves = HostMoves::default();
     match change {
         AppletChange::RequestApproval {
@@ -492,6 +496,9 @@ pub fn apply(
             }
             applet.embedding.enabled = enabled;
             applet.embedding.origins = origins;
+        }
+        AppletChange::Guests(_) if applet.lifecycle == Lifecycle::TakenDown => {
+            return Err(invalid(TransitionError::TakenDown));
         }
         AppletChange::Guests(policy) => applet.guests = policy,
         AppletChange::AddDomain { host, nonce } => {

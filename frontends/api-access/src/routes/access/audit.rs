@@ -145,9 +145,10 @@ pub struct AdminAuditPage {
 - A row is written only after its change succeeded on this node; denied or failed attempts and
   changes made on other nodes are absent, so every page reports `partial` as true.
 - The realm rows hold every recorded change. The rows of a group hold the changes to its service
-  accounts, their tokens and its secrets, never other targets. The `me` rows hold the changes to
-  and read-backs of the caller's user secrets. A secret row records what this node did, also
-  when a concurrent write on another node later replaced it.
+  accounts, their tokens and its secrets and the deletions of guest files of its applets, never
+  other targets. The `me` rows hold the changes to and read-backs of the caller's user secrets.
+  A secret row records what this node did, also when a concurrent write on another node later
+  replaced it.
 - Tokens, path restrictions and secret values are never recorded.
 
 **Limits**

@@ -176,7 +176,8 @@ pub struct AppletBody {
     pub embedding: EmbeddingBody,
     pub guests: Option<GuestBody>,
     /// The first moment at which files of guests may be deleted, also after guests were switched
-    /// off; left out when guests were never on and by nodes that do not host the applet.
+    /// off; left out when no days were noted yet, for an applet that is taken down and by nodes
+    /// that do not host it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_deletion_at: Option<String>,
     pub domains: Vec<DomainBody>,

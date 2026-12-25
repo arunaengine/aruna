@@ -42,7 +42,8 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
 - Every node that holds the group's applet records answers; changes go to the applet's
   `host_node`.
 - `serving` is what the edge serves now: a live applet whose feature is switched off shows
-  `feature_paused` and comes back by itself when the feature is on again."#,
+  `feature_paused` and comes back by itself when the feature is on again. A node that does not
+  host the applet answers as far as its copy and the realm settings tell."#,
     params(AppletQuery),
     responses(
         (status = 200, description = "One page of applets", body = AppletPageBody, example = json!({
@@ -176,7 +177,8 @@ pub async fn create_applet(
 - `revision` rises with every change; send it back as `expected_revision` so a change made
   meanwhile is never overwritten.
 - `guest_deletion_at` is the first moment at which files of guests may be deleted. Only the host
-  node answers it, and it is left out when guests were never on."#,
+  node answers it. It is left out while no days are noted: when guests were never on, for an
+  applet that is taken down, and shortly after an update for guests that were on before."#,
     params(("applet_id" = String, Path, description = "Applet id; an unparseable id is 404")),
     responses(
         (status = 200, description = "The applet", body = AppletBody, example = json!({
