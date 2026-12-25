@@ -1908,7 +1908,7 @@ pub enum ProfileValidationState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileValidationStatus {
     pub document_id: Ulid,
-    /// The last event merged into the validated render; display only.
+    /// The newest event of the validated render, if a build wrote the status.
     pub dataset_revision: Ulid,
     pub state: ProfileValidationState,
     /// Absent for a built-in Profile, which no registry row defines.

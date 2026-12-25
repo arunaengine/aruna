@@ -70,8 +70,8 @@ const MATERIALIZATION_MAX_FAILURES: u32 = 10;
 const REQUEUE_BASE_MS: u64 = 60_000;
 const REQUEUE_MAX_MS: u64 = 3_600_000;
 const REQUEUE_PAGE_SIZE: usize = 256;
-// Jobs per finish transaction. Small enough that a failed commit costs little,
-// large enough that a full batch commits in a handful of transactions.
+// Jobs per finish transaction, and the rest of its last document. Small enough that a failed commit
+// costs little, large enough that a full batch commits in a handful of transactions.
 const MATERIALIZATION_FINISH_CHUNK: usize = 256;
 
 pub const MATERIALIZATION_POLL_AFTER: Duration = Duration::from_secs(5);
@@ -257,7 +257,13 @@ impl Operation for MaterializationBatchOperation {
                 let mut finished = finished.into_iter().peekable();
                 while finished.peek().is_some() {
                     let chunk = finished.by_ref().take(MATERIALIZATION_FINISH_CHUNK);
-                    self.chunks.push_back(chunk.collect());
+                    let mut chunk: Vec<_> = chunk.collect();
+                    // The jobs of a document all replace the index rows from before this batch.
+                    let last = chunk.last().map(finished_document_id);
+                    chunk.extend(std::iter::from_fn(|| {
+                        finished.next_if(|job| Some(finished_document_id(job)) == last)
+                    }));
+                    self.chunks.push_back(chunk);
                 }
                 self.finish()
             }
@@ -585,6 +591,7 @@ fn plan_rows(
     let mut planned: HashMap<Ulid, MaterializationStatusRecord> = HashMap::new();
     let mut superseding: HashMap<Ulid, Ulid> = HashMap::new();
     let mut counted: BTreeMap<Ulid, u64> = BTreeMap::new();
+    let mut index_rows = HashMap::new();
     for finished in finished {
         match finished {
             FinishedMaterializationJob::Completed(job) => {
@@ -611,8 +618,8 @@ fn plan_rows(
                             plan.opened.push(record);
                         }
                         superseding.insert(status.document_id, status.event_id);
-                        plan.writes.extend(job.iri_index_writes);
-                        plan.deletes.extend(job.link_deletes);
+                        let rows = (job.iri_index_writes, job.link_deletes);
+                        index_rows.insert(status.document_id, rows);
                         if let Some(raw_state_write) = job.raw_state_write {
                             plan.writes.push(raw_state_write);
                         }
@@ -633,6 +640,12 @@ fn plan_rows(
                             ..current.clone()
                         };
                         ready = Some(status.document_id);
+                        // While a newer event waits, its own build brings both.
+                        if !newer {
+                            let rows = (job.iri_index_writes, job.link_deletes);
+                            index_rows.insert(status.document_id, rows);
+                            plan.writes.extend(job.validation_write);
+                        }
                         plan.writes.push(raw_state_write);
                         plan.writes.push(materialization_status_entry(&status)?);
                         planned.insert(status.document_id, status);
@@ -742,6 +755,11 @@ fn plan_rows(
                 planned.insert(status.document_id, status);
             }
         }
+    }
+    // Each graph replaces the stored rows of its document, so only those of the last one count.
+    for (writes, deletes) in index_rows.into_values() {
+        plan.writes.extend(writes);
+        plan.deletes.extend(deletes);
     }
     for (document_id, next) in counted {
         let key = ByteView::from(document_id.to_bytes().to_vec());
