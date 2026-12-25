@@ -310,7 +310,8 @@ impl RestorePassOperation {
         // New-holder verification: reconcile each held shard against a co-holder and
         // persist a marker so a restart resumes only unverified shards.
         self.stage = PassStage::Verify;
-        let verify = VerifyHeldOperation::new(self.node_id, self.realm_id);
+        let verify =
+            VerifyHeldOperation::new(self.node_id, self.realm_id).stopped_by(self.stop.clone());
         Ok(Next::Call(IoCall::child(verify)))
     }
 

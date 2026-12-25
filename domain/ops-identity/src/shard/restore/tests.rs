@@ -4,6 +4,7 @@
 
 use crate::tests::shard::flat_config;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::shard::restore::plan::{
@@ -636,6 +637,20 @@ fn withheld_arms_retry() {
     assert_eq!(done.unresolved_topics, topics.into_iter().collect());
     assert_eq!(done.error, Some(RecoveryError::PeerUnavailable));
     assert_eq!(cursor.next_unit, 0);
+}
+
+#[test]
+fn stop_reaches_comparison() {
+    let asked = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&asked);
+    let stop = RecoveryStop::new(move || read.load(Ordering::Relaxed));
+    let (mut pass, mut turn) = started_pass(stop.clone());
+    while pass.stage == PassStage::Unit {
+        turn = pass.next(child::<_, IoError>(Ok(RestoreUnitOutcome::default())));
+    }
+    asked.store(true, Ordering::Relaxed);
+    let verify = VerifyHeldOperation::new(node(1), RealmId([7; 32])).stopped_by(stop);
+    assert_eq!(turn, Ok(Next::Call(IoCall::child(verify))));
 }
 
 #[test]
