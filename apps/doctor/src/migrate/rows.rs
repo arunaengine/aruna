@@ -5,7 +5,7 @@
 
 use super::admin_events::OpenChange;
 use super::compare::OpenShards;
-use crate::merge::refused;
+use crate::migrate::refused;
 use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
 use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes, seal_bytes};

@@ -14,7 +14,7 @@ use super::kinds::{Kind, kind_of};
 use super::rows::{OldNode, RowError, decode};
 use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
-use crate::merge::refused;
+use crate::migrate::refused;
 use crate::repair::cursor_repair::{GraphMeta, GraphRow, graph_clock, graph_meta};
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use aruna_core::admin_documents::AdminDocumentTarget;

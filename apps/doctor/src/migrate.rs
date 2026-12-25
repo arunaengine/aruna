@@ -6,7 +6,6 @@
 use crate::backup::open_target;
 use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
-use crate::merge::{free_space, refused};
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use crate::repair::node_state;
 use crate::storage::{STAGING_PREFIX, ensure_target_path};
@@ -16,8 +15,10 @@ use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
 use commonstorage::backup::BackupError;
 use commonstorage::staging::Staging;
-use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
+use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions, OpenOptions};
 use compare::{OpenShards, read_shards};
+use irokle::DatabaseStorage;
+use irokle::storage::StoragePressure;
 use kinds::{Entry, Kind, graph_entry, kind_of, node_entry};
 use rows::{Fate, NewRows, OldNode, RowCount, Run, Written, count_written};
 use serde::Serialize;
@@ -38,6 +39,8 @@ mod graphs;
 mod holder_tests;
 mod join;
 mod kinds;
+#[cfg(test)]
+mod peer_tests;
 mod postings;
 mod rows;
 mod sync_store;
@@ -318,6 +321,21 @@ fn check_space(
         )));
     }
     Ok(())
+}
+
+/// The free space of the file system that holds `folder`, as Irokle measures it for its writes.
+pub(crate) fn free_space(folder: &Path) -> Result<u64, BackupError> {
+    let scratch = tempfile::tempdir_in(folder)?;
+    let database = Database::open(DatabaseKind::Fjall, scratch.path(), OpenOptions::new())?;
+    let pressure = StoragePressure::default();
+    let measured = DatabaseStorage::open_shared(database, "", Durability::Buffer, pressure)
+        .and_then(|storage| storage.storage_usage())
+        .map_err(std::io::Error::other)?;
+    Ok(measured.filesystem_available)
+}
+
+pub(crate) fn refused(message: String) -> BackupError {
+    std::io::Error::other(message).into()
 }
 
 /// Makes the new node database in `folder`, without a row.

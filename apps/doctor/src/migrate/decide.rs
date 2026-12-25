@@ -6,7 +6,7 @@ use super::export::{NodeStates, read_checked, write_checked};
 use super::join::{Differences, Values, assignment, document_name, holds, new_values, old_values};
 use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
-use crate::merge::refused;
+use crate::migrate::refused;
 use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
 use aruna_core::admin_documents::{

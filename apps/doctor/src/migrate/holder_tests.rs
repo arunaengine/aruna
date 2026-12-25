@@ -8,6 +8,7 @@ use super::announce::tests::nodes::{check_folder, meet, wait_until, write_rows};
 use super::compare::Comparison;
 use super::decide::tests::decided_by;
 use super::export::tests::states_of;
+use super::peer_tests::Peer;
 use super::rows::decode;
 use super::take::tests::replace_saves;
 use super::take::{TakeRequest, take_decision};
@@ -15,7 +16,6 @@ use super::tests::OldFolder;
 use super::{MigrateRequest, migrate};
 use crate::bundle::tests::insert;
 use crate::copy::tests::{NodeRows, node_rows};
-use crate::merge::peer_tests::Peer;
 use crate::tests::fixtures::{named_kind, open_database};
 use aruna_core::admin_documents::{
     AdminDocumentEvent, AdminDocumentOperation as Op, AdminDocumentTarget,

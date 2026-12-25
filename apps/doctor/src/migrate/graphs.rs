@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::rows::{Fate, NewRows, OldNode, RowError, Run, decode};
-use crate::merge::refused;
+use crate::migrate::refused;
 use crate::repair::cursor_repair::{graph_clock, graph_meta};
 use aruna_core::keyspaces::{
     CRAQLE_GRAPHS_KEYSPACE, CRAQLE_LOG_KEYSPACE, CRAQLE_QUADS_KEYSPACE, CRAQLE_TERMS_KEYSPACE,

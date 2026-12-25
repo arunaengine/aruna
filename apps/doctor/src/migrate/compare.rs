@@ -8,7 +8,7 @@ use super::check::{
     OTHER_ROWS, row_hash,
 };
 use crate::error::CliError;
-use crate::merge::refused;
+use crate::migrate::refused;
 use aruna_core::id::NodeId;
 use aruna_core::placement::cover::ShardSet;
 use aruna_core::structs::identity::realm::RealmId;

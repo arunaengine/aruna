@@ -127,7 +127,7 @@ impl Differences {
         }
         if keepers.is_empty() {
             let reason = "is on no node afterwards, since its shard has no holder in this realm";
-            return Err(crate::merge::refused(format!("{document} {reason}")));
+            return Err(crate::migrate::refused(format!("{document} {reason}")));
         }
         if !leaving.is_empty() {
             let (nodes, keepers) = (listed(&leaving), listed(&keepers));

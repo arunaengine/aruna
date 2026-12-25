@@ -4,9 +4,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::merge::peer_tests::{CAP, Peer};
 use crate::migrate::check::{Check, CheckRequest};
 use crate::migrate::compare::Comparison;
+use crate::migrate::peer_tests::{CAP, Peer};
 use aruna::tasks::incoming::outbox::drive_sync_drain;
 use aruna_clock::testing::poll_until;
 use aruna_core::keyspaces::RAW_REVISION_KEYSPACE;

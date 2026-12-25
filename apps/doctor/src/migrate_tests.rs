@@ -6,7 +6,7 @@
 use super::admin_events::OpenChange;
 use super::kinds::{Kind, kind_of};
 use super::rows::{NewRows, OldNode, RowCount, Run};
-use super::{MigrateOutput, MigrateRequest, migrate};
+use super::{MigrateOutput, MigrateRequest, free_space, migrate};
 use crate::bundle::tests::{insert, leftovers};
 use crate::copy::tests::{NodeRows, database_rows, node_rows};
 use crate::repair::node_layout::open_stopped;
@@ -329,6 +329,23 @@ fn refuses_foreign_shards() {
         let refused = migrate(&request, |_| Ok(u64::MAX)).unwrap_err();
         assert!(refused.to_string().contains(reason), "{refused}");
     }
+}
+
+#[test]
+fn needs_free_space() {
+    let old = OldFolder::new(named_kind(), 1);
+    let request = MigrateRequest {
+        from: old.from.clone(),
+        to: Some(old.to.clone()),
+        craqle_path: None,
+        sync_path: None,
+        open_shards: None,
+        dry_run: false,
+    };
+    let refused = migrate(&request, |_| Ok(100)).unwrap_err().to_string();
+    assert!(refused.contains("free space"), "{refused}");
+    assert!(!old.to.exists() && !leftovers(old.from.parent().unwrap()));
+    assert!(free_space(&old.from).unwrap() > 100);
 }
 
 #[test]

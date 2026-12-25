@@ -7,7 +7,7 @@ use super::export::NodeStates;
 use super::join::holds;
 use super::rows::decode;
 use crate::error::CliError;
-use crate::merge::refused;
+use crate::migrate::refused;
 use crate::repair::node_layout::open_stopped;
 use aruna_core::document::{
     DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget, ShardManifestEntry,

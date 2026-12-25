@@ -7,6 +7,7 @@ use crate::backup::{create_graphs, create_sync};
 use crate::bundle::node_id;
 use crate::copy::KeyspaceCopy;
 use crate::error::CliError;
+use crate::migrate::{free_space, refused};
 use crate::repair::cursor_repair::applied_dots;
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use crate::repair::topic_rows::PUBLISHED_KEYSPACE;
@@ -569,21 +570,6 @@ fn move_aside(folder: &Path) -> Result<PathBuf, BackupError> {
     Ok(target)
 }
 
-/// The free space of the file system that holds `folder`, as Irokle measures it for its writes.
-pub(crate) fn free_space(folder: &Path) -> Result<u64, BackupError> {
-    let scratch = tempfile::tempdir_in(folder)?;
-    let database = Database::open(DatabaseKind::Fjall, scratch.path(), OpenOptions::new())?;
-    let pressure = StoragePressure::default();
-    let measured = DatabaseStorage::open_shared(database, "", Durability::Buffer, pressure)
-        .and_then(|storage| storage.storage_usage())
-        .map_err(std::io::Error::other)?;
-    Ok(measured.filesystem_available)
-}
-
-pub(crate) fn refused(message: String) -> BackupError {
-    std::io::Error::other(message).into()
-}
-
 /// A point where a test may stop the run.
 fn step(_name: &'static str) {
     #[cfg(test)]
@@ -594,9 +580,6 @@ fn step(_name: &'static str) {
     });
 }
 
-#[cfg(test)]
-#[path = "peer_tests.rs"]
-pub(crate) mod peer_tests;
 #[cfg(test)]
 #[path = "merge_tests.rs"]
 pub(crate) mod tests;

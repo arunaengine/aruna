@@ -14,7 +14,7 @@ use super::super::tests::OldFolder;
 use super::*;
 use crate::bundle::tests::insert;
 use crate::copy::tests::{NodeRows, node_rows};
-use crate::merge::peer_tests::Peer;
+use crate::migrate::peer_tests::Peer;
 use crate::tests::fixtures::{named_kind, open_database};
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::document::DocumentTarget;
