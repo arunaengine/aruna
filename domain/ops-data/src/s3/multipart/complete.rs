@@ -92,6 +92,12 @@ pub enum CompleteUploadState {
     ReadReceipt,
     /// Marks the upload completing in its own transaction.
     MarkUpload,
+    /// Reads the key's head before touching tenant storage for a conditional completion.
+    CheckCreateHead,
+    /// Reads the head version before touching tenant storage for a conditional completion.
+    CheckCreateLiveness,
+    /// Reads the head version's location to check `If-Match` before touching tenant storage.
+    CheckCreateLocation,
     /// Reads which key the rule recorded at the path of a same-name object.
     ReadPlainOwner,
     /// Looks at the path of a same-name object before it is composed.
@@ -464,6 +470,9 @@ impl Operation for CompleteUploadOperation {
             CompleteUploadState::Init => self.first(),
             CompleteUploadState::ReadReceipt => self.receipt_read(result.value()?),
             CompleteUploadState::MarkUpload => self.upload_marked(result),
+            CompleteUploadState::CheckCreateHead => self.create_head_read(result.value()?),
+            CompleteUploadState::CheckCreateLiveness => self.create_liveness_read(result.value()?),
+            CompleteUploadState::CheckCreateLocation => self.create_location_read(result.value()?),
             CompleteUploadState::ReadPlainOwner => self.plain_owner(result.values()?),
             CompleteUploadState::StatPlain => self.plain_stat(result.event()?),
             CompleteUploadState::ReserveCompose => self.compose_reserved(result.event()?),
