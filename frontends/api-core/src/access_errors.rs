@@ -27,6 +27,7 @@ use aruna_ops_identity::groups::remove_member::RemoveFromError;
 use aruna_ops_identity::groups::update_group::UpdateGroupError;
 use aruna_ops_identity::onboarding::consume_secret::ConsumeSecretError;
 use aruna_ops_identity::onboarding::create_secret::CreateSecretError;
+use aruna_ops_identity::onboarding::creator_right::CreatorRightError;
 use aruna_ops_identity::onboarding::delete_secret::DeleteSecretError;
 use aruna_ops_identity::onboarding::finalize_bootstrap::BootstrapFinalizeError;
 use aruna_ops_identity::onboarding::inspect_secret::InspectSecretError;
@@ -655,6 +656,21 @@ impl From<InspectSecretError> for ServerError {
             | InspectSecretError::InvalidSecret => ServerError::Unauthorized,
             other => ServerError::InternalError(other.into()),
         }
+    }
+}
+
+impl From<CreatorRightError> for ServerError {
+    fn from(error: CreatorRightError) -> Self {
+        let why = match error {
+            CreatorRightError::Unknown => "its creator is missing or cannot be read",
+            CreatorRightError::Lost => "its creator may no longer make one",
+            CreatorRightError::Check(error) => return error.into(),
+        };
+        ServerError::Refused(
+            StatusCode::FORBIDDEN,
+            "onboarding_secret_withdrawn",
+            format!("the onboarding secret no longer counts, because {why}; make a new one"),
+        )
     }
 }
 
