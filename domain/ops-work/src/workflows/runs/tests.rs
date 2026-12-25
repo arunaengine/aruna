@@ -1908,34 +1908,57 @@ fn waits_for_quota() {
     assert_eq!(poll, Next::Call(IoCall::child(read)));
 }
 
-// Upload chunks collect until the last one, and a chunk of no open upload is refused.
+// Upload chunks stream in seq order until EOF, enforcing declared size, quota and sequence bounds.
 #[test]
 fn collects_uploads() {
-    let run = sample_run();
-    let target = resolve(&run, "aruna-staging://run-7-1/0").unwrap();
     let mut uploads = Uploads::default();
-    uploads.open(4, target.clone());
+    uploads.open(4, Some(3), Some(10));
     let id = super::run::upload_id(4);
-    let first = uploads.chunk(&id, 0, b"ab".to_vec(), false);
     assert_eq!(
-        first,
-        Chunk::Answer(HostRpcResult::UploadAck {
+        uploads.chunk(&id, 0, b"ab".to_vec(), false),
+        Chunk::Forward {
             seq: 0,
-            receipt: None
-        })
+            bytes: b"ab".to_vec(),
+        }
     );
-    let last = uploads.chunk(&id, 1, b"c".to_vec(), true);
     assert_eq!(
-        last,
-        Chunk::Store {
-            target,
-            bytes: b"abc".to_vec(),
-            seq: 1
+        uploads.chunk(&id, 1, b"c".to_vec(), true),
+        Chunk::Finish {
+            seq: 1,
+            bytes: b"c".to_vec(),
         }
     );
     assert!(matches!(
         uploads.chunk(&id, 2, Vec::new(), true),
         Chunk::Answer(HostRpcResult::Failed(_))
+    ));
+
+    // A repeated or skipped chunk sequence aborts the open upload.
+    uploads.open(5, None, None);
+    let dup = super::run::upload_id(5);
+    assert!(matches!(
+        uploads.chunk(&dup, 0, b"a".to_vec(), false),
+        Chunk::Forward { seq: 0, .. }
+    ));
+    assert!(matches!(
+        uploads.chunk(&dup, 0, b"b".to_vec(), false),
+        Chunk::Abort(aruna_workflow_contract::ContractError::Invalid { .. })
+    ));
+    assert!(matches!(
+        uploads.chunk(&dup, 1, b"c".to_vec(), true),
+        Chunk::Answer(HostRpcResult::Failed(_))
+    ));
+
+    // Exceeding the group quota ceiling aborts the upload before EOF.
+    uploads.open(6, None, Some(4));
+    let capped = super::run::upload_id(6);
+    assert!(matches!(
+        uploads.chunk(&capped, 0, b"123".to_vec(), false),
+        Chunk::Forward { seq: 0, .. }
+    ));
+    assert!(matches!(
+        uploads.chunk(&capped, 1, b"45".to_vec(), true),
+        Chunk::Abort(aruna_workflow_contract::ContractError::Unsupported { .. })
     ));
 }
 

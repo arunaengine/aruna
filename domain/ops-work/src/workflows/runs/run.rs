@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
+use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::effect::{ComputeAnswer, ComputeEffect};
 use aruna_core::effects::Effect;
@@ -20,9 +21,11 @@ use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, ToolRecor
 use aruna_core::structs::execution::workflow_run::{
     RunState, WorkflowRunRecord, WorkflowRunSpec, WorkflowTaskRecord, encode_owed, run_key,
 };
-use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowError};
+use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_workflow_contract::host::{HostRpcRequest, HostRpcResult};
 use aruna_workflow_contract::message::{
     CoordinatorMode, CoordinatorToHost, HostToCoordinator, LiveWorkflowEvent, RunFinishedPayload,
@@ -32,7 +35,7 @@ use aruna_workflow_contract::preflight::{
     ComposedLowering, RunLogEntry, RunLogPage, WorkflowLanguage, WorkflowSource,
 };
 use aruna_workflow_contract::settings::ArunaStepSettings;
-use aruna_workflow_contract::{ContractError, MAX_UPLOAD_BYTES, PreflightKind, PreflightResult};
+use aruna_workflow_contract::{ContractError, DATA_CHUNK_BYTES, PreflightKind, PreflightResult};
 use jsonptr::PointerBuf;
 use serde_json::{Map, Value};
 use tracing::warn;
@@ -756,6 +759,7 @@ pub enum Inbound {
     UploadStart {
         call_id: u64,
         address: String,
+        size: u64,
     },
     /// One chunk of an open upload.
     UploadChunk {
@@ -776,9 +780,11 @@ pub enum Inbound {
 pub fn inbound(frame: CoordinatorToHost) -> Inbound {
     match frame {
         CoordinatorToHost::RpcRequest { call_id, request } => match request {
-            HostRpcRequest::StorageUploadStart { address, .. } => {
-                Inbound::UploadStart { call_id, address }
-            }
+            HostRpcRequest::StorageUploadStart { address, size, .. } => Inbound::UploadStart {
+                call_id,
+                address,
+                size,
+            },
             HostRpcRequest::StorageUploadChunk {
                 upload_id,
                 seq,
@@ -814,7 +820,6 @@ pub struct CallNode {
 #[derive(Debug, PartialEq)]
 enum CallStep {
     Child,
-    Uploaded(u64),
     Logged(u64),
     Select(String),
     Pin,
@@ -829,7 +834,6 @@ pub struct AnswerCallOperation {
     node: CallNode,
     call_id: u64,
     request: Option<HostRpcRequest>,
-    upload: Option<(Target, Vec<u8>, u64)>,
     step: CallStep,
 }
 
@@ -838,16 +842,6 @@ impl Operation for AnswerCallOperation {
     type Error = CatalogError;
 
     fn first(&mut self) -> CallNext {
-        if let Some((target, bytes, seq)) = self.upload.take() {
-            let write = WriteObjectOperation::new(
-                (self.run.clone(), self.node.node_id),
-                self.node.routing.clone(),
-                target,
-                WriteBody::Bytes(bytes),
-            );
-            self.step = CallStep::Uploaded(seq);
-            return Ok(Next::Call(IoCall::child(write)));
-        }
         let request = self.request.take().ok_or(IoError::Unfinished)?;
         self.start(request)
     }
@@ -859,16 +853,6 @@ impl Operation for AnswerCallOperation {
                 self.answer(
                     answer.unwrap_or_else(|error| HostRpcResult::Failed(call_failure(error))),
                 )
-            }
-            CallStep::Uploaded(seq) => {
-                let answer = match result.child::<HostRpcResult, CatalogError>()? {
-                    Ok(HostRpcResult::UploadAck { receipt, .. }) => {
-                        HostRpcResult::UploadAck { seq, receipt }
-                    }
-                    Ok(other) => other,
-                    Err(error) => HostRpcResult::Failed(call_failure(error)),
-                };
-                self.answer(answer)
             }
             CallStep::Logged(seq) => {
                 let answer = match result.child::<(), CatalogError>()? {
@@ -923,24 +907,6 @@ impl AnswerCallOperation {
             node,
             call_id,
             request: Some(request),
-            upload: None,
-            step: CallStep::Child,
-        }
-    }
-
-    /// Stores the bytes of a finished upload and acknowledges its last chunk.
-    pub fn upload(
-        run: WorkflowRunRecord,
-        node: CallNode,
-        call_id: u64,
-        (target, bytes, seq): (Target, Vec<u8>, u64),
-    ) -> Self {
-        Self {
-            run,
-            node,
-            call_id,
-            request: None,
-            upload: Some((target, bytes, seq)),
             step: CallStep::Child,
         }
     }
@@ -1093,15 +1059,99 @@ fn compute_answer(result: IoResult) -> Result<ComputeAnswer, CatalogError> {
     }
 }
 
-/// Checks where an upload goes before its chunks arrive; the answer names the upload.
+/// The upload id the host answers for the upload opened by call `call_id`.
+pub fn upload_id(call_id: u64) -> String {
+    format!("upload-{call_id}")
+}
+
+/// An accepted upload target, its declared size and any group quota ceiling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenedUpload {
+    pub target: Target,
+    pub size: u64,
+    pub limit: Option<u64>,
+}
+
+#[derive(Debug, PartialEq)]
+enum OpenStep {
+    Bucket(Target),
+    Config(Target, Ulid),
+    Reply,
+    Done,
+}
+
+/// Checks where an upload goes and any group quota before its chunks arrive.
 #[derive(Debug, PartialEq)]
 pub struct OpenUploadOperation {
     run: WorkflowRunRecord,
     local: NodeId,
     call_id: u64,
     address: String,
-    target: Option<Target>,
-    sent: bool,
+    size: u64,
+    opened: Option<OpenedUpload>,
+    step: OpenStep,
+}
+
+impl Operation for OpenUploadOperation {
+    /// The accepted upload target and bounds; `None` when the call was refused.
+    type Output = Option<OpenedUpload>;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<Option<OpenedUpload>>, CatalogError> {
+        let target = match upload_target(&self.run, self.local, &self.address) {
+            Ok(target) => target,
+            Err(error) => return self.reply(HostRpcResult::Failed(error)),
+        };
+        let bucket = GetBucketOperation::new(target.bucket.clone());
+        self.step = OpenStep::Bucket(target);
+        Ok(Next::Call(IoCall::child(bucket)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<OpenedUpload>>, CatalogError> {
+        match std::mem::replace(&mut self.step, OpenStep::Done) {
+            OpenStep::Bucket(target) => match result.child::<BucketInfo, GetBucketError>()? {
+                Ok(info) => {
+                    self.step = OpenStep::Config(target, info.group_id);
+                    let config = GetConfigOperation::new(self.run.realm_id);
+                    Ok(Next::Call(IoCall::child(config)))
+                }
+                Err(GetBucketError::NotFound) => {
+                    let message = format!("{} does not exist", self.address);
+                    self.reply(HostRpcResult::Failed(ContractError::NotFound { message }))
+                }
+                Err(error) => Err(CatalogError::Storage(error.to_string())),
+            },
+            OpenStep::Config(target, group_id) => {
+                let config = result
+                    .child::<RealmConfigDocument, GetConfigError>()?
+                    .map_err(|error| CatalogError::Storage(error.to_string()))?;
+                let limit = config.quota.effective_group_ceiling(&group_id);
+                if let Some(ceiling) = limit
+                    && self.size > ceiling
+                {
+                    let refused = ContractError::unsupported(format!(
+                        "upload of {} bytes exceeds the group quota of {ceiling} bytes",
+                        self.size
+                    ));
+                    return self.reply(HostRpcResult::Failed(refused));
+                }
+                self.opened = Some(OpenedUpload {
+                    target,
+                    size: self.size,
+                    limit,
+                });
+                self.reply(HostRpcResult::UploadStarted {
+                    upload_id: upload_id(self.call_id),
+                })
+            }
+            OpenStep::Reply => match workflow_answer(result)? {
+                WorkflowAnswer::Sent(Ok(())) => Ok(Next::Done(self.opened.take())),
+                WorkflowAnswer::Sent(Err(error)) => Err(CatalogError::Coordinator(error)),
+                _ => Err(crate::workflows::unexpected("WorkflowAnswer::Sent")),
+            },
+            OpenStep::Done => Err(IoError::Unfinished.into()),
+        }
+    }
 }
 
 impl OpenUploadOperation {
@@ -1111,32 +1161,19 @@ impl OpenUploadOperation {
             local,
             call_id,
             address,
-            target: None,
-            sent: false,
+            size: 0,
+            opened: None,
+            step: OpenStep::Reply,
         }
     }
-}
 
-/// The upload id the host answers for the upload opened by call `call_id`.
-pub fn upload_id(call_id: u64) -> String {
-    format!("upload-{call_id}")
-}
+    pub fn with_size(mut self, size: u64) -> Self {
+        self.size = size;
+        self
+    }
 
-impl Operation for OpenUploadOperation {
-    /// The target of an accepted upload; `None` when the call was refused.
-    type Output = Option<Target>;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> Result<Next<Option<Target>>, CatalogError> {
-        let result = match upload_target(&self.run, self.local, &self.address) {
-            Ok(target) => {
-                self.target = Some(target);
-                HostRpcResult::UploadStarted {
-                    upload_id: upload_id(self.call_id),
-                }
-            }
-            Err(error) => HostRpcResult::Failed(error),
-        };
+    fn reply(&mut self, result: HostRpcResult) -> Result<Next<Option<OpenedUpload>>, CatalogError> {
+        self.step = OpenStep::Reply;
         Ok(Next::Call(workflow_call(WorkflowEffect::Send {
             session: session_name(self.run.run_id),
             message: HostToCoordinator::RpcResponse {
@@ -1144,17 +1181,6 @@ impl Operation for OpenUploadOperation {
                 result,
             },
         })))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<Target>>, CatalogError> {
-        if std::mem::replace(&mut self.sent, true) {
-            return Err(IoError::Unfinished.into());
-        }
-        match workflow_answer(result)? {
-            WorkflowAnswer::Sent(Ok(())) => Ok(Next::Done(self.target.take())),
-            WorkflowAnswer::Sent(Err(error)) => Err(CatalogError::Coordinator(error)),
-            _ => Err(crate::workflows::unexpected("WorkflowAnswer::Sent")),
-        }
     }
 }
 
@@ -1522,52 +1548,100 @@ impl Operation for SessionOperation {
     }
 }
 
+#[derive(Debug)]
+struct OpenUpload {
+    next_seq: u64,
+    received: u64,
+    declared: Option<u64>,
+    limit: Option<u64>,
+}
+
 /// The uploads of one session whose chunks are still arriving.
 #[derive(Debug, Default)]
 pub struct Uploads {
-    open: BTreeMap<String, (Target, Vec<u8>)>,
+    open: BTreeMap<String, OpenUpload>,
 }
 
 /// What the host does with one upload chunk.
 #[derive(Debug, PartialEq)]
 pub enum Chunk {
-    /// Send this answer now.
+    /// Send this answer now without touching any stream.
     Answer(HostRpcResult),
-    /// The upload is complete: store its bytes, then acknowledge chunk `seq`.
-    Store {
-        target: Target,
-        bytes: Vec<u8>,
-        seq: u64,
-    },
+    /// Drop and abort the open upload stream, then send this refusal.
+    Abort(ContractError),
+    /// Forward `bytes` into the open upload stream and acknowledge `seq`.
+    Forward { seq: u64, bytes: Vec<u8> },
+    /// Forward the final `bytes`, close the stream cleanly and reply once stored.
+    Finish { seq: u64, bytes: Vec<u8> },
 }
 
 impl Uploads {
-    /// Starts collecting the chunks of the upload opened by call `call_id`.
-    pub fn open(&mut self, call_id: u64, target: Target) {
-        self.open.insert(upload_id(call_id), (target, Vec::new()));
+    /// Starts tracking the chunks of the upload opened by call `call_id`.
+    pub fn open(&mut self, call_id: u64, declared: Option<u64>, limit: Option<u64>) {
+        self.open.insert(
+            upload_id(call_id),
+            OpenUpload {
+                next_seq: 0,
+                received: 0,
+                declared,
+                limit,
+            },
+        );
+    }
+
+    /// Drops tracking for an upload whose backing write failed early.
+    pub fn abort(&mut self, upload_id: &str) {
+        self.open.remove(upload_id);
     }
 
     pub fn chunk(&mut self, upload_id: &str, seq: u64, bytes: Vec<u8>, eof: bool) -> Chunk {
-        let Some((_, buffer)) = self.open.get_mut(upload_id) else {
+        let Some(state) = self.open.get_mut(upload_id) else {
             let refused = ContractError::invalid(format!("no open upload {upload_id}"));
             return Chunk::Answer(HostRpcResult::Failed(refused));
         };
-        if buffer.len() + bytes.len() > MAX_UPLOAD_BYTES {
+        if seq != state.next_seq {
+            let expected = state.next_seq;
+            self.open.remove(upload_id);
+            let refused = ContractError::invalid(format!(
+                "expected chunk {expected} of {upload_id}, got {seq}"
+            ));
+            return Chunk::Abort(refused);
+        }
+        if bytes.len() > DATA_CHUNK_BYTES || (bytes.is_empty() && !eof) {
+            self.open.remove(upload_id);
+            let refused =
+                ContractError::invalid(format!("chunk {seq} of {upload_id} is out of bounds"));
+            return Chunk::Abort(refused);
+        }
+        let Some(total) = state.received.checked_add(bytes.len() as u64) else {
+            self.open.remove(upload_id);
+            let refused = ContractError::invalid(format!("upload {upload_id} size overflows"));
+            return Chunk::Abort(refused);
+        };
+        if let Some(limit) = state.limit
+            && total > limit
+        {
             self.open.remove(upload_id);
             let refused = ContractError::unsupported(format!(
-                "an upload may hold at most {MAX_UPLOAD_BYTES} bytes"
+                "an upload exceeds the group quota of {limit} bytes"
             ));
-            return Chunk::Answer(HostRpcResult::Failed(refused));
+            return Chunk::Abort(refused);
         }
-        buffer.extend_from_slice(&bytes);
+        if let Some(declared) = state.declared
+            && (total > declared || (eof && total != declared))
+        {
+            self.open.remove(upload_id);
+            let refused = ContractError::invalid(format!(
+                "upload {upload_id} size does not match declared length {declared}"
+            ));
+            return Chunk::Abort(refused);
+        }
+        state.next_seq += 1;
+        state.received = total;
         if !eof {
-            return Chunk::Answer(HostRpcResult::UploadAck { seq, receipt: None });
+            return Chunk::Forward { seq, bytes };
         }
-        match self.open.remove(upload_id) {
-            Some((target, bytes)) => Chunk::Store { target, bytes, seq },
-            None => Chunk::Answer(HostRpcResult::Failed(ContractError::internal(
-                "lost upload",
-            ))),
-        }
+        self.open.remove(upload_id);
+        Chunk::Finish { seq, bytes }
     }
 }
