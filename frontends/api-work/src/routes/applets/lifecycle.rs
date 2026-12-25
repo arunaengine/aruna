@@ -426,7 +426,7 @@ pub async fn set_embedding(
 - `guest_deletion_at` in the answer for an applet is the first moment of a deletion. The host node
   sets it within minutes after guests are switched on.
 - A lower number counts from the moment it is shown; until then the earlier number holds. A higher
-  number holds at once. With 0 days, or with guests switched off, the last number goes on.
+  number holds at once. With guests switched off, the last number goes on. 0 days are refused.
 - Files stay while a release pins them, an unfinished run names files of the guest, or the
   submission folder lies in a distributed bucket. Newer versions by others and run results stay."#,
     params(("applet_id" = String, Path, description = "Applet id; an unparseable id is 404")),
@@ -451,6 +451,15 @@ pub async fn set_guests(
     if body.guests.is_some() && !effective_hosting(&state).await?.guests {
         return Err(ServerError::Conflict(
             "this node does not allow guest submissions".to_string(),
+        ));
+    }
+    if body
+        .guests
+        .as_ref()
+        .is_some_and(|guests| guests.expiry_days == 0)
+    {
+        return Err(ServerError::BadRequestReason(
+            "expiry_days must be at least 1".to_string(),
         ));
     }
     let policy = body.guests.map(|guests| guests.policy(auth.user_id));

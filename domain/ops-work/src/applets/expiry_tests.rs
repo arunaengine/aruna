@@ -9,11 +9,12 @@ use aruna_core::applet::expiry::{GuestNote, note_key};
 use aruna_core::applet::record::{
     Applet, GuestPolicy, Lifecycle, SubmissionFile, SubmissionReceipt, applet_key, submission_key,
 };
+use aruna_core::automation::keys::{active_key, firing_key};
 use aruna_core::bucket_read::GetBucketError;
 use aruna_core::calls::{ChildOutcome, IoResult};
 use aruna_core::keyspaces::{
-    ADMIN_AUDIT_KEYSPACE, APPLETS_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
-    WORKFLOW_RUN_KEYSPACE,
+    ADMIN_AUDIT_KEYSPACE, APPLETS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, BLOB_HEAD_KEYSPACE,
+    BLOB_VERSIONS_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::rows::encode;
@@ -377,7 +378,10 @@ fn deletes_are_fenced() {
     pass.next(IoResult::Values(rows.clone())).unwrap();
     let receipts = vec![(key, Value::from(hand_in.to_bytes().unwrap()))];
     pass.next(page(receipts)).unwrap();
+    // No workflow run and no automation run goes on.
     pass.next(page(Vec::new())).unwrap();
+    pass.next(page(Vec::new())).unwrap();
+    pass.next(IoResult::Values(Vec::new())).unwrap();
     let info = aruna_test_harness::s3::bucket_info(applet.group_id, account);
     let info = ChildOutcome::new(Ok::<_, GetBucketError>(info));
     pass.next(IoResult::Child(info)).unwrap();
@@ -424,8 +428,37 @@ async fn running_work_keeps() {
     env.pass(START + 31 * DAY).await;
     assert!(env.stored(&key, version).await && env.receipted(version).await);
     assert!(!env.stored(&other, other_id).await);
+    // Between two stages only the automation run names the file.
     env.set_run(RunState::Succeeded, &key).await;
+    let id = env.applet.applet_id;
+    let row = |value: Vec<u8>| (AUTOMATION_RUNS_KEYSPACE, active_key(id), value.into());
+    let firing = (
+        AUTOMATION_RUNS_KEYSPACE,
+        firing_key(id, id),
+        key.clone().into_bytes().into(),
+    );
+    let rows = vec![row(id.to_bytes().to_vec()), firing];
+    write_entries(&env.context.storage_handle, rows).await;
     env.pass(START + 31 * DAY).await;
+    assert!(env.stored(&key, version).await);
+    write_entries(&env.context.storage_handle, vec![row(Vec::new())]).await;
+    env.pass(START + 31 * DAY).await;
+    assert!(!env.stored(&key, version).await);
+}
+
+// A run that ended without a known result does not keep the files for good, and a clock behind
+// the creation of the applet starts no note.
+#[tokio::test]
+async fn wrong_clock_waits() {
+    let mut env = Env::new().await;
+    env.applet.created_at_ms = START;
+    env.save().await;
+    let (key, version) = env.hand_in(("ab12", true), START, &[]).await;
+    env.set_run(RunState::Unknown, &key).await;
+    env.pass(START - 1).await;
+    env.pass(START + 31 * DAY).await;
+    assert!(env.stored(&key, version).await);
+    env.pass(START + 62 * DAY).await;
     assert!(!env.stored(&key, version).await);
 }
 

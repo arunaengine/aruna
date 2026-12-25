@@ -7,10 +7,13 @@ use aruna_core::applet::expiry::{GuestNote, note_key};
 use aruna_core::applet::record::{
     Applet, Lifecycle, SubmissionReceipt, applet_key, submission_prefix,
 };
+use aruna_core::automation::keys::firing_key;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{APPLETS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
+use aruna_core::keyspaces::{
+    APPLETS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
+};
 use aruna_core::operation::Operation;
 use aruna_core::rows::{PrefixPages, decode, decoded, encoded_row, read_row, values};
 use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
@@ -28,6 +31,8 @@ use ulid::Ulid;
 
 use super::AppletError;
 use super::identity::identity_ids;
+use crate::automations::active_page;
+use crate::automations::firing_reads::decode_ulid;
 
 /// Rows one page reads.
 const PAGE: usize = 256;
@@ -50,7 +55,7 @@ pub struct ExpireGuestsOperation {
     /// The due receipts of the bucket at hand.
     batch: Vec<(Key, SubmissionReceipt)>,
     runs: PrefixPages,
-    /// The rows of the unfinished runs as text.
+    /// The rows of the unfinished workflow and automation runs as text.
     working: Vec<String>,
     last_page: bool,
     deleted: usize,
@@ -62,6 +67,9 @@ enum Step {
     Record,
     Receipts,
     Runs,
+    /// Collects the rows of the automation runs that go on.
+    Active(Vec<(KeySpace, Key)>),
+    Firings,
     Bucket(String),
     Versions(String, BucketInfo, Vec<MembershipQuery>),
     Purge,
@@ -92,6 +100,12 @@ impl Operation for ExpireGuestsOperation {
             Step::Record => self.record_read(values(result)?),
             Step::Receipts => self.receipts_read(result),
             Step::Runs => self.runs_read(result),
+            Step::Active(reads) => self.active_read(reads, result),
+            Step::Firings => {
+                self.working
+                    .extend(result.values()?.iter().flatten().map(text));
+                self.skip_running()
+            }
             Step::Bucket(bucket) => self.bucket_read(bucket, result.child()?),
             Step::Versions(bucket, info, files) => {
                 self.purge((bucket, info), files, result.values()?)
@@ -138,6 +152,10 @@ impl ExpireGuestsOperation {
         let Some(applet) = applet.filter(|applet| applet.lifecycle != Lifecycle::TakenDown) else {
             return Ok(Next::Done(0));
         };
+        // A clock behind the applet's creation is wrong and would start the note too early.
+        if self.now_ms < applet.created_at_ms {
+            return Ok(Next::Done(0));
+        }
         self.note = (note.as_deref().map(decode).transpose()?).unwrap_or_default();
         let days = applet.guests.map_or(0, |policy| policy.expiry_days);
         if days > 0 && self.note.show(days, self.now_ms) {
@@ -195,15 +213,31 @@ impl ExpireGuestsOperation {
 
     fn runs_read(&mut self, result: IoResult) -> Turn {
         for (_, value) in self.runs.take(result)? {
-            if !WorkflowRunRecord::from_bytes(&value)?.state.is_terminal() {
-                (self.working).push(String::from_utf8_lossy(&value).into_owned());
+            if WorkflowRunRecord::from_bytes(&value)?.state.is_active() {
+                self.working.push(text(&value));
             }
         }
         if self.runs.done() {
-            return self.skip_running();
+            self.step = Step::Active(Vec::new());
+            return Ok(Next::Call(active_page(None)));
         }
         self.step = Step::Runs;
         Ok(Next::Call(self.runs.call()))
+    }
+
+    /// An automation run that waits between two stages has no workflow run, but needs its files.
+    fn active_read(&mut self, mut reads: Vec<(KeySpace, Key)>, result: IoResult) -> Turn {
+        let (rows, next) = result.page()?;
+        reads.extend(rows.iter().filter_map(|(key, automation)| {
+            let key = firing_key(decode_ulid(automation)?, decode_ulid(key.get(1..)?)?);
+            Some((AUTOMATION_RUNS_KEYSPACE, key))
+        }));
+        if next.is_some() {
+            self.step = Step::Active(reads);
+            return Ok(Next::Call(active_page(next)));
+        }
+        self.step = Step::Firings;
+        Ok(Next::Call(IoCall::Read(reads)))
     }
 
     /// A run names its files in its inputs, values, output or pins, so a row that holds the
@@ -322,6 +356,10 @@ impl Operation for FirstDeletionOperation {
         let note = decoded::<GuestNote>(result)?;
         Ok(Next::Done(note.and_then(|note| note.due_at(0))))
     }
+}
+
+fn text(row: &Value) -> String {
+    String::from_utf8_lossy(row).into_owned()
 }
 
 /// The hand-in itself and the uploads its form names. A guest wrote those names, so only files
