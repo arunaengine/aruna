@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::structs::storage::blob::BlobHeadKey;
+use aruna_core::structs::storage::distribution::{DistributionBinding, DistributionRevision};
 use aruna_core::user::id::UserId;
 use ulid::Ulid;
 
@@ -232,4 +233,27 @@ fn many_tables_iterate() {
         panic!("every table is admitted without a read");
     };
     assert_eq!((admitted.tables.len(), admitted.incarnation), (100_000, 9));
+}
+
+// A listing here shows only the keys this member holds, so a folder of a distributed bucket is
+// refused; a named file is read wherever it lies.
+#[test]
+fn distributed_folder_refused() {
+    let distributed = || {
+        let mut info = info();
+        info.distribution = Some(DistributionBinding {
+            set_id: Ulid(1),
+            member_id: Ulid(2),
+            incarnation: 9,
+            revision: DistributionRevision::default(),
+        });
+        child(Ok::<_, ReadableError>((info, 9u128)))
+    };
+    let mut folder = operation(vec![("t", prefix("runs/"))]);
+    let refused = folder.next(distributed());
+    assert!(refused.is_err(), "{refused:?}");
+
+    let mut file = operation(vec![("t", key("runs/a.csv"))]);
+    file.next(distributed()).unwrap();
+    assert!(matches!(file.next(allowed()), Ok(Next::Done(_))));
 }
