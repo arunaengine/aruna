@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use std::collections::VecDeque;
+use std::future::poll_fn;
 use std::task::{Context, Poll};
 use tokio::time::Instant;
 use tracing::{trace, warn};
@@ -154,7 +155,7 @@ impl<'a> GroupRun<'a> {
 
     /// Whether no member runs or waits.
     pub(super) fn idle(&self) -> bool {
-        self.running.is_empty() && self.waiting.is_empty()
+        self.running.is_empty() && self.delays.is_empty() && self.waiting.is_empty()
     }
 
     /// One result for each member, as long as none finished.
@@ -166,15 +167,7 @@ impl<'a> GroupRun<'a> {
 
     /// The next finished member; `None` once no member runs.
     async fn next(&mut self) -> Option<(usize, GroupResult)> {
-        match (self.running.is_empty(), self.delays.is_empty()) {
-            (true, true) => None,
-            (false, true) => self.running.next().await,
-            (true, false) => self.delays.next().await,
-            (false, false) => tokio::select! {
-                Some(done) = self.running.next() => Some(done),
-                Some(done) = self.delays.next() => Some(done),
-            },
-        }
+        poll_fn(|cx| self.poll_next(cx)).await
     }
 
     /// Drops pure delay members once the operation has finished and will ignore their wake.
@@ -185,7 +178,14 @@ impl<'a> GroupRun<'a> {
     }
 
     pub(super) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<(usize, GroupResult)>> {
-        self.running.poll_next_unpin(cx)
+        let running = self.running.poll_next_unpin(cx);
+        if matches!(running, Poll::Ready(Some(_))) {
+            return running;
+        }
+        match self.delays.poll_next_unpin(cx) {
+            Poll::Ready(None) => running,
+            delays => delays,
+        }
     }
 
     /// Starts nothing more and waits for the started members, which always finish or stop at
