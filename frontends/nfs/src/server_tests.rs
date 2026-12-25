@@ -17,9 +17,11 @@ use tokio_rustls::TlsConnector;
 use ulid::Ulid;
 
 use super::*;
-use crate::backend::Revocation;
+use crate::backend::{Caller, ObjectRef, OwnerKey, Revocation};
 use crate::mock::MockBackend;
 use crate::rpc::{AuthSys, encode_call, parse_reply};
+use crate::session::Sender;
+use crate::types::share;
 
 /// Bound for every network step, so a broken server fails the test instead of hanging it.
 const STEP: Duration = Duration::from_secs(10);
@@ -299,6 +301,110 @@ async fn loopback_cleartext_allowed() {
     let reply = call(&mut tcp, 4, NULL_PROCEDURE, &[]).await.expect("reply");
     let (xid, accepted, _, stat, _) = parse_reply(reply);
     assert_eq!((xid, accepted, stat), (4, true, 0));
+}
+
+/// A new cleartext connection that answers a NULL call.
+async fn connected(address: SocketAddr) -> TcpStream {
+    let mut tcp = TcpStream::connect(address).await.expect("connect");
+    let reply = call(&mut tcp, 4, NULL_PROCEDURE, &[]).await;
+    assert!(reply.is_some(), "the connection is served");
+    tcp
+}
+
+/// Ends the open of a lost client, whose close waits: its lease ran out when `expired`, else its
+/// binding is deleted. Others still connect meanwhile, and a revoked host is cut off.
+async fn slow_cleanup(expired: bool) {
+    let (backend, fixture) = MockBackend::with_host([1; 32]);
+    let mount_id = fixture.export.mount_id;
+    let object = ObjectRef {
+        mount_id,
+        object_id: backend.add_file(mount_id, "data", b"saved"),
+    };
+    {
+        let mut state = backend.state.lock();
+        state.loopback = Some(fixture.host);
+        state.gated = Some(object.object_id);
+    }
+    let lease = if expired { 0 } else { 90 };
+    let engine = Engine::new(
+        backend.clone(),
+        FilehandleKey::derive(&[6; 32]).expect("key"),
+        EngineConfig {
+            lease: Duration::from_secs(lease),
+            limits: ServerLimits {
+                max_request: 1 << 20,
+                max_response: 1 << 20,
+            },
+            boot: 1,
+            session_key: [4; 32],
+            server_owner: Bytes::from_static(b"server"),
+        },
+    );
+    {
+        let mut tables = engine.tables.lock();
+        let sender = Sender {
+            host_id: fixture.host.host_id,
+            connection: 9,
+            principal: &RpcPrincipal::Anonymous,
+        };
+        let name = Bytes::from_static(b"client");
+        let client = (tables.sessions).exchange(sender, name.clone(), [1; 8], Instant::now());
+        let owner = OwnerKey {
+            client_id: client.expect("client").client_id,
+            owner: name,
+        };
+        let caller = Caller {
+            host: fixture.host,
+            peer: IpAddr::from([127, 0, 0, 1]),
+            export: Arc::new(fixture.export),
+        };
+        let modes = (share::BOTH, 0);
+        tables.states.record_open(owner, object, caller, modes);
+    }
+    let shared = Arc::new(Shared {
+        engine,
+        acceptor: None,
+        limits: Arc::new(RateLimits::default()),
+        registry: ConnectionRegistry::default(),
+        gss: Arc::new(DisabledGssAcceptor),
+        loopback_cleartext: true,
+        max_record: 1 << 20,
+        deadline: STEP,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let (connections, shutdown) = (TaskTracker::new(), CancellationToken::new());
+    let abort = CancellationToken::new();
+    let server = run_server(listener, shared, connections, shutdown.clone(), abort);
+    let server = tokio::spawn(server);
+    if !expired {
+        connected(address).await;
+        let deleted = Revocation::Mount(mount_id);
+        backend.events.send(deleted).expect("subscriber");
+    }
+    let reached = tokio::time::timeout(STEP, backend.reached.notified()).await;
+    reached.expect("the cleanup closes the open");
+    let mut other = connected(address).await;
+    let revoked = Revocation::Host(fixture.host.host_id);
+    backend.events.send(revoked).expect("subscriber");
+    let read = tokio::time::timeout(STEP, read_record(&mut other, 1 << 20)).await;
+    let read = read.expect("a revoked host is cut off in time");
+    assert!(!matches!(read, Ok(Some(_))));
+    shutdown.cancel();
+    backend.gate.notify_one();
+    let ended = tokio::time::timeout(STEP, server).await;
+    ended.expect("the server ends").expect("no panic");
+    assert_eq!(backend.state.lock().closes, 1, "the cleanup ran to its end");
+}
+
+#[tokio::test]
+async fn slow_expiry_accepts() {
+    slow_cleanup(true).await;
+}
+
+#[tokio::test]
+async fn slow_revocation_accepts() {
+    slow_cleanup(false).await;
 }
 
 // Revoking the host closes its established connection at once, without another request.
