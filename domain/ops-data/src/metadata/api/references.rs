@@ -168,6 +168,12 @@ impl Operation for ReferenceEntriesOperation {
     }
 }
 
+/// A place right behind `id` for a cursor that must not name a hidden document. Only an id of the
+/// same millisecond, the same shard and the same first half of its random part could be passed over.
+fn behind(id: Ulid) -> Ulid {
+    Ulid(id.0 | 0xff_ffff)
+}
+
 #[derive(Debug, PartialEq)]
 enum ReferencesStage {
     Backlinks,
@@ -176,14 +182,16 @@ enum ReferencesStage {
 }
 
 /// Reads one local page of the live and readable documents that name the request's IRI, by id after
-/// `after`. It goes on past hidden ones, and its cursor names a document of the page. An empty
-/// first page for a known graph IRI, or `resolve`, returns one predicate-less summary.
+/// `after`. It goes on past hidden ones, and its cursor never names one of them. An empty first
+/// page for a known graph IRI, or `resolve`, returns one predicate-less summary.
 #[derive(Debug, PartialEq)]
 pub struct ReferencesOperation {
     realm_id: RealmId,
     request: MetadataReferencesRequest,
     limit: usize,
     budget: LinkBudget,
+    /// The last document looked at, once the read goes on behind the first rows.
+    passed: Option<Ulid>,
     /// The references of each readable document.
     found: Vec<Vec<MetadataReferenceEntry>>,
     stage: ReferencesStage,
@@ -200,6 +208,7 @@ impl ReferencesOperation {
             request,
             limit,
             budget: REFERENCE_BUDGET,
+            passed: None,
             found: Vec::new(),
             stage: ReferencesStage::Backlinks,
         }
@@ -254,25 +263,26 @@ impl ReferencesOperation {
         next_after: Option<Ulid>,
     ) -> Result<Next<MetadataReferencesExecution>, MetadataApiError> {
         if self.found.len() < self.limit && next_after.is_some() {
+            self.passed = next_after;
             return self.backlinks((next_after, REFERENCES_MAX_LIMIT));
         }
         if self.found.is_empty() && self.request.after.is_none() {
             return self.graph();
         }
-        Ok(Next::Done(self.done(next_after.is_some())))
-    }
-
-    fn done(&mut self, more: bool) -> MetadataReferencesExecution {
-        let more = more || self.found.len() > self.limit;
+        let more = next_after.is_some() || self.found.len() > self.limit;
         self.found.truncate(self.limit);
         let last = (self.found.last()).and_then(|entries| entries.first());
         let last = last.and_then(|entry| Ulid::from_string(&entry.document_id).ok());
+        Ok(Next::Done(self.done(last.filter(|_| more))))
+    }
+
+    fn done(&mut self, next_after: Option<Ulid>) -> MetadataReferencesExecution {
         MetadataReferencesExecution {
             references: std::mem::take(&mut self.found)
                 .into_iter()
                 .flatten()
                 .collect(),
-            next_after: last.filter(|_| more),
+            next_after,
         }
     }
 }
@@ -308,9 +318,10 @@ impl Operation for ReferencesOperation {
             ReferencesStage::Backlinks => {
                 let (page, budget) = match result.child::<(BacklinkPage, LinkBudget), _>()? {
                     Ok(read) => read,
-                    // The next page goes on after the last document found, with a new budget.
-                    Err(BacklinkError::BudgetExhausted) if !self.found.is_empty() => {
-                        return Ok(Next::Done(self.done(true)));
+                    // The next page goes on from here with a new budget.
+                    Err(BacklinkError::BudgetExhausted) if self.passed.is_some() => {
+                        let next_after = self.passed.map(behind);
+                        return Ok(Next::Done(self.done(next_after)));
                     }
                     Err(_) => return Err(MetadataApiError::ServiceUnavailable),
                 };
@@ -337,7 +348,7 @@ impl Operation for ReferencesOperation {
             ReferencesStage::Graph => {
                 let entries = result.child::<Vec<MetadataReferenceEntry>, MetadataApiError>()??;
                 self.found.push(entries);
-                Ok(Next::Done(self.done(false)))
+                Ok(Next::Done(self.done(None)))
             }
         }
     }

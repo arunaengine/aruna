@@ -110,8 +110,8 @@ fn backlinks(documents: &[(u64, bool)], more: bool) -> IoResult {
     )))
 }
 
-// A cursor names only a document of the page, so nobody learns the id of a hidden one. The read
-// goes on behind the hidden ones, and what the budget no longer covers is left for the next page.
+// A cursor names no hidden document. The read goes on behind the hidden ones, and what the budget
+// no longer covers is left for the next page.
 #[test]
 fn cursor_names_visible() {
     let mut read = request("https://example.test/object");
@@ -138,6 +138,7 @@ fn cursor_names_visible() {
     let mut references = ReferencesOperation::new(realm(), read);
     references.first().unwrap();
     let mixed = [(1, true), (2, false)];
+    let hidden = Ulid::from_parts(2, 1);
     references.next(backlinks(&mixed, true)).unwrap();
     references.next(checked(&mixed)).unwrap();
     let spent = Err::<(BacklinkPage, LinkBudget), _>(BacklinkError::BudgetExhausted);
@@ -145,5 +146,56 @@ fn cursor_names_visible() {
         panic!("the found references are answered");
     };
     assert_eq!(page.references.len(), 1);
-    assert_eq!(page.next_after, Some(Ulid::from_parts(1, 1)));
+    let next = page.next_after.expect("more may follow");
+    assert!(hidden < next && next < Ulid::from_parts(3, 1));
+}
+
+// More hidden documents name the IRI than one page may look at. Who follows the cursors still
+// reaches the readable one behind them, and no cursor is the id of a hidden one.
+#[tokio::test]
+async fn cursor_passes_hidden() {
+    use aruna_core::storage_entries::{iri_reference_entry, registry_write_entries};
+    use aruna_runner::driver::drive;
+    use aruna_runner::testing::{memory_context, seed_open_access, write_entries};
+
+    let iri = "https://example.test/species";
+    let context = memory_context();
+    let group_id = Ulid::from_parts(7, 1);
+    let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
+    let scope = (crate::tests::metadata_api::TEST_REALM_ID, group_id, node);
+    seed_open_access(&context, scope, "/denied", None, Vec::new()).await;
+    let last = REFERENCE_BUDGET.rows as u64 + 100;
+    let mut hidden = Vec::new();
+    let mut rows = Vec::new();
+    for number in 0..=last {
+        let id = Ulid::from_parts(1_000 + number, u128::from(number) << 30);
+        let mut record = crate::tests::metadata_api::public_record(group_id, id);
+        record.public = number == 0 || number == last;
+        hidden.extend((!record.public).then_some(record.document_id));
+        rows.extend(registry_write_entries(&record).unwrap());
+        let posting = IriIndexRecord {
+            document_id: record.document_id,
+            document_cursor: record.last_event_id,
+            object_iri: iri.to_string(),
+            predicate_iri: "https://schema.org/about".to_string(),
+            subject_iris: Vec::new(),
+        };
+        rows.push(iri_reference_entry(&posting).unwrap());
+    }
+    write_entries(&context.storage_handle, rows).await;
+    let (mut found, mut after) = (0, None);
+    for round in 0.. {
+        let mut read = request(iri);
+        read.after = after;
+        let page = drive(ReferencesOperation::new(scope.0, read), &context).await;
+        let page = page.expect("a page that follows a cursor is answered");
+        found += page.references.len();
+        assert!(page.next_after.is_none_or(|next| !hidden.contains(&next)));
+        assert!(round < 5, "the walk goes on without an end");
+        after = page.next_after;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(found, 2, "one before and one behind the hidden ones");
 }
