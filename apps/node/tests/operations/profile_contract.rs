@@ -213,7 +213,7 @@ async fn validator_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await
     .expect_err("unregistered external Profile must fail closed");
-    assert_profile_code(external, "profile_not_registered");
+    assert_profile_code(external, "profile_iri_invalid");
     assert_eq!(event_count(&unavailable, external_id).await?, 0);
     Ok(())
 }
@@ -935,7 +935,7 @@ async fn rejects_graph_alias() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await
     .expect_err("the graph IRI is not a Profile PID");
-    assert_profile_code(error, "profile_not_registered");
+    assert_profile_code(error, "profile_iri_invalid");
     Ok(())
 }
 

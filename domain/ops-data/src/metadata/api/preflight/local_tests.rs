@@ -200,3 +200,82 @@ fn unreadable_document_hidden() {
     // The document has no status yet, so its references may still be missing.
     assert_eq!(execution.freshness.index_state, MetadataIndexState::Pending);
 }
+
+#[test]
+fn walks_past_limit() {
+    let mut preflight = preflight(Some(auth()), 1);
+    preflight.first().unwrap();
+    let (first, second, third) = (
+        Ulid::from_parts(6, 1),
+        Ulid::from_parts(6, 2),
+        Ulid::from_parts(6, 3),
+    );
+    let posting = |document_id| IriIndexRecord {
+        document_id,
+        document_cursor: Ulid::from_parts(5, 5),
+        predicate_iri: "urn:p".to_string(),
+        object_iri: LOCATION.to_string(),
+        subject_iris: Vec::new(),
+    };
+    let first_page = BacklinkPage {
+        documents: BTreeMap::from([
+            (first, vec![posting(first)]),
+            (second, vec![posting(second)]),
+        ]),
+        next: Some(second),
+    };
+    let backlinks: Result<Backlinks, BacklinkError> = Ok((first_page, PREFLIGHT_BUDGET));
+    preflight.next(child(backlinks)).unwrap();
+    let done_child = |outcome| {
+        aruna_core::events::GroupResult::Done(Box::new(aruna_core::events::Event::Child(outcome)))
+    };
+    let found = |id| ChildOutcome::new(Ok::<_, LiveRecordsError>(Some(record(id))));
+    let records = IoResult::Group(aruna_core::events::GroupEvent::Finished {
+        results: vec![done_child(found(first)), done_child(found(second))],
+    });
+    preflight.next(records).unwrap();
+    let allow = || ChildOutcome::new(Ok::<(), MetadataApiError>(()));
+    let checks = IoResult::Group(aruna_core::events::GroupEvent::Finished {
+        results: vec![done_child(allow()), done_child(allow())],
+    });
+    // Two visible documents exceed limit 1, yet the next backlink page must still be read.
+    let Ok(Next::Call(IoCall::Child(_))) = preflight.next(checks) else {
+        panic!("expected the next backlink page");
+    };
+    let next_backlinks: Result<Backlinks, BacklinkError> = Ok((page(third), PREFLIGHT_BUDGET));
+    preflight.next(child(next_backlinks)).unwrap();
+    let third_record = IoResult::Group(aruna_core::events::GroupEvent::Finished {
+        results: vec![done_child(found(third))],
+    });
+    preflight.next(third_record).unwrap();
+    let denied = ChildOutcome::new(Err::<(), MetadataApiError>(MetadataApiError::NotFound));
+    let third_check = IoResult::Group(aruna_core::events::GroupEvent::Finished {
+        results: vec![done_child(denied)],
+    });
+    let Ok(Next::Call(IoCall::Read(rows))) = preflight.next(third_check) else {
+        panic!("expected the status reads");
+    };
+    assert_eq!(rows.len(), 3);
+    preflight.next(IoResult::Values(vec![None; 3])).unwrap();
+    let pending: Result<PendingRecords, MetadataApiError> = Ok(HashMap::new());
+    preflight.next(child(pending)).unwrap();
+    let empty = || IoResult::Page {
+        rows: Vec::new(),
+        next: None,
+    };
+    preflight.next(empty()).unwrap();
+    let Ok(Next::Call(IoCall::Group(_))) = preflight.next(empty()) else {
+        panic!("expected the title lookup");
+    };
+    let title = ChildOutcome::new(Ok::<Option<String>, MetadataApiError>(Some(
+        "d".to_string(),
+    )));
+    let titles = IoResult::Group(aruna_core::events::GroupEvent::Finished {
+        results: vec![done_child(title)],
+    });
+    let Ok(Next::Done(execution)) = preflight.next(titles) else {
+        panic!("expected the node's answer");
+    };
+    assert!(execution.targets[0].hidden_references_exist);
+    assert!(execution.saturated);
+}

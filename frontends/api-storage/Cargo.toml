@@ -27,6 +27,7 @@ aruna-ops-identity = { workspace = true }
 aruna-ops-work = { workspace = true }
 aruna-runner = { workspace = true }
 base64 = { workspace = true }
+blake3 = { workspace = true }
 hex = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
@@ -69,6 +70,5 @@ aruna-scheduler = { workspace = true }
 tempfile = { workspace = true }
 zip = { workspace = true }
 byteview = { workspace = true }
-blake3 = { workspace = true }
 jsonwebtoken = { workspace = true }
 tower = { workspace = true }

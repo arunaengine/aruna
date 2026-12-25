@@ -573,6 +573,17 @@ fn registered_uses_cache() {
     assert_eq!(findings[0].code, "profile_unavailable");
 }
 
+// An address that can never name a Profile gets its own code: waiting does not help it.
+#[test]
+fn foreign_profile_refused() {
+    let tag = crate_with_tag(Some("https://example.test/profile"));
+    let mut check = ProfileAssessOperation::preview(None, None, tag);
+    let Err(MetadataError::ProfileValidation(findings)) = check.first() else {
+        panic!("expected the refusal");
+    };
+    assert_eq!(findings[0].code, "profile_iri_invalid");
+}
+
 #[test]
 fn private_profile_unregistered() {
     let mut profile = digest_record();

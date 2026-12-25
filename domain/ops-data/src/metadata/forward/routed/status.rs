@@ -67,12 +67,16 @@ impl Operation for RoutedStatusOperation {
     fn next(&mut self, result: IoResult) -> StatusTurn {
         match self.stage {
             RoutedStage::Record => {
-                let record = live_record(result)?;
+                let record =
+                    result.child::<Option<MetadataRegistryRecord>, LiveRecordsError>()??;
                 if self.local_node.is_none() {
+                    let record = record.ok_or(MetadataApiError::NotFound)?;
                     self.stage = RoutedStage::Local;
                     return Ok(Next::Call(IoCall::child(self.local(Some(record)))));
                 }
-                self.expected_revision = record.last_event_id;
+                if let Some(record) = record {
+                    self.expected_revision = record.last_event_id;
+                }
                 self.stage = RoutedStage::Config;
                 Ok(Next::Call(IoCall::child(GetConfigOperation::new(
                     self.realm_id,
