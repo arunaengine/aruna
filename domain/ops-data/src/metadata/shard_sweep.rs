@@ -28,18 +28,19 @@ const SWEEP_PAGE: usize = 256;
 const CACHE_LIMIT: usize = 8;
 
 /// What the sweeps of this process know: the shards the registry was last brought in line with,
-/// and those the previous run saw.
+/// those the previous run saw, and the served ones whose entries are all back.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShardSweep {
     applied: Option<ShardSet>,
     seen: Option<ShardSet>,
+    entered: ShardSet,
 }
 
 type SweepTurn = Result<Next<ShardSweep>, IoError>;
 
-/// One sweep. It acts only once two runs in a row saw the same shards, so reads that began
-/// before a shard left are over, and does nothing while the shards stay the same. A config that
-/// changes meanwhile ends it without an effect on the rest, and the next run starts again.
+/// One sweep. Entries return at once when this node serves their shard. They leave only after two
+/// runs in a row saw the same shards, so reads that began before a shard left are over. A config
+/// that changes meanwhile ends it without an effect on the rest, and the next run starts again.
 #[derive(Debug, PartialEq)]
 pub struct ShardSweepOperation {
     node_id: NodeId,
@@ -49,9 +50,12 @@ pub struct ShardSweepOperation {
     config: Option<(Value, RealmConfigDocument)>,
     kept: ShardSet,
     entering: VecDeque<PlacementRef>,
+    is_settled: bool,
     pages: PrefixPages,
-    /// The received documents that are not in the registry yet.
+    /// The received documents that are not in the registry yet, read before and after `pages`: a
+    /// marker goes only after its entry is written.
     markers: PrefixPages,
+    is_waiting: bool,
     leaving: Vec<(MetadataRegistryRecord, Value)>,
     stage: SweepStage,
 }
@@ -76,8 +80,10 @@ impl ShardSweepOperation {
             config: None,
             kept: ShardSet::default(),
             entering: VecDeque::new(),
+            is_settled: false,
             pages: PrefixPages::new(METADATA_INDEX_KEYSPACE, Vec::new(), SWEEP_PAGE),
-            markers: PrefixPages::new(PENDING_PROJECTION_KEYSPACE, Vec::new(), SWEEP_PAGE),
+            markers: marker_pages(),
+            is_waiting: false,
             leaving: Vec::new(),
             stage: SweepStage::Config,
         }
@@ -138,20 +144,21 @@ impl ShardSweepOperation {
         let config = RealmConfigDocument::from_bytes(&value)
             .map_err(|error| IoError::Codec(error.to_string()))?;
         let keeps = |shard: &PlacementRef| keeps_records(&config, shard, self.node_id, self.now_ms);
-        self.kept = metadata_shards(&config, None)
-            .iter()
-            .filter(keeps)
+        let shards = metadata_shards(&config, None);
+        self.kept = shards.iter().filter(keeps).collect();
+        // The target of an unfinished move may lack changes, so its old entries stay aside.
+        let (served, _) = shards.split_served(&config, self.node_id);
+        self.entering = (served.iter())
+            .filter(|shard| !self.sweep.entered.contains(shard))
             .collect();
         let kept = Some(self.kept.clone());
-        let settled = self.sweep.seen == kept;
+        self.is_settled = self.sweep.seen == kept;
         self.sweep.seen = kept.clone();
-        if self.sweep.applied == kept || !settled {
-            return Ok(Next::Done(std::mem::take(&mut self.sweep)));
+        // A shard may leave again while its entries return, so the registry is read once more.
+        if !self.entering.is_empty() || self.sweep.applied != kept {
+            self.sweep.applied = None;
         }
-        let before = self.sweep.applied.take().unwrap_or_default();
-        self.entering = (self.kept.iter())
-            .filter(|shard| !before.contains(shard))
-            .collect();
+        self.sweep.entered = served;
         self.config = Some((value, config));
         self.next_shard()
     }
@@ -163,8 +170,14 @@ impl ShardSweepOperation {
                 let enter = ShardRecordsOperation::new(self.realm_id, shard);
                 Ok(Next::Call(IoCall::child(enter)))
             }
-            None => self.page(),
+            None if self.is_settled && self.sweep.applied.is_none() => self.read_markers(),
+            None => Ok(Next::Done(std::mem::take(&mut self.sweep))),
         }
+    }
+
+    fn read_markers(&mut self) -> SweepTurn {
+        self.stage = SweepStage::Markers;
+        Ok(Next::Call(self.markers.call()))
     }
 
     fn page(&mut self) -> SweepTurn {
@@ -202,8 +215,8 @@ impl ShardSweepOperation {
         if !self.pages.done() {
             return self.page();
         }
-        self.stage = SweepStage::Markers;
-        Ok(Next::Call(self.markers.call()))
+        self.markers = marker_pages();
+        self.read_markers()
     }
 
     /// The registry matches the shards once no received document of a left shard waits to be
@@ -214,11 +227,14 @@ impl ShardSweepOperation {
             let (document_id, _) = pending_projection_target(key)?;
             document_shard(config, document_id).filter(|shard| !self.kept.contains(shard))
         };
-        let waiting = rows.iter().any(|(key, _)| left(key).is_some());
-        if !waiting && !self.markers.done() {
-            return Ok(Next::Call(self.markers.call()));
+        self.is_waiting |= rows.iter().any(|(key, _)| left(key).is_some());
+        if !self.is_waiting && !self.markers.done() {
+            return self.read_markers();
         }
-        if !waiting {
+        if !self.pages.done() {
+            return self.page();
+        }
+        if !self.is_waiting {
             self.sweep.applied = Some(std::mem::take(&mut self.kept));
         }
         Ok(Next::Done(std::mem::take(&mut self.sweep)))
@@ -241,14 +257,23 @@ impl ShardSweepOperation {
     }
 }
 
+fn marker_pages() -> PrefixPages {
+    PrefixPages::new(PENDING_PROJECTION_KEYSPACE, Vec::new(), SWEEP_PAGE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_core::calls::ChildOutcome;
     use aruna_core::keyspaces::LEFT_RECORD_KEYSPACE;
+    use aruna_core::placement::resolve_shard_holders;
     use aruna_core::storage_entries::{pending_projection_key, registry_write_entries};
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::realm::RealmNodeKind;
     use aruna_core::structs::placement::record::METADATA_HANDLE;
+    use aruna_core::structs::placement::transition::{
+        BucketPlan, PlacementTransition, TransitionLimits, TransitionPlan,
+    };
     use aruna_core::structured_id::{BucketId, MetaResourceId, PlacementHandle, StructuredId};
     use aruna_core::user::id::UserId;
     use aruna_runner::driver::{DriverContext, drive};
@@ -288,6 +313,16 @@ mod tests {
             establishing_event_id: Ulid::from_parts(4, 4),
             last_event_id: Ulid::from_parts(5, 5),
         }
+    }
+
+    /// The id of a document in a shard that only other nodes hold.
+    fn left_document(realm: &RealmConfigDocument) -> Ulid {
+        let left = (metadata_shards(realm, None).iter())
+            .find(|shard| !keeps_records(realm, shard, node(1), 0))
+            .expect("a shard of other nodes");
+        let handle = PlacementHandle::new(METADATA_HANDLE).unwrap();
+        let bucket = BucketId::new(left.shard as u16).unwrap();
+        (MetaResourceId::from_parts(7, handle, bucket, 9).unwrap()).as_ulid()
     }
 
     async fn store_config(context: &DriverContext, config: &RealmConfigDocument) {
@@ -337,11 +372,100 @@ mod tests {
 
         store_config(&context, &config(1)).await;
         let state = sweep(&context, state).await;
-        assert_ne!(state.applied, state.seen);
-        let state = sweep(&context, state).await;
-        assert_eq!(state.applied, Some(all.clone()));
         assert_eq!(rows(&context, METADATA_INDEX_KEYSPACE).await, all.len());
         assert_eq!(rows(&context, LEFT_RECORD_KEYSPACE).await, 0);
+        let state = sweep(&context, state).await;
+        assert_eq!(state.applied, Some(all));
+    }
+
+    // A node that gets a shard back may lack what the other holders changed since. Its old entries
+    // stay aside until the move is finished.
+    #[tokio::test]
+    async fn unfinished_move_waits() {
+        let context = memory_context();
+        let mut realm = config(6);
+        let shard = (metadata_shards(&realm, None).iter())
+            .find(|shard| !keeps_records(&realm, shard, node(1), 0))
+            .expect("a shard of other nodes");
+        let entries = registry_write_entries(&record(shard)).unwrap();
+        write_entries(&context.storage_handle, entries).await;
+        store_config(&context, &realm).await;
+        let state = sweep(&context, ShardSweep::default()).await;
+        let mut state = sweep(&context, state).await;
+        assert_eq!(rows(&context, LEFT_RECORD_KEYSPACE).await, 1);
+
+        let old_holders = resolve_shard_holders(&realm, &shard);
+        let target_holders = [&old_holders[..], &[node(1)]].concat();
+        let plan = TransitionPlan {
+            transition_id: Ulid::from_parts(9, 9),
+            strategy_id: shard.strategy_id,
+            buckets: vec![BucketPlan {
+                bucket: shard.shard,
+                old_holders,
+                target_holders,
+                predecessor_epoch: 0,
+            }],
+            target_map_epoch: 1,
+            limits: TransitionLimits::default(),
+            created_by: node(2),
+            created_at_ms: 1,
+        };
+        (realm.placement_transitions).push(PlacementTransition::new(plan));
+        assert!(keeps_records(&realm, &shard, node(1), 0));
+        store_config(&context, &realm).await;
+        for _ in 0..3 {
+            state = sweep(&context, state).await;
+        }
+        assert_eq!(rows(&context, METADATA_INDEX_KEYSPACE).await, 0);
+        assert_eq!(rows(&context, LEFT_RECORD_KEYSPACE).await, 1);
+    }
+
+    // A document of a left shard is entered right after the sweep read its place in the registry,
+    // and its marker goes with that. The next sweep has to look again.
+    #[test]
+    fn entry_behind_sweep() {
+        let realm = config(6);
+        let actor = Actor {
+            node_id: node(1),
+            user_id: UserId::nil(REALM),
+            realm_id: REALM,
+        };
+        let marker = pending_projection_key(left_document(&realm), Ulid::from_parts(1, 1));
+        let kept = |shard: &PlacementRef| keeps_records(&realm, shard, node(1), 0);
+        let state = ShardSweep {
+            seen: Some(
+                (metadata_shards(&realm, None).iter())
+                    .filter(kept)
+                    .collect(),
+            ),
+            ..ShardSweep::default()
+        };
+        let mut sweep = ShardSweepOperation::new((node(1), REALM), state);
+        let mut turn = sweep.first();
+        let mut is_entered = false;
+        let state = loop {
+            let answer = match turn.expect("the sweep goes on") {
+                Next::Call(IoCall::Read(_)) => {
+                    IoResult::Values(vec![Some(realm.to_bytes(&actor).unwrap().into())])
+                }
+                Next::Call(IoCall::Child(_)) => {
+                    IoResult::Child(ChildOutcome::new(Ok::<bool, IoError>(true)))
+                }
+                Next::Call(IoCall::Page { space, .. }) => {
+                    let waits = space == PENDING_PROJECTION_KEYSPACE && !is_entered;
+                    is_entered |= space == METADATA_INDEX_KEYSPACE;
+                    let rows = (waits.then(|| (marker.clone(), Value::from(Vec::new()))))
+                        .into_iter()
+                        .collect();
+                    IoResult::Page { rows, next: None }
+                }
+                Next::Done(state) => break state,
+                other => panic!("unexpected call: {other:?}"),
+            };
+            turn = sweep.next(answer);
+        };
+        assert!(is_entered);
+        assert_eq!(state.applied, None);
     }
 
     // A document that arrived before its shard left can still be entered after the sweep went
@@ -351,14 +475,9 @@ mod tests {
         let context = memory_context();
         let realm = config(6);
         store_config(&context, &realm).await;
-        let shards = metadata_shards(&realm, None);
-        let left = (shards.iter())
-            .find(|shard| !keeps_records(&realm, shard, node(1), 0))
-            .expect("a shard of other nodes");
-        let handle = PlacementHandle::new(METADATA_HANDLE).unwrap();
-        let bucket = BucketId::new(left.shard as u16).unwrap();
-        let id = MetaResourceId::from_parts(7, handle, bucket, 9).unwrap();
-        let marker = pending_projection_key(id.as_ulid(), Ulid::from_parts(1, 1));
+        let document_id = left_document(&realm);
+        let left = document_shard(&realm, document_id).expect("the id names its shard");
+        let marker = pending_projection_key(document_id, Ulid::from_parts(1, 1));
         let marker = (PENDING_PROJECTION_KEYSPACE, marker, Value::from(Vec::new()));
         write_entries(&context.storage_handle, vec![marker]).await;
 
