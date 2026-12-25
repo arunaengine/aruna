@@ -20,7 +20,7 @@ use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
 };
 use aruna_core::structs::identity::auth::{Actor, AuthContext, NodeCapabilities, Permission};
-use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::Value;
@@ -52,9 +52,11 @@ pub struct SetFederationConfig {
     /// `None` keeps the stored description, or the realm description at first setup.
     /// A given description also replaces the realm description.
     pub description: Option<String>,
-    pub contact: Option<String>,
-    /// Ids of configured OIDC providers to show in the descriptor.
-    pub login_providers: Vec<String>,
+    /// `None` keeps the stored contact, `Some(None)` clears it.
+    pub contact: Option<Option<String>>,
+    /// Ids of configured OIDC providers to show in the descriptor; `None` keeps the stored ones
+    /// that the realm still has.
+    pub login_providers: Option<Vec<String>>,
     pub api_url: Url,
     pub portal_url: Url,
     pub registry_url: Option<Url>,
@@ -349,67 +351,35 @@ impl FederationWrite {
         reducer_state: &AdminDocumentState,
     ) -> Result<FederationSettings, SetFederationError> {
         let config = &self.config;
-        let previous = latest_issued(document, reducer_state);
+        let stored = document.federation.as_ref();
         let description = config.description.clone().unwrap_or_else(|| {
-            let stored = document.federation.as_ref();
             stored.map_or_else(|| document.description.clone(), |s| s.description.clone())
         });
-        let login_providers = config
-            .login_providers
-            .iter()
-            .map(|id| {
-                let provider = document.oidc_providers.iter().find(|p| p.id == *id);
-                provider
-                    .map(|provider| LoginProvider {
-                        id: provider.id.clone(),
-                        issuer: provider.issuer.clone(),
-                    })
-                    .ok_or_else(|| SetFederationError::InvalidSettings {
-                        reason: format!("{id}: no such login provider"),
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let descriptor = RealmDescriptor {
+        let contact = config.contact.clone();
+        let contact = contact.unwrap_or_else(|| stored.and_then(|s| s.contact.clone()));
+        let login_providers = config.login_providers.clone();
+        let login_providers =
+            login_providers.unwrap_or_else(|| stored.map_or_else(Vec::new, |s| kept(s, document)));
+        let draft = FederationDraft {
             realm_id: config.actor.realm_id,
             name: config.name.clone(),
-            description: description.clone(),
-            api_url: config.api_url.clone(),
-            portal_url: config.portal_url.clone(),
-            contact: config.contact.clone(),
-            login_providers,
-            issued_at: config.now.max(previous.saturating_add(1)),
-        };
-        let invalid =
-            |error: aruna_core::federation::FederationError| SetFederationError::InvalidSettings {
-                reason: error.to_string(),
-            };
-        let settings = FederationSettings {
-            name: config.name.clone(),
             description,
-            contact: config.contact.clone(),
-            login_providers: config.login_providers.clone(),
+            contact,
+            login_providers,
             api_url: config.api_url.clone(),
             portal_url: config.portal_url.clone(),
             registry_url: config.registry_url.clone(),
             registration: config.registration,
             accepted_realms: config.accepted_realms.clone(),
-            descriptor: Signed::sign(descriptor, &config.node_capabilities).map_err(invalid)?,
         };
-        settings.validate(&config.actor.realm_id).map_err(invalid)?;
-        Ok(settings)
-    }
-
-    /// With a registry URL, publishes soon instead of at the next 6 hour renewal.
-    fn publication(document: &RealmConfigDocument) -> Option<IoCall> {
-        let has_registry = document
-            .federation
-            .as_ref()
-            .is_some_and(|settings| settings.registry_url.is_some());
-        let shorten = Effect::Task(TaskEffect::ShortenTimer {
-            key: TaskKey::PublishRegistration,
-            after: PUBLISH_SOON,
-        });
-        has_registry.then(|| IoCall::Effect(Box::new(shorten)))
+        sign_settings(
+            draft,
+            document,
+            reducer_state,
+            &config.node_capabilities,
+            config.now,
+        )
+        .map_err(|reason| SetFederationError::InvalidSettings { reason })
     }
 
     /// A failed drain or publication timer leaves the outbox and the renewal retryable.
@@ -419,9 +389,120 @@ impl FederationWrite {
             .take()
             .ok_or(SetFederationError::NotFinished)?;
         let mut calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
-        calls.extend(Self::publication(&output));
+        calls.extend(publication(&output));
         Ok(Next::Then { output, calls })
     }
+}
+
+/// Unsigned federation settings to resolve against the realm's providers and sign.
+pub(super) struct FederationDraft {
+    pub(super) realm_id: RealmId,
+    pub(super) name: String,
+    pub(super) description: String,
+    pub(super) contact: Option<String>,
+    pub(super) login_providers: Vec<String>,
+    pub(super) api_url: Url,
+    pub(super) portal_url: Url,
+    pub(super) registry_url: Option<Url>,
+    pub(super) registration: RegistrationMode,
+    pub(super) accepted_realms: AcceptedRealms,
+}
+
+impl FederationDraft {
+    pub(super) fn from_settings(
+        realm_id: RealmId,
+        settings: &FederationSettings,
+        login_providers: Vec<String>,
+    ) -> Self {
+        Self {
+            realm_id,
+            name: settings.name.clone(),
+            description: settings.description.clone(),
+            contact: settings.contact.clone(),
+            login_providers,
+            api_url: settings.api_url.clone(),
+            portal_url: settings.portal_url.clone(),
+            registry_url: settings.registry_url.clone(),
+            registration: settings.registration,
+            accepted_realms: settings.accepted_realms.clone(),
+        }
+    }
+}
+
+/// Resolves `draft.login_providers`, raises `issued_at` above stored and conflicting descriptors,
+/// then signs and validates the settings.
+pub(super) fn sign_settings(
+    draft: FederationDraft,
+    document: &RealmConfigDocument,
+    reducer_state: &AdminDocumentState,
+    capabilities: &NodeCapabilities,
+    now: u64,
+) -> Result<FederationSettings, String> {
+    let previous = latest_issued(document, reducer_state);
+    let login_providers = draft
+        .login_providers
+        .iter()
+        .map(|id| {
+            let provider = document.oidc_providers.iter().find(|p| p.id == *id);
+            provider
+                .map(|provider| LoginProvider {
+                    id: provider.id.clone(),
+                    issuer: provider.issuer.clone(),
+                })
+                .ok_or_else(|| format!("{id}: no such login provider"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let descriptor = RealmDescriptor {
+        realm_id: draft.realm_id,
+        name: draft.name.clone(),
+        description: draft.description.clone(),
+        api_url: draft.api_url.clone(),
+        portal_url: draft.portal_url.clone(),
+        contact: draft.contact.clone(),
+        login_providers,
+        issued_at: now.max(previous.saturating_add(1)),
+    };
+    let signed = Signed::sign(descriptor, capabilities).map_err(|error| error.to_string())?;
+    let settings = FederationSettings {
+        name: draft.name,
+        description: draft.description,
+        contact: draft.contact,
+        login_providers: draft.login_providers,
+        api_url: draft.api_url,
+        portal_url: draft.portal_url,
+        registry_url: draft.registry_url,
+        registration: draft.registration,
+        accepted_realms: draft.accepted_realms,
+        descriptor: signed,
+    };
+    settings
+        .validate(&draft.realm_id)
+        .map_err(|error| error.to_string())?;
+    Ok(settings)
+}
+
+/// The stored login providers that the realm still has.
+pub(super) fn kept(settings: &FederationSettings, document: &RealmConfigDocument) -> Vec<String> {
+    let exists = |id: &&String| document.oidc_providers.iter().any(|p| p.id == **id);
+    settings
+        .login_providers
+        .iter()
+        .filter(exists)
+        .cloned()
+        .collect()
+}
+
+/// With a registry URL, publishes soon instead of at the next 6 hour renewal.
+pub(super) fn publication(document: &RealmConfigDocument) -> Option<IoCall> {
+    let has_registry = document
+        .federation
+        .as_ref()
+        .is_some_and(|settings| settings.registry_url.is_some());
+    let shorten = Effect::Task(TaskEffect::ShortenTimer {
+        key: TaskKey::PublishRegistration,
+        after: PUBLISH_SOON,
+    });
+    has_registry.then(|| IoCall::Effect(Box::new(shorten)))
 }
 
 /// The highest descriptor issue time among the stored settings and every reducer candidate,
@@ -449,7 +530,7 @@ fn latest_issued(document: &RealmConfigDocument, reducer_state: &AdminDocumentSt
 
 /// Overlays the reducer's materialized federation settings onto the document,
 /// mirroring the replicated materialization in `net::irokle`.
-fn apply_reducer_federation(
+pub(super) fn apply_reducer_federation(
     document: &mut RealmConfigDocument,
     reducer_state: &AdminDocumentState,
 ) {
