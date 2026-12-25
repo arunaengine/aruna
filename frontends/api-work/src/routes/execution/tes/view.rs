@@ -187,12 +187,15 @@ pub(super) fn project_task(
         .iter()
         .filter_map(|input| {
             let container_path = input.container_path.as_ref()?;
+            let url = input_url(record, input, realm_id);
+            // A folder names a prefix; one captured version is a file, whatever its key is.
+            let folder = input.dest_key.ends_with('/') && url.starts_with("s3://");
             Some(TesInput {
                 name: input.name.clone(),
                 description: input.description.clone(),
-                url: Some(input_url(record, input, realm_id)),
+                url: Some(url),
                 path: container_path.clone(),
-                kind: match input.dest_key.ends_with('/') {
+                kind: match folder {
                     true => TesFileType::Directory,
                     false => TesFileType::File,
                 },
