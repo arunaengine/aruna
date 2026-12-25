@@ -452,23 +452,10 @@ fn apply_reducer_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::realm::set_federation::tests::{actor, realm_key};
     use aruna_core::calls::ChildOutcome;
-    use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
-    use aruna_core::user::id::UserId;
+    use aruna_core::structs::identity::realm::RealmNodeKind;
     use ulid::Ulid;
-
-    fn realm_key() -> ed25519_dalek::SigningKey {
-        ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
-    }
-
-    fn actor() -> Actor {
-        let realm_id = RealmId::from_bytes(realm_key().verifying_key().to_bytes());
-        Actor {
-            node_id: iroh::SecretKey::from_bytes(&[1u8; 32]).public(),
-            user_id: UserId::local(Ulid::from_bytes([1u8; 16]), realm_id),
-            realm_id,
-        }
-    }
 
     fn provider(id: &str, issuer: &str) -> OidcProviderConfig {
         OidcProviderConfig {

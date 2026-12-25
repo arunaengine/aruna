@@ -543,4 +543,4 @@ pub(super) fn apply_reducer_federation(
 
 #[cfg(test)]
 #[path = "set_federation_tests.rs"]
-mod tests;
+pub(super) mod tests;

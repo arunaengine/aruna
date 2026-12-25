@@ -17,11 +17,11 @@ use aruna_runner::testing::memory_context;
 use ed25519_dalek::SigningKey;
 use ulid::Ulid;
 
-fn realm_key() -> SigningKey {
+pub(crate) fn realm_key() -> SigningKey {
     SigningKey::from_bytes(&[9u8; 32])
 }
 
-fn actor() -> Actor {
+pub(crate) fn actor() -> Actor {
     let realm_id = RealmId::from_bytes(realm_key().verifying_key().to_bytes());
     Actor {
         node_id: iroh::SecretKey::from_bytes(&[1u8; 32]).public(),
