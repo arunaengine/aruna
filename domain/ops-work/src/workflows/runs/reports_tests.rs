@@ -276,9 +276,12 @@ async fn reports_time_changes() {
         assert!(time[field].is_u64(), "{field}: {time}");
     }
     assert!(time["critical_path"].is_array() && time["steps"].is_array());
-    let changes = drive(RunChangesOperation::new(&alice, plain.run_id), context)
-        .await
-        .unwrap();
+    let changes = drive(
+        RunChangesOperation::new(&alice, runs.fixture.node, plain.run_id),
+        context,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         (changes["changed"].as_bool(), &changes["recorded"]),
         (Some(false), &Value::Null)
@@ -321,9 +324,12 @@ async fn reports_time_changes() {
         (time["source"].as_str(), time["ended"].as_u64()),
         (Some("uwe"), Some(5))
     );
-    let changes = drive(RunChangesOperation::new(&alice, run.run_id), context)
-        .await
-        .unwrap();
+    let changes = drive(
+        RunChangesOperation::new(&alice, runs.fixture.node, run.run_id),
+        context,
+    )
+    .await
+    .unwrap();
     assert_eq!(changes["recorded"], recorded);
     let html = drive(RunReportOperation::new(&alice, run.run_id), context)
         .await
@@ -331,6 +337,75 @@ async fn reports_time_changes() {
     assert_eq!(html, "<html>uwe</html>");
     let hidden = RunReportOperation::new(&runs.fixture.stranger, run.run_id);
     assert_eq!(drive(hidden, context).await, Err(CatalogError::NotFound));
+}
+
+// A replica copy's pinned input held on this node is checked locally under this node's rights.
+#[tokio::test]
+async fn checks_here_pin() {
+    use aruna_core::structs::execution::workflow::workflow_permission_path;
+    use aruna_core::structs::identity::auth::{PathRestriction, Permission};
+    use aruna_core::structs::storage::blob::group_permission_path;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let here = runs.fixture.node;
+    let origin = aruna_ops_identity::testing::node(9);
+    assert_ne!(origin, here);
+    let mut copy = ended(&runs, json!({"message": "Hola"}), false).await;
+    copy.run_id = Ulid::from_bytes([67; 16]);
+    copy.lineage = copy.run_id;
+    copy.node_id = origin;
+    copy.inputs_json = Some(
+        json!({
+            "reads": {
+                "bucket": "results",
+                "key": "a.txt",
+                "version_id": Ulid::from_bytes([12; 16]).to_string(),
+                "source_node_id": here.to_string(),
+            }
+        })
+        .to_string(),
+    );
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(copy.run_id).to_vec(),
+        copy.to_bytes().unwrap(),
+    )
+    .await;
+
+    let changes = drive(
+        RunChangesOperation::new(&runs.fixture.alice, here, copy.run_id),
+        context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(changes["changed"], true, "{changes}");
+    assert_eq!(changes["changes"][0]["summary"], "the input was deleted");
+
+    // Access restricted to the origin node's data path cannot read this node's input.
+    let (realm, group) = (runs.fixture.alice.realm_id, runs.fixture.group_a);
+    let mut origin_only = runs.fixture.alice.clone();
+    origin_only.path_restrictions = Some(vec![
+        PathRestriction {
+            pattern: workflow_permission_path(realm, group),
+            permission: Permission::READ,
+        },
+        PathRestriction {
+            pattern: format!("{}/**", group_permission_path(realm, group, origin)),
+            permission: Permission::READ,
+        },
+    ]);
+    let denied = drive(
+        RunChangesOperation::new(&origin_only, here, copy.run_id),
+        context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        denied["changes"][0]["summary"], "the input is no longer readable",
+        "{denied}"
+    );
 }
 
 // A run that ended without a logged end is dated by its records, whatever an earlier run logged.
@@ -714,4 +789,43 @@ fn validates_uwe_crate() {
         .collect();
     assert!(blocking.is_empty(), "{blocking:#?}");
     assert!(report.structural.is_empty(), "{:#?}", report.structural);
+}
+
+// A replica copy's inputs held on its origin node must not be checked against this node's
+// local buckets under the origin node's permission path.
+#[tokio::test]
+async fn replica_changes_local() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.clone();
+    let origin = aruna_ops_identity::testing::node(9);
+    assert_ne!(origin, runs.fixture.node);
+    let mut copy = ended(&runs, json!({"message": "Hola"}), false).await;
+    copy.run_id = Ulid::from_bytes([66; 16]);
+    copy.lineage = copy.run_id;
+    copy.node_id = origin;
+    copy.inputs_json = Some(
+        json!({
+            "reads": {
+                "bucket": "origin-only",
+                "key": "a.txt",
+                "version_id": Ulid::from_bytes([12; 16]).to_string(),
+            }
+        })
+        .to_string(),
+    );
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(copy.run_id).to_vec(),
+        copy.to_bytes().unwrap(),
+    )
+    .await;
+    let changes = drive(
+        RunChangesOperation::new(&alice, runs.fixture.node, copy.run_id),
+        context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(changes["changed"], false, "{changes}");
 }

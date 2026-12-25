@@ -210,7 +210,7 @@ pub async fn run_changes(
     RealmAuth(auth): RealmAuth,
     Path(run): Path<String>,
 ) -> ServerResult<Json<Value>> {
-    let changes = RunChangesOperation::new(&auth, run_id(&run)?);
+    let changes = RunChangesOperation::new(&auth, state.get_node_id(), run_id(&run)?);
     let answer = drive(changes, &state.get_ctx())
         .await
         .map_err(catalog_error)?;
