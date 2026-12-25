@@ -457,6 +457,57 @@ outputs:
     host.finished().await.expect("a clean end");
 }
 
+const PRINTING: &str = r#"process SAY {
+    container 'debian:stable-slim'
+
+    output:
+    stdout
+
+    script:
+    'seq 20000'
+}
+
+process COUNT {
+    container 'debian:stable-slim'
+
+    input:
+    val said
+
+    output:
+    path 'count.txt'
+
+    script:
+    "echo said ${said.size()} from ${said.take(3).trim()} > count.txt"
+}
+
+workflow {
+    COUNT(SAY())
+}
+"#;
+
+// A Nextflow step gets the whole text that another one printed, also when it is longer than the
+// end of it that a node answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passes_long_stdout() {
+    for lines in [3, 20_000] {
+        let mut start = snakemake_start();
+        start.source = source(&[("main.nf", PRINTING)]);
+        start.entrypoint = "main.nf".into();
+        start.language = Some(WorkflowLanguage::Nextflow);
+        let printed: String = (1..=lines).map(|line| format!("{line}\n")).collect();
+        let told = format!("echo said {} from 1", printed.len());
+        let mut node = MockNode::new(TaskMode::Succeed);
+        node.printed = Some(printed);
+        let node = finished_run("run-printing", start, node).await;
+        let scripts = (node.files.values()).map(|bytes| String::from_utf8_lossy(bytes));
+        let scripts: Vec<_> = scripts.filter(|text| text.contains("echo said")).collect();
+        assert!(
+            matches!(&scripts[..], [one] if one.contains(&told)),
+            "{told}: {scripts:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refuses_ambiguous_settings() {
     let shared = COMPOSED

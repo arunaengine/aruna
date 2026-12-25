@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use aruna_coordinator::{ServeError, ServeOptions, serve_streams};
 use aruna_workflow_contract::host::{
-    DirectoryFile, ListEntry, StartTask, StorageEntry, TaskFinished, TaskOutput, UploadReceipt,
+    DirectoryFile, ListEntry, STDOUT_FILE, StartTask, StorageEntry, TAIL_BYTES, TaskFinished,
+    TaskOutput, UploadReceipt,
 };
 use aruna_workflow_contract::message::RunFinishedPayload;
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
@@ -204,6 +205,8 @@ pub struct MockNode {
     pub away: bool,
     /// The content of every output, in place of one that names its task.
     pub content: Option<&'static str>,
+    /// What every Nextflow task prints, of which the node answers only the end.
+    pub printed: Option<String>,
     pub files: HashMap<String, Vec<u8>>,
     uploads: HashMap<String, (String, Vec<u8>)>,
     pub log: Vec<RunLogEntry>,
@@ -230,6 +233,7 @@ impl MockNode {
             accepted_code: None,
             away: false,
             content: None,
+            printed: None,
             files: HashMap::new(),
             uploads: HashMap::new(),
             log: Vec::new(),
@@ -459,13 +463,20 @@ impl MockNode {
     /// Ends a task with 0 and one made-up file per expected output.
     fn finish(&mut self, task: &StartTask) -> TaskFinished {
         let mut outputs = Vec::new();
+        let mut stdout_tail = format!("ran {}\n", task.name).into_bytes();
+        if let Some(printed) = &self.printed {
+            let start = printed.len().saturating_sub(TAIL_BYTES as usize);
+            stdout_tail = printed.as_bytes()[start..].to_vec();
+        }
         for (index, expected) in task.expected_outputs.iter().enumerate() {
-            if expected.pattern == "cwl.output.json" {
+            let whole = expected.pattern == STDOUT_FILE;
+            if expected.pattern == "cwl.output.json" || (whole && self.printed.is_none()) {
                 continue;
             }
             let query = if self.away { "?node=peer" } else { "" };
             let address = format!("aruna://object/{}-{index}{query}", task.name);
             let content = match self.content {
+                _ if whole => self.printed.clone().unwrap_or_default(),
                 Some(content) => content.to_owned(),
                 None => format!("output {} of {}\n", expected.pattern, task.step_id),
             };
@@ -491,7 +502,7 @@ impl MockNode {
             exit_code: Some(0),
             accepted_code: self.accepted_code,
             outputs,
-            stdout_tail: format!("ran {}\n", task.name).into_bytes(),
+            stdout_tail,
             started: Some(1_700_000_000.5),
             ended: Some(1_700_000_002.0),
             ..TaskFinished::default()

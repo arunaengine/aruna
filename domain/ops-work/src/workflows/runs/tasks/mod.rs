@@ -71,7 +71,9 @@ use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::Key;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
-use aruna_workflow_contract::host::{DirectoryFile, StartTask, TaskFinished, TaskOutput};
+use aruna_workflow_contract::host::{
+    DirectoryFile, STDOUT_FILE, StartTask, TaskFinished, TaskOutput,
+};
 use aruna_workflow_contract::{ContractError, HostRpcResult};
 use byteview::ByteView;
 use pages::{StoredDirPage, page_dir_files};
@@ -424,7 +426,16 @@ impl RunTaskOperation {
     }
 
     fn found(&mut self, hit: Option<CacheHit>) -> TaskNext {
-        let Some(hit) = hit else {
+        let expected = &self.request.expected_outputs;
+        let prints = expected.iter().any(|output| output.pattern == STDOUT_FILE);
+        let whole = |file: &RunFile| file.name == STDOUT_FILE;
+        // An older saved result has only the end of a long standard output.
+        let cut = |hit: &CacheHit| {
+            prints
+                && hit.record.stdout_tail.len() as u64 >= TAIL_BYTES
+                && !hit.record.outputs.iter().any(whole)
+        };
+        let Some(hit) = hit.filter(|hit| !cut(hit)) else {
             return self.queue();
         };
         if !hit.foreign {

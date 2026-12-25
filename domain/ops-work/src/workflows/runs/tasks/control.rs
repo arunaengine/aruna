@@ -22,8 +22,7 @@ use std::collections::BTreeMap;
 use tracing::warn;
 use ulid::Ulid;
 
-/// Bytes of each output stream a finished task keeps.
-pub const TAIL_BYTES: u64 = 64 * 1024;
+pub use aruna_workflow_contract::host::TAIL_BYTES;
 
 /// The control files the uwe wrapper writes, read back after an attempt.
 const CONTROL_FILES: [&str; 7] = [
