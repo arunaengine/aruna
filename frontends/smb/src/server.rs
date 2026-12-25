@@ -215,38 +215,43 @@ impl<B: SmbBackend> Connection<B> {
                 _ => work.push(element),
             }
         }
-        if work.len() == 1 && may_wait(work[0].header.command) {
-            self.spawn_waiting(work.remove(0), session_id);
-            return Ok(());
-        }
         if work.is_empty() {
             return Ok(());
         }
         let lock = Command::Lock.code();
-        if work.iter().any(|element| element.header.command == lock) {
-            self.spawn_compound(work, session_id);
-            return Ok(());
+        let locks = work.iter().any(|element| element.header.command == lock);
+        let changes = work.iter().any(|element| may_copy(element.header.command));
+        let task = if work.len() == 1 && (changes || may_wait(work[0].header.command)) {
+            self.spawn_waiting(work.remove(0), session_id)
+        } else if locks || changes {
+            self.spawn_compound(work, session_id)
+        } else {
+            return self.run_compound(session_id, work).await;
+        };
+        if changes && !locks {
+            // Quick changes keep their order; only a long one lets the next requests overtake it.
+            let _ = tokio::time::timeout(self.shared.config.interim_delay, task).await;
         }
-        self.run_compound(session_id, work).await
+        Ok(())
     }
 
-    /// A compound with a LOCK runs on its own task, so the connection still reads CANCEL and
-    /// the end of the stream while the lock waits; each LOCK is cancellable by its MessageId.
-    fn spawn_compound(self: &Arc<Self>, elements: Vec<Element>, session_id: u64) {
-        let locks: Vec<u64> = elements
-            .iter()
-            .filter(|element| element.header.command == Command::Lock.code())
+    /// A compound that may take long runs on its own task, so the connection still reads CANCEL
+    /// and the end of the stream meanwhile; each LOCK is cancellable by its MessageId.
+    fn spawn_compound(self: &Arc<Self>, elements: Vec<Element>, session_id: u64) -> JoinHandle<()> {
+        let mut state = self.state.lock();
+        let owed: Vec<u64> = (elements.iter())
             .map(|element| element.header.message_id)
             .collect();
-        let mut state = self.state.lock();
-        for message_id in &locks {
+        for element in &elements {
+            let lock = element.header.command == Command::Lock.code();
             let waiting = Waiting {
                 session_id,
                 async_id: None,
                 token: CancellationToken::new(),
-                lock: true,
+                lock,
+                cancellable: lock,
             };
-            state.waiting.insert(*message_id, waiting);
+            state.waiting.insert(element.header.message_id, waiting);
         }
         drop(state);
         let connection = Arc::clone(self);
@@ -258,7 +263,7 @@ impl<B: SmbBackend> Connection<B> {
                 result = connection.run_compound(session_id, elements) => result,
             };
             let mut state = connection.state.lock();
-            for message_id in &locks {
+            for message_id in &owed {
                 state.waiting.remove(message_id);
             }
             drop(state);
@@ -266,7 +271,7 @@ impl<B: SmbBackend> Connection<B> {
                 debug!(reason, "closing SMB connection");
                 connection.closing.cancel();
             }
-        });
+        })
     }
 
     /// Runs compound elements in order, propagating SessionId, TreeId and the created
@@ -329,7 +334,7 @@ impl<B: SmbBackend> Connection<B> {
         Ok(())
     }
 
-    fn spawn_waiting(self: &Arc<Self>, element: Element, session_id: u64) {
+    fn spawn_waiting(self: &Arc<Self>, element: Element, session_id: u64) -> JoinHandle<()> {
         let token = CancellationToken::new();
         self.state.lock().waiting.insert(
             element.header.message_id,
@@ -338,6 +343,7 @@ impl<B: SmbBackend> Connection<B> {
                 async_id: None,
                 token: token.clone(),
                 lock: element.header.command == Command::Lock.code(),
+                cancellable: !may_copy(element.header.command),
             },
         );
         let connection = Arc::clone(self);
@@ -348,7 +354,7 @@ impl<B: SmbBackend> Connection<B> {
                 _ = abort.cancelled() => {}
                 _ = connection.run_waiting(element, session_id, token) => {}
             }
-        });
+        })
     }
 
     /// Answers at once when the work finishes within the interim delay; otherwise sends an
@@ -376,6 +382,10 @@ impl<B: SmbBackend> Connection<B> {
             None => {
                 let async_id = self.interim(&element.header, session_id).await;
                 let Some(async_id) = async_id else {
+                    // The client is gone, but a change that began runs to its end.
+                    if may_copy(element.header.command) {
+                        work.await;
+                    }
                     self.state.lock().waiting.remove(&message_id);
                     return;
                 };
@@ -455,7 +465,7 @@ impl<B: SmbBackend> Connection<B> {
                 .get(&header.message_id)
                 .filter(|waiting| waiting.session_id == session_id)
         };
-        if let Some(waiting) = target {
+        if let Some(waiting) = target.filter(|waiting| waiting.cancellable) {
             waiting.token.cancel();
         }
     }
@@ -1097,6 +1107,15 @@ fn may_wait(command: u16) -> bool {
     matches!(
         Command::from_code(command),
         Some(Command::Read | Command::Write | Command::Lock | Command::Flush)
+    )
+}
+
+/// Commands that may copy a whole file or wait for the bucket. They change files, so they answer
+/// like [`may_wait`] ones but run to their end whatever the client cancels.
+fn may_copy(command: u16) -> bool {
+    matches!(
+        Command::from_code(command),
+        Some(Command::Create | Command::Close | Command::SetInfo)
     )
 }
 

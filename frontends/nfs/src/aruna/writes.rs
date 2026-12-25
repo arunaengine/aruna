@@ -201,7 +201,7 @@ impl ArunaNfsBackend {
         };
         if !self.release_admitted(caller, binding).await? {
             self.revoked_close(binding, object, &slot).await?;
-            self.tables.lock().opens.remove(&key);
+            self.tables.lock().end_open(&key, slot.open_id);
             return Ok(());
         }
         let (close, detached) = self.close_input(binding, object, &slot).await?;
@@ -212,8 +212,9 @@ impl ArunaNfsBackend {
             Err(error) => return Err(status_of(error)),
         };
         let mut tables = self.tables.lock();
-        tables.opens.remove(&key);
-        if let Err(status) = status {
+        if tables.end_open(&key, slot.open_id)
+            && let Err(status) = status
+        {
             tables.closed_errors.insert(key, status);
         }
         status

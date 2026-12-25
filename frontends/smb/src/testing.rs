@@ -92,8 +92,8 @@ pub(crate) struct MockState {
     /// A list cursor whose page fails with a temporary backend error.
     pub failing_page: Option<String>,
     pub adopted: Vec<u64>,
-    /// A path whose lookup and close, or an access key whose admission, wait for `gate` after
-    /// notifying `reached`.
+    /// A path whose lookup, rename and close, or an access key whose admission, wait for `gate`
+    /// after notifying `reached`.
     pub gated: Option<String>,
 }
 
@@ -460,8 +460,9 @@ impl SmbBackend for MockBackend {
         target: &str,
         replace: bool,
     ) -> Result<(), BackendError> {
+        let source = Self::handle_path(&self.state.lock(), handle)?;
+        self.pause(&source).await;
         let mut state = self.state.lock();
-        let source = Self::handle_path(&state, handle)?;
         state.calls.push(format!("rename {source} {target}"));
         if source == target {
             return Ok(());

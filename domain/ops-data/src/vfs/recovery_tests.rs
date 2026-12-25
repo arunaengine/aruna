@@ -821,7 +821,20 @@ fn live_binding_restores() {
     // writer's credential is admitted to write the name again.
     let (mut operation, turn) = hosted(None);
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-    let turn = operation.next(granted());
+    operation.stamp(100);
+    // Its client may never come back to close the file, so the sweep publishes it later.
+    let Ok(Next::Call(IoCall::Write(rows))) = operation.next(granted()) else {
+        panic!("expected the stage with a time to publish it");
+    };
+    let written = NfsStageRecord::from_bytes(&rows[0].2).unwrap();
+    let retry = written.quota_retry.expect("a time to publish");
+    assert_eq!(retry.next_at_ms, 100 + 5 * 60 * 1000);
+    let expected = NfsStageRecord {
+        quota_retry: Some(retry),
+        ..stage(2, None)
+    };
+    assert_eq!(written, expected);
+    let turn = operation.next(IoResult::Done);
     let VfsEffect::RestoreStage(request) = asked(&turn) else {
         panic!("expected the restore");
     };
@@ -865,6 +878,8 @@ fn pool_host_restores() {
             true => {
                 assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
                 let turn = operation.next(granted());
+                assert!(matches!(turn, Ok(Next::Call(IoCall::Write(_)))));
+                let turn = operation.next(IoResult::Done);
                 assert!(matches!(asked(&turn), VfsEffect::RestoreStage(_)));
             }
             false => retained_report(&mut operation, turn),

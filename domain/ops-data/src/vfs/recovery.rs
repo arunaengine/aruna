@@ -24,7 +24,7 @@ use aruna_core::structs::storage::blob::{BucketInfo, incarnation};
 use aruna_core::structs::storage::vfs::{
     BucketScope, CLOSE_TAG, CookiePosition, DetachReason, DirectoryWitness, EnrolledHostRecord,
     FileIdentity, HandleIdentity, NfsMountBinding, NfsMountTarget, NfsStageRecord,
-    PendingCloseRecord, RECEIPT_TAG, ReceiptChange, STAGE_TAG, SealedClose, StageBase,
+    PendingCloseRecord, QuotaRetry, RECEIPT_TAG, ReceiptChange, STAGE_TAG, SealedClose, StageBase,
     StageDisposition, VfsBootState, VfsHandleRow, VfsKey, VfsReceipt, VfsWatchKey,
     decode_handle_id, decode_token,
 };
@@ -34,6 +34,9 @@ use aruna_core::vfs_effects::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use ulid::Ulid;
+
+/// How long the writer of a file that a start restored has to come back and close it.
+const RESTORED_WAIT_MS: u64 = 5 * 60 * 1000;
 
 /// How one attempt ended once its receipt was read after a sync.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -493,6 +496,7 @@ enum ColdStep {
     Host,
     Admit,
     Stage,
+    Scheduled,
     Restored,
     Orphan,
 }
@@ -544,6 +548,11 @@ impl Operation for ColdStartOperation {
                 result.child::<(), VfsError>()??;
                 let (key, record) = self.current.take().ok_or(VfsError::Conflict)?;
                 self.restore_call(key, record)
+            }
+            ColdStep::Scheduled => {
+                result.done()?;
+                let (key, record) = self.current.clone().ok_or(VfsError::Conflict)?;
+                self.restore(key, record)
             }
             // A live row reopens its instance; a retained one is only charged and answers done.
             ColdStep::Restored => match vfs_event(result)? {
@@ -880,8 +889,14 @@ impl ColdStartOperation {
     fn admitted(&mut self, result: IoResult) -> ColdTurn {
         match grant_of(result) {
             Ok(_) => {
-                let (key, record) = self.current.clone().ok_or(VfsError::Conflict)?;
-                self.restore(key, record)
+                // Its writer may never come back to close the file, so the sweep publishes it.
+                let (key, record) = self.current.as_mut().ok_or(VfsError::Conflict)?;
+                record.quota_retry.get_or_insert(QuotaRetry {
+                    attempts: 0,
+                    next_at_ms: self.now_ms.saturating_add(RESTORED_WAIT_MS),
+                });
+                let write = IoCall::Write(vec![state_row(key, record)?]);
+                self.call(ColdStep::Scheduled, write)
             }
             Err(error @ (VfsError::Unavailable(_) | VfsError::Storage(_))) => Err(error),
             Err(_) => self.retain_current(),

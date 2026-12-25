@@ -13,7 +13,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -290,6 +290,8 @@ async fn run_server<B: NfsBackend>(
     let mut sweeper = tokio::time::interval(period);
     sweeper.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut subscribed = true;
+    // Ending lost state may publish a large file, so it runs beside the accept loop.
+    let mut cleanups = JoinSet::new();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
@@ -309,7 +311,15 @@ async fn run_server<B: NfsBackend>(
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             },
-            _ = sweeper.tick() => shared.engine.sweep(Instant::now()).await,
+            Some(ended) = cleanups.join_next() => {
+                if let Err(error) = ended {
+                    warn!(%error, "NFS cleanup failed");
+                }
+            }
+            _ = sweeper.tick() => {
+                let shared = shared.clone();
+                cleanups.spawn(async move { shared.engine.sweep(Instant::now()).await });
+            }
             revocation = revocations.recv(), if subscribed => match revocation {
                 Ok(revocation) => {
                     if let crate::backend::Revocation::Host(host_id)
@@ -317,7 +327,8 @@ async fn run_server<B: NfsBackend>(
                     {
                         shared.registry.close_host(*host_id);
                     }
-                    shared.engine.revoke(&revocation).await;
+                    let shared = shared.clone();
+                    cleanups.spawn(async move { shared.engine.revoke(&revocation).await });
                 }
                 Err(RecvError::Lagged(missed)) => {
                     // A missed host revocation or key rotation fails closed: clients reconnect.
@@ -328,6 +339,7 @@ async fn run_server<B: NfsBackend>(
             },
         }
     }
+    while cleanups.join_next().await.is_some() {}
 }
 
 /// The stream a connection serves after admission.

@@ -484,8 +484,16 @@ impl SessionTable {
         }
     }
 
-    /// Clients whose lease ran out at `now`.
-    pub fn expired(&self, now: Instant, lease: Duration) -> Vec<u64> {
+    /// Clients whose lease ran out at `now`. A request that still runs renews the lease, since its
+    /// client may not get another one through before the answer.
+    pub fn expired(&mut self, now: Instant, lease: Duration) -> Vec<u64> {
+        for session in self.sessions.values() {
+            if session.slots.iter().any(|slot| slot.busy)
+                && let Some(client) = self.clients.get_mut(&session.client_id)
+            {
+                client.renewed = client.renewed.max(now);
+            }
+        }
         self.clients
             .values()
             .filter(|client| now.saturating_duration_since(client.renewed) > lease)

@@ -5,6 +5,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use aruna_core::cursor::position_text;
 use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::workspace_credential_id;
@@ -17,6 +18,7 @@ use aruna_ops_data::vfs::handles::{ListNext, ListResume};
 use aruna_ops_data::vfs::{EnrollHostOperation, RevokeHostOperation, RotateHostOperation};
 use aruna_ops_data::vfs::{EnrollInput, HostChange};
 use aruna_runner::driver::drive;
+use aruna_runner::position::{open_position, seal_position};
 use aruna_runner::testing::{memory_context, write_value};
 
 use super::admit::host_allows;
@@ -686,6 +688,37 @@ async fn retried_close_repeats() {
     assert!(backend.tables.lock().closed_errors.is_empty());
 }
 
+// A client that came back opens its file again while the server still saves the lost open. The
+// end of the old open leaves the new one, or its unsaved writes would be dropped unnoticed.
+#[test]
+fn reopened_file_stays() {
+    let object = ObjectRef {
+        mount_id: Ulid::from_parts(2, 1),
+        object_id: 5,
+    };
+    let key = (object, client_owner(b"owner"));
+    let (lost, reopened) = (Ulid::from_parts(8, 1), Ulid::from_parts(8, 2));
+    let slot = OpenSlot {
+        open_id: reopened,
+        instance_id: 3,
+        key: "a".to_string(),
+        write: true,
+        identity: HandleIdentity::File(FileIdentity::Committed {
+            life_id: Ulid::from_parts(8, 3),
+        }),
+        version_id: None,
+        size: 4,
+        access: share::BOTH,
+        deny: 0,
+    };
+    let mut tables = Tables::default();
+    tables.opens.insert(key.clone(), slot);
+    assert!(!tables.end_open(&key, lost));
+    assert!(tables.opens.contains_key(&key), "the new open was dropped");
+    assert!(tables.end_open(&key, reopened));
+    assert!(tables.opens.is_empty());
+}
+
 // A close through a deleted binding, or one whose host is gone, never publishes through it;
 // a release that could not end the open keeps it, so the engine retries it.
 #[tokio::test]
@@ -967,8 +1000,15 @@ fn read_lock_checks() {
 #[test]
 fn hidden_pages_skipped() {
     assert_eq!(resume_after(ListNext::End, &ListResume::Start), Ok(None));
-    let sealed = resume_after(ListNext::Sealed("s".to_string()), &ListResume::Start);
-    assert_eq!(sealed, Ok(Some(ListResume::Sealed(b"s".to_vec()))));
+    let text = position_text(&seal_position(b"hidden/key").expect("sealed"));
+    let sealed = resume_after(ListNext::Sealed(text), &ListResume::Start);
+    let Ok(Some(ListResume::Sealed(sealed))) = sealed else {
+        panic!("unexpected position {sealed:?}");
+    };
+    let opened = open_position(&sealed);
+    assert_eq!(opened.as_deref(), Some(&b"hidden/key"[..]), "it opens");
+    let foreign = resume_after(ListNext::Sealed("s".to_string()), &ListResume::Start);
+    assert_eq!(foreign, Err(NfsStat4::BadCookie));
     let first = resume_after(ListNext::After("a".to_string()), &ListResume::Start);
     assert_eq!(first, Ok(Some(ListResume::After("a".to_string()))));
     let before = ListResume::After("b".to_string());

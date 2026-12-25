@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::cursor::position_bytes;
 use aruna_core::structs::storage::vfs::{
     BucketScope, DirectoryWitness, ExclusiveCreate, FileIdentity, HandleIdentity, HandleKind,
     NfsMountBinding, NfsMountTarget,
@@ -160,7 +161,10 @@ impl ArunaNfsBackend {
             resume = match listing.next {
                 ListNext::End => return Err(VfsError::NotFound),
                 ListNext::After(name) => ListResume::After(name),
-                ListNext::Sealed(sealed) => ListResume::Sealed(sealed.into_bytes()),
+                ListNext::Sealed(sealed) => {
+                    let sealed = position_bytes(&sealed).ok_or(VfsError::BadCookie)?;
+                    ListResume::Sealed(sealed)
+                }
             };
         }
     }
@@ -663,7 +667,10 @@ pub(super) fn resume_after(
 ) -> Result<Option<ListResume>, NfsStat4> {
     match (next, previous) {
         (ListNext::End, _) => Ok(None),
-        (ListNext::Sealed(sealed), _) => Ok(Some(ListResume::Sealed(sealed.into_bytes()))),
+        (ListNext::Sealed(sealed), _) => {
+            let sealed = position_bytes(&sealed).ok_or(NfsStat4::BadCookie)?;
+            Ok(Some(ListResume::Sealed(sealed)))
+        }
         (ListNext::After(after), ListResume::After(before)) if after <= *before => {
             Err(NfsStat4::ServerFault)
         }
