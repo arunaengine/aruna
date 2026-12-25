@@ -9,6 +9,7 @@ use super::compare::{
     REPLACED, RUNS, SETTLE_PLACEMENT, ShardSum, Weight, short,
 };
 use super::decide::{KEPT_RUNS, hides_compute};
+use super::earlier_rows::{NARROW_LINKS, read_facts, read_link};
 use super::kinds::{Kind, kind_of};
 use super::rows::{OldNode, RowError, decode};
 use crate::bundle::{check_target_path, node_id};
@@ -18,6 +19,7 @@ use crate::repair::cursor_repair::{GraphMeta, GraphRow, graph_clock, graph_meta}
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::auth::LASTING_GRANT_SECS;
+use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes};
 use aruna_core::document::{
     DocumentChange, DocumentSyncRevision, DocumentTarget, ShardManifestEntry,
 };
@@ -52,9 +54,11 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::format::StoredLayout;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::structs::storage::share::{ShareLink, ShareTarget};
 use aruna_core::structs::storage::usage::DIRTY_PREFIX;
 use aruna_core::types::RoleId;
 use aruna_core::user::id::UserId;
+use aruna_storage::storage::sealing::row_aad;
 use blake3::Hasher;
 use byteview::ByteView;
 use commonstorage::backup::BackupError;
@@ -156,6 +160,8 @@ fn write_result(request: CheckRequest) -> Result<(), BackupError> {
 /// bytes for each stored copy and version.
 pub(super) struct Check {
     node: Arc<StoppedNode>,
+    /// Opens the rows that the node seals at rest.
+    row_key: CredentialEncryptionKey,
     request: CheckRequest,
     config: RealmConfigDocument,
     /// The shards of each node by the settings this node has, and its own ones.
@@ -194,6 +200,10 @@ impl Check {
             return Err(refused(format!(
                 "this node cannot be checked:\n- {problems}"
             )));
+        }
+        let own = *check.node.id();
+        if (check.node.get(names::NODE_INFO_KEYSPACE, &own)?).is_none() {
+            check.find(Weight::Left, NO_FACTS, "this node", &hex::encode(own));
         }
         check.find_gaps();
         Ok(check)
@@ -253,10 +263,10 @@ impl Check {
     fn open(request: CheckRequest) -> Result<Self, BackupError> {
         let node = StoppedNode::open(&request)?;
         let state = node.get(names::NODE_STATE_KEYSPACE, names::NODE_STATE_KEY)?;
-        let state = state.map(|state| decode::<PersistedNodeState>(&state));
-        let state = state.transpose().map_err(std::io::Error::other)?;
-        let config = state.map(|state| node.get(names::REALM_CONFIG_KEYSPACE, &state.realm_id.0));
-        let Some(config) = config.transpose()?.flatten() else {
+        let state = state.ok_or_else(|| refused("the node has no identity".to_string()))?;
+        let state: PersistedNodeState = decode(&state).map_err(std::io::Error::other)?;
+        let config = node.get(names::REALM_CONFIG_KEYSPACE, &state.realm_id.0)?;
+        let Some(config) = config else {
             return Err(refused(
                 "the node holds no settings of its realm".to_string(),
             ));
@@ -284,6 +294,7 @@ impl Check {
             held: holders.get(&id.to_string()).cloned().unwrap_or_default(),
             holders,
             node: Arc::new(node),
+            row_key: CredentialEncryptionKey::derive(&state.net_secret_key),
             request,
             config,
             entries: BTreeMap::new(),
@@ -474,6 +485,35 @@ impl Check {
             names::NODE_STATE_KEYSPACE if key == MIGRATION_ROW => {
                 let step = String::from_utf8_lossy(value);
                 self.find(Weight::Left, NOT_READY, "this node", &step);
+            }
+            // Before the first step they have an even older form. Those of others stay behind.
+            names::NODE_INFO_KEYSPACE if !self.node.is_untouched() && key == self.node.id() => {
+                let facts = match self.node.form() {
+                    Form::Old => read_facts(value)?,
+                    Form::New => decode(value)?,
+                };
+                let held = self.entry("keyspace", "node_info", Place::Node);
+                held.count_own("rows", key, &encoded(&facts)?);
+            }
+            names::SHARE_LINK_KEYSPACE => {
+                let link = open_bytes(&self.row_key, value, &row_aad(name, key));
+                let link = link.map_err(RowError::unreadable)?;
+                let link: ShareLink = match self.node.form() {
+                    Form::Old => read_link(&link)?,
+                    Form::New => decode(&link)?,
+                };
+                let is_narrow = match &link.target {
+                    ShareTarget::Dataset {
+                        places, contents, ..
+                    } => places.as_ref().is_some_and(Vec::is_empty) && contents.is_empty(),
+                    _ => false,
+                };
+                if self.node.form() == Form::New && is_narrow && link.revoked_at.is_none() {
+                    let id = link.id.to_string();
+                    self.find(Weight::Left, NARROW_LINKS, "this node", &id);
+                }
+                let held = self.entry("keyspace", "share_links", Place::Node);
+                held.count_own("rows", key, &encoded(&link)?);
             }
             names::S3_BUCKET_KEYSPACE => {
                 let bucket: BucketInfo = decode(value)?;
@@ -1153,6 +1193,9 @@ pub(super) const NO_DEFINITION: &str = "administrator roles without a recorded d
 /// The state of every node between `migrate` and the decision of its realm.
 pub(super) const NOT_READY: &str = "not ready to start, since the realm has not decided yet \
                                     (`realm export`, `realm decide` and `realm take`)";
+/// The first step deletes the facts of a node that name executors or open jobs.
+pub(super) const NO_FACTS: &str = "no facts about the node itself (addresses, executors, labels), \
+                                   which its next start makes anew";
 /// Rows of a node without the first step, which brings them up to date.
 pub(super) const OTHER_ROWS: &str = "rows of an unknown form, which were not compared";
 /// The finding that only the old release can solve.

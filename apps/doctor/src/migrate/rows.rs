@@ -8,7 +8,7 @@ use super::compare::OpenShards;
 use crate::merge::refused;
 use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
-use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes};
+use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes, seal_bytes};
 use aruna_core::errors::ConversionError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, SYNC_SPACE_PREFIX};
@@ -139,6 +139,12 @@ impl OldNode {
         value: &[u8],
     ) -> Result<Vec<u8>, RowError> {
         open_bytes(&self.row_key, value, &row_aad(name, key)).map_err(RowError::unreadable)
+    }
+
+    /// Seals a changed value for its row, as [`Self::open_sealed`] opens it.
+    pub(super) fn seal(&self, name: &str, key: &[u8], plain: &[u8]) -> Result<Vec<u8>, RowError> {
+        let sealed = seal_bytes(&self.row_key, plain, &row_aad(name, key), rand::random());
+        sealed.map_err(RowError::unreadable)
     }
 
     pub(super) fn holds_rows(&self, name: &str) -> Result<bool, BackupError> {

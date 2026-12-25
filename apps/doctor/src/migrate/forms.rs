@@ -73,10 +73,9 @@ use aruna_core::structs::storage::metadata_registry::{
 };
 use aruna_core::structs::storage::mirror_repair::SyncMirrorRecord;
 use aruna_core::structs::storage::multipart::{MultipartPart, MultipartUpload};
-use aruna_core::structs::storage::node_info::NodeInfoDocument;
 use aruna_core::structs::storage::replication_queue::{BlobJobRecord, LiveObligationRecord};
 use aruna_core::structs::storage::routing::GroupStorageRouting;
-use aruna_core::structs::storage::share::{ShareLink, ShareUses};
+use aruna_core::structs::storage::share::ShareUses;
 use aruna_core::structs::storage::storage_purge::{StoragePurgeCheckpoint, StoragePurgeFence};
 use aruna_core::structs::storage::transition::EncryptionTransition;
 use aruna_core::structs::sync_relationship::SyncRelationship;
@@ -208,7 +207,6 @@ pub(super) fn read_row(
         names::REPLICATION_JOB_KEYSPACE => checked(value, BlobJobRecord::from_bytes)?,
         names::REPLICATION_OBLIGATION_KEYSPACE => read::<LiveObligationRecord>(value)?,
         names::REFRESH_JOB_KEYSPACE => read::<ReferenceRefreshRecord>(value)?,
-        names::NODE_INFO_KEYSPACE => checked(value, NodeInfoDocument::from_bytes)?,
         names::NODE_SUBJECT_KEYSPACE => checked(value, NodeSubjectRecord::from_bytes)?,
         names::WATCH_SUBSCRIPTIONS_KEYSPACE => read::<WatchSubscription>(value)?,
         names::STORAGE_ROUTING_KEYSPACE => read::<GroupStorageRouting>(value)?,
@@ -264,7 +262,6 @@ pub(super) fn read_row(
                 Entry::Upload(_) => return Err(RowError::unreadable("it is an upload")),
             }
         }
-        names::SHARE_LINK_KEYSPACE => read::<ShareLink>(&old.open_sealed(name, key, value)?)?,
         names::CONNECTOR_SECRET_KEYSPACE => {
             read::<SourceConnectorSecret>(&old.open_sealed(name, key, value)?)?
         }
@@ -380,11 +377,10 @@ mod tests {
     fn sealed_rows_open() {
         let folder = OldFolder::new(named_kind(), 1);
         let old = folder.open();
-        for name in [names::SHARE_LINK_KEYSPACE, names::CONNECTOR_SECRET_KEYSPACE] {
-            let (key, value) = old.rows(name).unwrap().next().unwrap().unwrap();
-            assert!(read_row(&old, name, &key, &value).unwrap());
-            // A sealed value opens only in its own row.
-            assert!(read_row(&old, name, b"another key", &value).is_err());
-        }
+        let name = names::CONNECTOR_SECRET_KEYSPACE;
+        let (key, value) = old.rows(name).unwrap().next().unwrap().unwrap();
+        assert!(read_row(&old, name, &key, &value).unwrap());
+        // A sealed value opens only in its own row.
+        assert!(read_row(&old, name, b"another key", &value).is_err());
     }
 }

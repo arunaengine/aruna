@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::check::{
-    CHANGED_KEYSPACE, NO_DEFINITION, NO_FILE, NO_FOLDER, NOT_READY, OPEN_CHANGES, OTHER_ROWS,
-    row_hash,
+    CHANGED_KEYSPACE, NO_DEFINITION, NO_FACTS, NO_FILE, NO_FOLDER, NOT_READY, OPEN_CHANGES,
+    OTHER_ROWS, row_hash,
 };
 use crate::error::CliError;
 use crate::merge::refused;
@@ -56,7 +56,8 @@ const ONLY_COUNTED: &str = "Only counted, so that a change of their content stay
                             checkpoint marks and text jobs of documents, and terms and logs of \
                             graphs. After the decision not even the number of marks of replaced \
                             saves of vaults is compared. Files of stored copies count by their \
-                            size alone, unless `check` ran with --hash-files";
+                            size alone, unless `check` ran with --hash-files. The facts of other \
+                            nodes are not taken over, each node announces its own";
 
 /// What the operator has to do before the migration if the nodes still move shards.
 pub(super) const SETTLE_PLACEMENT: &str = "Keep all nodes of the old release running until GET \
@@ -822,7 +823,7 @@ impl Display for Finding {
         } = self;
         let link = match what.as_str() {
             OPEN_CHANGES => return write!(f, "{what} {at}: {number} {first}"),
-            NOT_READY => return write!(f, "{at}, {what}"),
+            NOT_READY | NO_FACTS => return write!(f, "{at}, {what}"),
             NO_DEFINITION => ": ",
             _ => ", the first is ",
         };

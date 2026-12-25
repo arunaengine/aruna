@@ -6,6 +6,9 @@ use super::admin_events::OldAdminEvent;
 use super::rows::{Fate, RowError, Run, decode};
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::auth::LASTING_GRANT_SECS;
+use aruna_core::compute::ExecutorCapability;
+use aruna_core::compute::quota::{ComputeDemandSnapshot, DemandFamily};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::JOB_KEYSPACE;
 use aruna_core::reducer::AdminDocumentState;
 use aruna_core::reducer::revocation::{revoked_token_entry, revoked_token_path};
@@ -24,6 +27,11 @@ use aruna_core::structs::storage::group_backend::{BUCKET_TEMPLATE, GroupStorage}
 use aruna_core::structs::storage::multipart::{
     MultipartChecksumType, MultipartObjectKey, MultipartObjectPart, MultipartObjectSummary,
 };
+use aruna_core::structs::storage::node_info::{
+    AdvertisementEpoch, NodeInfoDocument, NodeUrls, NodeUtilization,
+};
+use aruna_core::structs::storage::share::{ShareLink, ShareTarget};
+use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use aruna_ops_data::transfer::abe_rekey::RekeyProgress;
 use commonstorage::backup::BackupError;
@@ -170,6 +178,87 @@ pub(super) fn renew_roots(run: &mut Run<'_>, name: &str) -> Result<(), BackupErr
         let (root, _path, _config): (SourceRoot, String, BTreeMap<String, String>) = decode(value)?;
         Ok(Renewed::Value(root.to_bytes()?))
     })
+}
+
+/// Nobody noted where the parts of a dataset lay in buckets of other groups when its link was made.
+/// So the link opens none there any more, and its owner has to make a new one for them.
+pub(super) fn renew_links(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
+    let (old, mut narrowed) = (run.old, 0_u64);
+    renew(run, name, |key, value| {
+        let link = read_link(&old.open_sealed(name, key, value)?)?;
+        if !matches!(link.target, ShareTarget::Dataset { .. }) {
+            return Ok(Renewed::Same);
+        }
+        narrowed += u64::from(link.revoked_at.is_none());
+        Ok(Renewed::Value(old.seal(name, key, &link.to_bytes()?)?))
+    })?;
+    if narrowed > 0 {
+        run.notes.push(format!(
+            "{NARROW_LINKS}: {narrowed}. Their owners have to make new ones for the other parts"
+        ));
+    }
+    Ok(())
+}
+
+/// What `migrate` and `check` tell of the links from [`renew_links`] that are not revoked.
+pub(super) const NARROW_LINKS: &str =
+    "links to datasets that open only the buckets of their own group now";
+
+/// Reads the opened row of a link. That of a dataset named nothing but the dataset.
+pub(super) fn read_link(link: &[u8]) -> Result<ShareLink, RowError> {
+    const DATASET: u32 = 3;
+    let ((id, group_id, kind), rest) = postcard::take_from_bytes::<(Ulid, GroupId, u32)>(link)?;
+    if kind != DATASET {
+        return decode(link);
+    }
+    let (document_id, rest) = postcard::take_from_bytes(rest)?;
+    let target = ShareTarget::Dataset {
+        document_id,
+        places: Some(Vec::new()),
+        contents: Vec::new(),
+    };
+    decode(&[&postcard::to_allocvec(&(id, group_id, target))?[..], rest].concat())
+}
+
+/// Keeps only the node's own facts, without the open jobs of its groups, see [`read_facts`]. If the
+/// first step deleted the own row of another node, that one numbers its facts from 1 again, and an
+/// older row here would refuse them. Each node announces its own.
+pub(super) fn renew_facts(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
+    let own = run.old.node;
+    renew(run, name, |key, value| {
+        if key != own.as_bytes() {
+            return Ok(Renewed::Gone);
+        }
+        let facts = read_facts(value)?.to_bytes()?;
+        Ok(match facts == value {
+            true => Renewed::Same,
+            false => Renewed::Value(facts),
+        })
+    })
+}
+
+/// Reads the facts of a node without the open jobs of its groups, which had another form. The node
+/// counts them anew at its start, and until then its row says that some are missing.
+pub(super) fn read_facts(value: &[u8]) -> Result<NodeInfoDocument, RowError> {
+    type Head = (
+        (NodeId, Vec<ExecutorCapability>, BTreeMap<String, String>),
+        (NodeUrls, NodeUtilization, u64, AdvertisementEpoch),
+        [bool; 2],
+    );
+    type OldDemand = (
+        AdvertisementEpoch,
+        Vec<(GroupId, Vec<DemandFamily>, bool)>,
+        bool,
+    );
+    let (_, rest) = postcard::take_from_bytes::<Head>(value)?;
+    let head = &value[..value.len() - rest.len()];
+    let ((epoch, groups, truncated), rest) = postcard::take_from_bytes::<OldDemand>(rest)?;
+    let demand = ComputeDemandSnapshot {
+        epoch,
+        groups: Vec::new(),
+        truncated: truncated || !groups.is_empty(),
+    };
+    decode(&[head, &postcard::to_allocvec(&demand)?, rest].concat())
 }
 
 /// A queued job that runs outside the node waits in a queue of its own now.
