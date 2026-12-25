@@ -1189,109 +1189,6 @@ async fn binds_replica_owner() {
     assert_eq!(err, Err(CatalogError::Forbidden));
 }
 
-// A holder still refuses a foreign non-public workflow, a group reassignment on a stored workflow,
-// and a tool whose group does not match the workflow's group.
-#[tokio::test]
-async fn refuses_private_foreign() {
-    use aruna_core::structs::execution::workflow::{StoredFile, WorkflowFiles, WorkflowVisibility};
-
-    let runs = runs().await;
-    let context = &runs.fixture.context;
-    let (here, gone) = (runs.fixture.node, aruna_ops_identity::testing::node(9));
-    let mut copy = copy_of(&runs.started().await, gone);
-    let wf_id = Ulid::from_bytes([81; 16]);
-    copy.workflow_id = wf_id;
-    copy.group_id = runs.fixture.group_b;
-    let files = WorkflowFiles {
-        files: vec![StoredFile {
-            path: "hello.cwl".into(),
-            content: b"cwlVersion: v1.2\n".to_vec(),
-            executable: false,
-        }],
-    };
-    let ver = WorkflowVersionRecord {
-        workflow_id: wf_id,
-        version: 1,
-        language: StoredWorkflowLanguage::Cwl,
-        entrypoint: "hello.cwl".into(),
-        files: vec!["hello.cwl".into()],
-        digest: aruna_core::workflow::source_digest(&files.source()),
-        commit: None,
-        message: None,
-        uwe_yaml: None,
-        images: Default::default(),
-        inspection: Default::default(),
-        created_by: copy.created_by,
-        created_at_ms: 1,
-    };
-    let mut wf = WorkflowRecord {
-        workflow_id: wf_id,
-        group_id: runs.fixture.group_a,
-        name: "foreign".into(),
-        description: None,
-        language: StoredWorkflowLanguage::Cwl,
-        visibility: WorkflowVisibility::Group,
-        version_count: 1,
-        edam_formats: Vec::new(),
-        created_by: copy.created_by,
-        created_at_ms: 1,
-        updated_at_ms: 1,
-        automation_id: None,
-    };
-    let write = |workflow: ReplicatedWorkflow| WriteReplicaOperation {
-        peer: gone,
-        local: here,
-        run: Box::new(copy.clone()),
-        first_page: 0,
-        pages: encoded(&pages(1)),
-        workflow: Some(workflow),
-        now_ms: 0,
-        step: WriteStep::Read(Vec::new()),
-        kept: 0,
-    };
-    let bundle = |wf: &WorkflowRecord, tools: Vec<Vec<u8>>| ReplicatedWorkflow {
-        workflow: wf.to_bytes().unwrap(),
-        version: ver.to_bytes().unwrap(),
-        source: Some(files.to_bytes().unwrap()),
-        tools,
-        ..ReplicatedWorkflow::default()
-    };
-    // A foreign workflow with Group visibility stays refused.
-    assert_eq!(
-        drive(write(bundle(&wf, Vec::new())), context).await,
-        Err(CatalogError::Forbidden)
-    );
-    // A public foreign workflow carrying a tool of the run's group instead of its own is refused.
-    wf.visibility = WorkflowVisibility::Public;
-    let wrong_tool = ToolRecord {
-        tool_id: "echo".into(),
-        version: "1".into(),
-        group_id: copy.group_id,
-        title: "echo".into(),
-        curation: Default::default(),
-        definition: "{}".into(),
-        files: Vec::new(),
-        created_by: copy.created_by,
-        created_at_ms: 1,
-    };
-    assert_eq!(
-        drive(
-            write(bundle(&wf, vec![wrong_tool.to_bytes().unwrap()])),
-            context,
-        )
-        .await,
-        Err(CatalogError::Forbidden)
-    );
-    // Once stored as group_a's public workflow, a row moving it to group_b is refused.
-    assert_eq!(drive(write(bundle(&wf, Vec::new())), context).await, Ok(1));
-    let mut moved = wf;
-    moved.group_id = copy.group_id;
-    assert_eq!(
-        drive(write(bundle(&moved, Vec::new())), context).await,
-        Err(CatalogError::Forbidden)
-    );
-}
-
 // The run's session survives its stored encoding and the frame that copies the run to a holder.
 #[test]
 fn copies_keep_session() {
@@ -1493,91 +1390,65 @@ async fn keeps_ended_history() {
     assert_eq!(drive(write(&copy), context).await, Ok(1));
     copy.state = RunState::Succeeded;
     assert_eq!(drive(write(&copy), context).await, Ok(1));
+    // The same for a run of another group's workflow that this node holds: it stays untouched.
+    let mut foreign = copy_of(&runs.started().await, gone);
+    foreign.run_id = Ulid::from_bytes([78; 16]);
+    foreign.lineage = foreign.run_id;
+    foreign.group_id = runs.fixture.group_b;
+    let refused = drive(write(&foreign), context).await;
+    assert_eq!(refused, Err(CatalogError::Forbidden));
+    foreign.state = RunState::Succeeded;
+    assert_eq!(drive(write(&foreign), context).await, Ok(1));
 }
 
-// A holder must accept a replicated run of a public workflow owned by another group.
-#[tokio::test]
-async fn copies_public_run() {
-    use crate::workflows::tests::{new_workflow, upload};
-    use aruna_core::effects::StorageEffect;
-    use aruna_core::keyspaces::{WORKFLOW_KEYSPACE, WORKFLOW_VERSION_KEYSPACE};
-    use aruna_core::structs::execution::workflow::{WorkflowVisibility, workflow_key};
-    use aruna_core::structs::execution::workflow_run::RunOutput;
-    use aruna_runner::testing::{read_value, seed_bucket};
-
-    let runs = runs().await;
-    let context = &runs.fixture.context;
-    let (here, gone) = (runs.fixture.node, aruna_ops_identity::testing::node(9));
-    let mut input = new_workflow(
-        runs.fixture.group_a,
-        "public",
-        upload("cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n"),
-    );
-    input.visibility = WorkflowVisibility::Public;
-    let created = runs
-        .fixture
-        .create(&runs.fixture.alice, input)
-        .await
-        .unwrap();
-    seed_bucket(
-        context,
-        "results-b",
-        runs.fixture.group_b,
-        runs.fixture.bob.user_id,
-        Vec::new(),
-    )
-    .await;
-    let mut req = runs.request(None, json!({"message": "hi"}));
-    req.group_id = runs.fixture.group_b;
-    req.workflow_id = created.workflow_id;
-    req.output = Some(RunOutput {
-        bucket: "results-b".into(),
-        prefix: "out/".into(),
-        node_id: None,
-        dataset_json: None,
-    });
-    let started = runs.start(&runs.fixture.bob, req).await.unwrap().record;
-    let wf_key = workflow_key(created.workflow_id);
-    let ver_key = version_key(created.workflow_id, 1);
-    let storage = &context.storage_handle;
-    let bundle = ReplicatedWorkflow {
-        workflow: read_value(storage, WORKFLOW_KEYSPACE, wf_key.to_vec())
-            .await
-            .unwrap()
-            .to_vec(),
-        version: read_value(storage, WORKFLOW_VERSION_KEYSPACE, ver_key.to_vec())
-            .await
-            .unwrap()
-            .to_vec(),
-        source: Some(
-            read_value(storage, WORKFLOW_SOURCE_KEYSPACE, ver_key.to_vec())
-                .await
-                .unwrap()
-                .to_vec(),
-        ),
-        ..ReplicatedWorkflow::default()
-    };
-    let _ = storage
-        .send_storage_effect(StorageEffect::BatchDelete {
-            deletes: vec![
-                (WORKFLOW_KEYSPACE, wf_key),
-                (WORKFLOW_VERSION_KEYSPACE, ver_key.clone()),
-                (WORKFLOW_SOURCE_KEYSPACE, ver_key),
-            ],
-            txn_id: None,
-        })
-        .await;
-    let copy = copy_of(&started, gone);
-    let write = WriteReplicaOperation {
-        peer: gone,
-        local: here,
-        run: Box::new(copy),
-        first_page: 0,
-        pages: encoded(&pages(1)),
-        workflow: Some(bundle),
-        now_ms: 0,
-        step: WriteStep::Read(Vec::new()),
-        kept: 0,
-    };
-    assert_eq!(drive(write, context).await, Ok(1));
+// The workflow goes along with a run of its own group only.
+#[test]
+fn sends_own_workflow() {
+    let record = super::super::tests::sample_run();
+    let mut config = RealmConfigDocument::new(record.realm_id, Vec::new(), 3);
+    for node_id in [aruna_ops_identity::testing::node(1), record.node_id] {
+        config.ensure_node(node_id, RealmNodeKind::Server);
+    }
+    config.seed_default_placement();
+    for (group_id, sent) in [(record.group_id, true), (Ulid::from_bytes([5; 16]), false)] {
+        let workflow = WorkflowRecord {
+            workflow_id: record.workflow_id,
+            group_id,
+            name: "echo".into(),
+            description: None,
+            language: StoredWorkflowLanguage::Cwl,
+            visibility: aruna_core::structs::execution::workflow::WorkflowVisibility::Public,
+            version_count: 1,
+            edam_formats: Vec::new(),
+            created_by: record.created_by,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            automation_id: None,
+        };
+        let rows = vec![
+            Some(workflow.to_bytes().unwrap().into()),
+            Some(b"version".to_vec().into()),
+            None,
+        ];
+        let local = (record.node_id, record.realm_id);
+        let mut send = ReplicateLogOperation::new(record.run_id, local, 0);
+        send.first().unwrap();
+        let stored = IoResult::Values(vec![Some(record.to_bytes().unwrap().into())]);
+        send.next(stored).unwrap();
+        let config = ChildOutcome::new(Ok::<_, GetConfigError>(config.clone()));
+        send.next(IoResult::Child(config)).unwrap();
+        send.next(IoResult::Values(rows)).unwrap();
+        let log = ChildOutcome::new(Ok::<_, CatalogError>(pages(1)));
+        let Next::Call(IoCall::Effect(effect)) = send.next(IoResult::Child(log)).unwrap() else {
+            panic!("a peer request");
+        };
+        let Effect::Net(NetEffect::MetadataRequest(request)) = *effect else {
+            panic!("a metadata request");
+        };
+        let message = decode_message(&request.frame).unwrap();
+        let MetadataTransportMessage::StoreRunLog { workflow, .. } = message else {
+            panic!("a store request");
+        };
+        assert_eq!(workflow.is_some(), sent);
+    }
 }

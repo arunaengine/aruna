@@ -14,8 +14,8 @@ use aruna_core::metadata::protocol::{
 };
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow::{
-    StoredWorkflowLanguage, ToolRecord, WorkflowRecord, WorkflowVersionRecord, WorkflowVisibility,
-    version_key, workflow_key,
+    StoredWorkflowLanguage, ToolRecord, WorkflowRecord, WorkflowVersionRecord, version_key,
+    workflow_key,
 };
 use aruna_core::structs::execution::workflow_run::{
     ChunkKind, ReplicatedWorkflow, WorkflowRunRecord, encode_page,
@@ -134,7 +134,7 @@ impl Operation for ReplicateLogOperation {
             }
             SendStep::Workflow(holders, load_log) => {
                 let mut values = result.values()?.into_iter();
-                let mut workflow = match (values.next().flatten(), values.next().flatten()) {
+                let workflow = match (values.next().flatten(), values.next().flatten()) {
                     (Some(wf), Some(ver)) => Some(ReplicatedWorkflow {
                         workflow: wf.to_vec(),
                         version: ver.to_vec(),
@@ -147,16 +147,13 @@ impl Operation for ReplicateLogOperation {
                     }),
                     _ => None,
                 };
-                let wf_record = workflow
-                    .as_ref()
-                    .and_then(|bundle| WorkflowRecord::from_bytes(&bundle.workflow).ok());
-                // Holders refuse a workflow of another group that is not public any more.
-                let hidden = |(wf, run): (&WorkflowRecord, &WorkflowRunRecord)| {
-                    wf.group_id != run.group_id && wf.visibility != WorkflowVisibility::Public
+                // A copied run brings nothing into the workflows of another group.
+                let own = |bundle: &ReplicatedWorkflow| {
+                    let owner = WorkflowRecord::from_bytes(&bundle.workflow).ok();
+                    let run = self.run.as_ref().map(|run| run.group_id);
+                    owner.is_none_or(|owner| Some(owner.group_id) == run)
                 };
-                if (wf_record.as_ref().zip(self.run.as_ref())).is_some_and(hidden) {
-                    workflow = None;
-                }
+                let workflow = workflow.filter(own);
                 let parsed_ver = workflow
                     .as_ref()
                     .and_then(|bundle| WorkflowVersionRecord::from_bytes(&bundle.version).ok());
@@ -165,10 +162,10 @@ impl Operation for ReplicateLogOperation {
                     .is_some_and(|ver| ver.language == StoredWorkflowLanguage::Uwe);
                 let graph_json = parsed_ver.and_then(|ver| ver.inspection.graph);
                 if is_uwe
-                    && let Some(wf) = wf_record
+                    && let Some(run) = &self.run
                     && let Some(bundle) = workflow
                 {
-                    let groups = Some([wf.group_id].into());
+                    let groups = Some([run.group_id].into());
                     self.step = SendStep::Tools(holders, bundle, graph_json, load_log);
                     return Ok(Next::Call(IoCall::child(
                         ScanOperation::<ToolRecord>::of_groups(groups),

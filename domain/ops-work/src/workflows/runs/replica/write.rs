@@ -13,14 +13,14 @@ use aruna_core::keyspaces::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::row_plan::PlanRows;
 use aruna_core::structs::execution::workflow::{
-    ToolRecord, WorkflowFiles, WorkflowRecord, WorkflowVersionRecord, WorkflowVisibility, tool_key,
-    version_key, workflow_key,
+    ToolRecord, WorkflowFiles, WorkflowRecord, WorkflowVersionRecord, tool_key, version_key,
+    workflow_key,
 };
 use aruna_core::structs::execution::workflow_run::{
     ChunkKind, LogHead, ReplicatedChunk, ReplicatedWorkflow, WorkflowRunRecord, chunk_key,
     decode_page, head_key, page_key, run_key, stage_prefix,
 };
-use aruna_core::types::{GroupId, Key, KeySpace, PageRows, Value};
+use aruna_core::types::{Key, KeySpace, PageRows, Value};
 use aruna_core::workflow::source_digest;
 use aruna_workflow_contract::preflight::RunLogEntry;
 use byteview::ByteView;
@@ -111,9 +111,10 @@ impl Operation for WriteReplicaOperation {
             for tool_bytes in &replicated.tools {
                 let tool =
                     ToolRecord::from_bytes(tool_bytes).map_err(|_| CatalogError::Forbidden)?;
-                if replicated.more {
-                    reads.push(self.staged_tool(transfer, &tool.tool_id, &tool.version));
+                if tool.group_id != self.run.group_id {
+                    return Err(CatalogError::Forbidden);
                 }
+                reads.push(self.tool_row(replicated.more, transfer, &tool.tool_id, &tool.version));
             }
             let mut seen_chunks = BTreeSet::new();
             let mut seen_done = BTreeSet::new();
@@ -137,9 +138,7 @@ impl Operation for WriteReplicaOperation {
                     }
                     match &chunk.kind {
                         ChunkKind::Tool(id, version) => {
-                            if replicated.more {
-                                reads.push(self.staged_tool(transfer, id, version));
-                            }
+                            reads.push(self.tool_row(replicated.more, transfer, id, version));
                         }
                         ChunkKind::Page(number) => {
                             reads.push((RUN_LOG_KEYSPACE, page_key(run_id, *number)));
@@ -276,7 +275,7 @@ impl WriteReplicaOperation {
         }
         for bytes in replicated.tools {
             let tool = ToolRecord::from_bytes(&bytes).map_err(|_| CatalogError::Forbidden)?;
-            self.update_tool(stored, frame, rows, (tool.tool_id, tool.version), &bytes)?;
+            self.update_tool(frame, rows, (tool.tool_id, tool.version), &bytes)?;
         }
         for chunk in replicated.chunks {
             self.apply_chunk(chunk, stored, frame, rows)?;
@@ -369,7 +368,7 @@ impl WriteReplicaOperation {
                 Ok(())
             }
             ChunkKind::Tool(id, version) => {
-                self.update_tool(stored, frame, rows, (id, version), &assembled)
+                self.update_tool(frame, rows, (id, version), &assembled)
             }
             ChunkKind::Page(number) => {
                 if frame.more {
@@ -384,45 +383,28 @@ impl WriteReplicaOperation {
         }
     }
 
-    /// Stages a tool newer than its staged copy while more frames follow, or queues it for
-    /// commit under the workflow's group. A payload naming another tool is refused.
+    /// Writes a tool newer than its current copy: to its staged row while more frames follow, else
+    /// to the catalog. A payload naming another tool is refused.
     fn update_tool(
         &self,
-        stored: &StoredRows,
         frame: &mut Frame,
         rows: &mut PlanRows,
         tool: (String, String),
         bytes: &[u8],
     ) -> Result<(), CatalogError> {
-        let decoded = ToolRecord::from_bytes(bytes).map_err(|_| CatalogError::Forbidden)?;
-        if decoded.tool_id != tool.0 || decoded.version != tool.1 {
-            return Err(CatalogError::Forbidden);
-        }
-        if let Some(wf_bytes) = stored
-            .workflow
-            .as_deref()
-            .or(stored.staged_workflow.as_deref())
-        {
-            let wf = self.run_workflow(wf_bytes)?;
-            if decoded.group_id != wf.group_id {
-                return Err(CatalogError::Forbidden);
-            }
-        }
-        if !frame.more {
-            frame.tools.push((tool.0, tool.1, bytes.to_vec()));
-            return Ok(());
-        }
-        let (space, row) = self.staged_tool(frame.transfer, &tool.0, &tool.1);
+        let (space, row) = self.tool_row(frame.more, frame.transfer, &tool.0, &tool.1);
         let existing = known_row(rows, space, row.clone())?;
-        if let Some(old_bytes) = existing.as_deref()
-            && let Ok(old) = ToolRecord::from_bytes(old_bytes)
-            && old.group_id != decoded.group_id
-        {
-            return Err(CatalogError::Forbidden);
-        }
-        let Some((_, value)) = tool_update(existing.as_deref(), bytes, decoded.group_id)? else {
+        let expected = tool_key(&tool.0, &tool.1, self.run.group_id);
+        let Some((key, value)) = tool_update(existing.as_deref(), bytes, self.run.group_id)? else {
             return Ok(());
         };
+        if key != expected {
+            return Err(CatalogError::Forbidden);
+        }
+        if !frame.more {
+            frame.writes.push((WORKFLOW_TOOL_KEYSPACE, key, value));
+            return Ok(());
+        }
         frame.writes.push((space, row, value));
         if !frame.staged_tools.contains(&tool) {
             frame.staged_tools.push(tool);
@@ -431,12 +413,19 @@ impl WriteReplicaOperation {
         Ok(())
     }
 
-    /// The staged row of a tool for an in-progress transfer.
-    fn staged_tool(&self, transfer: u64, id: &str, version: &str) -> (KeySpace, Key) {
-        let kind = ChunkKind::Tool(id.to_string(), version.to_string());
+    /// The row that holds a tool's current copy: its staged row while more frames follow, else its
+    /// catalog row.
+    fn tool_row(&self, more: bool, transfer: u64, id: &str, version: &str) -> (KeySpace, Key) {
+        if more {
+            let kind = ChunkKind::Tool(id.to_string(), version.to_string());
+            return (
+                RUN_LOG_KEYSPACE,
+                staged_key(self.run.run_id, self.peer, transfer, kind),
+            );
+        }
         (
-            RUN_LOG_KEYSPACE,
-            staged_key(self.run.run_id, self.peer, transfer, kind),
+            WORKFLOW_TOOL_KEYSPACE,
+            tool_key(id, version, self.run.group_id),
         )
     }
 
@@ -505,7 +494,7 @@ impl WriteReplicaOperation {
         mut frame: Frame,
         rows: &mut PlanRows,
     ) -> Result<Next<u32>, CatalogError> {
-        let tool_group = self.publish_catalog(stored, &mut frame)?;
+        self.publish_catalog(stored, &mut frame)?;
         match &frame.run {
             Some(full) => push_run(&mut frame.writes, stored.run.as_ref(), full)?,
             None if !frame.stub => push_run(&mut frame.writes, stored.run.as_ref(), &self.run)?,
@@ -523,9 +512,8 @@ impl WriteReplicaOperation {
             .writes
             .push((RUN_LOG_KEYSPACE, head_key(run_id), head));
         self.kept = frame.head.pages;
-        if !frame.staged_tools.is_empty() || !frame.tools.is_empty() {
-            let group_id = tool_group.ok_or(CatalogError::Forbidden)?;
-            return Ok(self.read_staged(frame, group_id));
+        if !frame.staged_tools.is_empty() {
+            return Ok(self.read_staged(frame));
         }
         let scan = StageScan {
             transfer: frame.transfer,
@@ -539,11 +527,7 @@ impl WriteReplicaOperation {
 
     /// Checks the workflow, version and source rows of a final frame, from chunks, inline payloads
     /// or earlier frames, and writes the ones not stored yet. Each row has at most one source.
-    fn publish_catalog(
-        &self,
-        stored: &StoredRows,
-        frame: &mut Frame,
-    ) -> Result<Option<GroupId>, CatalogError> {
+    fn publish_catalog(&self, stored: &StoredRows, frame: &mut Frame) -> Result<(), CatalogError> {
         if let Some(bytes) = &stored.staged_workflow {
             hold_once(&mut frame.workflow, bytes.to_vec())?;
         }
@@ -558,9 +542,14 @@ impl WriteReplicaOperation {
             stored.version.is_none() && frame.version.is_none(),
             stored.source.is_none() && frame.source.is_none(),
         ];
-        // An ended run whose workflow was deleted keeps its history without catalog rows.
-        if missing.iter().all(|row| *row) && !self.run.state.is_active() {
-            return Ok(None);
+        let owner = stored.workflow.as_deref().map(WorkflowRecord::from_bytes);
+        let foreign = (owner.transpose()?).is_some_and(|owner| owner.group_id != self.run.group_id);
+        let carried = frame.workflow.is_some() || frame.version.is_some() || frame.source.is_some();
+        // An ended run whose workflow was deleted, or belongs to another group, keeps its history
+        // without catalog rows.
+        let absent = missing.iter().all(|row| *row) || (foreign && !carried);
+        if absent && !self.run.state.is_active() {
+            return Ok(());
         }
         // Publish catalog rows and the run together only when every required row is available.
         if missing.iter().any(|row| *row) {
@@ -573,13 +562,11 @@ impl WriteReplicaOperation {
                 self.run_version(bytes)?
             }
         };
-        let mut group_id = match stored.workflow.as_deref() {
-            Some(existing) => Some(self.run_workflow(existing)?.group_id),
-            None => None,
-        };
+        if let Some(existing) = stored.workflow.as_deref() {
+            self.run_workflow(existing)?;
+        }
         if let Some(bytes) = frame.workflow.take() {
-            group_id =
-                Some(self.store_workflow(&bytes, stored.workflow.as_deref(), &mut frame.writes)?);
+            self.store_workflow(&bytes, stored.workflow.as_deref(), &mut frame.writes)?;
         }
         let ver_key = version_key(self.run.workflow_id, self.run.version);
         if let Some(bytes) = frame.version.take() {
@@ -602,7 +589,7 @@ impl WriteReplicaOperation {
                 frame.writes.push(row);
             }
         }
-        Ok(group_id)
+        Ok(())
     }
 
     /// Writes a final frame's workflow row, or raises the stored row's version count to cover this
@@ -612,14 +599,15 @@ impl WriteReplicaOperation {
         bytes: &[u8],
         stored: Option<&[u8]>,
         writes: &mut Vec<(&'static str, Key, ByteView)>,
-    ) -> Result<GroupId, CatalogError> {
+    ) -> Result<(), CatalogError> {
         let mut wf = self.run_workflow(bytes)?;
         let min_count = wf.version_count.max(self.run.version);
         let wf_key = workflow_key(self.run.workflow_id);
         match stored {
             Some(existing_bytes) => {
                 let mut existing = WorkflowRecord::from_bytes(existing_bytes)?;
-                if existing.workflow_id != self.run.workflow_id || existing.group_id != wf.group_id
+                if existing.workflow_id != self.run.workflow_id
+                    || existing.group_id != self.run.group_id
                 {
                     return Err(CatalogError::Forbidden);
                 }
@@ -634,16 +622,13 @@ impl WriteReplicaOperation {
                 writes.push((WORKFLOW_KEYSPACE, wf_key, ByteView::from(wf.to_bytes()?)));
             }
         }
-        Ok(wf.group_id)
+        Ok(())
     }
 
-    /// A workflow row this run may carry: it must decode, name the run's workflow, and belong to
-    /// the run's group or be public.
+    /// A workflow row this run may carry: it must decode and name the run's workflow and group.
     fn run_workflow(&self, bytes: &[u8]) -> Result<WorkflowRecord, CatalogError> {
         let wf = WorkflowRecord::from_bytes(bytes).map_err(|_| CatalogError::Forbidden)?;
-        let allowed =
-            wf.group_id == self.run.group_id || wf.visibility == WorkflowVisibility::Public;
-        if wf.workflow_id != self.run.workflow_id || !allowed {
+        if wf.workflow_id != self.run.workflow_id || wf.group_id != self.run.group_id {
             return Err(CatalogError::Forbidden);
         }
         Ok(wf)
@@ -658,52 +643,42 @@ impl WriteReplicaOperation {
         Ok(ver)
     }
 
-    /// Reads every tool earlier frames staged or this frame carried beside its catalog row, to
-    /// publish the newer copy under the workflow's group.
-    fn read_staged(&mut self, frame: Frame, group_id: GroupId) -> Next<u32> {
+    /// Reads every tool earlier frames staged beside its catalog row, to publish the newer copy.
+    fn read_staged(&mut self, frame: Frame) -> Next<u32> {
         let (run_id, peer, transfer) = (self.run.run_id, self.peer, frame.transfer);
-        let mut tool_reads = Vec::with_capacity(frame.staged_tools.len() * 2 + frame.tools.len());
+        let mut tool_reads = Vec::with_capacity(frame.staged_tools.len() * 2);
         for (id, version) in &frame.staged_tools {
             let kind = ChunkKind::Tool(id.clone(), version.clone());
             tool_reads.push((RUN_LOG_KEYSPACE, staged_key(run_id, peer, transfer, kind)));
-            tool_reads.push((WORKFLOW_TOOL_KEYSPACE, tool_key(id, version, group_id)));
-        }
-        for (id, version, _) in &frame.tools {
-            tool_reads.push((WORKFLOW_TOOL_KEYSPACE, tool_key(id, version, group_id)));
+            tool_reads.push((
+                WORKFLOW_TOOL_KEYSPACE,
+                tool_key(id, version, self.run.group_id),
+            ));
         }
         self.step = WriteStep::ReadTools(Box::new(CommitState {
             transfer,
-            group_id,
             tools: frame.staged_tools,
-            inline: frame.tools,
             writes: frame.writes,
             deletes: frame.deletes,
         }));
         Next::Call(IoCall::Read(tool_reads))
     }
 
-    /// Publishes each staged or inline tool unless the catalog or this frame holds a newer copy,
-    /// then reclaims every staged row of this peer.
+    /// Publishes each staged tool unless the catalog or this frame holds a newer copy, then
+    /// reclaims every staged row of this peer.
     fn merge_tools(
         &mut self,
         mut commit: CommitState,
         values: Vec<Option<Value>>,
     ) -> Result<Next<u32>, CatalogError> {
         let mut values = values.into_iter();
-        let mut pending = Vec::with_capacity(commit.tools.len() + commit.inline.len());
         for (id, version) in commit.tools {
             let staged = values.next().flatten();
             let existing = values.next().flatten();
-            if let Some(bytes) = staged {
-                pending.push((id, version, bytes.to_vec(), existing));
-            }
-        }
-        for (id, version, bytes) in commit.inline {
-            let existing = values.next().flatten();
-            pending.push((id, version, bytes, existing));
-        }
-        for (id, version, bytes, existing) in pending {
-            let expected = tool_key(&id, &version, commit.group_id);
+            let Some(bytes) = staged else {
+                continue;
+            };
+            let expected = tool_key(&id, &version, self.run.group_id);
             let prior = commit
                 .writes
                 .iter()
@@ -711,7 +686,7 @@ impl WriteReplicaOperation {
             let base = prior
                 .map(|idx| commit.writes[idx].2.as_ref())
                 .or(existing.as_deref());
-            if let Some((key, value)) = tool_update(base, &bytes, commit.group_id)? {
+            if let Some((key, value)) = tool_update(base, &bytes, self.run.group_id)? {
                 if key != expected {
                     return Err(CatalogError::Forbidden);
                 }
@@ -897,9 +872,7 @@ pub(super) enum WriteStep {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct CommitState {
     transfer: u64,
-    group_id: GroupId,
     tools: Vec<(String, String)>,
-    inline: Vec<(String, String, Vec<u8>)>,
     writes: Vec<(&'static str, Key, ByteView)>,
     deletes: Vec<(&'static str, Key)>,
 }
@@ -942,7 +915,6 @@ struct Frame {
     source: Option<Vec<u8>>,
     run: Option<WorkflowRunRecord>,
     staged_tools: Vec<(String, String)>,
-    tools: Vec<(String, String, Vec<u8>)>,
     tools_dirty: bool,
 }
 
