@@ -53,6 +53,29 @@ async fn put_text(node: &Node, key: &str, text: &str) {
         .unwrap();
 }
 
+// A range that moves away during an upload answers like an unreachable one: a visitor learns
+// neither its node nor its bucket's id.
+#[test]
+fn refusal_hides_members() {
+    use aruna_ops_data::distribution::guard::GuardError;
+    use aruna_ops_data::s3::object::put::PutObjectError;
+    use aruna_ops_data::s3::purge_fence::PurgeFenceError;
+    let moved = || GuardError::NotCoordinator {
+        set_id: Ulid::from_bytes([1; 16]),
+        range_id: Ulid::from_bytes([2; 16]),
+        node_id: iroh::SecretKey::from_bytes(&[3; 32]).public(),
+    };
+    for error in [
+        PutObjectError::Distribution(moved()),
+        PurgeFenceError::Distribution(moved()).into(),
+    ] {
+        assert_eq!(
+            code(super::relay::store_refusal(error)),
+            "range_unavailable"
+        );
+    }
+}
+
 fn folder_request(prefix: &str, mode: ShareModeBody) -> CreateShareRequest {
     CreateShareRequest {
         target: ShareTargetBody::Folder {

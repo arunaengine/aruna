@@ -190,6 +190,7 @@ impl TesError {
             ServerError::Unauthorized => Self::unauthorized(),
             ServerError::Forbidden => Self::forbidden("forbidden"),
             ServerError::NotFound => Self::not_found("TES task not found"),
+            ServerError::InternalError(source) => Self::internal(source.to_string()),
             other => Self {
                 status: other.status_code(),
                 message: other.public_message(),

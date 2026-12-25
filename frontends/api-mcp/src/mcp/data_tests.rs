@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::mcp::caller;
-use crate::routes::storage::writes::put_server_error;
+use crate::storage_errors::put_server_error;
 use aruna_ops_data::s3::object::put::PutObjectError;
 use std::sync::Arc;
 
@@ -276,6 +276,41 @@ fn put_errors_mapped() {
     // A write that lost its expected head or guard to a concurrent change is a conflict.
     for error in [PutObjectError::HeadChanged, PutObjectError::FenceTaken] {
         assert!(matches!(put_server_error(error), ServerError::Conflict(_)));
+    }
+}
+
+// A refusal S3 answers clearly is never this node's fault here either, also when a source file
+// is staged, and no answer names the storage backend.
+#[test]
+fn put_refusals_mapped() {
+    use aruna_core::errors::BlobError;
+    use aruna_core::structs::storage::blob::BackendRef;
+    use aruna_core::structs::storage::routing::RoutingError;
+    use aruna_ops_data::distribution::guard::GuardError;
+    use aruna_ops_data::s3::purge_fence::PurgeFenceError;
+    use aruna_ops_data::staging::snapshot::MaterializeSnapshotError;
+    use aruna_ops_identity::placement::policy::gate::PolicyGateError;
+    let refusals = || {
+        let moved = GuardError::RecordMissing(ulid::Ulid::from_bytes([3; 16]));
+        let full = RoutingError::BackendFull(BackendRef::Node("cellar".to_string()));
+        [
+            (PutObjectError::RoutingFailed(full), 409),
+            (PutObjectError::PolicyGate(PolicyGateError::NoSubject), 400),
+            (PutObjectError::PurgeFence(PurgeFenceError::Suspended), 503),
+            (PurgeFenceError::Distribution(moved).into(), 503),
+            (PutObjectError::BlobWriteFailed(BlobError::PathTaken), 503),
+            (PutObjectError::BlobWriteFailed(BlobError::KeyTooLong), 400),
+            (PutObjectError::UsageRebuilding, 503),
+        ]
+    };
+    for (error, status) in refusals() {
+        let answer = put_server_error(error);
+        assert_eq!(answer.status_code(), status, "{answer:?}");
+        assert!(!answer.public_message().contains("cellar"), "{answer:?}");
+    }
+    for (error, status) in refusals() {
+        let answer = ServerError::from(MaterializeSnapshotError::Write(error));
+        assert_eq!(answer.status_code(), status, "{answer:?}");
     }
 }
 

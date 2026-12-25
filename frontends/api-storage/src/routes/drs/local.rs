@@ -8,10 +8,12 @@ use crate::error::ServerError;
 use crate::server::state::ServerState;
 use aruna_core::blob_paths::{ResolvePathsError, ResolvePathsOperation};
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
+use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
-use aruna_core::structs::storage::blob::object_permission_path;
+use aruna_core::structs::storage::blob::{CONTENT_TYPE_KEY, object_permission_path};
 use aruna_ops_data::s3::object::head::{HeadObjectError, HeadObjectInput, HeadObjectOperation};
 use aruna_runner::driver::drive;
+use std::collections::HashMap;
 use tracing::debug;
 
 /// Resolves one version of a bucket on this node, checked on this node's own path.
@@ -78,7 +80,7 @@ pub(super) async fn resolve_local(
         requested_id: requested_id.to_string(),
         size: location.blob_size,
         hashes: location.hashes.clone().into_iter().collect(),
-        source_metadata: head.source_metadata,
+        content_type: content_type(head.metadata, head.source_metadata),
         location: Some(location),
         origin: None,
         holders: Vec::new(),
@@ -174,7 +176,7 @@ pub(super) async fn resolve_content_hash(
             requested_id: requested_id.to_string(),
             size: location.blob_size,
             hashes: location.hashes.clone().into_iter().collect(),
-            source_metadata: head.source_metadata,
+            content_type: content_type(head.metadata, head.source_metadata),
             location: Some(location),
             origin: None,
             holders: Vec::new(),
@@ -200,4 +202,13 @@ async fn can_read_path(
         Err(ServerError::Forbidden) => Ok(false),
         Err(error) => Err(DrsError::internal(error.to_string())),
     }
+}
+
+/// The type stored with an upload, or the one a linked source reported, as S3 answers it.
+fn content_type(
+    mut metadata: HashMap<String, String>,
+    source: Option<SourceMetadata>,
+) -> Option<String> {
+    let stored = metadata.remove(CONTENT_TYPE_KEY);
+    stored.or_else(|| source?.content_type)
 }

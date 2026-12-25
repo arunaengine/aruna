@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::server::state::ServerState;
+use crate::storage_errors::put_server_error;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::identity::auth::AuthContext;
@@ -128,7 +129,7 @@ pub async fn store_stream(
 }
 
 /// The object write of [`store_stream`]; a refused write comes back as its own error.
-async fn put_stream(
+pub async fn put_stream(
     state: &ServerState,
     auth: &AuthContext,
     bucket_info: &BucketInfo,
@@ -237,67 +238,5 @@ pub async fn finish_put(
     .await;
     if let Err(error) = completed {
         tracing::warn!(%bucket, %key, %error, "A stored object's events and usage were not recorded");
-    }
-}
-
-pub fn put_server_error(error: PutObjectError) -> crate::error::ServerError {
-    use crate::error::ServerError;
-    use aruna_ops_data::s3::purge_fence::PurgeFenceError;
-    match error {
-        error @ (PutObjectError::MissingBody
-        | PutObjectError::IncompleteBody
-        | PutObjectError::MissingExpectedChecksum(_)
-        | PutObjectError::ChecksumMismatch(_)
-        | PutObjectError::Unmapped) => ServerError::BadRequestReason(error.to_string()),
-        error @ PutObjectError::QuotaExceeded { .. } => ServerError::Conflict(error.to_string()),
-        error @ PutObjectError::UsageRebuilding => {
-            ServerError::ServiceUnavailableReason(error.to_string())
-        }
-        PutObjectError::Distribution(error) => ServerError::from(error),
-        PutObjectError::InvalidOperationState => {
-            ServerError::InternalError("invalid object write state".to_string().into())
-        }
-        PutObjectError::NoTransactionFound => {
-            ServerError::InternalError("object write transaction is missing".to_string().into())
-        }
-        PutObjectError::MissingOutput => {
-            ServerError::InternalError("object write output is missing".to_string().into())
-        }
-        PutObjectError::MissingHash(hash) => {
-            ServerError::InternalError(format!("object hash is missing: {hash}").into())
-        }
-        PutObjectError::InvalidPreassignedVersion => {
-            ServerError::InternalError("invalid object version".to_string().into())
-        }
-        PutObjectError::ObjectExists | PutObjectError::SameObject(_) => ServerError::Refused(
-            http::StatusCode::CONFLICT,
-            "name_taken",
-            "another file took this name during the upload; upload again".to_string(),
-        ),
-        PutObjectError::PreconditionFailed => ServerError::PreconditionFailed(
-            "object ETag did not match If-Match precondition".to_string(),
-        ),
-        PutObjectError::PutObjectFailed => {
-            ServerError::InternalError("object write failed".to_string().into())
-        }
-        error @ (PutObjectError::HeadChanged | PutObjectError::FenceTaken) => {
-            ServerError::Conflict(error.to_string())
-        }
-        PutObjectError::PurgeFence(PurgeFenceError::TableBucket) => ServerError::Forbidden,
-        error @ (PutObjectError::StorageError(_)
-        | PutObjectError::WriteFailed(_)
-        | PutObjectError::BlobWriteFailed(_)
-        | PutObjectError::ConversionError(_)
-        | PutObjectError::UsageUpdateError(_)
-        | PutObjectError::QuotaGateError(_)
-        | PutObjectError::RoutingFailed(_)
-        | PutObjectError::BackendFenceError(_)
-        | PutObjectError::ManagedCopyError(_)
-        | PutObjectError::PolicyError(_)
-        | PutObjectError::PolicyGate(_)
-        | PutObjectError::PurgeFence(_)
-        | PutObjectError::ImportRemoved
-        | PutObjectError::VersionExists
-        | PutObjectError::HistoryDeleted) => ServerError::InternalError(error.into()),
     }
 }

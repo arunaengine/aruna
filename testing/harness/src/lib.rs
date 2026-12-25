@@ -7,6 +7,7 @@ pub mod export;
 pub mod groups;
 #[cfg(feature = "work")]
 pub mod jobs;
+pub mod logs;
 pub mod metadata;
 #[cfg(feature = "work")]
 pub mod plugins;

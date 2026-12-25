@@ -8,7 +8,7 @@
 // The shared modules keep the paths the tools had inside the former single API crate.
 use aruna_api_core::{
     auth, cors, error, features, job_service, jobs, lookup, metadata, object_key, rate_limit,
-    server, telemetry,
+    server, storage_errors, telemetry,
 };
 
 #[cfg(test)]

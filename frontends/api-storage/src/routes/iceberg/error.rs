@@ -48,6 +48,7 @@ impl IcebergError {
 
 impl From<ServerError> for IcebergError {
     fn from(error: ServerError) -> Self {
+        error.log_internal();
         let status = error.status_code();
         let kind = match status {
             StatusCode::BAD_REQUEST => "BadRequestException",
@@ -84,4 +85,18 @@ pub(super) type Answer<T> = Result<T, IcebergError>;
 
 pub(super) fn internal(error: impl std::fmt::Display) -> IcebergError {
     ServerError::InternalError(error.to_string().into()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logs_internal_cause() {
+        let logs = aruna_test_harness::logs::logged(|| {
+            let error = internal("the worker answered another task");
+            assert_eq!(error.message, "Internal server error");
+        });
+        assert!(logs.contains("the worker answered another task"), "{logs}");
+    }
 }

@@ -337,7 +337,7 @@ fn held_object(
         requested_id: requested_id.to_string(),
         size,
         hashes: summary.hashes.clone().into_iter().collect(),
-        source_metadata: None,
+        content_type: None,
         location: None,
         origin: Some(origin),
         holders: Vec::new(),

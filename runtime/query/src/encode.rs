@@ -43,12 +43,15 @@ impl StreamEncoder {
                 )
                 .map_err(failed)?,
             ),
-            ResultFormat::Csv => Sink::Csv(datafusion::arrow::csv::Writer::new(buffer.clone())),
-            ResultFormat::Tsv => Sink::Csv(
-                datafusion::arrow::csv::WriterBuilder::new()
-                    .with_delimiter(b'\t')
-                    .build(buffer.clone()),
-            ),
+            ResultFormat::Csv | ResultFormat::Tsv => {
+                let mut writer = datafusion::arrow::csv::WriterBuilder::new()
+                    .with_delimiter(delimiter(format))
+                    .build(buffer.clone());
+                // Puts the header line out, also for a result without rows.
+                let empty = RecordBatch::new_empty(schema.clone());
+                writer.write(&empty).map_err(failed)?;
+                Sink::Csv(writer)
+            }
             ResultFormat::Xlsx => Sink::Xlsx(Box::new(SheetWriter::new(schema)?)),
             ResultFormat::ArrowIpc => Sink::Ipc(
                 datafusion::arrow::ipc::writer::FileWriter::try_new(buffer.clone(), schema)
