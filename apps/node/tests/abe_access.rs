@@ -4,12 +4,15 @@
 
 use crate::shared;
 
+use aruna_api::routes::storage::abe::drive_key;
 use aruna_core::calls::CallRun;
 use aruna_core::compute::{SecretBytes, SharedSecret};
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::key_seal::{SealedSecret, open_sealed, seal_to};
-use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
+use aruna_core::keyspaces::USER_KEYSPACE;
+use aruna_core::structs::identity::auth::{Actor, AuthContext, PathRestriction, Permission};
+use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::abe::{
     AbeError, GRANT_PURPOSE, create_parameters, derive_master, setup_context,
 };
@@ -19,6 +22,7 @@ use aruna_core::structs::storage::abe_access::{
 use aruna_core::structs::storage::blob::{bucket_permission_path, group_permission_path};
 use aruna_core::structs::storage::encryption::{BucketKeyRef, copy_info, public_key_of};
 use aruna_core::user::id::UserId;
+use aruna_core::user::validation::{MERGED_INTO_ATTRIBUTE, MERGED_PREFIX};
 use aruna_kpabe::envelope::Envelope;
 use aruna_kpabe::policy::{Attribute, Policy};
 use aruna_kpabe::scheme::UserKey;
@@ -2345,6 +2349,48 @@ async fn abe_epochs() -> TestResult<()> {
         let epochs: std::collections::BTreeSet<u64> =
             keys.iter().flat_map(|(e, _, _)| e.clone()).collect();
         assert_eq!(epochs, (1..=18).collect());
+
+        // The person that the creator's account was merged into holds the key, once both records
+        // say so.
+        let person = UserId::local(Ulid::generate(), seed.realm_id);
+        let mut creator = User::from_bytes(
+            &stored(&seed, USER_KEYSPACE, seed.user_id.to_bytes())
+                .await
+                .unwrap(),
+        )?;
+        let listed = format!("{MERGED_PREFIX}{}", seed.user_id.user_ulid);
+        let primary = User {
+            user_id: person,
+            name: "person".into(),
+            subject_ids: Vec::new(),
+            alias_user_ids: Default::default(),
+            attributes: [(listed, seed.user_id.to_string())].into(),
+        };
+        let actor = Actor {
+            node_id: node,
+            user_id: person,
+            realm_id: seed.realm_id,
+        };
+        let write = async |user: &User| {
+            let write = StorageEffect::Write {
+                key_space: USER_KEYSPACE,
+                key: user.user_id.to_bytes().into(),
+                value: user.to_bytes(&actor).unwrap().into(),
+                txn_id: None,
+            };
+            seed.context.storage_handle.send_storage_effect(write).await
+        };
+        let caller = AuthContext::new(person, seed.realm_id);
+        let open = || {
+            let action = KeyAction::Open(None);
+            drive_key(BUCKET.into(), caller.clone(), node, action, &seed.context)
+        };
+        write(&primary).await;
+        assert_eq!(open().await, Err(KeyError::Denied));
+        let merged_into = (MERGED_INTO_ATTRIBUTE.to_string(), person.to_string());
+        creator.attributes.extend([merged_into]);
+        write(&creator).await;
+        assert!(matches!(open().await, Ok(KeyResult::Requests(..))));
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;
