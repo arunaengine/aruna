@@ -71,18 +71,12 @@ pub fn owner_cutoff(actor: Actor, owner: UserId, issued_at: u64, now: u64) -> Re
     }
 }
 
-/// Like [`owner_cutoff`] for every token issued by now, also one dated `ahead`, at the cutoff of an
-/// earlier revocation, a deactivation or a sign-out.
-pub fn later_cutoff(
-    actor: Actor,
-    owner: UserId,
-    ahead: Option<u64>,
-    now: u64,
-) -> RevokeTokenConfig {
+/// The last issue date a revocation at `now` has to end: a bearer token may be dated `ahead`, at the
+/// cutoff that an earlier revocation, a deactivation or a sign-out left.
+pub fn latest_issue(ahead: Option<u64>, now: u64) -> u64 {
     // The revocation set takes no cutoff that lies further ahead than the grace.
     let latest = now.saturating_add(REVOCATION_GRACE_SECS - 1);
-    let issued = ahead.unwrap_or_default().clamp(now, latest);
-    owner_cutoff(actor, owner, issued, now)
+    ahead.unwrap_or_default().clamp(now, latest)
 }
 
 /// Like [`owner_cutoff`] for `owner`'s bearer tokens alone, so S3 credentials stay valid.

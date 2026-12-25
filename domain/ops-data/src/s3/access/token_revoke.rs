@@ -30,7 +30,8 @@ use aruna_ops_identity::auth::check_permissions::{
 };
 use aruna_ops_identity::auth::error::ArunaBearerError;
 use aruna_ops_identity::auth::revoke_token::{
-    RevokeTokenError, RevokeTokenOperation, later_cutoff,
+    RevokeTokenConfig, RevokeTokenError, RevokeTokenOperation, latest_issue, owner_cutoff,
+    session_cutoff,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,7 +88,9 @@ enum RevokeTokensState {
     Revoke(TokenKind),
     /// Reads the cutoff that stands already.
     Ahead,
-    Cutoff,
+    /// Moves the cutoff of every credential, then that of bearer tokens issued up to this second.
+    Cutoff(u64),
+    SessionCutoff,
 }
 
 impl Operation for RevokeTokensOperation {
@@ -134,9 +137,18 @@ impl Operation for RevokeTokensOperation {
             }
             RevokeTokensState::Ahead => {
                 let ahead = result.child::<Option<u64>, ArunaBearerError>()?;
-                self.cutoff(ahead.map_err(|error| GroupTokensError::Revocation(error.to_string()))?)
+                let ahead =
+                    ahead.map_err(|error| GroupTokensError::Revocation(error.to_string()))?;
+                let now = self.config.now;
+                self.state = RevokeTokensState::Cutoff(latest_issue(ahead, now));
+                self.move_cutoff(owner_cutoff, now)
             }
-            RevokeTokensState::Cutoff => {
+            RevokeTokensState::Cutoff(issued) if issued > self.config.now => {
+                revoked(result.child::<RealmConfigDocument, RevokeTokenError>())?;
+                self.state = RevokeTokensState::SessionCutoff;
+                self.move_cutoff(session_cutoff, issued)
+            }
+            RevokeTokensState::Cutoff(_) | RevokeTokensState::SessionCutoff => {
                 revoked(result.child::<RealmConfigDocument, RevokeTokenError>())?;
                 Ok(self.finish())
             }
@@ -315,12 +327,15 @@ impl RevokeTokensOperation {
         Ok(Next::Call(IoCall::child(check)))
     }
 
-    fn cutoff(&mut self, ahead: Option<u64>) -> RevokeStep {
+    fn move_cutoff(
+        &self,
+        cutoff: fn(Actor, UserId, u64, u64) -> RevokeTokenConfig,
+        issued: u64,
+    ) -> RevokeStep {
         let RevokeTarget::Member { user, .. } = self.config.target else {
             return Err(GroupTokensError::NotFinished);
         };
-        self.state = RevokeTokensState::Cutoff;
-        let config = later_cutoff(self.config.actor.clone(), user, ahead, self.config.now);
+        let config = cutoff(self.config.actor.clone(), user, issued, self.config.now);
         Ok(Next::Call(IoCall::child(RevokeTokenOperation::new(config))))
     }
 

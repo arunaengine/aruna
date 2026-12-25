@@ -15,7 +15,7 @@ use crate::auth::check_permissions::authorization_event;
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
 use crate::auth::error::ArunaBearerError;
 use crate::auth::revoke_token::RevokeTokenOperation;
-use crate::auth::revoke_token::later_cutoff;
+use crate::auth::revoke_token::{latest_issue, owner_cutoff};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RevokeAllConfig {
@@ -63,7 +63,7 @@ impl RevokeAllOperation {
     /// Moves the cutoff past now and past `ahead`, where a deactivation or a sign-out put one.
     fn cutoff(&self, ahead: Option<u64>) -> Next<()> {
         let (actor, now) = (self.config.actor.clone(), self.config.now);
-        let config = later_cutoff(actor, self.config.target, ahead, now);
+        let config = owner_cutoff(actor, self.config.target, latest_issue(ahead, now), now);
         let child = boxed_suboperation(RevokeTokenOperation::new(config), |result| {
             Event::SubOperation(SubOperationEvent::TokenRevoked {
                 result: result.map(|_| ()).map_err(|error| error.to_string()),
