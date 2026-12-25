@@ -220,10 +220,7 @@ impl From<&JobRecord> for JobStatusView {
                 _ => None,
             },
             awaiting_keys: Vec::new(),
-            group_id: match &record.payload {
-                JobPayload::Execution(spec) => Some(spec.group_id),
-                _ => None,
-            },
+            group_id: record.payload.owner_group(),
             started_at_ms: record.started_at_ms,
             node_id: Some(record.owner_node_id),
         }
