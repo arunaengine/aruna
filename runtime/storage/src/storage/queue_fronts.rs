@@ -50,6 +50,26 @@ pub(super) fn scanned_queue(effect: &StorageEffect) -> Option<usize> {
     QUEUES.iter().position(|queue| *queue == scanned)
 }
 
+/// The same page of a scan, read from the start of its prefix.
+pub(super) fn first_page(effect: &StorageEffect) -> Option<StorageEffect> {
+    let StorageEffect::Iter {
+        key_space,
+        prefix,
+        limit,
+        ..
+    } = effect
+    else {
+        return None;
+    };
+    Some(StorageEffect::Iter {
+        key_space,
+        prefix: prefix.clone(),
+        start: None,
+        limit: *limit,
+        txn_id: None,
+    })
+}
+
 /// The queue a row belongs to, if any.
 pub(super) fn row_queue(key_space: &str, key: &[u8]) -> Option<usize> {
     let holds = |(space, prefix): &(&str, &[u8])| *space == key_space && key.starts_with(prefix);

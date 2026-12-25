@@ -34,7 +34,7 @@ use super::joined::join_call;
 use super::metrics::{InFlightGuard, StorageMetrics, StorageMetricsSnapshot};
 use super::owner::TransactionOwner;
 use super::policies::PolicyPrograms;
-use super::queue_fronts::scanned_queue;
+use super::queue_fronts::{first_page, scanned_queue};
 use super::sealing::{open_event, seal_effect};
 use super::staged::{Attached, StagedCalls, StagedTxns};
 use super::telemetry::{effect_kind, storage_effect_kind, storage_effect_span, storage_event_kind};
@@ -589,38 +589,29 @@ impl StorageHandle {
             {
                 self.read_batch(cache, reads).await
             }
-            StorageEffect::Iter {
-                key_space,
-                prefix,
-                start: None,
-                limit,
-                txn_id: None,
-            } => {
-                let page = |start| StorageEffect::Iter {
-                    key_space,
-                    prefix: prefix.clone(),
-                    start,
-                    limit,
-                    txn_id: None,
-                };
-                let Some(queue) = scanned_queue(&page(None)) else {
-                    return self.dispatch_queued(page(None)).await;
-                };
+            mut effect => {
                 // A queue is scanned from its front, which moves to the first row found.
-                let scan = cache.fronts.begin_scan(queue);
-                let front = scan.first.clone().map(IterStart::At);
-                let event = self.dispatch_queued(page(front)).await;
-                match &event {
+                let mut scan = scanned_queue(&effect).map(|queue| cache.fronts.begin_scan(queue));
+                let mut whole = scan.as_ref().and_then(|_| first_page(&effect));
+                if let (Some(scan), StorageEffect::Iter { start, .. }) = (&scan, &mut effect) {
+                    *start = scan.first.clone().map(IterStart::At);
+                }
+                // One call for both rounds: plugins run this on a small stack.
+                loop {
+                    let event = self.dispatch_queued(effect).await;
+                    let missed = match (scan.take(), &event) {
+                        (Some(scan), StorageEvent::IterResult { values, .. }) => {
+                            scan.finish(values.first().map(|(key, _)| key))
+                        }
+                        _ => false,
+                    };
                     // A commit moved a row before the start meanwhile, and the scan missed it.
-                    StorageEvent::IterResult { values, .. }
-                        if scan.finish(values.first().map(|(key, _)| key)) =>
-                    {
-                        self.dispatch_queued(page(None)).await
+                    match whole.take().filter(|_| missed) {
+                        Some(again) => effect = again,
+                        None => return event,
                     }
-                    _ => event,
                 }
             }
-            effect => self.dispatch_queued(effect).await,
         }
     }
 
