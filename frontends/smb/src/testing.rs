@@ -1158,7 +1158,7 @@ impl TestClient {
             },
         );
         let list = spnego::ntlm_list();
-        let mut security = SessionSecurity::new(&session_key).expect("ntlm security");
+        let mut security = SessionSecurity::new(&session_key, true).expect("ntlm security");
         let second = match wrapping {
             Wrapping::Raw => auth,
             Wrapping::Bare => spnego::encode_response(None, false, Some(auth.as_slice()), None),

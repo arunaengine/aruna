@@ -1393,7 +1393,7 @@ fn lost_rows() -> PageFailure {
 
 fn page_failure(failure: ItemFailure) -> PageFailure {
     match failure {
-        ItemFailure::System(message) => PageFailure::Retry(message),
+        ItemFailure::System(message) | ItemFailure::Stopped(message) => PageFailure::Retry(message),
         ItemFailure::Denied(message)
         | ItemFailure::Stage(message)
         | ItemFailure::Lasting(message) => PageFailure::Permanent(message),

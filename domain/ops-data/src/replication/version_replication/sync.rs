@@ -8,7 +8,7 @@ use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::distribution::delivery::Publication;
 use aruna_core::structs::storage::replication::ArunaArn;
 use aruna_core::structs::storage::replication_queue::SyncOrigin;
-use aruna_core::structs::sync_relationship::ReferenceHandling;
+use aruna_core::structs::sync_relationship::{ReferenceHandling, source_suffix};
 use ulid::Ulid;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46,7 +46,7 @@ pub fn map_sync_key(
     target_prefix: Option<&str>,
 ) -> Option<String> {
     let suffix = match source_prefix {
-        Some(prefix) => source_key.strip_prefix(prefix)?,
+        Some(prefix) => source_suffix(prefix, source_key)?,
         None => source_key,
     };
     Some(match target_prefix {

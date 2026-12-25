@@ -268,11 +268,18 @@ impl BucketStorageOperation {
 /// open one's, else the backend an upload resolves to. Encoded uploads keep Aruna's layout and
 /// skip the link.
 fn destination(snapshot: &RoutingSnapshot, bucket: &str, encoded: bool) -> BucketStorage {
+    let backend = resolve_backend(snapshot, bucket, "").map(|resolved| resolved.backend);
     let rules = snapshot.imports.iter();
     let whole = rules.filter(|rule| rule.bucket == bucket && rule.key_prefix.is_empty());
     let link = snapshot.open_rule(bucket);
     let link = link.or_else(|| whole.max_by_key(|rule| rule.import_id));
-    if let Some(rule) = link.filter(|_| !encoded) {
+    // A bucket linked 1:1 takes no upload elsewhere, so it keeps its link.
+    let active = link.filter(|rule| {
+        !encoded
+            && (snapshot.mapped(bucket)
+                || matches!(backend, Ok(BackendRef::Group(id)) if id == rule.write_backend()))
+    });
+    if let Some(rule) = active {
         return BucketStorage {
             bucket: bucket.to_string(),
             backend_id: Some(rule.write_backend()),
@@ -282,7 +289,6 @@ fn destination(snapshot: &RoutingSnapshot, bucket: &str, encoded: bool) -> Bucke
             ..BucketStorage::default()
         };
     }
-    let backend = resolve_backend(snapshot, bucket, "").map(|resolved| resolved.backend);
     BucketStorage {
         bucket: bucket.to_string(),
         backend_id: match backend {
@@ -429,6 +435,7 @@ mod tests {
                 failure: None,
             };
             let inputs = GroupRoutingInputs {
+                default_target: Some(RoutingTarget::Backend(BackendRef::Group(BACKEND))),
                 backend_ids: [BACKEND].into(),
                 imports: links.to_vec(),
                 overflows: [("genes".to_string(), overflow)].into(),
@@ -465,5 +472,60 @@ mod tests {
         let imports = Ok::<_, ImportRuleError>(Vec::<BackendImport>::new());
         let turn = operation.next(IoResult::Child(ChildOutcome::new(imports)));
         assert_eq!(turn, Ok(Next::Done((Vec::new(), None))));
+    }
+
+    #[test]
+    fn rerouted_skips_link() {
+        // A bucket routed to another backend does not upload to its old link folder.
+        let other = Ulid::from_parts(9, 9);
+        let catalog = BackendCatalog::new("default").with_backend("default", None);
+        let inputs = GroupRoutingInputs {
+            backend_ids: [BACKEND, WRITES, other].into(),
+            imports: vec![link("genes", "genes/", "")],
+            ..GroupRoutingInputs::default()
+        };
+        let rule = StorageRoutingRule {
+            key_prefix: String::new(),
+            exact: false,
+            target: RoutingTarget::Backend(BackendRef::Group(other)),
+        };
+        let snapshot = RoutingSnapshot::new(Ulid::from_parts(1, 1), catalog)
+            .with_group_inputs(inputs)
+            .with_bucket_rules(vec![rule]);
+        let found = destination(&snapshot, "genes", false);
+        assert_eq!(
+            (found.backend_id, found.folder.as_deref(), found.shared),
+            (Some(other), None, true)
+        );
+    }
+
+    #[test]
+    fn mapped_keeps_link() {
+        // A bucket linked 1:1 refuses uploads that a rule sends elsewhere, so it shows its link.
+        let other = Ulid::from_parts(9, 9);
+        let catalog = BackendCatalog::new("default").with_backend("default", None);
+        let mut whole = link("genes", "genes/", "");
+        whole.write_backend_id = None;
+        whole.write_prefix = None;
+        whole.backend_prefix = "genes-bucket/".to_string();
+        let inputs = GroupRoutingInputs {
+            backend_ids: [BACKEND, other].into(),
+            imports: vec![whole],
+            ..GroupRoutingInputs::default()
+        };
+        let rule = StorageRoutingRule {
+            key_prefix: String::new(),
+            exact: false,
+            target: RoutingTarget::Backend(BackendRef::Group(other)),
+        };
+        let snapshot = RoutingSnapshot::new(Ulid::from_parts(1, 1), catalog)
+            .with_group_inputs(inputs)
+            .with_bucket_rules(vec![rule]);
+        assert!(snapshot.mapped("genes"));
+        let found = destination(&snapshot, "genes", false);
+        assert_eq!(
+            (found.backend_id, found.folder.as_deref(), found.shared),
+            (Some(BACKEND), Some("genes-bucket/"), false)
+        );
     }
 }

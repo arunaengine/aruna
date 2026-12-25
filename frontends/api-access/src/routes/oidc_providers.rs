@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use aruna_clock::unix_timestamp_secs;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::{OidcProviderConfig, RealmConfigDocument};
 use aruna_core::structs::placement::policy::document::policy_admin_path;
@@ -161,7 +162,9 @@ async fn change_provider(
         SetProviderOperation::new(SetProviderConfig {
             actor: actor(state, &auth),
             auth_context: auth,
+            node_capabilities: state.node_capabilities().clone(),
             change,
+            now: unix_timestamp_secs(),
         }),
         &state.get_ctx(),
     )

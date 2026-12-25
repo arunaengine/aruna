@@ -115,7 +115,8 @@ metadata path, because the group's own Profiles resolve for it.
   crate-local form with the root as `./`.
 - `group_id` names the group the draft would be saved in. A Profile of that group resolves even
   while it is not public; without it only public Profiles resolve, so a group Profile reports
-  `profile_not_registered`.
+  `profile_not_registered`. An address that is no Profile of the realm and names no built-in one
+  reports `profile_iri_invalid`.
 - A built-in Profile such as `https://w3id.org/ro/wfrun/process/0.5` resolves from shapes the node
   ships, in any group and with no registry row: `profile_id` is absent and `profile_revision` is
   `builtin`.

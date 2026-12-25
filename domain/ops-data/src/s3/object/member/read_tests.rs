@@ -214,6 +214,20 @@ fn replica_miss_retried() {
     assert_eq!(answer, Err(refusal(404, Some("NoSuchKey")).into()));
 }
 
+// A holder that fails leaves the read to the coordinator, which is asked once.
+#[test]
+fn failed_holder_retried() {
+    let mut read = read(Some(Ulid::from_bytes([9; 16])));
+    pinned_at(&mut read, node(3));
+    read.next(refused(503, None)).unwrap();
+    assert_eq!(read.step, ReadStep::Coordinating);
+    let answer = read.next(answered());
+    assert!(matches!(
+        answer,
+        Ok(Next::Done(MemberRead::Remote { stale: None, .. }))
+    ));
+}
+
 #[test]
 fn coordinator_miss_final() {
     let mut read = read(Some(Ulid::from_bytes([9; 16])));
@@ -552,4 +566,24 @@ fn rest_miss_forwards() {
     read.next(at_coordinator(Some((range(), node(2))))).unwrap();
     assert_eq!(read.holder, Some(node(2)));
     assert_eq!(read.step, ReadStep::RestAnswer);
+}
+
+#[test]
+fn rest_retries_outage() {
+    // A replica answering 5xx must fall over to the remaining holders.
+    let mut json = rest_read(false);
+    rest_routed(&mut json, vec![node(1), node(3), node(2)]);
+    let refused = RestAnswer::Refused {
+        status: 503,
+        body: r#"{"error":"busy"}"#.to_string(),
+    };
+    json.next(rest_answer(refused)).unwrap();
+    assert_eq!(json.holder, Some(node(2)));
+
+    let mut stream = rest_read(true);
+    rest_routed(&mut stream, vec![node(3)]);
+    let mut busy = body();
+    busy.status = 503;
+    stream.next(rest_answer(RestAnswer::Body(busy))).unwrap();
+    assert_eq!(stream.holder, Some(node(2)));
 }

@@ -97,7 +97,7 @@ impl CaptureScope {
             user_id: self.run.user_id,
             realm_id: self.run.realm_id,
             path_restrictions: self.restrictions.clone(),
-            session: None,
+            session: self.record.session.clone(),
         }
     }
 }

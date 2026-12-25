@@ -39,7 +39,7 @@ Native Git/LFS also accepts HTTP Basic with an Aruna bearer token as the passwor
 
 **Conventions**
 - Errors answer `application/json` with `ErrorResponse` (`error` plus an optional `code`); the
-  GA4GH DRS and TES facades use their own error payloads.
+  GA4GH DRS, TES and WES facades use their own error payloads.
 - Every operation may answer 429 with a `Retry-After` header.
 - An operation may answer 408 when the request exceeds the REST time limit; streaming RO-Crate
   and applet uploads, Git/LFS transfers, transfers between realms and table imports, releases,
@@ -255,6 +255,9 @@ fn needs_internal(path: &str, method: &str, operation: &utoipa::openapi::path::O
     if path.starts_with("/ga4gh/tes/") {
         return !matches!((path, method), ("/ga4gh/tes/v1/service-info", "GET"));
     }
+    if path.starts_with("/ga4gh/wes/") {
+        return !matches!((path, method), ("/ga4gh/wes/v1/service-info", "GET"));
+    }
     operation.responses.responses.values().any(|response| {
         let RefOr::T(response) = response else {
             return false;
@@ -322,6 +325,11 @@ fn internal_response(path: &str) -> Response {
         (
             "TesErrorPayload",
             json!({"status_code": 500, "msg": "internal server error"}),
+        )
+    } else if path.starts_with("/ga4gh/wes/") {
+        (
+            "WesErrorBody",
+            json!({"status_code": 500, "msg": "Internal server error"}),
         )
     } else {
         (

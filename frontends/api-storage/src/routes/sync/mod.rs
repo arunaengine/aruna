@@ -294,7 +294,8 @@ node checks WRITE on the target bucket before it accepts its half of the relatio
 - Bucket names must be non-empty and free of `/`, and workspace buckets are refused.
 - A bucket stored on several nodes is refused as source and as target. A distributed bucket with
   one member node is refused as target only.
-- A prefix, when given, must be a confined relative path.
+- A prefix, when given, must be a confined relative path. A source prefix without a slash at its end
+  is one object or one folder: `raw` takes `raw` and `raw/a.txt`, never `raw-old/a.txt`.
 - A create that reaches the target more than 10 s after this node gave up on it can store the
   target's mirror again after the rollback removed it. That mirror receives no data."#,
     request_body(

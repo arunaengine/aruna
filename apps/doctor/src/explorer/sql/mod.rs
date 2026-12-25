@@ -7,7 +7,7 @@ mod engine;
 mod export;
 mod output;
 mod prompt;
-mod secrets;
+pub(super) mod secrets;
 mod tables;
 #[cfg(test)]
 mod tests;

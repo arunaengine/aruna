@@ -757,7 +757,9 @@ docker compose start aruna
 
 `sql` answers [SQL queries](#querying-the-database-with-sql). `explore keyspaces` lists the
 keyspaces, and `explore entries` prints the rows of one keyspace as JSON, with the secrets they
-hold. `explore locations /data --backends-path /etc/aruna/backends.toml` lists stored files whose
+hold. Only the private keys of the node and of the realm and the ticket of a join show as `[hidden]`;
+`node-state --database-path /data --show-secrets` prints them, so keep that output private.
+`explore locations /data --backends-path /etc/aruna/backends.toml` lists stored files whose
 backend is no longer configured. `report --database-path /data` prints a node report, and
 `reclaim status /data` shows the pending deletes of each backend.
 
@@ -1494,7 +1496,10 @@ Leave `ARUNA_COMPUTE_EXECUTOR=none` until compute infrastructure is ready, then 
 `apptainer`, `kubernetes`, or `slurm` (which requires a binary built with the `slurm` feature). Under
 `docker`, mount the host Docker socket, confirm `ARUNA_COMPUTE_DOCKER_SESSION_SUBNET`
 (`172.30.255.0/24`) does not overlap local networks, and set `ARUNA_COMPUTE_S3_URL` if job
-containers reach S3 on an internal address.
+containers reach S3 on an internal address. Under `apptainer`, a job keeps the newest 64 MiB of
+its output and the newest 64 MiB of its error output; older text is dropped while the job goes on.
+On a file system that cannot free the beginning of a file, such a job is stopped with
+`log limit exceeded`.
 
 Workflow execution requires both an active compute executor and `ARUNA_WORKFLOW_COORDINATOR_IMAGE`
 pointing to the matching `ghcr.io/arunaengine/aruna-coordinator:v<version>` image (or
@@ -1583,13 +1588,13 @@ Public realms register themselves in `https://registry.aruna-engine.org` every 6
 out. The signed payloads carry what the federation settings of the realm hold: its ID, name and
 description, the addresses of its API and portal, and the contact address and login providers chosen
 there. The number of configured nodes goes with them, and the numbers of datasets and groups if the
-node knows them. After a successful registration the number and total size of the objects follow;
+node knows them. After a successful registration the number and total size of the objects may follow;
 objects of nodes that do not report can be missing. All these numbers count what is private too, but
 name none of it.
 
-When the management node with the lowest ID boots with no federation settings yet and public HTTPS
-URLs, registration enables automatically (plain HTTP, loopback/private addresses and local `just`
-clusters are skipped). To keep a deployment private, set `FEDERATION_REGISTRY_URL=` (empty) on every
+When a realm is created, or its management node with the lowest ID starts again, with no federation
+settings yet and public HTTPS URLs, registration enables automatically (plain HTTP, loopback/private
+addresses and local `just` clusters are skipped). To keep a deployment private, set `FEDERATION_REGISTRY_URL=` (empty) on every
 management node before its first start and leave it there, or name your own registry. The realm does
 not remember an empty setting: a management node that starts later without it can register the realm.
 Later, realm admins can update or withdraw registration via

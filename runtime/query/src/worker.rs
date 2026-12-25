@@ -53,7 +53,9 @@ pub fn run() -> i32 {
             }
         }
     });
+    // The first look comes before any work: another thread's exit would race a short answer.
     let limit = request.limits.resident_bytes;
+    end_oversized(limit);
     std::thread::spawn(move || watch_resident(limit));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -84,11 +86,15 @@ fn answer(output: &mut impl Write, reply: &WorkerReply) -> Result<(), FrameError
 /// itself. Where the size cannot be read, the memory pool and the supervisor deadline remain.
 fn watch_resident(limit: u64) {
     loop {
-        if resident_bytes().is_some_and(|bytes| bytes > limit) {
-            eprintln!("query worker exceeded its resident limit of {limit} bytes");
-            std::process::exit(EXIT_MEMORY);
-        }
         std::thread::sleep(WATCH_INTERVAL);
+        end_oversized(limit);
+    }
+}
+
+fn end_oversized(limit: u64) {
+    if resident_bytes().is_some_and(|bytes| bytes > limit) {
+        eprintln!("query worker exceeded its resident limit of {limit} bytes");
+        std::process::exit(EXIT_MEMORY);
     }
 }
 

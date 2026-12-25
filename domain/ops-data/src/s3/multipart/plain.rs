@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{CompleteUploadError, CompleteUploadOperation, CompleteUploadState, Turn};
+use crate::s3::object::head::{HeadMatch, match_live, match_location};
 use crate::s3::object::put::fenced::{Fenced, FencedWrite};
 use crate::s3::object::put::plain::{
     PlainRecord, added_file, intent_keys, intent_rows, opening_wake, pick_place, places_call,
@@ -15,14 +16,15 @@ use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::errors::{BlobError, ConversionError, StorageError};
 use aruna_core::events::{BlobEvent, Event};
 use aruna_core::keyspaces::{
-    BACKEND_IMPORT_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
+    BACKEND_IMPORT_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
     BUCKET_CREATION_KEYSPACE, DELETE_TRAIL_KEYSPACE, IMPORT_INTENT_KEYSPACE,
     IMPORTED_OBJECT_KEYSPACE,
 };
 use aruna_core::rows::read_row;
 use aruna_core::structs::storage::backend_import::PlainPath;
 use aruna_core::structs::storage::blob::{
-    BackendLocation, BackendRef, BlobVersion, ResolvedBackend, VersionKey,
+    BackendLocation, BackendRef, BlobHeadKey, BlobVersion, CurrentVersionPointer, ResolvedBackend,
+    VersionKey,
 };
 use aruna_core::structs::storage::delete_audit::BlobAuditRecord;
 use aruna_core::structs::storage::distribution::hint::mint_version;
@@ -67,14 +69,76 @@ impl CompleteUploadOperation {
         places.retain(|place| place.backend == upload.backend);
         let target = places.first().cloned()?;
         self.version_id = Some(id);
-        let stat_at = (target.backend.clone(), target.path.clone());
-        let (same_name, path) = (target.same_name, target.path.clone());
-        self.plain = Some(target);
-        if !same_name {
-            return Some(self.compose_plain(path, false));
+        let stat = target.same_name || (self.create_only && target.path.ends_with('/'));
+        self.plain_stat_at = stat.then(|| (target.backend.clone(), target.path.clone()));
+        if stat {
+            self.plain_places = places;
         }
-        self.plain_places = places;
-        Some(self.read_owner(stat_at))
+        self.plain = Some(target);
+        Some(self.check_plain_condition())
+    }
+
+    /// Checks the key's head before touching tenant storage when a precondition is set.
+    fn check_plain_condition(&mut self) -> Turn {
+        if self.create_only || self.if_match.is_some() {
+            let key = BlobHeadKey::new(&self.input.bucket, &self.input.key).to_bytes()?;
+            return self.call(
+                CompleteUploadState::CheckCreateHead,
+                read_row(BLOB_HEAD_KEYSPACE, key),
+            );
+        }
+        self.continue_plain()
+    }
+
+    pub(super) fn create_head_read(&mut self, value: Option<Value>) -> Turn {
+        let Some(bytes) = value else {
+            if self.if_match.is_some() {
+                return Err(CompleteUploadError::PreconditionFailed);
+            }
+            return self.continue_plain();
+        };
+        let pointer = CurrentVersionPointer::from_bytes(bytes.as_ref())?;
+        let key =
+            VersionKey::new(&self.input.bucket, &self.input.key, pointer.version_id).to_bytes()?;
+        self.call(
+            CompleteUploadState::CheckCreateLiveness,
+            read_row(BLOB_VERSIONS_KEYSPACE, key),
+        )
+    }
+
+    pub(super) fn create_liveness_read(&mut self, value: Option<Value>) -> Turn {
+        match match_live(value, self.create_only, self.if_match.as_ref()) {
+            None => Err(CompleteUploadError::ObjectExists),
+            Some(HeadMatch::Matched) => self.continue_plain(),
+            Some(HeadMatch::Refused) => Err(CompleteUploadError::PreconditionFailed),
+            Some(HeadMatch::Read(call)) => {
+                self.call(CompleteUploadState::CheckCreateLocation, call)
+            }
+        }
+    }
+
+    pub(super) fn create_location_read(&mut self, value: Option<Value>) -> Turn {
+        let expected = self
+            .if_match
+            .as_ref()
+            .ok_or(CompleteUploadError::InvalidOperationState)?;
+        if !match_location(expected, value) {
+            return Err(CompleteUploadError::PreconditionFailed);
+        }
+        self.continue_plain()
+    }
+
+    fn continue_plain(&mut self) -> Turn {
+        if let Some(stat_at) = self.plain_stat_at.clone() {
+            return self.read_owner(stat_at);
+        }
+        let path = self
+            .plain
+            .as_ref()
+            .ok_or(CompleteUploadError::InvalidOperationState)?
+            .path
+            .clone();
+        self.compose_plain(path, false)
     }
 
     /// The rule's record of the path decides first whether the file there may be replaced.
@@ -135,7 +199,8 @@ impl CompleteUploadOperation {
             .as_ref()
             .and_then(|routing| routing.saved_target(bucket, key, &location.backend, path));
         self.version_id = Some(id);
-        self.read_owner((location.backend, location.backend_path))
+        self.plain_stat_at = Some((location.backend, location.backend_path));
+        self.check_plain_condition()
     }
 
     pub(super) fn plain_stat(&mut self, event: Event) -> Turn {
@@ -144,9 +209,13 @@ impl CompleteUploadOperation {
             Ok(BlobEvent::Error(error)) => return Err(error.into()),
             _ => return Err(CompleteUploadError::InvalidOperationState),
         };
+        // A provider upload may have completed there before; the provider tells it from others.
+        if self.create_only && exists && self.plain_upload().is_none() {
+            return Err(CompleteUploadError::ObjectExists);
+        }
         // Only a backend with versions keeps a file that appeared meanwhile; else it conflicts.
         if self.plain_upload().is_some() {
-            let replaces = exists && version.is_some() && self.plain_owned;
+            let replaces = !self.create_only && exists && version.is_some() && self.plain_owned;
             let path = (self.plain_upload()).map(|upload| upload.location.backend_path.clone());
             return match (self.complete_provider(!replaces), path) {
                 // A provider upload completes at its own path only.
@@ -157,7 +226,13 @@ impl CompleteUploadOperation {
         let (Some(target), Some(id)) = (self.plain.as_ref(), self.version_id) else {
             return Err(CompleteUploadError::InvalidOperationState);
         };
-        let (path, replaces) = (&target.path, version.is_some() && self.plain_owned);
+        if self.create_only && target.path.ends_with('/') {
+            return self.compose_plain(target.path.clone(), true);
+        }
+        let (path, replaces) = (
+            &target.path,
+            !self.create_only && version.is_some() && self.plain_owned,
+        );
         let (path, if_not_exists) = same_name_path(path, id, exists, replaces);
         self.compose_plain(path, if_not_exists)
     }
@@ -171,6 +246,9 @@ impl CompleteUploadOperation {
             let deletes = (self.written_intent.iter()).map(|key| (space, key.clone()));
             let call = IoCall::Delete(deletes.collect());
             return self.call(CompleteUploadState::DropIntent, call);
+        }
+        if self.create_only {
+            return Err(CompleteUploadError::ObjectExists);
         }
         // Parts in a provider upload cannot move to another path; the client uploads again.
         if self.plain_upload().is_some() {
@@ -191,12 +269,16 @@ impl CompleteUploadOperation {
             return Err(CompleteUploadError::InvalidOperationState);
         };
         let resolved = ResolvedBackend::new(upload.backend.clone(), upload.storage_class.clone());
+        let exact = self.create_only
+            && self.plain.as_ref().is_some_and(|target| {
+                (target.same_name || path.ends_with('/')) && target.path == path
+            });
         let plain = PlainPath {
             path,
             ulid,
             version_id: ulid,
             if_not_exists,
-            exact: false,
+            exact,
         };
         self.plain_path = Some(plain.clone());
         let path = plain.path.clone();

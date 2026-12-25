@@ -373,7 +373,11 @@ pub(crate) fn validate_inbound_kind(
             {
                 return Err("secret notice has an invalid name or scope".to_string());
             }
-            validate_kind_user("actor_user_id", actor_user_id, recipient_realm)?;
+            // An administrator of a group may come from another realm.
+            match group_id {
+                Some(_) => validate_group_user("actor_user_id", actor_user_id)?,
+                None => validate_kind_user("actor_user_id", actor_user_id, recipient_realm)?,
+            }
         }
         NotificationKind::AutomationNotice {
             group_id,

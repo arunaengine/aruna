@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::keyspaces::{
-    BLOB_CLEANUP_KEYSPACE, COPY_OWNER_KEYSPACE, PENDING_LOCATION_KEYSPACE, PENDING_RECLAIM_KEYSPACE,
+    BLOB_CLEANUP_KEYSPACE, COPY_OWNER_KEYSPACE, PENDING_CLAIM_KEYSPACE, PENDING_LOCATION_KEYSPACE,
+    PENDING_RECLAIM_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::read_row;
@@ -103,6 +104,7 @@ impl ReclaimPendingOperation {
             .map_or(0, |location| location.stored_size());
         let deletes = vec![
             (PENDING_LOCATION_KEYSPACE, self.key()),
+            (PENDING_CLAIM_KEYSPACE, self.key()),
             (PENDING_RECLAIM_KEYSPACE, self.key()),
         ];
         self.settle(ReclaimVerdict::Freed { bytes }, IoCall::Delete(deletes))
@@ -317,5 +319,66 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(queued.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reclaim_drops_claim() {
+        // Reclaiming an ownerless pending archive must also remove its claimed hash row.
+        let context = DriverContext {
+            storage_handle: aruna_storage::storage::memory::MemoryStorage::open(),
+            net_handle: None,
+            blob_handle: None,
+            graph_handle: None,
+            task_handle: None,
+            compute_handle: None,
+            outbound_handle: None,
+            vfs_handle: None,
+            jobs_runtime: None,
+            query_handle: None,
+        };
+        let layout = PithosLayout {
+            stored_size: 130,
+            metadata_digest: [4; 32],
+            storage_generation: 0,
+        };
+        let location = BackendLocation {
+            backend: BackendRef::node_default(),
+            storage_class: None,
+            root: "/tmp".to_string(),
+            storage_bucket: "bucket".to_string(),
+            backend_path: "path".to_string(),
+            ulid: Ulid::from_bytes([3; 16]),
+            format: StoredFormat::pithos(layout, BucketKeyRef::new(Ulid::from_bytes([5; 16]), 1)),
+            created_at: UNIX_EPOCH,
+            created_by: Default::default(),
+            staging: false,
+            partial: false,
+            blob_size: 100,
+            hashes: HashMap::new(),
+        };
+        let archive = ArchiveKey::of(&location);
+        let row = archive.to_bytes();
+        put(
+            &context,
+            PENDING_LOCATION_KEYSPACE,
+            row.clone(),
+            location.to_bytes().unwrap(),
+        )
+        .await;
+        put(&context, PENDING_CLAIM_KEYSPACE, row.clone(), vec![9; 32]).await;
+        let grace = Duration::from_secs(60);
+        let at = |secs| UNIX_EPOCH + Duration::from_secs(secs);
+        let run = |now| {
+            drive(
+                ReclaimPendingOperation::new(archive.clone(), grace, now),
+                &context,
+            )
+        };
+        assert_eq!(run(at(1_000)).await, Ok(ReclaimVerdict::NotDue));
+        assert_eq!(
+            run(at(1_060)).await,
+            Ok(ReclaimVerdict::Freed { bytes: 130 })
+        );
+        assert!(!present(&context, PENDING_CLAIM_KEYSPACE, row).await);
     }
 }

@@ -395,9 +395,14 @@ impl ArunaNfsBackend {
             return Ok(object_attributes(binding, object.object_id, facts, time));
         }
         let admitted = object_key(&located.key, located.kind);
-        self.authorize(binding, VfsAccess::Head, admitted, None)
-            .await
-            .map_err(status_of)?;
+        match object.object_id == LIVE_ROOT {
+            true => self.authorize_root(binding).await,
+            false => {
+                self.authorize(binding, VfsAccess::Head, admitted, None)
+                    .await
+            }
+        }
+        .map_err(status_of)?;
         self.implicit_shows(binding, &located.key, identity)
             .await
             .map_err(|error| lookup_status(&error))?;
@@ -434,6 +439,11 @@ impl ArunaNfsBackend {
         }
         let own = object_key(&key, located.kind);
         let children = (!key.is_empty()).then(|| children_prefix(&key));
+        // The root is entered by whoever may list a part of it, like in `authorize_root`.
+        let (enter, entered, inside) = match object.object_id == LIVE_ROOT {
+            true => (VfsAccess::List, None, Some(children_prefix(&key))),
+            false => (VfsAccess::Head, own.clone(), None),
+        };
         type Check = (u32, VfsAccess, Option<String>, Option<String>);
         let checks: Vec<Check> = match located.kind {
             HandleKind::File => vec![
@@ -448,7 +458,7 @@ impl ArunaNfsBackend {
                     None,
                     Some(children_prefix(&key)),
                 ),
-                (access::LOOKUP, VfsAccess::Head, own, None),
+                (access::LOOKUP, enter, entered, inside),
                 (
                     access::MODIFY | access::EXTEND,
                     VfsAccess::Put,

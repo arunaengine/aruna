@@ -616,7 +616,10 @@ impl Operation for ReadGraphOperation {
             GraphStep::Versioned => self.versioned(metadata_event(result)?),
             GraphStep::Current => {
                 let current = live_answer(result)?;
-                if current.last_event_id != self.record()?.last_event_id {
+                let record = self.record()?;
+                // An older change that closes the document leaves the id of the newest one.
+                if (current.last_event_id, current.public) != (record.last_event_id, record.public)
+                {
                     return Err(SyncRefusal::Unavailable);
                 }
                 let (jsonld, digest, findings) = self.shown.take().ok_or(IoError::Unfinished)?;

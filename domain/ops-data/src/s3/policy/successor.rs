@@ -8,6 +8,7 @@ use crate::distribution::guard::{GuardError, authority_reads, write_epoch};
 use crate::distribution::inventory::{
     AddedVersion, entry_of, stamp_head, stamp_version, version_written,
 };
+use crate::s3::abe_copies::{CopyEnvelopeOperation, RekeyProgress, copy_row};
 use crate::s3::object::put::abe::keyed;
 use crate::s3::purge_fence::{PurgeFenceError, check_fence_row, fence_key};
 use crate::s3::usage::{
@@ -19,8 +20,10 @@ use aruna_core::document::DocumentTarget;
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, MANAGED_COPY_KEYSPACE, NODE_SUBJECT_KEYSPACE,
-    PATHS_INDEX_KEYSPACE, PURGE_FENCE_KEYSPACE, REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE,
+    ABE_COPY_KEYSPACE, ABE_ENVELOPE_KEYSPACE, ABE_REKEY_KEYSPACE, ABE_VERSION_KEYSPACE,
+    BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, COPY_OWNER_KEYSPACE,
+    MANAGED_COPY_KEYSPACE, NODE_SUBJECT_KEYSPACE, PATHS_INDEX_KEYSPACE, PURGE_FENCE_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
 use aruna_core::managed_copy::{
     COPY_PAGE_LIMIT, CopyRegistration, CopyRequest, ManagedCopyError, register_entry,
@@ -29,7 +32,7 @@ use aruna_core::managed_copy::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::identity::realm::{QuotaConfig, RealmConfigDocument};
 use aruna_core::structs::placement::node_subject::NODE_SUBJECT_KEY;
 use aruna_core::structs::placement::policy::attachment::{
     BULK_INTENT_KEYSPACE, POLICY_MUTATION_KEYSPACE, PolicyBlockedReason, PolicyIntent,
@@ -39,12 +42,14 @@ use aruna_core::structs::placement::policy::{
     PlacementDecision, PlacementPolicyError, PlacementPolicyRef, PlacementSubject,
     PolicyResolution, evaluate_placement,
 };
+use aruna_core::structs::storage::abe::{AbeError, ObjectEnvelope, PendingCopy};
 use aruna_core::structs::storage::blob::{
-    BackendLocation, BlobVersion, BlobVersionState, BucketIdentity, CurrentVersionPointer,
-    ManagedCopyKey, ManagedCopyRecord, VersionKey,
+    ArchiveKey, BackendLocation, BlobLocationKey, BlobVersion, BlobVersionState, BucketIdentity,
+    CopyOwner, CurrentVersionPointer, ManagedCopyKey, ManagedCopyRecord, VersionKey,
 };
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::hint::SetHint;
+use aruna_core::structs::storage::format::EncodingClass;
 use aruna_core::structs::storage::replication_queue::{
     LiveObligationRecord, live_obligation_entry,
 };
@@ -151,6 +156,8 @@ pub enum SuccessorError {
     ManagedCopy(#[from] ManagedCopyError),
     #[error(transparent)]
     Storage(#[from] StorageError),
+    #[error(transparent)]
+    Abe(#[from] AbeError),
     #[error(transparent)]
     Purge(#[from] PurgeFenceError),
     #[error(transparent)]
@@ -302,18 +309,26 @@ impl MintSuccessorOperation {
             None => {
                 let outcome = self.mint.outcome().cloned();
                 let outcome = outcome.ok_or(SuccessorError::InvalidEvent)?;
-                if self.mint.head_written
-                    && let Some(observe) = crate::s3::observe_heads(
-                        &self.mint.plan.context.bucket,
-                        vec![self.mint.plan.context.key.clone()],
-                    )
-                {
-                    return Ok(Next::Then {
-                        output: outcome,
-                        calls: vec![observe],
-                    });
+                if !self.mint.head_written {
+                    return Ok(Next::Done(outcome));
                 }
-                Ok(Next::Done(outcome))
+                let plan = &self.mint.plan;
+                let keys = vec![plan.context.key.clone()];
+                let observe = crate::s3::observe_heads(&plan.context.bucket, keys);
+                let version = plan.version_key(plan.successor_version_id);
+                // A locked bucket leaves the envelope pending until its next unlock.
+                let envelope = (self.mint.pending.take())
+                    .map(|(row, pending)| CopyEnvelopeOperation::new(version, row, pending));
+                let (realm, node) = (plan.auth_context.realm_id, plan.subject.node_id);
+                let envelope = envelope.map(|envelope| match self.mint.quota.take() {
+                    Some(quota) => envelope.with_quota(quota, realm, node),
+                    None => envelope,
+                });
+                let calls = observe.into_iter().chain(envelope.map(IoCall::child));
+                Ok(Next::Then {
+                    output: outcome,
+                    calls: calls.collect(),
+                })
             }
         }
     }
@@ -344,6 +359,14 @@ pub struct SuccessorMint {
     /// New logical bytes the successor books; only these need the quota gate.
     quota_bytes: u64,
     quota_gate: Option<QuotaGate>,
+    /// The realm's quota, which the envelope written after the commit obeys too.
+    quota: Option<QuotaConfig>,
+    /// The copy whose archive the successor shares, held while its key rows are read.
+    source: Option<ManagedCopyRecord>,
+    /// Owner, envelope and re-key rows of a sealed archive, written with the records.
+    sealed_rows: Vec<(&'static str, Key, Value)>,
+    /// The pending envelope row, completed after the commit while the bucket is unlocked.
+    pending: Option<(Vec<u8>, PendingCopy)>,
     watch_present: bool,
     head_written: bool,
 }
@@ -359,6 +382,11 @@ enum MintState {
     ReadVersion,
     ReadSuccessor,
     ScanCopies,
+    /// Reads where the archive of a sealed predecessor lies now.
+    ReadLocation,
+    /// Reads what the predecessor of a sealed archive has of its keys for attributes.
+    ReadSealed,
+    ReadEnvelope,
     WriteRecords,
     DeleteWatch,
     ReadQuota,
@@ -387,6 +415,10 @@ impl SuccessorMint {
             usage: None,
             quota_bytes: 0,
             quota_gate: None,
+            quota: None,
+            source: None,
+            sealed_rows: Vec::new(),
+            pending: None,
             watch_present: false,
             head_written: false,
         }
@@ -415,6 +447,12 @@ impl SuccessorMint {
             MintState::ReadVersion => self.handle_version(result.value()?),
             MintState::ReadSuccessor => self.handle_successor(result.value()?),
             MintState::ScanCopies => self.handle_copies(result.page()?.0),
+            MintState::ReadLocation => self.handle_location(result.value()?),
+            MintState::ReadSealed => self.handle_sealed(result.values()?),
+            MintState::ReadEnvelope => {
+                let envelope = result.value()?.ok_or(AbeError::Pending)?;
+                self.keep_envelope(ObjectEnvelope::from_bytes(&envelope)?)
+            }
             MintState::WriteRecords => {
                 result.done()?;
                 self.after_write_records()
@@ -664,9 +702,92 @@ impl SuccessorMint {
             reusable_copy(&key, &record, &version, &self.plan.subject, hash, &refs)
         });
         match reusable {
-            Some(record) => self.write_records(Some(record)),
+            Some(record) => self.read_location(record),
             None => self.blocked(PolicyBlockedReason::SourceUnavailable),
         }
+    }
+
+    /// A plain copy needs no more. A registration may still name the archive from before a
+    /// rewrite, so a sealed copy is read from its location row.
+    fn read_location(&mut self, record: ManagedCopyRecord) -> Step {
+        let current = self
+            .predecessor
+            .as_ref()
+            .and_then(BlobVersion::location_key);
+        let sealed = |key: &BlobLocationKey| matches!(key.encoding, EncodingClass::Pithos { .. });
+        if record.location.format.bucket_key().is_none() && !current.as_ref().is_some_and(sealed) {
+            return self.write_records(Some(record));
+        }
+        let Some(current) = current else {
+            return self.read_sealed(record);
+        };
+        self.source = Some(record);
+        let key = current.to_bytes();
+        self.read(MintState::ReadLocation, BLOB_LOCATIONS_KEYSPACE, key)
+    }
+
+    fn handle_location(&mut self, value: Option<Value>) -> Step {
+        let mut record = self.source.take().ok_or(SuccessorError::InvalidEvent)?;
+        if let Some(value) = value {
+            record.location = BackendLocation::from_bytes(&value)?;
+        }
+        self.read_sealed(record)
+    }
+
+    /// A sealed copy is shared as by a copy within the bucket.
+    fn read_sealed(&mut self, record: ManagedCopyRecord) -> Step {
+        let Some(key) = record.location.format.bucket_key() else {
+            return self.write_records(Some(record));
+        };
+        let version = self.plan.version_key(self.plan.expected_head.version_id);
+        let reads = vec![
+            (ABE_VERSION_KEYSPACE, version.to_bytes()?.into()),
+            (ABE_COPY_KEYSPACE, copy_row(key.bucket_id, &version)?.into()),
+            (ABE_REKEY_KEYSPACE, key.bucket_id.to_bytes().to_vec().into()),
+        ];
+        self.source = Some(record);
+        self.state = MintState::ReadSealed;
+        Ok(Some(IoCall::Read(reads)))
+    }
+
+    /// The successor owns the archive too, and a running re-key pass must see it.
+    fn handle_sealed(&mut self, values: Vec<Option<Value>>) -> Step {
+        let [id, pending, rekey] =
+            <[Option<Value>; 3]>::try_from(values).map_err(|_| SuccessorError::InvalidEvent)?;
+        let record = self.source.as_ref().ok_or(SuccessorError::InvalidEvent)?;
+        let key = record.location.format.bucket_key();
+        let bucket_id = key.ok_or(SuccessorError::InvalidEvent)?.bucket_id;
+        let successor = self.plan.version_key(self.plan.successor_version_id);
+        let owner = CopyOwner::new(ArchiveKey::of(&record.location), successor);
+        let owned = (COPY_OWNER_KEYSPACE, owner.key()?.into(), Vec::new().into());
+        self.sealed_rows.push(owned);
+        let rekey = rekey.map(|row| RekeyProgress::restarted(&row, &self.plan.context.key));
+        if let Some(row) = rekey.transpose().map_err(|_| AbeError::Context)?.flatten() {
+            let key = bucket_id.to_bytes().to_vec();
+            (self.sealed_rows).push((ABE_REKEY_KEYSPACE, key.into(), row.into()));
+        }
+        match (id, pending) {
+            (Some(id), _) => self.read(MintState::ReadEnvelope, ABE_ENVELOPE_KEYSPACE, id),
+            (None, Some(row)) => self.keep_envelope(PendingCopy::from_bytes(&row)?.source),
+            (None, None) => {
+                let source = self.source.take();
+                self.write_records(source)
+            }
+        }
+    }
+
+    /// No key is at hand in this transaction, so the successor starts with the predecessor's
+    /// envelope as a pending copy does.
+    fn keep_envelope(&mut self, source: ObjectEnvelope) -> Step {
+        let record = self.source.take().ok_or(SuccessorError::InvalidEvent)?;
+        let archive = ArchiveKey::of(&record.location);
+        let pending = PendingCopy { source, archive };
+        let successor = self.plan.version_key(self.plan.successor_version_id);
+        let key = copy_row(pending.source.context.parameters.key.bucket_id, &successor)?;
+        let row = pending.to_bytes()?;
+        (self.sealed_rows).push((ABE_COPY_KEYSPACE, key.into(), row.clone().into()));
+        self.pending = Some((row, pending));
+        self.write_records(Some(record))
     }
 
     /// A blocked object keeps its reason durable inside a run, so a later pass
@@ -796,6 +917,7 @@ impl SuccessorMint {
                 receipt.to_bytes()?.into(),
             ));
         }
+        writes.append(&mut self.sealed_rows);
         let Some(group_id) = self.group_id else {
             return Err(SuccessorError::BucketChanged);
         };
@@ -804,6 +926,8 @@ impl SuccessorMint {
         // An offered directory observation is charged only while it is the head.
         let released = predecessor.offered_size(&self.plan.context.bucket, &self.plan.context.key);
         delta.referenced_bytes -= i128::from(released.unwrap_or(0));
+        let pending = self.pending.as_ref().map_or(0, |(row, _)| row.len());
+        delta.logical_bytes += pending as i128;
         self.quota_bytes = u64::try_from(delta.logical_bytes).unwrap_or_default();
         let added = AddedVersion {
             version_id,
@@ -856,10 +980,10 @@ impl SuccessorMint {
         let Some(group_id) = self.group_id else {
             return Err(SuccessorError::BucketChanged);
         };
-        let ceiling = value
-            .map(|value| RealmConfigDocument::from_bytes(value.as_ref()))
-            .transpose()?
-            .and_then(|document| document.quota.effective_group_ceiling(&group_id));
+        let document = value.map(|value| RealmConfigDocument::from_bytes(value.as_ref()));
+        self.quota = document.transpose()?.map(|document| document.quota);
+        let ceiling =
+            (self.quota.as_ref()).and_then(|quota| quota.effective_group_ceiling(&group_id));
         let Some(ceiling) = ceiling else {
             return self.start_usage();
         };

@@ -3,10 +3,15 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::auth_middleware;
+use crate::error::{ServerError, shape_rejection};
 use crate::server::state::ServerState;
 use crate::telemetry::request_tracing_middleware;
-use axum::Router;
-use axum::middleware::from_fn_with_state;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::{Next, from_fn, from_fn_with_state};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use serde_json::json;
 use std::sync::Arc;
 use utoipa::openapi::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
@@ -20,6 +25,7 @@ pub use aruna_api_work::routes::*;
 pub fn rest_router(state: Arc<ServerState>) -> Router {
     let (router, _) = rest_api().split_for_parts();
     router
+        .layer(from_fn(json_rejections))
         .layer(from_fn_with_state(
             state.clone(),
             management_relay::relay_middleware,
@@ -162,6 +168,23 @@ fn rest_api() -> OpenApiRouter<Arc<ServerState>> {
         .merge(execution::tes::router())
         .merge(access::tokens::router())
         .merge(access::users::router())
+}
+
+/// Answers a refused query, path or body with the documented error object of the route.
+async fn json_rejections(request: Request, next: Next) -> Response {
+    let called = request.uri().path();
+    let ga4gh = ["/ga4gh/", "/resolve/"]
+        .iter()
+        .any(|start| called.starts_with(start));
+    let shape = |status: StatusCode, text: String| match status {
+        _ if ga4gh => {
+            let body = json!({ "status_code": status.as_u16(), "msg": text });
+            (status, Json(body)).into_response()
+        }
+        StatusCode::BAD_REQUEST => ServerError::BadRequestReason(text).into_response(),
+        _ => ServerError::Refused(status, "unsupported_media_type", text).into_response(),
+    };
+    shape_rejection(next.run(request).await, shape).await
 }
 
 #[cfg(test)]

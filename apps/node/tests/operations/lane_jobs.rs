@@ -1,4 +1,4 @@
-//! Tests staging jobs that import prefixes in lanes, run under the node's job host.
+//! Tests staging jobs that register or copy prefixes, run under the node's job host.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -13,6 +13,17 @@ use ulid::Ulid;
 
 /// An S3 endpoint that lists `keys` page by page, as ListObjectsV2 does.
 async fn s3_listing(keys: Vec<String>) -> (String, tokio::task::JoinHandle<()>) {
+    serve_routes(listing_routes(keys)).await
+}
+
+async fn serve_routes(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, task)
+}
+
+fn listing_routes(keys: Vec<String>) -> axum::Router {
     use axum::http::{Method, StatusCode};
     use axum::response::IntoResponse;
     let answer = move |method: Method, uri: axum::http::Uri| {
@@ -55,11 +66,7 @@ async fn s3_listing(keys: Vec<String>) -> (String, tokio::task::JoinHandle<()>) 
         body.push_str("</ListBucketResult>");
         std::future::ready(([("content-type", "application/xml")], body).into_response())
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let router = axum::Router::new().fallback(answer);
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (url, task)
+    axum::Router::new().fallback(answer)
 }
 
 // Three prefixes of two pages each are walked in lanes with a page listed ahead; every
@@ -114,6 +121,49 @@ async fn gathered_pages_import() {
     let keys = (0..6_100).map(|index| format!("a/{index:05}")).collect();
     let registered = import(keys, &[("a", "ta")]).await;
     assert_eq!(registered, 6_100);
+}
+
+// A cancel or a shutdown ends the copy of a file whose bytes are still being read.
+#[tokio::test]
+async fn stop_ends_copy() {
+    use aruna_core::structs::execution::staging::StagingStrategy;
+    use axum::body::{Body, Bytes};
+    use futures_util::{StreamExt, stream};
+    for cancel in [true, false] {
+        let reading = std::sync::Arc::new(tokio::sync::Notify::new());
+        let asked = reading.clone();
+        let endless = move || {
+            asked.notify_one();
+            // The copy starts with the first byte; the two others never come.
+            let first = Ok::<_, std::io::Error>(Bytes::from_static(b"a"));
+            let bytes = stream::iter([first]).chain(stream::pending());
+            let headers = [("content-length", "3"), ("etag", "\"e\"")];
+            std::future::ready((headers, Body::from_stream(bytes)))
+        };
+        let routes = listing_routes(vec!["a/large".to_string()])
+            .route("/source/a/large", axum::routing::get(endless));
+        let (endpoint, server) = serve_routes(routes).await;
+        let (ctx, mut spec, _dir) = job_context(endpoint, &[("a", "ta")], None).await;
+        spec.strategy = StagingStrategy::Snapshot;
+        let stop = match cancel {
+            true => ctx.cancel.clone(),
+            false => ctx.shutdown.clone(),
+        };
+
+        let stopping = async {
+            reading.notified().await;
+            stop.cancel();
+        };
+        let run = async { tokio::join!(run_staging_job(&ctx, &spec), stopping) };
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), run).await;
+        server.abort();
+
+        let (outcome, ()) = ended.expect("the copy went on after the stop");
+        match cancel {
+            true => assert!(matches!(outcome, JobRunOutcome::Cancelled)),
+            false => assert!(matches!(outcome, JobRunOutcome::Interrupted)),
+        }
+    }
 }
 
 /// A claimed reference import of `prefixes`, source and target, from a connector at

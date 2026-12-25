@@ -64,7 +64,8 @@ pub enum TriggerBody {
         /// Selected weekdays (`mon`..`sun`) when `every` is `"week"`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         days: Vec<String>,
-        /// Hour step (`1..=24`) when `every` is `"hours"`.
+        /// Hour step (`1..=24`) when `every` is `"hours"`. A step of 1 runs in both hours when the
+        /// clock goes back; a larger step runs once for each time on the clock.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hours: Option<u8>,
         /// Required IANA time zone name (e.g. `"Europe/Berlin"`).

@@ -6,7 +6,7 @@ use super::*;
 use crate::s3::bucket::key::test_rows::{rows, settings};
 use aruna_core::calls::ChildOutcome;
 use aruna_core::compute::SecretBytes;
-use aruna_core::structs::storage::encryption::{KeyTicket, public_key_of};
+use aruna_core::structs::storage::encryption::{EncryptionMode, KeyTicket, public_key_of};
 use std::time::SystemTime;
 
 const MANAGED: Ulid = Ulid::from_bytes([1; 16]);
@@ -24,13 +24,23 @@ fn record(generation: u64, state: KeyState) -> BucketKeyRecord {
 fn scanned(records: &[BucketKeyRecord]) -> (OpenManagedOperation, StartupTurn) {
     let mut operation = OpenManagedOperation::new();
     operation.first().unwrap();
-    let locked = settings(EncryptionMode::VaultLocked, Ulid::from_bytes([2; 16]));
+    let locked_id = Ulid::from_bytes([2; 16]);
+    let locked = settings(EncryptionMode::VaultLocked, locked_id);
     let turn = operation.next(rows(vec![
         settings(EncryptionMode::NodeManaged, MANAGED),
         locked,
         vec![0xff],
     ]));
-    // Only the node-managed bucket is scanned for keys.
+    // The vault-locked bucket is scanned too, and its keyless record stays closed.
+    let Ok(Next::Call(IoCall::Page { space, prefix, .. })) = &turn else {
+        panic!("expected the locked bucket scan, got {turn:?}");
+    };
+    assert_eq!(*space, BUCKET_KEY_KEYSPACE);
+    assert_eq!(prefix.as_ref(), &locked_id.to_bytes()[..]);
+    let mut locked_key = record(2, KeyState::Active);
+    locked_key.key = BucketKeyRef::new(locked_id, 2);
+    locked_key.vault_entry = None;
+    let turn = operation.next(rows(vec![locked_key.to_bytes().unwrap()]));
     let Ok(Next::Call(IoCall::Page { space, prefix, .. })) = &turn else {
         panic!("expected the key scan, got {turn:?}");
     };
@@ -133,4 +143,38 @@ fn vault_checks_entry() {
         read.next(IoResult::Event(Box::new(answer))),
         Err(VaultReadError::OtherEntry)
     );
+}
+
+#[test]
+fn opens_retiring_managed() {
+    // A node-managed bucket changing to off or vault_locked still opens its retiring key.
+    for mode in [EncryptionMode::Off, EncryptionMode::VaultLocked] {
+        let mut operation = OpenManagedOperation::new();
+        operation.first().unwrap();
+        let turn = operation.next(rows(vec![settings(mode, MANAGED)]));
+        let Ok(Next::Call(IoCall::Page { space, prefix, .. })) = &turn else {
+            panic!("expected key scan for {mode:?}, got {turn:?}");
+        };
+        assert_eq!(*space, BUCKET_KEY_KEYSPACE);
+        assert_eq!(prefix.as_ref(), &MANAGED.to_bytes()[..]);
+        let retiring = record(1, KeyState::Retiring);
+        let retired = record(0, KeyState::Retired);
+        let mut locked = record(2, KeyState::Active);
+        locked.vault_entry = None;
+        let values = [retired, retiring.clone(), locked]
+            .into_iter()
+            .map(|item| item.to_bytes().unwrap())
+            .collect();
+        let turn = operation.next(rows(values));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        assert_eq!(operation.current, Some(retiring.clone()));
+        operation.next(vault_answer(Ok(Some(secret())))).unwrap();
+        let installed = Ok::<_, InstallError>(status(retiring.key));
+        let Ok(Next::Done(keys)) = operation.next(IoResult::Child(ChildOutcome::new(installed)))
+        else {
+            panic!("expected only the retiring key to open");
+        };
+        assert_eq!(keys.opened, [retiring.key]);
+        assert!(keys.failed.is_empty());
+    }
 }

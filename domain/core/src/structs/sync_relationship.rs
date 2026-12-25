@@ -119,6 +119,13 @@ impl SyncRelationship {
     }
 }
 
+/// What `key` has beyond the source `prefix` of a sync, or `None` when it is no part of it. A source
+/// without a slash at its end is one object or one folder: `reads.bam` takes no `reads.bam.bai`.
+pub fn source_suffix<'a>(prefix: &str, key: &'a str) -> Option<&'a str> {
+    key.strip_prefix(prefix)
+        .filter(|rest| prefix.ends_with('/') || rest.is_empty() || rest.starts_with('/'))
+}
+
 pub fn sync_relationship_prefix(bucket: &str) -> Vec<u8> {
     let mut key = Vec::with_capacity(bucket.len() + 1);
     key.extend_from_slice(bucket.as_bytes());

@@ -19,6 +19,9 @@ use aruna_core::time::{unix_timestamp_millis, unix_timestamp_secs};
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::users::account_status::{AccountStatusConfig, AccountStatusOperation};
 use aruna_ops_identity::users::admin_audit::{AuditPageInput, AuditPageOperation};
+use aruna_ops_identity::users::service_account::create::{
+    CreateServiceConfig, CreateServiceOperation,
+};
 use aruna_runner::driver::drive;
 use aruna_runner::testing::read_value;
 use aruna_test_harness::plugins::Fixture;
@@ -366,6 +369,19 @@ async fn keeps_admin_deactivation() {
     assert!(!repair_install(ctx, node, realm, &installed).await.unwrap());
     assert!(fixture.account(&installed).await.unwrap().is_deactivated());
 
+    // So it does if the account arrives with it while a repair makes the account anew.
+    let create = CreateServiceOperation::new(CreateServiceConfig {
+        actor: actor.clone(),
+        auth_context: auth.clone(),
+        group_id: installed.group_id,
+        name: "plugin".to_string(),
+        user_id: installed.account,
+        install: Some(installed.install_id),
+    });
+    let created = drive(create, ctx).await;
+    assert!(created.is_err());
+    assert!(fixture.account(&installed).await.unwrap().is_deactivated());
+
     // So it does if it comes while a repair runs. Only what a person asks for switches it on.
     let mut change = AccountChange::of((actor, &auth), &installed, 1);
     let asked = change.guard;
@@ -598,6 +614,8 @@ mod operations {
         let mut commit = CommitChange {
             caller: fixtures::caller(),
             expected: install.revision,
+            dropped: None,
+            retiring: false,
             next: Some(install.clone()),
             action: AdminAuditAction::PluginUpdated,
             ids: aruna_core::id_mint::IdMint::default(),

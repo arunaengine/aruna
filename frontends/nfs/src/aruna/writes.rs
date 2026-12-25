@@ -796,28 +796,6 @@ impl ArunaNfsBackend {
         };
         let mount_id = binding.mount_id;
         let exclusive = verifier.map(|verifier| ExclusiveCreate { mount_id, verifier });
-        let remembered = (binding.mount_id, key.clone());
-        let replay = self
-            .tables
-            .lock()
-            .exclusive
-            .get(&remembered)
-            .filter(|(saved, _)| Some(*saved) == verifier)
-            .map(|(_, object)| *object);
-        if let Some(object) = replay {
-            let current = self.claim(binding, &key, Some(HandleKind::File)).await;
-            let current = current.map(|claimed| self.object_ref(binding, claimed.handle_id));
-            replay_matches(object, current)?;
-            return Ok(CreateReply {
-                object,
-                created: false,
-                change: ChangeInfo {
-                    atomic: false,
-                    before,
-                    after: before,
-                },
-            });
-        }
         let open_id = Ulid::generate();
         // The creating open writes the new file and holds the deny bits the OPEN asked for.
         let modes = (share.access | share::WRITE, share.deny);
@@ -838,7 +816,7 @@ impl ArunaNfsBackend {
         };
         let open = VfsOpenOperation::new(input).with_exclusive_create(exclusive);
         let opened = match (drive(open, &self.context).await, exclusive) {
-            // After a restart only the handle row still knows which create made the file.
+            // The handle row knows which create made the file, also after a restart.
             (Err(VfsError::Exists), Some(expected)) => {
                 let claimed = self.claim(binding, &key, Some(HandleKind::File)).await;
                 let claimed = claimed.map(|claimed| {
@@ -846,8 +824,6 @@ impl ArunaNfsBackend {
                     (object, claimed.exclusive_create)
                 });
                 let object = replayed_create(expected, claimed)?;
-                let kept = (expected.verifier, object);
-                self.tables.lock().exclusive.insert(remembered, kept);
                 return Ok(CreateReply {
                     object,
                     created: false,
@@ -870,14 +846,6 @@ impl ArunaNfsBackend {
                 return Err(status);
             }
         };
-        if opened.created
-            && let Some(verifier) = verifier
-        {
-            self.tables
-                .lock()
-                .exclusive
-                .insert(remembered, (verifier, object));
-        }
         let created = (object, share.owner.clone());
         let replaced = self.tables.lock().created.insert(created, slot);
         if let Some(old) = replaced {
@@ -1267,18 +1235,6 @@ pub(super) fn owner_number(owner: &OwnerKey) -> u64 {
     let mut number = [0; 8];
     number.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
     u64::from_be_bytes(number)
-}
-
-/// A retry may reopen only the durable handle saved with its verifier.
-pub(super) fn replay_matches(
-    expected: ObjectRef,
-    current: Result<ObjectRef, VfsError>,
-) -> Result<(), NfsStat4> {
-    match current {
-        Ok(current) if current == expected => Ok(()),
-        Ok(_) | Err(VfsError::IsDirectory) => Err(NfsStat4::Exist),
-        Err(error) => Err(status_of(error)),
-    }
 }
 
 /// An exclusive create that found its name taken is a retry only when the handle row keeps

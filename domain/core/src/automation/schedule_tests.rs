@@ -264,3 +264,112 @@ fn deduplicates_long_outages() {
         expected_spring
     );
 }
+
+fn day_slots(schedule: &ScheduleSpec, after_ms: u64, end_ms: u64) -> Vec<u64> {
+    let mut cursor = after_ms;
+    let mut slots = Vec::new();
+    while let Some(slot) = next_slot(schedule, cursor) {
+        if slot >= end_ms {
+            break;
+        }
+        slots.push(slot);
+        cursor = slot;
+    }
+    slots
+}
+
+#[test]
+fn repeats_fallback_hour() {
+    let hourly = ScheduleSpec {
+        every: ScheduleEvery::Hours,
+        at: ClockTime::new(0, 0).unwrap(),
+        days: vec![],
+        hours: Some(1),
+        zone: "Europe/Berlin".into(),
+    };
+    let hourly_spec = Spec {
+        triggers: vec![Trigger::Schedule(hourly.clone())],
+        ..Spec::default()
+    };
+
+    // Europe/Berlin 2026-10-25 spans 25 hours (00:00 CEST = Oct 24 22:00 UTC to Oct 25 23:00 UTC).
+    let fall_after = utc_ms(2026, 10, 24, 21, 59);
+    let fall_end = utc_ms(2026, 10, 25, 23, 0);
+    let fall_slots = day_slots(&hourly, fall_after, fall_end);
+    assert_eq!(fall_slots.len(), 25);
+    assert_eq!(fall_slots[2], utc_ms(2026, 10, 25, 0, 0));
+    assert_eq!(fall_slots[3], utc_ms(2026, 10, 25, 1, 0));
+    assert_eq!(fall_slots[4], utc_ms(2026, 10, 25, 2, 0));
+    for pair in fall_slots.windows(2) {
+        assert_eq!(pair[1] - pair[0], 3_600_000);
+    }
+    let fall_due = schedule_due_single(&hourly, fall_after, utc_ms(2026, 10, 25, 22, 59));
+    assert_eq!(fall_due.missed_count, 25);
+    assert_eq!(fall_due.live_slot_ms, None);
+
+    // 02:00 CEST advances to 02:00 CET; resuming during 02:xx CEST also hits 02:00 CET.
+    assert_eq!(
+        next_slot(&hourly, utc_ms(2026, 10, 25, 0, 0)),
+        Some(utc_ms(2026, 10, 25, 1, 0))
+    );
+    assert_eq!(
+        next_slot(&hourly, utc_ms(2026, 10, 25, 1, 0)),
+        Some(utc_ms(2026, 10, 25, 2, 0))
+    );
+    let resumed = ScheduleCursor::for_spec(
+        &hourly_spec,
+        None,
+        CursorMode::Reset,
+        utc_ms(2026, 10, 25, 0, 15),
+    )
+    .unwrap();
+    assert_eq!(resumed.due_ms, utc_ms(2026, 10, 25, 1, 0));
+
+    // Long outage (> 21 days) across fall-back agrees with stepping: 743 missed + 1 live.
+    let oct_start = utc_ms(2026, 10, 1, 0, 0);
+    let nov_end = utc_ms(2026, 11, 1, 0, 0);
+    let oct_cursor =
+        ScheduleCursor::for_spec(&hourly_spec, None, CursorMode::Reset, oct_start).unwrap();
+    let oct_due = step_expected_due(&hourly_spec, oct_start, nov_end);
+    assert_eq!(oct_due.missed_count, 743);
+    assert_eq!(oct_due.live_slot_ms, Some(nov_end));
+    assert_eq!(schedule_due(&hourly_spec, &oct_cursor, nov_end), oct_due);
+    assert_eq!(schedule_due_single(&hourly, oct_start, nov_end), oct_due);
+
+    // Daily at 02:30 runs once on 2026-10-25; 2-hour steps run once per wall time (12 starts).
+    let daily = ScheduleSpec {
+        every: ScheduleEvery::Day,
+        at: ClockTime::new(2, 30).unwrap(),
+        days: vec![],
+        hours: None,
+        zone: "Europe/Berlin".into(),
+    };
+    let daily_slots = day_slots(&daily, fall_after, fall_end);
+    assert_eq!(daily_slots, vec![utc_ms(2026, 10, 25, 0, 30)]);
+    let daily_due = schedule_due_single(&daily, fall_after, utc_ms(2026, 10, 25, 22, 59));
+    assert_eq!(daily_due.missed_count, 1);
+
+    let two_hour = ScheduleSpec {
+        every: ScheduleEvery::Hours,
+        at: ClockTime::new(0, 0).unwrap(),
+        days: vec![],
+        hours: Some(2),
+        zone: "Europe/Berlin".into(),
+    };
+    let two_slots = day_slots(&two_hour, fall_after, fall_end);
+    assert_eq!(two_slots.len(), 12);
+    assert_eq!(two_slots[1], utc_ms(2026, 10, 25, 0, 0));
+    assert_eq!(two_slots[2], utc_ms(2026, 10, 25, 3, 0));
+
+    // Europe/Berlin 2026-03-29 spans 23 hours (00:00 CET = Mar 28 23:00 UTC to Mar 29 22:00 UTC).
+    let spring_after = utc_ms(2026, 3, 28, 22, 59);
+    let spring_end = utc_ms(2026, 3, 29, 22, 0);
+    let spring_slots = day_slots(&hourly, spring_after, spring_end);
+    assert_eq!(spring_slots.len(), 23);
+    for pair in spring_slots.windows(2) {
+        assert_eq!(pair[1] - pair[0], 3_600_000);
+    }
+    let spring_due = schedule_due_single(&hourly, spring_after, utc_ms(2026, 3, 29, 21, 59));
+    assert_eq!(spring_due.missed_count, 23);
+    assert_eq!(spring_due.live_slot_ms, None);
+}

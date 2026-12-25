@@ -182,7 +182,7 @@ impl LaunchChecksOperation {
                 user_id: spec.created_by,
                 realm_id: spec.realm_id,
                 path_restrictions: None,
-                session: None,
+                session: spec.session.clone(),
             },
             path: group_permission_path(spec.realm_id, spec.group_id, self.check.local),
             required_permission: Permission::WRITE,
@@ -550,5 +550,28 @@ mod tests {
             refused.next(answer),
             Ok(Next::Done(Err(LaunchDecline::Unauthorized)))
         );
+    }
+
+    // Launch grant checks keep the job's stored session for request policies.
+    #[test]
+    fn launch_keeps_session() {
+        use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+        let family = Family::new([7u8; 32]);
+        let mut spec = family.spec();
+        spec.session = Some(SessionRef {
+            sid: "sess-1".to_string(),
+            kind: SessionKind::Portal,
+            name: None,
+            via: None,
+        });
+        let planned = family.launch(&spec, node(9), 0);
+        let op = LaunchChecksOperation::new(LaunchCheck {
+            config: family.config.clone(),
+            local: node(9),
+            planned,
+            spec: spec.clone(),
+            now_ms: 9,
+        });
+        assert_eq!(op.grant_check().auth_context.session, spec.session);
     }
 }

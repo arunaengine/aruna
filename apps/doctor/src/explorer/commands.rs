@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, HashSet};
 use ulid::Ulid;
 
 use super::ExplorerError;
-use super::decode::decode_entry;
+use super::decode::decode_with_secrets;
 use super::present::{
     EntriesOutput, JsonPendingPlacement, KeyspaceEntry, KeyspacesOutput, LocationScanOutput,
     TopicListEntry, TopicPlacementsOutput, TopicStatusOutput, TopicsListOutput, UnresolvedLocation,
@@ -39,11 +39,15 @@ pub async fn explore_keyspaces(database_path: String) -> Result<(), CliError> {
     Ok(())
 }
 
-pub async fn explore_entries(database_path: String, keyspace: String) -> Result<(), CliError> {
+pub async fn explore_entries(
+    database_path: String,
+    keyspace: String,
+    show_secrets: bool,
+) -> Result<(), CliError> {
     let output = tokio::task::spawn_blocking({
         let database_path = database_path.clone();
         let keyspace = keyspace.clone();
-        move || list_entries(&database_path, &keyspace)
+        move || list_entries(&database_path, &keyspace, show_secrets)
     })
     .await
     .map_err(std::io::Error::other)??;
@@ -52,8 +56,8 @@ pub async fn explore_entries(database_path: String, keyspace: String) -> Result<
     Ok(())
 }
 
-pub async fn print_node_state(database_path: String) -> Result<(), CliError> {
-    explore_entries(database_path, NODE_STATE_KEYSPACE.to_string()).await
+pub async fn print_node_state(database_path: String, show_secrets: bool) -> Result<(), CliError> {
+    explore_entries(database_path, NODE_STATE_KEYSPACE.to_string(), show_secrets).await
 }
 
 /// Reports locations whose recorded backend no longer resolves: node refs
@@ -148,7 +152,11 @@ pub(super) fn defined_keyspaces() -> Vec<&'static str> {
     keyspaces
 }
 
-fn list_entries(database_path: &str, keyspace_name: &str) -> Result<EntriesOutput, ExplorerError> {
+fn list_entries(
+    database_path: &str,
+    keyspace_name: &str,
+    show_secrets: bool,
+) -> Result<EntriesOutput, ExplorerError> {
     let db = open_stopped(database_path, OpenOptions::new().read_only(true))?;
     let keyspace = db
         .existing_keyspace(keyspace_name)?
@@ -158,7 +166,12 @@ fn list_entries(database_path: &str, keyspace_name: &str) -> Result<EntriesOutpu
 
     for entry in snapshot.iter(&keyspace) {
         let (key, value) = entry.into_inner()?;
-        entries.push(decode_entry(keyspace_name, key.as_ref(), value.as_ref()));
+        entries.push(decode_with_secrets(
+            keyspace_name,
+            key.as_ref(),
+            value.as_ref(),
+            show_secrets,
+        ));
     }
 
     Ok(EntriesOutput {
@@ -313,7 +326,8 @@ mod tests {
     use super::{list_entries, list_keyspaces, location_scan};
     use crate::tests::fixtures::open_database;
     use aruna_core::keyspaces::{
-        BLOB_LOCATIONS_KEYSPACE, GROUP_KEYSPACE, KEYSPACE_CATALOG, STORAGE_BACKEND_KEYSPACE,
+        BLOB_LOCATIONS_KEYSPACE, GROUP_KEYSPACE, KEYSPACE_CATALOG, NODE_STATE_KEYSPACE,
+        STORAGE_BACKEND_KEYSPACE,
     };
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::group::Group;
@@ -492,7 +506,7 @@ mod tests {
             txn.commit().unwrap();
         }
 
-        let output = list_entries(temp.path().to_str().unwrap(), GROUP_KEYSPACE).unwrap();
+        let output = list_entries(temp.path().to_str().unwrap(), GROUP_KEYSPACE, false).unwrap();
         assert_eq!(output.entries.len(), 1);
         assert_eq!(
             output.entries[0].key,
@@ -505,14 +519,54 @@ mod tests {
             other => panic!("expected group, got {other:?}"),
         }
     }
+    // Only the option of the command shows the keys, also those in a record that is unreadable.
+    #[test]
+    fn secrets_need_option() {
+        use aruna_core::structs::identity::node_state as identity;
+
+        let temp = tempdir().unwrap();
+        let state = identity::PersistedNodeState {
+            boot_origin: identity::BootOrigin::InitializedRealm,
+            status: identity::PersistedNodeStatus::Complete,
+            realm_id: RealmId::from_bytes([3_u8; 32]),
+            net_secret_key: [7_u8; 32],
+            onboarding_phase: None,
+            onboarding_sync_ticket: Some("synthetic-ticket".to_string()),
+            identity: identity::PersistedNodeIdentity::Management {
+                realm_private_pem: "synthetic-pem".to_string(),
+            },
+        };
+        {
+            let db = open_database(temp.path());
+            let keyspace = db
+                .keyspace(NODE_STATE_KEYSPACE, KeyspaceOptions::default())
+                .unwrap();
+            let mut txn = db.transaction().unwrap();
+            let readable = postcard::to_allocvec(&state).unwrap();
+            txn.insert(&keyspace, "node_state", readable);
+            txn.insert(&keyspace, "unreadable", b"broken");
+            txn.commit().unwrap();
+        }
+
+        let broken = hex::encode(b"broken");
+        for show_secrets in [false, true] {
+            let path = temp.path().to_str().unwrap();
+            let output = list_entries(path, NODE_STATE_KEYSPACE, show_secrets).unwrap();
+            let text = serde_json::to_string(&output).unwrap();
+            for secret in ["07070707", "synthetic-pem", "synthetic-ticket", &broken] {
+                assert_eq!(text.contains(secret), show_secrets, "{secret}: {text}");
+            }
+            assert_eq!(text.contains("[hidden]"), !show_secrets, "{text}");
+        }
+    }
     #[test]
     fn missing_keyspace_errors() {
         let temp = tempdir().unwrap();
         let path = temp.path().to_str().unwrap();
-        let error = list_entries(path, "missing").unwrap_err();
+        let error = list_entries(path, "missing", false).unwrap_err();
         assert!(error.to_string().contains("no database"), "{error}");
         drop(open_database(path));
-        let error = list_entries(path, "missing").unwrap_err();
+        let error = list_entries(path, "missing", false).unwrap_err();
         assert!(error.to_string().contains("keyspace not found"));
     }
 }

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{BucketPage, BucketSearchHit, MetadataApiError, NodeId};
+use super::{BucketPage, BucketSearchHit, GroupId, MetadataApiError, NodeId, RealmId};
 use aruna_core::cursor;
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,8 @@ impl NodePosition {
 pub(super) struct BucketCursor {
     pub(super) positions: Vec<NodePosition>,
     pub(super) shown: Vec<ShownSet>,
+    /// The search the cursor belongs to; an older node leaves these last bytes unread.
+    pub(super) fingerprint: [u8; 32],
 }
 
 /// A distributed bucket a page showed, kept while one of its members may still reach it.
@@ -40,10 +42,47 @@ pub(super) struct ShownSet {
 impl From<Vec<NodePosition>> for BucketCursor {
     fn from(positions: Vec<NodePosition>) -> Self {
         Self {
+            fingerprint: [0; 32],
             positions,
             shown: Vec::new(),
         }
     }
+}
+
+/// Binds a bucket search cursor to its realm, query, key, group filter and database flag.
+pub(super) fn bucket_fingerprint(
+    realm_id: RealmId,
+    query: &str,
+    key: Option<&str>,
+    group_id: Option<GroupId>,
+    database: bool,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"aruna.bucket.search.v1\0");
+    hasher.update(realm_id.as_bytes());
+    hasher.update(&(query.len() as u64).to_be_bytes());
+    hasher.update(query.as_bytes());
+    match key {
+        Some(key) => {
+            hasher.update(&[0x01]);
+            hasher.update(&(key.len() as u64).to_be_bytes());
+            hasher.update(key.as_bytes());
+        }
+        None => {
+            hasher.update(&[0x00]);
+        }
+    }
+    hasher.update(&[u8::from(database)]);
+    match group_id {
+        Some(group_id) => {
+            hasher.update(&[0x01]);
+            hasher.update(&group_id.to_bytes());
+        }
+        None => {
+            hasher.update(&[0x00]);
+        }
+    }
+    *hasher.finalize().as_bytes()
 }
 
 pub(super) fn decode_cursor(raw: Option<&str>) -> Result<BucketCursor, MetadataApiError> {
@@ -91,6 +130,7 @@ pub(super) fn merge_pages(
     limit: usize,
 ) -> (Vec<BucketSearchHit>, BucketCursor) {
     let BucketCursor {
+        fingerprint,
         mut positions,
         mut shown,
     } = cursor;
@@ -166,7 +206,11 @@ pub(super) fn merge_pages(
         })
     }));
     shown.retain(|set| (positions.iter()).any(|position| may_reach(position, &set.bucket)));
-    let cursor = BucketCursor { positions, shown };
+    let cursor = BucketCursor {
+        fingerprint,
+        positions,
+        shown,
+    };
     (page, cursor)
 }
 
@@ -306,6 +350,7 @@ mod tests {
             ),
         ];
         let cursor = BucketCursor {
+            fingerprint: [0; 32],
             positions: Vec::new(),
             shown: vec![ShownSet {
                 set_id,

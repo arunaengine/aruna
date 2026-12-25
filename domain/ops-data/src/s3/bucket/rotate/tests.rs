@@ -114,7 +114,7 @@ fn vfs(event: VfsEvent) -> IoResult {
 }
 
 fn creation(incarnation: u128) -> IoResult {
-    IoResult::Values(vec![Some(incarnation.to_be_bytes().to_vec().into())])
+    IoResult::Values(vec![Some(incarnation.to_be_bytes().to_vec().into()), None])
 }
 
 /// Starts the operation; a change into `vault_locked` first reads incarnation 7 outside its
@@ -762,4 +762,26 @@ fn change_writes_audit() {
     let record = BucketAuditRecord::from_bytes(&row(&decrypt, BUCKET_AUDIT_KEYSPACE)).unwrap();
     assert_eq!(record.action, AuditAction::ModeChange);
     assert_eq!(record.generation, Some(1));
+}
+
+#[test]
+fn table_refuses_locking() {
+    // A table registration refuses vault_locked before fencing and inside the write transaction.
+    let row = Some(Value::from(vec![1]));
+    let raw = Some(Value::from(7u128.to_be_bytes().to_vec()));
+    let mut direct = operation(settings_change(EncryptionMode::VaultLocked));
+    direct.first().unwrap();
+    let refused = direct.next(IoResult::Values(vec![raw.clone(), row.clone()]));
+    assert_eq!(refused, Err(ChangeError::TableBucket));
+    assert!(direct.abort().is_empty());
+
+    let mut raced = operation(settings_change(EncryptionMode::VaultLocked));
+    opened(&mut raced).unwrap();
+    let current = settings(EncryptionMode::NodeManaged);
+    let values = authority_rows(&info(), Some(&current), &[admin()]);
+    raced.next(keyed_rows(values)).unwrap();
+    assert_eq!(raced.state, ChangeState::ReadIncarnation);
+    let refused = raced.next(IoResult::Values(vec![raw, row]));
+    assert_eq!(refused, Err(ChangeError::TableBucket));
+    assert_eq!(raced.abort(), vec![release_call(fence_id(), false)]);
 }

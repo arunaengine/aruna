@@ -311,3 +311,11 @@ fn admit_reads_rows() {
     // Without an adopted family the row is not this launch's.
     assert!(matches!(admitted(None), Err(ScreenError::Refused(_))));
 }
+
+// A policy-state outage leaves task screening retryable instead of refusing the task.
+#[test]
+fn policy_outage_retries() {
+    use aruna_ops_identity::auth::error::PolicyEnforcementError;
+    let outage = AuthorizeError::Policy(PolicyEnforcementError::Unavailable("down".into()));
+    assert!(matches!(refused(outage), ScreenError::Unavailable(_)));
+}

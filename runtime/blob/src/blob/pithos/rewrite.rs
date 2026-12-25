@@ -7,6 +7,7 @@ use super::{Opening, StoredArchive, read_within, working_set};
 use crate::blob::BlobHandler;
 use crate::blob::backend::build_backend_path;
 use crate::blob::frames::read_range;
+use crate::blob::io::compose_chunk;
 use crate::blob::unlock::LeaseGuard;
 use aruna_core::errors::BlobError;
 use aruna_core::events::BlobEvent;
@@ -16,10 +17,11 @@ use aruna_core::structs::storage::encryption::{BucketKeyError, BucketKeyRef, Rea
 use aruna_core::structs::storage::format::{PithosLayout, StoredFormat, StoredLayout};
 use bytes::Bytes;
 use futures::Stream;
-use opendal::Operator;
+use opendal::{Operator, Writer};
 use pithos_lib::archive::{AccessKeys, AsyncArchive, GrantReplacement, OpenOptions};
 use pithos_lib::crypto::{PrivateKey, PublicKey};
 use pithos_lib::error::PithosError;
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
@@ -128,6 +130,11 @@ impl BlobHandler {
         drop(permit);
         Ok(match event {
             BlobEvent::WriteFinished { location } => BlobEvent::CopyRewritten { location },
+            BlobEvent::Error(BlobError::WriteCleanup { location, message }) => {
+                // Nobody else releases this copy, so the cleanup may take it at once.
+                self.clear_active(location.ulid);
+                BlobEvent::Error(BlobError::WriteCleanup { location, message })
+            }
             other => other,
         })
     }
@@ -248,74 +255,131 @@ impl BlobHandler {
             staging: false,
             partial: false,
             blob_size: source.blob_size,
-            hashes: source.hashes.clone(),
+            // A reservation with a hash counts as written, and its missing object as gone.
+            hashes: HashMap::new(),
         };
         let Some(mut reservation) = self.hold_reservation(ulid) else {
             let message = "too many active blob reservations";
             return Err(BlobError::WriteError(message.to_string()));
         };
-        let location = self.reserve_bucket(&target.backend, &template).await?;
-        let written = self.copy_archive(&location, copy).await;
-        if let Err(error) = written {
-            if let Ok(operator) = self.operator_from_location(&location)
-                && let Ok(path) = self.object_path(&location)
-            {
-                _ = self.delete_path(&operator, &path).await;
+        let mut location = self.reserve_bucket(&target.backend, &template).await?;
+        match self.copy_archive(&location, copy).await {
+            Ok(()) => {
+                location.hashes = source.hashes.clone();
+                match self.finalize_reservation(&location).await {
+                    Ok(()) => {
+                        reservation.retain();
+                        Ok(BlobEvent::CopyRewritten { location })
+                    }
+                    Err(error) => Ok(BlobEvent::Error(BlobError::WriteCleanup {
+                        location,
+                        message: error.to_string(),
+                    })),
+                }
             }
-            _ = self.release_reservation(&location).await;
-            return Err(error);
+            // The durable reservation stays until cleanup; dropping the guard lets it run.
+            Err(error @ BlobError::WriteCleanup { .. }) => Err(error),
+            Err(error) => match self.release_reservation(&location).await {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(BlobError::WriteCleanup {
+                    location,
+                    message: format!("{error}; {cleanup}"),
+                }),
+            },
         }
-        reservation.retain();
-        Ok(match self.finalize_reservation(&location).await {
-            Ok(()) => BlobEvent::CopyRewritten { location },
-            Err(error) => BlobEvent::Error(BlobError::WriteCleanup {
-                location,
-                message: error.to_string(),
-            }),
-        })
     }
 
     async fn copy_archive(
         &self,
         location: &BackendLocation,
-        (old, old_path, replacement): (&Operator, &str, &GrantReplacement),
+        copy: (&Operator, &str, &GrantReplacement),
     ) -> Result<(), BlobError> {
-        let operator = self.registry.bucket_operator(
-            &location.backend,
-            &location.storage_bucket,
-            &self.egress,
-        )?;
+        let operator = self.operator_from_location(location)?;
         let path = self.object_path(location)?;
-        let (io, idle) = (self.io_timeout(), self.transfer_idle_timeout());
-        let mut writer = match timeout(io, operator.writer(&path)).await {
+        let backend = self.registry.config_for(&location.backend)?.backend_type;
+        let chunk = compose_chunk(&backend, copy.2.archive_len(), true);
+        let io = self.io_timeout();
+        let opened = match chunk {
+            Some(chunk) => {
+                let writer = operator.writer_with(&path).chunk(chunk).into_future();
+                timeout(io, writer).await
+            }
+            None => timeout(io, operator.writer(&path)).await,
+        };
+        let mut writer = match opened {
             Ok(Ok(writer)) => writer,
             Ok(Err(error)) => return Err(BlobError::OperatorCreationFailed(error.to_string())),
-            Err(_) => return Err(expired()),
+            Err(_) => {
+                return Err(BlobError::WriteCleanup {
+                    location: location.clone(),
+                    message: expired().to_string(),
+                });
+            }
         };
+        let (mut abandoned, mut uncertain) = (false, false);
+        let copied = self
+            .copy_blocks(&mut writer, (&mut abandoned, &mut uncertain), copy)
+            .await;
+        let Err(error) = copied else {
+            return Ok(());
+        };
+        let cleaned = self
+            .clean_partial(
+                Some(&mut writer),
+                abandoned,
+                Some(&operator),
+                Some(&path),
+                Some(location),
+            )
+            .await;
+        match (uncertain || abandoned, cleaned) {
+            (false, Ok(())) => Err(error),
+            (_, Ok(())) => Err(BlobError::WriteCleanup {
+                location: location.clone(),
+                message: error.to_string(),
+            }),
+            (_, Err(cleanup)) => Err(BlobError::WriteCleanup {
+                location: location.clone(),
+                message: format!("{error}; {cleanup}"),
+            }),
+        }
+    }
+
+    async fn copy_blocks(
+        &self,
+        writer: &mut Writer,
+        (abandoned, uncertain): (&mut bool, &mut bool),
+        (old, old_path, replacement): (&Operator, &str, &GrantReplacement),
+    ) -> Result<(), BlobError> {
+        let (io, idle) = (self.io_timeout(), self.transfer_idle_timeout());
         let header = Bytes::copy_from_slice(&replacement.header());
-        within(idle, writer.write(header)).await?;
+        within(abandoned, idle, writer.write(header)).await?;
         let range = replacement.copy_range();
         let mut offset = range.start;
         while offset < range.end {
             let end = range.end.min(offset + COPY_CHUNK);
             let bytes = read_range(old, old_path, offset..end, idle).await?;
-            within(idle, writer.write(bytes)).await?;
+            within(abandoned, idle, writer.write(bytes)).await?;
             offset = end;
         }
         let directory = Bytes::copy_from_slice(replacement.directory());
-        within(idle, writer.write(directory)).await?;
-        within(io, writer.close()).await.map(|_| ())
+        within(abandoned, idle, writer.write(directory)).await?;
+        *uncertain = true;
+        within(abandoned, io, writer.close()).await?;
+        Ok(())
     }
 }
 
 async fn within<T>(
+    abandoned: &mut bool,
     limit: Duration,
     call: impl Future<Output = opendal::Result<T>>,
 ) -> Result<T, BlobError> {
-    match timeout(limit, call).await {
-        Ok(result) => result.map_err(|error| BlobError::WriteError(error.to_string())),
-        Err(_) => Err(expired()),
-    }
+    let Ok(result) = timeout(limit, call).await else {
+        *abandoned = true;
+        return Err(expired());
+    };
+    result.map_err(|error| BlobError::WriteError(error.to_string()))
 }
 
 fn expired() -> BlobError {

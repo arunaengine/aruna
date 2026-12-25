@@ -199,6 +199,75 @@ async fn mic_policy_applies() {
 }
 
 #[tokio::test]
+async fn spnego_without_exchange() {
+    use crate::ntlm;
+    use crate::spnego::{encode_init, encode_response, ntlm_list};
+    use crate::testing::{AuthOptions, ntlm_authenticate};
+    use crate::wire::Command;
+    use md5::{Digest, Md5};
+
+    let (mut client, _harness) = start(MockBackend::new(), SmbConfig::default(), test_limits());
+    client.negotiate().await;
+    let mut negotiate = ntlm_negotiate();
+    let flags = u32::from_le_bytes([negotiate[12], negotiate[13], negotiate[14], negotiate[15]])
+        & !ntlm::KEY_EXCHANGE;
+    negotiate[12..16].copy_from_slice(&flags.to_le_bytes());
+    let init = encode_init(&[NTLMSSP_OID], Some(negotiate.as_slice()));
+    let first = client
+        .plain(Command::SessionSetup, &setup_body(&init))
+        .await;
+    assert_eq!(first.status(), status::MORE_PROCESSING);
+    client.session_id = first.header.session_id;
+    let body = first.body();
+    let offset = u16::from_le_bytes([body[4], body[5]]) as usize;
+    let length = u16::from_le_bytes([body[6], body[7]]) as usize;
+    let ClientToken::Response(reply) =
+        parse_client(&first.raw[offset..offset + length]).expect("reply")
+    else {
+        panic!("expected a SPNEGO response");
+    };
+    let challenge = reply.token.expect("challenge token");
+    let (mut auth, _) = ntlm_authenticate(
+        &negotiate,
+        &challenge,
+        AuthOptions {
+            user: ACCESS_KEY,
+            secret: SECRET,
+            mic: true,
+            legacy: false,
+        },
+    );
+    let nt_offset = u32::from_le_bytes([auth[24], auth[25], auth[26], auth[27]]) as usize;
+    let proof = &auth[nt_offset..nt_offset + 16];
+    let hash = ntlm::nt_hash(SECRET);
+    let key = ntlm::response_key(&hash, ACCESS_KEY, "WORKGROUP").expect("key");
+    let base = ntlm::hmac_md5(key.as_slice(), &[proof]).expect("base");
+    auth[72..88].fill(0);
+    let mic = ntlm::hmac_md5(&base, &[&negotiate, &challenge, &auth]).expect("mic");
+    auth[72..88].copy_from_slice(&mic);
+    let mut hasher = Md5::new();
+    hasher.update(base);
+    hasher.update(b"session key to client-to-server signing key magic constant\0");
+    let sign_key = hasher.finalize();
+    let list = ntlm_list();
+    let digest =
+        ntlm::hmac_md5(sign_key.as_slice(), &[&0u32.to_le_bytes(), &list]).expect("digest");
+    let mut list_mic = [0u8; 16];
+    list_mic[..4].copy_from_slice(&1u32.to_le_bytes());
+    list_mic[4..12].copy_from_slice(&digest[..8]);
+    let second = encode_response(
+        None,
+        false,
+        Some(auth.as_slice()),
+        Some(list_mic.as_slice()),
+    );
+    let answer = client
+        .plain(Command::SessionSetup, &setup_body(&second))
+        .await;
+    assert_eq!(answer.status(), status::SUCCESS);
+}
+
+#[tokio::test]
 async fn wrong_secret_fails() {
     let (mut client, _harness) = start(MockBackend::new(), SmbConfig::default(), test_limits());
     client.negotiate().await;

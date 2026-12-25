@@ -25,13 +25,12 @@ pub use self::submit::{
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::error::ErrorResponse;
+use crate::error::ServerError;
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -46,12 +45,8 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         ))
 }
 
-pub(crate) fn coded_response(status: StatusCode, error: &str, code: &str) -> Response {
-    (
-        status,
-        Json(ErrorResponse::new(error).with_code(code.to_string())),
-    )
-        .into_response()
+pub(crate) fn coded_response(status: StatusCode, error: &str, code: &'static str) -> Response {
+    ServerError::Refused(status, code, error.to_string()).into_response()
 }
 
 #[cfg(test)]

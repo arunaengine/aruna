@@ -55,6 +55,8 @@ const BULK_PROBE_CONCURRENCY: usize = 8;
     DrsBulkBody,
     DrsBulk,
     DrsBulkItem,
+    DrsBulkSummary,
+    DrsUnresolved,
     DrsErrorPayload
 )))]
 pub struct DrsApiDoc;
@@ -81,6 +83,14 @@ pub struct DrsServiceResponse {
     organization: DrsOrganization,
     environment: String,
     documentation_url: Option<String>,
+    /// The name GA4GH service-info has for `documentation_url`.
+    #[serde(rename = "documentationUrl")]
+    docs_url: Option<String>,
+    /// The version of the Aruna node.
+    version: &'static str,
+    /// The most identifiers one bulk request may name.
+    #[serde(rename = "maxBulkRequestLength")]
+    bulk_limit: usize,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -111,6 +121,8 @@ pub struct DrsObjectResponse {
     name: String,
     description: Option<String>,
     size: Option<u64>,
+    /// When the version was created, in RFC 3339.
+    created_time: String,
     checksums: Vec<DrsChecksum>,
     mime_type: Option<String>,
     aliases: Vec<String>,
@@ -152,16 +164,41 @@ pub struct DrsAccessMethod {
     access_url: Option<DrsAccessUrl>,
 }
 
+/// The answer takes the form of the field name: GA4GH DRS or the older one of Aruna.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(untagged)]
 #[schema(as = DrsBulkObjectsRequestBody)]
-pub struct DrsBulkBody {
-    object_ids: Vec<String>,
+pub enum DrsBulkBody {
+    Standard { bulk_object_ids: Vec<String> },
+    Older { object_ids: Vec<String> },
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+#[serde(untagged)]
 #[schema(as = DrsBulkObjectsResponse)]
-pub struct DrsBulk {
-    objects: Vec<DrsBulkItem>,
+pub enum DrsBulk {
+    Standard {
+        summary: DrsBulkSummary,
+        unresolved_drs_objects: Vec<DrsUnresolved>,
+        resolved_drs_object: Vec<Value>,
+    },
+    Older {
+        objects: Vec<DrsBulkItem>,
+    },
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DrsBulkSummary {
+    requested: usize,
+    resolved: usize,
+    unresolved: usize,
+}
+
+/// The identifiers that failed with one status code.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DrsUnresolved {
+    error_code: u64,
+    object_ids: Vec<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -353,13 +390,20 @@ fn encode_component(value: &str) -> String {
 }
 
 fn drs_error(status: StatusCode, message: impl Into<String>) -> Response {
-    drs_json_response(
+    let mut response = drs_json_response(
         status,
         DrsErrorPayload {
             status_code: status.as_u16(),
             msg: message.into(),
         },
-    )
+    );
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let wait = http::HeaderValue::from_static("1");
+        response
+            .headers_mut()
+            .insert(http::header::RETRY_AFTER, wait);
+    }
+    response
 }
 
 fn drs_json_response<T: Serialize>(status: StatusCode, value: T) -> Response {

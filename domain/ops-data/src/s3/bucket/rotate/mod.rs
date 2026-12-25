@@ -21,11 +21,11 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BUCKET_CREATION_KEYSPACE, BUCKET_HOLDER_KEYSPACE, BUCKET_KEY_KEYSPACE,
-    GROUP_ENCRYPTED_KEYSPACE, TRANSITION_KEYSPACE, UPLOAD_KEYSPACE,
+    GROUP_ENCRYPTED_KEYSPACE, TABLE_BUCKET_KEYSPACE, TRANSITION_KEYSPACE, UPLOAD_KEYSPACE,
 };
 use aruna_core::node::vault::{VaultEntry, VaultPurpose};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{outside_answer, outside_call, read_row, values as row_values};
+use aruna_core::rows::{outside_answer, outside_call, values as row_values};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BucketInfo, incarnation};
 use aruna_core::structs::storage::encryption::{
@@ -33,6 +33,7 @@ use aruna_core::structs::storage::encryption::{
     BucketKeyRef, EncryptionMode, SealedCopy, UnlockStatus,
 };
 use aruna_core::structs::storage::holders::{HolderReport, KeyLookup, resolve_holders};
+use aruna_core::structs::storage::table_bucket::bucket_key;
 use aruna_core::structs::storage::transition::EncryptionTransition;
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{GroupId, Key, Value};
@@ -110,6 +111,9 @@ pub enum ChangeError {
     /// Replacing an unfinished transition would strand the copies it still has to move.
     #[error("the bucket's stored copies are still moving to a new encryption")]
     TransitionRunning,
+    /// Query workers read table buckets on the server, which a vault locked bucket forbids.
+    #[error("a table bucket cannot be vault locked")]
+    TableBucket,
     #[error("unexpected event in state {state:?}: {received}")]
     InvalidStateEvent {
         state: ChangeState,
@@ -181,10 +185,9 @@ impl Operation for ChangeEncryptionOperation {
     type Error = ChangeError;
 
     fn first(&mut self) -> ChangeTurn {
-        // The fence is taken before the transaction, which never waits on the file servers.
+        // The table check and fence run before the transaction, which never waits on VFS.
         if self.locks_vault() {
-            let bucket = self.input.bucket.as_bytes().to_vec();
-            let read = outside_call(read_row(BUCKET_CREATION_KEYSPACE, bucket));
+            let read = outside_call(self.vault_reads());
             return self.call(ChangeState::ReadCreation, read);
         }
         self.read_authority()
@@ -195,7 +198,7 @@ impl Operation for ChangeEncryptionOperation {
             ChangeState::ReadCreation => self.creation_read(result),
             ChangeState::FenceVault => self.vault_fenced(result),
             ChangeState::ReadBucket => self.read_bucket(result.values()?),
-            ChangeState::ReadIncarnation => self.read_stages(result.value()?),
+            ChangeState::ReadIncarnation => self.read_stages(row_values::<2>(result)?),
             ChangeState::CheckStages => self.stages_read(&result.page()?.0),
             ChangeState::CheckUploads => self.check_uploads(&result.page()?.0),
             ChangeState::ReadKey => self.read_key(row_values::<2>(result)?),
@@ -310,6 +313,16 @@ impl ChangeEncryptionOperation {
         )
     }
 
+    /// Reads the bucket incarnation and table registration for a change into `vault_locked`.
+    fn vault_reads(&self) -> IoCall {
+        let bucket: Key = self.input.bucket.as_bytes().to_vec().into();
+        let table: Key = bucket_key(&self.input.bucket).into();
+        IoCall::Read(vec![
+            (BUCKET_CREATION_KEYSPACE, bucket),
+            (TABLE_BUCKET_KEYSPACE, table),
+        ])
+    }
+
     /// The authority reads that open the change's transaction.
     fn read_authority(&mut self) -> ChangeTurn {
         let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
@@ -318,7 +331,10 @@ impl ChangeEncryptionOperation {
     }
 
     fn creation_read(&mut self, result: IoResult) -> ChangeTurn {
-        let creation = outside_answer(result)?.value()?;
+        let [creation, table] = row_values::<2>(outside_answer(result)?)?;
+        if table.is_some() {
+            return Err(ChangeError::TableBucket);
+        }
         let incarnation = incarnation(creation.as_deref());
         self.fenced_scope = Some(incarnation);
         let scope =
@@ -336,8 +352,11 @@ impl ChangeEncryptionOperation {
     }
 
     /// Reads one stage row of either kind in this transaction, so a stage admitted meanwhile
-    /// conflicts. A recreated bucket is not the incarnation the file server fence covers.
-    fn read_stages(&mut self, creation: Option<Value>) -> ChangeTurn {
+    /// conflicts. A recreated bucket or table registration refuses the change inside the txn.
+    fn read_stages(&mut self, [creation, table]: [Option<Value>; 2]) -> ChangeTurn {
+        if table.is_some() {
+            return Err(ChangeError::TableBucket);
+        }
         let incarnation = incarnation(creation.as_deref());
         if self
             .fenced_scope
@@ -438,9 +457,7 @@ impl ChangeEncryptionOperation {
             return Err(ChangeError::Unchanged);
         }
         if self.locks_vault() {
-            let bucket = self.input.bucket.as_bytes().to_vec();
-            let read = read_row(BUCKET_CREATION_KEYSPACE, bucket);
-            return self.call(ChangeState::ReadIncarnation, read);
+            return self.call(ChangeState::ReadIncarnation, self.vault_reads());
         }
         self.call(ChangeState::CheckUploads, full_scan(UPLOAD_KEYSPACE, None))
     }

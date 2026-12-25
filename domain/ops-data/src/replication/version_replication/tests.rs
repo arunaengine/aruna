@@ -124,6 +124,16 @@ fn maps_sync_prefix() {
     );
 }
 
+#[test]
+fn maps_exact_source() {
+    // Without a slash the source is one object or one folder, never the start of other names.
+    let map = |key: &str, source: &str| super::map_sync_key(key, Some(source), Some("in/x"));
+    assert_eq!(map("reads.bam", "reads.bam").as_deref(), Some("in/x"));
+    assert_eq!(map("reads.bam.bai", "reads.bam"), None);
+    assert_eq!(map("raw/a.txt", "raw").as_deref(), Some("in/x/a.txt"));
+    assert_eq!(map("raw-old/a.txt", "raw"), None);
+}
+
 fn test_realm_id() -> RealmId {
     RealmId::from_bytes([7u8; 32])
 }

@@ -433,9 +433,13 @@ fn refusal_of(forward: &RestForward, status: u16, body: &str) -> ServerError {
 
 /// The coordinator's refusal as this node's answer.
 fn coordinator_error(forward: &RestForward, status: StatusCode, body: &str) -> ServerError {
-    let message = serde_json::from_str::<ErrorResponse>(body)
-        .map(|error| error.error)
-        .unwrap_or_default();
+    let (message, code) = match serde_json::from_str::<ErrorResponse>(body) {
+        Ok(error) => (error.error, error.code),
+        Err(_) => (String::new(), None),
+    };
+    if status == StatusCode::NOT_FOUND && code.as_deref() == Some("connector_not_found") {
+        return ServerError::Refused(status, "connector_not_found", message);
+    }
     refused(forward.node_id, status, message)
 }
 
@@ -537,6 +541,12 @@ mod tests {
             };
             assert_eq!(name, mapped);
         }
+        let missing = r#"{"error":"connector missing","code":"connector_not_found"}"#;
+        assert!(matches!(
+            coordinator_error(&forward(), StatusCode::NOT_FOUND, missing),
+            ServerError::Refused(StatusCode::NOT_FOUND, "connector_not_found", message)
+                if message == "connector missing"
+        ));
         let ServerError::ServiceUnavailableReason(message) = unreachable(&forward(), "unreachable")
         else {
             panic!("an unreachable coordinator answers 503");

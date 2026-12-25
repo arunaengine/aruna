@@ -104,7 +104,10 @@ impl Operation for ExportOperation {
             ExportStage::Export => self.exported(result),
             ExportStage::Recheck => {
                 let current = live(result)?;
-                if current.last_event_id != self.record()?.last_event_id {
+                let record = self.record()?;
+                // An older change that closes the document leaves the id of the newest one.
+                if (current.last_event_id, current.public) != (record.last_event_id, record.public)
+                {
                     return Err(MetadataApiError::ServiceUnavailable);
                 }
                 self.stage = ExportStage::Rematerialized;
@@ -838,9 +841,14 @@ mod call_tests {
                 assert!(matches!(recheck, Ok(Next::Call(IoCall::Child(_)))));
                 export
             };
-            let moved = child(Ok::<_, LiveRecordsError>(Some(record(6))));
             let unavailable = Err(MetadataApiError::ServiceUnavailable);
-            assert_eq!(rendered().next(moved), unavailable, "{view:?}");
+            // An older change that lets fewer people in leaves the id of the newest one.
+            let mut closed = record(5);
+            closed.public = !closed.public;
+            for moved in [record(6), closed] {
+                let moved = child(Ok::<_, LiveRecordsError>(Some(moved)));
+                assert_eq!(rendered().next(moved), unavailable, "{view:?}");
+            }
             let mut pending = rendered();
             let same = child(Ok::<_, LiveRecordsError>(Some(record(5))));
             pending.next(same).unwrap();

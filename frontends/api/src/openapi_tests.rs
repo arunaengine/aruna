@@ -772,6 +772,11 @@ fn pins_transport_docs() {
             ["application/json"]
             .is_object()
     );
+    assert_eq!(
+        doc["paths"]["/ga4gh/wes/v1/runs"]["get"]["responses"]["500"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        json!("#/components/schemas/WesErrorBody")
+    );
 }
 
 fn endpoint_addr() -> iroh::EndpointAddr {

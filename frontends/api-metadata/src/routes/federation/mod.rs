@@ -18,7 +18,7 @@ use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
 use aruna_core::federation::{AcceptedRealms, FederationSettings, RegistrationMode};
 use aruna_core::structs::identity::auth::Permission;
-use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::structs::identity::realm::{OidcProviderConfig, RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::realm::set_federation::{SetFederationConfig, SetFederationOperation};
@@ -27,7 +27,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use url::Url;
@@ -57,12 +57,15 @@ pub struct RealmFederation {
     /// Public realm description; a request without it keeps the stored one.
     #[serde(default)]
     pub description: Option<String>,
-    /// Public contact email address.
+    /// Public contact email address; `null` clears it, a request without it keeps the stored one.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
+    pub contact: Option<Option<String>>,
+    /// Ids of configured OIDC providers shown to other realms, in order; a request without them
+    /// keeps the stored ones.
     #[serde(default)]
-    pub contact: Option<String>,
-    /// Ids of configured OIDC providers shown to other realms, in order.
-    #[serde(default)]
-    pub login_providers: Vec<String>,
+    #[schema(value_type = Vec<String>, required = false)]
+    pub login_providers: Option<Vec<String>>,
     pub api_url: String,
     pub portal_url: String,
     /// No URL means no registry traffic.
@@ -78,13 +81,18 @@ pub struct RealmFederation {
     pub descriptor: Option<Value>,
 }
 
+/// A field present in the body, `null` included, as `Some`; an omitted one stays `None`.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 impl RealmFederation {
     fn from_settings(settings: &FederationSettings) -> ServerResult<Self> {
         Ok(Self {
             name: settings.name.clone(),
             description: Some(settings.description.clone()),
-            contact: settings.contact.clone(),
-            login_providers: settings.login_providers.clone(),
+            contact: Some(settings.contact.clone()),
+            login_providers: Some(settings.login_providers.clone()),
             api_url: settings.api_url.to_string(),
             portal_url: settings.portal_url.to_string(),
             registry_url: settings.registry_url.as_ref().map(Url::to_string),
@@ -163,14 +171,14 @@ pub async fn get_realm_federation(
         Permission::WRITE,
     )
     .await?;
-    let settings = config.federation.ok_or_else(|| {
+    let settings = config.federation.as_ref().ok_or_else(|| {
         ServerError::Refused(
             StatusCode::NOT_FOUND,
             "federation_unset",
             "the realm has no federation settings".to_string(),
         )
     })?;
-    settings_response(&settings)
+    settings_response(settings, &config.oidc_providers)
 }
 
 #[utoipa::path(
@@ -189,9 +197,10 @@ management node serves the call and signs the descriptor; every other node relay
   to the registry within seconds. The realm id never changes.
 - `description` is optional; a request without it keeps the stored description (at first setup,
   the realm description). A given description also replaces the realm description in
-  `GET /system/realm`. `contact` is an optional email address; an empty value clears it.
+  `GET /system/realm`. `contact` is an optional email address; an empty value or `null` clears
+  it, a request without it keeps the stored one.
 - `login_providers` names configured OIDC provider ids; the descriptor carries each with its
-  issuer. An unknown id answers 400.
+  issuer. An unknown id answers 400. A request without the field keeps the stored ones.
 - `registry_url` is optional; without it the realm sends nothing to a registry.
 - `registration` acts only when a registry URL is set.
 - `accepted_realms` defaults to `none`. `any` must be chosen explicitly.
@@ -297,7 +306,7 @@ pub async fn set_realm_federation(
         node_capabilities: state.node_capabilities().clone(),
         name: request.name,
         description: request.description,
-        contact: request.contact.filter(|contact| !contact.trim().is_empty()),
+        contact: (request.contact).map(|given| given.filter(|contact| !contact.trim().is_empty())),
         login_providers: request.login_providers,
         api_url: parse_url(&request.api_url)?,
         portal_url: parse_url(&request.portal_url)?,
@@ -316,7 +325,7 @@ pub async fn set_realm_federation(
     let settings = stored.federation.as_ref().ok_or_else(|| {
         ServerError::InternalError("federation settings missing".to_string().into())
     })?;
-    settings_response(settings)
+    settings_response(settings, &stored.oidc_providers)
 }
 
 #[utoipa::path(
@@ -392,19 +401,22 @@ async fn read_config(state: &ServerState) -> ServerResult<RealmConfigDocument> {
     })
 }
 
-/// The settings with their digest as a quoted `ETag`, the version a later change names.
+/// The settings with their digest as a quoted `ETag`, the version a later change names. A login
+/// provider the realm no longer has is left out, so the body can be saved again.
 fn settings_response(
     settings: &FederationSettings,
+    providers: &[OidcProviderConfig],
 ) -> ServerResult<(HeaderMap, Json<RealmFederation>)> {
     let digest = settings
         .digest()
         .map_err(|error| ServerError::InternalError(error.into()))?;
     let etag = HeaderValue::from_str(&format!("\"{digest}\""))
         .map_err(|error| ServerError::InternalError(error.into()))?;
-    Ok((
-        HeaderMap::from_iter([(header::ETAG, etag)]),
-        Json(RealmFederation::from_settings(settings)?),
-    ))
+    let mut body = RealmFederation::from_settings(settings)?;
+    if let Some(listed) = body.login_providers.as_mut() {
+        listed.retain(|id| providers.iter().any(|provider| provider.id == *id));
+    }
+    Ok((HeaderMap::from_iter([(header::ETAG, etag)]), Json(body)))
 }
 
 /// The settings digest a change expects: `If-Match` names one, `If-None-Match: *` none.
@@ -425,4 +437,48 @@ fn expected_settings(headers: &HeaderMap) -> ServerResult<Option<String>> {
 
 fn parse_url(value: &str) -> ServerResult<Url> {
     Url::parse(value).map_err(|error| ServerError::BadRequestReason(format!("{value}: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aruna_core::federation::{RealmDescriptor, Signed};
+    use aruna_core::structs::identity::auth::NodeCapabilities;
+
+    // A login provider the realm no longer has is not answered, since a save would refuse it.
+    #[test]
+    fn gone_provider_hidden() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let provider = |id: &str| OidcProviderConfig {
+            id: id.to_string(),
+            issuer: format!("https://{id}.example.org"),
+            audience: "aruna".to_string(),
+            discovery_url: format!("https://{id}.example.org/.well-known/openid-configuration"),
+        };
+        let descriptor = RealmDescriptor {
+            realm_id: RealmId::from_bytes(key.verifying_key().to_bytes()),
+            name: "Realm".to_string(),
+            description: String::new(),
+            api_url: Url::parse("https://api.example.org/").unwrap(),
+            portal_url: Url::parse("https://portal.example.org/").unwrap(),
+            contact: None,
+            login_providers: Vec::new(),
+            issued_at: 1,
+        };
+        let capabilities = NodeCapabilities::management_node(key).unwrap();
+        let settings = FederationSettings {
+            name: "Realm".to_string(),
+            description: String::new(),
+            contact: None,
+            login_providers: vec!["main".to_string(), "gone".to_string()],
+            api_url: descriptor.api_url.clone(),
+            portal_url: descriptor.portal_url.clone(),
+            registry_url: None,
+            registration: RegistrationMode::Disabled,
+            accepted_realms: AcceptedRealms::None,
+            descriptor: Signed::sign(descriptor, &capabilities).unwrap(),
+        };
+        let (_, Json(body)) = settings_response(&settings, &[provider("main")]).unwrap();
+        assert_eq!(body.login_providers, Some(vec!["main".to_string()]));
+    }
 }

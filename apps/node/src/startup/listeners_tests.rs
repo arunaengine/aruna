@@ -625,3 +625,24 @@ async fn rejects_conflicting_oidc() {
     );
     std::net::TcpListener::bind(rest).expect("no REST listener was started");
 }
+
+// Apptainer keeps the logs of finished jobs in its state folder. A folder outside the erased
+// ones stays, so the wipe names it; one inside goes with them.
+#[tokio::test]
+async fn wipe_names_logs() {
+    let (dir, config, _ctx) = crate::startup::federation::tests::node(&[]).await;
+    let other = tempfile::tempdir().expect("temp dir");
+    let plan = |folder: &std::path::Path| {
+        let state_root = folder.display().to_string();
+        let compute = RuntimeDestination::Apptainer { state_root };
+        wipe_plan(&config, &VfsSettings::default(), Some(compute))
+    };
+
+    let (roots, unsupported) = plan(other.path());
+    assert!(!roots.iter().any(|root| other.path().starts_with(root)));
+    let folder = other.path().display().to_string();
+    assert!(unsupported.iter().any(|name| name.contains(&folder)));
+
+    let (_, unsupported) = plan(&dir.path().join("compute-state"));
+    assert_eq!(unsupported, Vec::<String>::new());
+}

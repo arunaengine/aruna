@@ -4,6 +4,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeMap, HashMap};
+use std::pin::Pin;
+use std::process::Stdio;
 use std::time::Duration;
 
 use aruna_coordinator::{ServeError, ServeOptions, serve_streams};
@@ -17,15 +19,18 @@ use aruna_workflow_contract::{
     HostRpcResult, HostToCoordinator, LiveWorkflowEvent, PROTOCOL_VERSION, PreflightKind,
     PreflightResult, decode_frame_len, decode_message, encode_message,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::process::Command;
 use tokio::task::JoinHandle;
 
 /// How long a test waits for one frame before it fails instead of hanging.
 const PATIENCE: Duration = Duration::from_secs(600);
 
 pub struct FakeHost {
-    reader: ReadHalf<DuplexStream>,
-    writer: WriteHalf<DuplexStream>,
+    reader: Pin<Box<dyn AsyncRead + Send>>,
+    writer: Pin<Box<dyn AsyncWrite + Send>>,
+    /// Bytes of frames that `receive` has not given out yet.
+    received: Vec<u8>,
     pub served: Option<JoinHandle<Result<(), ServeError>>>,
     next_request: u64,
 }
@@ -44,11 +49,38 @@ impl FakeHost {
         let served = tokio::spawn(serve_streams(read, write, options));
         let (reader, writer) = tokio::io::split(host);
         FakeHost {
-            reader,
-            writer,
+            reader: Box::pin(reader),
+            writer: Box::pin(writer),
+            received: Vec::new(),
             served: Some(served),
             next_request: 1,
         }
+    }
+
+    /// Starts and greets the coordinator program as a node does, and gives its process id. Only
+    /// that program is also the worker for JavaScript; the program of the tests is not.
+    pub async fn program(mode: CoordinatorMode, run_id: &str) -> (FakeHost, u32) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_aruna-coordinator"))
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("the coordinator starts");
+        let id = child.id().expect("a process id");
+        let mut host = FakeHost {
+            reader: Box::pin(child.stdout.take().expect("an output")),
+            writer: Box::pin(child.stdin.take().expect("an input")),
+            received: Vec::new(),
+            served: Some(tokio::spawn(async move {
+                let ended = child.wait().await.expect("the program ends");
+                assert!(ended.success(), "{ended}");
+                Ok(())
+            })),
+            next_request: 1,
+        };
+        host.greet(PROTOCOL_VERSION, mode, run_id).await;
+        (host, id)
     }
 
     /// Connects and greets with this protocol's version.
@@ -88,22 +120,24 @@ impl FakeHost {
         self.writer.flush().await.expect("flushes");
     }
 
-    /// The next frame of the coordinator; `None` once it closed the channel.
+    /// The next frame of the coordinator; `None` once it closed the channel. A call that is
+    /// dropped loses no bytes.
     pub async fn receive(&mut self) -> Option<CoordinatorToHost> {
         let read = async {
-            let mut prefix = [0u8; 4];
-            match self.reader.read_exact(&mut prefix).await {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return None,
-                Err(error) => panic!("the channel failed: {error}"),
+            loop {
+                if let Some(prefix) = self.received.first_chunk::<4>() {
+                    let end = 4 + decode_frame_len(*prefix).expect("a bounded frame");
+                    if self.received.len() >= end {
+                        let frame: Vec<u8> = self.received.drain(..end).collect();
+                        return Some(decode_message(&frame[4..]).expect("a coordinator message"));
+                    }
+                }
+                let read = self.reader.read_buf(&mut self.received).await;
+                if read.expect("the channel works") == 0 {
+                    assert!(self.received.is_empty(), "a whole frame");
+                    return None;
+                }
             }
-            let size = decode_frame_len(prefix).expect("a bounded frame");
-            let mut payload = vec![0u8; size];
-            self.reader
-                .read_exact(&mut payload)
-                .await
-                .expect("a whole frame");
-            Some(decode_message(&payload).expect("a coordinator message"))
         };
         tokio::time::timeout(PATIENCE, read)
             .await
@@ -137,6 +171,8 @@ impl FakeHost {
     /// Shuts the session down and waits until it ended.
     pub async fn shutdown(mut self) -> Result<(), ServeError> {
         self.send(&HostToCoordinator::Shutdown).await;
+        // The program ends only after its input is closed.
+        self.writer = Box::pin(tokio::io::sink());
         while self.receive().await.is_some() {}
         self.finished().await
     }

@@ -213,17 +213,12 @@ pub async fn open_share(
     if !matches!(token, ShareToken::Link { .. }) {
         return Err(unavailable());
     }
-    if state
-        .rate_limits()
-        .check_share_open(ip, token.share_id())
-        .is_err()
-    {
-        return Err(ServerError::Refused(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many attempts; wait a minute".to_string(),
-        ));
-    }
+    let admitted = state.rate_limits().check_share_open(ip, token.share_id());
+    admitted.map_err(|retry_after| ServerError::Limited {
+        code: "rate_limited",
+        message: "too many attempts; wait a minute".to_string(),
+        retry_after,
+    })?;
     let config = OpenShareConfig {
         realm_id: state.get_realm_id(),
         token,

@@ -83,12 +83,10 @@ fn charge(state: &ServerState, user_id: UserId) -> ServerResult<()> {
     state
         .rate_limits()
         .check_account_link(user_id)
-        .map_err(|_| {
-            ServerError::Refused(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limited",
-                "too many attempts; wait a minute".to_string(),
-            )
+        .map_err(|retry_after| ServerError::Limited {
+            code: "rate_limited",
+            message: "too many attempts; wait a minute".to_string(),
+            retry_after,
         })
 }
 

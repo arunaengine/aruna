@@ -6,7 +6,7 @@ use super::*;
 use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
-use aruna_core::structs::execution::job::identity::{JobId, JobState};
+use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobId, JobState};
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::identity::realm::RealmId;
@@ -146,6 +146,21 @@ async fn stop_returns_leases() {
 
     let stored = read_job_record(&context, job_id, None).await.unwrap();
     assert_eq!(stored.unwrap().state, JobState::Queued);
+}
+
+// A container job goes on through a stop. The outcome names it, so a declined wipe has a reason.
+#[tokio::test]
+async fn stop_names_containers() {
+    let dir = tempdir().expect("temp dir");
+    let mut sequence = node_shutdown(Shutdown::new(), open_storage(&dir));
+    sequence.grace = TAIL_RESERVE;
+    let job_id = JobId::from_bytes([1; 16]);
+    (sequence.jobs_runtime).register_test_execution(job_id, JobExecutionClass::ExternalAttempt);
+
+    let outcome = sequence.run().await;
+
+    assert_eq!(outcome.running_jobs, vec![job_id]);
+    assert!(!outcome.complete());
 }
 
 // At the smallest configured grace every protected phase still gets its

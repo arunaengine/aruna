@@ -9,9 +9,10 @@ use aruna_core::metadata::{MetadataValidationViolation, ProfileValidationFinding
 use aruna_core::structs::identity::features::{Feature, Resolved, Scope};
 use aruna_ops_identity::auth::error::ArunaBearerError;
 use axum::Json;
+use axum::body::{HttpBody, to_bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -441,6 +442,7 @@ impl IntoResponse for ServerError {
             ServerError::ServiceUnavailable
                 | ServerError::ServiceUnavailableReason(_)
                 | ServerError::NoManagementNode
+                | ServerError::Refused(StatusCode::TOO_MANY_REQUESTS, ..)
         ) || matches!(&self, ServerError::MetadataProfileValidation(findings) if profile_validation_unavailable(findings))
         {
             response.headers_mut().insert(
@@ -641,6 +643,33 @@ where
     }
 }
 
+/// Marks an answer another service or node gave, which passes as it is.
+#[derive(Clone, Copy, Debug)]
+pub struct Relayed;
+
+/// Gives the text with which axum refused a query, path or body to `shape`; other answers pass.
+/// A text sent on from elsewhere is marked as relayed or a stream without a size.
+pub async fn shape_rejection(
+    response: Response,
+    shape: impl FnOnce(StatusCode, String) -> Response,
+) -> Response {
+    let status = match response.status() {
+        // No route documents 422 for a body that misses a field.
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        _ => return response,
+    };
+    let plain = (response.headers().get(header::CONTENT_TYPE))
+        .is_some_and(|value| value == "text/plain; charset=utf-8");
+    let relayed = response.extensions().get::<Relayed>().is_some();
+    if !plain || relayed || response.body().size_hint().exact().is_none() {
+        return response;
+    }
+    let text = to_bytes(response.into_body(), usize::MAX).await;
+    let text = String::from_utf8_lossy(&text.unwrap_or_default()).into_owned();
+    shape(status, text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ErrorResponse, ServerError};
@@ -728,6 +757,35 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             response.headers().get(axum::http::header::RETRY_AFTER),
+            Some(&axum::http::HeaderValue::from_static("1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn relayed_text_passes() {
+        // Only an own refusal is put into the documented form, not one of another service.
+        for relayed in [false, true] {
+            let mut refused = (StatusCode::UNPROCESSABLE_ENTITY, "no").into_response();
+            if relayed {
+                refused.extensions_mut().insert(super::Relayed);
+            }
+            let shape = |status: StatusCode, _| status.into_response();
+            let shaped = super::shape_rejection(refused, shape).await;
+            let expected = match relayed {
+                true => StatusCode::UNPROCESSABLE_ENTITY,
+                false => StatusCode::BAD_REQUEST,
+            };
+            assert_eq!(shaped.status(), expected);
+        }
+    }
+
+    #[test]
+    fn refused_limit_retries() {
+        // The document promises the header on each 429, also where no wait is known.
+        let busy = StatusCode::TOO_MANY_REQUESTS;
+        let response = ServerError::Refused(busy, "download_capacity", "full".to_string());
+        assert_eq!(
+            (response.into_response().headers()).get(axum::http::header::RETRY_AFTER),
             Some(&axum::http::HeaderValue::from_static("1"))
         );
     }

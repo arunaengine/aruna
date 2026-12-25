@@ -328,8 +328,7 @@ refused. Chats are self-scoped, so a caller writes only their own.
 - A `seq` equal to the head's `next_seq` appends; a `seq` one below it rewrites the tail turn
   while it still streams. Any other `seq` is refused with 409, and the message names the
   current `next_seq`.
-- A `seq` that is not a number is rejected by the path parser with a plain text 400 before the
-  route runs, so that answer carries no JSON error body.
+- A `seq` that is not a number is refused with 400 before the route runs.
 - Pass the head `revision` last read, so a write from an older read cannot replace a turn another
   browser appended in between; a differing revision is refused with 409 the same way.
 - The payload is the portal's own text and is stored opaque.

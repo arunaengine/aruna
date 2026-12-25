@@ -5,9 +5,11 @@
 use crate::git::{command, exchange};
 use aruna_core::git::{GitSnapshot, LfsObject, LinkedObject, MAX_GIT_BYTES, MergeOutcome, Refs};
 use aruna_core::repo_layout::{
-    ARUNA_FILE, CRATE_FILE, INVESTIGATION, Layout, metadata_layout, metadata_text,
+    ARUNA_FILE, CRATE_FILE, INVESTIGATION, Layout, entity_path, is_file, metadata_layout,
+    metadata_text,
 };
 use aruna_core::structs::checksum::{HASH_SHA256, Hasher};
+use aruna_core::structs::storage::data::identity::{DataIdentity, text_values};
 use aruna_core::structs::storage::dataset_location::DatasetLocation;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -134,7 +136,12 @@ pub(crate) async fn snapshot_commit(
     let commit = commit_tree(directory, &tree, &parents, message, source.occurred_at_ms).await?;
     let main = match main.as_deref() {
         None => Some(commit.clone()),
-        Some(main) if previous.as_deref() == Some(main) => Some(commit.clone()),
+        Some(main)
+            if previous.as_deref() == Some(main)
+                && !loses_file(directory, main, &files).await? =>
+        {
+            Some(commit.clone())
+        }
         Some(main) => match reconcile(directory, main, previous.as_deref(), &files, &pointers)
             .await?
         {
@@ -455,6 +462,32 @@ fn entities(value: &Value) -> Vec<String> {
     graph
 }
 
+/// Whether a file entity of a Git copy still names an Aruna object: those in the copy name a path.
+fn names_object(entity: &Value) -> bool {
+    let locations = text_values(entity.get("contentUrl"));
+    let names = |id: &str| DataIdentity::read(id, &locations).is_aruna();
+    is_file(entity) && entity["@id"].as_str().is_some_and(names)
+}
+
+/// Whether `files` lack a file of the `previous` snapshot that their dataset may still name: by
+/// its path alone, or by an object nobody could read now.
+async fn loses_file(directory: &Path, previous: &str, files: &Files) -> std::io::Result<bool> {
+    let Some((_, dataset)) = files.get(CRATE_FILE) else {
+        return Ok(false);
+    };
+    let dataset: Value = serde_json::from_slice(dataset)?;
+    let entities = dataset["@graph"].as_array().into_iter().flatten();
+    let missed = |entity: &Value| {
+        let held = |path| files.contains_key::<String>(&path);
+        names_object(entity) || is_file(entity) && !entity_path(entity).is_none_or(held)
+    };
+    if files.contains_key(INVESTIGATION) || !entities.into_iter().any(missed) {
+        return Ok(false);
+    }
+    let written = crate::rocrate::pointer_files(directory, previous).await?;
+    Ok(written.keys().any(|path| !files.contains_key(path)))
+}
+
 /// Brings graph changes onto a client-edited main without replacing equivalent client files.
 /// Workbooks change only when their ISA meaning differs from the graph's generated ARC.
 /// A file main still holds as the `previous` snapshot wrote it is no client file.
@@ -570,6 +603,32 @@ async fn reconcile(
             if placed.contains(&object.oid) && !files.contains_key(&path) {
                 removed.push(path);
             }
+        }
+    }
+    // A file taken out of the dataset leaves main too, unless a client changed it. An entity still
+    // naming a stored object is one nobody could read now, so nothing counts as taken out then.
+    let unread = (derived["@graph"].as_array().into_iter().flatten()).any(names_object);
+    // The pointers of an ARC snapshot may be a client's.
+    let arc = match previous {
+        Some(previous) if !written.is_empty() => {
+            crate::rocrate::layout(directory, previous).await? == Layout::Arc
+        }
+        _ => false,
+    };
+    // An imported dataset names a file of main by its path alone.
+    let named: Pointers = (derived["@graph"].as_array().into_iter().flatten())
+        .filter(|entity| is_file(entity))
+        .filter_map(entity_path)
+        .collect();
+    for (path, object) in written.iter().filter(|_| !unread && !arc) {
+        if files.contains_key(path) || removed.contains(path) || named.contains(path) {
+            continue;
+        }
+        let existing = command(directory, &["show", &format!("{main}:{path}")])
+            .await
+            .ok();
+        if existing.as_deref().map(content).as_ref() == Some(object) {
+            removed.push(path.clone());
         }
     }
     if overlay.is_empty() && removed.is_empty() {

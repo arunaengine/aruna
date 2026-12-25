@@ -13,12 +13,13 @@ use super::AppletError;
 
 /// Counts one action of `visitor` (a pseudonym) in one write transaction, so two edges never
 /// both take the last allowed action.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CountVisitOperation {
     applet_id: Ulid,
     visitor: String,
     caps: Caps,
     now_ms: u64,
+    give_back: bool,
     rows: Vec<Key>,
 }
 
@@ -29,7 +30,22 @@ impl CountVisitOperation {
             visitor: visitor.to_string(),
             caps,
             now_ms: 0,
+            give_back: false,
             rows: Vec::new(),
+        }
+    }
+
+    /// Counts in the hour and day of `now_ms`, not in those of its own run.
+    pub fn at(self, now_ms: u64) -> Self {
+        Self { now_ms, ..self }
+    }
+
+    /// Takes one action counted at `counted_ms` off again, in the hour and day it was counted.
+    pub fn giving_back(applet_id: Ulid, visitor: &str, counted_ms: u64) -> Self {
+        Self {
+            now_ms: counted_ms,
+            give_back: true,
+            ..Self::new(applet_id, visitor, Caps::default())
         }
     }
 }
@@ -43,7 +59,9 @@ impl Operation for CountVisitOperation {
     }
 
     fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+        if self.now_ms == 0 {
+            self.now_ms = now_ms;
+        }
     }
 
     fn first(&mut self) -> Result<Next<()>, AppletError> {
@@ -70,21 +88,32 @@ impl Operation for CountVisitOperation {
             .map(|value| usage_count(value.as_deref()))
             .collect();
         let caps = [
-            (self.caps.hourly, "this hour"),
-            (self.caps.daily, "today"),
-            (self.caps.applet_daily, "today for the whole applet"),
+            (self.caps.hourly, Window::Hour, "this hour"),
+            (self.caps.daily, Window::Day, "today"),
+            (
+                self.caps.applet_daily,
+                Window::Day,
+                "today for the whole applet",
+            ),
         ];
-        for ((cap, span), count) in caps.into_iter().zip(&counts) {
+        // Of several used up limits the one that lasts longest names the wait.
+        for ((cap, window, span), count) in caps.into_iter().zip(&counts).rev() {
             if cap.is_some_and(|cap| *count >= cap) {
-                return Err(AppletError::Limited(format!(
-                    "the limit for {span} is used up"
-                )));
+                let left_ms = window.span_ms() - self.now_ms % window.span_ms();
+                return Err(AppletError::Limited(
+                    format!("the limit for {span} is used up"),
+                    left_ms.div_ceil(1000),
+                ));
             }
         }
         let writes = (std::mem::take(&mut self.rows).into_iter())
             .zip(counts)
             .map(|(row, count)| {
-                let value = Value::from((count + 1).to_be_bytes().to_vec());
+                let count = match self.give_back {
+                    true => count.saturating_sub(1),
+                    false => count + 1,
+                };
+                let value = Value::from(count.to_be_bytes().to_vec());
                 (APPLETS_KEYSPACE, row, value)
             })
             .collect();
@@ -92,7 +121,7 @@ impl Operation for CountVisitOperation {
     }
 
     fn expected_error(error: &AppletError) -> bool {
-        matches!(error, AppletError::Limited(_))
+        matches!(error, AppletError::Limited(..))
     }
 }
 
@@ -110,6 +139,26 @@ mod tests {
         count.next(IoResult::Values(values))
     }
 
+    // A refused action leaves the hour and day it was counted in, also when they are over.
+    #[test]
+    fn gives_count_back() {
+        let id = Ulid::from_bytes([1; 16]);
+        let mut count = CountVisitOperation::new(id, "ab", Caps::default()).at(5);
+        count.stamp(2 * Window::Day.span_ms());
+        let mut back = CountVisitOperation::giving_back(id, "ab", 5);
+        back.stamp(2 * Window::Day.span_ms());
+        assert_eq!(back.first(), count.first());
+        let stored = [2u32, 1, 0].map(|count| Some(Value::from(count.to_be_bytes().to_vec())));
+        let Ok(Next::Call(IoCall::Write(writes))) = back.next(IoResult::Values(stored.into()))
+        else {
+            panic!("the counters are written");
+        };
+        let left: Vec<u32> = (writes.iter())
+            .map(|(_, _, value)| usage_count(Some(value.as_ref())))
+            .collect();
+        assert_eq!(left, [1, 0, 0]);
+    }
+
     // Each cap refuses once its window is used up; no cap counts without limit.
     #[test]
     fn caps_refuse_last() {
@@ -122,8 +171,15 @@ mod tests {
             turn(caps, [1, 2, 9]),
             Ok(Next::Call(IoCall::Write(_)))
         ));
-        for stored in [[2, 2, 0], [1, 3, 0], [0, 0, 10]] {
-            assert!(matches!(turn(caps, stored), Err(AppletError::Limited(_))));
+        let used = [
+            ([2, 2, 0], 3600),
+            ([1, 3, 0], 86400),
+            ([0, 0, 10], 86400),
+            ([2, 3, 0], 86400),
+        ];
+        for (stored, wait) in used {
+            let refused = turn(caps, stored);
+            assert!(matches!(refused, Err(AppletError::Limited(_, left)) if left == wait));
         }
         let open = Caps::default();
         assert!(matches!(

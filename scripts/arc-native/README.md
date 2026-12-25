@@ -233,7 +233,8 @@ The ISA RO-Crate profile is a draft, and the converter is pinned to ARCtrl 3.2.1
   - `aruna-metadata.json` and the derived `ro-crate-metadata.json` are updated.
   - ISA workbooks are replaced only when their ISA meaning differs from the graph.
   - Client files, data, and LFS pointers stay untouched.
-  - In a plain RO-Crate, an LFS pointer that is still the one Aruna wrote follows the dataset.
+  - In a plain RO-Crate, an LFS pointer that is still the one Aruna wrote follows the dataset: it is
+    replaced with the file and removed when the file is taken out of the dataset.
   - Pull before pushing again, as with any shared Git branch.
 
 ### From a push to the graph

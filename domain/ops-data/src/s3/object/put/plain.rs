@@ -4,7 +4,7 @@
 
 use super::fenced::{Fenced, FencedWrite};
 use super::{PutObjectError, PutObjectOperation, PutObjectState, Turn};
-use crate::s3::object::head::{HeadMatch, match_head, match_location};
+use crate::s3::object::head::{HeadMatch, match_live, match_location};
 use crate::s3::usage::LinkDelta;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect};
@@ -20,7 +20,7 @@ use aruna_core::structs::storage::backend_import::{
     tagged_path, version_key,
 };
 use aruna_core::structs::storage::blob::{
-    BackendLocation, BlobHeadKey, BlobVersion, CurrentVersionPointer, ResolvedBackend,
+    BackendLocation, BlobHeadKey, CurrentVersionPointer, ResolvedBackend,
 };
 use aruna_core::structs::storage::distribution::hint::mint_version;
 use aruna_core::structs::storage::overflow::{BucketOverflow, count_key};
@@ -135,21 +135,12 @@ impl PutObjectOperation {
     }
 
     pub(super) fn create_liveness_read(&mut self, value: Option<Value>) -> Turn {
-        let head = value.and_then(|bytes| BlobVersion::from_bytes(bytes.as_ref()).ok());
-        let live = head.as_ref().is_some_and(|version| !version.is_deleted());
-        if self.create_only && live {
-            return Err(PutObjectError::ObjectExists);
+        match match_live(value, self.create_only, self.if_match.as_ref()) {
+            None => Err(PutObjectError::ObjectExists),
+            Some(HeadMatch::Matched) => self.continue_plain(),
+            Some(HeadMatch::Refused) => Err(PutObjectError::PreconditionFailed),
+            Some(HeadMatch::Read(call)) => self.call(PutObjectState::CheckCreateLocation, call),
         }
-        if let Some(expected) = self.if_match.as_ref() {
-            match match_head(head.as_ref(), expected) {
-                HeadMatch::Matched => {}
-                HeadMatch::Refused => return Err(PutObjectError::PreconditionFailed),
-                HeadMatch::Read(call) => {
-                    return self.call(PutObjectState::CheckCreateLocation, call);
-                }
-            }
-        }
-        self.continue_plain()
     }
 
     pub(super) fn create_location_read(&mut self, value: Option<Value>) -> Turn {

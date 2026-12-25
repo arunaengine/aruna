@@ -5,7 +5,7 @@
 use crate::shared;
 
 use aws_sdk_s3::error::ProvideErrorMetadata;
-use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::primitives::{ByteStream, DateTime};
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, MetadataDirective};
 use shared::{SeedNode, TestResult, run_step, s3_group, spawn_complete_seed};
 
@@ -348,6 +348,16 @@ async fn link_copy_metadata(seed: &SeedNode) -> TestResult<()> {
         let get = client.get_object().bucket(bucket).key(key).send().await?;
         assert_eq!(head.content_type(), Some(content_type), "{key}");
         assert_eq!(get.content_type(), Some(content_type), "{key}");
+        assert!(head.version_id().is_some() && head.last_modified().is_some());
+        assert_eq!(get.version_id(), head.version_id(), "{key}");
+        assert_eq!(get.last_modified(), head.last_modified(), "{key}");
+        let early = client.get_object().bucket(bucket).key(key);
+        let early = early
+            .if_unmodified_since(DateTime::from_secs(1))
+            .send()
+            .await;
+        let code = service_error_code(&early);
+        assert_eq!(code.as_deref(), Some("PreconditionFailed"), "{key}");
         let stored = get.metadata().and_then(|metadata| metadata.get("lab"));
         assert_eq!(stored.map(String::as_str), lab, "{key}");
         let bytes = get.body.collect().await?.into_bytes();

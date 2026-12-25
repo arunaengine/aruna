@@ -334,6 +334,20 @@ fn stop_leaves_page() {
     assert_eq!(checkpoint, page.checkpoint);
 }
 
+// A file whose copy a stop ended leaves the page open, also after another file of it failed.
+#[test]
+fn stopped_copy_leaves() {
+    for file_failed in [false, true] {
+        let mut page = snapshot(vec![file(true)]);
+        page.first().unwrap();
+        page.next(bucket_answer()).unwrap();
+        page.next(stops(false)).unwrap();
+        page.file_failed = file_failed;
+        let stopped = child_answer(Err::<u64, _>(ItemFailure::Stopped("stopped".to_string())));
+        assert_eq!(page.next(stopped), Ok(Next::Done(page.checkpoint.clone())));
+    }
+}
+
 // An outage replays the page, but not once a file of it failed: that file can already be in a
 // linked folder, and a replay would add a second one.
 #[test]

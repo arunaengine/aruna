@@ -857,7 +857,7 @@ fn plain_bucket(group_id: GroupId) -> Value {
 }
 
 fn bucket_rows(bucket: Option<Value>, job: Option<Value>) -> IoResult {
-    IoResult::Values(vec![bucket, None, None, None, job])
+    IoResult::Values(vec![bucket, None, None, None, None, job])
 }
 
 fn guarded(result: Result<(), BucketGuardError>) -> IoResult {
@@ -1049,4 +1049,75 @@ fn release_fence_checked() {
     };
     let (_, turn) = to_releases(&[old, current], Some(partial));
     assert!(matches!(turn, Err(RenameError::Conflict(_))));
+}
+
+#[tokio::test]
+async fn renames_decrypted_bucket() {
+    use aruna_core::structs::storage::encryption::{BucketEncryption, EncryptionMode};
+    use aruna_core::structs::storage::transition::{
+        EncryptionTransition, TransitionKind, TransitionTarget,
+    };
+
+    let (_directory, context) = setup().await;
+    object(&context, "a/x", &[Ulid::from_parts(10, 1)], false).await;
+    let off = BucketEncryption {
+        mode: EncryptionMode::Off,
+        bucket_id: Some(Ulid::from_bytes([7; 16])),
+        key_generation: 1,
+        storage_generation: 2,
+        ..BucketEncryption::default()
+    };
+    let name = BUCKET.as_bytes().to_vec();
+    put(
+        &context,
+        BUCKET_ENCRYPTION_KEYSPACE,
+        name.clone(),
+        off.to_bytes().unwrap(),
+    )
+    .await;
+    let target = TransitionTarget {
+        compression: Compression::Off,
+        plan: None,
+    };
+    let mut decrypt = EncryptionTransition::new(TransitionKind::Decrypt, None, target, 2, 1);
+    put(
+        &context,
+        TRANSITION_KEYSPACE,
+        name.clone(),
+        decrypt.to_bytes().unwrap(),
+    )
+    .await;
+    // While decryption still runs, renaming stays refused.
+    assert!(matches!(
+        preview(&context).await,
+        Err(RenameError::Conflict(_))
+    ));
+
+    decrypt.finished_at_ms = Some(2);
+    put(
+        &context,
+        TRANSITION_KEYSPACE,
+        name.clone(),
+        decrypt.to_bytes().unwrap(),
+    )
+    .await;
+    let plan = preview(&context).await.unwrap();
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(plan.items[0].to, "b/x");
+
+    let active = BucketEncryption {
+        mode: EncryptionMode::NodeManaged,
+        ..off
+    };
+    put(
+        &context,
+        BUCKET_ENCRYPTION_KEYSPACE,
+        name,
+        active.to_bytes().unwrap(),
+    )
+    .await;
+    assert!(matches!(
+        preview(&context).await,
+        Err(RenameError::Conflict(_))
+    ));
 }

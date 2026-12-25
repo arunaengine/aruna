@@ -216,3 +216,17 @@ fn restart_notice_origin() {
     assert!(verify_node_origin(&records, origin).is_ok());
     assert!(verify_node_origin(&records, other).is_err());
 }
+
+#[test]
+fn federated_secret_notice() {
+    // A federated group admin widening a group secret must pass inbound notice checks.
+    let realm_id = RealmId::from_bytes([7; 32]);
+    let foreign = UserId::new(Ulid::from_bytes([1; 16]), RealmId::from_bytes([8; 32]));
+    let kind = NotificationKind::SecretUseWidened {
+        name: "api-key".to_string(),
+        group_id: Some(data_group_id()),
+        node_id: None,
+        actor_user_id: foreign,
+    };
+    assert_eq!(validate_inbound_kind(&kind, realm_id), Ok(()));
+}

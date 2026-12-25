@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::Context;
+use super::meta::report;
 use crate::args::LoginArgs;
 use crate::client::Api;
 use crate::config::Profile;
@@ -144,14 +145,17 @@ pub async fn login(context: &mut Context<'_>, args: LoginArgs) -> Result<(), Cli
 
 pub async fn logout(context: &mut Context<'_>) -> Result<(), CliError> {
     let Some(profile) = context.config.load_profile()? else {
-        return context.out.line("Not signed in.");
+        let answer = serde_json::json!({ "signed_out": false, "revoked": false });
+        return report(context, &answer, "Not signed in.");
     };
     let revoked = revoke_previous(&context.config, &profile).await;
     context.config.forget(&profile)?;
-    match revoked {
-        true => context.out.line("Signed out; the CLI session is revoked."),
-        false => context.out.line("Signed out; the token is forgotten."),
-    }
+    let line = match revoked {
+        true => "Signed out; the CLI session is revoked.",
+        false => "Signed out; the token is forgotten.",
+    };
+    let answer = serde_json::json!({ "signed_out": true, "revoked": revoked });
+    report(context, &answer, line)
 }
 
 pub async fn whoami(context: &mut Context<'_>) -> Result<(), CliError> {

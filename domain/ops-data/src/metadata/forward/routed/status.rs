@@ -18,13 +18,11 @@ use super::super::holder_reads::{READ_FANOUT_LIMIT, READ_PEER_TIMEOUT};
 use super::super::read::{METADATA_READ_DEADLINE, keep_status};
 use crate::metadata::api::MetadataApiError;
 use crate::metadata::api::export_types::GetVisibleRequest;
-use crate::metadata::api::find_record::FindRecordOperation;
 use crate::metadata::api::readable::RecordReadableOperation;
 use crate::metadata::create_document::resolve_metadata_id;
 use crate::metadata::forward::write::read_error;
 use crate::metadata::live_records::{LiveRecordOperation, LiveRecordsError};
 use crate::metadata::profile::validation::{RevalidateOperation, ValidationStatusOperation};
-use aruna_core::errors::StorageReadError;
 use aruna_core::metadata::protocol::{
     MetadataReadError, MetadataTransportMessage, encode_message, metadata_request,
 };
@@ -52,8 +50,6 @@ pub struct RoutedStatusOperation {
 #[derive(Debug, PartialEq)]
 enum RoutedStage {
     Record,
-    /// This node has no record, so a holder is asked for it.
-    Find,
     Local,
     Config,
     Holders,
@@ -70,28 +66,17 @@ impl Operation for RoutedStatusOperation {
 
     fn next(&mut self, result: IoResult) -> StatusTurn {
         match self.stage {
-            RoutedStage::Record | RoutedStage::Find => {
-                let record = match self.stage {
-                    RoutedStage::Find => {
-                        let found =
-                            result.child::<Option<MetadataRegistryRecord>, StorageReadError>()?;
-                        let found = found.map_err(|_| MetadataApiError::ServiceUnavailable)?;
-                        found.ok_or(MetadataApiError::NotFound)?
-                    }
-                    _ => match live_record(result) {
-                        Err(MetadataApiError::NotFound) if self.local_node.is_some() => {
-                            self.stage = RoutedStage::Find;
-                            let find = FindRecordOperation::new(self.request.document_id);
-                            return Ok(Next::Call(IoCall::child(find)));
-                        }
-                        record => record?,
-                    },
-                };
+            RoutedStage::Record => {
+                let record =
+                    result.child::<Option<MetadataRegistryRecord>, LiveRecordsError>()??;
                 if self.local_node.is_none() {
+                    let record = record.ok_or(MetadataApiError::NotFound)?;
                     self.stage = RoutedStage::Local;
                     return Ok(Next::Call(IoCall::child(self.local(Some(record)))));
                 }
-                self.expected_revision = record.last_event_id;
+                if let Some(record) = record {
+                    self.expected_revision = record.last_event_id;
+                }
                 self.stage = RoutedStage::Config;
                 Ok(Next::Call(IoCall::child(GetConfigOperation::new(
                     self.realm_id,

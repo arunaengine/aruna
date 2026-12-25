@@ -17,7 +17,7 @@ use aruna_core::stream::BackendStream;
 use aruna_core::structs::checksum::{HASH_BLAKE3, HASH_MD5};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::backend_import::{BackendImport, DEFAULT_PATTERN};
-use aruna_core::structs::storage::blob::{BackendRef, BlobCleanupWork};
+use aruna_core::structs::storage::blob::{BackendRef, BlobCleanupWork, BlobVersion};
 use aruna_core::structs::storage::format::{EncodingClass, StoredFormat, StoredLayout};
 use aruna_core::structs::storage::overflow::{BucketLimits, OPEN_RETRY_MS, OpenFailure};
 use aruna_core::structs::storage::proof::{proof_id, proof_key};

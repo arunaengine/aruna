@@ -251,12 +251,17 @@ impl ReissueOperation {
         self.step = Step::Run;
         Next::Call(IoCall::child(run))
     }
-    /// Only a recipient no longer eligible is skipped; other failures keep the page for a retry.
+    /// A recipient no longer eligible, or with too many open requests, is skipped; other failures
+    /// keep the page for a retry.
     fn ran(&mut self, result: Result<KeyResult, KeyError>) -> ReissueTurn {
         match result {
             Ok(_)
             | Err(KeyError::Denied | KeyError::Missing)
             | Err(KeyError::Abe(AbeError::Stale | AbeError::Scope)) => Ok(self.run_next()),
+            Err(KeyError::Abe(AbeError::Limit)) => {
+                tracing::warn!(event = "abe.reissue.limited", bucket = %self.bucket);
+                Ok(self.run_next())
+            }
             Err(error) => {
                 tracing::warn!(event = "abe.reissue.failed", error = %error);
                 Err(KeyError::Storage)
@@ -456,5 +461,23 @@ mod tests {
         let failed = failed.map(|_| KeyResult::Opened(Vec::new()));
         let ran = IoResult::Child(ChildOutcome::new(failed));
         assert_eq!(operation.next(ran), Err(KeyError::Storage));
+    }
+
+    #[test]
+    fn limit_skips_recipient() {
+        let realm_id = aruna_core::structs::identity::realm::RealmId([1; 32]);
+        let auth = AuthContext::anonymous(realm_id);
+        let node = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let mut operation = ReissueOperation::new("bucket".into(), auth.clone(), node, 1, 1);
+        operation.step = Step::Run;
+        operation.next = Some(progress(2, false, b"next"));
+        let action = KeyAction::Request(KeyScope::Subtree("bar/".into()));
+        operation
+            .runs
+            .push(KeyOperation::new("bucket".into(), auth, node, action, 1).quiet());
+        let limited = Err::<KeyResult, _>(KeyError::Abe(AbeError::Limit));
+        let turn = operation.next(IoResult::Child(ChildOutcome::new(limited)));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        assert!(operation.runs.is_empty());
     }
 }

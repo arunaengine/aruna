@@ -794,6 +794,27 @@ async fn committed_part_survives() {
     );
 }
 
+#[tokio::test]
+async fn finalized_part_survives() {
+    // A cleanup pass that read the row before the writer added the hash keeps the part.
+    let context = setup_two_backends().await;
+    let handler = context.blob_handle.handler.clone();
+    let part = MultipartPartKey::new(Ulid::generate(), 1);
+    let bytes = stream_from_bytes(b"part bytes");
+    let written = handler.write_blob_part(part, cold_backend(), test_user_id(), bytes);
+    let BlobEvent::WriteFinished { location } = written.await else {
+        panic!("part write failed")
+    };
+    handler.finalize_reservation(&location).await.unwrap();
+    handler.clear_active(location.ulid);
+
+    let mut stale = location.clone();
+    stale.hashes.clear();
+    stale.blob_size = 0;
+    assert!(!handler.reconcile_reservation(stale).await.unwrap());
+    assert_eq!(read_back(&handler, location).await, b"part bytes");
+}
+
 #[test]
 fn registry_reads_config() {
     // The parsed backends file is the only source of names, classes and rules.

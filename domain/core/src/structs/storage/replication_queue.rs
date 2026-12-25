@@ -15,7 +15,7 @@ use crate::keyspaces::{REPLICATION_JOB_KEYSPACE, REPLICATION_OBLIGATION_KEYSPACE
 use crate::structs::identity::auth::AuthContext;
 use crate::structs::storage::replication::ArunaArn;
 use crate::structs::sync_relationship::{
-    SyncMode, SyncRelationship, SyncState, sync_relationship_key,
+    SyncMode, SyncRelationship, SyncState, source_suffix, sync_relationship_key,
 };
 use crate::task::{TaskEffect, TaskKey};
 use crate::types::Key;
@@ -435,7 +435,7 @@ pub fn relationship_job(
         || relationship
             .source
             .key_prefix()
-            .is_some_and(|prefix| !key.starts_with(prefix))
+            .is_some_and(|prefix| source_suffix(prefix, key).is_none())
         || (delete_marker && !relationship.replicate_deletes)
         || inbound_origin.is_some_and(|origin| origin.hop_count >= 4)
         || upstream_sources

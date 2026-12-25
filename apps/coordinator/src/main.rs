@@ -1,5 +1,5 @@
 //! Starts the coordinator on standard input and output, or on `ARUNA_SESSION_SOCKET` inside a
-//! container session; with `session-client` it bridges stdio to that socket for `open_session`.
+//! container session; one argument makes it that session's client or the worker for JavaScript.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -18,8 +18,10 @@ const SESSION_SOCKET_ENV: &str = "ARUNA_SESSION_SOCKET";
 const DEFAULT_SESSION_SOCKET: &str = "/tmp/.aruna/session.sock";
 
 fn main() -> ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("session-client") {
-        return run_session_client();
+    match std::env::args().nth(1).as_deref() {
+        Some("session-client") => return run_session_client(),
+        Some(uwe::run::WORKER_ARGUMENT) => return run_javascript_worker(),
+        _ => {}
     }
     // Standard output is the channel in stdio mode, so diagnostics go to standard error.
     tracing_subscriber::fmt()
@@ -93,6 +95,17 @@ async fn serve_socket(path: &Path, options: ServeOptions) -> Result<(), String> 
         .map_err(|error| error.to_string());
     let _ = std::fs::remove_file(path);
     result
+}
+
+/// Runs the JavaScript of one run or request, in the process that uwe starts for it.
+fn run_javascript_worker() -> ExitCode {
+    match uwe::run::local_worker_main() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_session_client() -> ExitCode {

@@ -123,7 +123,8 @@ ill-formed shapes. Such a finding rejects the write and marks the status
 | `constraint_violation`   | 400  | no    | The document does not satisfy a Profile constraint.  |
 | `unsupported_constraint` | 400  | no    | The Profile uses a construct outside the subset.     |
 | `validation_limit`       | 400  | no    | A validation budget was exhausted.                   |
-| `profile_not_registered` | 400  | no    | The tagged IRI is not a registered Profile, or names a group-only Profile of another group.          |
+| `profile_iri_invalid`    | 400  | no    | The tagged IRI is no address of a Profile in the realm and names no built-in one. |
+| `profile_not_registered` | 400  | no    | No Profile is registered at the tagged IRI, or it is a group-only one of another group. |
 | `profile_unavailable`    | 503  | yes   | The Profile or its revision is temporarily missing.  |
 | `validator_unavailable`  | 503  | yes   | The evaluator is disabled or temporarily unusable.   |
 

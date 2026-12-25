@@ -171,7 +171,8 @@ impl Operation for MirrorsOperation {
                 ItemFailure::Lasting(message) => PageFailure::Permanent(message),
                 ItemFailure::Denied(message)
                 | ItemFailure::Stage(message)
-                | ItemFailure::System(message) => PageFailure::Retry(message),
+                | ItemFailure::System(message)
+                | ItemFailure::Stopped(message) => PageFailure::Retry(message),
             })?;
         self.connectors.insert(connector_id, connector);
         Ok(self.advance())

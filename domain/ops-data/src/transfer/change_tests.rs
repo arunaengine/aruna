@@ -64,3 +64,35 @@ fn split_checked_early() {
         "{refused:?}"
     );
 }
+
+#[test]
+fn join_waits_revision() {
+    // Admission after a join must wait for the revision the publisher accepted.
+    let local = crate::distribution::test_record::secret(2).public();
+    let here = Here {
+        ids: Some((local, realm())),
+        capacity: None,
+        heard: Heard {
+            local: Some(local),
+            nodes: std::collections::BTreeMap::new(),
+        },
+    };
+    let set_id = Ulid::from_bytes([4; 16]);
+    let revision = DistributionRevision {
+        number: 7,
+        digest: [5; 32],
+    };
+    let auth = AuthContext::anonymous(realm());
+    let input = JoinInput {
+        node_id: crate::distribution::test_record::secret(3).public(),
+        coverage: MetadataCoverage::All,
+        strategy: DataStrategy::Copy,
+        range_behaviour: None,
+        ranges: Vec::new(),
+        sizes: Vec::new(),
+    };
+    let mut join = join_member(here.clone(), (&auth, None), set_id, input);
+    let expected =
+        AdmitPendingOperation::new(here, (auth, None), (set_id, Some(revision)), Vec::new());
+    assert_eq!(join.sent(revision), Ok(Next::Call(IoCall::child(expected))));
+}

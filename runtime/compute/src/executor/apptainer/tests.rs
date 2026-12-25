@@ -747,3 +747,59 @@ fn strips_image_tag() {
     );
     assert_eq!(repository_name("alpine:3.24"), "alpine");
 }
+
+// Logs that cannot be kept within their limit end the job; its supervisor stays until then.
+#[test]
+fn trim_failure_ends() {
+    assert_eq!(runtime::trim_failure(Ok(false)), None);
+    let full = runtime::trim_failure(Ok(true));
+    assert!(matches!(full, Some(AttemptPhase::Failed { .. })));
+    let broken = runtime::trim_failure(Err(BackendError::Api("disk error".to_string())));
+    let Some(AttemptPhase::SystemError { reason }) = broken else {
+        panic!("a failed trim is a system error");
+    };
+    assert!(reason.contains("disk error"), "{reason}");
+}
+
+#[tokio::test]
+async fn reads_punched_tail() {
+    let root = tempdir().unwrap();
+    let stdout = root.path().join("stdout");
+    let stderr = root.path().join("stderr");
+    let limit = 64 * 1024u64;
+
+    let mut payload = vec![b'a'; 192 * 1024];
+    let mut expected = vec![b'b'; 64 * 1024];
+    expected[0] = b'S';
+    *expected.last_mut().unwrap() = b'E';
+    payload.extend_from_slice(&expected);
+    std::fs::write(&stdout, &payload).unwrap();
+
+    let mut last_cut = None;
+    assert!(!runtime::trim_log(&stdout, &mut last_cut, limit, limit).unwrap());
+    assert_eq!(last_cut, Some(192 * 1024));
+
+    // Requesting more than `file_limit` still skips the punched prefix and marks truncation.
+    let (full, full_total, full_cut) = read_log_tail(&stdout, 128 * 1024, limit).await.unwrap();
+    assert_eq!(full, expected);
+    assert_eq!(full_total, 256 * 1024);
+    assert!(full_cut);
+
+    // Requesting a smaller inline tail returns only those trailing bytes and marks truncation.
+    let (part, part_total, part_cut) = read_log_tail(&stdout, 1024, limit).await.unwrap();
+    assert_eq!(part, expected[expected.len() - 1024..]);
+    assert_eq!(part_total, 256 * 1024);
+    assert!(part_cut);
+
+    let (empty, empty_total, empty_cut) = read_log_tail(&stdout, 0, limit).await.unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty_total, 256 * 1024);
+    assert!(empty_cut);
+
+    // Small unpunched output returns intact without marking truncation.
+    std::fs::write(&stderr, b"short output").unwrap();
+    let (short, short_total, short_cut) = read_log_tail(&stderr, 1024, limit).await.unwrap();
+    assert_eq!(short, b"short output");
+    assert_eq!(short_total, 12);
+    assert!(!short_cut);
+}

@@ -440,7 +440,7 @@ fn submitter(spec: &LogicalJobSpec) -> AuthContext {
         user_id: spec.created_by,
         realm_id: spec.realm_id,
         path_restrictions: None,
-        session: None,
+        session: spec.session.clone(),
     }
 }
 

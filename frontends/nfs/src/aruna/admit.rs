@@ -78,21 +78,19 @@ impl ArunaNfsBackend {
         }
     }
 
-    /// Admits `access` on the export root of a bucket or folder binding from live state.
+    /// Admits the export root of a bucket or folder binding from live state. As at the creation
+    /// of the mount, a caller that reaches only what lies below the root may enter it.
     pub(super) async fn authorize_root(
         &self,
         binding: &NfsMountBinding,
-        access: VfsAccess,
     ) -> Result<VfsGrant, VfsError> {
-        let (bucket, key) = match &binding.target {
-            NfsMountTarget::Bucket { bucket, .. } => (bucket.as_str(), None),
-            NfsMountTarget::Folder { bucket, prefix, .. } => (bucket.as_str(), Some(prefix)),
+        let (bucket, prefix) = match &binding.target {
+            NfsMountTarget::Bucket { bucket, .. } => (bucket.as_str(), String::new()),
+            NfsMountTarget::Folder { bucket, prefix, .. } => (bucket.as_str(), prefix.clone()),
             NfsMountTarget::JobInputView { .. } => return Err(VfsError::Denied),
         };
-        let mut request = VfsRequest::new(access, bucket, key.map(String::as_str));
-        if access == VfsAccess::List {
-            request.prefix = Some(key.cloned().unwrap_or_default());
-        }
+        let mut request = VfsRequest::new(VfsAccess::List, bucket, None);
+        request.prefix = Some(prefix);
         let operation = AuthorizeVfsOperation::new(self.access_context(binding), request);
         drive(operation, &self.context).await
     }
@@ -170,7 +168,7 @@ impl ArunaNfsBackend {
             | NfsMountTarget::Folder {
                 bucket_incarnation, ..
             } => {
-                self.authorize_root(&binding, VfsAccess::Head)
+                self.authorize_root(&binding)
                     .await
                     .map_err(|error| hidden_status(&error))?;
                 export_of(&binding, *bucket_incarnation, LIVE_ROOT, false)

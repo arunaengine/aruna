@@ -98,6 +98,20 @@ fn prefers_exact_status() {
     assert_eq!(selected.unwrap().dataset_revision, expected);
 }
 
+// Without a record on this node no revision is expected; a holder that checked the dataset wins
+// over one that has no check yet, whichever answers first.
+#[test]
+fn checked_status_wins() {
+    let (none, checked) = (Ulid::nil(), Ulid::from_bytes([1; 16]));
+    for answers in [[none, checked], [checked, none]] {
+        let mut selected = None;
+        for revision in answers {
+            keep_status(&mut selected, validation_status(revision), none);
+        }
+        assert_eq!(selected.unwrap().dataset_revision, checked);
+    }
+}
+
 #[test]
 fn auth_policies_differ() {
     let success = || Some("export");

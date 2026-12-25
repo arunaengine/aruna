@@ -90,7 +90,7 @@ pub async fn query(context: &mut Context<'_>, args: QueryArgs) -> Result<(), Cli
     }
     let (_, node_api) = remote::locate(&api, &args.bucket, context.node.as_deref()).await?;
     let path = format!("data/buckets/{}/sql", args.bucket);
-    let answer: Value = node_api.send(Method::POST, &path, &body).await?;
+    let mut answer: Value = node_api.send(Method::POST, &path, &body).await?;
     if let (Some(download), Some(bucket), Some(key)) = (
         args.download,
         answer["bucket"].as_str(),
@@ -101,7 +101,11 @@ pub async fn query(context: &mut Context<'_>, args: QueryArgs) -> Result<(), Cli
             target: download,
             part_size: 64,
         };
-        super::copy::copy(context, copy).await?;
+        let copied = super::copy::copy_file(context, copy).await?;
+        match context.out.json {
+            true => answer["download"] = serde_json::to_value(&copied)?,
+            false => super::copy::print_copied(context, &copied)?,
+        }
     }
     if context.out.json {
         return context.out.json(&answer);

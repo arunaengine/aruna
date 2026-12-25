@@ -7,15 +7,15 @@ use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
-use aruna_core::federation::valid_federation_url;
+use aruna_core::federation::{FederationSettings, valid_federation_url};
 use aruna_core::id_mint::IdMint;
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::reducer::paths::config_oidc_path;
+use aruna_core::reducer::paths::{CONFIG_FEDERATION_PATH, config_oidc_path};
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
 };
-use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
+use aruna_core::structs::identity::auth::{Actor, AuthContext, NodeCapabilities, Permission};
 use aruna_core::structs::identity::realm::{OidcProviderConfig, RealmConfigDocument};
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_core::types::Value;
@@ -23,6 +23,9 @@ use thiserror::Error;
 use url::Url;
 
 use super::COMMIT_ATTEMPTS;
+use super::set_federation::{
+    FederationDraft, apply_reducer_federation, kept, publication, sign_settings,
+};
 use crate::auth::check_permissions::{
     CheckPermissionsConfig, CheckPermissionsOperation, check_verdict,
 };
@@ -51,7 +54,11 @@ pub struct SetProviderConfig {
     /// The caller's own token context, so a path-restricted credential stays
     /// restricted; it is never derived from `actor`.
     pub auth_context: AuthContext,
+    /// Signs the descriptor when federation settings list the changed provider.
+    pub node_capabilities: NodeCapabilities,
     pub change: ProviderChange,
+    /// Unix seconds; a re-signed descriptor's `issued_at` never goes below the stored one.
+    pub now: u64,
 }
 
 /// Checks the caller's config permission, then writes the change in a write transaction that
@@ -82,6 +89,8 @@ pub enum SetProviderError {
     UnknownProvider,
     #[error("the last OIDC provider cannot be removed")]
     LastProvider,
+    #[error("failed to update federation settings: {reason}")]
+    FederationFailed { reason: String },
     #[error("operation did not finish")]
     NotFinished,
     #[error("unexpected event in state {state:?}: expected {expected}, got {got}")]
@@ -205,6 +214,7 @@ struct ProviderWrite {
     config: Arc<SetProviderConfig>,
     write: WriteStage,
     document: Option<RealmConfigDocument>,
+    federation_changed: bool,
 }
 
 impl Operation for ProviderWrite {
@@ -247,6 +257,7 @@ impl ProviderWrite {
             config,
             write: WriteStage::default(),
             document: None,
+            federation_changed: false,
         }
     }
 
@@ -323,6 +334,18 @@ impl ProviderWrite {
         )?;
         // Materialized reducer state keeps local and replicated conflict outcomes equal.
         apply_reducer_provider(&mut document, &reducer_state, self.provider_id());
+        let mut admin_events = vec![admin_event];
+        if let Some(settings) = self.updated_federation(&document, &reducer_state)? {
+            admin_events.push(reducer_state.apply_operation(
+                &self.config.actor,
+                AdminDocumentOperation::ConfigFederationSet {
+                    settings: Box::new(settings),
+                },
+                self.write.ids.mint(self.write.now_ms),
+            )?);
+            apply_reducer_federation(&mut document, &reducer_state);
+            self.federation_changed = true;
+        }
 
         let stale_conflict_deletes =
             stale_conflict_deletes(previous_reducer_state.as_ref(), Some(&reducer_state));
@@ -336,27 +359,73 @@ impl ProviderWrite {
             ),
             reducer_state_entry(&reducer_state)?,
         ];
-        let record = new_identified_record(
-            admin_event.event_id,
-            self.config.actor.node_id,
-            document_target,
-            Vec::new(),
-            DocumentOutboxEvent::admin(admin_event),
-            placement,
-            false,
-        );
-        writes.push(outbox_write_entry(&record).map_err(ConversionError::from)?);
+        for admin_event in admin_events {
+            let record = new_identified_record(
+                admin_event.event_id,
+                self.config.actor.node_id,
+                document_target.clone(),
+                Vec::new(),
+                DocumentOutboxEvent::admin(admin_event),
+                placement,
+                false,
+            );
+            writes.push(outbox_write_entry(&record).map_err(ConversionError::from)?);
+        }
         writes.extend(conflict_write_entries(&reducer_state)?);
 
-        self.document = Some(document.clone());
+        self.document = Some(document);
         self.write.written(stale_conflict_deletes, false);
         Ok(Next::Call(IoCall::Write(writes)))
     }
 
-    /// A failed drain timer leaves the durable outbox retryable.
+    /// Re-signed federation settings when this change drops or alters a listed login provider.
+    fn updated_federation(
+        &self,
+        document: &RealmConfigDocument,
+        reducer_state: &AdminDocumentState,
+    ) -> Result<Option<FederationSettings>, SetProviderError> {
+        // Two saved settings that conflict wait for a person: a write here would drop one of them.
+        if (reducer_state.conflicts).contains_key(CONFIG_FEDERATION_PATH) {
+            return Ok(None);
+        }
+        let Some(current) = document.federation.as_ref() else {
+            return Ok(None);
+        };
+        if !current
+            .login_providers
+            .iter()
+            .any(|id| id == self.provider_id())
+        {
+            return Ok(None);
+        }
+        let signed = &current.descriptor.payload.login_providers;
+        if let ProviderChange::Upsert(provider) = &self.config.change
+            && (signed.iter()).any(|item| item.id == provider.id && item.issuer == provider.issuer)
+        {
+            return Ok(None);
+        }
+        // A provider that an earlier version removed leaves the list too.
+        let login_providers = kept(current, document);
+        let draft =
+            FederationDraft::from_settings(self.config.actor.realm_id, current, login_providers);
+        let settings = sign_settings(
+            draft,
+            document,
+            reducer_state,
+            &self.config.node_capabilities,
+            self.config.now,
+        )
+        .map_err(|reason| SetProviderError::FederationFailed { reason })?;
+        Ok(Some(settings))
+    }
+
+    /// A failed drain or publication timer leaves the outbox and the renewal retryable.
     fn finish(&mut self) -> Result<Next<RealmConfigDocument>, SetProviderError> {
         let output = self.document.take().ok_or(SetProviderError::NotFinished)?;
-        let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
+        let mut calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
+        if self.federation_changed {
+            calls.extend(publication(&output));
+        }
         Ok(Next::Then { output, calls })
     }
 }
@@ -383,19 +452,10 @@ fn apply_reducer_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::realm::set_federation::tests::{actor, realm_key};
     use aruna_core::calls::ChildOutcome;
-    use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
-    use aruna_core::user::id::UserId;
+    use aruna_core::structs::identity::realm::RealmNodeKind;
     use ulid::Ulid;
-
-    fn actor() -> Actor {
-        let realm_id = RealmId::from_bytes([1u8; 32]);
-        Actor {
-            node_id: iroh::SecretKey::from_bytes(&[1u8; 32]).public(),
-            user_id: UserId::local(Ulid::from_bytes([1u8; 16]), realm_id),
-            realm_id,
-        }
-    }
 
     fn provider(id: &str, issuer: &str) -> OidcProviderConfig {
         OidcProviderConfig {
@@ -420,7 +480,9 @@ mod tests {
                 session: None,
             },
             actor,
+            node_capabilities: NodeCapabilities::management_node(realm_key()).unwrap(),
             change,
+            now: 100,
         }
     }
 
@@ -535,5 +597,165 @@ mod tests {
             written(unknown, vec![main]),
             Err(SetProviderError::UnknownProvider)
         );
+    }
+
+    fn seeded_config(
+        actor: &Actor,
+        registry: Option<&str>,
+    ) -> (RealmConfigDocument, AdminDocumentState) {
+        use aruna_core::federation::{AcceptedRealms, RegistrationMode};
+
+        let providers = vec![
+            provider("main", "https://main.example"),
+            provider("extra", "https://extra.example"),
+            provider("other", "https://other.example"),
+        ];
+        let mut config = RealmConfigDocument::new(actor.realm_id, providers.clone(), 3);
+        config.ensure_node(actor.node_id, RealmNodeKind::Management);
+        let target = AdminDocumentTarget::RealmConfig {
+            realm_id: actor.realm_id,
+        };
+        let mut state = AdminDocumentState::new(target);
+        for (index, item) in providers.into_iter().enumerate() {
+            let op = AdminDocumentOperation::OidcProviderUpserted { provider: item };
+            let id = Ulid::from_parts(10_000, (index + 1) as u128);
+            state.apply_operation(actor, op, id).unwrap();
+        }
+        let draft = FederationDraft {
+            realm_id: actor.realm_id,
+            name: "Realm".to_string(),
+            description: String::new(),
+            contact: None,
+            login_providers: vec!["main".to_string(), "extra".to_string()],
+            api_url: Url::parse("https://api.example").unwrap(),
+            portal_url: Url::parse("https://portal.example").unwrap(),
+            registry_url: registry.map(|value| Url::parse(value).unwrap()),
+            registration: RegistrationMode::Enabled,
+            accepted_realms: AcceptedRealms::None,
+        };
+        let caps = NodeCapabilities::management_node(realm_key()).unwrap();
+        let settings = sign_settings(draft, &config, &state, &caps, 100).unwrap();
+        let op = AdminDocumentOperation::ConfigFederationSet {
+            settings: Box::new(settings.clone()),
+        };
+        state
+            .apply_operation(actor, op, Ulid::from_parts(10_000, 4))
+            .unwrap();
+        config.federation = Some(settings);
+        (config, state)
+    }
+
+    fn run_write(
+        change: ProviderChange,
+        config: &RealmConfigDocument,
+        state: &AdminDocumentState,
+    ) -> (
+        RealmConfigDocument,
+        Vec<aruna_core::admin_documents::AdminDocumentEvent>,
+        Vec<IoCall>,
+    ) {
+        use aruna_core::document::DocumentOutboxRecord;
+        use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
+
+        let actor = actor();
+        let mut write = ProviderWrite::new(Arc::new(config_for(change)));
+        write.seed(1);
+        write.stamp(100_000);
+        write.first().unwrap();
+        let config_bytes = config.to_bytes(&actor).unwrap().into();
+        let state_bytes = postcard::to_allocvec(state).unwrap().into();
+        let read = IoResult::Values(vec![Some(config_bytes), Some(state_bytes)]);
+        let Ok(Next::Call(IoCall::Write(writes))) = write.next(read) else {
+            panic!("expected one batch write");
+        };
+        let events = writes
+            .iter()
+            .filter(|(space, _, _)| *space == SYNC_OUTBOX_KEYSPACE)
+            .map(|(_, _, value)| {
+                let record: DocumentOutboxRecord = postcard::from_bytes(value).unwrap();
+                match record.event {
+                    DocumentOutboxEvent::AdminOperation { event, .. } => *event,
+                    other => panic!("expected an admin operation, got {other:?}"),
+                }
+            })
+            .collect();
+        let Ok(Next::Then { output, calls }) = write.next(IoResult::Done) else {
+            panic!("expected completion with follow-up calls");
+        };
+        (output, events, calls)
+    }
+
+    #[test]
+    fn federation_write_events() {
+        // Listed changes shorten publication; unlisted or same-issuer writes emit one op.
+        use aruna_core::effects::Effect;
+        use aruna_core::federation::PUBLISH_SOON;
+        use aruna_core::task::{TaskEffect, TaskKey};
+
+        let actor = actor();
+        let (with_reg, state) = seeded_config(&actor, Some("https://registry.example"));
+        let shorten = IoCall::Effect(Box::new(Effect::Task(TaskEffect::ShortenTimer {
+            key: TaskKey::PublishRegistration,
+            after: PUBLISH_SOON,
+        })));
+
+        let remove = ProviderChange::Remove("extra".to_string());
+        let (_, events, calls) = run_write(remove, &with_reg, &state);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0].op,
+            AdminDocumentOperation::OidcProviderRemoved { .. }
+        ));
+        assert!(matches!(
+            events[1].op,
+            AdminDocumentOperation::ConfigFederationSet { .. }
+        ));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1], shorten);
+
+        let mut same = provider("extra", "https://extra.example");
+        same.audience = "other-client".to_string();
+        let (_, events, calls) = run_write(ProviderChange::Upsert(same), &with_reg, &state);
+        assert_eq!(events.len(), 1);
+        assert_eq!(calls.len(), 1);
+
+        let unlisted = ProviderChange::Remove("other".to_string());
+        let (_, events, calls) = run_write(unlisted, &with_reg, &state);
+        assert_eq!(events.len(), 1);
+        assert_eq!(calls.len(), 1);
+
+        let (no_reg, no_state) = seeded_config(&actor, None);
+        let remove = ProviderChange::Remove("extra".to_string());
+        let (_, events, calls) = run_write(remove, &no_reg, &no_state);
+        assert_eq!(events.len(), 2);
+        assert_eq!(calls.len(), 1);
+    }
+
+    #[test]
+    fn replicated_order_converges() {
+        // Applying the provider and federation events in either order reaches the same state.
+        use aruna_core::reducer::AdminApplyStatus;
+        use aruna_core::reducer::overlay::overlay_realm_config;
+
+        let actor = actor();
+        let (config, state) = seeded_config(&actor, None);
+        let remove = ProviderChange::Remove("extra".to_string());
+        let (expected, events, _) = run_write(remove, &config, &state);
+        assert_eq!(events.len(), 2);
+
+        let apply_order = |ordered: [&aruna_core::admin_documents::AdminDocumentEvent; 2]| {
+            let mut doc = config.clone();
+            let mut reduced = state.clone();
+            for event in ordered {
+                assert_eq!(reduced.apply(event), Ok(AdminApplyStatus::Applied));
+                overlay_realm_config(&mut doc, &reduced, 100, 100_000, None);
+            }
+            (doc, reduced)
+        };
+        let (first_doc, first_state) = apply_order([&events[0], &events[1]]);
+        let (second_doc, second_state) = apply_order([&events[1], &events[0]]);
+        assert_eq!(first_state, second_state);
+        assert_eq!(first_doc, second_doc);
+        assert_eq!(first_doc, expected);
     }
 }

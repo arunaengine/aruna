@@ -440,3 +440,28 @@ fn retiring_skips_missing() {
     let missing = child_result(Err::<bool, _>(RuleError::Missing));
     assert_eq!(retire.next(missing), Ok(Next::Done(())));
 }
+
+#[tokio::test]
+async fn dropped_slot_retires() {
+    // Updating an install to a version that drops a secret slot must remove its use rule.
+    let fixture = Fixture::keyed().await;
+    plain_secret(&fixture, ("api-key", "bearer"), &[]).await;
+    let with_secret = serde_json::json!({
+        "secrets": { "api_key": { "title": "API key", "kind": "bearer", "readable": true } },
+        "connections": { "catalog": { "url": "{catalog_url}/api/", "auth": "api_key" } },
+        "permissions": { "required": ["metadata.read"], "optional": ["secrets.value"] }
+    });
+    let first = fixture.publish("0.4.0", "aa", with_secret).await;
+    let mut request = install_request(&fixture, None);
+    request.version = Some(first);
+    request.secrets = [("api_key".to_string(), "group:api-key".to_string())].into();
+    let install = install_as(&fixture, &request).await.unwrap();
+    assert!(!rules(&fixture, &install).await.is_empty());
+    let dropped = fixture.publish("0.5.0", "bb", serde_json::json!({})).await;
+    let (ctx, actor, auth) = (&fixture.ctx, &fixture.actor, fixture.auth());
+    let (updated, _) = update_install(ctx, actor, &auth, install.install_id, &dropped, None)
+        .await
+        .unwrap();
+    assert!(updated.secrets.is_empty());
+    assert!(rules(&fixture, &install).await.is_empty());
+}

@@ -17,6 +17,10 @@ use uwe::run::{HostStorage, Language, SecretValues, Settings};
 use crate::composed;
 use crate::storage::OfflineStorage;
 
+/// This program, which `main` also makes the worker for JavaScript. The link names the running
+/// file itself, so it holds in every container and after the file was replaced.
+const JAVASCRIPT_WORKER: &str = "/proc/self/exe";
+
 /// The folder of one request or run: the workflow files and uwe's own folders beside them.
 pub struct Workspace {
     folder: tempfile::TempDir,
@@ -104,6 +108,7 @@ impl Workspace {
         settings.output_dir = Some(root.join("outputs"));
         settings.store = Some(root.join("store").to_string_lossy().into_owned());
         settings.host_storage = vec![HostStorage::new(Arc::new(OfflineStorage))];
+        settings.javascript_worker = Some(JAVASCRIPT_WORKER.into());
         settings.isolation = Some(Isolation {
             roots: vec![root.to_owned()],
             launch: Some(root.join("launch")),

@@ -274,7 +274,9 @@ impl ImportPageOperation {
                 record_failure(&mut self.next, &file.source_path, &file.target_key, message);
                 Ok(())
             }
-            ItemFailure::System(message) => Err(PageFailure::Retry(message)),
+            ItemFailure::System(message) | ItemFailure::Stopped(message) => {
+                Err(PageFailure::Retry(message))
+            }
             ItemFailure::Lasting(message) => Err(PageFailure::Permanent(message)),
         }
     }
@@ -608,6 +610,7 @@ impl Operation for SnapshotPageOperation {
                     Ok(Next::Call(IoCall::child(moved)))
                 }
                 Err(ItemFailure::Lasting(message)) => Err(PageFailure::Permanent(message)),
+                Err(ItemFailure::Stopped(_)) => Ok(Next::Done(self.checkpoint.clone())),
             },
             SnapshotStep::Moved(message) => {
                 if !matches!(result.child::<bool, ItemFailure>()?, Ok(true)) {

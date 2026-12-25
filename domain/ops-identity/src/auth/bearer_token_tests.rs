@@ -125,6 +125,33 @@ fn lasting_grants_revocable() {
 }
 
 #[test]
+fn sign_outs_keep() {
+    // Many sign-outs move the cutoff of bearer tokens: it refuses the token, not a job it admitted.
+    let realm = RealmId::from_bytes([1; 32]);
+    let user = UserId::local(ulid::Ulid::from_parts(5, 5), realm);
+    let mut grant = grant(realm, None, u64::MAX);
+    grant.issued_at_secs = FIXED_NOW - 60;
+    let cutoff = aruna_core::auth::user_cutoff_expiry(FIXED_NOW - 30);
+    let valid = |hash: String, lasting: bool| {
+        let mut config = RealmConfigDocument::new(realm, Vec::new(), 2);
+        config.revoked_tokens.push(TokenRevocation {
+            token_hash: hash,
+            expires_at: cutoff,
+        });
+        let mut check = GrantValidOperation::new(&grant, &user);
+        check.lasting = lasting;
+        check.stamp(FIXED_NOW * 1000);
+        check.first().unwrap();
+        matches!(check.next(config_row(&config)), Ok(Next::Done(true)))
+    };
+    let signed_out = || aruna_core::auth::session_cutoff_hash(&user);
+    let ended = || aruna_core::auth::user_cutoff_hash(&user);
+    assert!(!valid(signed_out(), false));
+    assert!(valid(signed_out(), true));
+    assert!(!valid(ended(), true));
+}
+
+#[test]
 fn linked_grant_resolves() {
     // A grant through a linked login holds only while the link names its user.
     let realm = RealmId::from_bytes([1; 32]);

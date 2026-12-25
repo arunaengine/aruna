@@ -8,8 +8,8 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::REPLICATION_JOB_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::rows::PrefixPages;
-use aruna_core::structs::storage::replication_queue::BlobJobRecord;
-use aruna_core::structs::storage::replication_queue::{ReplicateScopeInput, ReplicateScopeTarget};
+use aruna_core::structs::storage::replication_queue::{BlobJobRecord, ReplicateScopeTarget};
+use aruna_core::structs::sync_relationship::source_suffix;
 use std::collections::BTreeSet;
 use ulid::Ulid;
 
@@ -60,12 +60,16 @@ impl QueuedNodesOperation {
 
     /// Mirrors `ReplicateScopeOperation::should_enqueue_version`: a job that
     /// declines delete markers will skip this version rather than copy it.
-    fn covers(&self, input: &ReplicateScopeInput) -> bool {
+    fn covers(&self, record: &BlobJobRecord) -> bool {
+        let input = &record.input;
         if input.bucket != self.bucket || (self.delete_marker && !input.replicate_delete_markers) {
             return false;
         }
         match &input.target {
             ReplicateScopeTarget::Bucket => true,
+            ReplicateScopeTarget::Prefix(prefix) if record.relationship_id.is_some() => {
+                source_suffix(prefix, &self.key).is_some()
+            }
             ReplicateScopeTarget::Prefix(prefix) => self.key.starts_with(prefix),
             ReplicateScopeTarget::Object { key } => key == &self.key,
             ReplicateScopeTarget::Version { key, version_id } => {
@@ -89,7 +93,7 @@ impl Operation for QueuedNodesOperation {
                 self.found.skipped = self.found.skipped.saturating_add(1);
                 continue;
             };
-            if self.covers(&record.input) {
+            if self.covers(&record) {
                 self.found.nodes.insert(record.input.target_node_id);
             }
         }
@@ -170,6 +174,26 @@ mod pure_tests {
         });
 
         assert!(done(next).nodes.is_empty());
+    }
+
+    // A sync of `raw` copies no `raw-old/a.txt`; another job copies every name that starts so.
+    #[test]
+    fn sync_prefix_exact() {
+        for (relationship_id, named) in [(Some(Ulid::from_parts(1, 1)), 0), (None, 1)] {
+            let key = "raw-old/a.txt".to_string();
+            let version_id = Ulid::from_bytes([3u8; 16]);
+            let mut operation =
+                QueuedNodesOperation::new("raw".to_string(), key, version_id, false);
+            let _ = operation.first();
+            let target = ReplicateScopeTarget::Prefix("raw".to_string());
+            let mut record = job(target, node_id(6));
+            record.relationship_id = relationship_id;
+            let next = operation.next(IoResult::Page {
+                rows: vec![(b"a".to_vec().into(), record.to_bytes().unwrap().into())],
+                next: None,
+            });
+            assert_eq!(done(next).nodes.len(), named);
+        }
     }
 
     #[test]

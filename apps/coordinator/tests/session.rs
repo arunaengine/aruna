@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 mod host;
+mod javascript;
 mod lifecycle;
 mod preflight;
 mod reports;
