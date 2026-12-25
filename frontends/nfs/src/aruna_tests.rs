@@ -5,6 +5,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use aruna_core::cursor::position_text;
 use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::workspace_credential_id;
@@ -17,6 +18,7 @@ use aruna_ops_data::vfs::handles::{ListNext, ListResume};
 use aruna_ops_data::vfs::{EnrollHostOperation, RevokeHostOperation, RotateHostOperation};
 use aruna_ops_data::vfs::{EnrollInput, HostChange};
 use aruna_runner::driver::drive;
+use aruna_runner::position::{open_position, seal_position};
 use aruna_runner::testing::{memory_context, write_value};
 
 use super::admit::host_allows;
@@ -967,8 +969,15 @@ fn read_lock_checks() {
 #[test]
 fn hidden_pages_skipped() {
     assert_eq!(resume_after(ListNext::End, &ListResume::Start), Ok(None));
-    let sealed = resume_after(ListNext::Sealed("s".to_string()), &ListResume::Start);
-    assert_eq!(sealed, Ok(Some(ListResume::Sealed(b"s".to_vec()))));
+    let text = position_text(&seal_position(b"hidden/key").expect("sealed"));
+    let sealed = resume_after(ListNext::Sealed(text), &ListResume::Start);
+    let Ok(Some(ListResume::Sealed(sealed))) = sealed else {
+        panic!("unexpected position {sealed:?}");
+    };
+    let opened = open_position(&sealed);
+    assert_eq!(opened.as_deref(), Some(&b"hidden/key"[..]), "it opens");
+    let foreign = resume_after(ListNext::Sealed("s".to_string()), &ListResume::Start);
+    assert_eq!(foreign, Err(NfsStat4::BadCookie));
     let first = resume_after(ListNext::After("a".to_string()), &ListResume::Start);
     assert_eq!(first, Ok(Some(ListResume::After("a".to_string()))));
     let before = ListResume::After("b".to_string());
