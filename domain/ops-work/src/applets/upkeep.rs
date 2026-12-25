@@ -195,12 +195,11 @@ impl UpkeepOperation {
         Ok(Next::Call(notices_page()))
     }
 
-    /// Logs a failed task of the current applet and skips its remaining ones.
+    /// Logs a failed task of the current applet and keeps its remaining ones.
     fn failed(&mut self, task: &Task, error: &AppletError) {
         let applet = self.current.as_ref().map(|applet| applet.applet_id);
         warn!(?applet, ?task, %error, "An applet upkeep task failed");
         self.report.failed += 1;
-        self.tasks.clear();
     }
 
     fn task_done(
@@ -294,5 +293,43 @@ mod tests {
                 Task::Counters(None)
             ]
         );
+    }
+
+    // A failed identity sync must not stop the copy of the applet to the other nodes.
+    #[test]
+    fn identity_failure_replicates() {
+        let mut applet = applet();
+        applet.account = Some(applet.created_by);
+        let local = (applet.host_node, RealmId([2; 32]));
+        let mut upkeep = UpkeepOperation::new(local, DOMAIN_CHECK_MS + 10);
+        upkeep.first().unwrap();
+        let row = (
+            aruna_core::applet::record::applet_key(applet.applet_id),
+            aruna_core::types::Value::from(applet.to_bytes().unwrap()),
+        );
+        let identity = upkeep.next(IoResult::Page {
+            rows: vec![row],
+            next: None,
+        });
+        assert_eq!(
+            identity,
+            Ok(Next::Call(IoCall::child(SyncIdentityOperation::new(
+                &applet, local
+            ))))
+        );
+        let failed = IoResult::Child(aruna_core::calls::ChildOutcome::new(Err::<
+            Applet,
+            AppletError,
+        >(
+            AppletError::Storage("denied".into()),
+        )));
+        let next = upkeep.next(failed);
+        assert_eq!(
+            next,
+            Ok(Next::Call(IoCall::child(ReplicateAppletOperation::new(
+                &applet, local
+            ))))
+        );
+        assert_eq!(upkeep.report.failed, 1);
     }
 }
