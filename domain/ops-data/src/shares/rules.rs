@@ -132,9 +132,7 @@ pub fn opens_place(
     folder: bool,
 ) -> bool {
     let ShareTarget::Dataset {
-        places: Some(places),
-        contents,
-        ..
+        places, contents, ..
     } = &link.target
     else {
         return true;
@@ -147,9 +145,11 @@ pub fn opens_place(
     };
     // A link that does not note the dataset was made before its own buckets were noted.
     let whole = |place: &ShareTarget| !matches!(place, ShareTarget::Dataset { .. });
-    (own && places.iter().all(whole))
-        || (link.knows(info) && places.iter().any(noted))
-        || content.is_some_and(|content| contents.contains(&content))
+    // One that notes nothing opens what the dataset names, in buckets it can have been made for.
+    let named = places
+        .as_ref()
+        .is_none_or(|places| (own && places.iter().all(whole)) || places.iter().any(noted));
+    (named && link.knows(info)) || content.is_some_and(|content| contents.contains(&content))
 }
 
 /// A pattern that matches exactly `path`, whatever characters its key holds.

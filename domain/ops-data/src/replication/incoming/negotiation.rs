@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::time::{Duration, SystemTime};
+
 use super::{
     IncomingVersionError, IncomingVersionOperation, IncomingVersionState, QuotaProbe, Turn,
     same_reference,
@@ -59,7 +61,8 @@ impl IncomingVersionOperation {
     pub(super) fn destination_bucket_info(&self) -> BucketInfo {
         BucketInfo {
             group_id: self.manifest.group_id,
-            created_at: self.manifest.created_at,
+            // The bucket begins here and now, however old the version is that brings it.
+            created_at: SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms),
             created_by: self.manifest.created_by,
             cors_configuration: None,
             storage_routing: Vec::new(),

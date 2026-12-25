@@ -223,23 +223,24 @@ fn bucket_of(group_id: Ulid, created: u64) -> BucketInfo {
     }
 }
 
-// A bucket that got the name of a noted one after the link was made opens only noted content.
+// A bucket that got the name of a linked one after the link was made opens only noted content,
+// also for older links that note no places or not the dataset.
 #[test]
 fn later_bucket_closed() {
-    let shared = link(
-        ShareTarget::Dataset {
+    for places in [Some(vec![folder("runs/")]), Some(Vec::new()), None] {
+        let target = ShareTarget::Dataset {
             document_id: Ulid::from_bytes([7; 16]),
-            places: Some(vec![folder("runs/")]),
+            places,
             contents: vec![[8; 32]],
-        },
-        ShareMode::Read,
-    );
-    let opens = |created, content| {
-        let info = bucket_of(Ulid::from_bytes([31; 16]), created);
-        opens_place(&shared, &info, ("data", "runs/a"), content, false)
-    };
-    assert!(opens(99, None) && opens(100, None));
-    assert!(!opens(101, None) && opens(101, Some([8; 32])));
+        };
+        let shared = link(target, ShareMode::Read);
+        let opens = |created, content| {
+            let info = bucket_of(shared.group_id, created);
+            opens_place(&shared, &info, ("data", "runs/a"), content, false)
+        };
+        assert!(opens(99, None) && opens(100, None));
+        assert!(!opens(101, None) && opens(101, Some([8; 32])));
+    }
 }
 
 #[test]

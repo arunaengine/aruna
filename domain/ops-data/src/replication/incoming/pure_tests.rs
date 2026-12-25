@@ -3260,10 +3260,14 @@ fn missing_bucket_op() -> IncomingVersionOperation {
 
 #[test]
 fn missing_bucket_autocreates() {
-    let op = missing_bucket_op();
+    let mut op = missing_bucket_op();
     assert_eq!(op.state, IncomingVersionState::CreateDestinationBucket);
     assert!(op.create_attempted);
+    op.stamp(7_000);
     let info = op.destination_bucket_info();
+    // An old version makes no old bucket, which a share link from before would open.
+    let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(7);
+    assert_eq!(info.created_at, now);
     assert_eq!(info.group_id, test_group_id());
     assert_eq!(info.created_by, test_user_id());
     assert!(info.cors_configuration.is_none());
