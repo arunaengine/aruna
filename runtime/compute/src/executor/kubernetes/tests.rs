@@ -1763,6 +1763,31 @@ async fn task_exit_permanent() {
 }
 
 #[tokio::test]
+async fn deadline_exceeded_fails() {
+    // A Job ended at its activeDeadlineSeconds exceeded its walltime, not the cluster.
+    let mut job = failed_job();
+    job["status"]["conditions"][0]["reason"] = json!("DeadlineExceeded");
+    job["status"]["conditions"][0]["message"] =
+        json!("Job was active longer than specified deadline");
+
+    let status = ended_status(job.clone(), vec![]).await;
+    assert_eq!(
+        status.phase,
+        AttemptPhase::Failed {
+            reason: "walltime limit exceeded".to_string(),
+        }
+    );
+
+    let status = ended_status(job, vec![ended_pod(143, "Error", json!({}))]).await;
+    assert_eq!(
+        status.phase,
+        AttemptPhase::Failed {
+            reason: "walltime limit exceeded".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
 async fn success_ignores_disruption() {
     // A completed Job stays a success beside an older disrupted Pod and under an unused condition.
     let mut job = job_json("running");
@@ -2175,6 +2200,14 @@ fn ended(code: &str) -> Result<(), BackendError> {
         "details": {"causes": [{"reason": "ExitCode", "message": code}]}
     });
     exec_result(serde_json::from_value(status).expect("an exec status"))
+}
+
+// A folder the helper may not read stays unreadable, so the job fails and is not tried again.
+#[test]
+fn unreadable_output_permanent() {
+    let error = ended("5").unwrap_err();
+    assert!(!error.retryable(), "{error}");
+    assert!(ended("1").unwrap_err().retryable());
 }
 
 // The helper's own exit code for a missing output is a fact about the task; any other failed
