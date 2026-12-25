@@ -963,6 +963,36 @@ mod tests {
         assert_eq!(ended.guest_deletion_at, None);
     }
 
+    // A paused applet says that a person switched its account off, not that its own pause did.
+    #[tokio::test]
+    async fn names_stopped_account() {
+        use aruna_core::keyspaces::USER_KEYSPACE;
+        use aruna_core::structs::identity::user::User;
+        use aruna_core::user::validation::{DEACTIVATED_ATTRIBUTE, STOPPED_BY_INSTALL};
+        let (state, _, mut applet) = guest_server(None).await;
+        let account = UserId::local(applet.applet_id, state.get_realm_id());
+        applet.account = Some(account);
+        applet.lifecycle = Lifecycle::Paused;
+        let actor = Actor {
+            node_id: state.get_node_id(),
+            user_id: account,
+            realm_id: state.get_realm_id(),
+        };
+        for (value, named) in [("true", true), (STOPPED_BY_INSTALL, false)] {
+            let user = User {
+                user_id: account,
+                name: "applet".into(),
+                subject_ids: Vec::new(),
+                alias_user_ids: Default::default(),
+                attributes: [(DEACTIVATED_ATTRIBUTE.to_string(), value.to_string())].into(),
+            };
+            let row = user.to_bytes(&actor).unwrap();
+            write(&state, USER_KEYSPACE, account.to_bytes(), row).await;
+            let body = applet_body(&state, &applet).await.unwrap();
+            assert_eq!(body.account_off, named, "{value}");
+        }
+    }
+
     // The applet's own file size decides, never the general body limit of the REST server.
     #[tokio::test]
     async fn large_upload_stored() {

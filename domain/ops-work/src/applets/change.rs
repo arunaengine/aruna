@@ -23,7 +23,7 @@ use aruna_core::types::{Key, KeySpace, RoleId, Value};
 use aruna_core::user::id::UserId;
 use ulid::Ulid;
 
-use super::identity::SyncIdentityOperation;
+use super::identity::{SyncIdentityOperation, identity_ids};
 use super::{
     AppletAccessOperation, AppletError, Need, feature_answer, feature_call, host_row, record_rows,
 };
@@ -177,6 +177,8 @@ pub struct ChangeAppletOperation {
     local: NodeId,
     /// The account and role follow the record after the write.
     identity: bool,
+    /// The change starts an applet that a pause stopped.
+    starts: bool,
     step: ChangeStep,
 }
 
@@ -242,7 +244,7 @@ impl Operation for ChangeAppletOperation {
                 }
                 let sync = SyncIdentityOperation::new(&applet, (self.local, self.auth.realm_id));
                 self.step = ChangeStep::Identity;
-                Ok(Next::Call(IoCall::child(sync)))
+                Ok(Next::Call(IoCall::child(sync.starting(self.starts))))
             }
             ChangeStep::Identity => result.child::<Applet, AppletError>()?.map(Next::Done),
         }
@@ -265,6 +267,7 @@ impl ChangeAppletOperation {
             disabled_features: BTreeSet::new(),
             applet_id,
             identity: change.moves_identity(),
+            starts: change == AppletChange::Resume,
             change: Some(change),
             expected,
             local,
@@ -288,7 +291,8 @@ impl ChangeAppletOperation {
         };
         self.expected.get_or_insert(applet.revision);
         self.step = ChangeStep::Approver(approver);
-        let choose = ChooseApprover::new(approver, &self.auth, applet.group_id);
+        let account = identity_ids(applet, self.auth.realm_id).0;
+        let choose = ChooseApprover::new(approver, &self.auth, (applet.group_id, account));
         Ok(Next::Call(IoCall::child(choose)))
     }
 

@@ -22,7 +22,9 @@ use aruna_ops_identity::users::service_account::create::{
 
 use super::AppletError;
 use super::change::{AppletChange, WriteChangeOperation};
-use crate::plugins::account::{AccountError, AccountStanding, approver_actor, remove_role, step};
+use crate::plugins::account::{
+    AccountError, AccountStanding, Standing, approver_actor, remove_role, step,
+};
 
 /// Makes the account and role match [`Applet::wants_account`], acting as the approver who
 /// granted them, and records their ids. A grant its approver may no longer make fails it.
@@ -35,11 +37,15 @@ pub struct SyncIdentityOperation {
     tasks: VecDeque<Task>,
     /// The account and role ids the record should show afterwards.
     target: (Option<UserId>, Option<RoleId>),
+    /// A person starts the applet, which alone switches on an account that a person stopped.
+    starts: bool,
     now_secs: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Task {
+    /// The account was switched off by a person, so the applet stops.
+    Pause,
     Create,
     Activate,
     Deactivate,
@@ -68,14 +74,22 @@ impl Operation for SyncIdentityOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AppletError> {
         let Some(done) = self.tasks.pop_front() else {
-            let standing = result.child::<(Option<bool>, Option<Actor>), AccountError>()?;
-            let active;
-            (active, self.actor) = standing.map_err(|error| AppletError::Storage(error.0))?;
-            self.tasks = self.plan(active);
+            let standing = result.child::<Standing, AccountError>()?;
+            let standing = standing.map_err(|error| AppletError::Storage(error.0))?;
+            self.actor = standing.actor;
+            let stops = standing.by_hand && self.applet.wants_account() && !self.starts;
+            self.tasks = match stops {
+                true => VecDeque::from([Task::Pause]),
+                false => self.plan(standing.active),
+            };
             return self.next_task();
         };
         match done {
             Task::Record => self.applet = result.child::<Applet, AppletError>()??,
+            Task::Pause => {
+                self.applet = result.child::<Applet, AppletError>()??;
+                self.tasks = self.plan(Some(false));
+            }
             _ => result.child::<(), String>()?.map_err(|reason| {
                 AppletError::Storage(format!("the applet's account was not changed: {reason}"))
             })?,
@@ -101,8 +115,15 @@ impl SyncIdentityOperation {
             role_id,
             tasks: VecDeque::new(),
             target: (None, None),
+            starts: false,
             now_secs: 0,
         }
+    }
+
+    /// Marks the sync as part of a start that a person asked for.
+    pub fn starting(mut self, starts: bool) -> Self {
+        self.starts = starts;
+        self
     }
 
     /// The steps from what the record and the stored account show now.
@@ -134,15 +155,22 @@ impl SyncIdentityOperation {
         let auth = AuthContext::from(actor);
         let group_id = self.applet.group_id;
         let status = |active| {
-            step(AccountStatusOperation::new(AccountStatusConfig {
+            let status = AccountStatusOperation::new(AccountStatusConfig {
                 actor: actor.clone(),
                 auth_context: auth.clone(),
                 target: self.account,
                 active,
                 now: self.now_secs,
-            }))
+            });
+            step(status.by_install())
+        };
+        let write = |change| {
+            let applet_id = self.applet.applet_id;
+            let write = WriteChangeOperation::node(applet_id, change, actor.user_id);
+            IoCall::retry(write, &applet_id.to_bytes())
         };
         match task {
+            Task::Pause => write(AppletChange::Pause),
             Task::Create => step(CreateServiceOperation::new(CreateServiceConfig {
                 actor: actor.clone(),
                 auth_context: auth.clone(),
@@ -183,10 +211,7 @@ impl SyncIdentityOperation {
             }),
             Task::Record => {
                 let (account, role_id) = self.target;
-                let change = AppletChange::Identity { account, role_id };
-                let applet_id = self.applet.applet_id;
-                let write = WriteChangeOperation::node(applet_id, change, actor.user_id);
-                IoCall::retry(write, &applet_id.to_bytes())
+                write(AppletChange::Identity { account, role_id })
             }
         }
     }

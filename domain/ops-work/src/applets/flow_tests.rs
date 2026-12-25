@@ -10,12 +10,15 @@ use aruna_core::applet::notices::notice_prefix;
 use aruna_core::applet::record::{Applet, Draft, Lifecycle, VersionState};
 use aruna_core::applet::usage::Caps;
 use aruna_core::effects::StorageEffect;
-use aruna_core::keyspaces::{AUTH_KEYSPACE, REALM_CONFIG_KEYSPACE};
+use aruna_core::id::NodeId;
+use aruna_core::keyspaces::{AUTH_KEYSPACE, REALM_CONFIG_KEYSPACE, USER_KEYSPACE};
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission, Role};
 use aruna_core::structs::identity::features::{Feature, FeatureMode};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::structs::identity::user::User;
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::users::account_status::{AccountStatusConfig, AccountStatusOperation};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::{read_value, seed_access, write_entries, write_value};
 use ulid::Ulid;
@@ -209,25 +212,84 @@ async fn replace_admin(context: &DriverContext, applet: &Applet, admin: UserId, 
     write_value(storage, AUTH_KEYSPACE, key, row).await;
 }
 
-#[tokio::test]
-async fn resume_replaces_approver() {
-    // Only an administrator starts an applet again whose approver left, and becomes the approver.
-    let (context, applet, approver) = live_applet().await;
-    let (realm, node) = (approver.realm_id, applet.host_node);
-    let mut config = RealmConfigDocument::new(realm, Vec::new(), 1);
+/// Switches applets on for the realm and answers `person` as an actor on `node`.
+async fn enable_applets(context: &DriverContext, person: &AuthContext, node_id: NodeId) -> Actor {
+    let mut config = RealmConfigDocument::new(person.realm_id, Vec::new(), 1);
     let on = FeatureMode::Scoped {
         default: true,
         groups: Default::default(),
     };
     config.features.insert(Feature::Applets, on);
     let actor = Actor {
-        node_id: node,
-        user_id: approver.user_id,
-        realm_id: realm,
+        node_id,
+        user_id: person.user_id,
+        realm_id: person.realm_id,
     };
     let row = config.to_bytes(&actor).unwrap();
-    let (storage, key) = (&context.storage_handle, realm.as_bytes().to_vec());
-    write_value(storage, REALM_CONFIG_KEYSPACE, key, row).await;
+    let key = person.realm_id.as_bytes().to_vec();
+    write_value(&context.storage_handle, REALM_CONFIG_KEYSPACE, key, row).await;
+    actor
+}
+
+#[tokio::test]
+async fn stopped_account_stays() {
+    // The upkeep pauses a live applet whose account a person switched off, and only an
+    // administrator starts it again. An account that the applet itself stopped comes back.
+    let (context, applet, approver) = live_applet().await;
+    let node = applet.host_node;
+    let actor = enable_applets(&context, &approver, node).await;
+    let account = applet.account.unwrap();
+    let stop = || {
+        AccountStatusOperation::new(AccountStatusConfig {
+            actor: actor.clone(),
+            auth_context: approver.clone(),
+            target: account,
+            active: false,
+            now: 1,
+        })
+    };
+    let stored = async || {
+        let key = account.to_bytes().to_vec();
+        let row = read_value(&context.storage_handle, USER_KEYSPACE, key).await;
+        User::from_bytes(&row.unwrap()).unwrap()
+    };
+    let sync = async |applet: &Applet| {
+        let sync = SyncIdentityOperation::new(applet, (node, approver.realm_id));
+        drive(sync, &context).await.unwrap()
+    };
+    drive(stop().by_install(), &context).await.unwrap();
+    assert_eq!(sync(&applet).await.lifecycle, Lifecycle::Live);
+    assert!(!stored().await.is_deactivated(), "a start that broke off");
+
+    drive(stop(), &context).await.unwrap();
+    let paused = sync(&applet).await;
+    assert_eq!(
+        (paused.lifecycle, paused.role_id),
+        (Lifecycle::Paused, None)
+    );
+    assert!(stored().await.off_by_hand());
+    assert_eq!(sync(&paused).await, paused, "a second pass changes nothing");
+
+    let writer = UserId::local(Ulid::from_bytes([7; 16]), approver.realm_id);
+    replace_admin(&context, &applet, approver.user_id, writer).await;
+    let resume = |person: UserId| {
+        let auth = AuthContext::new(person, person.realm_id);
+        ChangeAppletOperation::new(&auth, (applet.applet_id, None), AppletChange::Resume, node)
+    };
+    let refused = drive(resume(writer), &context).await;
+    assert_eq!(refused, Err(AppletError::Forbidden));
+    assert!(stored().await.is_deactivated());
+    let started = drive(resume(approver.user_id), &context).await.unwrap();
+    assert_eq!(started.lifecycle, Lifecycle::Live);
+    assert!(started.role_id.is_some() && !stored().await.is_deactivated());
+}
+
+#[tokio::test]
+async fn resume_replaces_approver() {
+    // Only an administrator starts an applet again whose approver left, and becomes the approver.
+    let (context, applet, approver) = live_applet().await;
+    let (realm, node) = (approver.realm_id, applet.host_node);
+    enable_applets(&context, &approver, node).await;
     let person = |seed| AuthContext::new(UserId::local(Ulid::from_bytes([seed; 16]), realm), realm);
     let (admin, writer) = (person(6), person(7));
     let change = |auth: &AuthContext, change| {
