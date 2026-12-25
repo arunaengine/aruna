@@ -95,8 +95,13 @@ impl InspectSecretOperation {
                 }
                 true
             }
-            OnboardingSecretState::Consumed { .. } => {
-                return Err(InspectSecretError::AlreadyClaimed);
+            // The node may have stopped before it had the realm documents, so it asks again; an
+            // expired secret refuses it. Reserving still refuses a node the realm removed.
+            OnboardingSecretState::Consumed { node_id } => {
+                if node_id != &self.input.node_id {
+                    return Err(InspectSecretError::AlreadyClaimed);
+                }
+                false
             }
         };
         if record.expires_at < self.input.now && !own_claim {
@@ -244,35 +249,38 @@ mod tests {
 
     #[test]
     fn rejects_consumed_secret() {
-        let input = InspectSecretInput {
-            enrollment_id: Ulid::generate(),
-            secret_hash: "abc".to_string(),
+        use aruna_core::onboarding::OnboardingSecretState;
+        let check = |node: &str, now, state| {
+            let record = OnboardingSecretRecord {
+                enrollment_id: Ulid::from_bytes([1; 16]),
+                secret_hash: "abc".to_string(),
+                mode: OnboardingMode::Server,
+                purpose: OnboardingPurpose::NodeEnrollment,
+                expires_at: 100,
+                claimed_node_id: Some("node-a".to_string()),
+            };
+            let input = InspectSecretInput {
+                enrollment_id: record.enrollment_id,
+                secret_hash: "abc".to_string(),
+                node_id: node.to_string(),
+                now,
+            };
+            let checked = InspectSecretOperation::new(input).check(record, state);
+            checked.map(|_| ())
+        };
+        let consumed = || OnboardingSecretState::Consumed {
             node_id: "node-a".to_string(),
-            now: 10,
         };
-        let record = OnboardingSecretRecord {
-            enrollment_id: input.enrollment_id,
-            secret_hash: "abc".to_string(),
-            mode: OnboardingMode::Server,
-            purpose: OnboardingPurpose::NodeEnrollment,
-            expires_at: 100,
-            claimed_node_id: Some("node-a".to_string()),
-        };
-        let op = InspectSecretOperation::new(input);
-        let consumed = aruna_core::onboarding::OnboardingSecretState::Consumed {
-            node_id: "node-a".to_string(),
-        };
-        assert_eq!(
-            op.check(record.clone(), consumed),
-            Err(InspectSecretError::AlreadyClaimed)
-        );
-        let reserved = aruna_core::onboarding::OnboardingSecretState::Reserved {
+        let claimed = || Err(InspectSecretError::AlreadyClaimed);
+        assert_eq!(check("node-b", 10, consumed()), claimed());
+        // The node that used the secret may ask again, but only until the secret expires.
+        assert_eq!(check("node-a", 10, consumed()), Ok(()));
+        let expired = Err(InspectSecretError::Expired);
+        assert_eq!(check("node-a", 101, consumed()), expired);
+        let reserved = OnboardingSecretState::Reserved {
             node_id: "node-b".to_string(),
             expires_at: 50,
         };
-        assert_eq!(
-            op.check(record, reserved),
-            Err(InspectSecretError::AlreadyClaimed)
-        );
+        assert_eq!(check("node-a", 10, reserved), claimed());
     }
 }

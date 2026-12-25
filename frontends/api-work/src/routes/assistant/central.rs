@@ -563,6 +563,7 @@ const CHAT_FIELDS: &[&str] = &[
     "seed",
     "stop",
     "stop_sequences",
+    "store",
     "stream",
     "stream_options",
     "system",

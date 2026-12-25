@@ -60,7 +60,7 @@ impl PrepareOperation {
         node_id: NodeId,
         now: SystemTime,
     ) -> Self {
-        let scan = EmptyCheck::new(plan.group_id, now);
+        let scan = EmptyCheck::new(plan.group_id, plan.realm_id, node_id, now);
         let write = PrepareWrite {
             plan,
             phase,

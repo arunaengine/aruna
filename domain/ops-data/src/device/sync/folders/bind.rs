@@ -28,7 +28,8 @@ use aruna_ops_identity::forward::transport::{no_peer_transport, peer_answer, pee
 use super::super::ReconcileFolderError;
 use super::super::repository::{MAX_SYNCED_FOLDERS, folder_entry, folder_key};
 use super::reads::read_bound;
-use super::{BindFolderInput, FolderChange, FolderError, RealmBucketInput, UpdateFolderOperation};
+use super::{BindFolderInput, FolderChange, FolderError, RealmBucketInput};
+use super::{OwnedFolderOperation, UpdateFolderOperation};
 use aruna_core::structs::synced_folder::folder_bucket;
 
 /// Reserves a folder for a directory and answers before the directory is walked. The caller
@@ -317,6 +318,7 @@ impl Operation for RequestSyncOperation {
 pub fn finish_binding(folder_id: Ulid) -> FinishBindingOperation {
     FinishBindingOperation {
         now_ms: 0,
+        ids: None,
         folder_id,
         step: FinishStep::Read,
         folder: None,
@@ -326,6 +328,7 @@ pub fn finish_binding(folder_id: Ulid) -> FinishBindingOperation {
 
 #[derive(Debug, PartialEq)]
 pub struct FinishBindingOperation {
+    ids: Option<(RealmId, NodeId)>,
     folder_id: Ulid,
     step: FinishStep,
     folder: Option<SyncedFolder>,
@@ -360,7 +363,10 @@ impl Operation for FinishBindingOperation {
     }
 
     fn first(&mut self) -> FinishTurn {
-        Ok(Next::Call(IoCall::child(read_bound(self.folder_id))))
+        Ok(Next::Call(match self.ids {
+            Some(ids) => IoCall::child(OwnedFolderOperation::new(ids, self.folder_id)),
+            None => IoCall::child(read_bound(self.folder_id)),
+        }))
     }
 
     fn next(&mut self, result: IoResult) -> FinishTurn {
@@ -423,6 +429,12 @@ impl Operation for FinishBindingOperation {
 }
 
 impl FinishBindingOperation {
+    /// Goes on in the name of the device's present owner, who may have changed since the bind.
+    pub fn for_device(mut self, (node_id, realm_id): (NodeId, RealmId)) -> Self {
+        self.ids = Some((realm_id, node_id));
+        self
+    }
+
     fn folder(&self) -> Result<&SyncedFolder, IoError> {
         self.folder.as_ref().ok_or(IoError::Unfinished)
     }

@@ -164,7 +164,7 @@ async fn is_public(url: &Url, policy: &EgressPolicy) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::startup::resources::resolve_settings;
     use aruna_config::settings::read_settings_from;
@@ -179,7 +179,7 @@ mod tests {
     const REGISTRY: &str = "https://registry.example.org/";
 
     /// A started management node of a new realm with public URLs and a test registry.
-    async fn node(pairs: &[(&str, &str)]) -> (TempDir, Config, DriverContext) {
+    pub(crate) async fn node(pairs: &[(&str, &str)]) -> (TempDir, Config, DriverContext) {
         let dir = tempfile::tempdir().unwrap();
         let mut env = BTreeMap::from([
             ("DATABASE_DIR", dir.path().to_str().unwrap()),

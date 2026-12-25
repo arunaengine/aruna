@@ -591,6 +591,16 @@ fn forwards_chat_fields() {
     );
 }
 
+// The wish that the provider keeps no copy goes on, and nothing is added for a caller without it.
+#[test]
+fn store_wish_forwarded() {
+    let central = compatible_central();
+    let asked = serde_json::json!({"model": MODEL, "input": "hi", "store": false});
+    assert_eq!(rewritten(&central, asked)["store"], false);
+    let silent = serde_json::json!({"model": MODEL, "input": "hi"});
+    assert!(rewritten(&central, silent).get("store").is_none());
+}
+
 fn relayed_chat(hop: &str) -> Request {
     let mut request = chat_request(Some("c1"), MODEL);
     *request.uri_mut() = "/system/assistant/providers/central/proxy/v1/chat/completions"

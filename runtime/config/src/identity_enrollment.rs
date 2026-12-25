@@ -118,6 +118,7 @@ fn decode_bootstrap_response(body: &[u8]) -> Result<BootstrapOnboardingResponse,
 
 pub(crate) async fn bootstrap_node_state(
     onboarding_secret: &str,
+    [node_signing_key, issuer_key]: [SigningKey; 2],
     node_location: Option<String>,
     node_weight: Option<u32>,
     node_labels: BTreeMap<String, String>,
@@ -125,15 +126,11 @@ pub(crate) async fn bootstrap_node_state(
     roots: &ExtraRoots,
 ) -> Result<BootstrappedNodeState, IdentityError> {
     let decoded_secret = OnboardingSecret::decode(onboarding_secret)?;
-    let node_signing_key = crate::identity::fresh_signing_key();
     let net_secret_key = node_signing_key.to_bytes();
     let node_id = iroh::SecretKey::from_bytes(&net_secret_key).public();
 
-    let issuer_signing_key = if matches!(decoded_secret.mode, OnboardingMode::Server) {
-        Some(crate::identity::fresh_signing_key())
-    } else {
-        None
-    };
+    let issuer_signing_key =
+        matches!(decoded_secret.mode, OnboardingMode::Server).then_some(issuer_key);
     let issuer_public_key = issuer_signing_key.as_ref().map(|issuer_signing_key| {
         base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(issuer_signing_key.verifying_key().to_bytes())

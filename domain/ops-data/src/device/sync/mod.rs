@@ -44,7 +44,7 @@ use crate::staging::offered_directory::{
 use download::ApplyDownloadsOperation;
 use folders::bind::RequestVersionsOperation;
 use folders::reads::{SyncedPath, read_bound, synced_paths};
-use folders::{FolderError, store_progress};
+use folders::{FolderError, OwnedFolderOperation, store_progress};
 use reconcile::{ReconcileError, ReconcileFolderOperation, ReconcileInput, ReconcilePlan};
 use repository::SYNC_PAGE_SIZE;
 
@@ -170,14 +170,21 @@ impl Operation for FolderPassOperation {
     }
 
     fn first(&mut self) -> PassTurn {
-        Ok(Next::Call(IoCall::child(read_bound(self.folder.folder_id))))
+        let folder_id = self.folder.folder_id;
+        Ok(Next::Call(match self.ids {
+            Some(ids) => IoCall::child(OwnedFolderOperation::new(ids, folder_id)),
+            None => IoCall::child(read_bound(folder_id)),
+        }))
     }
 
     fn next(&mut self, result: IoResult) -> PassTurn {
         match self.step {
             // A folder unbound or paused since the pass listed it is left alone.
             PassStep::Current => match result.child::<SyncedFolder, FolderError>()? {
-                Ok(current) if current.state == FolderState::Active => self.sweep(),
+                Ok(current) if current.state == FolderState::Active => {
+                    self.folder.created_by = current.created_by;
+                    self.sweep()
+                }
                 _ => self.finish(),
             },
             PassStep::Sweep => {

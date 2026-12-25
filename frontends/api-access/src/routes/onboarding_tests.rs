@@ -215,34 +215,28 @@ async fn server_secret_consumed() {
     let onboarding_secret = created.onboarding_secret;
     let node_proof = SigningKey::from_bytes(&[9u8; 32]);
     let bootstrap_node_id = iroh::SecretKey::from_bytes(&node_proof.to_bytes()).public();
-    let node_id = bootstrap_node_id.to_string();
-    let node_signature = node_proof
-        .sign(&node_proof_message(&onboarding_secret, &node_id, None))
-        .to_string();
-    let issuer_signature = issuer_key
-        .sign(&issuer_proof_message(
-            &onboarding_secret,
-            &node_id,
-            &issuer_public_key,
-        ))
-        .to_string();
-
-    let (_, Json(bootstrap)) = bootstrap_onboarding(
-        State(state.clone()),
+    let request = |node_key: &SigningKey| {
+        let node_id = iroh::SecretKey::from_bytes(&node_key.to_bytes())
+            .public()
+            .to_string();
+        let proof = node_proof_message(&onboarding_secret, &node_id, None);
+        let issuer_proof = issuer_proof_message(&onboarding_secret, &node_id, &issuer_public_key);
         JsonBody(BootstrapOnboardingRequest {
-            onboarding_secret,
+            onboarding_secret: onboarding_secret.clone(),
             node_id,
-            node_proof: node_signature,
+            node_proof: node_key.sign(&proof).to_string(),
             transport_public_key: None,
             issuer_public_key: Some(issuer_public_key.clone()),
-            issuer_proof: Some(issuer_signature),
+            issuer_proof: Some(issuer_key.sign(&issuer_proof).to_string()),
             node_location: None,
             node_weight: None,
             node_labels: Default::default(),
-        }),
-    )
-    .await
-    .unwrap();
+        })
+    };
+
+    let (_, Json(bootstrap)) = bootstrap_onboarding(State(state.clone()), request(&node_proof))
+        .await
+        .unwrap();
 
     assert_eq!(bootstrap.mode, OnboardingMode::Server);
     assert_eq!(bootstrap.realm_id, realm_id.to_string());
@@ -287,6 +281,16 @@ async fn server_secret_consumed() {
         reducer_state.materialized_config_nodes()[&bootstrap_node_id],
         RealmNodeKind::Server
     );
+
+    // Another node never joins with the used secret, but a restart of the same node may repeat.
+    let other = request(&SigningKey::from_bytes(&[8u8; 32]));
+    let refused = bootstrap_onboarding(State(state.clone()), other).await;
+    assert!(matches!(refused, Err(ServerError::Unauthorized)));
+    let (_, Json(repeated)) = bootstrap_onboarding(State(state.clone()), request(&node_proof))
+        .await
+        .expect("the node that used the secret asks again");
+    assert_eq!(repeated.realm_id, realm_id.to_string());
+    assert!(!repeated.onboarding_sync_ticket.is_empty());
 
     net_handle.shutdown().await;
 }

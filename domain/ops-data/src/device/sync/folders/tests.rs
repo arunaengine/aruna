@@ -571,6 +571,42 @@ async fn skips_unbound_binding() {
     );
 }
 
+// A binding whose device went to another account meanwhile goes on in that account's name; the
+// realm refuses the former one for ever. No realm node is reached here, so the binding stays.
+#[tokio::test]
+async fn binding_follows_owner() {
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::realm::RealmNodeKind;
+    let (_dir, context) = context().await;
+    let context = Arc::new(context);
+    let folder = bound_folder(FolderState::Binding {
+        create_bucket: false,
+    });
+    store_folder(&context, &folder).await.expect("row stored");
+    let owner = UserId::new(Ulid::from_bytes([6u8; 16]), realm());
+    let actor = Actor {
+        node_id: node(),
+        user_id: owner,
+        realm_id: realm(),
+    };
+    let mut config = RealmConfigDocument::default_for_realm(realm(), Vec::new());
+    config.ensure_node(node(), RealmNodeKind::User { owner });
+    let row = (
+        REALM_CONFIG_KEYSPACE,
+        Key::from(realm().as_bytes().to_vec()),
+        config.to_bytes(&actor).expect("config encodes").into(),
+    );
+    assert!(write_rows(&context, vec![row], None).await);
+
+    let finish = finish_binding(folder.folder_id).for_device((node(), realm()));
+    assert!(drive(finish, &context).await.is_err());
+
+    let stored = drive(read_bound(folder.folder_id), &context).await;
+    let stored = stored.expect("the binding stays");
+    assert_eq!(stored.created_by, owner);
+    assert!(matches!(stored.state, FolderState::Binding { .. }));
+}
+
 /// Hands every storage effect to `storage`. The first write of a folder row in `held` waits
 /// for `release` on its own thread, so the effects behind it still run. `committed` gets the
 /// error the commit of that write's transaction answered with.

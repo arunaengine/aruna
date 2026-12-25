@@ -31,6 +31,11 @@ use crate::s3::object::list::{
 pub enum AdmitTablesError {
     #[error(transparent)]
     Bucket(#[from] ReadableError),
+    #[error(
+        "a folder of a distributed bucket is no table, as this node lists only its own part of \
+         the files; name each file as a table"
+    )]
+    Distributed,
     #[error("{0}")]
     Invalid(String),
     #[error(transparent)]
@@ -196,6 +201,10 @@ impl AdmitTablesOperation {
                     return self.allow_next();
                 }
                 TableInput::Prefix { prefix, format } => {
+                    let scope = self.scope.as_ref().ok_or(IoError::Unfinished)?;
+                    if scope.0.distribution.is_some() {
+                        return Err(AdmitTablesError::Distributed);
+                    }
                     let files = Vec::new();
                     self.current = Some(Admitting { alias, files });
                     self.prefix = Some((prefix, format));

@@ -177,6 +177,27 @@ fn listing_gathers_pages() {
     assert_eq!(gathered.next_cursor, None);
 }
 
+// A source that ignores the start position answers with the same cursor for ever. The gathered
+// page ends there, and the walk that gets nowhere from that cursor fails the job.
+#[test]
+fn repeated_cursor_ends() {
+    let repeated = || child_answer(Ok::<_, ItemFailure>(page(&[], Some("two"))));
+    let mut listing = ListingOperation::new(test_run(), walk(), true, None);
+    listing.step = ListingStep::More;
+    listing.page = Some(page(&["src/a"], Some("two")));
+    let Ok(Next::Done(Listing::Page(None, Ok(kept)))) = listing.next(repeated()) else {
+        panic!("expected the page gathered so far");
+    };
+    assert_eq!(kept.entries.len(), 1);
+
+    let mut checkpoint = walking(true);
+    checkpoint.walk.as_mut().unwrap().cursor = kept.next_cursor;
+    let mut stuck = WalkPageOperation::new(test_run(), WalkPlace::default(), checkpoint, None);
+    stuck.first().unwrap();
+    let answer = listed(Ok(page(&[], Some("two"))));
+    assert!(matches!(stuck.next(answer), Err(PageFailure::Permanent(_))));
+}
+
 // A failed follow-up listing ends the gathered page; the walk lists on from its cursor.
 #[test]
 fn failed_more_keeps() {

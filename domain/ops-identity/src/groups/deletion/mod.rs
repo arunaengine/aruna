@@ -18,6 +18,8 @@ mod barrier_tests;
 #[cfg(test)]
 mod check_tests;
 #[cfg(test)]
+mod family_tests;
+#[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
 mod tests;

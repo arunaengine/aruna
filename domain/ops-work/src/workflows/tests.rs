@@ -595,7 +595,7 @@ async fn guards_group_access() {
     .await;
     assert_eq!(refused, Err(CatalogError::Forbidden));
     let removed = drive(
-        DeleteWorkflowOperation::new(&fixture.bob, id),
+        DeleteWorkflowOperation::new((&fixture.bob, fixture.node), id),
         &fixture.context,
     )
     .await;
@@ -608,7 +608,7 @@ async fn guards_group_access() {
     assert_eq!(added, Err(CatalogError::Forbidden));
 
     drive(
-        DeleteWorkflowOperation::new(&fixture.alice, id),
+        DeleteWorkflowOperation::new((&fixture.alice, fixture.node), id),
         &fixture.context,
     )
     .await
@@ -621,7 +621,7 @@ async fn guards_group_access() {
     assert_eq!(gone, Err(CatalogError::NotFound));
     assert_eq!(
         drive(
-            DeleteWorkflowOperation::new(&fixture.alice, id),
+            DeleteWorkflowOperation::new((&fixture.alice, fixture.node), id),
             &fixture.context
         )
         .await,

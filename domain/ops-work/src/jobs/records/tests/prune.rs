@@ -413,8 +413,8 @@ async fn prunes_input_pages() {
     assert!(stored_page(&ctx, &family, &shared).await);
 }
 
-// A finished job family blocks its group until the prune pass deleted it; then nothing of it is
-// left to block the deletion.
+// A job family blocks its group while it may still run. A finished one only waits for the prune
+// pass, which deletes its records without the group.
 #[tokio::test]
 async fn pruned_families_pass() {
     use aruna_core::structs::identity::group_delete::GroupDeletionError;
@@ -424,18 +424,23 @@ async fn pruned_families_pass() {
     let fixture = Fixture::new(&[1]).await;
     let group_id = crate::tests::records::payload().group_id;
     let family = Family::new([95u8; 32]);
-    for envelope in &family.stopped_run() {
-        let key = record_key(&envelope.key()).to_vec();
-        let value = to_bytes(envelope).unwrap();
-        write_group_row(&fixture.context, FAMILY_RECORD_KEYSPACE, key, value).await;
-    }
-    write(&fixture.context, index(&family, 2_000)).await;
+    let store = async |records: Vec<JobRecordEnvelope>| {
+        for envelope in &records {
+            let key = record_key(&envelope.key()).to_vec();
+            let value = to_bytes(envelope).unwrap();
+            write_group_row(&fixture.context, FAMILY_RECORD_KEYSPACE, key, value).await;
+        }
+    };
     let scan = || {
         drive(
             ScanOperation::new(&fixture.auth, group_id, node(1)),
             &fixture.context,
         )
     };
+    let stopped =
+        |envelope: &JobRecordEnvelope| matches!(envelope.record, JobFamilyRecord::Stop(_));
+    let (stops, running) = family.stopped_run().into_iter().partition(stopped);
+    store(running).await;
     assert_eq!(
         scan().await,
         Err(GroupDeletionError::NotEmpty {
@@ -445,10 +450,14 @@ async fn pruned_families_pass() {
             hidden: 0,
         })
     );
+    store(stops).await;
+    assert_eq!(scan().await, Ok(()));
 
+    write(&fixture.context, index(&family, 2_000)).await;
     for _ in 0..3 {
         pass(&fixture.context).await;
     }
-
+    let left = rows(&fixture.context, FAMILY_RECORD_KEYSPACE, &family).await;
+    assert_eq!(left, 0);
     assert_eq!(scan().await, Ok(()));
 }

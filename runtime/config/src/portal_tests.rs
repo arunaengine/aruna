@@ -321,6 +321,25 @@ fn install_replaces_portal() {
 }
 
 // The install lock refuses a second handle on its file until the guard closes.
+// The headless image holds an empty portal folder. Its overlay file system cannot exchange that
+// folder, which this test cannot show; the install makes room for the new portal instead.
+#[test]
+fn install_fills_folder() {
+    let tempdir = tempdir().unwrap();
+    let target = tempdir.path().join("portal");
+    fs::create_dir(&target).unwrap();
+    let archive = archive_with_entry("index.html", b"new", EntryType::Regular);
+    let checksum = DownloadedChecksumFile {
+        bytes: b"sum".to_vec(),
+        checksum: "sum".to_string(),
+    };
+
+    install_verified_artifact(&config(&target), &archive, checksum, "now".to_string()).unwrap();
+
+    let index = fs::read_to_string(target.join("index.html")).unwrap();
+    assert_eq!(index, "new");
+}
+
 #[test]
 fn lock_excludes_others() {
     let tempdir = tempdir().unwrap();

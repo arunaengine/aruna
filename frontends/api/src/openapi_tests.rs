@@ -737,6 +737,8 @@ fn pins_transport_docs() {
                     | "/shares/visit/uploads"
                     | "/edge/v1/applets/{applet_id}/uploads"
                     | "/data/vfs/smb/tunnel"
+                    | "/federation/imports"
+                    | "/federation/exports/{job_id}/push"
                     | "/data/buckets/{bucket}/tables/import/preview"
                     | "/data/buckets/{bucket}/tables/{namespace}/{table}/import"
                     | "/data/buckets/{bucket}/tables/{namespace}/{table}/collect"

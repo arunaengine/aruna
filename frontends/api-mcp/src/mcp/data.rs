@@ -323,6 +323,7 @@ pub struct QuerySqlInput {
     /// One read-only SELECT, WITH or EXPLAIN statement.
     pub sql: String,
     /// Each table name with its source: {"key": "..."} or {"prefix": "...", "format": "csv"}.
+    /// A distributed bucket takes keys only.
     pub tables: BTreeMap<String, TableSource>,
     /// Encoded inline bytes at most; 4 MiB by default.
     pub inline_max_bytes: Option<u64>,
