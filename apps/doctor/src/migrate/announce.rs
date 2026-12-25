@@ -297,6 +297,7 @@ impl<'a> Announcer<'a> {
 
     /// Every holder announces a create: only then it stands before each later change in the history
     /// of that node, and a reader that meets a change too far before its create never gets past it.
+    /// The graphs of two holders may differ, so only one tells the graph that an old edit stands for.
     fn tell_events(
         &mut self,
         new: &mut NewRows,
@@ -304,7 +305,7 @@ impl<'a> Announcer<'a> {
         mut events: Vec<MetadataEventRecord>,
     ) -> Result<(), RowError> {
         // The clock of the node that made a change may have been behind that of the create.
-        events.sort_by_key(|event| (!event.is_create(), event.event_id));
+        events.sort_by_key(|event| (!event.is_create(), !event.restates(), event.event_id));
         let create = events.first().filter(|event| event.is_create());
         let create = create.ok_or_else(|| RowError::unreadable("it has no create"))?;
         let (create_id, placement) = (create.event_id, create.record.placement);
@@ -322,6 +323,7 @@ impl<'a> Announcer<'a> {
             let (event_id, author) = (event.event_id, event.node_id);
             let (kind, announces) = match event.is_create() {
                 true => ("creates", self.holds(&placement)?),
+                false if event.restates() => ("changes", self.leads(&placement)?),
                 false => ("changes", self.announces(author, &placement)?),
             };
             let message = document_event_key(document_id, event_id);
@@ -581,6 +583,15 @@ impl<'a> Announcer<'a> {
         let node = self.node;
         let holders = self.holders(placement)?;
         Ok(holders.contains(&node) && (is_open || author == node || !holders.contains(&author)))
+    }
+
+    /// Whether this node is the first holder. In an open shard the nodes may disagree about that, so
+    /// there each holder counts.
+    fn leads(&mut self, placement: &PlacementRef) -> Result<bool, RowError> {
+        let is_open = (self.open).is_none_or(|open| open.shards.contains(placement));
+        let node = self.node;
+        let holders = self.holders(placement)?;
+        Ok(holders.first() == Some(&node) || is_open && holders.contains(&node))
     }
 
     fn holds(&mut self, placement: &PlacementRef) -> Result<bool, RowError> {
