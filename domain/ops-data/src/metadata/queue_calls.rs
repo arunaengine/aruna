@@ -24,6 +24,7 @@ use super::{
 use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::graph_deleted::GraphDeletedError;
 use crate::metadata::raw_events::RawRevisionState;
+use crate::metadata::repository::schedule_projection;
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, GroupEvent, GroupResult};
@@ -31,7 +32,7 @@ use aruna_core::git::{CaptureMark, GitNode, schedule_capture_drain};
 use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
     DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE,
-    MATERIALIZATION_JOB_KEYSPACE, RAW_REVISION_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE, PENDING_PROJECTION_KEYSPACE, RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, MaterializationState, MaterializationStatusRecord, MetadataBatch,
@@ -43,11 +44,11 @@ use aruna_core::repository::link::schedule_drain;
 use aruna_core::storage_entries::{
     capture_key, create_event_entry, dead_letter_entry, dead_letter_key, document_job_entry,
     document_job_key, document_job_prefix, event_log_prefix, materialization_job_key,
-    materialization_status_entry, registry_write_entries,
+    materialization_status_entry, pending_projection_key, registry_write_entries,
 };
 use aruna_core::task::{TaskEvent, TaskKey};
-use aruna_core::types::{Key, Value};
 use aruna_core::testing::batch_payload;
+use aruna_core::types::{Key, Value};
 use std::time::Duration;
 use ulid::Ulid;
 
@@ -632,7 +633,6 @@ fn applied_scaffold_marked() {
     assert_eq!(operation.next(created), Ok(graph_call(export)));
 }
 
-/// One page of the log with these events.
 // Only a public save can open a closed document, so only its build forgets the texts from before.
 #[test]
 fn held_marks_opening() {
@@ -658,6 +658,7 @@ fn held_marks_opening() {
     }
 }
 
+/// One page of the log with these events.
 fn log_page(events: &[&MetadataEventRecord], next: Option<Key>) -> IoResult {
     let rows = events.iter().map(|event| {
         let (_, key, value) = create_event_entry(event).unwrap();
@@ -676,10 +677,16 @@ fn finish_opens_row() {
         save((ids().0, closed), (2, false), &[]),
         save((ids().0, again), (3, false), &[]),
     ];
-    for (known, opens) in [(&[2u8, 3][..], true), (&[2], false), (&[], false)] {
+    for (known, opens, newest) in [
+        (&[2u8, 3][..], true, false),
+        (&[2], false, false),
+        (&[], false, true),
+    ] {
         let mut row = event().record;
         row.public = false;
-        row.last_event_id = again;
+        if !newest {
+            row.last_event_id = again;
+        }
         let status = materialization_success_status(&job(1), &event(), None, 50);
         let raw = materialized(None).raw_state_write;
         let mut stored = CompletedMaterializationJob::without_rows(job_key(), sidecar_key(), None);
@@ -708,6 +715,10 @@ fn finish_opens_row() {
             panic!("expected the finish writes, got {written:?}");
         };
         assert!(writes.contains(&raw));
+        // Other nodes may list the document by the newest change, so its projection runs again.
+        let marker = pending_projection_key(ids().0, ids().1);
+        let marker = (PENDING_PROJECTION_KEYSPACE, marker, Value::from(Vec::new()));
+        assert_eq!(writes.contains(&marker), newest, "{known:?}");
         row.public = true;
         for entry in registry_write_entries(&row).unwrap() {
             assert_eq!(writes.contains(&entry), opens, "{known:?}, {}", entry.0);
@@ -717,12 +728,17 @@ fn finish_opens_row() {
             records: vec![row],
             generation: None,
         };
-        let done = match opens {
-            true => Next::Then {
+        let project = IoCall::Effect(Box::new(schedule_projection(Duration::ZERO)));
+        let done = match (opens, newest) {
+            (true, _) => Next::Then {
                 output: (),
                 calls: vec![metadata_call(cache)],
             },
-            false => Next::Done(()),
+            (_, true) => Next::Then {
+                output: (),
+                calls: vec![project],
+            },
+            _ => Next::Done(()),
         };
         assert_eq!(commit.next(IoResult::Done), Ok(done));
     }

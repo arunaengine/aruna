@@ -636,6 +636,8 @@ impl MaterializationJobOperation {
         // Retried and parked jobs and creates of other nodes say nothing about the pace.
         let own_create = event.is_create() && self.node.node() == Some(event.node_id);
         let first_try = self.job.attempts == 0 && self.job.parks == 0;
+        // A checkpoint opens nothing, but it repeats a save that other nodes may still have as open.
+        let checkpoint = matches!(event.payload, MetadataEventPayload::Checkpoint { .. });
         let completed = CompletedMaterializationJob {
             job_key,
             document_job_key: Some(self.document_job_key()),
@@ -646,7 +648,7 @@ impl MaterializationJobOperation {
             validation_write: materialized.validation_write,
             merge: merges(event),
             create_ms: (own_create && first_try).then_some(event.occurred_at_ms),
-            public: event.record.public,
+            public: may_open(event) || (event.record.public && checkpoint),
             capture: self.capture.take(),
         };
         let elapsed = self.craqle_elapsed;

@@ -17,9 +17,9 @@ use aruna_core::keyspaces::{
     MATERIALIZATION_STATUS_KEYSPACE, NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MaterializationStatusRecord, MetadataEffect, MetadataError,
-    MetadataEvent, MetadataEventPayload, MetadataEventRecord, MetadataLifecycleRecord,
-    MetadataMaterializationRecord,
+    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataEffect,
+    MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
+    MetadataLifecycleRecord, MetadataMaterializationRecord,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::fence::WriteFence;
@@ -228,7 +228,7 @@ struct Current {
     mint_pending: bool,
     source: Option<SourceEvent>,
     outbox_message: Option<String>,
-    /// An event older than the newest one that closes the document nevertheless.
+    /// A closing that arrives late, or an opening that failed: the closed entry goes to every node.
     closes: bool,
 }
 
@@ -548,8 +548,7 @@ impl ProjectEventsOperation {
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
         let realm_id = current.event.record.realm_id;
-        // A closing that arrives late sends the closed entry on.
-        let sends = self.authored_here(&current.event) || current.event.closes();
+        let sends = self.authored_here(&current.event) || current.closes;
         if sends && !self.realm_configs.contains_key(&realm_id) {
             let Some(result) = answer else {
                 return Ok(Flow::Call(IoCall::child(GetConfigOperation::new(realm_id))));
@@ -557,7 +556,10 @@ impl ProjectEventsOperation {
             let config = optional_config(result.child::<RealmConfigDocument, GetConfigError>()?)?;
             self.realm_configs.insert(realm_id, config);
         }
-        current.step = Step::Registry;
+        current.step = match current.closes {
+            true => Step::OutboxMessage,
+            false => Step::Registry,
+        };
         Ok(Flow::Continue)
     }
 
@@ -719,9 +721,14 @@ impl ProjectEventsOperation {
                     return Ok(Flow::EventDone);
                 }
                 current.closes = true;
-                current.step = Step::OutboxMessage;
+                current.step = Step::Config;
                 return Ok(Flow::Continue);
             }
+        }
+        if self.opened_nothing(current) {
+            current.closes = true;
+            current.step = Step::Config;
+            return Ok(Flow::Continue);
         }
         let event_is_newer = current.registry.as_ref().is_none_or(|record| {
             (current.event.record.updated_at_ms, current.event.event_id)
@@ -734,6 +741,20 @@ impl ProjectEventsOperation {
             || current.needs_materialization;
         current.step = Step::Marker;
         Ok(Flow::Continue)
+    }
+
+    /// Whether this public event is built and the document stayed closed, while nodes that only list it
+    /// may have its entry as open. The closed entry that goes out is newer, so this holds only once.
+    fn opened_nothing(&self, current: &Current) -> bool {
+        let record = &current.event.record;
+        let status = self.status_cache.get(&record.document_id);
+        let built = status.and_then(Option::as_ref).is_some_and(|status| {
+            status.event_id == current.event.event_id
+                && status.state == MaterializationState::Materialized
+        });
+        let closed = (current.registry.as_ref())
+            .is_some_and(|row| !row.public && row.freshness() == record.freshness());
+        built && closed && record.public
     }
 
     /// A surviving marker on a locally authored event means its one-shot lifecycle mint was
