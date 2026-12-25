@@ -234,12 +234,16 @@ impl ReconcileFolderOperation {
         })
     }
 
-    /// Whether a hidden change is not the one that this file was last decided for.
+    /// Whether a file has other bytes than when it was last decided. Without a note of those
+    /// only a hidden change tells.
     fn unseen_change(&self, index: usize) -> bool {
         let base = self.bases.get(index).and_then(Option::as_ref);
         let noted = base.and_then(|base| base.local.as_ref()?.blake3);
         let local = self.input.local.get(&self.paths[index]);
-        self.hidden_change(index) && noted != local.and_then(|local| local.blake3)
+        match (noted, local.and_then(|local| local.blake3)) {
+            (Some(noted), Some(local)) => noted != local,
+            _ => self.hidden_change(index),
+        }
     }
 
     /// Whether the version of a file was published with other bytes than it has now: the realm
@@ -448,7 +452,12 @@ impl ReconcileFolderOperation {
                 self.plan.uploads += usize::from(due == Some(true));
                 let entry = upload_entry_state(deleted, base.is_some());
                 let base = base.unwrap_or_else(|| unsynced(local, self.input.now_ms));
-                self.push_base(relative, SyncBase { entry, ..base }, local, remote)?;
+                let base = SyncBase {
+                    entry,
+                    pending_at: None,
+                    ..base
+                };
+                self.push_base(relative, base, local, remote)?;
             }
             SyncAction::Materialize {
                 remote_version,
@@ -561,8 +570,10 @@ impl ReconcileFolderOperation {
         });
         self.push_base(
             relative,
+            // A transfer that fails is planned again, so the entry no longer waits for its owner.
             SyncBase {
                 entry: planned.entry,
+                pending_at: None,
                 ..base
             },
             local,
@@ -1222,6 +1233,30 @@ pub(super) mod pure_tests {
         assert!(pass.unseen_change(0));
         pass.settle().unwrap();
         assert_eq!(pass.plan.uploads, 1);
+        // It no longer waits for its owner then, so a transfer that fails is planned again.
+        let waiting = pass.bases[0].clone();
+        assert!(
+            waiting
+                .as_ref()
+                .is_some_and(|base| base.pending_at.is_some())
+        );
+        for action in [
+            SyncAction::Upload { deleted: false },
+            SyncAction::ConflictCopy {
+                remote_version: Ulid::from_bytes([4u8; 16]),
+                upload: false,
+            },
+        ] {
+            pass.writes.clear();
+            pass.record(0, "paper.txt", action, Some(&noted), waiting.clone(), None)
+                .unwrap();
+            let rows = pass.writes.iter();
+            let rows = rows.filter(|(space, ..)| *space == SYNC_BASE_KEYSPACE);
+            let bases: Vec<_> = rows
+                .map(|(.., row)| SyncBase::from_bytes(row).unwrap().pending_at)
+                .collect();
+            assert_eq!(bases, [None]);
+        }
 
         // Behind an upload whose answer is missing, the bytes changed once more: its version may
         // stand for the first ones, whatever the base last confirmed.
@@ -1234,6 +1269,12 @@ pub(super) mod pure_tests {
             queued.blake3 = Some(sent);
             pass.queued[0] = Some(queued.clone());
             assert_eq!(pass.stale_version(0), stale);
+            // An entry that waits for its owner opens with them as well.
+            let mut decided = noted.clone();
+            decided.blake3 = Some(sent);
+            let decided = Some(EntrySide::from_local(&decided));
+            pass.bases[0].as_mut().unwrap().local = decided;
+            assert_eq!(pass.unseen_change(0), stale);
         }
     }
 
