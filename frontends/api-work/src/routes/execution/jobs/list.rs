@@ -58,7 +58,8 @@ caller's own jobs.
 - `limit` defaults to 50 and is capped at 200; `0` is treated as unset.
 - `cursor` is a previous page's `next_cursor`: 24 bytes, base64url without padding.
 - `state` is one of `queued`, `claimed`, `preparing`, `ready`, `running`, `cancelling`,
-  `indeterminate`, `succeeded`, `failed` or `cancelled`."#,
+  `indeterminate`, `succeeded`, `failed`, `cancelled` or `awaiting_key`; `not_run` appears only
+  when reading a job by id."#,
     params(
         ("limit" = Option<usize>, Query, description = "Maximum jobs in one page; default 50, at most 200, and 0 is treated as unset"),
         ("cursor" = Option<String>, Query, description = "Opaque `next_cursor` from a previous page; absent starts at the newest job"),

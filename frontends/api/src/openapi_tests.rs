@@ -1295,3 +1295,34 @@ fn tes_refusal_examples() {
         assert_eq!(media["example"]["msg"], json!(message), "{status}");
     }
 }
+
+#[test]
+fn documents_query_refusals() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    for (path, method, statuses) in [
+        (
+            "/data/buckets/{bucket}/objects/inspect",
+            "get",
+            &["504"][..],
+        ),
+        ("/data/buckets/{bucket}/sql", "post", &["409", "504"][..]),
+        (
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/inspect",
+            "get",
+            &["422", "504"][..],
+        ),
+        (
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/export",
+            "get",
+            &["422", "504"][..],
+        ),
+    ] {
+        let responses = &doc["paths"][path][method]["responses"];
+        for status in statuses {
+            assert!(
+                responses.get(status).is_some(),
+                "{method} {path} missing {status}"
+            );
+        }
+    }
+}

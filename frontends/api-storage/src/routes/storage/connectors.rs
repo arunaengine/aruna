@@ -976,7 +976,7 @@ path.
   with the same `path` to read the next page. A page can be short or even empty while more follow.
 - S3 sources read a level as the keys below it and continue after the last key read, so a page
   passing through a large subdirectory can hold few entries. Sources without a provider cursor (`http`,
-  `webdav`) re-list from the start and skip, and refuse to continue past 100000 entries with 400."#,
+  `webdav`) re-list from the start and skip; `webdav` refuses to continue past 250000 entries with 400."#,
     params(
         ("group_id" = String, Path, description = "Group that owns the connector, as a 26-character ULID"),
         ("connector_id" = String, Path, description = "Connector to browse, as a 26-character ULID"),
@@ -1005,7 +1005,7 @@ path.
                 "entries": [
                     {
                         "name": "run-1",
-                        "path": "datasets/run-1/",
+                        "path": "datasets/run-1",
                         "kind": "dir"
                     },
                     {
