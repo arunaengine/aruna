@@ -1620,6 +1620,19 @@ fn time_follows_event() {
     }
 }
 
+// A holder that refuses an opening sends the closed entry one millisecond newer. The next save is newer
+// still, also from a node with a clock behind that has not heard of the closed entry.
+#[test]
+fn next_save_newest() {
+    let mut record = record(&actor());
+    record.updated_at_ms = fixed_ms() + 1_000;
+    record.last_event_id = Ulid::from_parts(record.updated_at_ms, u128::MAX >> 48);
+    record.establishing_event_id = record.last_event_id;
+    let saved = holder_change(&record, 9, [1, 2]);
+    let refused = (record.updated_at_ms + 1, record.last_event_id);
+    assert!(saved.record.freshness() > refused, "{:?}", saved.record);
+}
+
 // A received change is in the log while its registry row is still missing, and the clock here is
 // behind it. A change that lost to it comes after it at the next try.
 #[test]
