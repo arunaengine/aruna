@@ -432,7 +432,7 @@ fn kept_start(run: &str, pages: &[RunLogPage]) -> usize {
                     // The tasks that a stop cut off are reported as finished, too.
                     Some("finished")
                         if change_json["retried"] != true
-                            && change_json["error"] != "cancelled" =>
+                            && change_json["outcome"]["error"] != "cancelled" =>
                     {
                         done += 1;
                     }
@@ -571,25 +571,35 @@ fn replay_error(error: run_database::DatabaseError) -> ContractError {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use workflow_graph::TaskError;
 
     use super::*;
 
     fn page(entries: &[(&str, bool)]) -> RunLogPage {
         let entries = entries.iter().enumerate().map(|(seq, (kind, retried))| {
             let seq = seq as u64;
-            let (kind, error) = match kind.split_once(' ') {
-                Some((kind, error)) => (kind, Some(error)),
-                None => (*kind, None),
-            };
+            if let Some(end) = kind.strip_prefix("finished") {
+                let error = (end == " cancelled").then_some(TaskError::Cancelled);
+                let outcome = Box::new(Outcome {
+                    error,
+                    ..Outcome::default()
+                });
+                let (attempt, retried) = (1, *retried);
+                let change = LoggedChange::Finished {
+                    outcome,
+                    attempt,
+                    retried,
+                };
+                let change_json = serde_json::to_value(change).expect("JSON");
+                return RunLogEntry::Change { seq, change_json };
+            }
             match kind.strip_prefix("run-") {
                 Some(_) => RunLogEntry::Begin {
                     run_start_json: json!({ "id": kind }),
                 },
                 None => RunLogEntry::Change {
                     seq,
-                    change_json: json!({
-                        "change": kind, "error": error, "retried": retried, "stopped": retried
-                    }),
+                    change_json: json!({ "change": kind, "error": null, "stopped": retried }),
                 },
             }
         });
