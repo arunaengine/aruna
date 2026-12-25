@@ -28,16 +28,16 @@ todo = "deny"
 
 [dependencies]
 aruna-workflow-contract = { path = "../../domain/workflow-contract" }
-executor = { git = "https://github.com/arunaengine/uwe-rs", rev = "ae84bc8c6753c38608c8146eb2c45424521e5b79" }
-run-crate = { git = "https://github.com/arunaengine/uwe-rs", rev = "ae84bc8c6753c38608c8146eb2c45424521e5b79" }
-run-database = { git = "https://github.com/arunaengine/uwe-rs", rev = "ae84bc8c6753c38608c8146eb2c45424521e5b79" }
-run-page = { git = "https://github.com/arunaengine/uwe-rs", rev = "ae84bc8c6753c38608c8146eb2c45424521e5b79" }
-storage = { git = "https://github.com/arunaengine/uwe-rs", rev = "ae84bc8c6753c38608c8146eb2c45424521e5b79" }
-task-model = { git = "https://github.com/arunaengine/uwe-rs", rev = "ae84bc8c6753c38608c8146eb2c45424521e5b79" }
-tool-definition = { git = "https://github.com/arunaengine/uwe-rs", rev = "ae84bc8c6753c38608c8146eb2c45424521e5b79" }
-uwe = { git = "https://github.com/arunaengine/uwe-rs", rev = "ae84bc8c6753c38608c8146eb2c45424521e5b79" }
-wir = { git = "https://github.com/arunaengine/uwe-rs", rev = "ae84bc8c6753c38608c8146eb2c45424521e5b79" }
-workflow-graph = { git = "https://github.com/arunaengine/uwe-rs", rev = "ae84bc8c6753c38608c8146eb2c45424521e5b79" }
+executor = { git = "https://github.com/arunaengine/uwe-rs", rev = "35b79ccda889143b5e0c62be1d7263ca9d70a0de" }
+run-crate = { git = "https://github.com/arunaengine/uwe-rs", rev = "35b79ccda889143b5e0c62be1d7263ca9d70a0de" }
+run-database = { git = "https://github.com/arunaengine/uwe-rs", rev = "35b79ccda889143b5e0c62be1d7263ca9d70a0de" }
+run-page = { git = "https://github.com/arunaengine/uwe-rs", rev = "35b79ccda889143b5e0c62be1d7263ca9d70a0de" }
+storage = { git = "https://github.com/arunaengine/uwe-rs", rev = "35b79ccda889143b5e0c62be1d7263ca9d70a0de" }
+task-model = { git = "https://github.com/arunaengine/uwe-rs", rev = "35b79ccda889143b5e0c62be1d7263ca9d70a0de" }
+tool-definition = { git = "https://github.com/arunaengine/uwe-rs", rev = "35b79ccda889143b5e0c62be1d7263ca9d70a0de" }
+uwe = { git = "https://github.com/arunaengine/uwe-rs", rev = "35b79ccda889143b5e0c62be1d7263ca9d70a0de" }
+wir = { git = "https://github.com/arunaengine/uwe-rs", rev = "35b79ccda889143b5e0c62be1d7263ca9d70a0de" }
+workflow-graph = { git = "https://github.com/arunaengine/uwe-rs", rev = "35b79ccda889143b5e0c62be1d7263ca9d70a0de" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.11.3"
