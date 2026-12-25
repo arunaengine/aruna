@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use aruna_core::blob_paths::ResolvePathsOperation;
@@ -116,8 +117,8 @@ pub struct DatasetTicketRequest {
   only.
 - A file whose `@id` is a content hash is served with that content only, also when the path or
   version beside it holds other bytes.
-- In buckets of other groups than the dataset's, only places and content the dataset named when
-  the link was made are listed.
+- Of the dataset's own group only buckets that held a part when the link was made are listed, of
+  other groups only places and content the dataset named then.
 - Files the creator can no longer read, and parts in buckets this node lacks, are left out."#,
     responses(
         (status = 200, description = "The dataset and its local parts", body = DatasetView, example = json!({"dataset_id": "01JMETADATA0123456789ABCDE", "rocrate": {"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": []}, "files": [{"entity_id": "https://w3id.org/aruna/data/<blake3>", "name": "table.csv", "kind": "file"}]})),
@@ -275,16 +276,22 @@ pub(crate) async fn resolve_dataset(
     Ok((record.group_id, target, record.permission_path))
 }
 
-/// Notes on a new dataset link where the dataset names data in buckets of other groups.
+/// Notes on a new dataset link the buckets of its group that hold parts, and where the dataset
+/// names data in buckets of other groups.
 pub(crate) async fn note_places(state: &ServerState, link: &mut ShareLink) -> ServerResult<()> {
     let ShareTarget::Dataset { document_id, .. } = link.target else {
         return Ok(());
     };
-    let (mut noted, mut contents) = (Vec::new(), Vec::new());
+    // The dataset itself says that the buckets of its own group are noted, too.
+    let dataset = ShareTarget::Dataset {
+        document_id,
+        places: None,
+        contents: Vec::new(),
+    };
+    let (mut noted, mut contents, mut own) = (vec![dataset], Vec::new(), BTreeSet::new());
     for part in local_parts(state, link, None).await?.2 {
         let (bucket, key) = (part.bucket, part.key);
-        let info = bucket_info(state, &bucket).await;
-        if info.is_ok_and(|info| info.group_id != link.group_id) {
+        if let Ok(info) = bucket_info(state, &bucket).await {
             // The key of a copy that the hash or version led to is no place the dataset names.
             if let FilePlace::Hash(hash, path, _) = &part.file.place {
                 contents.push(*hash);
@@ -292,6 +299,10 @@ pub(crate) async fn note_places(state: &ServerState, link: &mut ShareLink) -> Se
                 if !path.as_ref().is_some_and(named) {
                     continue;
                 }
+            }
+            if info.group_id == link.group_id {
+                own.insert(bucket);
+                continue;
             }
             noted.push(match part.folder {
                 true => ShareTarget::Folder {
@@ -302,6 +313,7 @@ pub(crate) async fn note_places(state: &ServerState, link: &mut ShareLink) -> Se
             });
         }
     }
+    noted.extend((own.into_iter()).map(|bucket| ShareTarget::Bucket { bucket }));
     link.target = ShareTarget::Dataset {
         document_id,
         places: Some(noted),

@@ -1088,8 +1088,9 @@ async fn copies_skip_unreadable() {
     assert!(ticket.is_ok(), "{ticket:?}");
 }
 
-// A part added after the link was made opens no other place in a bucket of another group, though
-// the link's creator may read it, nor the key where a file was found by its content or version.
+// A part added after the link was made opens no bucket the dataset did not name then, and no other
+// place in a bucket of another group, though the link's creator may read it. Nor does it open the
+// key where a file was found by its content or version.
 #[tokio::test]
 async fn later_parts_closed() {
     use super::dataset::{DatasetTicketRequest, dataset_ticket};
@@ -1103,7 +1104,15 @@ async fn later_parts_closed() {
     group_bucket(&test, (other, creator), "partner").await;
     group_bucket(&test, (other, creator), "private").await;
     crate::tests::datasets::store_bucket(&test, "own").await;
+    crate::tests::datasets::store_bucket(&test, "unnamed").await;
     let (realm, node) = (test.auth.realm_id, test.state.get_node_id());
+    let version = Ulid::from_bytes([7; 16]);
+    let file = |bucket, key| {
+        VersionedObjectArn::new(realm, node, bucket, key, version)
+            .unwrap()
+            .to_w3id()
+    };
+    let named_own = file("own", "first.txt");
     let folder = format!("arn:aruna:{realm}:{node}:s3/partner/in/");
     let (hash, first) = ([9; 32], Ulid::from_bytes([6; 16]));
     let copy = HashIndex::new(hash, first, realm, other, node, "partner", "c.txt");
@@ -1115,25 +1124,21 @@ async fn later_parts_closed() {
     let parts = vec![
         serde_json::json!({"@id": folder, "@type": "Dataset"}),
         serde_json::json!({"@id": content, "@type": "File", "contentUrl": old.to_w3id()}),
+        serde_json::json!({"@id": named_own, "@type": "File"}),
     ];
     let owner = (&test.state, &test.auth, test.group_id);
     let describe = crate::tests::datasets::describe_entities(owner, "/shared", false, parts);
     let document_id = describe.await;
     let visit = dataset_visit(&test, document_id).await;
-    let mut named = [folder.clone(), content.clone()];
+    let mut named = [folder.clone(), content.clone(), named_own.clone()];
     named.sort();
     assert_eq!(listed_parts(&test, &visit).await, named);
-    let version = Ulid::from_bytes([7; 16]);
-    let file = |bucket, key| {
-        VersionedObjectArn::new(realm, node, bucket, key, version)
-            .unwrap()
-            .to_w3id()
-    };
     let own = file("own", "a.txt");
     let inside = file("partner", "in/b.txt");
     let beside = file("partner", "c.txt");
     let private = file("private", "d.txt");
-    for id in [&own, &inside, &beside, &private] {
+    let unnamed = file("unnamed", "e.txt");
+    for id in [&own, &inside, &beside, &private, &unnamed] {
         let entity = serde_json::json!({"@id": id, "@type": "File", "name": "later"});
         let added = add_data_entity(
             State(test.state.clone()),
@@ -1145,10 +1150,10 @@ async fn later_parts_closed() {
         let _ = added.await.unwrap();
         crate::tests::metadata_fixtures::drain_metadata_background(&test.state).await;
     }
-    let mut expected = [folder, content, own, inside];
+    let mut expected = [folder, content, named_own, own, inside];
     expected.sort();
     assert_eq!(listed_parts(&test, &visit).await, expected);
-    for id in [beside, private] {
+    for id in [beside, private, unnamed] {
         let request = JsonBody(DatasetTicketRequest {
             entity_id: id,
             name: None,
