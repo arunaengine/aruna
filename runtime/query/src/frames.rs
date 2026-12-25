@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 pub const BUILD_ID: &str = concat!(env!("CARGO_PKG_VERSION"), "/query-1");
 
 /// Bytes one frame holds at most: a request or a reply with inline rows and their framing.
-const MAX_FRAME: u32 = 256 << 20;
+pub(crate) const MAX_FRAME: u32 = 256 << 20;
 
 /// The worker's first frame.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

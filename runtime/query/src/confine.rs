@@ -18,6 +18,20 @@ pub(crate) enum Confinement {
     Pool,
 }
 
+impl Confinement {
+    /// Whether the worker ran into the limit of its own cgroup. A kill from outside or for a
+    /// shortage of the whole host leaves no such event.
+    pub(crate) fn limit_reached(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Confinement::Cgroup(path) = self {
+            let events = std::fs::read_to_string(path.join("memory.events")).unwrap_or_default();
+            let mut counts = events.lines().filter_map(|line| line.strip_prefix("oom "));
+            return counts.any(|count| count != "0");
+        }
+        false
+    }
+}
+
 impl Drop for Confinement {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
@@ -165,6 +179,20 @@ pub(crate) mod windows {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_limit_events() {
+        // The kernel counts a kill for a shortage of the host as `oom_kill` alone.
+        for (events, reached) in [
+            ("max 9\noom 1\noom_kill 1\n", true),
+            ("max 0\noom 0\noom_kill 1\n", false),
+        ] {
+            let cgroup = tempfile::tempdir().unwrap();
+            std::fs::write(cgroup.path().join("memory.events"), events).unwrap();
+            let confinement = Confinement::Cgroup(cgroup.path().to_path_buf());
+            assert_eq!(confinement.limit_reached(), reached, "{events}");
+        }
+    }
 
     #[test]
     fn pool_without_delegation() {
