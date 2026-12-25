@@ -2189,10 +2189,8 @@ fn adopts_uncached_finished() {
     );
 }
 
-// A pruned child job (realm Pruned, realm Ok(None) long after its end, or local Ok(None) on a
-// continued run) checks the cache once:
-// a hit replaces the pruned row; a miss replaces it with a fresh restart name and records the
-// new child job id so it can be stopped.
+// A job whose record is gone checks the cache once: a hit replaces its row; a miss replaces it
+// with a fresh restart name and records the new job, so that it can be stopped.
 #[test]
 fn recovers_pruned_job() {
     use aruna_core::structs::execution::workflow_run::WorkflowCacheRecord;
