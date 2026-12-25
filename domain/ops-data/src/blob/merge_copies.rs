@@ -5,7 +5,6 @@
 
 use aruna_core::id_mint::IdMint;
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, SystemTime};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::BlobEffect;
@@ -13,20 +12,18 @@ use aruna_core::errors::BlobError;
 use aruna_core::events::{BlobEvent, Event};
 use aruna_core::keyspaces::{
     BACKEND_VERSION_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
-    BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE, DELETE_CLAIM_KEYSPACE, IMPORTED_OBJECT_KEYSPACE,
-    LINKED_JOB_KEYSPACE, MANAGED_COPY_KEYSPACE, RENAMED_ROW_KEYSPACE,
+    BLOB_VERSIONS_KEYSPACE, DELETE_CLAIM_KEYSPACE, IMPORTED_OBJECT_KEYSPACE, LINKED_JOB_KEYSPACE,
+    MANAGED_COPY_KEYSPACE, RENAMED_ROW_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::storage::backend_import::{
-    BackendImport, ExternalObject, ImportedObject, claim_key, names_version, object_key,
-    version_key,
+    BackendImport, ExternalObject, ImportedObject, claim_key, object_key, version_key,
 };
 use aruna_core::structs::storage::blob::{
     BackendLocation, BlobCleanupWork, BlobVersion, BlobVersionState, ManagedCopyKey,
     ManagedCopyRecord, VersionKey,
 };
-use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
 use aruna_core::structs::storage::format::EncodingClass;
 use aruna_core::structs::storage::linked_job::LinkedJob;
 use aruna_core::types::{GroupId, Key, Value};
@@ -620,13 +617,7 @@ impl UnifyStageOperation {
 
     fn release_copy(&mut self, work: CopyWork) -> Turn<Unified> {
         let copy = &self.found.copies[work.at];
-        // Only a name `ReleaseRenamedOperation` accepts goes without a backend version; any
-        // other unversioned file stays and frees only its rows through reclaim.
-        let named = work
-            .owner
-            .is_some_and(|(_, version)| names_version(&copy.backend_path, version));
-        let key = self.ids.mint(self.now_ms);
-        let row = release(copy, work.provider, (work.owner, named), (self.now_ms, key))?;
+        let row = release(copy, work.provider, work.owner, self.ids.mint(self.now_ms))?;
         self.writes.push(row);
         self.changed += 1;
         self.next_copy()
@@ -687,26 +678,16 @@ fn kept_object(event: Event) -> KeptListing {
 fn release(
     copy: &BackendLocation,
     provider: Option<Value>,
-    (owner, named): (Option<(Ulid, Ulid)>, bool),
-    (now_ms, key): (u64, Ulid),
+    owner: Option<(Ulid, Ulid)>,
+    key: Ulid,
 ) -> Result<Row, MigrationError> {
-    let provider = provider.or_else(|| named.then(|| Value::from(Vec::new())));
-    let Some(provider) = provider else {
-        let location = copy.location_key()?;
-        let candidate =
-            ReclaimCandidateKey::new(location.backend, location.encoding, location.blake3_hash);
-        let value = ReclaimCandidate {
-            enqueued_at: SystemTime::UNIX_EPOCH + Duration::from_millis(now_ms),
-        };
-        let key = candidate.to_bytes().into();
-        return Ok((BLOB_RECLAIM_KEYSPACE, key, value.to_bytes()?.into()));
-    };
     let (import_id, version_id) = owner.unwrap_or((Ulid::nil(), Ulid::nil()));
+    let provider = provider.map(|version| version.to_vec()).unwrap_or_default();
     let work = BlobCleanupWork::ReleaseRenamed {
         location: copy.clone(),
         import_id,
         version_id,
-        version: String::from_utf8(provider.to_vec()).map_err(MigrationError::failed)?,
+        version: String::from_utf8(provider).map_err(MigrationError::failed)?,
     };
     let key = key.to_bytes().to_vec().into();
     Ok((BLOB_CLEANUP_KEYSPACE, key, work.to_bytes()?.into()))
@@ -718,6 +699,7 @@ mod tests {
     use aruna_core::structs::checksum::HASH_BLAKE3;
     use aruna_core::structs::storage::blob::BackendRef;
     use aruna_core::structs::storage::format::{StoredFormat, StoredLayout};
+    use std::time::SystemTime;
 
     fn location(id: u8) -> BackendLocation {
         let ulid = Ulid::from_bytes([id; 16]);
@@ -899,6 +881,7 @@ mod tests {
 
     fn release_row(custom: &BackendImport, path: &str, version: Ulid) -> Row {
         let mut copy = location(2);
+        copy.backend = BackendRef::Group(Ulid::from_parts(4, 4));
         copy.backend_path = path.to_string();
         let found = Duplicate {
             copies: vec![copy],
@@ -919,44 +902,48 @@ mod tests {
         writes.remove(0)
     }
 
+    /// The file the queued release of `value` names.
+    fn released(value: &[u8]) -> crate::blob::release::ReleaseFile {
+        let work = BlobCleanupWork::from_bytes(value).unwrap();
+        let BlobCleanupWork::ReleaseRenamed {
+            location,
+            import_id,
+            version_id,
+            version,
+        } = work
+        else {
+            panic!("expected a release work row");
+        };
+        crate::blob::release::ReleaseFile {
+            location,
+            import_id,
+            version_id,
+            version,
+            has_blob: true,
+            purged: false,
+        }
+    }
+
     #[test]
     fn custom_pattern_releases() {
         // A duplicate under a custom `{id}` pattern must actually release.
-        use crate::blob::release::{ReleaseFile, ReleaseRenamedOperation};
+        use crate::blob::release::ReleaseRenamedOperation;
         let version = Ulid::from_parts(2, 2);
         let mut custom = rule();
         custom.write_pattern = "{dir}{id}/{name}".to_string();
         let path = format!("{version}/a.csv");
         let (space, _, value) = release_row(&custom, &path, version);
-        if space == BLOB_CLEANUP_KEYSPACE {
-            let BlobCleanupWork::ReleaseRenamed {
-                location,
-                import_id,
-                version_id,
-                version,
-            } = BlobCleanupWork::from_bytes(&value).unwrap()
-            else {
-                panic!("expected a release work row");
-            };
-            let file = ReleaseFile {
-                location,
-                import_id,
-                version_id,
-                version,
-                has_blob: true,
-                purged: false,
-            };
-            let mut step = ReleaseRenamedOperation::new(file);
-            assert!(matches!(step.first(), Ok(Next::Call(_))));
-        } else {
-            assert_eq!(space, BLOB_RECLAIM_KEYSPACE);
-        }
+        assert_eq!(space, BLOB_CLEANUP_KEYSPACE);
+        let mut step = ReleaseRenamedOperation::new(released(&value));
+        // The name does not carry the id in Aruna's own slot, so the file stays without its records.
+        assert!(matches!(step.first(), Ok(Next::Call(IoCall::Child(_)))));
     }
 
     #[test]
     fn other_id_kept() {
-        // An unversioned file carrying another version's id is never scheduled for deletion.
-        use crate::blob::release::{ReleaseFile, ReleaseRenamedOperation};
+        // An unversioned file carrying another version's id is never deleted.
+        use crate::blob::reclaim::{ReclaimBlobError, ReclaimVerdict};
+        use crate::blob::release::ReleaseRenamedOperation;
         let version = Ulid::from_parts(2, 2);
         let other = Ulid::from_parts(9, 9);
         let mut custom = rule();
@@ -966,20 +953,13 @@ mod tests {
             format!("raw/a.csv~{other}"),
             format!("{other}/a.csv"),
         ] {
-            let (space, _, _) = release_row(&custom, &path, version);
-            assert_eq!(space, BLOB_RECLAIM_KEYSPACE, "{path}");
-            let mut copy = location(2);
-            copy.backend_path = path;
-            let file = ReleaseFile {
-                location: copy,
-                import_id: custom.import_id,
-                version_id: version,
-                version: String::new(),
-                has_blob: true,
-                purged: false,
-            };
-            let mut step = ReleaseRenamedOperation::new(file);
-            assert_eq!(step.first(), Ok(Next::Done(true)));
+            let (space, _, value) = release_row(&custom, &path, version);
+            assert_eq!(space, BLOB_CLEANUP_KEYSPACE, "{path}");
+            let mut step = ReleaseRenamedOperation::new(released(&value));
+            // Only the records go, by the reclaim, which never deletes a tenant's file.
+            assert!(matches!(step.first(), Ok(Next::Call(IoCall::Child(_)))));
+            let freed: Result<_, ReclaimBlobError> = Ok(ReclaimVerdict::Freed { bytes: 10 });
+            assert_eq!(step.next(child(freed)), Ok(Next::Done(true)));
         }
         // A file carrying the released version's own id in Aruna's slot still deletes.
         for path in [
@@ -988,25 +968,8 @@ mod tests {
         ] {
             let (space, _, value) = release_row(&custom, &path, version);
             assert_eq!(space, BLOB_CLEANUP_KEYSPACE, "{path}");
-            let BlobCleanupWork::ReleaseRenamed {
-                location,
-                import_id,
-                version_id,
-                version,
-            } = BlobCleanupWork::from_bytes(&value).unwrap()
-            else {
-                panic!("expected a release work row");
-            };
-            let file = ReleaseFile {
-                location,
-                import_id,
-                version_id,
-                version,
-                has_blob: true,
-                purged: false,
-            };
-            let mut step = ReleaseRenamedOperation::new(file);
-            assert!(matches!(step.first(), Ok(Next::Call(_))));
+            let mut step = ReleaseRenamedOperation::new(released(&value));
+            assert!(matches!(step.first(), Ok(Next::Call(IoCall::Read(_)))));
         }
     }
 }

@@ -3,11 +3,16 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use aruna_core::keyspaces::PATHS_INDEX_KEYSPACE;
+use aruna_core::keyspaces::{
+    BLOB_CLEANUP_KEYSPACE, PATHS_INDEX_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
+};
 use aruna_core::structs::checksum::HASH_BLAKE3;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::cleanup::CleanupStrategy;
 use aruna_core::structs::storage::format::{EncodingClass, StoredFormat, StoredLayout};
+use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
 use aruna_core::structs::storage::usage::BucketCounters;
+use aruna_ops_identity::groups::backends::backend_key;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::memory::MemoryStorage;
 use std::collections::HashMap;
@@ -124,18 +129,48 @@ async fn read_value(
     }
 }
 
-#[test]
-fn unnamed_unversioned_stays() {
-    let file = ReleaseFile {
-        location: old(),
-        import_id: IMPORT,
-        version_id: Ulid::from_parts(9, 9),
-        version: String::new(),
-        has_blob: true,
-        purged: false,
+// Without a backend version a file under another name stays in its storage. Its records go at
+// once, also where the storage keeps every file, or a later look would join it again.
+#[tokio::test]
+async fn unnamed_unversioned_stays() {
+    let (_dir, context) = setup();
+    let BackendRef::Group(backend_id) = old().backend else {
+        panic!("a tenant's storage");
     };
-    let mut release = ReleaseRenamedOperation::new(file);
-    assert_eq!(release.first(), Ok(Next::Done(true)));
+    let storage = GroupStorage {
+        backend_id,
+        group_id: Ulid::from_parts(6, 6),
+        name: "tenant".to_string(),
+        kind: GroupBackendKind::S3,
+        public_config: HashMap::new(),
+        created_at: SystemTime::UNIX_EPOCH,
+        updated_at: SystemTime::UNIX_EPOCH,
+        created_by: Default::default(),
+        disabled: false,
+        cleanup: CleanupStrategy::Retain,
+    };
+    let key = backend_key(backend_id);
+    let value = storage.to_bytes().unwrap();
+    put(&context, STORAGE_BACKEND_KEYSPACE, key, value).await;
+    let key: Key = old().location_key().unwrap().to_bytes().into();
+    let value = old().to_bytes().unwrap();
+    put(&context, BLOB_LOCATIONS_KEYSPACE, key.clone(), value).await;
+    let other = Ulid::from_parts(9, 9);
+    assert!(release_renamed(&context, old(), IMPORT, other, String::new()).await);
+    let left = read_value(&context, BLOB_LOCATIONS_KEYSPACE, key).await;
+    assert_eq!(left, Ok(None));
+    let cleanup = StorageEffect::Iter {
+        key_space: BLOB_CLEANUP_KEYSPACE,
+        prefix: None,
+        start: None,
+        limit: 1,
+        txn_id: None,
+    };
+    let event = context.storage_handle.send_storage_effect(cleanup).await;
+    let Event::Storage(StorageEvent::IterResult { values, .. }) = event else {
+        panic!("no answer of the cleanup queue");
+    };
+    assert!(values.is_empty(), "the file is not queued for deletion");
 }
 
 #[test]
