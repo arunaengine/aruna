@@ -10,7 +10,9 @@ use aruna_core::compute::{SecretBytes, SharedSecret};
 use aruna_core::effects::{BlobEffect, StorageEffect};
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{BLOB_OUTBOARD_KEYSPACE, BLOB_QUARANTINE_KEYSPACE};
+use aruna_core::keyspaces::{
+    BLOB_LOCATIONS_KEYSPACE, BLOB_OUTBOARD_KEYSPACE, BLOB_QUARANTINE_KEYSPACE,
+};
 use aruna_core::structs::checksum::HASH_BLAKE3;
 use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BackendRef, ResolvedBackend,
@@ -91,6 +93,17 @@ fn plain_location(blake3: [u8; 32], size: u64) -> BackendLocation {
         blob_size: size,
         hashes: HashMap::from([(HASH_BLAKE3.to_string(), blake3.to_vec())]),
     }
+}
+
+/// Writes the row that names `location` as the stored copy of its content.
+async fn store_row(storage: &StorageHandle, location: &BackendLocation) {
+    let write = StorageEffect::Write {
+        key_space: BLOB_LOCATIONS_KEYSPACE,
+        key: location.location_key().unwrap().to_bytes().into(),
+        value: location.to_bytes().unwrap().into(),
+        txn_id: None,
+    };
+    storage.send_storage_effect(write).await;
 }
 
 fn capture_streams(handler: &BlobHandler) -> UnboundedReceiver<(Alpn, BiStream, NodeId)> {
@@ -212,6 +225,7 @@ async fn reuses_stored_outboard() {
     let size = data.len() as u64;
     let blake3 = *blake3::hash(&data).as_bytes();
     let location = plain_location(blake3, size);
+    store_row(&context.storage_handle, &location).await;
     let opts = (true, MIN_SIZE, PAGE_BYTES);
 
     let (first, first_bytes) = serve_range(
@@ -251,6 +265,7 @@ async fn reuses_stored_outboard() {
     let small = Bytes::from(payload(12, MIB + 4096));
     let small_hash = *blake3::hash(&small).as_bytes();
     let small_loc = plain_location(small_hash, small.len() as u64);
+    store_row(&context.storage_handle, &small_loc).await;
     serve_range(
         &handler,
         &mut stream_rx,
@@ -271,6 +286,7 @@ async fn reuses_stored_outboard() {
     let mut linked_loc = plain_location(linked_hash, linked.len() as u64);
     linked_loc.backend = BackendRef::Group(Ulid::generate());
     linked_loc.storage_bucket = String::new();
+    store_row(&context.storage_handle, &linked_loc).await;
     serve_range(
         &handler,
         &mut stream_rx,
@@ -287,6 +303,49 @@ async fn reuses_stored_outboard() {
     );
 }
 
+// A copy that is freed while its tree is computed, or that is kept only for reads, leaves no pages:
+// nothing would delete them. An encrypted read waits for no other reader.
+#[tokio::test]
+async fn unowned_copy_leaves() {
+    let context = setup_blob_handle(16).await;
+    let handler = context.blob_handle.handler.clone();
+    let mut stream_rx = capture_streams(&handler);
+    let data = Bytes::from(payload(14, 3 * MIB));
+    let size = data.len() as u64;
+    let blake3 = *blake3::hash(&data).as_bytes();
+    let location = plain_location(blake3, size);
+    for replaced in [false, true] {
+        if replaced {
+            let other = plain_location(blake3, size);
+            store_row(&context.storage_handle, &other).await;
+        }
+        evict_outboard(blake3, size);
+        let opts = (true, MIN_SIZE, PAGE_BYTES);
+        let read = (location.clone(), data.clone(), 0..100);
+        let (got, _) = serve_range(&handler, &mut stream_rx, read.0, read.1, read.2, opts).await;
+        assert_eq!(got, &data[0..100]);
+        let rows = outboard_rows(&context.storage_handle, blake3, size).await;
+        assert!(rows.is_empty(), "replaced: {replaced}");
+    }
+
+    evict_outboard(blake3, size);
+    let lock = compute_lock(blake3, size);
+    let _computing = lock.lock().await;
+    let opts = (false, MIN_SIZE, PAGE_BYTES);
+    let read = serve_range(
+        &handler,
+        &mut stream_rx,
+        location,
+        data.clone(),
+        0..100,
+        opts,
+    );
+    let (got, _) = timeout(Duration::from_secs(60), read)
+        .await
+        .expect("an encrypted read waits for no other reader");
+    assert_eq!(got, &data[0..100]);
+}
+
 #[tokio::test]
 async fn repairs_bad_outboard() {
     let context = setup_blob_handle(16).await;
@@ -296,6 +355,7 @@ async fn repairs_bad_outboard() {
     let size = data.len() as u64;
     let blake3 = *blake3::hash(&data).as_bytes();
     let location = plain_location(blake3, size);
+    store_row(&context.storage_handle, &location).await;
     let opts = (true, MIN_SIZE, PAGE_BYTES);
 
     serve_range(
@@ -544,6 +604,7 @@ async fn concurrent_readers_coalesce() {
     let size = data.len() as u64;
     let blake3 = *blake3::hash(&data).as_bytes();
     let location = plain_location(blake3, size);
+    store_row(&context.storage_handle, &location).await;
     let opts = (true, MIN_SIZE, PAGE_BYTES);
 
     let lock = compute_lock(blake3, size);

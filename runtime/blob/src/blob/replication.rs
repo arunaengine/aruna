@@ -22,7 +22,9 @@ use aruna_core::effects::{IterStart, StorageEffect};
 use aruna_core::errors::BlobError;
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::handle::StoragePort;
-use aruna_core::keyspaces::{BLOB_OUTBOARD_KEYSPACE, BLOB_QUARANTINE_KEYSPACE};
+use aruna_core::keyspaces::{
+    BLOB_LOCATIONS_KEYSPACE, BLOB_OUTBOARD_KEYSPACE, BLOB_QUARANTINE_KEYSPACE,
+};
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::execution::source_access::ResolvedSourceAccess;
 use aruna_core::structs::storage::blob::{
@@ -219,8 +221,12 @@ impl BlobHandler {
         let mut outboard = if let Some(ob) = self.cached_outboard(key, persist).await {
             ob
         } else {
-            let lock = compute_lock(expected_blake3, size);
-            let _guard = lock.lock().await;
+            // A read of an encrypting bucket holds its key open, so it waits for no other reader.
+            let lock = persist.then(|| compute_lock(expected_blake3, size));
+            let _guard = match &lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
             if let Some(ob) = self.cached_outboard(key, persist).await {
                 ob
             } else {
@@ -248,7 +254,7 @@ impl BlobHandler {
                     };
                 let data = built.data.freeze();
                 keep_outboard(expected_blake3, size, &data);
-                if persist {
+                if persist && self.still_stored(&location).await {
                     self.store_outboard(key, &data, page_bytes).await;
                 }
                 PreOrderOutboard {
@@ -273,6 +279,26 @@ impl BlobHandler {
         let ob = persist.then(|| self.load_outboard(blake3, size))?.await?;
         keep_outboard(blake3, size, &ob.data);
         Some(ob)
+    }
+
+    /// Whether `location` is still the stored copy, whose end drops the pages too. A copy kept only
+    /// for reads has no such row and gets none.
+    async fn still_stored(&self, location: &BackendLocation) -> bool {
+        let Ok(key) = location.location_key() else {
+            return false;
+        };
+        let read = StorageEffect::Read {
+            key_space: BLOB_LOCATIONS_KEYSPACE,
+            key: key.to_bytes().into(),
+            txn_id: None,
+        };
+        let Event::Storage(StorageEvent::ReadResult {
+            value: Some(row), ..
+        }) = self.storage.send_storage_effect(read).await
+        else {
+            return false;
+        };
+        BackendLocation::from_bytes(&row).is_ok_and(|stored| stored.same_object(location))
     }
 
     async fn load_outboard(&self, blake3: [u8; 32], size: u64) -> Option<PreOrderOutboard<Bytes>> {

@@ -9,21 +9,19 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect, IterEnd, IterStart, StorageEffect};
 use aruna_core::events::{BlobEvent, Event};
 use aruna_core::id::NodeId;
-use aruna_core::id_mint::{IdMint, named_id};
+use aruna_core::id_mint::IdMint;
 use aruna_core::key_index::{IndexEffect, IndexError, IndexEvent};
 use aruna_core::keyspaces::{
-    ATTACHMENT_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BOOTSTRAP_KEYSPACE, CACHE_ENTRY_KEYSPACE,
-    CACHE_ORDER_KEYSPACE, CAPACITY_RESERVATION_KEYSPACE, CONTENT_INDEX_KEYSPACE,
-    DISTRIBUTION_FENCE_KEYSPACE, DISTRIBUTION_PURGE_KEYSPACE, INVENTORY_KEYSPACE,
-    KEY_SAMPLE_KEYSPACE, NODE_STATE_KEYSPACE, RANGE_ACCOUNT_KEYSPACE, RANGE_COUNTER_KEYSPACE,
-    RANGE_INDEX_KEYSPACE, SEARCH_FEED_KEYSPACE, SEARCH_INDEX_KEYSPACE, SOURCE_ROOT_KEYSPACE,
-    UPLOAD_INVENTORY_KEYSPACE, VERSION_INDEX_KEYSPACE,
+    ATTACHMENT_KEYSPACE, BOOTSTRAP_KEYSPACE, CACHE_ENTRY_KEYSPACE, CACHE_ORDER_KEYSPACE,
+    CAPACITY_RESERVATION_KEYSPACE, CONTENT_INDEX_KEYSPACE, DISTRIBUTION_FENCE_KEYSPACE,
+    DISTRIBUTION_PURGE_KEYSPACE, INVENTORY_KEYSPACE, KEY_SAMPLE_KEYSPACE, NODE_STATE_KEYSPACE,
+    RANGE_ACCOUNT_KEYSPACE, RANGE_COUNTER_KEYSPACE, RANGE_INDEX_KEYSPACE, SEARCH_FEED_KEYSPACE,
+    SEARCH_INDEX_KEYSPACE, SOURCE_ROOT_KEYSPACE, UPLOAD_INVENTORY_KEYSPACE, VERSION_INDEX_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{outside_answer, outside_call, read_row, values};
+use aruna_core::rows::{read_row, values};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BackendLocation, BucketInfo, HiddenBlobKey};
-use aruna_core::structs::storage::cleanup::schedule_cleanup_effect;
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::accounting::{
     Charge, RangeAccount, RangeCounters, account_key,
@@ -35,7 +33,6 @@ use aruna_core::structs::storage::distribution::inventory::{
 use aruna_core::structs::storage::distribution::on_use::{
     Attachment, CACHE_TOTALS_KEY, CacheEntry, CacheTotals, attachment_key,
 };
-use aruna_core::structs::storage::outboard::{OUTBOARD_MIN_SIZE, drop_outboard_work};
 use aruna_core::types::{GroupId, Key, KeySpace, Value};
 use aruna_core::user::id::UserId;
 use thiserror::Error;
@@ -201,12 +198,10 @@ impl ClearPrefixOperation {
     }
 }
 
-/// Deletes a hidden kept copy and queues cleanup of its stored outboard if any.
+/// Deletes a hidden kept copy; a copy that stays is left to the hidden sweep.
 #[derive(Debug, PartialEq)]
 pub(super) struct DropCopyOperation {
     location: BackendLocation,
-    keep_file: bool,
-    queuing: bool,
 }
 
 impl Operation for DropCopyOperation {
@@ -214,67 +209,24 @@ impl Operation for DropCopyOperation {
     type Error = PurgeError;
 
     fn first(&mut self) -> Result<Next<()>, PurgeError> {
-        if !self.keep_file
-            && let Ok(key) = HiddenBlobKey::try_from(&self.location)
-        {
-            let delete = Effect::blob(BlobEffect::DeleteHidden { key });
-            return Ok(Next::Call(IoCall::Effect(Box::new(delete))));
-        }
-        Ok(self.queue_outboard())
+        let Ok(key) = HiddenBlobKey::try_from(&self.location) else {
+            return Ok(Next::Done(()));
+        };
+        let delete = Effect::blob(BlobEffect::DeleteHidden { key });
+        Ok(Next::Call(IoCall::Effect(Box::new(delete))))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
-        if self.queuing {
-            let calls = match outside_answer(result).and_then(IoResult::done) {
-                Ok(()) => vec![schedule_cleanup_effect().into()],
-                Err(error) => {
-                    warn!(%error, "A dropped copy's outboard cleanup was not queued");
-                    Vec::new()
-                }
-            };
-            return Ok(Next::Then { output: (), calls });
-        }
         if let Ok(BlobEvent::Error(error)) = (result.event()?).into_blob() {
             warn!(%error, "A dropped kept copy is left to the hidden sweep");
         }
-        Ok(self.queue_outboard())
+        Ok(Next::Done(()))
     }
 }
 
 impl DropCopyOperation {
     pub(super) fn new(location: BackendLocation) -> Self {
-        Self {
-            location,
-            keep_file: false,
-            queuing: false,
-        }
-    }
-
-    /// Queues only outboard cleanup when a read still holds an evicted hidden file.
-    pub(super) fn outboard_only(location: BackendLocation) -> Self {
-        Self {
-            location,
-            keep_file: true,
-            queuing: false,
-        }
-    }
-
-    fn queue_outboard(&mut self) -> Next<()> {
-        let Some(work) = drop_outboard_work(&self.location, OUTBOARD_MIN_SIZE) else {
-            return Next::Done(());
-        };
-        let Ok(value) = work.to_bytes() else {
-            return Next::Done(());
-        };
-        let hash = self.location.get_blake3().unwrap_or_default();
-        let key = named_id(hash, &self.location.ulid.to_string());
-        let row = (
-            BLOB_CLEANUP_KEYSPACE,
-            key.to_bytes().to_vec().into(),
-            value.into(),
-        );
-        self.queuing = true;
-        Next::Call(outside_call(IoCall::Write(vec![row])))
+        Self { location }
     }
 }
 

@@ -30,7 +30,6 @@ use aruna_core::structs::storage::distribution::on_use::{
 use aruna_core::structs::storage::distribution::snapshot::DistributionView;
 use aruna_core::structs::storage::distribution::{DataStrategy, MemberState, RangeBehaviour};
 use aruna_core::structs::storage::encryption::BucketEncryption;
-use aruna_core::structs::storage::outboard::{OUTBOARD_MIN_SIZE, drop_outboard_work};
 use aruna_core::types::Key;
 use bytes::Bytes;
 use tracing::warn;
@@ -439,7 +438,8 @@ impl FillOperation {
             }
             Ok(BlobEvent::HiddenSpooled { location, .. }) => {
                 self.step = FillStep::Drop;
-                Ok(Next::Call(drop_call(location)))
+                let drop = DropCopyOperation::new(location);
+                Ok(Next::Call(IoCall::child(drop)))
             }
             Ok(BlobEvent::Error(error)) => self.failed(&error.to_string()),
             _ => self.failed("unexpected answer to the copy write"),
@@ -490,11 +490,6 @@ impl Operation for KeepCopyOperation {
             KeepStep::Held => {
                 let location = self.asked.take().ok_or(IoError::Unfinished)?;
                 if held_answer(result)? {
-                    if drop_outboard_work(&location, OUTBOARD_MIN_SIZE).is_some() {
-                        self.step = KeepStep::Evicted;
-                        let drop = DropCopyOperation::outboard_only(location);
-                        return Ok(Next::Call(IoCall::child(drop)));
-                    }
                     return self.next_evicted();
                 }
                 self.step = KeepStep::Evicted;

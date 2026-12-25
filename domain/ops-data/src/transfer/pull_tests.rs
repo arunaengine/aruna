@@ -403,30 +403,3 @@ fn held_copy_spared() {
     ));
     assert_eq!(keep.step, KeepStep::Evicted);
 }
-
-// A large evicted cache copy held by a reader still queues its outboard cleanup at eviction.
-#[test]
-fn held_eviction_outboard() {
-    let mut large = location(OUTBOARD_MIN_SIZE);
-    large.hashes = HashMap::from([(HASH_BLAKE3.to_string(), vec![5; 32])]);
-    let mut keep = KeepCopyOperation {
-        copy: None,
-        location: large.clone(),
-        claim: Vec::new(),
-        step: KeepStep::Publish,
-        evicted: VecDeque::from([large]),
-        asked: None,
-        error: None,
-    };
-    assert!(matches!(
-        keep.next_evicted(),
-        Ok(Next::Call(IoCall::Effect(_)))
-    ));
-    let held = IoResult::Event(Box::new(Event::blob(BlobEvent::ReadHeld { held: true })));
-    assert!(matches!(keep.next(held), Ok(Next::Call(IoCall::Child(_)))));
-    assert_eq!(keep.step, KeepStep::Evicted);
-    assert_eq!(
-        keep.next(child(Ok::<(), PurgeError>(()))),
-        Ok(Next::Done(true))
-    );
-}
