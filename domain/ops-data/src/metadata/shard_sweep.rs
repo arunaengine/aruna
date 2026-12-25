@@ -90,10 +90,6 @@ impl ShardSweepOperation {
     }
 }
 
-fn marker_pages() -> PrefixPages {
-    PrefixPages::new(PENDING_PROJECTION_KEYSPACE, Vec::new(), SWEEP_PAGE)
-}
-
 impl Operation for ShardSweepOperation {
     type Output = ShardSweep;
     type Error = IoError;
@@ -259,6 +255,10 @@ impl ShardSweepOperation {
             form: GroupForm::All { deadline: None },
         })))
     }
+}
+
+fn marker_pages() -> PrefixPages {
+    PrefixPages::new(PENDING_PROJECTION_KEYSPACE, Vec::new(), SWEEP_PAGE)
 }
 
 #[cfg(test)]
