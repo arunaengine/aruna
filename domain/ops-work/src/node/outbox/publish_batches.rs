@@ -139,10 +139,12 @@ impl PublishBatchesOperation {
                     None => Ok(Next::Done(std::mem::take(&mut self.out))),
                 };
             };
-            // A batch sharing a topic with the one awaiting its sync waits for that sync, so a failure
-            // there holds the later batch before it goes out. Others go out beside it, or one
-            // absent peer would delay them by its timeout each.
-            if let Some(before) = self.awaiting.take_if(|before| shares_topic(before, &batch)) {
+            // A batch sharing a topic or admin origin with the one awaiting its sync waits for that
+            // sync, so a failure there holds the later batch before it goes out.
+            if let Some(before) = self
+                .awaiting
+                .take_if(|before| shares_domain(before, &batch))
+            {
                 self.batches.push_front(batch);
                 return self.sync_alone(before);
             }
@@ -414,10 +416,12 @@ fn appended_on(mut batch: DrainSubBatch, lineages: &[Option<[u8; 32]>]) -> Drain
     batch
 }
 
-/// Whether two sub-batches hold records of one topic, so their order counts.
-fn shares_topic(first: &DrainSubBatch, second: &DrainSubBatch) -> bool {
-    let mut topics = first.topics.iter();
-    topics.any(|topic| second.topics.contains(topic))
+/// Whether two sub-batches hold records of one topic or one admin origin, so their order counts.
+fn shares_domain(first: &DrainSubBatch, second: &DrainSubBatch) -> bool {
+    let (topics, origins) = first.ordering_domains();
+    let (later_topics, later_origins) = second.ordering_domains();
+    topics.iter().any(|topic| later_topics.contains(topic))
+        || origins.iter().any(|origin| later_origins.contains(origin))
 }
 
 /// Splits the entries of `batch` at `published` into those that wait behind no entry at `retried`

@@ -30,7 +30,7 @@ pub struct SyncBatchOperation {
     batch: Option<DrainSubBatch>,
     /// Each record's topic, admin origin and stamped lineage, in the order of the record keys.
     entries: Vec<(TopicId, Option<NodeId>, Option<[u8; 32]>)>,
-    /// Whether a peer did not get the batch.
+    /// Whether the sync failed, mostly because a peer is absent. The events are in the oplog then.
     undelivered: bool,
     finishing: bool,
     started_ms: u64,

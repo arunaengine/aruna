@@ -212,21 +212,28 @@ fn moved_append_republishes() {
     assert!(standing(&published, &records, (&lineages, &digests)).is_empty());
 }
 
-// A batch sharing a topic with the one before it waits for that sync instead of publishing beside
-// it. One that shares only the admin origin publishes beside it, so an absent peer delays no other
-// topic.
+// A batch sharing an admin origin with the one before it waits for that sync instead of
+// publishing beside it, and a failed sync there holds it before it publishes.
 #[test]
-fn shared_topic_waits() {
+fn shared_origin_waits() {
     let origin = iroh::SecretKey::from_bytes(&[4; 32]).public();
-    for (later, waits) in [(b"one", true), (b"two", false)] {
-        let (mut first, mut second) = (batch(b"one"), batch(later));
-        (first.origins, second.origins) = (vec![Some(origin)], vec![Some(origin)]);
-        let mut run = PublishBatchesOperation::new(serving(), vec![first, second]);
-        run.first().unwrap();
-        let next = run.next(appended(b"one"));
-        assert_eq!(matches!(next, Ok(Next::Call(IoCall::Child(_)))), waits);
-        assert_eq!(matches!(next, Ok(Next::Call(IoCall::Group(_)))), !waits);
-    }
+    let (mut first, mut second) = (batch(b"one"), batch(b"two"));
+    (first.origins, second.origins) = (vec![Some(origin)], vec![Some(origin)]);
+    let mut run = PublishBatchesOperation::new(serving(), vec![first, second]);
+    run.first().unwrap();
+    let published = appended(b"one");
+    let sync = run.next(published);
+    assert!(matches!(sync, Ok(Next::Call(IoCall::Child(_)))));
+    let mut finished = FinishedBatch::default();
+    finished.outcome.retry_needed = true;
+    let wait = (Some(origin), TopicId::hash(b"one"), lineage(b"one"));
+    finished.outcome.sync_waits.push(wait);
+    let synced = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(finished)));
+    let Ok(Next::Done(done)) = run.next(synced) else {
+        panic!("the later batch is held");
+    };
+    assert_eq!(done.published, vec![kept(b"one", b"one")]);
+    assert!(done.outcome.retry_needed);
 }
 
 // A successor on one waiting topic is held while its origin also waits on another topic.

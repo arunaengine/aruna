@@ -132,8 +132,9 @@ impl DrainSubBatch {
 
 /// Groups records by peers into sub-batches and answers how many groups formed; a record this
 /// process published already only syncs. No record joins a sub-batch before one that holds an
-/// earlier record of its topic, so each topic keeps the scan order. The keys of admin records count
-/// within their document, so the scan gives an origin no order over several topics.
+/// earlier record of its topic, so each topic keeps the scan order. The records of an admin origin
+/// keep it too, but apart for new ones and those that only sync: these alternate in the scan, whose
+/// keys count within a document, and each change between them would wait for an absent peer.
 pub fn build_drain_batches(
     records: Vec<DrainRecord>,
     published: &BTreeSet<Vec<u8>>,
@@ -142,6 +143,7 @@ pub fn build_drain_batches(
     // The open sub-batch of each group, keyed by whether it only syncs and by its sorted peers.
     let mut open: BTreeMap<(bool, Vec<NodeId>), usize> = BTreeMap::new();
     let mut last_topic: BTreeMap<TopicId, usize> = BTreeMap::new();
+    let mut last_origin: BTreeMap<(NodeId, bool), usize> = BTreeMap::new();
     for (record_key, record, topic) in records {
         let origin = admin_origin(&record);
         let sync_only = published.contains(&record_key);
@@ -156,7 +158,9 @@ pub fn build_drain_batches(
         });
         let mut peer_key = record.peers.clone();
         sort_node_ids(&mut peer_key);
-        let floor = last_topic.get(&topic).copied();
+        let lane = origin.map(|origin| (origin, sync_only));
+        let origin_floor = lane.and_then(|lane| last_origin.get(&lane).copied());
+        let floor = last_topic.get(&topic).copied().max(origin_floor);
         let group = (sync_only, peer_key);
         let joins = open.get(&group).copied().filter(|&index| {
             let full = subbatches[index].record_keys.len() >= DRAIN_SUBBATCH_RECORDS;
@@ -186,6 +190,9 @@ pub fn build_drain_batches(
         subbatch.targets.push(record.target);
         subbatch.record_keys.push(record_key);
         last_topic.insert(topic, index);
+        if let Some(lane) = lane {
+            last_origin.insert(lane, index);
+        }
     }
     (open.len(), subbatches)
 }
@@ -481,45 +488,60 @@ mod tests {
         (vec![seq], record, topic)
     }
 
+    fn admin(seq: u8, peers: Vec<NodeId>, topic: &[u8]) -> DrainRecord {
+        let realm_id = RealmId([3; 32]);
+        let user_id = UserId::nil(realm_id);
+        let event = AdminDocumentEvent {
+            event_id: Ulid::from_parts(1, u128::from(seq)),
+            target: AdminDocumentTarget::User { user_id },
+            origin_node_id: node(9),
+            origin_seq: 1,
+            observed: AdminDocumentClock::default(),
+            actor: Actor {
+                node_id: node(9),
+                user_id,
+                realm_id,
+            },
+            op: AdminDocumentOperation::UserNameSet {
+                name: format!("user {seq}"),
+            },
+        };
+        let (key, mut record, topic) = record(seq, node(1), TopicId::hash(topic));
+        record.event = DocumentOutboxEvent::admin(event);
+        record.peers = peers;
+        (key, record, topic)
+    }
+
+    fn batch_keys(records: Vec<DrainRecord>, sent: &[u8]) -> Vec<Vec<u8>> {
+        let sent = sent.iter().map(|seq| vec![*seq]).collect();
+        let (_, batches) = build_drain_batches(records, &sent);
+        let keys = batches.iter().map(|batch| batch.record_keys.concat());
+        keys.collect()
+    }
+
     // The admin records of two documents alternate in the scan, since their keys count within the
     // document. They still form one batch for what only syncs and one for what is new.
     #[test]
     fn alternating_topics_join() {
-        let realm_id = RealmId([3; 32]);
-        let user_id = UserId::nil(realm_id);
-        let (origin, peer) = (node(9), node(1));
-        let topics = [TopicId::hash(b"sent"), TopicId::hash(b"new")];
-        let records = (0..6u8).map(|seq| {
-            let event = AdminDocumentEvent {
-                event_id: Ulid::from_parts(1, u128::from(seq)),
-                target: AdminDocumentTarget::User { user_id },
-                origin_node_id: origin,
-                origin_seq: u64::from(seq / 2) + 1,
-                observed: AdminDocumentClock::default(),
-                actor: Actor {
-                    node_id: origin,
-                    user_id,
-                    realm_id,
-                },
-                op: AdminDocumentOperation::UserNameSet {
-                    name: format!("user {seq}"),
-                },
-            };
-            let topic = topics[usize::from(seq % 2)];
-            let (key, mut record, topic) = record(seq, peer, topic);
-            record.event = DocumentOutboxEvent::admin(event);
-            (key, record, topic)
-        });
-        let sent = BTreeSet::from([vec![0], vec![2], vec![4]]);
-        let (_, batches) = build_drain_batches(records.collect(), &sent);
-        let keys: Vec<_> = (batches.iter()).map(|batch| &batch.record_keys).collect();
+        let topic = |seq: u8| if seq % 2 == 0 { b"old" } else { b"new" };
+        let records = (0..6).map(|seq| admin(seq, vec![node(1)], topic(seq)));
         assert_eq!(
-            keys,
-            [
-                &vec![vec![0], vec![2], vec![4]],
-                &vec![vec![1], vec![3], vec![5]]
-            ]
+            batch_keys(records.collect(), &[0, 2, 4]),
+            [[0, 2, 4], [1, 3, 5]]
         );
+    }
+
+    // New records of one admin origin keep their order over topics and peers, since the last one may
+    // need the right that the one before gives.
+    #[test]
+    fn origin_order_kept() {
+        let peers = || vec![node(1)];
+        let records = vec![
+            admin(1, peers(), b"group"),
+            admin(2, Vec::new(), b"rights"),
+            admin(3, peers(), b"other"),
+        ];
+        assert_eq!(batch_keys(records, &[]), [[1], [2], [3]]);
     }
 
     // A later record of a topic never publishes before an earlier one, whatever its peers; an
