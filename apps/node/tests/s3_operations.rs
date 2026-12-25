@@ -1138,6 +1138,7 @@ async fn records_copy_touch() -> TestResult<()> {
                     expiry: SystemTime::now() + Duration::from_secs(3600),
                     path_restrictions: None,
                     issued_by: *seed.api.get_node_id().as_bytes(),
+                    session: None,
                 },
                 workspace_credential_id(job_id),
                 seed.net.credential_encryption_key(),

@@ -340,7 +340,9 @@ when `release` is given.
         (status = 400, description = "The bucket is no table bucket", body = ErrorResponse),
         (status = 403, description = "No READ on the table", body = ErrorResponse),
         (status = 404, description = "No such table, snapshot or release", body = ErrorResponse),
-        (status = 503, description = "No query worker is available on this node", body = ErrorResponse)
+        (status = 422, description = "The table could not be read (`query_failed`)", body = ErrorResponse),
+        (status = 503, description = "No query worker is available on this node", body = ErrorResponse),
+        (status = 504, description = "The inspection exceeded the query time limit (`query_deadline`)", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

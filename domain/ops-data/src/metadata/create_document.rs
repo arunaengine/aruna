@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::crate_ids::encode_document;
 use aruna_core::id_mint::IdMint;
 use aruna_core::metadata::api::CreateDocumentPayload;
 
@@ -742,7 +743,16 @@ pub fn accepted_create_matches(config: &CreateDocumentConfig, event: &MetadataEv
         && event.record.establishing_event_id == event.event_id
         && event.record.last_event_id == event.event_id
         && event.user_id == config.actor.user_id
-        && event.payload == CreateDocumentOperation::create_event_payload(config)
+        && encoded(event.payload.clone())
+            == encoded(CreateDocumentOperation::create_event_payload(config))
+}
+
+// The accepted text can be from before ids were encoded, the repeated one is as its author sent it.
+fn encoded(mut payload: MetadataEventPayload) -> MetadataEventPayload {
+    if let MetadataEventPayload::RoCrate { jsonld } = &mut payload {
+        encode_document(jsonld);
+    }
+    payload
 }
 
 pub fn resolve_metadata_id(

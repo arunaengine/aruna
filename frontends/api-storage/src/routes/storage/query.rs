@@ -218,7 +218,8 @@ compressed. An XLSX file is read from its first sheet with cells, the first row 
         (status = 403, description = "No READ on the object, or the bucket is vault locked", body = ErrorResponse),
         (status = 404, description = "No such bucket", body = ErrorResponse),
         (status = 422, description = "The file could not be read or parsed", body = ErrorResponse),
-        (status = 503, description = "No query worker is available on this node", body = ErrorResponse)
+        (status = 503, description = "No query worker is available on this node", body = ErrorResponse),
+        (status = 504, description = "The inspection exceeded the query time limit (`query_deadline`)", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -476,7 +477,8 @@ result key when the result is stored.
         (status = 412, description = "The result key has history, or the result expired before it was written", body = ErrorResponse),
         (status = 413, description = "The minimum inline framing exceeds `inline_max_bytes`, or the result exceeds it and `strict_inline` is set", body = ErrorResponse),
         (status = 422, description = "The query failed, for example on an unreadable input", body = ErrorResponse),
-        (status = 503, description = "Every query worker slot is busy, or none is available", body = ErrorResponse)
+        (status = 503, description = "Every query worker slot is busy, or none is available", body = ErrorResponse),
+        (status = 504, description = "The query exceeded its time limit (`query_deadline`)", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

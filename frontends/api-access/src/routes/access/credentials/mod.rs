@@ -10,7 +10,7 @@ use crate::routes::inventory::InventoryQuery;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::errors::AuthorizationError;
-use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
+use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission, SessionRef};
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::storage::blob::{UserAccess, group_permission_path, never_expiry};
 use aruna_ops_data::s3::access::create::{CreateUserConfig, CreateUserError, CreateUserOperation};
@@ -409,7 +409,7 @@ to the group data root and can never widen them.
         ),
         (
             status = 400,
-            description = "Malformed body, the group id is not a ULID, the lifetime is below 60 seconds or a path-restricted bearer token ends within 60 seconds, a restriction is malformed or exceeds the count limit, too many encrypted buckets are named, `token_public_key` is missing or malformed, `bucket_not_encrypted` when a named bucket does not encrypt, or `bucket_outside_group` when it belongs to another group",
+            description = "Malformed body, the group id is not a ULID, the lifetime is below 60 seconds or a path-restricted bearer token ends within 60 seconds, a restriction is malformed, exceeds the count limit or leaves no read or write scope, too many encrypted buckets are named, `token_public_key` is missing or malformed, `bucket_not_encrypted` when a named bucket does not encrypt, or `bucket_outside_group` when it belongs to another group",
             body = ErrorResponse,
             example = json!({"error": "bucket research-raw is not encrypted", "code": "bucket_not_encrypted"})
         ),
@@ -497,6 +497,7 @@ pub async fn create_s3_credentials(
             expiry,
             path_restrictions,
             issued_by: *node_id.as_bytes(),
+            session: auth.session.as_ref().map(SessionRef::id_and_kind),
         },
         state.credential_encryption_key().clone(),
     );
@@ -726,10 +727,23 @@ pub(crate) async fn build_credential_restrictions(
 
     validate_requested_restrictions(auth, state, requested_restrictions.as_deref()).await?;
 
-    Ok(merge_effective_restrictions(
+    let effective = merge_effective_restrictions(
         auth_restrictions.as_deref(),
         requested_restrictions.as_deref(),
-    ))
+    );
+    if requested_restrictions.is_some()
+        && effective.as_deref().is_some_and(|restrictions| {
+            restrictions
+                .iter()
+                .all(|restriction| restriction.permission == Permission::DENY)
+        })
+    {
+        return Err(ServerError::BadRequestReason(
+            "path restrictions need at least one read or write scope".to_string(),
+        ));
+    }
+
+    Ok(effective)
 }
 
 fn normalize_auth_restrictions(
