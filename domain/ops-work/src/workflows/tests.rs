@@ -1850,3 +1850,138 @@ fn oversized_preflight_invalid() {
         "{result:?}"
     );
 }
+
+// S3 folder marker objects under the prefix must be skipped so bucket imports pass path checks.
+#[test]
+fn skips_folder_markers() {
+    use super::import::{ObjectFilesOperation, checked_files};
+    use aruna_core::bucket_read::GetBucketError;
+    use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+    use aruna_core::jobs::JobEvent;
+    use aruna_core::operation::Operation;
+    use aruna_core::stream::BackendStream;
+    use aruna_core::structs::storage::blob::{BlobHeadKey, BucketInfo};
+    use aruna_core::structs::storage::multipart::MultipartChecksumType;
+    use aruna_core::structs::storage::object_read::ObjectInfo;
+    use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectResult};
+    use aruna_ops_data::s3::object::list::{ListBucketError, ListBucketResult, ListedObject};
+    use aruna_ops_identity::auth::error::AuthorizeError;
+    use std::time::UNIX_EPOCH;
+
+    let realm_id = RealmId::from_bytes([1u8; 32]);
+    let auth = AuthContext::new(UserId::local(Ulid::from_parts(1, 2), realm_id), realm_id);
+    let node_id = aruna_ops_identity::testing::node(1);
+    let info = BucketInfo {
+        group_id: Ulid::from_parts(1, 9),
+        created_at: UNIX_EPOCH,
+        created_by: auth.user_id,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    let listed = |key: &str, idx: u128| ListedObject {
+        head: BlobHeadKey {
+            bucket: "flows".into(),
+            key: key.into(),
+        },
+        version_id: Ulid::from_parts(1, idx),
+        location: None,
+        source_metadata: None,
+        referenced: false,
+        kind: None,
+        source_path: None,
+        connector_id: None,
+        origin_node_id: None,
+        last_refresh: None,
+        version_created_at: None,
+        link: None,
+    };
+    let found = || GetObjectResult {
+        blob: BackendStream::empty(),
+        location: None,
+        metadata: Default::default(),
+        info: ObjectInfo {
+            size: 0,
+            version_created_at: None,
+            etag: None,
+            checksum_type: MultipartChecksumType::FullObject,
+            hashes: Default::default(),
+            composite_hashes: Default::default(),
+            part_count: None,
+        },
+        source_metadata: None,
+        source_binding: None,
+        last_refresh: None,
+        version_id: None,
+        resolved_version_id: None,
+        resolved_range: None,
+        source_policies: Vec::new(),
+        served_source: None,
+        reference_bound: true,
+        holder_encrypted: false,
+    };
+    let mut op = ObjectFilesOperation::new(
+        &auth,
+        node_id,
+        ObjectsInput {
+            bucket: "flows".into(),
+            prefix: Some("v1/".into()),
+            keys: Vec::new(),
+            node_id: Some(node_id),
+            entrypoint: None,
+        },
+    );
+    assert!(matches!(op.first(), Ok(Next::Call(IoCall::Child(_)))));
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<
+        BucketInfo,
+        GetBucketError,
+    >(info))))
+        .unwrap();
+    op.next(IoResult::Child(ChildOutcome::new(
+        Ok::<(), AuthorizeError>(()),
+    )))
+    .unwrap();
+    let page = ListBucketResult {
+        objects: vec![
+            listed("v1/", 1),
+            listed("v1/sub/", 2),
+            listed("v1/hello.cwl", 3),
+        ],
+        common_prefixes: Vec::new(),
+        continuation_token: None,
+    };
+    let mut step = op
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            ListBucketResult,
+            ListBucketError,
+        >(page))))
+        .unwrap();
+    let (files, entry) = loop {
+        match step {
+            Next::Done(done) => break done,
+            Next::Call(_) => {
+                op.next(IoResult::Child(ChildOutcome::new(
+                    Ok::<(), AuthorizeError>(()),
+                )))
+                .unwrap();
+                op.next(IoResult::Child(ChildOutcome::new(Ok::<
+                    GetObjectResult,
+                    GetObjectError,
+                >(
+                    found()
+                ))))
+                .unwrap();
+                let bytes = JobEvent::CollectedUpTo(Ok(Some(CWL.as_bytes().to_vec())));
+                step = op
+                    .next(IoResult::Event(Box::new(Event::Job(bytes))))
+                    .unwrap();
+            }
+            other => panic!("unexpected step {other:?}"),
+        }
+    };
+    let checked = checked_files(files, &entry);
+    assert!(checked.is_ok(), "{checked:?}");
+}

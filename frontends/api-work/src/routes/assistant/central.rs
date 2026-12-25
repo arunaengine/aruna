@@ -328,17 +328,19 @@ pub(super) async fn central_models(
     Ok(provider_summary(&central.provider).models)
 }
 
-/// Forwards one central call: allow-list, quota charge, then the pseudonymous identity headers.
+/// Forwards one central POST call: allow-list, quota charge, then pseudonymous identity headers.
 pub(super) async fn central_proxy(
     state: &ServerState,
     auth: &AuthContext,
     path: &str,
     request: Request,
 ) -> ServerResult<Response> {
+    if request.method() != Method::POST {
+        return Err(ServerError::NotFound);
+    }
     let (central, _) = load_central(state, auth.user_id).await?;
     let central = central.ok_or(ServerError::NotFound)?;
-    let method = request.method().clone();
-    if !allowed_path(central.provider.kind, &method, path) {
+    if !allowed_path(central.provider.kind, &Method::POST, path) {
         return Err(ServerError::NotFound);
     }
     let pseudonym = state
@@ -353,24 +355,22 @@ pub(super) async fn central_proxy(
     }
     let (name, value) = identity_header(&central.user_header, &pseudonym)?;
     headers.insert(name, value);
-    let mut body = Vec::new();
-    if method == Method::POST {
-        let session = session_id(&inbound)?;
-        let raw = to_bytes(request.into_body(), PROXY_BODY_LIMIT)
-            .await
-            .map_err(|_| ServerError::PayloadTooLarge("proxy body exceeds 4 MiB".to_string()))?;
-        body = central_body(&central, &raw, &pseudonym, &session)?;
-        let (name, value) = identity_header(&central.session_header, &session)?;
-        headers.insert(name, value);
-        charge_call(
-            state,
-            auth.user_id,
-            central.daily_limit,
-            unix_timestamp_secs(),
-        )
-        .await?;
-    }
-    let response = send_upstream(state, &central.provider, method, path, &headers, body).await?;
+    let session = session_id(&inbound)?;
+    let raw = to_bytes(request.into_body(), PROXY_BODY_LIMIT)
+        .await
+        .map_err(|_| ServerError::PayloadTooLarge("proxy body exceeds 4 MiB".to_string()))?;
+    let body = central_body(&central, &raw, &pseudonym, &session)?;
+    let (name, value) = identity_header(&central.session_header, &session)?;
+    headers.insert(name, value);
+    charge_call(
+        state,
+        auth.user_id,
+        central.daily_limit,
+        unix_timestamp_secs(),
+    )
+    .await?;
+    let response =
+        send_upstream(state, &central.provider, Method::POST, path, &headers, body).await?;
     stream_response(response)
 }
 

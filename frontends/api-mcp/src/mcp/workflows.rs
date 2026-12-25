@@ -7,7 +7,7 @@ use super::{JsonPayload, McpServer, bad_request, internal_error, request_auth, t
 use crate::auth::RealmAuth;
 use crate::error::{JsonBody, ServerResult};
 use crate::routes::execution::workflow::run_wire::TaskLogQuery;
-use crate::routes::execution::workflow::wire::WorkflowQuery;
+use crate::routes::execution::workflow::wire::{VersionFilesQuery, WorkflowQuery};
 use crate::routes::execution::workflow::{plan, registry, reports, runs, tasks, tools, versions};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use axum::extract::{Path, Query, State};
@@ -161,7 +161,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Inspect one workflow version before running it: its sources and form, the check of what uwe can run with its diagnostics, and its step graph. Call list_workflows for the workflow_id and version.",
+        description = "Inspect one workflow version before running it: its entry source file and form, the check of what uwe can run with its diagnostics, and its step graph. Call list_workflows for the workflow_id and version.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -179,12 +179,29 @@ impl McpServer {
         let path = || Path((input.workflow_id.clone(), input.version.clone()));
         let realm = || RealmAuth(auth.clone());
         let version = versions::get_version(self.handler_state(), realm(), path()).await;
+        // Only the entry file, since a workflow may hold many large ones; `uwe_yaml` has the text
+        // of a composed workflow.
+        let entry = version
+            .as_ref()
+            .ok()
+            .and_then(|version| version.entrypoint.clone());
+        let mut entry_file = None;
+        if let Some(entry) = entry {
+            let query = Query(VersionFilesQuery { path: Some(entry) });
+            let read = versions::get_version_files(self.handler_state(), realm(), path(), query);
+            entry_file = read.await.ok().map(|body| body.0);
+        }
         let check = versions::get_check(self.handler_state(), realm(), path()).await;
+        let schema = versions::get_schema(self.handler_state(), realm(), path()).await;
         let graph = versions::get_graph(self.handler_state(), realm(), path()).await;
         let (version, check, graph) = (value(version)?, value(check)?, value(graph)?);
-        Ok(Json(JsonPayload(
-            json!({"version": version, "check": check, "graph": graph}),
-        )))
+        Ok(Json(JsonPayload(json!({
+            "version": version,
+            "files": entry_file,
+            "check": check,
+            "schema": schema.ok().map(|body| body.0),
+            "graph": graph,
+        }))))
     }
 
     #[tool(

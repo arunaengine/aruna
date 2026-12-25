@@ -11,6 +11,7 @@ use aruna_core::structs::execution::workflow_run::{
 };
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::storage::blob::BucketInfo;
+use aruna_ops_data::replication::bao_read::{BaoReadError, BaoReadOutput};
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
@@ -20,7 +21,8 @@ use tracing::warn;
 use ulid::Ulid;
 
 use super::creator_auth;
-use super::data::{ObjectAccessOperation, STAGING_SCHEME};
+use super::data::{ObjectAccessOperation, STAGING_SCHEME, Target};
+use super::remote;
 use crate::workflows::CatalogError;
 
 /// Whether a task's result depends only on what its key names: no network, no secrets, an image
@@ -69,6 +71,7 @@ enum LookupStep {
     Row,
     Access(RunFile),
     Head(RunFile),
+    Remote,
 }
 
 /// Finds a reusable result of a task. Every output of a candidate must still exist in its stored
@@ -123,6 +126,21 @@ impl LookupCacheOperation {
         let (Some(bucket), Some(key)) = (file.bucket.clone(), file.key.clone()) else {
             return self.next_namespace();
         };
+        if let Some(holder) = file.node_id.filter(|node| *node != self.run.node_id) {
+            let version = file.version_id.as_deref().and_then(|v| v.parse().ok());
+            let target = Target {
+                bucket,
+                key,
+                version,
+                owned: false,
+                node: Some(holder),
+            };
+            let Some(read) = remote::read_call(&self.run, &target, holder, (true, None)) else {
+                return self.next_namespace();
+            };
+            self.step = LookupStep::Remote;
+            return Ok(Next::Call(read));
+        }
         let access = ObjectAccessOperation::new(
             &creator_auth(&self.run),
             self.run.node_id,
@@ -182,6 +200,14 @@ impl Operation for LookupCacheOperation {
             },
             LookupStep::Head(file) => match result.child::<HeadObjectResult, HeadObjectError>()? {
                 Ok(head) if same_version(&file, &head) => self.next_check(),
+                _ => self.next_namespace(),
+            },
+            LookupStep::Remote => match result.child::<BaoReadOutput, BaoReadError>()? {
+                Ok(BaoReadOutput::Metadata { .. }) => self.next_check(),
+                // The node did not answer, so the caller asks for no further results there.
+                Err(error @ (BaoReadError::Blob(_) | BaoReadError::NotFinished)) => {
+                    Err(CatalogError::Storage(error.to_string()))
+                }
                 _ => self.next_namespace(),
             },
         }

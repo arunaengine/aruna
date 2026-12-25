@@ -1337,6 +1337,61 @@ async fn watch_validates_input() {
 }
 
 #[tokio::test]
+async fn keeps_other_watches() {
+    let realm_id = realm_id(20);
+    let holder = node(20);
+    let remote = node(21);
+    let (_dir, state) = build_state(realm_id, holder).await;
+    install_holder_config(&state, realm_id, holder).await;
+    let owner = UserId::new(Ulid::generate(), realm_id);
+    let bucket_group = Ulid::generate();
+    let other_group = Ulid::generate();
+    install_group_authorization(&state, realm_id, bucket_group, owner, &[]).await;
+    install_group_authorization(&state, realm_id, other_group, owner, &[]).await;
+    install_bucket(&state, "reports", bucket_group, owner).await;
+
+    let meta_prefix = format!("meta/{other_group}/datasets");
+    let (_, meta_watch) = create_watch(
+        State(state.clone()),
+        UnrestrictedAuth(auth_for(owner, realm_id)),
+        bearer(),
+        JsonBody(CreateWatchRequest {
+            path_prefix: meta_prefix.clone(),
+            events: vec!["metadata_created".to_string()],
+        }),
+    )
+    .await
+    .expect("metadata watch stays unchanged");
+    assert_eq!(meta_watch.path_prefix, meta_prefix);
+
+    let mixed = create_watch(
+        State(state.clone()),
+        UnrestrictedAuth(auth_for(owner, realm_id)),
+        bearer(),
+        JsonBody(CreateWatchRequest {
+            path_prefix: watch_resource_path(other_group, holder, "reports", "quarterly/"),
+            events: vec!["metadata_created".to_string(), "sync_completed".to_string()],
+        }),
+    )
+    .await;
+    assert!(matches!(mixed, Err(ServerError::BadRequest)), "{mixed:?}");
+
+    let remote_prefix = watch_resource_path(other_group, remote, "reports", "quarterly/");
+    let (_, remote_watch) = create_watch(
+        State(state),
+        UnrestrictedAuth(auth_for(owner, realm_id)),
+        bearer(),
+        JsonBody(CreateWatchRequest {
+            path_prefix: remote_prefix.clone(),
+            events: vec!["sync_completed".to_string()],
+        }),
+    )
+    .await
+    .expect("remote sync watch keeps supplied group");
+    assert_eq!(remote_watch.path_prefix, remote_prefix);
+}
+
+#[tokio::test]
 async fn delete_rejects_id() {
     let realm_id = realm_id(8);
     let (_dir, state) = build_state(realm_id, node(8)).await;
@@ -1369,4 +1424,50 @@ async fn rejects_restricted_watch() {
     // The watch routes take `UnrestrictedAuth`, so the refusal is its check.
     let refused = crate::auth::require_unrestricted_auth(&state, Some(auth));
     assert!(matches!(refused, Err(ServerError::Forbidden)));
+}
+
+#[tokio::test]
+async fn sync_watch_canonical() {
+    let realm_id = realm_id(19);
+    let holder = node(19);
+    let (_dir, state) = build_state(realm_id, holder).await;
+    install_holder_config(&state, realm_id, holder).await;
+    let owner = UserId::new(Ulid::generate(), realm_id);
+    let attacker = UserId::new(Ulid::generate(), realm_id);
+    let bucket_group = Ulid::generate();
+    let other_group = Ulid::generate();
+    install_group_authorization(&state, realm_id, bucket_group, owner, &[]).await;
+    install_group_authorization(&state, realm_id, other_group, attacker, &[]).await;
+    install_bucket(&state, "reports", bucket_group, owner).await;
+
+    let spoofed = create_watch(
+        State(state.clone()),
+        UnrestrictedAuth(auth_for(attacker, realm_id)),
+        bearer(),
+        JsonBody(CreateWatchRequest {
+            path_prefix: watch_resource_path(other_group, holder, "reports", "quarterly/"),
+            events: vec!["data_uploaded".to_string(), "sync_completed".to_string()],
+        }),
+    )
+    .await;
+    assert!(
+        matches!(spoofed, Err(ServerError::Forbidden)),
+        "{spoofed:?}"
+    );
+
+    let (_, created) = create_watch(
+        State(state),
+        UnrestrictedAuth(auth_for(owner, realm_id)),
+        bearer(),
+        JsonBody(CreateWatchRequest {
+            path_prefix: watch_resource_path(other_group, holder, "reports", "quarterly/"),
+            events: vec!["sync_completed".to_string()],
+        }),
+    )
+    .await
+    .expect("bucket reader may watch sync_completed through a foreign group");
+    assert_eq!(
+        created.path_prefix,
+        watch_resource_path(bucket_group, holder, "reports", "quarterly/")
+    );
 }

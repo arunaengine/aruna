@@ -819,18 +819,20 @@ impl Operation for ObjectFilesOperation {
             ObjectStage::List => {
                 let listed = result.child::<ListBucketResult, ListBucketError>()?;
                 let listed = listed.map_err(|error| CatalogError::Storage(error.to_string()))?;
-                if self.files.len() + listed.objects.len() > MAX_GIT_FILES {
+                let mut keys: Vec<String> = listed
+                    .objects
+                    .into_iter()
+                    .map(|object| object.head.key)
+                    .filter(|key| !key.ends_with('/'))
+                    .collect();
+                if self.files.len() + keys.len() > MAX_GIT_FILES {
                     return Err(CatalogError::Invalid(format!(
                         "the bucket source exceeds the limit of {MAX_GIT_FILES} files"
                     )));
                 }
+                keys.reverse();
                 self.next_token = listed.continuation_token;
-                self.keys = listed
-                    .objects
-                    .into_iter()
-                    .map(|object| object.head.key)
-                    .rev()
-                    .collect();
+                self.keys = keys;
                 self.next_key()
             }
             ObjectStage::Allowed => {

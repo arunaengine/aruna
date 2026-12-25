@@ -158,7 +158,9 @@ impl UpkeepOperation {
                 let write = WriteChangeOperation::node(id, AppletChange::Prune, applet.created_by);
                 IoCall::retry(write, &id.to_bytes())
             }
-            Task::Verify(host) => IoCall::child(VerifyDomainOperation::new(None, (id, host))),
+            Task::Verify(host) => {
+                IoCall::child(VerifyDomainOperation::new(None, (id, host), self.local.0))
+            }
             Task::Identity => IoCall::child(SyncIdentityOperation::new(applet, self.local)),
             Task::Replicate => IoCall::child(ReplicateAppletOperation::new(applet, self.local)),
             Task::Counters(after) => IoCall::Page {
