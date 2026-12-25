@@ -305,7 +305,8 @@ pub async fn pause(
     description = r#"Serves a paused applet's live version again.
 
 **Authentication**: realm bearer token without path restrictions, with WRITE on the group's data on the applet's
-host node."#,
+host node. When the applet holds rights of its own and their approver no longer administers the
+group, only a group administrator can resume it, and becomes the approver."#,
     params(("applet_id" = String, Path, description = "Applet id; an unparseable id is 404")),
     request_body = RevisionBody,
     responses(

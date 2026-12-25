@@ -352,6 +352,8 @@ pub enum AutomationChange {
     Reject,
     Pause(PauseReason),
     Resume,
+    /// A resume by an administrator who becomes the approver, as the stored one is gone.
+    TakeOver,
     Delete,
     Identity {
         account: Option<UserId>,
@@ -364,7 +366,12 @@ impl AutomationChange {
     pub fn moves_identity(&self) -> bool {
         matches!(
             self,
-            Self::Update { .. } | Self::Approve | Self::Pause(_) | Self::Resume | Self::Delete
+            Self::Update { .. }
+                | Self::Approve
+                | Self::Pause(_)
+                | Self::Resume
+                | Self::TakeOver
+                | Self::Delete
         )
     }
 
@@ -491,7 +498,7 @@ pub(crate) fn apply_change(
             auto.lifecycle = Lifecycle::Paused;
             auto.pause_reason = Some(reason);
         }
-        AutomationChange::Resume => {
+        AutomationChange::Resume | AutomationChange::TakeOver => {
             if auto.lifecycle != Lifecycle::Paused || auto.approved_by.is_none() {
                 return Err(AutomationError::Conflict(
                     "only approved paused automations can resume".into(),
@@ -499,6 +506,10 @@ pub(crate) fn apply_change(
             }
             auto.lifecycle = Lifecycle::Active;
             auto.pause_reason = None;
+            if change == AutomationChange::TakeOver {
+                auto.approved_by = Some(actor);
+                auto.approved_at_ms = Some(now_ms);
+            }
         }
         AutomationChange::Delete => {
             auto.lifecycle = Lifecycle::Removed;

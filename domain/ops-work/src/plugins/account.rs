@@ -722,6 +722,62 @@ impl Operation for AccountStanding {
     }
 }
 
+/// Who approves an account that is started again: its approver while they are active and may still
+/// change the group's roles, else the caller, who then has to be allowed that. `None` is nobody.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ChooseApprover {
+    group_id: GroupId,
+    /// Who is still to ask, the stored approver first.
+    asking: VecDeque<AuthContext>,
+    checking: bool,
+}
+
+impl ChooseApprover {
+    pub(crate) fn new(approver: UserId, caller: &AuthContext, group_id: GroupId) -> Self {
+        let stored = AuthContext::new(approver, caller.realm_id);
+        Self {
+            group_id,
+            asking: VecDeque::from([stored, caller.clone()]),
+            checking: false,
+        }
+    }
+}
+
+impl Operation for ChooseApprover {
+    type Output = Option<UserId>;
+    type Error = AccountError;
+
+    fn first(&mut self) -> Result<Next<Option<UserId>>, AccountError> {
+        let approver = self.asking.front().map(|auth| user_row(auth.user_id));
+        Ok(Next::Call(read_call(approver.into_iter().collect())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<UserId>>, AccountError> {
+        if self.checking {
+            let allowed = result.child::<bool, AuthorizationError>()?;
+            let asked = self.asking.pop_front();
+            if allowed.map_err(|error| AccountError(error.to_string()))? {
+                return Ok(Next::Done(asked.map(|auth| auth.user_id)));
+            }
+        } else {
+            let [approver] = values::<1>(result)?;
+            if stored_user(approver)?.is_some_and(|user| user.is_deactivated()) {
+                self.asking.pop_front();
+            }
+            self.checking = true;
+        }
+        let Some(auth) = self.asking.front() else {
+            return Ok(Next::Done(None));
+        };
+        let check = ServiceCheckOperation::new(ServiceCheckConfig {
+            auth_context: auth.clone(),
+            group_id: self.group_id,
+            target: None,
+        });
+        Ok(Next::Call(mapped_child(check, ServiceCheckError::allowed)))
+    }
+}
+
 /// Whether this node holds every account and group write the install record names.
 #[derive(Debug, PartialEq)]
 pub(crate) struct PrerequisitesHeld(Vec<Prerequisite>);

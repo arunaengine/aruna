@@ -26,6 +26,7 @@ use super::{
     AppletAccessOperation, AppletError, Need, applet_answer, feature_answer, feature_call,
     host_row, read_applet, record_rows,
 };
+use crate::plugins::account::{AccountError, ChooseApprover};
 
 /// One change of an applet record.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +46,8 @@ pub enum AppletChange {
     },
     Pause,
     Resume,
+    /// A resume by an administrator who becomes the approver, as the stored one is gone.
+    TakeOver,
     TakeDown {
         version: Option<u32>,
     },
@@ -117,6 +120,7 @@ impl AppletChange {
                 | Self::Rollback { .. }
                 | Self::Pause
                 | Self::Resume
+                | Self::TakeOver
                 | Self::TakeDown { .. }
                 | Self::Embedding { .. }
                 | Self::Guests(_)
@@ -178,7 +182,9 @@ pub struct ChangeAppletOperation {
 #[derive(Debug, PartialEq)]
 enum ChangeStep {
     Access,
-    Feature,
+    Feature(Box<Applet>),
+    /// Whether this approver of a paused applet stays, or the caller takes over.
+    Approver(UserId),
     Write,
     Identity,
 }
@@ -205,17 +211,26 @@ impl Operation for ChangeAppletOperation {
                     .as_ref()
                     .is_some_and(AppletChange::requires_feature)
                 {
-                    self.step = ChangeStep::Feature;
+                    let group_id = applet.group_id;
+                    self.step = ChangeStep::Feature(Box::new(applet));
                     return Ok(Next::Call(feature_call(
                         self.auth.realm_id,
-                        applet.group_id,
+                        group_id,
                         &self.disabled_features,
                     )));
                 }
                 self.write_call()
             }
-            ChangeStep::Feature => {
+            ChangeStep::Feature(applet) => {
                 feature_answer(result)?;
+                self.choose_approver(&applet)
+            }
+            ChangeStep::Approver(stored) => {
+                let chosen = result.child::<Option<UserId>, AccountError>()?;
+                let chosen = chosen.map_err(|error| AppletError::Storage(error.0))?;
+                if chosen.ok_or(AppletError::Forbidden)? != stored {
+                    self.change = Some(AppletChange::TakeOver);
+                }
                 self.write_call()
             }
             ChangeStep::Write => {
@@ -259,6 +274,21 @@ impl ChangeAppletOperation {
     pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
         self.disabled_features = disabled;
         self
+    }
+
+    /// A paused applet with an account of its own needs an approver who still stands for it. The
+    /// write then holds only for the record that was looked at.
+    fn choose_approver(&mut self, applet: &Applet) -> Result<Next<Applet>, AppletError> {
+        let resumes = self.change == Some(AppletChange::Resume)
+            && applet.lifecycle == Lifecycle::Paused
+            && !applet.grants.is_empty();
+        let Some(approver) = applet.granter().filter(|_| resumes) else {
+            return self.write_call();
+        };
+        self.expected.get_or_insert(applet.revision);
+        self.step = ChangeStep::Approver(approver);
+        let choose = ChooseApprover::new(approver, &self.auth, applet.group_id);
+        Ok(Next::Call(IoCall::child(choose)))
     }
 
     fn write_call(&mut self) -> Result<Next<Applet>, AppletError> {
@@ -428,6 +458,12 @@ pub fn apply(
         AppletChange::Rollback { version } => applet.rollback(version).map_err(invalid)?,
         AppletChange::Pause => applet.pause().map_err(invalid)?,
         AppletChange::Resume => applet.resume().map_err(invalid)?,
+        AppletChange::TakeOver => {
+            applet.resume().map_err(invalid)?;
+            let live = applet.live;
+            let entry = (applet.versions.iter_mut()).find(|entry| Some(entry.version) == live);
+            entry.ok_or(AppletError::NotFound)?.approved_by = Some(actor);
+        }
         AppletChange::TakeDown { version } => applet.take_down(version).map_err(invalid)?,
         AppletChange::Embedding { enabled, origins } => {
             if let Some(added) =
