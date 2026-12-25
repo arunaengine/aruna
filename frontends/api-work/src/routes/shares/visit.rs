@@ -189,7 +189,8 @@ pub struct UploadResponse {
 **Authentication**: `Authorization: Share <link token>`; no account.
 
 **Behavior**
-- Unknown, expired and revoked links and wrong link tokens all answer the same 404.
+- Unknown, expired and revoked links and wrong link tokens all answer the same 404. So does a link
+  whose bucket was deleted, also when a bucket with the same name was created afterwards.
 - Attempts are throttled per client address and per link; wrong passwords are logged for the
   owner with the client's network only.
 - The visit token lasts at most one hour and never past the link's expiry.
@@ -219,11 +220,19 @@ pub async fn open_share(
         message: "too many attempts; wait a minute".to_string(),
         retry_after,
     })?;
+    let now = unix_timestamp_secs();
+    // A link whose bucket is gone has ended, also when a later bucket got the name.
+    let link = drive(GetShareOperation::new(token.share_id()), &state.get_ctx())
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    if let Some(link) = link.filter(|link| link.target.bucket().is_some()) {
+        visit_scope(&state, &link).await?;
+    }
     let config = OpenShareConfig {
         realm_id: state.get_realm_id(),
         token,
         password: request.and_then(|Json(request)| request.password),
-        now: unix_timestamp_secs(),
+        now,
         entry_id: Ulid::generate(),
         client: client_network(ip),
     };
@@ -661,7 +670,7 @@ pub(crate) async fn visit_scope(
         .map_err(|_| unavailable())?;
     let nodes = NodeScope::of(&info, state.get_node_id());
     let pattern = scope_pattern(link, state.get_realm_id(), nodes).ok_or_else(unavailable)?;
-    if info.group_id != link.group_id {
+    if info.group_id != link.group_id || !link.knows(&info) {
         return Err(unavailable());
     }
     let auth = visit_context(link, state.get_realm_id(), pattern);

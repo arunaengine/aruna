@@ -208,6 +208,40 @@ fn only_scripts_hidden() {
     }
 }
 
+/// A bucket of `group_id` that was created at `created` (Unix seconds).
+fn bucket_of(group_id: Ulid, created: u64) -> BucketInfo {
+    BucketInfo {
+        group_id,
+        created_at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(created),
+        created_by: UserId::new(Ulid::from_bytes([5; 16]), realm()),
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    }
+}
+
+// A bucket that got the name of a noted one after the link was made opens only noted content.
+#[test]
+fn later_bucket_closed() {
+    let shared = link(
+        ShareTarget::Dataset {
+            document_id: Ulid::from_bytes([7; 16]),
+            places: Some(vec![folder("runs/")]),
+            contents: vec![[8; 32]],
+        },
+        ShareMode::Read,
+    );
+    let opens = |created, content| {
+        let info = bucket_of(Ulid::from_bytes([31; 16]), created);
+        opens_place(&shared, &info, ("data", "runs/a"), content, false)
+    };
+    assert!(opens(99, None) && opens(100, None));
+    assert!(!opens(101, None) && opens(101, Some([8; 32])));
+}
+
 #[test]
 fn noted_places_open() {
     let target = |places| ShareTarget::Dataset {
@@ -220,20 +254,20 @@ fn noted_places_open() {
         key: "in".into(),
     };
     let shared = link(target(vec![object, folder("runs/")]), ShareMode::Read);
-    let other = Ulid::from_bytes([31; 16]);
-    let opens = |key, below| opens_place(&shared, other, ("data", key), None, below);
+    let other = bucket_of(Ulid::from_bytes([31; 16]), 1);
+    let opens = |key, below| opens_place(&shared, &other, ("data", key), None, below);
     assert!(opens("in", false) && opens("runs/", true) && opens("runs/1/a.txt", false));
     // A noted file opens no folder of its name, and a noted folder none above it.
     assert!(!opens("in", true) && !opens("", true) && !opens("run.txt", false));
     assert!(opens_place(
         &shared,
-        shared.group_id,
+        &bucket_of(shared.group_id, 1),
         ("data", ""),
         None,
         true
     ));
     // Noted content opens at any key, but only as that content.
-    let holds = |hash| opens_place(&shared, other, ("data", "b.txt"), Some([hash; 32]), false);
+    let holds = |hash| opens_place(&shared, &other, ("data", "b.txt"), Some([hash; 32]), false);
     assert!(holds(8) && !holds(9) && !opens("b.txt", false));
 }
 
@@ -252,11 +286,20 @@ fn noted_buckets_open() {
     let places = Some(vec![dataset, bucket]);
     let shared = link(target(places, vec![[8; 32]]), ShareMode::Read);
     let (own, other) = (shared.group_id, Ulid::from_bytes([31; 16]));
-    let opens = |group, bucket, below| opens_place(&shared, group, (bucket, "in/"), None, below);
+    let opens = |group, bucket, below| {
+        let info = bucket_of(group, 1);
+        opens_place(&shared, &info, (bucket, "in/"), None, below)
+    };
     assert!(opens(own, "data", false) && opens(own, "data", true));
     // A later bucket stays closed, and so does one another group makes under a noted name.
     assert!(!opens(own, "later", false) && !opens(own, "later", true));
     assert!(!opens(other, "data", false) && !opens(other, "data", true));
-    let held = opens_place(&shared, own, ("later", "a"), Some([8; 32]), false);
+    let held = opens_place(
+        &shared,
+        &bucket_of(own, 1),
+        ("later", "a"),
+        Some([8; 32]),
+        false,
+    );
     assert!(held, "noted content opens where a copy lies");
 }

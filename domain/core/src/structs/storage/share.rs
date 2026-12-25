@@ -6,6 +6,7 @@
 // Both keys are sealed at rest with the record; tokens and tickets are never logged.
 
 use std::net::IpAddr;
+use std::time::SystemTime;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -15,6 +16,7 @@ use ulid::Ulid;
 
 use crate::errors::ConversionError;
 use crate::password::PasswordHash;
+use crate::structs::storage::blob::BucketInfo;
 use crate::types::GroupId;
 use crate::user::id::UserId;
 
@@ -145,6 +147,13 @@ impl std::fmt::Debug for ShareLink {
 }
 
 impl ShareLink {
+    /// Whether the link can have been made for `bucket`: one that was created later under the same
+    /// name is another bucket.
+    pub fn knows(&self, bucket: &BucketInfo) -> bool {
+        let created = (bucket.created_at).duration_since(SystemTime::UNIX_EPOCH);
+        created.map_or(0, |created| created.as_secs()) <= self.created_at
+    }
+
     pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
         Ok(postcard::to_allocvec(self)?)
     }

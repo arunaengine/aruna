@@ -617,6 +617,41 @@ async fn ended_link_refused() {
     assert_eq!(code(listed), "share_unavailable");
 }
 
+/// Dates the bucket on member `on` as created `secs` from now.
+async fn created_later(shared: &Shared, on: usize, secs: u64) {
+    use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
+    let node = &shared.members.nodes[on];
+    let capabilities = NodeCapabilities::user_node(shared.members.realm_id).unwrap();
+    let (context, realm_id) = (node.context.clone(), shared.members.realm_id);
+    let state = test_state(context, realm_id, node.node_id(), capabilities).await;
+    let mut info = bucket_info(&state, BUCKET).await.unwrap();
+    info.created_at = std::time::SystemTime::now() + std::time::Duration::from_secs(secs);
+    let (key, row) = (BUCKET.as_bytes().to_vec(), info.to_bytes().unwrap());
+    crate::tests::distributed::write(&state, S3_BUCKET_KEYSPACE, key, row).await;
+}
+
+// A member whose bucket is newer than the link, as one that joined later, still serves its keys.
+// Once the bucket on the link's own node is another one, its visits end for all members' keys.
+#[tokio::test]
+async fn later_member_serves() {
+    let shared = shared().await;
+    put(&shared, 1, "y.txt", "far").await;
+    let (_, opened) = visit(&shared, ShareModeBody::ReadUpload).await;
+    created_later(&shared, 1, 5).await;
+    let issued = ticket(&shared, &opened, "y.txt").await.unwrap();
+    assert_eq!(fetch(&shared, &issued).await.unwrap(), b"far");
+    let issued = ticket(&shared, &opened, "y.txt").await.unwrap();
+    created_later(&shared, 0, 5).await;
+    for refused in [
+        fetch(&shared, &issued).await.map(drop),
+        ticket(&shared, &opened, "y.txt").await.map(drop),
+        page(&shared, &opened, ("", None, None)).await.map(drop),
+        upload(&shared, &opened, "z.txt", "x").await.map(drop),
+    ] {
+        assert_eq!(code(refused.unwrap_err()), "share_unavailable");
+    }
+}
+
 /// A peer S3 endpoint that lists `x/a.txt` for every listing and serves it for every read; a
 /// request whose delegation names another group than `group` is denied, as a member does.
 async fn listing_peer(group: Ulid) -> (String, tokio::task::JoinHandle<()>) {

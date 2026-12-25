@@ -659,7 +659,7 @@ async fn part_scope(
     let info = bucket_info(state, bucket)
         .await
         .map_err(|_| unavailable())?;
-    if !opens_place(link, info.group_id, (bucket, key), content, folder) {
+    if !opens_place(link, &info, (bucket, key), content, folder) {
         return Err(unavailable());
     }
     let nodes = NodeScope::of(&info, state.get_node_id());
