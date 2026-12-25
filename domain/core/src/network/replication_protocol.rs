@@ -30,7 +30,7 @@ use ulid::Ulid;
 const VERSION_REPLICATION_MAGIC: &[u8; 4] = b"vrp1";
 
 const MAX_REPLICATION_PARTS: usize = 10_000;
-const MAX_REPLICATION_SOURCES: usize = 4;
+const MAX_REPLICATION_SOURCES: usize = 5;
 const MAX_REPLICATION_METADATA: usize = 128;
 const MAX_REPLICATION_HASHES: usize = 7;
 pub const MAX_KEY_BYTES: usize = 128;
