@@ -689,3 +689,125 @@ async fn arrived_blocks_pass() {
         "{passed} bytes passed on after half of {size} arrived"
     );
 }
+
+#[tokio::test]
+async fn replacement_keeps_cleanup() {
+    use super::{filesystem_backend, keyspace_count, local_net};
+    use crate::blob::registry::{BackendRegistry, NodeBackend};
+    use aruna_core::egress::EgressPolicy;
+    use aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE;
+    use aruna_core::structs::storage::blob::{
+        Backend, BackendConfig, BackendRef, BlobTimeoutConfig,
+    };
+    use aruna_core::structs::storage::group_backend::GroupBackendKind;
+    use aruna_p2p::NetHandle;
+    use aruna_storage::storage::worker::FjallStorage;
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let storage = FjallStorage::open(root).unwrap();
+    let net = NetHandle::new(local_net(), storage.clone()).await.unwrap();
+    let mut default = filesystem_backend(&format!("{root}/hot"), "hot-", "hot-parts");
+    default.timeouts = BlobTimeoutConfig {
+        control_io_timeout: Duration::from_millis(500),
+        transfer_idle_timeout: Duration::from_millis(500),
+        ..BlobTimeoutConfig::default()
+    };
+    let backends = BTreeMap::from([(
+        "default".to_string(),
+        Arc::new(NodeBackend::new(default, None)),
+    )]);
+    let registry = BackendRegistry::new(backends, "default".to_string()).unwrap();
+    let handle = BlobHandler::with_registry(
+        registry,
+        storage.clone(),
+        net.clone(),
+        EgressPolicy::loopback(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Stalls PUT so close times out uncertainly, and rejects DELETE so cleanup fails.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let read = stream.read(&mut buf).await.unwrap_or(0);
+                if buf[..read].starts_with(b"DELETE ") {
+                    let reply =
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            });
+        }
+    });
+
+    let backend_id = Ulid::generate();
+    let config = HashMap::from([
+        ("endpoint".to_string(), endpoint),
+        ("region".to_string(), "us-east-1".to_string()),
+        ("access_key_id".to_string(), "key".to_string()),
+        ("secret_access_key".to_string(), "secret".to_string()),
+        ("force_path_style".to_string(), "true".to_string()),
+        ("bucket".to_string(), "lab".to_string()),
+    ]);
+    let entry = NodeBackend::new(
+        BackendConfig {
+            backend_type: Backend::Group(GroupBackendKind::S3),
+            root: String::new(),
+            service_config: config,
+            bucket_prefix: None,
+            max_bucket_size: None,
+            multipart_bucket: Some("lab".to_string()),
+            timeouts: Default::default(),
+        },
+        None,
+    );
+    let groups = HashMap::from([(backend_id, Arc::new(entry))]);
+    let handler = BlobHandler {
+        registry: handle.handler.registry.with_groups(groups),
+        ..handle.handler.clone()
+    };
+
+    let bucket_id = Ulid::generate();
+    let (old, old_private, old_public) = bucket_key(bucket_id, 1, 5);
+    let (new, _, new_public) = bucket_key(bucket_id, 2, 6);
+    let source = plain(&handler, b"sealed bytes for grant replacement").await;
+    let event = rewritten(&handler, source, None, sealing(old, old_public), false).await;
+    let BlobEvent::CopyRewritten { location: sealed } = event else {
+        panic!("sealing failed: {event:?}")
+    };
+    let lease = admitted(&handler, old, old_private, old_public, &sealed).await;
+    let plan = SealPlan {
+        key: new,
+        public_key: new_public,
+        cipher: BlockCipher::default(),
+        block_keys: BlockKeys::default(),
+        storage_generation: 2,
+    };
+    let target =
+        ResolvedBackend::new(BackendRef::Group(backend_id), None).with_encryption(Some(plan));
+    let before = keyspace_count(&storage, BLOB_CLEANUP_KEYSPACE).await;
+
+    let event = rewritten(&handler, sealed, Some(lease), target, true).await;
+    server.abort();
+    net.shutdown().await;
+
+    let BlobEvent::Error(BlobError::WriteCleanup { location, .. }) = event else {
+        panic!("uncertain replacement cleanup must keep its reservation, got {event:?}");
+    };
+    assert!(!handler.reservation_active(location.ulid));
+    assert_eq!(
+        keyspace_count(&storage, BLOB_CLEANUP_KEYSPACE).await,
+        before + 1
+    );
+}
