@@ -443,6 +443,7 @@ pub(crate) async fn store_registry_upsert(
     primary_bytes: Vec<u8>,
 ) -> Result<PlacementOutcome<()>> {
     let build = || RegistryUpsertPlan {
+        node: None,
         record: record.clone(),
         primary_bytes: primary_bytes.clone(),
     };

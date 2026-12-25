@@ -223,6 +223,7 @@ pub struct PrepareMergedOperation {
     render: String,
     findings: u32,
     cache: RawStateCache,
+    opening: bool,
 }
 
 impl PrepareMergedOperation {
@@ -236,17 +237,28 @@ impl PrepareMergedOperation {
             render,
             findings,
             cache,
+            opening: false,
         }
+    }
+
+    /// Whether the event may open a closed document. The texts from before are not for its readers,
+    /// so none of them stays beside the one of this event.
+    pub fn opening(mut self, opening: bool) -> Self {
+        self.opening = opening;
+        self
     }
 
     fn merged(&mut self, cached: Option<RawRevisionState>) -> PlanTurn {
         let event = &self.event;
-        let previous = cached.unwrap_or(RawRevisionState {
+        let mut previous = cached.unwrap_or(RawRevisionState {
             base: None,
             last_event_id: event.event_id,
             revision: None,
             merged: true,
         });
+        if self.opening {
+            previous.revision = None;
+        }
         let render = std::mem::take(&mut self.render);
         let state = merged_raw_state(previous, event, render, self.findings)?;
         Ok(Next::Done(RawEventPlan::new(event, state, false)?))
@@ -725,6 +737,31 @@ pub(crate) mod tests {
         let revision = plan.revision.expect("a valid render becomes the revision");
         assert_eq!(revision.jsonld, render());
         assert!(plan.state.merged);
+    }
+
+    // A change may break a Profile, and then the last valid text stays beside it. An opening keeps none
+    // from before, since its readers were not those of that text.
+    #[test]
+    fn opening_keeps_none() {
+        let before = render().replace("merged", "before");
+        let state = RawRevisionState {
+            base: None,
+            last_event_id: Ulid::from_parts(4, 1),
+            revision: Some(rendered_revision(before, Ulid::from_parts(4, 1)).unwrap()),
+            merged: true,
+        };
+        for opening in [false, true] {
+            let cache = RawStateCache {
+                loaded: true,
+                state: Some(state.clone()),
+            };
+            let event = test_event(Ulid::from_parts(5, 1), 5);
+            let prepare = PrepareMergedOperation::new(event, (render(), 1), cache);
+            let plan = planned(prepare.opening(opening).first());
+            let revision = plan.state.revision.expect("a text is shown");
+            assert_eq!(revision.jsonld == render(), opening);
+            assert_eq!(revision.merged.is_some(), !opening);
+        }
     }
 
     #[test]

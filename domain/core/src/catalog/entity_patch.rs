@@ -9,6 +9,8 @@ use craqle::{
 use oxrdf::{BlankNode, Literal, NamedNode, Term};
 use serde_json::{Value, json};
 
+use super::crate_ids::encode_id;
+
 /// The Dublin Core `conformsTo` predicate a Profile tag uses.
 pub const DCTERMS_CONFORMS_IRI: &str = "http://purl.org/dc/terms/conformsTo";
 
@@ -180,7 +182,10 @@ fn property_value_terms(property: &str, value: &Value) -> Result<Vec<Term>, Craq
         ))]),
         Value::Number(number) => Ok(vec![number_literal(number)]),
         Value::String(text) => {
-            let mapped = property_expects_identifier(property).then(|| normalize_entity_id(text));
+            // A licence that is no address, such as `CC BY 4.0`, stays a text as in a full crate.
+            let names = property_expects_identifier(property)
+                && (property != "license" || looks_like_identifier(text));
+            let mapped = names.then(|| normalize_entity_id(text));
             let value = mapped.as_deref().unwrap_or(text);
             Ok(vec![property_value_term(property, value)?])
         }
@@ -358,6 +363,11 @@ fn normalize_term(term: &str) -> String {
 
 /// The id under which an entity sent as `id` is stored.
 pub fn normalize_entity_id(id: &str) -> String {
+    plain_entity_id(&encode_id(id))
+}
+
+/// The id under which an entity sent as `id` was stored before ids were encoded.
+pub fn plain_entity_id(id: &str) -> String {
     // A full crate expands a known prefix also when a path follows, as in `prov:a/b`.
     if let Some((_, local)) = id.split_once(':')
         && !local.starts_with("//")
@@ -403,10 +413,38 @@ fn is_value_object(object: &serde_json::Map<String, Value>) -> bool {
 }
 
 fn looks_like_identifier(value: &str) -> bool {
-    value.starts_with("./")
-        || value.starts_with("../")
-        || value.starts_with('#')
-        || value.starts_with("_:")
-        || value.contains("://")
-        || (value.contains(':') && !value.contains(' '))
+    !value.contains(' ')
+        && (value.starts_with("./")
+            || value.starts_with("../")
+            || value.starts_with('#')
+            || value.starts_with("_:")
+            || value.contains(':'))
+}
+
+#[cfg(test)]
+mod pure_tests {
+    use super::*;
+
+    #[test]
+    fn reads_like_crate() {
+        let entity = json!({"@id": "./my file.txt", "@type": "File", "name": "a",
+            "author": {"@id": "#a b"}, "license": ["MIT", "CC BY 4.0", "See https://e.org for it"],
+            "about": ["https://e.org/a", "file.txt"], "conformsTo": "my file.txt"});
+        let graph = GraphId::new("urn:test:patch");
+        let version = RoCrateVersion::default();
+        let patch = craqle_patch_request(&graph, version, &entity.to_string()).unwrap();
+        assert_eq!(patch.entity.entity_id, "./my%20file.txt");
+        let objects = patch.entity.additional_triples.into_iter();
+        let mut objects: Vec<_> = objects.map(|(_, object)| object.to_string()).collect();
+        objects.sort();
+        let texts = ["\"CC BY 4.0\"", "\"MIT\"", "\"See https://e.org for it\""];
+        assert_eq!(objects[..3], texts);
+        let links = [
+            "<#a%20b>",
+            "<./file.txt>",
+            "<./my%20file.txt>",
+            "<https://e.org/a>",
+        ];
+        assert_eq!(objects[3..], links);
+    }
 }

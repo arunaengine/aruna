@@ -16,6 +16,7 @@ use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::{DocumentChange, DocumentChangeKind, DocumentEvent, DocumentTarget};
 use crate::git::{GitPackRecord, GitRecord};
+use crate::id::NodeId;
 use crate::keyspaces::{
     SYNC_REVISION_KEYSPACE, VAULT_RETIRED_KEYSPACE, VAULT_REVISION_KEYSPACE,
     WATCH_INTEREST_KEYSPACE,
@@ -75,6 +76,8 @@ pub struct ApplyEventPlan {
     pub topic_id: irokle::TopicId,
     pub actor_id: irokle::ActorId,
     pub realm_id: RealmId,
+    /// This node, when it is known to the caller.
+    pub node: Option<NodeId>,
     pub identity: SyncQuarantineIdentity,
     pub event: DocumentEvent,
 }
@@ -235,6 +238,7 @@ impl ApplyEventPlan {
             ));
         }
         let plan = RegistryUpsertPlan {
+            node: self.node,
             record,
             primary_bytes: bytes.clone(),
         };
@@ -1030,6 +1034,7 @@ fn upsert_changes(
                 .into());
             }
             let plan = RegistryUpsertPlan {
+                node: None,
                 record,
                 primary_bytes: bytes.to_vec(),
             };
