@@ -580,6 +580,20 @@ struct Tables {
     write_verifier: Option<[u8; 8]>,
 }
 
+impl Tables {
+    /// Drops an open that ended, but not one its owner made of the same file meanwhile.
+    fn end_open(&mut self, key: &(ObjectRef, OwnerKey), open_id: Ulid) -> bool {
+        let ended = self
+            .opens
+            .get(key)
+            .is_some_and(|slot| slot.open_id == open_id);
+        if ended {
+            self.opens.remove(key);
+        }
+        ended
+    }
+}
+
 /// Whether a binding exports an immutable job input view.
 fn job_view(binding: &NfsMountBinding) -> bool {
     matches!(binding.target, NfsMountTarget::JobInputView { .. })

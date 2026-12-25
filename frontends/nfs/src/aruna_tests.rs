@@ -688,6 +688,37 @@ async fn retried_close_repeats() {
     assert!(backend.tables.lock().closed_errors.is_empty());
 }
 
+// A client that came back opens its file again while the server still saves the lost open. The
+// end of the old open leaves the new one, or its unsaved writes would be dropped unnoticed.
+#[test]
+fn reopened_file_stays() {
+    let object = ObjectRef {
+        mount_id: Ulid::from_parts(2, 1),
+        object_id: 5,
+    };
+    let key = (object, client_owner(b"owner"));
+    let (lost, reopened) = (Ulid::from_parts(8, 1), Ulid::from_parts(8, 2));
+    let slot = OpenSlot {
+        open_id: reopened,
+        instance_id: 3,
+        key: "a".to_string(),
+        write: true,
+        identity: HandleIdentity::File(FileIdentity::Committed {
+            life_id: Ulid::from_parts(8, 3),
+        }),
+        version_id: None,
+        size: 4,
+        access: share::BOTH,
+        deny: 0,
+    };
+    let mut tables = Tables::default();
+    tables.opens.insert(key.clone(), slot);
+    assert!(!tables.end_open(&key, lost));
+    assert!(tables.opens.contains_key(&key), "the new open was dropped");
+    assert!(tables.end_open(&key, reopened));
+    assert!(tables.opens.is_empty());
+}
+
 // A close through a deleted binding, or one whose host is gone, never publishes through it;
 // a release that could not end the open keeps it, so the engine retries it.
 #[tokio::test]
