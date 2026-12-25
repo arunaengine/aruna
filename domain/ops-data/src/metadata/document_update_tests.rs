@@ -1242,17 +1242,22 @@ fn worded_change(
         let earlier = craqle::ActorId::from_bytes(actor);
         batch.base_clock.advance(earlier, counter - 1);
     }
+    let object = match word.starts_with("https://") {
+        true => format!("<{word}>"),
+        false => format!("\"{word}\""),
+    };
     batch.ops.push(MetadataQuadOp::Add {
         subject: format!("<{subject}>"),
         predicate: "<http://schema.org/keywords>".to_string(),
-        object: format!("\"{word}\""),
+        object,
         dot: MetadataDot { actor, counter },
     });
     change
 }
 
 /// Builds the changes on a new node, step by step, and answers whether a build still waits, the
-/// entry, the status and the graph. A change `set_aside` comes back from its earlier failure.
+/// entry, the status and the graph with the references a search finds. A change `set_aside` comes
+/// back from its earlier failure.
 async fn built_node(
     create: &MetadataEventRecord,
     steps: &[&[&MetadataEventRecord]],
@@ -1261,9 +1266,13 @@ async fn built_node(
     bool,
     MetadataRegistryRecord,
     aruna_core::metadata::MaterializationStatusRecord,
-    Box<craqle::GraphReplicaSnapshot>,
+    (
+        Box<craqle::GraphReplicaSnapshot>,
+        Vec<aruna_core::metadata::IriIndexRecord>,
+    ),
 ) {
     use crate::metadata::materialization_queue::RequeueParkedOperation;
+    use aruna_core::keyspaces::IRI_INDEX_KEYSPACE;
     use aruna_core::metadata::{
         DeadLetterRecord, MaterializationState, MaterializationStatusRecord,
         MetadataMaterializationRecord,
@@ -1271,7 +1280,9 @@ async fn built_node(
     use aruna_core::storage_entries as entries;
     use aruna_rdf_graph::{GraphHandle, GraphOptions};
     use aruna_runner::driver::drive;
-    use aruna_runner::testing::{read_value, send_metadata_effect, test_context, write_entries};
+    use aruna_runner::testing::{
+        read_value, scan_prefix, send_metadata_effect, test_context, write_entries,
+    };
     use aruna_storage::storage::memory::MemoryStorage;
     use aruna_test_harness::metadata::{materialization_jobs_exist, process_materialization_batch};
     use aruna_test_harness::projection::project_create_events;
@@ -1335,11 +1346,13 @@ async fn built_node(
     let Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) = snapshot else {
         panic!("the graph is there: {snapshot:?}");
     };
+    let references = scan_prefix(&storage, IRI_INDEX_KEYSPACE, &[]).await;
+    let references = references.iter().map(|(_, row)| postcard::from_bytes(row));
     (
         waiting,
         postcard::from_bytes(&row.unwrap()).unwrap(),
         postcard::from_bytes(&status.unwrap()).unwrap(),
-        snapshot,
+        (snapshot, references.collect::<Result<_, _>>().unwrap()),
     )
 }
 
@@ -1380,14 +1393,15 @@ async fn unbuildable_change_passes() {
     }
     let holds = |word: &str| {
         let word = format!("\"{word}\"");
-        graphs[0].quads.iter().any(|quad| quad.object.0 == word)
+        graphs[0].0.quads.iter().any(|quad| quad.object.0 == word)
     };
     assert!(holds("other") && holds("later") && !holds("never"));
     assert!(graphs.iter().all(|graph| *graph == graphs[0]));
 }
 
 // Two holders change a document at once. The change of one is set aside on a node after its build
-// failed too often, and the other one is built there. The first comes in with its next try.
+// failed too often, and the other one is built there. The first comes in with its next try, and a
+// search by reference finds what it names.
 #[tokio::test]
 async fn passed_change_returns() {
     use aruna_core::metadata::MaterializationState;
@@ -1395,7 +1409,8 @@ async fn passed_change_returns() {
     let shared = shared_record(true);
     let root = shared.graph_iri.as_str();
     let create = create_event(&shared);
-    let first = worded_change(&shared, (7, 1, 2), (root, "one"));
+    let named = "https://example.org/one";
+    let first = worded_change(&shared, (7, 1, 2), (root, named));
     let second = worded_change(&shared, (8, 1, 3), (root, "two"));
     let mut graphs = Vec::new();
     for set_aside in [None, Some(&first)] {
@@ -1404,6 +1419,7 @@ async fn passed_change_returns() {
         assert!(!waiting);
         assert_eq!(status.event_id, second.event_id);
         assert_eq!(status.state, MaterializationState::Materialized);
+        assert!(graph.1.iter().any(|row| row.object_iri == named));
         graphs.push(graph);
     }
     assert_eq!(graphs[0], graphs[1]);
