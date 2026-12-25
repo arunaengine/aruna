@@ -642,6 +642,35 @@ async fn unlisted_provider_untouched() {
     assert_eq!(stored(&ctx, &actor).await, Some(before));
 }
 
+// Two saved settings that conflict wait for a person, so a provider change writes none of them.
+#[tokio::test]
+async fn conflicting_settings_wait() {
+    use crate::realm::set_provider::{ProviderChange, SetProviderOperation};
+
+    let ctx = memory_context();
+    let actor = actor();
+    let providers = [
+        ("main", "https://main.example.org"),
+        ("extra", "https://extra.example.org"),
+    ];
+    let before = seed_federation(&ctx, &actor, &providers, &["main", "extra"]).await;
+    let target = AdminDocumentTarget::RealmConfig {
+        realm_id: actor.realm_id,
+    };
+    let mut state = AdminDocumentState::new(target);
+    let path = CONFIG_FEDERATION_PATH.to_string();
+    let values = Vec::new();
+    (state.conflicts).insert(path.clone(), AdminConflict { path, values });
+    let (space, key, value) = reducer_state_entry(&state).unwrap();
+    write(&ctx, space, key.to_vec(), value.to_vec()).await;
+
+    let remove = provider_config(&actor, ProviderChange::Remove("extra".to_string()));
+    drive(SetProviderOperation::new(remove), &ctx)
+        .await
+        .expect("provider removal stores");
+    assert_eq!(stored(&ctx, &actor).await, Some(before));
+}
+
 #[tokio::test]
 async fn signing_failure_aborts() {
     use crate::realm::set_provider::{ProviderChange, SetProviderError, SetProviderOperation};
