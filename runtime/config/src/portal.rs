@@ -167,7 +167,9 @@ fn install_verified_artifact(
     let previous = previous_install(&portal_dir)?;
     let _locked = lock_install(&previous)?;
     restore_previous(&portal_dir, &previous)?;
-    if !existing_install(&portal_dir)? {
+    // The empty folder of a container image cannot be exchanged, so it makes room. A folder with
+    // anything in it is never removed here.
+    if !existing_install(&portal_dir)? || fs::remove_dir(&portal_dir).is_ok() {
         temp_dir.persist(&portal_dir)?;
     } else if let Err(error) = exchange_dirs(temp_dir.path(), &portal_dir) {
         if error.kind() != io::ErrorKind::Unsupported {
