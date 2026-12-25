@@ -593,6 +593,44 @@ async fn smb_shows(client: &mut SmbClient, name: &str, data: &[u8]) -> bool {
     client.close(file).await.is_ok() && read.is_ok_and(|read| read == data)
 }
 
+/// Creates `name` over SMB, writes `data` unless it is empty, and moves it to `target` if named.
+async fn smb_creates(
+    client: &mut SmbClient,
+    (name, target): (&str, Option<&str>),
+    data: &[u8],
+) -> TestResult<()> {
+    let file = (client.open(name, WRITER, FILE_CREATE, NOT_DIRECTORY)).await?;
+    if !data.is_empty() {
+        client.write(file, 0, data).await?;
+    }
+    if let Some(target) = target {
+        client.rename(file, target, false).await?;
+    }
+    client.close(file).await
+}
+
+// The share shows an upload over S3 also for a file that was saved over the share before.
+#[tokio::test]
+async fn upload_after_save() -> TestResult<()> {
+    let mounts = Mounts::start(true, None).await?;
+    let result = upload_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn upload_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.smb.ok_or("no SMB listener")?;
+    let mut client = SmbClient::login(address, &mounts.keys, BUCKET).await?;
+    for (name, data) in [("saved.txt", b"saved".as_slice()), ("empty.txt", b"")] {
+        smb_creates(&mut client, (name, None), data).await?;
+        assert_eq!(mounts.get(name).await?, data);
+        mounts.put(name, b"uploaded over S3").await?;
+        let shown = smb_shows(&mut client, name, b"uploaded over S3").await;
+        assert!(shown, "{name} still shows the save");
+    }
+    Ok(())
+}
+
 /// An SMB edit whose file S3 replaced meanwhile is refused and kept for recovery; the share then
 /// shows the S3 version, and the next edit of the file is saved again.
 async fn replaced_steps(mounts: &Mounts) -> TestResult<()> {

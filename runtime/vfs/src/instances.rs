@@ -634,8 +634,12 @@ impl VfsHandle {
                 .touch(&bucket_name, &request.key, true)?;
             self.shared.changes.touch(&bucket_name, &old_key, true)?;
             instance.change = change;
-            let summary = instance.summary();
+            let (summary, idle) = (instance.summary(), instance.idle());
             state.budget.release(group_id, cleared);
+            // A saved file that nobody has open is read from the bucket again.
+            if idle {
+                reclaim(&mut state, &request.scope, request.instance_id);
+            }
             (summary, cleared > 0)
         };
         if cleared {
