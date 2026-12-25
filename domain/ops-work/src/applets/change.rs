@@ -23,7 +23,7 @@ use aruna_core::types::{Key, KeySpace, RoleId, Value};
 use aruna_core::user::id::UserId;
 use ulid::Ulid;
 
-use super::identity::SyncIdentityOperation;
+use super::identity::{SyncIdentityOperation, identity_ids};
 use super::{
     AppletAccessOperation, AppletError, Need, feature_answer, feature_call, host_row, record_rows,
 };
@@ -177,6 +177,8 @@ pub struct ChangeAppletOperation {
     local: NodeId,
     /// The account and role follow the record after the write.
     identity: bool,
+    /// The change starts an applet that a pause stopped.
+    starts: bool,
     step: ChangeStep,
 }
 
@@ -242,7 +244,7 @@ impl Operation for ChangeAppletOperation {
                 }
                 let sync = SyncIdentityOperation::new(&applet, (self.local, self.auth.realm_id));
                 self.step = ChangeStep::Identity;
-                Ok(Next::Call(IoCall::child(sync)))
+                Ok(Next::Call(IoCall::child(sync.starting(self.starts))))
             }
             ChangeStep::Identity => result.child::<Applet, AppletError>()?.map(Next::Done),
         }
@@ -265,6 +267,7 @@ impl ChangeAppletOperation {
             disabled_features: BTreeSet::new(),
             applet_id,
             identity: change.moves_identity(),
+            starts: change == AppletChange::Resume,
             change: Some(change),
             expected,
             local,
@@ -278,17 +281,20 @@ impl ChangeAppletOperation {
     }
 
     /// A paused applet with an account of its own needs an approver who still stands for it. The
-    /// write then holds only for the record that was looked at.
+    /// write then holds only for the record that was looked at, also when it was paused just now.
     fn choose_approver(&mut self, applet: &Applet) -> Result<Next<Applet>, AppletError> {
-        let resumes = self.change == Some(AppletChange::Resume)
-            && applet.lifecycle == Lifecycle::Paused
-            && !applet.grants.is_empty();
-        let Some(approver) = applet.granter().filter(|_| resumes) else {
+        if self.change != Some(AppletChange::Resume) {
+            return self.write_call();
+        }
+        if *self.expected.get_or_insert(applet.revision) != applet.revision {
+            return Err(changed_meanwhile());
+        }
+        let Some(approver) = applet.granter().filter(|_| !applet.grants.is_empty()) else {
             return self.write_call();
         };
-        self.expected.get_or_insert(applet.revision);
         self.step = ChangeStep::Approver(approver);
-        let choose = ChooseApprover::new(approver, &self.auth, applet.group_id);
+        let account = identity_ids(applet, self.auth.realm_id).0;
+        let choose = ChooseApprover::new(approver, &self.auth, (applet.group_id, account));
         Ok(Next::Call(IoCall::child(choose)))
     }
 
@@ -308,6 +314,10 @@ impl ChangeAppletOperation {
         self.step = ChangeStep::Write;
         Ok(Next::Call(IoCall::retry(write, &seed)))
     }
+}
+
+fn changed_meanwhile() -> AppletError {
+    AppletError::Conflict("the applet changed meanwhile; read it again".into())
 }
 
 /// Reads the record, applies one change and writes it with its host rows in one transaction.
@@ -375,9 +385,7 @@ impl Operation for WriteChangeOperation {
             .expected
             .is_some_and(|expected| expected != applet.revision)
         {
-            return Err(AppletError::Conflict(
-                "the applet changed meanwhile; read it again".into(),
-            ));
+            return Err(changed_meanwhile());
         }
         let notifies = self.change.notifies();
         let guests = applet.guests.clone();

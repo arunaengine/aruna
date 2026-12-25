@@ -71,6 +71,8 @@ pub struct SourceReadOperation {
     group_id: Option<GroupId>,
     /// See [`PolicyRequestExtras::session_narrows`].
     session_narrows: bool,
+    /// The assistant tool that asks for the read, whose operation name the policies judge too.
+    tool: Option<String>,
     compiling: bool,
 }
 
@@ -99,6 +101,7 @@ impl SourceReadOperation {
             object,
             group_id: None,
             session_narrows: false,
+            tool: None,
             compiling: false,
         }
     }
@@ -109,6 +112,12 @@ impl SourceReadOperation {
         self
     }
 
+    /// Asks the policies a second time under the operation name of `tool`.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
+        self
+    }
+
     /// The same check for an object whose bucket group is already known.
     pub fn in_group(auth: AuthContext, object: SourceObject, group_id: GroupId) -> Self {
         Self {
@@ -116,6 +125,7 @@ impl SourceReadOperation {
             object,
             group_id: Some(group_id),
             session_narrows: false,
+            tool: None,
             compiling: false,
         }
     }
@@ -159,16 +169,18 @@ impl SourceReadOperation {
     fn policies(&self, group_id: GroupId, result: IoResult) -> ReadNext {
         let check = self.check(group_id);
         let evaluator = compiled_policies(result).map_err(policy_failure)?;
-        let request = policy_request_with(
-            &check.path,
-            &Permission::READ,
-            Some(&self.auth),
-            PolicyRequestExtras {
-                session_narrows: self.session_narrows,
-                ..PolicyRequestExtras::operation(&self.object.operation)
-            },
-        );
-        evaluator.evaluate(&request).map_err(policy_failure)?;
+        for operation in std::iter::once(&self.object.operation).chain(&self.tool) {
+            let request = policy_request_with(
+                &check.path,
+                &Permission::READ,
+                Some(&self.auth),
+                PolicyRequestExtras {
+                    session_narrows: self.session_narrows,
+                    ..PolicyRequestExtras::operation(operation)
+                },
+            );
+            evaluator.evaluate(&request).map_err(policy_failure)?;
+        }
         Ok(Next::Done(group_id))
     }
 }
@@ -337,6 +349,14 @@ mod storage_tests {
             expression: "path.endsWith('/blocked.txt')".to_string(),
             enabled: true,
         };
+        let tools = RequestPolicy {
+            policy_id: Ulid::from_parts(5, 5),
+            name: "no-tools".to_string(),
+            kind: PolicyKind::Deny,
+            when: Some("path.contains('/people/')".to_string()),
+            expression: "operation.startsWith('mcp:')".to_string(),
+            enabled: true,
+        };
         let portal = RequestPolicy {
             policy_id: Ulid::from_parts(4, 4),
             name: "portal-only".to_string(),
@@ -351,7 +371,7 @@ mod storage_tests {
             scope(),
             &path("secret/**"),
             public.then_some(open.as_str()),
-            vec![policy, portal],
+            vec![policy, portal, tools],
         )
         .await;
         let info = BucketInfo {
@@ -414,6 +434,25 @@ mod storage_tests {
             read(&context, &owner, "a/blocked.txt").await,
             Err(SourceReadError::Denied)
         );
+    }
+
+    // A rule about assistant tools refuses a read that a tool asks for, and no other. The rules
+    // about the read itself hold for a tool, too.
+    #[tokio::test]
+    async fn tool_rules_apply() {
+        let (_directory, context, owner) = setup(false).await;
+        let tool = || Some("mcp:submit_job".to_string());
+        for (key, tool, taken) in [
+            ("people/a.txt", None, true),
+            ("people/a.txt", tool(), false),
+            ("other/a.txt", tool(), true),
+            ("other/blocked.txt", tool(), false),
+        ] {
+            let object = (BUCKET, key);
+            let check = SourceReadOperation::of_object(&owner, scope().2, object, READ_OPERATION);
+            let read = drive(check.for_tool(tool.clone()), &context).await;
+            assert_eq!(read.is_ok(), taken, "{key} for {tool:?}");
+        }
     }
 
     // The session of an S3 key fulfils no rule that demands one, the login itself does.

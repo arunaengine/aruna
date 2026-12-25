@@ -7,6 +7,10 @@ use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE};
+use aruna_core::metadata::{
+    MetadataCrateRequest, MetadataEffect, MetadataEvent, MetadataGraphPolicy,
+    MetadataRequestDurability,
+};
 use aruna_core::request_policy::{PolicyKind, RequestPolicy};
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::identity::auth::Actor;
@@ -19,6 +23,7 @@ use aruna_core::structs::storage::metadata_registry::{
 use aruna_core::types::{Key, Value};
 use aruna_ops_data::metadata::repository::create_outbox_entries;
 use aruna_ops_data::metadata::visibility_index::{CANDIDATE_BUDGET, RebuildIndexOperation};
+use aruna_rdf_graph::{GraphHandle, GraphOptions};
 use std::collections::{HashMap, HashSet};
 
 struct Fixture {
@@ -38,6 +43,10 @@ fn actor(realm_id: RealmId) -> Actor {
 }
 
 async fn fixture(limits: RoCrateLimits) -> Fixture {
+    fixture_with(limits, false).await
+}
+
+async fn fixture_with(limits: RoCrateLimits, with_graph: bool) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let storage_handle = aruna_storage::storage::memory::MemoryStorage::open();
     let realm_id = RealmId::from_bytes(
@@ -46,11 +55,14 @@ async fn fixture(limits: RoCrateLimits) -> Fixture {
             .as_bytes(),
     );
     let node_id = iroh::SecretKey::from_bytes(&[3u8; 32]).public();
+    let graph_handle = with_graph.then(|| {
+        GraphHandle::open(dir.path(), node_id, None, None, GraphOptions::default()).unwrap()
+    });
     let ctx = Arc::new(DriverContext {
         storage_handle,
         net_handle: None,
         blob_handle: None,
-        graph_handle: None,
+        graph_handle,
         task_handle: None,
         compute_handle: None,
         outbound_handle: None,
@@ -766,6 +778,7 @@ fn fault_code(fault: OaiFault) -> String {
     match fault {
         OaiFault::Protocol { code, .. } => code.to_string(),
         OaiFault::Unavailable => "unavailable".to_string(),
+        OaiFault::Unexportable(_) => "unexportable".to_string(),
         OaiFault::Internal => "internal".to_string(),
     }
 }
@@ -1075,4 +1088,171 @@ async fn budget_skips_fault() {
     })
     .await;
     assert!(matches!(err, Err(OaiFault::Unavailable)));
+}
+
+async fn seed_crate(fixture: &Fixture, record: &MetadataRegistryRecord, description: &str) {
+    store_record(fixture, record).await;
+    let request = MetadataCrateRequest {
+        graph_iri: record.graph_iri.clone(),
+        name: format!("Doc {}", record.updated_at_ms),
+        description: description.to_string(),
+        date_published: "2026-01-01".to_string(),
+        license: None,
+        policy: MetadataGraphPolicy {
+            public: record.public,
+            permission_paths: vec![record.permission_path.clone()],
+        },
+        durability: MetadataRequestDurability::Durable,
+        deterministic_actor: None,
+    };
+    let event = fixture
+        .ctx
+        .graph_handle
+        .as_ref()
+        .unwrap()
+        .run(MetadataEffect::CreateCrate {
+            request: Box::new(request),
+        })
+        .await;
+    assert!(matches!(event, MetadataEvent::CreateCrateResult { .. }));
+}
+
+async fn list_records(fixture: &Fixture, token: Option<&str>) -> Result<String, OaiFault> {
+    let params = OaiParams {
+        verb: Some("ListRecords".to_string()),
+        metadata_prefix: token.is_none().then(|| METADATA_PREFIX.to_string()),
+        resumption_token: token.map(str::to_string),
+        ..OaiParams::default()
+    };
+    list(
+        &fixture.state,
+        &fixture.ctx,
+        fixture.realm_id,
+        &params,
+        true,
+    )
+    .await
+}
+
+// A dataset above the size limit between good ones is left out, and the cursor goes past all three.
+#[tokio::test]
+async fn skips_oversized_middle() {
+    let limits = RoCrateLimits {
+        metadata_bytes: 2_000,
+        ..RoCrateLimits::default()
+    };
+    let fixture = fixture_with(limits, true).await;
+    let good_desc = "a".repeat(1_000);
+    let large_desc = "x".repeat(4_000);
+    let mut records = Vec::new();
+    for index in 0..12u64 {
+        let record = registry_record(&fixture, index, true);
+        let desc = if index == 1 { &large_desc } else { &good_desc };
+        seed_crate(&fixture, &record, desc).await;
+        records.push(record);
+    }
+    drive(RebuildIndexOperation::new(), &fixture.ctx)
+        .await
+        .unwrap();
+
+    let first = list_records(&fixture, None).await.unwrap();
+    assert!(first.contains(&records[0].graph_iri));
+    assert!(!first.contains(&records[1].graph_iri));
+    assert!(first.contains(&records[2].graph_iri));
+    let mut token = token_from(&first).expect("continuation token moves past all three");
+    let mut pages = vec![first];
+    for _ in 0..8 {
+        let next = list_records(&fixture, Some(&token)).await.unwrap();
+        let next_token = token_from(&next);
+        pages.push(next);
+        match next_token {
+            Some(value) => token = value,
+            None => break,
+        }
+    }
+    assert!(pages.last().unwrap().contains("<resumptionToken />"));
+    let all = pages.concat();
+    assert!(!all.contains(&records[1].graph_iri));
+    for (index, record) in records.iter().enumerate() {
+        if index != 1 {
+            assert_eq!(
+                all.matches(&format!("<identifier>{}</identifier>", record.graph_iri))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    // A single record above the page byte budget is also skipped between two good ones.
+    let entries: Vec<_> = (0..3u64)
+        .map(|i| (Key::from(vec![i as u8]), registry_record(&fixture, i, true)))
+        .collect();
+    let mut body = "<ListRecords>".to_string();
+    let budget = body.len() + 100;
+    let (consumed, cursor) = assemble_records(&entries, budget, &mut body, |record| {
+        let index = record.updated_at_ms - 1_000;
+        async move {
+            match index {
+                1 => Ok(format!("<record>{}</record>", "x".repeat(200))),
+                _ => Ok(format!("<record>{index}</record>")),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(consumed, 3);
+    assert_eq!(cursor, Some(Key::from(vec![2])));
+    assert!(body.contains("<record>0</record>"));
+    assert!(!body.contains("xxxx"));
+    assert!(body.contains("<record>2</record>"));
+}
+
+// A dataset above the size limit that is the only one of its page and the last one ends the list.
+#[tokio::test]
+async fn skips_sole_last() {
+    let limits = RoCrateLimits {
+        metadata_bytes: 2_000,
+        ..RoCrateLimits::default()
+    };
+    let fixture = fixture_with(limits.clone(), true).await;
+    seed_crate(&fixture, &registry_record(&fixture, 0, true), "ok").await;
+    seed_crate(
+        &fixture,
+        &registry_record(&fixture, 1, true),
+        &"x".repeat(4_000),
+    )
+    .await;
+    drive(RebuildIndexOperation::new(), &fixture.ctx)
+        .await
+        .unwrap();
+    let head = drive(
+        VisiblePageOperation::new((0, 10_000), None, 1),
+        &fixture.ctx,
+    )
+    .await
+    .unwrap();
+    let token = encode_token(10_000, head.entries[0].0.as_ref().to_vec());
+    let tail = list_records(&fixture, Some(&token)).await.unwrap();
+    assert_eq!(tail, "<ListRecords><resumptionToken /></ListRecords>");
+
+    let only = fixture_with(limits, true).await;
+    seed_crate(&only, &registry_record(&only, 0, true), &"x".repeat(4_000)).await;
+    drive(RebuildIndexOperation::new(), &only.ctx)
+        .await
+        .unwrap();
+    let empty = list_records(&only, None).await.unwrap();
+    assert_eq!(empty, "<ListRecords></ListRecords>");
+
+    // A sole record above the OAI page byte budget is skipped and advances its cursor.
+    let entries = vec![(Key::from(vec![7]), registry_record(&only, 0, true))];
+    let mut body = "<ListRecords>".to_string();
+    let budget = body.len() + 10;
+    let (consumed, cursor) = assemble_records(&entries, budget, &mut body, |_| async {
+        Ok(format!("<record>{}</record>", "x".repeat(50)))
+    })
+    .await
+    .unwrap();
+    assert_eq!(consumed, 1);
+    assert_eq!(cursor, Some(Key::from(vec![7])));
+    assert_eq!(body, "<ListRecords>");
 }

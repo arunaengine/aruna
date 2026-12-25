@@ -1387,13 +1387,40 @@ async fn pause_stops_batch() {
     batch.stamp(unix_timestamp_millis());
     let mut paused = None;
     let mut turn = batch.first();
+    let mut next_index = 0usize;
     let result = loop {
         let call = match turn.expect("the batch goes on") {
             Next::Call(call) => call,
             Next::Done(result) => break result,
             other => panic!("unexpected turn: {other:?}"),
         };
-        let answer = drive(OneCall(Some(call)), &context).await.unwrap();
+        let answer = match call {
+            IoCall::Group(aruna_core::effects::EffectGroup {
+                members,
+                form: aruna_core::effects::GroupForm::Window,
+                ..
+            }) => {
+                // Step only the started job member; the window's idle delay stays pending.
+                let mut picked = None;
+                for member in members {
+                    let index = next_index;
+                    next_index += 1;
+                    if !matches!(member, Effect::Delay(_)) && picked.is_none() {
+                        picked = Some((index, member));
+                    }
+                }
+                let (index, member) = picked.expect("the window starts one job");
+                let child = drive(OneCall(Some(IoCall::from(member))), &context)
+                    .await
+                    .unwrap();
+                let IoResult::Child(outcome) = child else {
+                    panic!("expected child outcome, got {child:?}");
+                };
+                let result = aruna_core::events::GroupResult::Done(Box::new(Event::Child(outcome)));
+                IoResult::Group(aruna_core::events::GroupEvent::Member { index, result })
+            }
+            call => drive(OneCall(Some(call)), &context).await.unwrap(),
+        };
         let stored = read_relationships(&storage, "bucket").await.unwrap();
         let ran = (stored.iter()).any(|link| link.state != SyncState::Enabled);
         if ran && paused.is_none() {

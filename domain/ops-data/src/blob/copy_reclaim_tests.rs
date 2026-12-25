@@ -1027,3 +1027,91 @@ async fn keeps_external_bytes() {
         "no delete is queued for imported bytes"
     );
 }
+
+#[tokio::test]
+async fn reclaim_drops_outboard() {
+    use crate::blob::cleanup::{CleanupNode, ProcessCleanupOperation};
+    use aruna_core::keyspaces::BLOB_OUTBOARD_KEYSPACE;
+    use aruna_core::structs::storage::outboard::{
+        OUTBOARD_CHUNK_LOG, OUTBOARD_MIN_SIZE, outboard_key, outboard_prefix,
+    };
+    let context = memory_context();
+    seed(&context, OUTBOARD_MIN_SIZE).await;
+    // Another copy on another backend stays; freeing this copy still drops the outboard pages.
+    add_alias(&context, Ulid::from_bytes([6u8; 16]), false).await;
+
+    let prefix = outboard_prefix(HASH, OUTBOARD_MIN_SIZE, OUTBOARD_CHUNK_LOG);
+    let other_prefix = outboard_prefix([9u8; 32], OUTBOARD_MIN_SIZE, OUTBOARD_CHUNK_LOG);
+    write(
+        &context,
+        BLOB_OUTBOARD_KEYSPACE,
+        outboard_key(&prefix, 0).to_vec(),
+        vec![1; 40],
+    )
+    .await;
+    write(
+        &context,
+        BLOB_OUTBOARD_KEYSPACE,
+        outboard_key(&prefix, 1).to_vec(),
+        vec![2; 40],
+    )
+    .await;
+    write(
+        &context,
+        BLOB_OUTBOARD_KEYSPACE,
+        outboard_key(&other_prefix, 0).to_vec(),
+        vec![3; 40],
+    )
+    .await;
+
+    let verdict = drive(reclaim_op(candidate_key()), &context).await.unwrap();
+    assert_eq!(
+        verdict,
+        ReclaimVerdict::Freed {
+            bytes: OUTBOARD_MIN_SIZE
+        }
+    );
+    let (queued, _) = iter_prefix_page(
+        &context.storage_handle,
+        BLOB_CLEANUP_KEYSPACE,
+        None,
+        None,
+        10,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued.len(), 2);
+
+    let node = CleanupNode {
+        routing: aruna_runner::driver::node_routing(&context),
+        has_blob: false,
+    };
+    for _ in 0..2 {
+        drive(ProcessCleanupOperation::new(node.clone()), &context)
+            .await
+            .unwrap();
+    }
+    let (left, _) = iter_prefix_page(
+        &context.storage_handle,
+        BLOB_OUTBOARD_KEYSPACE,
+        Some(prefix.into()),
+        None,
+        10,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(left.is_empty());
+    let (kept, _) = iter_prefix_page(
+        &context.storage_handle,
+        BLOB_OUTBOARD_KEYSPACE,
+        Some(other_prefix.into()),
+        None,
+        10,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(kept.len(), 1);
+}

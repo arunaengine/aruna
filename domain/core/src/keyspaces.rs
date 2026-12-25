@@ -167,6 +167,8 @@ pub const ASSISTANT_USAGE_KEYSPACE: &str = "assistant_usage";
 pub const BLOB_LOCATIONS_KEYSPACE: &str = "blob_locations";
 pub const BLOB_CLEANUP_KEYSPACE: &str = "blob_pending_cleanups";
 pub const BLOB_RECLAIM_KEYSPACE: &str = "blob_reclaim_candidates";
+/// Recomputable BLAKE3 bao outboards of large plain copies, paged by hash, size and block log.
+pub const BLOB_OUTBOARD_KEYSPACE: &str = "blob_outboards";
 /// Node-local progress of re-encoding a bucket's copies after a compression change.
 pub const COMPRESSION_MIGRATION_KEYSPACE: &str = "compression_migrations";
 /// Buckets whose compression migration is unfinished; the worker scans only these.
@@ -778,6 +780,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     BLOB_LOCATIONS_KEYSPACE,
     BLOB_CLEANUP_KEYSPACE,
     BLOB_RECLAIM_KEYSPACE,
+    BLOB_OUTBOARD_KEYSPACE,
     COMPRESSION_MIGRATION_KEYSPACE,
     COMPRESSION_QUEUE_KEYSPACE,
     RENAME_MOVE_KEYSPACE,

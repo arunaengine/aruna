@@ -66,6 +66,8 @@ pub(super) struct GroupRun<'a> {
     added: usize,
     waiting: VecDeque<(usize, Effect)>,
     running: FuturesUnordered<BoxFuture<'a, (usize, GroupResult)>>,
+    /// Pure delay members, dropped once a window's operation has already completed.
+    delays: FuturesUnordered<BoxFuture<'a, (usize, GroupResult)>>,
 }
 
 impl<'a> GroupRun<'a> {
@@ -83,6 +85,7 @@ impl<'a> GroupRun<'a> {
             added: 0,
             waiting: VecDeque::new(),
             running: FuturesUnordered::new(),
+            delays: FuturesUnordered::new(),
         }
     }
 
@@ -96,11 +99,15 @@ impl<'a> GroupRun<'a> {
 
     /// Starts waiting members while fewer than `limit` run.
     fn fill(&mut self, holds: &mut Vec<GroupHold>) {
-        while self.running.len() < self.limit
+        while self.running.len() + self.delays.len() < self.limit
             && let Some((index, member)) = self.waiting.pop_front()
         {
+            let delay = matches!(member, Effect::Delay(_));
             let run = self.start(index, member, holds);
-            self.running.push(run);
+            match delay {
+                true => self.delays.push(run),
+                false => self.running.push(run),
+            }
         }
     }
 
@@ -145,13 +152,29 @@ impl<'a> GroupRun<'a> {
 
     /// The next finished member; `None` once no member runs.
     async fn next(&mut self) -> Option<(usize, GroupResult)> {
-        self.running.next().await
+        match (self.running.is_empty(), self.delays.is_empty()) {
+            (true, true) => None,
+            (false, true) => self.running.next().await,
+            (true, false) => self.delays.next().await,
+            (false, false) => tokio::select! {
+                Some(done) = self.running.next() => Some(done),
+                Some(done) = self.delays.next() => Some(done),
+            },
+        }
+    }
+
+    /// Drops pure delay members once the operation has finished and will ignore their wake.
+    fn drop_delays(&mut self) {
+        self.waiting
+            .retain(|(_, member)| !matches!(member, Effect::Delay(_)));
+        self.delays.clear();
     }
 
     /// Starts nothing more and waits for the started members, which always finish or stop at
     /// their deadline, like a single effect.
     async fn drain(&mut self) {
         self.waiting.clear();
+        self.delays.clear();
         while self.next().await.is_some() {}
     }
 }
@@ -248,7 +271,7 @@ pub(super) async fn run_all(
 
 /// Steps the operation with each window member result as it arrives and adds the effects it
 /// returns as new members. Once no member runs or waits, steps it with `GroupEvent::Closed`.
-/// A complete operation is not stepped again, but the members it asked for still run.
+/// A complete operation is not stepped again; pure delays drop, other started members finish.
 pub(super) async fn run_window(
     executable: &mut dyn Drive,
     run: &mut GroupRun<'_>,
@@ -256,6 +279,9 @@ pub(super) async fn run_window(
     cut_end: GroupEnd,
 ) -> GroupEnd {
     loop {
+        if executable.is_complete() {
+            run.drop_delays();
+        }
         run.fill(holds);
         let Some((index, result)) = run.next().await else {
             break;

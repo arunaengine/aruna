@@ -18,6 +18,7 @@ use utoipa_axum::routes;
 use aruna_core::metadata::api::{ExportMetadataResult, RoCrateExportView};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_ops_data::metadata::api::MetadataApiError;
 use aruna_ops_data::metadata::api::export_types::ExportMetadataRequest;
 use aruna_ops_data::metadata::forward::routed::export::RoutedExportOperation;
 use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
@@ -81,8 +82,13 @@ struct OaiParams {
 /// unavailable dependency (503), or an internal fault (500, no detail leaked).
 #[derive(Debug)]
 enum OaiFault {
-    Protocol { code: &'static str, message: String },
+    Protocol {
+        code: &'static str,
+        message: String,
+    },
     Unavailable,
+    /// A record no new try can deliver, with the reason.
+    Unexportable(String),
     Internal,
 }
 
@@ -496,6 +502,7 @@ async fn list(
 
 /// Renders metadata records in bounded concurrent chunks and appends them in order until `budget`
 /// is reached; errors on records past the budget cut-off are never propagated to the current page.
+/// A record that is too large for any page is left out, or no harvest would get past it.
 async fn assemble_records<'a, F, Fut>(
     entries: &'a [(aruna_core::types::Key, MetadataRegistryRecord)],
     budget: usize,
@@ -506,25 +513,34 @@ where
     F: FnMut(&'a MetadataRegistryRecord) -> Fut,
     Fut: std::future::Future<Output = Result<String, OaiFault>>,
 {
-    let mut emitted = 0usize;
+    let base_len = body.len();
+    let mut consumed = 0usize;
     let mut last_cursor = None;
     'chunks: for chunk in entries.chunks(OAI_EXPORT_CONCURRENCY) {
         let rendered =
             futures_util::future::join_all(chunk.iter().map(|(_, record)| render(record))).await;
-        for ((cursor, _), item) in chunk.iter().zip(rendered) {
-            let item = item?;
-            if body.len() + item.len() > budget {
-                if emitted == 0 {
-                    return Err(OaiFault::Unavailable);
+        for ((cursor, record), item) in chunk.iter().zip(rendered) {
+            match item {
+                Ok(item) if base_len.saturating_add(item.len()) > budget => {
+                    warn_skipped(
+                        record.document_id,
+                        "rendered record exceeds OAI page budget",
+                    );
                 }
-                break 'chunks;
+                Ok(item) if body.len().saturating_add(item.len()) > budget => break 'chunks,
+                Ok(item) => body.push_str(&item),
+                Err(OaiFault::Unexportable(reason)) => warn_skipped(record.document_id, &reason),
+                Err(fault) => return Err(fault),
             }
-            body.push_str(&item);
-            emitted += 1;
+            consumed += 1;
             last_cursor = Some(cursor.clone());
         }
     }
-    Ok((emitted, last_cursor))
+    Ok((consumed, last_cursor))
+}
+
+fn warn_skipped(document_id: Ulid, reason: &str) {
+    tracing::warn!(%document_id, %reason, "Skipping unexportable OAI-PMH record");
 }
 
 /// Resolve the datestamp window and start cursor. A `resumptionToken` is
@@ -751,6 +767,9 @@ async fn read_jsonld(
     {
         Ok(ExportMetadataResult::Full { jsonld, .. }) => Ok(jsonld),
         Ok(_) => Err(OaiFault::Internal),
+        Err(MetadataApiError::TooLarge) => Err(OaiFault::Unexportable(
+            "export exceeds metadata byte limit".to_string(),
+        )),
         Err(_) => Err(OaiFault::Unavailable),
     }
 }
@@ -781,7 +800,9 @@ fn respond(base_url: &str, params: &OaiParams, outcome: Result<String, OaiFault>
                 escape_xml(message)
             )
         }
-        Err(OaiFault::Unavailable) => return status_response(StatusCode::SERVICE_UNAVAILABLE),
+        Err(OaiFault::Unavailable | OaiFault::Unexportable(_)) => {
+            return status_response(StatusCode::SERVICE_UNAVAILABLE);
+        }
         Err(OaiFault::Internal) => return status_response(StatusCode::INTERNAL_SERVER_ERROR),
     };
     let xml = format!(

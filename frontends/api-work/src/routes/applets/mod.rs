@@ -24,6 +24,7 @@ use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::types::GroupId;
 use aruna_ops_identity::document_repository::GetConfigOperation;
+use aruna_ops_identity::users::read_document::{ReadUserError, ReadUserOperation};
 use aruna_ops_work::applets::AppletError;
 use aruna_ops_work::applets::expiry::FirstDeletionOperation;
 use aruna_runner::driver::drive;
@@ -185,7 +186,8 @@ pub(crate) async fn serving(state: &ServerState, applet: &Applet) -> ServerResul
     Ok(applet.serving(feature, hosting_for(state, &config).is_some()))
 }
 
-/// The answer for `applet`: what its host serves now and the first deletion of guests' files.
+/// The answer for `applet`: what its host serves now, the first deletion of guests' files, and
+/// whether a person switched off the account of a paused one.
 pub(crate) async fn applet_body(
     state: &ServerState,
     applet: &Applet,
@@ -195,7 +197,15 @@ pub(crate) async fn applet_body(
     let first = first.map_err(applet_error)?;
     // The files of an applet that is taken down stay.
     let first = first.filter(|_| applet.lifecycle != Lifecycle::TakenDown);
-    Ok(wire::AppletBody::new(applet, serving, first))
+    let mut body = wire::AppletBody::new(applet, serving, first);
+    if let (Lifecycle::Paused, Some(account)) = (applet.lifecycle, applet.account) {
+        body.account_off = match drive(ReadUserOperation::new(account), &state.get_ctx()).await {
+            Ok(user) => user.off_by_hand(),
+            Err(ReadUserError::NotFound) => false,
+            Err(error) => return Err(error.into()),
+        };
+    }
+    Ok(body)
 }
 
 /// Refuses files, drafts and source maps of an applet that is hosted elsewhere, taken down or

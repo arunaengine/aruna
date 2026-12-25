@@ -59,6 +59,7 @@ pub struct PreviewPlanOperation {
     spec: ExecutionSpec,
     auth: AuthContext,
     token: Option<AuthToken>,
+    tool: Option<String>,
     step: PreviewStep,
 }
 
@@ -71,12 +72,19 @@ impl PreviewPlanOperation {
             spec,
             auth,
             token: None,
+            tool: None,
             step: PreviewStep::Config,
         }
     }
 
     pub fn with_token(mut self, token: Option<AuthToken>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// Judges the policies of the inputs for the assistant tool that plans, too.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
         self
     }
 
@@ -146,10 +154,11 @@ impl Operation for PreviewPlanOperation {
                 let config = result.child::<RealmConfigDocument, GetConfigError>()?;
                 let config = config.map_err(|error| PreviewError::Config(error.to_string()))?;
                 let scope = SubmissionScope::Unkeyed(Ulid::nil());
-                let resolve_scope = (self.node)
+                let mut resolve_scope = (self.node)
                     .resolve_scope(self.auth.user_id, &scope, RETENTION_MS, self.token.clone())
                     .with_config(&config)
                     .with_submitter(&self.auth);
+                resolve_scope.caller.tool = self.tool.clone();
                 let resolve = ResolveInputsOperation::new(&self.spec, resolve_scope);
                 self.step = PreviewStep::Resolve(Box::new(config));
                 Ok(Next::Call(IoCall::child(resolve)))

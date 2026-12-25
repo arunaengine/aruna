@@ -267,3 +267,31 @@ async fn create_claims_host() {
         Some(created.applet_id)
     );
 }
+
+// A resume holds only for the applet that was looked at: for one that is paused meanwhile, or that
+// the caller expects in another state, nobody has checked who may start it.
+#[test]
+fn resume_holds_revision() {
+    let mut applet = applet();
+    applet.grants.read = vec!["/r/g/G/data/n/results/**".into()];
+    let mut entry = version(1);
+    entry.state = VersionState::Approved;
+    entry.approved_by = Some(applet.created_by);
+    applet.versions.push(entry);
+    applet.live = Some(1);
+    let auth = AuthContext::new(user(1), RealmId([5; 32]));
+    let resume = |expected| {
+        let target = (applet.applet_id, expected);
+        ChangeAppletOperation::new(&auth, target, AppletChange::Resume, node())
+    };
+    for lifecycle in [Lifecycle::Live, Lifecycle::Paused] {
+        let mut applet = applet.clone();
+        applet.lifecycle = lifecycle;
+        let mut change = resume(None);
+        change.choose_approver(&applet).unwrap();
+        assert_eq!(change.expected, Some(applet.revision));
+        assert!(matches!(change.step, ChangeStep::Approver(_)));
+        let refused = resume(Some(applet.revision + 1)).choose_approver(&applet);
+        assert!(matches!(refused, Err(AppletError::Conflict(_))));
+    }
+}

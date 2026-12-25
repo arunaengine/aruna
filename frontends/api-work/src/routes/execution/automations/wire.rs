@@ -4,7 +4,9 @@
 
 use aruna_core::automation::diff::{ApprovalDiff, LinkedApplet};
 use aruna_core::automation::graph::{AutoGraph, AutoNodeKind};
-use aruna_core::automation::record::{Automation, Lifecycle, PauseReason, PendingChange};
+use aruna_core::automation::record::{
+    ACCOUNT_OFF, Automation, Lifecycle, PauseReason, PendingChange,
+};
 use aruna_ops_work::automations::check::{AutomationCheckReport, CopyPreview};
 use aruna_ops_work::automations::diff::AutoDiffResult;
 use serde::{Deserialize, Serialize};
@@ -496,6 +498,7 @@ fn pause_text(reason: &PauseReason) -> String {
         PauseReason::Approver => "approver".into(),
         PauseReason::ChainDepth => "chain_depth".into(),
         PauseReason::MissingGrant => "missing_grant".into(),
+        PauseReason::Error(msg) if msg == ACCOUNT_OFF => "account_off".into(),
         PauseReason::Error(msg) => format!("error: {msg}"),
     }
 }

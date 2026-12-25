@@ -2487,6 +2487,15 @@ fn merges_pointer_lists() {
 }
 
 async fn seed_object(runs: &Runs, bucket: &str, key: &str, version_id: Ulid) {
+    seed_version(runs, (bucket, key, version_id), None).await;
+}
+
+/// One readable object; `link` makes its version a link.
+async fn seed_version(
+    runs: &Runs,
+    (bucket, key, version_id): (&str, &str, Ulid),
+    link: Option<aruna_core::structs::execution::staging::VersionSourceBinding>,
+) {
     use aruna_core::keyspaces::{
         BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
     };
@@ -2534,7 +2543,7 @@ async fn seed_object(runs: &Runs, bucket: &str, key: &str, version_id: Ulid) {
             EncodingClass::Raw,
             location.created_at,
             location.created_by,
-            None,
+            link,
         )
         .to_bytes()
         .unwrap(),
@@ -4518,4 +4527,284 @@ fn stats_linked_size() {
         panic!("expected StorageStat entry, got {done:?}");
     };
     assert_eq!(entry.size, 10);
+}
+
+fn mcp_deny(expression: &str) -> aruna_core::request_policy::RequestPolicy {
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+    RequestPolicy {
+        policy_id: Ulid::from_parts(8, 8),
+        name: "deny-mcp".to_string(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: expression.to_string(),
+        enabled: true,
+    }
+}
+
+/// Grants `alice` viewer READ on `group_b` with `policies`, so bucket `shared` enforces them.
+async fn seed_shared_policy(runs: &Runs, policies: Vec<aruna_core::request_policy::RequestPolicy>) {
+    use aruna_core::keyspaces::AUTH_KEYSPACE;
+    use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+    let fixture = &runs.fixture;
+    let realm_id = fixture.alice.realm_id;
+    let actor = Actor {
+        node_id: fixture.node,
+        user_id: fixture.bob.user_id,
+        realm_id,
+    };
+    let mut doc = GroupAuthorizationDocument::default_group_doc(
+        fixture.bob.user_id,
+        realm_id,
+        fixture.group_b,
+    );
+    for role in doc.roles.values_mut() {
+        if role.name == "viewer" {
+            role.assigned_users.insert(fixture.alice.user_id);
+        }
+    }
+    doc.policies = policies;
+    write(
+        &fixture.context,
+        AUTH_KEYSPACE,
+        fixture.group_b.to_bytes().to_vec(),
+        doc.to_bytes(&actor).unwrap(),
+    )
+    .await;
+}
+
+// Starting and planning a run enforce assistant-tool policies on another group's pinned inputs,
+// s3:// values and folders, while REST calls and groups without policies keep working.
+#[tokio::test]
+async fn tool_policy_start() {
+    use super::plan::PlanRunOperation;
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = &runs.fixture.alice;
+    aruna_runner::testing::seed_bucket(
+        context,
+        "shared",
+        runs.fixture.group_b,
+        runs.fixture.bob.user_id,
+        Vec::new(),
+    )
+    .await;
+    let ver_pin = Ulid::from_bytes([81; 16]);
+    let ver_val = Ulid::from_bytes([82; 16]);
+    let ver_a = Ulid::from_bytes([83; 16]);
+    let ver_b = Ulid::from_bytes([84; 16]);
+    seed_object(&runs, "shared", "pinned.txt", ver_pin).await;
+    seed_object(&runs, "shared", "val.txt", ver_val).await;
+    seed_object(&runs, "shared", "dir/a.txt", ver_a).await;
+    seed_object(&runs, "shared", "dir/secret.txt", ver_b).await;
+
+    let tool = Some("mcp:start_workflow_run".to_string());
+    let start = |req: RunRequest, tool: Option<String>| {
+        drive(
+            StartRunOperation::new(alice, runs.serving(), req).for_tool(tool),
+            context,
+        )
+    };
+    let pin_req = || {
+        let mut req = runs.request(None, json!({"message": "Hola"}));
+        req.inputs.push(PinnedInput {
+            name: "reads".into(),
+            bucket: "shared".into(),
+            key: "pinned.txt".into(),
+            version_id: ver_pin,
+            source_node_id: None,
+        });
+        req
+    };
+    let val_req = || runs.request(None, json!({"file": "s3://shared/val.txt"}));
+    let dir_req = || runs.request(None, json!({"dir": "s3://shared/dir/"}));
+
+    // Without policies on group_b, naming the assistant tool changes nothing.
+    seed_shared_policy(&runs, Vec::new()).await;
+    assert!(start(pin_req(), tool.clone()).await.is_ok());
+    assert!(start(val_req(), tool.clone()).await.is_ok());
+    assert!(start(dir_req(), tool.clone()).await.is_ok());
+
+    // A rule forbidding mcp: refuses pinned inputs, s3:// values and folders with the tool.
+    seed_shared_policy(&runs, vec![mcp_deny("operation.startsWith('mcp:')")]).await;
+    for req in [pin_req(), val_req(), dir_req()] {
+        assert_eq!(
+            start(req.clone(), tool.clone()).await,
+            Err(CatalogError::Forbidden)
+        );
+        assert!(start(req, None).await.is_ok());
+    }
+
+    // PlanRunOperation checks pinned inputs against the tool policy too.
+    let plan = |tool: Option<String>| {
+        let ingress = runs.call_node().ingress;
+        drive(
+            PlanRunOperation::new(alice, ingress, pin_req()).for_tool(tool),
+            context,
+        )
+    };
+    assert_eq!(
+        plan(Some("mcp:plan_workflow_run".into())).await,
+        Err(CatalogError::Forbidden)
+    );
+    assert!(plan(None).await.is_ok());
+
+    // A per-key folder rule omits the blocked entry under the tool and keeps it without one.
+    let path_rule = mcp_deny("operation.startsWith('mcp:') && path.endsWith('/secret.txt')");
+    seed_shared_policy(&runs, vec![path_rule]).await;
+    let mcp_run = start(dir_req(), tool).await.unwrap().record;
+    let mcp_keys: Vec<_> = mcp_run
+        .directory_pins
+        .iter()
+        .map(|p| p.key.as_str())
+        .collect();
+    assert_eq!(mcp_keys, ["dir/a.txt"]);
+    let rest_run = start(dir_req(), None).await.unwrap().record;
+    assert_eq!(rest_run.directory_pins.len(), 2);
+
+    // A rule about the name of the folder alone keeps neither the folder nor its entries out.
+    let name_rule = mcp_deny("operation.startsWith('mcp:') && path.endsWith('/shared/dir')");
+    seed_shared_policy(&runs, vec![name_rule]).await;
+    let named = start(dir_req(), Some("mcp:start_workflow_run".into())).await;
+    assert_eq!(named.unwrap().record.directory_pins.len(), 2);
+}
+
+// A link in a bucket that allows assistants does not lead one into a group that forbids them, as a
+// pinned input, a value, an entry of a folder or in a plan. A person follows it as before.
+#[tokio::test]
+async fn tool_policy_links() {
+    use super::plan::PlanRunOperation;
+    use aruna_core::structs::storage::link::LinkTarget;
+    use aruna_core::structs::storage::replication::VersionedObjectArn;
+    let runs = runs().await;
+    let (context, alice) = (&runs.fixture.context, &runs.fixture.alice);
+    for (bucket, group, owner) in [
+        ("shared", runs.fixture.group_b, runs.fixture.bob.user_id),
+        ("open", runs.fixture.group_a, alice.user_id),
+    ] {
+        aruna_runner::testing::seed_bucket(context, bucket, group, owner, Vec::new()).await;
+    }
+    let version = |seed: u8| Ulid::from_bytes([seed; 16]);
+    let link = |bucket: &str, key: &str, version, group_id| {
+        let target = LinkTarget {
+            arn: VersionedObjectArn {
+                realm_id: alice.realm_id,
+                node_id: runs.fixture.node,
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                version,
+            },
+            group_id,
+        };
+        Some(target.binding())
+    };
+    let (group_a, group_b) = (runs.fixture.group_a, runs.fixture.group_b);
+    seed_object(&runs, "shared", "secret.txt", version(91)).await;
+    let secret = link("shared", "secret.txt", version(91), group_b);
+    seed_version(&runs, ("open", "alias.txt", version(92)), secret.clone()).await;
+    seed_version(&runs, ("open", "dir/alias.txt", version(93)), secret).await;
+    seed_object(&runs, "open", "dir/plain.txt", version(94)).await;
+    let alias = link("open", "alias.txt", version(92), group_a);
+    seed_version(&runs, ("open", "twice.txt", version(95)), alias).await;
+    let circle = link("open", "circle.txt", version(96), group_a);
+    seed_version(&runs, ("open", "circle.txt", version(96)), circle).await;
+    seed_shared_policy(&runs, vec![mcp_deny("operation.startsWith('mcp:')")]).await;
+
+    let start = |req: RunRequest, tool: Option<&str>| {
+        let start = StartRunOperation::new(alice, runs.serving(), req);
+        drive(start.for_tool(tool.map(str::to_string)), context)
+    };
+    let pinned = |key: &str, version_id| {
+        let mut req = runs.request(None, json!({"message": "Hola"}));
+        req.inputs.push(PinnedInput {
+            name: "reads".into(),
+            bucket: "open".into(),
+            key: key.into(),
+            version_id,
+            source_node_id: None,
+        });
+        req
+    };
+    let value = runs.request(None, json!({"file": "s3://open/alias.txt"}));
+    let tool = Some("mcp:start_workflow_run");
+    for req in [
+        pinned("alias.txt", version(92)),
+        pinned("twice.txt", version(95)),
+        value,
+    ] {
+        assert_eq!(start(req.clone(), tool).await, Err(CatalogError::Forbidden));
+        assert!(start(req, None).await.is_ok());
+    }
+    assert!(start(pinned("circle.txt", version(96)), tool).await.is_ok());
+
+    for (tool, keys) in [
+        (tool, vec!["dir/plain.txt"]),
+        (None, vec!["dir/alias.txt", "dir/plain.txt"]),
+    ] {
+        let folder = runs.request(None, json!({"dir": "s3://open/dir/"}));
+        let pins = start(folder, tool).await.unwrap().record.directory_pins;
+        let mut found: Vec<_> = pins.iter().map(|pin| pin.key.as_str()).collect();
+        found.sort();
+        assert_eq!(found, keys);
+    }
+
+    let plan = |tool: Option<&str>| {
+        let request = pinned("alias.txt", version(92));
+        let plan = PlanRunOperation::new(alice, runs.call_node().ingress, request);
+        drive(plan.for_tool(tool.map(str::to_string)), context)
+    };
+    let refused = plan(Some("mcp:plan_workflow_run")).await;
+    assert_eq!(refused, Err(CatalogError::Forbidden));
+    assert!(plan(None).await.is_ok());
+}
+
+// Repeat and resume refuse a run that read a bucket whose group forbids mcp: when called from
+// an assistant tool, and succeed without a tool.
+#[tokio::test]
+async fn tool_policy_follow() {
+    use super::control::{Follow, FollowRunOperation};
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = &runs.fixture.alice;
+    aruna_runner::testing::seed_bucket(
+        context,
+        "shared",
+        runs.fixture.group_b,
+        runs.fixture.bob.user_id,
+        Vec::new(),
+    )
+    .await;
+    let ver = Ulid::from_bytes([85; 16]);
+    seed_object(&runs, "shared", "val.txt", ver).await;
+    seed_shared_policy(&runs, Vec::new()).await;
+
+    let req = runs.request(None, json!({"file": "s3://shared/val.txt"}));
+    let mut source = runs.start(alice, req).await.unwrap().record;
+    source.state = RunState::Succeeded;
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(source.run_id).to_vec(),
+        source.to_bytes().unwrap(),
+    )
+    .await;
+
+    seed_shared_policy(&runs, vec![mcp_deny("operation.startsWith('mcp:')")]).await;
+    for (how, tool) in [
+        (Follow::Repeat, "mcp:repeat_workflow_run"),
+        (Follow::Resume, "mcp:resume_workflow_run"),
+    ] {
+        let refused = drive(
+            FollowRunOperation::new(alice, runs.serving(), source.run_id, how)
+                .for_tool(Some(tool.to_string())),
+            context,
+        )
+        .await;
+        assert_eq!(refused, Err(CatalogError::Forbidden), "{how:?}");
+        let allowed = drive(
+            FollowRunOperation::new(alice, runs.serving(), source.run_id, how),
+            context,
+        )
+        .await;
+        assert!(allowed.is_ok(), "{how:?}: {allowed:?}");
+    }
 }

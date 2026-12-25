@@ -168,7 +168,7 @@ chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 cmac = "0.8.0"
 # Pinned to craqle 0.3.2 main (search fixes) and Irokle 0.3.2; resolves the irokle below.
-craqle = { git = "https://github.com/arunaengine/craqle", rev = "b83a3c4d6f3009a5edf9f47a991e881017b59409", features = [
+craqle = { git = "https://github.com/arunaengine/craqle", rev = "ad2cb3fee05fcba00508a8dab6c9a0e027d0c7de", features = [
     "iroh",
     "shacl-core",
 ] }

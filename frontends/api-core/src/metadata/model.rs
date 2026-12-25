@@ -12,6 +12,7 @@ use aruna_core::metadata::{
 };
 use aruna_core::structs::storage::dataset_location::DatasetLocation;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_ops_data::metadata::left_out::UnknownProperties;
 use aruna_ops_data::metadata::profile::validation::MetadataProfilePreview;
 use aruna_ops_data::metadata::public_preview::RestrictedFilesPreview;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,25 @@ pub struct MetadataDocumentSummary {
     pub updated_at: String,
     /// The newest accepted event, usable as `expected_revision` for a later replace.
     pub revision: Option<String>,
+    /// Property names of the crate just saved that no context defines, so they are not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_properties: Option<UnknownPropertiesBody>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[schema(as = UnknownProperties)]
+pub struct UnknownPropertiesBody {
+    /// The first 50 names in alphabetical order.
+    pub names: Vec<String>,
+    /// How many there are.
+    pub total: usize,
+}
+
+impl From<UnknownProperties> for UnknownPropertiesBody {
+    fn from(unknown: UnknownProperties) -> Self {
+        let UnknownProperties { names, total } = unknown;
+        Self { names, total }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -758,6 +778,17 @@ impl From<&MetadataRegistryRecord> for MetadataDocumentSummary {
             created_at: format_timestamp_ms(record.created_at_ms),
             updated_at: format_timestamp_ms(record.updated_at_ms),
             revision: Some(record.last_event_id.to_string()),
+            unknown_properties: None,
+        }
+    }
+}
+
+impl MetadataDocumentSummary {
+    /// The summary of a crate just saved, with the names that `unknown` found in it.
+    pub fn saved(record: &MetadataRegistryRecord, unknown: Option<UnknownProperties>) -> Self {
+        Self {
+            unknown_properties: unknown.map(Into::into),
+            ..Self::from(record)
         }
     }
 }
@@ -774,6 +805,7 @@ impl From<&MetadataPathWinner> for MetadataDocumentSummary {
             created_at: format_timestamp_ms(winner.created_at_ms),
             updated_at: format_timestamp_ms(winner.updated_at_ms),
             revision: None,
+            unknown_properties: None,
         }
     }
 }

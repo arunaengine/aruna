@@ -21,6 +21,7 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
 use aruna_core::structs::storage::group_backend::GroupStorage;
+use aruna_core::structs::storage::outboard::{OUTBOARD_MIN_SIZE, drop_outboard_work};
 use aruna_core::structs::storage::proof::{proof_id, proof_keys};
 use aruna_core::types::{Key, Value};
 use thiserror::Error;
@@ -344,13 +345,14 @@ impl ReclaimBlobOperation {
         if location.is_external() {
             return self.debit_usage();
         }
-        let work = (BlobCleanupWork::DeleteBlob { location }).to_bytes()?;
-        let row = (
-            BLOB_CLEANUP_KEYSPACE,
-            self.ids.mint(self.now_ms).to_bytes().to_vec().into(),
-            work.into(),
-        );
-        self.call(ReclaimState::QueueCleanup, IoCall::Write(vec![row]))
+        let outboard = drop_outboard_work(&location, OUTBOARD_MIN_SIZE);
+        let delete = BlobCleanupWork::DeleteBlob { location };
+        let mut rows = Vec::with_capacity(2);
+        for work in std::iter::once(delete).chain(outboard) {
+            let key = self.ids.mint(self.now_ms).to_bytes().to_vec().into();
+            rows.push((BLOB_CLEANUP_KEYSPACE, key, work.to_bytes()?.into()));
+        }
+        self.call(ReclaimState::QueueCleanup, IoCall::Write(rows))
     }
 
     fn debit_usage(&mut self) -> Turn {

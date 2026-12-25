@@ -81,6 +81,7 @@ pub struct RunPlan {
 pub struct PlanRunOperation {
     auth: AuthContext,
     token: Option<AuthToken>,
+    tool: Option<String>,
     node: IngressNode,
     request: RunRequest,
     source: Option<(WorkflowSource, String, Option<WorkflowLanguage>)>,
@@ -263,6 +264,7 @@ impl PlanRunOperation {
         Self {
             auth: auth.clone(),
             token: None,
+            tool: None,
             node,
             request,
             source: None,
@@ -283,6 +285,12 @@ impl PlanRunOperation {
 
     pub fn with_token(mut self, token: Option<AuthToken>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// Judges pinned input bucket policies for `tool` in addition to `rest`.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
         self
     }
 
@@ -363,7 +371,9 @@ impl PlanRunOperation {
                 local,
                 (&input.bucket, &input.key),
                 Permission::READ,
-            );
+            )
+            .for_tool(self.tool.clone())
+            .at_version(input.version_id);
             self.step = PlanStep::Inputs;
             return Ok(Next::Call(IoCall::child(access)));
         }
@@ -600,7 +610,8 @@ impl PlanRunOperation {
             return self.next_seed();
         };
         let preview = PreviewPlanOperation::new(self.node.clone(), spec, self.auth.clone())
-            .with_token(self.token.clone());
+            .with_token(self.token.clone())
+            .for_tool(self.tool.clone());
         self.step = PlanStep::Preview(key);
         Ok(Next::Call(IoCall::child(preview)))
     }

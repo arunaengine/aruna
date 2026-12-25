@@ -41,6 +41,8 @@ pub(super) struct InputCaller {
     pub(super) path_restrictions: Option<Vec<PathRestriction>>,
     /// The submitter's own session, which the request policies of its input reads see.
     pub(super) session: Option<SessionRef>,
+    /// The assistant tool that submits the job, which the policies of its inputs judge too.
+    pub(super) tool: Option<String>,
 }
 
 impl InputCaller {
@@ -77,7 +79,7 @@ impl InputCaller {
             key: key.to_string(),
             operation: READ_OPERATION.to_string(),
         };
-        SourceReadOperation::new(self.auth(), object)
+        SourceReadOperation::new(self.auth(), object).for_tool(self.tool.clone())
     }
 }
 
@@ -484,6 +486,7 @@ mod tests {
             local: node(1),
             path_restrictions: None,
             session: None,
+            tool: None,
         }
     }
 
