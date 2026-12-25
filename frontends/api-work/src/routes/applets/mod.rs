@@ -18,7 +18,7 @@ pub mod wire;
 
 use std::sync::Arc;
 
-use aruna_core::applet::record::{Applet, Serving};
+use aruna_core::applet::record::{Applet, Lifecycle, Serving};
 use aruna_core::applet::settings::HostingSettings;
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -184,6 +184,36 @@ pub(crate) async fn serving(state: &ServerState, applet: &Applet) -> ServerResul
     Ok(applet.serving(feature, hosting_for(state, &config).is_some()))
 }
 
+/// Refuses files, drafts and source maps of an applet that is hosted elsewhere, gone or paused. A
+/// private one without a version of its own to show is gone for visitors, not for its previewers.
+pub(crate) async fn readable(state: &ServerState, applet: &Applet) -> ServerResult<Serving> {
+    if applet.host_node != state.get_node_id() {
+        return Err(ServerError::NotFound);
+    }
+    let unpublished = matches!(
+        applet.lifecycle,
+        Lifecycle::Private | Lifecycle::WaitingForApproval
+    );
+    match serving(state, applet).await? {
+        Serving::Gone if !unpublished => Err(ServerError::NotFound),
+        Serving::Paused | Serving::FeaturePaused => Err(ServerError::ServiceUnavailableReason(
+            "the applet is paused".to_string(),
+        )),
+        serving => Ok(serving),
+    }
+}
+
+/// The state shown for an applet: a copy says what its host serves, as far as the record tells.
+pub(crate) async fn listed_serving(state: &ServerState, applet: &Applet) -> ServerResult<Serving> {
+    if applet.host_node == state.get_node_id() {
+        return serving(state, applet).await;
+    }
+    let config = realm_config(state).await?;
+    let none = std::collections::BTreeSet::new();
+    let feature = resolve(&config, &none, Feature::Applets, Some(&applet.group_id)).on;
+    Ok(applet.serving(feature, true))
+}
+
 fn limit(asked: Option<usize>) -> usize {
     asked.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
@@ -194,7 +224,7 @@ mod tests {
     use crate::auth::UnrestrictedAuth;
     use crate::error::JsonBody;
     use crate::tests::realms::admin_state;
-    use aruna_core::applet::record::{Access, Applet, Embedding, Grants, Lifecycle};
+    use aruna_core::applet::record::{Access, Applet, Embedding, Grants};
     use aruna_core::applet::settings::{AppletSettings, DEFAULT_ORIGINS, HostingSettings};
     use aruna_core::effects::StorageEffect;
     use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
@@ -211,7 +241,7 @@ mod tests {
         122, 183, 44, 125, 167, 33, 133, 237, 115, 79, 206, 19,
     ];
 
-    fn sample_hosting() -> HostingSettings {
+    pub(super) fn sample_hosting() -> HostingSettings {
         HostingSettings {
             applet_domain: "apps.example.net".into(),
             edge_key_sha256: EDGE_SECRET_SHA256,
@@ -401,5 +431,71 @@ mod tests {
             matches!(err, ServerError::FeatureOff(Feature::Applets, _)),
             "expected FeatureOff for Applets, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn remote_applet_serving() {
+        use aruna_core::applet::record::applet_key;
+        use aruna_core::keyspaces::APPLETS_KEYSPACE;
+
+        let (_dir, state, admin) = admin_state().await;
+        let group = Ulid::generate();
+        let auth = aruna_runner::testing::seed_access(
+            &state.get_ctx(),
+            (state.get_realm_id(), group, state.get_node_id()),
+            "/denied",
+        )
+        .await;
+        let mut config = realm_config(&state).await.unwrap();
+        config.features.insert(Feature::Applets, applets_on());
+        save_realm(&state, admin, &config).await;
+
+        let remote = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let applet = Applet {
+            applet_id: Ulid::generate(),
+            group_id: group,
+            name: "Bakta".into(),
+            slug: "bakta".into(),
+            host: "bakta.apps.example.net".into(),
+            repository: None,
+            host_node: remote,
+            lifecycle: Lifecycle::Live,
+            access: Access::Public,
+            live: Some(1),
+            versions: Vec::new(),
+            drafts: Vec::new(),
+            grants: Grants::default(),
+            embedding: Embedding::default(),
+            guests: None,
+            domains: Vec::new(),
+            pending: None,
+            account: None,
+            role_id: None,
+            visitor_salt: [0; 32],
+            created_by: admin,
+            created_at_ms: 0,
+            revision: 1,
+            automations: Vec::new(),
+        };
+        state
+            .get_ctx()
+            .storage_handle
+            .send_storage_effect(StorageEffect::Write {
+                key_space: APPLETS_KEYSPACE,
+                key: applet_key(applet.applet_id).to_vec().into(),
+                value: applet.to_bytes().unwrap().into(),
+                txn_id: None,
+            })
+            .await;
+
+        let body = records::get_applet(
+            State(state),
+            crate::auth::RealmAuth(auth),
+            Path(applet.applet_id.to_string()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(body.serving, wire::ServingBody::Live);
     }
 }
