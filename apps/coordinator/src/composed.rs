@@ -139,6 +139,7 @@ pub fn lower_composed(text: &str, catalog: &[Value], folder: &Path) -> ComposedL
         return lowering;
     }
     lowering.graph = placed_graph(&workflow, text);
+    lowering.step_names = step_names(&workflow, &library);
     let tools = workflow.used_tools(&library);
     let report = tool_definition::graph::check(&workflow.graph_with(&tools), &tools);
     lowering.check_json = serde_json::to_value(&report).ok();
@@ -266,55 +267,59 @@ fn stripped_errors(lowering: &ComposedLowering) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepMatch {
     pub step: String,
-    /// The step id, and for a composed step the id and title of its tool, as uwe names the
-    /// tasks of a tool after its process, rule or template.
+    /// The step id, and for a step that wraps a workflow the id and title of its tool, as uwe
+    /// names such tasks after their process, rule or template.
     pub names: Vec<String>,
     pub settings: ArunaStepSettings,
 }
 
+fn step_names(workflow: &ComposedWorkflow, library: &ToolLibrary) -> BTreeMap<String, Vec<String>> {
+    let named = workflow.graph.nodes.iter().map(|node| {
+        let mut names = vec![node.id.clone()];
+        match library.get(&node.tool, Some(&node.version)) {
+            // A tool with a command of its own runs as a task that is named after its step.
+            Some(found) if found.definition.runs_command() => {
+                let own = sanitized_name(&node.id);
+                names.extend((own != node.id).then_some(own));
+            }
+            Some(found) => {
+                names.push(found.definition.id.clone());
+                names.push(found.definition.title.clone());
+            }
+            None => {}
+        }
+        (node.id.clone(), names)
+    });
+    named.collect()
+}
+
 /// The settings by step with tool names for every composed step, so sibling steps using the same
-/// tool with default settings are flagged as ambiguous rather than inheriting an override.
+/// tool with default settings are flagged as ambiguous rather than inheriting an override. A
+/// stored workflow runs from its lowered form, for which `lowered` has the names.
 pub fn step_matches(
     entry: &Path,
     settings: &BTreeMap<String, ArunaStepSettings>,
+    lowered: &BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<StepMatch>, String> {
-    if uwe::tools::composed::is_composed(entry) && !settings.is_empty() {
+    if settings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut names = lowered.clone();
+    if uwe::tools::composed::is_composed(entry) {
         let mut library = ToolLibrary::new();
         let workflow = uwe::tools::composed::load(entry, &mut library)?;
-        let mut matches = Vec::with_capacity(workflow.graph.nodes.len());
-        let mut seen = std::collections::BTreeSet::new();
-        for node in &workflow.graph.nodes {
-            let mut names = vec![node.id.clone()];
-            if let Some(found) = library.get(&node.tool, Some(&node.version)) {
-                let definition = &found.definition;
-                names.push(definition.id.clone());
-                names.push(definition.title.clone());
-            }
-            seen.insert(node.id.clone());
-            matches.push(StepMatch {
-                step: node.id.clone(),
-                names,
-                settings: settings.get(&node.id).cloned().unwrap_or_default(),
-            });
-        }
-        for (step, entry) in settings {
-            if !seen.contains(step) {
-                matches.push(StepMatch {
-                    step: step.clone(),
-                    names: vec![step.clone()],
-                    settings: entry.clone(),
-                });
-            }
-        }
-        return Ok(matches);
+        names = step_names(&workflow, &library);
     }
-    Ok((settings.iter())
-        .map(|(step, settings)| StepMatch {
-            step: step.clone(),
-            names: vec![step.clone()],
-            settings: settings.clone(),
-        })
-        .collect())
+    for step in settings.keys() {
+        let own = || vec![step.clone()];
+        names.entry(step.clone()).or_insert_with(own);
+    }
+    let matches = names.into_iter().map(|(step, names)| StepMatch {
+        settings: settings.get(&step).cloned().unwrap_or_default(),
+        step,
+        names,
+    });
+    Ok(matches.collect())
 }
 
 /// The step names allowed open network access, refusing any override whose tool aliases also

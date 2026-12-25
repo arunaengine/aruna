@@ -200,7 +200,9 @@ pub async fn pause_automation(
     summary = "Resume a paused workflow automation",
     description = r#"Resumes a paused approved workflow automation so future matching events start firings again.
 
-**Authentication**: unrestricted realm bearer token with WRITE on the automation's group."#,
+**Authentication**: unrestricted realm bearer token with WRITE on the automation's group. When the
+approver no longer administers the group, only a group administrator can resume it, and becomes
+the approver."#,
     params(("automation_id" = String, Path, description = "Automation ULID")),
     request_body = RevisionBody,
     responses(

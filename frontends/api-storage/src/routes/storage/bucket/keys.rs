@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::encryption::{
-    EncryptionStatus, RecoveryView, UnlockView, blob_refusal, change_bucket, copy_owners,
+    EncryptionStatus, RecoveryView, UnlockView, accounts_of, blob_refusal, change_bucket,
     current_status, holder_report, is_holder, key_refusal, not_encrypted, read_snapshot, refused,
     settings_refusal, unlock_view,
 };
@@ -254,6 +254,7 @@ pub async fn unlock_bucket(
         realm_id: state.get_realm_id(),
         node_id: state.get_node_id(),
         caller: auth.user_id,
+        accounts: accounts_of(&state, auth.user_id).await?,
         key: BucketKeyRef::new(bucket_id, query.generation),
         duration: query.duration_ms.map(Duration::from_millis),
         now_ms: unix_timestamp_millis(),
@@ -325,6 +326,7 @@ pub async fn extend_unlock(
         realm_id: state.get_realm_id(),
         node_id: state.get_node_id(),
         caller: auth.user_id,
+        accounts: accounts_of(&state, auth.user_id).await?,
         generation: request.generation,
         session_id,
         duration: request.duration_ms.map(Duration::from_millis),
@@ -376,6 +378,7 @@ pub async fn lock_bucket(
         realm_id: state.get_realm_id(),
         node_id: state.get_node_id(),
         caller: Some(auth.user_id),
+        accounts: accounts_of(&state, auth.user_id).await?,
         session: None,
         now_ms,
     };
@@ -423,7 +426,7 @@ pub async fn list_holders(
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(bucket): Path<String>,
 ) -> ServerResult<Json<HoldersResponse>> {
-    let snapshot = holder_snapshot(&state, &auth, &bucket).await?;
+    let (snapshot, _) = holder_snapshot(&state, &auth, &bucket).await?;
     let report = holder_report(&state, &snapshot)
         .await
         .ok_or_else(not_encrypted)?;
@@ -645,8 +648,7 @@ pub async fn my_copies(
     Path(bucket): Path<String>,
     Query(query): Query<CopiesQuery>,
 ) -> ServerResult<Json<CopiesResponse>> {
-    let snapshot = holder_snapshot(&state, &auth, &bucket).await?;
-    let owners = copy_owners(&state, auth.user_id).await?;
+    let (snapshot, owners) = holder_snapshot(&state, &auth, &bucket).await?;
     let copies = snapshot
         .copies
         .iter()
@@ -743,7 +745,7 @@ pub async fn bucket_audit(
         .map(|cursor| parse_ulid(cursor, "cursor"))
         .transpose()?;
     let limit = query.limit.unwrap_or(AUDIT_PAGE).clamp(1, AUDIT_MAX);
-    let snapshot = holder_snapshot(&state, &auth, &bucket).await?;
+    let (snapshot, _) = holder_snapshot(&state, &auth, &bucket).await?;
     let Some(bucket_id) = snapshot.settings.bucket_id else {
         return Ok(Json(AuditResponse {
             events: Vec::new(),
@@ -815,18 +817,20 @@ fn parse_ulid(value: &str, field: &str) -> ServerResult<Ulid> {
     Ulid::from_string(value).map_err(|_| ServerError::BadRequestReason(format!("invalid {field}")))
 }
 
-/// A bucket's snapshot after the caller proved holder or group-admin authority.
+/// A bucket's snapshot and the caller's accounts, after they proved holder or group-admin
+/// authority.
 async fn holder_snapshot(
     state: &ServerState,
     auth: &AuthContext,
     bucket: &str,
-) -> ServerResult<KeySnapshot> {
+) -> ServerResult<(KeySnapshot, Vec<UserId>)> {
     let group_id = bucket_info(state, bucket).await?.group_id;
     let snapshot = read_snapshot(state, bucket, group_id).await?;
-    if !is_holder(&snapshot, auth.user_id) {
+    let accounts = accounts_of(state, auth.user_id).await?;
+    if !is_holder(&snapshot, auth.user_id, &accounts) {
         return Err(forbidden_holder());
     }
-    Ok(snapshot)
+    Ok((snapshot, accounts))
 }
 
 fn forbidden_holder() -> ServerError {

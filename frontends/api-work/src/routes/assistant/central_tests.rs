@@ -685,3 +685,37 @@ async fn busy_charge_retries() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(response.headers().contains_key(header::RETRY_AFTER));
 }
+
+#[tokio::test]
+async fn central_get_refused() {
+    let fixture = fixture().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let router = Router::new().route(
+        "/v1/models",
+        axum::routing::get(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                axum::Json(serde_json::json!({"data": [{"id": "withheld-model"}]}))
+            }
+        }),
+    );
+    let (base_url, _handle) = spawn_mock(router).await;
+    set_up(&fixture, &base_url, Some(0)).await;
+
+    let request = Request::builder()
+        .method("GET")
+        .body(Body::empty())
+        .unwrap();
+    let answer = crate::routes::assistant::proxy::proxy_get(
+        State(fixture.state.clone()),
+        Extension(Some(fixture.member.clone())),
+        Path(("central".to_string(), "v1/models".to_string())),
+        request,
+    )
+    .await;
+
+    assert!(matches!(answer, Err(ServerError::NotFound)), "{answer:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}

@@ -38,10 +38,11 @@ async fn previewed(state: &ServerState, headers: &HeaderMap, id: &str) -> Server
     let load = drive(LoadAppletOperation::new(id), &state.get_ctx()).await;
     let applet = load.map_err(applet_error)?.ok_or(ServerError::NotFound)?;
     let visitor = visitor(state, headers, id).await;
-    match previewer(state, &applet, visitor.as_ref()).await {
-        true => Ok(applet),
-        false => Err(ServerError::NotFound),
+    if !previewer(state, &applet, visitor.as_ref()).await {
+        return Err(ServerError::NotFound);
     }
+    super::readable(state, &applet).await?;
+    Ok(applet)
 }
 
 /// The manifest of draft `build` once its build was captured.
@@ -84,7 +85,8 @@ applet's creator or an approver in `X-Aruna-Visitor`.
             example = json!({"version": 3, "sources": ["src/App.vue"], "mappings": "AAAA"})),
         (status = 304, description = "The edge holds this source map already"),
         (status = 401, description = "No valid edge key", body = ErrorResponse),
-        (status = 404, description = "No such applet, version or source map, or no preview right", body = ErrorResponse)
+        (status = 404, description = "No such applet, version or source map, or no preview right", body = ErrorResponse),
+        (status = 503, description = "Applets are switched off, or this node hosts none", body = ErrorResponse)
     )
 )]
 pub async fn version_map(
@@ -124,7 +126,8 @@ applet's creator or an approver in `X-Aruna-Visitor`.
         (status = 200, description = "The file bytes with their content type", content_type = "application/octet-stream", body = Vec<u8>),
         (status = 304, description = "The edge holds this file already"),
         (status = 401, description = "No valid edge key", body = ErrorResponse),
-        (status = 404, description = "No such applet, draft or file, or no preview right", body = ErrorResponse)
+        (status = 404, description = "No such applet, draft or file, or no preview right", body = ErrorResponse),
+        (status = 503, description = "Applets are switched off, or this node hosts none", body = ErrorResponse)
     )
 )]
 pub async fn draft_file(
@@ -162,7 +165,8 @@ applet's creator or an approver in `X-Aruna-Visitor`.
             example = json!({"version": 3, "sources": ["src/App.vue"], "mappings": "AAAA"})),
         (status = 304, description = "The edge holds this source map already"),
         (status = 401, description = "No valid edge key", body = ErrorResponse),
-        (status = 404, description = "No such applet, draft or source map, or no preview right", body = ErrorResponse)
+        (status = 404, description = "No such applet, draft or source map, or no preview right", body = ErrorResponse),
+        (status = 503, description = "Applets are switched off, or this node hosts none", body = ErrorResponse)
     )
 )]
 pub async fn draft_map(
@@ -173,4 +177,171 @@ pub async fn draft_map(
     let applet = previewed(&state, &headers, &id).await?;
     let manifest = draft_manifest(&applet, &build)?;
     serve_map(&state, (&applet, &headers), &manifest).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::signin::{CodeRequest, RedeemRequest, redeem_code, signin_code};
+    use super::super::tests::EDGE_SECRET_SHA256;
+    use super::*;
+    use crate::auth::UnrestrictedAuth;
+    use crate::error::JsonBody;
+    use crate::tests::realms::admin_state;
+    use aruna_core::applet::record::{Access, Embedding, Grants, Lifecycle, Serving, applet_key};
+    use aruna_core::applet::settings::{AppletSettings, DEFAULT_ORIGINS, HostingSettings};
+    use aruna_core::keyspaces::{APPLETS_KEYSPACE, REALM_CONFIG_KEYSPACE};
+    use aruna_core::structs::identity::auth::{Actor, AuthContext};
+    use aruna_core::structs::identity::features::{Feature, FeatureMode};
+    use aruna_runner::testing::write_value;
+
+    // A private or paused applet still previews, not once applets are switched off or it is
+    // taken down.
+    #[tokio::test]
+    async fn previews_private_applet() {
+        let (_dir, base, admin) = admin_state().await;
+        let hosting = HostingSettings {
+            applet_domain: "apps.example.net".into(),
+            edge_key_sha256: EDGE_SECRET_SHA256,
+            custom_domains: true,
+            guests: false,
+            embedding: false,
+            max_origins: DEFAULT_ORIGINS,
+            portal_origin: Some("https://portal.example.org".into()),
+            protected_hosts: Vec::new(),
+        };
+        let state = Arc::new((*base).clone().with_applets(AppletSettings {
+            hosting: Some(hosting),
+            building: None,
+        }));
+        let actor = Actor {
+            node_id: state.get_node_id(),
+            user_id: admin,
+            realm_id: state.get_realm_id(),
+        };
+        let mut config = super::super::realm_config(&state).await.unwrap();
+        config.features.insert(
+            Feature::Applets,
+            FeatureMode::Scoped {
+                default: true,
+                groups: Default::default(),
+            },
+        );
+        write_value(
+            &state.get_ctx().storage_handle,
+            REALM_CONFIG_KEYSPACE,
+            state.get_realm_id().as_bytes().to_vec(),
+            config.to_bytes(&actor).unwrap(),
+        )
+        .await;
+
+        let mut applet = Applet {
+            applet_id: Ulid::generate(),
+            group_id: Ulid::generate(),
+            name: "Bakta".into(),
+            slug: "bakta".into(),
+            host: "bakta.apps.example.net".into(),
+            repository: None,
+            host_node: state.get_node_id(),
+            lifecycle: Lifecycle::Private,
+            access: Access::Private,
+            live: None,
+            versions: Vec::new(),
+            drafts: Vec::new(),
+            grants: Grants::default(),
+            embedding: Embedding::default(),
+            guests: None,
+            domains: Vec::new(),
+            pending: None,
+            account: None,
+            role_id: None,
+            visitor_salt: [0; 32],
+            created_by: admin,
+            created_at_ms: 0,
+            revision: 1,
+            automations: Vec::new(),
+        };
+        let key = applet_key(applet.applet_id);
+        write_value(
+            &state.get_ctx().storage_handle,
+            APPLETS_KEYSPACE,
+            key.clone(),
+            applet.to_bytes().unwrap(),
+        )
+        .await;
+        assert_eq!(
+            super::super::serving(&state, &applet).await.unwrap(),
+            Serving::Gone
+        );
+
+        let auth = AuthContext::new(admin, state.get_realm_id());
+        let minted = signin_code(
+            State(state.clone()),
+            UnrestrictedAuth(auth),
+            Path(applet.applet_id.to_string()),
+            JsonBody(CodeRequest {
+                host: applet.host.clone(),
+                preview: true,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-aruna-edge-key", "edge-secret".parse().unwrap());
+        let redeemed = redeem_code(
+            State(state.clone()),
+            headers.clone(),
+            JsonBody(RedeemRequest {
+                code: minted.code,
+                host: applet.host.clone(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        headers.insert("x-aruna-visitor", redeemed.visitor_token.parse().unwrap());
+
+        let id = applet.applet_id.to_string();
+        assert!(previewed(&state, &headers, &id).await.is_ok());
+
+        applet.lifecycle = Lifecycle::Paused;
+        write_value(
+            &state.get_ctx().storage_handle,
+            APPLETS_KEYSPACE,
+            key.clone(),
+            applet.to_bytes().unwrap(),
+        )
+        .await;
+        assert!(previewed(&state, &headers, &id).await.is_ok());
+
+        let off = FeatureMode::Scoped {
+            default: false,
+            groups: Default::default(),
+        };
+        config.features.insert(Feature::Applets, off);
+        write_value(
+            &state.get_ctx().storage_handle,
+            REALM_CONFIG_KEYSPACE,
+            state.get_realm_id().as_bytes().to_vec(),
+            config.to_bytes(&actor).unwrap(),
+        )
+        .await;
+        assert!(matches!(
+            previewed(&state, &headers, &id).await,
+            Err(ServerError::ServiceUnavailableReason(_))
+        ));
+
+        applet.take_down(None).unwrap();
+        write_value(
+            &state.get_ctx().storage_handle,
+            APPLETS_KEYSPACE,
+            key,
+            applet.to_bytes().unwrap(),
+        )
+        .await;
+        assert!(matches!(
+            previewed(&state, &headers, &id).await,
+            Err(ServerError::NotFound)
+        ));
+    }
 }

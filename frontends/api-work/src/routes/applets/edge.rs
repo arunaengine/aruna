@@ -295,7 +295,8 @@ token in `X-Aruna-Visitor` where the version needs a visitor.
         (status = 304, description = "The edge holds this file already"),
         (status = 401, description = "No valid edge key", body = ErrorResponse),
         (status = 403, description = "The visitor may not see this version", body = ErrorResponse),
-        (status = 404, description = "No such applet, version or file", body = ErrorResponse)
+        (status = 404, description = "No such applet, version or file", body = ErrorResponse),
+        (status = 503, description = "Applets are switched off, or this node hosts none", body = ErrorResponse)
     )
 )]
 pub async fn version_file(
@@ -309,12 +310,14 @@ pub async fn version_file(
     let id = applet_id(&id)?;
     let load = drive(LoadAppletOperation::new(id), &state.get_ctx()).await;
     let applet = load.map_err(applet_error)?.ok_or(ServerError::NotFound)?;
+    let serving = super::readable(&state, &applet).await?;
     let entry = applet
         .version(version)
         .ok_or(ServerError::NotFound)?
         .clone();
     let visitor = visitor(&state, &headers, id).await;
-    let live = applet.live == Some(version) && entry.state == VersionState::Approved;
+    let live = matches!(serving, Serving::Live { version: live } if live == version)
+        && entry.state == VersionState::Approved;
     let allowed = match (live, applet.access) {
         (_, _) if entry.state == VersionState::TakenDown => false,
         (true, Access::Public) => true,
@@ -495,6 +498,10 @@ mod tests {
     // still gets only its own slots.
     #[tokio::test]
     async fn visitor_slots_counted() {
+        use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+        use aruna_core::structs::identity::auth::Actor;
+        use aruna_core::structs::identity::features::{Feature, FeatureMode};
+
         let node = node_state().await;
         let mut hosting = settings(None, false);
         hosting.edge_key_sha256 = EDGE_SECRET_SHA256;
@@ -502,6 +509,26 @@ mod tests {
             hosting: Some(hosting),
             building: None,
         }));
+        let actor = Actor {
+            node_id: state.get_node_id(),
+            user_id: node.owner.user_id,
+            realm_id: state.get_realm_id(),
+        };
+        let mut config = super::super::realm_config(&state).await.unwrap();
+        config.features.insert(
+            Feature::Applets,
+            FeatureMode::Scoped {
+                default: true,
+                groups: Default::default(),
+            },
+        );
+        write(
+            &state,
+            REALM_CONFIG_KEYSPACE,
+            state.get_realm_id().as_bytes().to_vec(),
+            config.to_bytes(&actor).unwrap(),
+        )
+        .await;
         let info = crate::lookup::bucket_info(&state, BUCKET).await.unwrap();
         let store = |key: &str, text: String| {
             let input = WriteObjectInput {
@@ -519,6 +546,7 @@ mod tests {
         };
         let script = store("app.js", "run()".into()).await;
         let mut applet = sample(Access::Public);
+        applet.host_node = state.get_node_id();
         applet.created_by = node.owner.user_id;
         let manifest = VersionManifest {
             applet_id: applet.applet_id,
@@ -579,5 +607,121 @@ mod tests {
         let refused = read("203.0.113.8").await.map(|response| response.status());
         let full = matches!(refused, Err(ServerError::ServiceUnavailableReason(_)));
         assert!(full, "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn refuses_taken_down() {
+        use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+        use aruna_core::structs::identity::auth::Actor;
+        use aruna_core::structs::identity::features::{Feature, FeatureMode};
+
+        let node = node_state().await;
+        let mut hosting = settings(None, false);
+        hosting.edge_key_sha256 = EDGE_SECRET_SHA256;
+        let state = Arc::new((*node.state).clone().with_applets(AppletSettings {
+            hosting: Some(hosting),
+            building: None,
+        }));
+        let actor = Actor {
+            node_id: state.get_node_id(),
+            user_id: node.owner.user_id,
+            realm_id: state.get_realm_id(),
+        };
+        let mut config = super::super::realm_config(&state).await.unwrap();
+        config.features.insert(
+            Feature::Applets,
+            FeatureMode::Scoped {
+                default: true,
+                groups: Default::default(),
+            },
+        );
+        write(
+            &state,
+            REALM_CONFIG_KEYSPACE,
+            state.get_realm_id().as_bytes().to_vec(),
+            config.to_bytes(&actor).unwrap(),
+        )
+        .await;
+        let info = crate::lookup::bucket_info(&state, BUCKET).await.unwrap();
+        let store = |key: &str, text: String| {
+            let input = WriteObjectInput {
+                node_id: None,
+                bucket: BUCKET.into(),
+                key: key.into(),
+                text,
+                content_type: None,
+            };
+            let (state, owner, info) = (&state, &node.owner, &info);
+            async move {
+                store_text(state, owner, info, input, Default::default())
+                    .await
+                    .unwrap()
+            }
+        };
+        let script = store("app.js", "run()".into()).await;
+        let mut applet = sample(Access::Public);
+        applet.host_node = state.get_node_id();
+        applet.created_by = node.owner.user_id;
+        let manifest = VersionManifest {
+            applet_id: applet.applet_id,
+            version: 1,
+            commit: None,
+            lockfile_blake3: None,
+            packages: Vec::new(),
+            files: vec![ManifestFile {
+                path: "app.js".into(),
+                node: applet.host_node,
+                bucket: script.bucket,
+                key: script.key,
+                version_id: script.version_id,
+                blake3: "00".into(),
+                content_type: "text/javascript".into(),
+                size_bytes: script.size,
+            }],
+            source_map: None,
+        };
+        let manifest = store("manifest.json", serde_json::to_string(&manifest).unwrap()).await;
+        applet.versions.push(VersionRef {
+            version: 1,
+            commit: None,
+            manifest: PinnedObject {
+                node: applet.host_node,
+                bucket: manifest.bucket,
+                key: manifest.key,
+                version_id: manifest.version_id,
+                blake3: "00".into(),
+            },
+            state: VersionState::Approved,
+            created_by: applet.created_by,
+            created_at_ms: 0,
+            approved_by: Some(applet.created_by),
+        });
+        let key = applet_key(applet.applet_id).to_vec();
+        write(
+            &state,
+            APPLETS_KEYSPACE,
+            key.clone(),
+            applet.to_bytes().unwrap(),
+        )
+        .await;
+
+        let applet_id = applet.applet_id;
+        let read = || {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-aruna-edge-key", "edge-secret".parse().unwrap());
+            let path = Path((applet_id.to_string(), 1));
+            let query = Query(FileQuery {
+                path: "/app.js".into(),
+            });
+            version_file(State(state.clone()), headers, path, query)
+        };
+        assert!(matches!(
+            read().await.map(|r| r.status()),
+            Ok(StatusCode::OK)
+        ));
+        applet.take_down(None).unwrap();
+        write(&state, APPLETS_KEYSPACE, key, applet.to_bytes().unwrap()).await;
+        let taken = read().await.map(|response| response.status());
+        assert!(matches!(taken, Err(ServerError::NotFound)), "{taken:?}");
     }
 }

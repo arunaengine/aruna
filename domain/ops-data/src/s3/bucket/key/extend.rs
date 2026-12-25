@@ -5,7 +5,9 @@
 
 use crate::s3::bucket::audit_retry::{AuditError, AuditWrite, KeepAudit};
 use crate::s3::bucket::key::lock::{answers_timer, lock_timer};
-use crate::s3::bucket::key::rows::{SettingsError, authority_keys, parse_authority};
+use crate::s3::bucket::key::rows::{
+    SettingsError, authority_keys, grant_reads, names_holder, parse_authority,
+};
 use crate::s3::object::put::abe::keyed;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect};
@@ -13,13 +15,10 @@ use aruna_core::errors::{BlobError, ConversionError, StorageError};
 use aruna_core::events::{BlobEvent, Event};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::BUCKET_HOLDER_KEYSPACE;
 use aruna_core::operation::Operation;
-use aruna_core::rows::read_row;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::encryption::{
-    BucketHolder, BucketKeyError, BucketKeyRef, HolderOrigin, KeyTicket, UnlockStatus,
-    deadline_after,
+    BucketKeyError, BucketKeyRef, KeyTicket, UnlockStatus, deadline_after,
 };
 use aruna_core::structs::storage::key_audit::{AuditAction, AuditOutcome, BucketAuditRecord};
 use aruna_core::task::TaskEffect;
@@ -71,6 +70,7 @@ pub struct ExtendInput {
     pub realm_id: RealmId,
     pub node_id: NodeId,
     pub caller: UserId,
+    pub accounts: Vec<UserId>,
     pub generation: u64,
     pub session_id: Ulid,
     pub duration: Option<Duration>,
@@ -119,7 +119,7 @@ impl Operation for ExtendBucketOperation {
     fn next(&mut self, result: IoResult) -> ExtendTurn {
         match self.step {
             ExtendStep::ReadBucket => self.authorize(result.values()?),
-            ExtendStep::ReadGrant => self.grant_read(result.value()?),
+            ExtendStep::ReadGrant => self.grants_read(result.values()?),
             // The intent must survive a crash before the registry moves the deadline.
             ExtendStep::WriteIntent => {
                 result.child::<(), StorageError>()??;
@@ -172,21 +172,17 @@ impl ExtendBucketOperation {
         let bucket_id = state.settings.bucket_id.ok_or(ExtendError::NotEncrypted)?;
         self.key = Some(BucketKeyRef::new(bucket_id, self.input.generation));
         let caller = self.input.caller;
-        if state.info.created_by == caller || state.admins.contains(&caller) {
+        if self.input.accounts.contains(&state.info.created_by) || state.admins.contains(&caller) {
             return self.check_session();
         }
-        let grant = [&bucket_id.to_bytes()[..], &caller.to_storage_key()].concat();
-        let read = read_row(BUCKET_HOLDER_KEYSPACE, grant);
-        self.call(ExtendStep::ReadGrant, read)
+        let reads = grant_reads(bucket_id, &self.input.accounts);
+        self.call(ExtendStep::ReadGrant, IoCall::Read(reads))
     }
 
-    fn grant_read(&mut self, value: Option<Value>) -> ExtendTurn {
-        let grant = value
-            .map(|value| BucketHolder::from_bytes(&value))
-            .transpose()?;
-        match grant {
-            Some(grant) if grant.origin == HolderOrigin::Explicit => self.check_session(),
-            _ => Err(ExtendError::NotHolder),
+    fn grants_read(&mut self, grants: Vec<Option<Value>>) -> ExtendTurn {
+        match names_holder(grants)? {
+            true => self.check_session(),
+            false => Err(ExtendError::NotHolder),
         }
     }
 

@@ -1396,4 +1396,65 @@ async fn keeps_ended_history() {
     assert_eq!(drive(write(&copy), context).await, Ok(1));
     copy.state = RunState::Succeeded;
     assert_eq!(drive(write(&copy), context).await, Ok(1));
+    // The same for a run of another group's workflow that this node holds: it stays untouched.
+    let mut foreign = copy_of(&runs.started().await, gone);
+    foreign.run_id = Ulid::from_bytes([78; 16]);
+    foreign.lineage = foreign.run_id;
+    foreign.group_id = runs.fixture.group_b;
+    let refused = drive(write(&foreign), context).await;
+    assert_eq!(refused, Err(CatalogError::Forbidden));
+    foreign.state = RunState::Succeeded;
+    assert_eq!(drive(write(&foreign), context).await, Ok(1));
+}
+
+// The workflow goes along with a run of its own group only.
+#[test]
+fn sends_own_workflow() {
+    let record = super::super::tests::sample_run();
+    let mut config = RealmConfigDocument::new(record.realm_id, Vec::new(), 3);
+    for node_id in [aruna_ops_identity::testing::node(1), record.node_id] {
+        config.ensure_node(node_id, RealmNodeKind::Server);
+    }
+    config.seed_default_placement();
+    for (group_id, sent) in [(record.group_id, true), (Ulid::from_bytes([5; 16]), false)] {
+        let workflow = WorkflowRecord {
+            workflow_id: record.workflow_id,
+            group_id,
+            name: "echo".into(),
+            description: None,
+            language: StoredWorkflowLanguage::Cwl,
+            visibility: aruna_core::structs::execution::workflow::WorkflowVisibility::Public,
+            version_count: 1,
+            edam_formats: Vec::new(),
+            created_by: record.created_by,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            automation_id: None,
+        };
+        let rows = vec![
+            Some(workflow.to_bytes().unwrap().into()),
+            Some(b"version".to_vec().into()),
+            None,
+        ];
+        let local = (record.node_id, record.realm_id);
+        let mut send = ReplicateLogOperation::new(record.run_id, local, 0);
+        send.first().unwrap();
+        let stored = IoResult::Values(vec![Some(record.to_bytes().unwrap().into())]);
+        send.next(stored).unwrap();
+        let config = ChildOutcome::new(Ok::<_, GetConfigError>(config.clone()));
+        send.next(IoResult::Child(config)).unwrap();
+        send.next(IoResult::Values(rows)).unwrap();
+        let log = ChildOutcome::new(Ok::<_, CatalogError>(pages(1)));
+        let Next::Call(IoCall::Effect(effect)) = send.next(IoResult::Child(log)).unwrap() else {
+            panic!("a peer request");
+        };
+        let Effect::Net(NetEffect::MetadataRequest(request)) = *effect else {
+            panic!("a metadata request");
+        };
+        let message = decode_message(&request.frame).unwrap();
+        let MetadataTransportMessage::StoreRunLog { workflow, .. } = message else {
+            panic!("a store request");
+        };
+        assert_eq!(workflow.is_some(), sent);
+    }
 }

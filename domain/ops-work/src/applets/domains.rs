@@ -10,6 +10,7 @@ use aruna_core::applet::record::Applet;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::APPLET_HOSTS_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::outbound::{DnsAnswer, DnsQuery, OutboundEffect, OutboundEvent};
@@ -40,18 +41,20 @@ pub struct VerifyDomainOperation {
     disabled_features: BTreeSet<Feature>,
     applet_id: Ulid,
     host: String,
+    local: NodeId,
     applet: Option<Applet>,
     proven: bool,
     step: CheckStep,
 }
 
 impl VerifyDomainOperation {
-    pub fn new(auth: Option<&AuthContext>, (applet_id, host): (Ulid, &str)) -> Self {
+    pub fn new(auth: Option<&AuthContext>, (applet_id, host): (Ulid, &str), local: NodeId) -> Self {
         Self {
             auth: auth.cloned(),
             disabled_features: BTreeSet::new(),
             applet_id,
             host: host.to_string(),
+            local,
             applet: None,
             proven: false,
             step: CheckStep::Record,
@@ -125,6 +128,9 @@ impl Operation for VerifyDomainOperation {
                     Some(_) => result.child::<Applet, AppletError>()??,
                     None => applet_answer(result)?.ok_or(AppletError::NotFound)?,
                 };
+                if applet.host_node != self.local {
+                    return Err(AppletError::Elsewhere(applet.host_node));
+                }
                 if let Some(auth) = &self.auth {
                     let group_id = applet.group_id;
                     self.applet = Some(applet);
@@ -173,5 +179,38 @@ impl Operation for VerifyDomainOperation {
 
     fn expected_error(error: &AppletError) -> bool {
         !matches!(error, AppletError::Storage(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::applets::change::tests::applet;
+    use aruna_core::applet::record::{CustomDomain, DomainState};
+    use aruna_core::types::Value;
+
+    // On the applet's host node, a domain check proceeds to DNS lookup as before.
+    #[test]
+    fn host_starts_dns() {
+        let mut record = applet();
+        record.domains.push(CustomDomain {
+            host: "bakta.lab.org".into(),
+            nonce: "00".into(),
+            state: DomainState::Pending,
+            failures: 0,
+            checked_at_ms: 0,
+        });
+        let mut op =
+            VerifyDomainOperation::new(None, (record.applet_id, "bakta.lab.org"), record.host_node);
+        assert!(matches!(op.first(), Ok(Next::Call(IoCall::Read(_)))));
+        let row = Value::from(record.to_bytes().unwrap());
+        let next = op.next(IoResult::Values(vec![Some(row)])).unwrap();
+        let Next::Call(IoCall::Effect(effect)) = next else {
+            panic!("expected DNS effect, got {next:?}");
+        };
+        assert!(
+            matches!(*effect, Effect::Outbound(OutboundEffect::Dns(_))),
+            "{effect:?}"
+        );
     }
 }

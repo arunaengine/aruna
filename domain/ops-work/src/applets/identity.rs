@@ -14,7 +14,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::RoleId;
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::groups::add_role::{AddRoleConfig, AddRoleOperation};
-use aruna_ops_identity::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
+use aruna_ops_identity::groups::remove_role::RemoveGroupConfig;
 use aruna_ops_identity::users::account_status::{AccountStatusConfig, AccountStatusOperation};
 use aruna_ops_identity::users::service_account::create::{
     CreateServiceConfig, CreateServiceOperation,
@@ -22,7 +22,7 @@ use aruna_ops_identity::users::service_account::create::{
 
 use super::AppletError;
 use super::change::{AppletChange, WriteChangeOperation};
-use crate::plugins::account::{AccountError, AccountStanding, approver_actor, step};
+use crate::plugins::account::{AccountError, AccountStanding, approver_actor, remove_role, step};
 
 /// Makes the account and role match [`Applet::wants_account`], acting as the approver who
 /// granted them, and records their ids. A grant its approver may no longer make fails it.
@@ -174,13 +174,13 @@ impl SyncIdentityOperation {
                 };
                 step(AddRoleOperation::new(config))
             }
-            Task::RemoveRole => step(RemoveGroupOperation::new(RemoveGroupConfig {
+            Task::RemoveRole => remove_role(RemoveGroupConfig {
                 auth_context: auth.clone(),
                 actor: actor.clone(),
                 realm_id: actor.realm_id,
                 group_id,
                 role_id: self.role_id,
-            })),
+            }),
             Task::Record => {
                 let (account, role_id) = self.target;
                 let change = AppletChange::Identity { account, role_id };

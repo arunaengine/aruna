@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use aruna_core::automation::record::{Automation, Spec};
+use aruna_core::automation::record::{Automation, Lifecycle, Spec};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::AuthorizationError;
 use aruna_core::id::NodeId;
@@ -13,6 +13,7 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow::workflow_permission_path;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::features::Feature;
+use aruna_core::user::id::UserId;
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::groups::admin_check::AdminCheckOperation;
 use ulid::Ulid;
@@ -23,6 +24,7 @@ use super::tables::RefuseTablesOperation;
 use super::{
     AutomationAccessOperation, AutomationError, Need, allowed, authorize_path, check_features,
 };
+use crate::plugins::account::{AccountError, ChooseApprover};
 
 #[derive(Debug, PartialEq)]
 enum Step {
@@ -30,6 +32,8 @@ enum Step {
     Config(Box<Automation>),
     AuthWorkflow(Box<Automation>),
     Admin,
+    /// Whether the approver of a paused automation stays, or the caller takes over.
+    Approver(UserId),
     Tables,
     Write,
     Sync,
@@ -118,6 +122,13 @@ impl ChangeAutomationOperation {
             let check = AdminCheckOperation::new(self.auth.clone(), auto.group_id);
             return Next::Call(IoCall::child(check));
         }
+        if let (AutomationChange::Resume, Lifecycle::Paused, Some(approver)) =
+            (&self.change, auto.lifecycle, auto.approved_by)
+        {
+            self.step = Step::Approver(approver);
+            let choose = ChooseApprover::new(approver, &self.auth, auto.group_id);
+            return Next::Call(IoCall::child(choose));
+        }
         self.check_tables()
     }
 
@@ -192,6 +203,14 @@ impl Operation for ChangeAutomationOperation {
                     .map_err(|err| AutomationError::Storage(err.to_string()))?;
                 if !is_admin {
                     return Err(AutomationError::Forbidden);
+                }
+                Ok(self.check_tables())
+            }
+            Step::Approver(stored) => {
+                let chosen = result.child::<Option<UserId>, AccountError>()?;
+                let chosen = chosen.map_err(|error| AutomationError::Storage(error.0))?;
+                if chosen.ok_or(AutomationError::Forbidden)? != stored {
+                    self.change = AutomationChange::TakeOver;
                 }
                 Ok(self.check_tables())
             }

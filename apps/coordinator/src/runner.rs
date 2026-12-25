@@ -100,7 +100,7 @@ async fn prepare_and_run(
     store.replay_log_pages(earlier_runs, &relocation)?;
     store.follow_changes(logged_starts(&run_id, &payload.prior_log_pages).1);
     let resumed = payload.resume_lineage.filter(|run| *run != run_id);
-    let steps = composed::step_matches(&workspace.entry, &step_settings)
+    let steps = composed::step_matches(&workspace.entry, &step_settings, &payload.step_names)
         .map_err(ContractError::workflow)?;
     let allowed_steps = composed::allowed_network_steps(&steps).map_err(ContractError::workflow)?;
     let backend = CoordinatorBackend::new(

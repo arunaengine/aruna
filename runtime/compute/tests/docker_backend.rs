@@ -206,7 +206,8 @@ fn unique(prefix: &str) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("{prefix}-{t}-{n}")
+    // Each test is a process of its own, and two may start at the same reading of the clock.
+    format!("{prefix}-{}-{t}-{n}", std::process::id())
 }
 
 fn sh(job: &str, script: &str) -> TaskSpec {
