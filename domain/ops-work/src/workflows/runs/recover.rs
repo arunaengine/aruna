@@ -77,6 +77,8 @@ pub struct InterruptRunOperation {
     reason: String,
     /// The finished work the attempt found when it began; `None` when it never began.
     begun: Option<u64>,
+    /// The number of the attempt; one that a later attempt replaced changes nothing.
+    attempt: Option<u32>,
     progressed: bool,
     step: RecoverStep,
 }
@@ -88,6 +90,7 @@ impl InterruptRunOperation {
             final_attempt,
             reason: reason.into(),
             begun: None,
+            attempt: None,
             progressed: false,
             step: RecoverStep::Read,
         }
@@ -96,6 +99,7 @@ impl InterruptRunOperation {
     /// Lets an attempt that began with `begun` go on past the last one when it finished more work.
     pub fn since(mut self, begun: Option<&WorkflowRunRecord>) -> Self {
         self.begun = begun.map(finished_work);
+        self.attempt = begun.map(|begun| begun.attempts);
         self
     }
 
@@ -136,6 +140,12 @@ impl Operation for InterruptRunOperation {
         match std::mem::replace(&mut self.step, RecoverStep::Change) {
             RecoverStep::Read => {
                 let record = super::run_answer(result)?.ok_or(CatalogError::NotFound)?;
+                if self
+                    .attempt
+                    .is_some_and(|attempt| attempt < record.attempts)
+                {
+                    return Ok(Next::Done(Interrupted::Retry));
+                }
                 if record.state.is_terminal() {
                     self.step = RecoverStep::Close(Interrupted::Ended(record.state));
                     return Ok(Next::Call(close(self.run_id)));

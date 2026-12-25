@@ -4826,6 +4826,10 @@ async fn resets_steps_aside() {
     drive(ChangeRunOperation::new(run_id, vec![new]), context)
         .await
         .unwrap();
+    // The second start is outdated, so its end changes nothing, not even as the last attempt.
+    let late = InterruptRunOperation::new(run_id, true, "late").since(Some(&second));
+    assert_eq!(drive(late, context).await.unwrap(), Interrupted::Retry);
+    assert_eq!(stored_run(&runs, run_id).await.state, third.state);
     let interrupt = InterruptRunOperation::new(run_id, false, "lost").since(Some(&third));
     let verdict = drive(interrupt, context).await.unwrap();
     assert_eq!(verdict, Interrupted::Progressed);
