@@ -11,6 +11,7 @@ use aruna_api::https::listener::{CombinedListener, HttpsHandle};
 use aruna_api::s3::server::{S3Server, S3ServerHandle, S3Settings};
 use aruna_api::server::state::ServerState;
 use aruna_api::server::{Server, ServerConfig};
+use aruna_core::compute::backend::{DEFAULT_BACKEND, RuntimeDestination};
 use aruna_core::device_wipe::DeviceWipe;
 use aruna_core::egress::EgressPolicy;
 use aruna_core::listener::{HostRoute, S3ServerTimeouts};
@@ -279,7 +280,9 @@ impl StartedListeners {
         }
         let device_wipe = match matches!(config.node_capabilities, NodeCapabilities::User { .. }) {
             true => {
-                let (roots, unsupported) = wipe_plan(config, vfs);
+                let compute = (driver_ctx.compute_handle.as_ref())
+                    .and_then(|registry| registry.named(DEFAULT_BACKEND)?.destination());
+                let (roots, unsupported) = wipe_plan(config, vfs, compute);
                 // Reject unsafe wipe roots before startup and erase only their normalized paths.
                 let roots = aruna_config::validate_wipe_roots(&roots, dirs::home_dir().as_deref())?;
                 Some(Arc::new(DeviceWipe::new(roots, unsupported)))
@@ -592,10 +595,14 @@ fn device_cache_env() -> u64 {
 }
 
 /// Everything a wipe erases: the store root, every derived root, and every
-/// filesystem backend. A backend this process cannot erase is named instead, so
-/// the wipe reports an incomplete erasure rather than claiming a complete one.
-fn wipe_plan(config: &Config, vfs: &VfsSettings) -> (Vec<std::path::PathBuf>, Vec<String>) {
-    let (mut roots, unsupported) = backend_wipe(&config.blob_backends);
+/// filesystem backend. What this process cannot erase, a backend or the job folder of
+/// an executor, is named instead, so the wipe never claims a complete erasure.
+fn wipe_plan(
+    config: &Config,
+    vfs: &VfsSettings,
+    compute: Option<RuntimeDestination>,
+) -> (Vec<std::path::PathBuf>, Vec<String>) {
+    let (mut roots, mut unsupported) = backend_wipe(&config.blob_backends);
     roots.extend([
         std::path::PathBuf::from(&config.storage_path),
         std::path::PathBuf::from(&config.metadata_storage_path),
@@ -603,7 +610,18 @@ fn wipe_plan(config: &Config, vfs: &VfsSettings) -> (Vec<std::path::PathBuf>, Ve
         std::path::PathBuf::from(&config.blob_root),
     ]);
     roots.extend(vfs.stage_dir.clone());
-    (aruna_config::outermost_roots(&roots), unsupported)
+    let roots = aruna_config::outermost_roots(&roots);
+    // These two keep the logs of finished jobs in their folder; Docker keeps none there.
+    if let Some(
+        RuntimeDestination::Apptainer { state_root } | RuntimeDestination::Slurm { state_root },
+    ) = compute
+    {
+        let with_jobs = [roots.clone(), vec![std::path::PathBuf::from(&state_root)]].concat();
+        if aruna_config::outermost_roots(&with_jobs) != roots {
+            unsupported.push(format!("compute job folder {state_root}"));
+        }
+    }
+    (roots, unsupported)
 }
 
 /// The filesystem roots a wipe has to visit, and the backends it cannot erase.

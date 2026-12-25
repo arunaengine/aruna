@@ -332,7 +332,7 @@ pub async fn resolve_config<H: Handle>(
                 .expect("the bootstrap plan requires an onboarding secret");
             let decoded = OnboardingSecret::decode(secret).map_err(IdentityError::from)?;
             let keys = identity.enrollment_keys(&decoded).await?;
-            let bootstrapped = bootstrap_node_state(
+            let call = bootstrap_node_state(
                 secret,
                 keys,
                 node_location.clone(),
@@ -340,8 +340,12 @@ pub async fn resolve_config<H: Handle>(
                 node_labels.clone(),
                 bootstrap_timeout,
                 &extra_roots,
-            )
-            .await?;
+            );
+            // The keys are kept, so the next start repeats this enrollment as the same node.
+            let Some(bootstrapped) = stop.run_until_cancelled(call).await else {
+                return Ok(None);
+            };
+            let bootstrapped = bootstrapped?;
             identity.persist(&bootstrapped.node_state).await?;
             identity.drop_enrollment(&decoded).await?;
             (
@@ -377,7 +381,7 @@ pub async fn resolve_config<H: Handle>(
         let secret = onboarding_secret
             .as_deref()
             .expect("the refresh plan requires an onboarding secret");
-        let response = refresh_onboarding_bootstrap(
+        let call = refresh_onboarding_bootstrap(
             secret,
             &node_state,
             node_location.clone(),
@@ -385,8 +389,11 @@ pub async fn resolve_config<H: Handle>(
             node_labels.clone(),
             bootstrap_timeout,
             &extra_roots,
-        )
-        .await?;
+        );
+        let Some(response) = stop.run_until_cancelled(call).await else {
+            return Ok(None);
+        };
+        let response = response?;
         temporary_bootstrap_endpoint = Some(response.temporary_bootstrap_endpoint);
         enrollment_endpoints = onboarding_realm_endpoints(&response.realm_endpoints);
         node_state.onboarding_sync_ticket = Some(response.onboarding_sync_ticket);
@@ -765,6 +772,7 @@ mod tests {
     use crate::settings::read_settings_from;
     use aruna_core::keys::generate_signing_key;
     use aruna_core::network_config::{RelayMethod, format_endpoint_config};
+    use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecret};
     use aruna_core::structs::identity::auth::NodeCapabilities;
     use aruna_core::structs::identity::node_state::{
         BootOrigin, PersistedNodeIdentity, PersistedNodeState, PersistedNodeStatus,
@@ -776,6 +784,7 @@ mod tests {
     use aruna_storage::storage::handle::StorageHandle;
     use aruna_storage::storage::memory::MemoryStorage;
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     /// Operator inputs for resolution tests: a minimal valid environment plus
     /// the case's overrides.
@@ -1087,20 +1096,45 @@ mod tests {
         }
     }
 
-    // The realm may already list the node of a call whose answer was lost, so the next start
-    // has to name the same node and issuer key again.
-    #[tokio::test]
-    async fn lost_answer_repeats() {
-        use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecret};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut secret = OnboardingSecret {
+    /// A secret whose seed is `listener`.
+    fn seed_secret(listener: &tokio::net::TcpListener) -> OnboardingSecret {
+        OnboardingSecret {
             seed_url: format!("http://{}", listener.local_addr().unwrap()),
             enrollment_id: Default::default(),
             secret: [2; 32],
             mode: OnboardingMode::Server,
             realm_id: RealmId::from_bytes([3; 32]),
             purpose: OnboardingPurpose::NodeEnrollment,
+        }
+    }
+
+    // A stop ends the enrollment at a seed that takes the call and never answers it.
+    #[tokio::test]
+    async fn stop_ends_enrollment() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secret = seed_secret(&listener).encode().unwrap();
+        let settings = read_settings_from(&settings_env(&[("ONBOARDING_SECRET", &secret)]));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let start = super::resolve_config(settings.unwrap(), MemoryStorage::open(), &stop);
+        let silent = async {
+            let call = listener.accept().await;
+            stop.cancel();
+            call
         };
+
+        let both = async { tokio::join!(start, silent) };
+        let ended = tokio::time::timeout(Duration::from_secs(20), both).await;
+
+        let (started, _call) = ended.expect("the enrollment went on after the stop");
+        assert!(matches!(started, Ok(None)));
+    }
+
+    // The realm may already list the node of a call whose answer was lost, so the next start
+    // has to name the same node and issuer key again.
+    #[tokio::test]
+    async fn lost_answer_repeats() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut secret = seed_secret(&listener);
         let storage = MemoryStorage::open();
         let mut calls = Vec::new();
         for enrollment in [1, 1, 4] {
