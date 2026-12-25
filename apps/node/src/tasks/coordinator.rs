@@ -36,7 +36,6 @@ use futures_util::StreamExt;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
 use ulid::Ulid;
 
@@ -103,22 +102,33 @@ async fn replicate(
     }
 }
 
-/// Reads the session's frames into a queue, so a frame is never lost to a cancelled read.
+/// Reads the session's frames into a queue, so a frame is never lost to a cancelled read. A start
+/// that lost its claim is dropped with the queue, and its coordinator ends then.
 async fn read_frames(
     driver: Arc<DriverContext>,
     session: String,
     frames: mpsc::Sender<Result<CoordinatorToHost, String>>,
 ) {
     loop {
-        let read = match drive(SessionOperation::receive(session.clone()), &driver).await {
+        let read = tokio::select! {
+            read = drive(SessionOperation::receive(session.clone()), &driver) => read,
+            () = frames.closed() => break,
+        };
+        let read = match read {
             Ok(Some(frame)) => Ok(frame),
             Ok(None) => Err("the coordinator ended its channel".to_owned()),
             Err(error) => Err(error.to_string()),
         };
         let last = read.is_err();
-        if frames.send(read).await.is_err() || last {
+        if frames.send(read).await.is_err() {
+            break;
+        }
+        if last {
             return;
         }
+    }
+    if let Err(error) = drive(SessionOperation::close(session.clone()), &driver).await {
+        warn!(%error, session, "the session of a lost start was not closed");
     }
 }
 
@@ -226,26 +236,6 @@ struct Session<'a> {
     replicate_gate: Arc<Mutex<()>>,
     /// The coordinator reported the end of the run.
     reported: bool,
-    /// The start came to its own end, which closed the session.
-    over: bool,
-}
-
-/// A start that lost its claim is dropped where it stands, and its coordinator ends with it.
-impl Drop for Session<'_> {
-    fn drop(&mut self) {
-        if self.over {
-            return;
-        }
-        let (driver, session) = (self.ctx.driver.clone(), session_name(&self.run));
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let close = SessionOperation::close(session.clone());
-                if let Err(error) = drive(close, &driver).await {
-                    warn!(%error, session, "the session of a lost start was not closed");
-                }
-            });
-        }
-    }
 }
 
 impl<'a> Session<'a> {
@@ -265,7 +255,6 @@ impl<'a> Session<'a> {
             sent: Arc::default(),
             replicate_gate,
             reported: false,
-            over: false,
         }
     }
 
@@ -273,8 +262,7 @@ impl<'a> Session<'a> {
     async fn run(mut self) -> (JobRunOutcome, bool) {
         let (sender, mut frames) = mpsc::channel(FRAME_QUEUE);
         let driver = self.ctx.driver.clone();
-        let frames_of = read_frames(driver, session_name(&self.run), sender);
-        let reader = AbortOnDropHandle::new(tokio::spawn(frames_of));
+        let reader = tokio::spawn(read_frames(driver, session_name(&self.run), sender));
         let mut deadline: Option<tokio::time::Instant> = None;
         let mut copies = tokio::time::interval(REPLICATE_EVERY);
         let outcome = loop {
@@ -328,7 +316,6 @@ impl<'a> Session<'a> {
         };
         reader.abort();
         self.calls.abort_all();
-        self.over = true;
         (outcome, self.reported)
     }
 
