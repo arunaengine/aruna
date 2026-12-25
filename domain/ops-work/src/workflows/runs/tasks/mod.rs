@@ -3,16 +3,20 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+mod aside;
 mod control;
 mod pages;
 mod spec;
 mod stop;
 
+pub use aside::SetAsideOperation;
+pub(crate) use aside::{TakeSideOperation, decode_work};
 pub use control::{ControlFilesOperation, TAIL_BYTES};
 pub use pages::DirPageOperation;
 pub use spec::{child_key, task_key_of, task_number, task_spec};
 pub(crate) use spec::{
-    image_digest, job_identity, restarted_name, same_task, site_tags, split_restarts, task_record,
+    image_digest, job_identity, job_origin, named_match, restarted_name, site_tags, split_restarts,
+    task_record,
 };
 pub use stop::StopTasksOperation;
 
@@ -23,7 +27,7 @@ use super::data::{
     ObjectAccessOperation, STAGING_SCHEME, Target, WriteBody, WriteObjectOperation, address_of,
     address_on, area_of, bucket_answer, file_address, resolve,
 };
-use super::{RunChange, change_call, changed, creator_auth, other_task};
+use super::{RunChange, change_call, changed, creator_auth};
 use crate::jobs::lifecycle::admit::here::AcceptedSubmission;
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
 use crate::jobs::lifecycle::fetch::PullFamilyOperation;
@@ -85,9 +89,12 @@ const INLINE_DIR_BYTES: usize = 2 * 1024 * 1024;
 /// Encoded JSON budget of one paged remote directory manifest reply.
 const DIR_PAGE_BYTES: usize = 1024 * 1024;
 
+/// Such a stop was not meant for the run that goes on, so the engine tries the task again.
+const STOPPED_BEFORE: &str = "the task's job was stopped before the run started again";
+
 /// Runs one attempt of a task as a keyed child job and answers the coordinator's `StartTask`
-/// when the child ended. A child that already exists for the attempt is adopted, never doubled;
-/// one of another task that had the number before is stopped, as nothing reads it any more.
+/// when the child ended. A child that already exists for the attempt or in a side row of an
+/// earlier start is adopted, never doubled.
 #[derive(Debug, PartialEq)]
 pub struct RunTaskOperation {
     run: WorkflowRunRecord,
@@ -96,13 +103,22 @@ pub struct RunTaskOperation {
     /// The features this node's operator turned off.
     disabled: BTreeSet<Feature>,
     request: Box<StartTask>,
+    /// The original job name from `StartTask`, before any restart mark or adopted job name.
+    base_name: String,
+    task_id: u64,
     task_key: String,
     scope: CacheScope,
     placed: Option<Placed>,
+    /// The `(occurrence, attempt)` of a taken-over queued side row without a child id yet.
+    key_origin: Option<(u64, u32)>,
+    /// The `(started_at_ms, finished_at_ms)` kept from an adopted side or stored task row.
+    prior_times: Option<(Option<u64>, Option<u64>)>,
     waits: u32,
     pulls: usize,
     started: bool,
-    /// The realm removed the child that was adopted.
+    /// The child comes from an earlier start of the run and was not read yet.
+    taken: bool,
+    /// The realm or local store removed the child that was adopted.
     pruned: bool,
     now_ms: u64,
     step: TaskStep,
@@ -111,7 +127,7 @@ pub struct RunTaskOperation {
 #[derive(Debug, PartialEq)]
 enum TaskStep {
     Stored,
-    Replaced,
+    Side,
     Lookup,
     Copy(Box<Copying>, RunFile),
     Queued,
@@ -152,7 +168,7 @@ impl Operation for RunTaskOperation {
     }
 
     fn first(&mut self) -> TaskNext {
-        let key = task_key(self.run.run_id, task_number(&self.request));
+        let key = task_key(self.run.run_id, self.task_id);
         self.step = TaskStep::Stored;
         Ok(Next::Call(IoCall::Read(vec![(
             WORKFLOW_TASK_KEYSPACE,
@@ -167,33 +183,59 @@ impl Operation for RunTaskOperation {
                     .value()?
                     .map(|value| WorkflowTaskRecord::from_bytes(&value)))
                 .transpose()?;
-                let Some(task) = stored else {
-                    return self.lookup();
-                };
-                let other = other_task(&self.record(RunState::Queued), &task);
-                let job = job_identity(&task.task_key).1.unwrap_or_default();
-                let restarts = split_restarts(job).1 + u32::from(other);
-                self.request.task_id = Some(task_number(&self.request));
-                self.request.name = restarted_name(&self.request.name, restarts);
-                if other {
-                    let serving = (self.node.local, self.node.realm_id);
-                    let stop = StopTasksOperation::new(self.run.clone(), serving, None);
-                    let stop = stop.replaced(task);
-                    self.step = TaskStep::Replaced;
-                    return Ok(Next::Call(IoCall::child(stop)));
+                // A stored row belongs to the current start: adopt its child or keep its job name.
+                if let Some(task) = stored
+                    && task.attempt == self.request.attempt
+                {
+                    if let Some(job_id) = task.child_job_id {
+                        if let Some(job) = job_identity(&task.task_key).1 {
+                            self.use_job_name(job);
+                        }
+                        self.prior_times = Some((task.started_at_ms, task.finished_at_ms));
+                        return self.poll(job_id);
+                    }
+                    if let Some(job) = job_identity(&task.task_key).1 {
+                        self.use_job_name(job);
+                        let fallback = (task.task_id, task.attempt);
+                        self.key_origin = Some(job_origin(self.run.run_id, job, fallback));
+                        return self.lookup();
+                    }
                 }
-                // An earlier attempt of this node submitted the child: adopt it.
-                match task.child_job_id {
-                    Some(job_id) if task.attempt == self.request.attempt => self.poll(job_id),
-                    _ => self.lookup(),
-                }
-            }
-            TaskStep::Replaced => {
-                let stopped = result.child::<HostRpcResult, CatalogError>()?;
-                if !matches!(stopped, Ok(HostRpcResult::TaskCancelled { .. })) {
-                    warn!(?stopped, run = %self.run.run_id, "a replaced child job was not stopped");
+                if self.run.attempts > 1 {
+                    let take = TakeSideOperation::new(
+                        self.run.run_id,
+                        self.task_key.clone(),
+                        self.record(RunState::Queued),
+                    );
+                    self.step = TaskStep::Side;
+                    return Ok(Next::Call(IoCall::retry(take, &self.run.run_id.to_bytes())));
                 }
                 self.lookup()
+            }
+            TaskStep::Side => {
+                let taken = result.child::<Option<WorkflowTaskRecord>, CatalogError>()??;
+                let Some(side) = taken else {
+                    let restarts = self.run.attempts.saturating_sub(1);
+                    if restarts > 0 {
+                        let marked = restarted_name(&self.base_name, restarts);
+                        self.use_job_name(&marked);
+                    }
+                    return self.lookup();
+                };
+                if let Some(job) = job_identity(&side.task_key).1 {
+                    self.use_job_name(job);
+                }
+                self.prior_times = Some((side.started_at_ms, side.finished_at_ms));
+                self.taken = true;
+                match side.child_job_id {
+                    Some(job_id) => self.poll(job_id),
+                    None => {
+                        let fallback = (side.task_id, side.attempt);
+                        let origin = job_origin(self.run.run_id, &self.request.name, fallback);
+                        self.key_origin = Some(origin);
+                        self.gather()
+                    }
+                }
             }
             TaskStep::Lookup => match result.child::<Option<CacheHit>, CatalogError>()? {
                 Ok(hit) => self.found(hit),
@@ -292,18 +334,25 @@ impl RunTaskOperation {
     pub fn new(run: WorkflowRunRecord, node: IngressNode, request: Box<StartTask>) -> Self {
         let task_key = task_key_of(&request.task_key_seed);
         let scope = task_scope(&run, &request);
+        let base_name = request.name.clone();
+        let task_id = task_number(&request);
         Self {
             run,
             node,
             routing: NodeRouting::default(),
             disabled: BTreeSet::new(),
             request,
+            base_name,
+            task_id,
             task_key,
             scope,
             placed: None,
+            key_origin: None,
+            prior_times: None,
             waits: 0,
             pulls: 0,
             started: false,
+            taken: false,
             pruned: false,
             now_ms: 0,
             step: TaskStep::Stored,
@@ -332,6 +381,11 @@ impl RunTaskOperation {
         task
     }
 
+    fn use_job_name(&mut self, name: &str) {
+        self.request.task_id = Some(self.task_id);
+        self.request.name = name.to_owned();
+    }
+
     fn lookup(&mut self) -> TaskNext {
         let lookup = LookupCacheOperation::new(&self.run, self.scope, &self.task_key);
         self.step = TaskStep::Lookup;
@@ -340,6 +394,21 @@ impl RunTaskOperation {
 
     /// Queues the attempt for a child job, as no cached result can answer it.
     fn queue(&mut self) -> TaskNext {
+        if self.pruned {
+            let restarts = self
+                .run
+                .attempts
+                .saturating_sub(1)
+                .max(split_restarts(&self.request.name).1 + 1);
+            let marked = restarted_name(&self.base_name, restarts);
+            self.use_job_name(&marked);
+            self.key_origin = None;
+            self.prior_times = None;
+            let task = self.record(RunState::Queued);
+            self.step = TaskStep::Queued;
+            let change = RunChange::ReplaceTask(Box::new(task));
+            return Ok(Next::Call(change_call(self.run.run_id, vec![change])));
+        }
         let task = self.record(RunState::Queued);
         self.change(task, TaskStep::Queued)
     }
@@ -434,8 +503,9 @@ impl RunTaskOperation {
         let mut task = self.record(RunState::Succeeded);
         task.cached = true;
         task.exit_code = Some(hit.record.exit_code);
-        task.started_at_ms = Some(self.now_ms);
-        task.finished_at_ms = Some(self.now_ms);
+        let (prior_start, prior_end) = self.prior_times.unwrap_or((None, None));
+        task.started_at_ms = prior_start.or(Some(self.now_ms));
+        task.finished_at_ms = prior_end.or(Some(self.now_ms));
         task.stdout_tail = hit.record.stdout_tail.clone();
         task.stderr_tail = hit.record.stderr_tail.clone();
         let answered = (outputs.iter())
@@ -459,6 +529,11 @@ impl RunTaskOperation {
             stderr_tail: hit.record.stderr_tail.clone(),
             ..TaskFinished::default()
         };
+        if self.pruned {
+            self.step = TaskStep::Finished(Box::new(finished));
+            let change = RunChange::ReplaceTask(Box::new(task));
+            return Ok(Next::Call(change_call(self.run.run_id, vec![change])));
+        }
         self.change(task, TaskStep::Finished(Box::new(finished)))
     }
 
@@ -686,13 +761,10 @@ impl RunTaskOperation {
     }
 
     fn submit_spec(&mut self, spec: ExecutionSpec) -> TaskNext {
-        let occurrence = task_number(&self.request);
-        let key = child_key(
-            self.run.run_id,
-            &self.task_key,
-            occurrence,
-            self.request.attempt,
-        );
+        let (occurrence, attempt) = self
+            .key_origin
+            .unwrap_or((self.task_id, self.request.attempt));
+        let key = child_key(self.run.run_id, &self.task_key, occurrence, attempt);
         let key = match split_restarts(&self.request.name).1 {
             0 => key,
             restarts => format!("{key}/{restarts}"),
@@ -880,6 +952,7 @@ impl RunTaskOperation {
         if let Some(placed) = Placed::of(&projection, &spec) {
             self.placed = Some(placed);
         }
+        let taken = std::mem::take(&mut self.taken);
         match projection.state {
             LogicalJobState::Queued | LogicalJobState::Indeterminate => self.follow(job_id, family),
             LogicalJobState::Running if self.started => self.follow(job_id, family),
@@ -887,9 +960,10 @@ impl RunTaskOperation {
                 self.started = true;
                 let mut task = self.record(RunState::Running);
                 task.child_job_id = Some(job_id);
-                task.started_at_ms = Some(self.now_ms);
+                task.started_at_ms = self.prior_times.and_then(|(s, _)| s).or(Some(self.now_ms));
                 self.change(task, TaskStep::Started(job_id))
             }
+            LogicalJobState::Cancelled if taken => self.refuse(STOPPED_BEFORE.into(), true),
             LogicalJobState::Cancelled => {
                 let mut task = self.record(RunState::Cancelled);
                 task.child_job_id = Some(job_id);
@@ -913,7 +987,11 @@ impl RunTaskOperation {
         let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
             Ok(Some(record)) => record,
             // A local submission returns its id only once the record is stored, so a missing
-            // record was removed since.
+            // record was removed since; check the cache once before running again.
+            Ok(None) if !self.pruned && self.run.attempts > 1 => {
+                self.pruned = true;
+                return self.lookup();
+            }
             Ok(None) => {
                 let gone = "the local child job's record is gone; its outcome is unknown";
                 return self.refuse(gone.into(), true);
@@ -928,6 +1006,7 @@ impl RunTaskOperation {
             mode: "local",
             staged_bytes: 0,
         });
+        let taken = std::mem::take(&mut self.taken);
         match record.state {
             // Spent attempts leave the child undecided, and nothing here runs it again.
             JobState::Indeterminate if record.locally_exhausted => {
@@ -946,9 +1025,10 @@ impl RunTaskOperation {
                 self.started = true;
                 let mut task = self.record(RunState::Running);
                 task.child_job_id = Some(job_id);
-                task.started_at_ms = Some(self.now_ms);
+                task.started_at_ms = self.prior_times.and_then(|(s, _)| s).or(Some(self.now_ms));
                 self.change(task, TaskStep::Started(job_id))
             }
+            JobState::Cancelled if taken => self.refuse(STOPPED_BEFORE.into(), true),
             JobState::Cancelled => {
                 let mut task = self.record(RunState::Cancelled);
                 task.child_job_id = Some(job_id);
@@ -1290,8 +1370,10 @@ impl RunTaskOperation {
         task.exit_code = exit_code;
         // Such as a work folder with more files than the child kept.
         task.error = summary.error.filter(|_| summary.failed);
-        task.started_at_ms = finished.started.map(|seconds| (seconds * 1000.0) as u64);
-        task.finished_at_ms = Some(self.now_ms);
+        let (prior_start, prior_end) = self.prior_times.unwrap_or((None, None));
+        task.started_at_ms =
+            prior_start.or_else(|| finished.started.map(|seconds| (seconds * 1000.0) as u64));
+        task.finished_at_ms = prior_end.or(Some(self.now_ms));
         task.stdout_tail = finished.stdout_tail.clone();
         task.stderr_tail = finished.stderr_tail.clone();
         task.outputs = files;

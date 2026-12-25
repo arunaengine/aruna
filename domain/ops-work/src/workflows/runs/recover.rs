@@ -7,16 +7,17 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::id::NodeId;
 use aruna_core::jobs::JobRunOutcome;
-use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
+use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::JobError;
-use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord};
+use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord, work_key};
 use aruna_core::types::Key;
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect};
 use ulid::Ulid;
 
 use super::run::{ended_outcome, session_name, wake_call, workflow_answer};
+use super::tasks::decode_work;
 use super::{RunChange, change_call, changed};
 use crate::workflows::CatalogError;
 
@@ -62,6 +63,7 @@ pub fn interrupt_outcome(
 #[derive(Debug, PartialEq)]
 enum RecoverStep {
     Read,
+    Work(Box<WorkflowRunRecord>),
     Change,
     Close(Interrupted),
 }
@@ -96,6 +98,29 @@ impl InterruptRunOperation {
         self.begun = begun.map(finished_work);
         self
     }
+
+    fn settle(
+        &mut self,
+        record: &WorkflowRunRecord,
+        prior: u64,
+    ) -> Result<Next<Interrupted>, CatalogError> {
+        let baseline = self.begun.map(|begun| begun.max(prior));
+        self.progressed = baseline.is_some_and(|begun| finished_work(record) > begun);
+        let last = self.final_attempt && !self.progressed;
+        let state = interrupted_state(record, last);
+        let error = match state {
+            RunState::Unknown => Some(format!(
+                "the coordinator ended without a result: {}",
+                self.reason
+            )),
+            _ => None,
+        };
+        self.step = RecoverStep::Change;
+        Ok(Next::Call(change_call(
+            self.run_id,
+            vec![RunChange::State { state, error }],
+        )))
+    }
 }
 
 impl Operation for InterruptRunOperation {
@@ -115,20 +140,21 @@ impl Operation for InterruptRunOperation {
                     self.step = RecoverStep::Close(Interrupted::Ended(record.state));
                     return Ok(Next::Call(close(self.run_id)));
                 }
-                self.progressed = (self.begun).is_some_and(|begun| finished_work(&record) > begun);
-                let last = self.final_attempt && !self.progressed;
-                let state = interrupted_state(&record, last);
-                let error = match state {
-                    RunState::Unknown => Some(format!(
-                        "the coordinator ended without a result: {}",
-                        self.reason
-                    )),
-                    _ => None,
-                };
-                Ok(Next::Call(change_call(
-                    self.run_id,
-                    vec![RunChange::State { state, error }],
-                )))
+                if record.attempts > 1 && self.begun.is_some() {
+                    self.step = RecoverStep::Work(Box::new(record));
+                    return Ok(Next::Call(IoCall::Read(vec![(
+                        RUN_LOG_KEYSPACE,
+                        work_key(self.run_id),
+                    )])));
+                }
+                self.settle(&record, 0)
+            }
+            RecoverStep::Work(record) => {
+                let prior = result
+                    .value()?
+                    .and_then(|bytes| decode_work(&bytes))
+                    .unwrap_or(0);
+                self.settle(&record, prior)
             }
             RecoverStep::Change => {
                 let record = changed(result)?;
@@ -156,7 +182,7 @@ impl Operation for InterruptRunOperation {
 
 /// The tasks that succeeded and the outputs delivered so far. Log lines do not count: a restarted
 /// coordinator writes them again, also when it gets no further.
-fn finished_work(run: &WorkflowRunRecord) -> u64 {
+pub(crate) fn finished_work(run: &WorkflowRunRecord) -> u64 {
     let tasks: u64 = run.steps.iter().map(|step| step.succeeded).sum();
     tasks + run.outputs.len() as u64
 }

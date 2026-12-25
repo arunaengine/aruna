@@ -42,11 +42,11 @@ pub fn task_number(request: &StartTask) -> u64 {
     request.task_id.unwrap_or_else(|| named_task(&request.name))
 }
 
-/// What marks the job name of a task whose number belonged to another task before its run
-/// started again, with how often that happened: the jobs and files of both stay apart.
+/// What marks the name of a job that was created after its run started again, with how often it
+/// had started again by then: it shares no key and no files with a job of an earlier start.
 const RESTART_MARK: &str = ".restart";
 
-/// A job name without its mark, and how often its number changed to another task.
+/// A job name without its mark, and how often its run had started again.
 pub fn split_restarts(name: &str) -> (&str, u32) {
     let split = name.rsplit_once(RESTART_MARK);
     let split = split.and_then(|(name, count)| Some((name, count.parse().ok()?)));
@@ -68,13 +68,41 @@ pub fn job_identity(task_key: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Whether two job names are of attempts of one task, `<run>-<step>-<task>-<attempt>`.
-pub fn same_task(one: &str, other: &str) -> bool {
-    let task = |name| {
-        let (name, _) = split_restarts(name);
-        name.rsplit_once('-').map_or(name, |(task, _)| task)
+/// The `(occurrence, attempt)` that an old job name's idempotency key was built from.
+pub(crate) fn job_origin(run_id: Ulid, job: &str, fallback: (u64, u32)) -> (u64, u32) {
+    let (base, _) = split_restarts(job);
+    let Some((identity, attempt)) = base.rsplit_once('-') else {
+        return fallback;
     };
-    task(one) == task(other)
+    let Ok(attempt) = attempt.parse::<u32>() else {
+        return fallback;
+    };
+    if let Some((_, task)) = identity.rsplit_once('-')
+        && let Ok(task) = task.parse::<u64>()
+    {
+        return (task, attempt);
+    }
+    let prefix = format!("{run_id}-");
+    match base.starts_with(&prefix) {
+        true => (named_task(base), attempt),
+        false => fallback,
+    }
+}
+
+/// Whether `name` from a `CancelTask` request names `task` of the current start.
+pub(crate) fn named_match(run_id: Ulid, name: &str, task: &WorkflowTaskRecord) -> bool {
+    let prefix = format!("{run_id}-");
+    let rest = name.strip_prefix(&prefix).unwrap_or(name);
+    if let Some((identity, attempt)) = rest.rsplit_once('-')
+        && let Ok(attempt) = attempt.parse::<u32>()
+    {
+        let number = identity
+            .rsplit_once('-')
+            .and_then(|(_, num)| num.parse::<u64>().ok())
+            .unwrap_or_else(|| named_task(name));
+        return task.task_id == number && task.attempt == attempt;
+    }
+    task.name == name
 }
 
 /// The folder of one attempt's files in the run's area.

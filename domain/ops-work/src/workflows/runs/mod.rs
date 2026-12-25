@@ -30,14 +30,14 @@ mod tests;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
+use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{SourceEvent, finished_run_row, journal_entries};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::workflow::workflow_permission_path;
 use aruna_core::structs::execution::workflow_run::{
     FinishedRun, RunFile, RunOrigin, RunState, StepRecord, WorkflowRunRecord, WorkflowTaskRecord,
-    run_key, task_key,
+    run_key, side_prefix, task_key,
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::types::{Key, KeySpace, Value};
@@ -49,7 +49,7 @@ use super::{Access, CatalogError, GroupAccessOperation, Need, access_answer};
 /// Rows of one storage page of a run scan.
 const SCAN_ROWS: usize = 256;
 
-type Writes = Vec<(KeySpace, Key, Value)>;
+pub(crate) type Writes = Vec<(KeySpace, Key, Value)>;
 
 /// Reads a run and decides the caller's access through its group: a run the caller cannot read is
 /// not found, one it reads but may not change is forbidden for a write.
@@ -149,6 +149,8 @@ pub enum RunChange {
     Attempt { node_id: NodeId, claim: String },
     /// The newest attempt of one task.
     Task(Box<WorkflowTaskRecord>),
+    /// Replaces a pruned task row with a fresh attempt of the same number.
+    ReplaceTask(Box<WorkflowTaskRecord>),
     /// The job that drives the run on this node.
     Job(JobId),
     /// A file the run delivered to its output, and the origin it names when it has none yet.
@@ -191,7 +193,7 @@ impl ChangeRunOperation {
     fn task_ids(&self) -> Vec<u64> {
         (self.changes.iter())
             .filter_map(|change| match change {
-                RunChange::Task(task) => Some(task.task_id),
+                RunChange::Task(task) | RunChange::ReplaceTask(task) => Some(task.task_id),
                 _ => None,
             })
             .collect()
@@ -219,6 +221,16 @@ impl ChangeRunOperation {
                 RunChange::Task(task) => {
                     let old = stored.next().flatten();
                     change_task(&mut record, old, *task, &mut writes)?;
+                }
+                RunChange::ReplaceTask(task) => {
+                    if let Some(old) = stored.next().flatten()
+                        && let Some(step) =
+                            record.steps.iter_mut().find(|step| step.step == old.step)
+                    {
+                        step.count(Some(old.state), None);
+                        step.cached = step.cached.saturating_sub(u64::from(old.cached));
+                    }
+                    change_task(&mut record, None, *task, &mut writes)?;
                 }
                 other => change_run(&mut record, other, self.now_ms, &mut writes)?,
             }
@@ -340,47 +352,18 @@ fn change_run(
             record.used_tools = tools;
             Ok(())
         }
-        RunChange::Task(_) => Ok(()),
+        RunChange::Task(_) | RunChange::ReplaceTask(_) => Ok(()),
     }
-}
-
-/// Whether the node's record of a task finds one of another task under its number: a run that
-/// started again after its coordinator broke off may number its tasks in another order.
-fn other_task(task: &WorkflowTaskRecord, old: &WorkflowTaskRecord) -> bool {
-    let (key, Some(job)) = tasks::job_identity(&task.task_key) else {
-        return false;
-    };
-    let ended = old.state.is_terminal();
-    if old.task_key.is_empty() {
-        // The engine ended this one by itself.
-        return ended && task.attempt <= old.attempt;
-    }
-    let (old_key, old_job) = tasks::job_identity(&old.task_key);
-    // A retry may have another command. Its first report leaves the job of the attempt before.
-    let retry = match old.child_job_id {
-        Some(_) => ended && task.attempt > old.attempt,
-        None => task.attempt > 1 && task.attempt >= old.attempt,
-    };
-    let same_name = old_job.is_none_or(|old_job| tasks::same_task(job, old_job));
-    !same_name || (key != old_key && !retry)
 }
 
 /// Stores the newest attempt of a task: an older attempt, or a running answer after the attempt
-/// ended, never replaces what is stored. Another task of the same number always does.
-fn change_task(
+/// ended, never replaces what is stored.
+pub(crate) fn change_task(
     record: &mut WorkflowRunRecord,
     old: Option<WorkflowTaskRecord>,
     mut task: WorkflowTaskRecord,
     writes: &mut Writes,
 ) -> Result<(), CatalogError> {
-    let replaced = old.as_ref().filter(|old| other_task(&task, old));
-    if let Some(old) = replaced
-        && let Some(step) = record.steps.iter_mut().find(|step| step.step == old.step)
-    {
-        step.count(Some(old.state), None);
-        step.cached = step.cached.saturating_sub(u64::from(old.cached));
-    }
-    let old = old.filter(|old| !other_task(&task, old));
     if let Some(old) = &old {
         let stale = task.attempt < old.attempt
             || (task.attempt == old.attempt
@@ -488,25 +471,35 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
     }
 }
 
-/// Every task of a run, page by page, in task number order.
+/// Every task of a run, page by page, in task number order (or every side row under `side`).
 #[derive(Debug, PartialEq)]
 pub struct RunTasksOperation {
-    run_id: Ulid,
+    space: KeySpace,
+    prefix: Key,
     tasks: Vec<WorkflowTaskRecord>,
 }
 
 impl RunTasksOperation {
     pub fn new(run_id: Ulid) -> Self {
         Self {
-            run_id,
+            space: WORKFLOW_TASK_KEYSPACE,
+            prefix: run_key(run_id),
+            tasks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn side(run_id: Ulid) -> Self {
+        Self {
+            space: RUN_LOG_KEYSPACE,
+            prefix: side_prefix(run_id),
             tasks: Vec::new(),
         }
     }
 
     fn page(&self, after: Option<Key>) -> Next<Vec<WorkflowTaskRecord>> {
         Next::Call(IoCall::Page {
-            space: WORKFLOW_TASK_KEYSPACE,
-            prefix: run_key(self.run_id),
+            space: self.space,
+            prefix: self.prefix.clone(),
             after,
             limit: SCAN_ROWS,
         })

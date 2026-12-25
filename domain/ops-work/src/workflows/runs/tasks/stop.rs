@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::{RunTasksOperation, creator_auth, tasks_answer};
-use super::{job_identity, split_restarts};
+use super::named_match;
 use crate::jobs::job::cancel::{CancelJobOutcome, CancelOwnedOperation, CancelReport};
 use crate::jobs::job::reads::JobReadError;
 use crate::jobs::lifecycle::cancel::CancelFamilyOperation;
@@ -17,23 +17,25 @@ use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::workflow_run::RunState;
 use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowTaskRecord};
 use aruna_workflow_contract::{ContractError, HostRpcResult};
+use std::collections::BTreeSet;
 use tracing::warn;
 
 #[derive(Debug, PartialEq)]
 enum StopStep {
     Tasks,
+    Side(Vec<WorkflowTaskRecord>),
     Cancel(String, Vec<WorkflowTaskRecord>),
     LocalCancel(String, Vec<WorkflowTaskRecord>),
 }
 
-/// Cancels child jobs of a run that have not ended: one named attempt for `CancelTask`, one that
-/// lost its number to another task, or all of them for `StopOrphans`. Local device runs cancel owned jobs; realm runs cancel families.
+/// Cancels child jobs of a run that have not ended: one named attempt for `CancelTask`, or all
+/// of them (including side rows) for `StopOrphans`. Local runs cancel owned jobs; realm runs
+/// cancel families.
 #[derive(Debug, PartialEq)]
 pub struct StopTasksOperation {
     run: WorkflowRunRecord,
     serving: (NodeId, aruna_core::structs::identity::realm::RealmId),
     name: Option<String>,
-    replaced: Option<Box<WorkflowTaskRecord>>,
     stopped: Vec<String>,
     running: Vec<JobId>,
     failed: bool,
@@ -54,20 +56,12 @@ impl StopTasksOperation {
             run,
             serving,
             name,
-            replaced: None,
             stopped: Vec::new(),
             running: Vec::new(),
             failed: false,
             now_ms: 0,
             step: StopStep::Tasks,
         }
-    }
-
-    /// Stops exactly the job of this record.
-    pub fn replaced(mut self, task: WorkflowTaskRecord) -> Self {
-        self.name = Some(task.name.clone());
-        self.replaced = Some(Box::new(task));
-        self
     }
 
     fn cancel_next(&mut self, mut tasks: Vec<WorkflowTaskRecord>) -> StopNext {
@@ -124,10 +118,6 @@ impl Operation for StopTasksOperation {
     }
 
     fn first(&mut self) -> StopNext {
-        if let Some(task) = self.replaced.take() {
-            let running = !task.state.is_terminal();
-            return self.cancel_next(running.then_some(*task).into_iter().collect());
-        }
         Ok(Next::Call(IoCall::child(RunTasksOperation::new(
             self.run.run_id,
         ))))
@@ -138,17 +128,33 @@ impl Operation for StopTasksOperation {
             StopStep::Tasks => {
                 let name = self.name.clone();
                 // A cancelled task keeps its child when the task's own stop did not reach it.
-                let tasks = (tasks_answer(result)?.into_iter())
+                let tasks: Vec<WorkflowTaskRecord> = (tasks_answer(result)?.into_iter())
                     .filter(|task| {
                         !task.state.is_terminal()
                             || (name.is_none() && task.state == RunState::Cancelled)
                     })
-                    // The coordinator names the job, without the mark of a changed number.
                     .filter(|task| {
-                        let job = job_identity(&task.task_key).1.unwrap_or(&task.name);
-                        (name.as_ref()).is_none_or(|name| *name == split_restarts(job).0)
+                        name.as_ref()
+                            .is_none_or(|name| named_match(self.run.run_id, name, task))
                     })
                     .collect();
+                if name.is_none() && self.run.attempts > 1 {
+                    self.step = StopStep::Side(tasks);
+                    return Ok(Next::Call(IoCall::child(RunTasksOperation::side(
+                        self.run.run_id,
+                    ))));
+                }
+                self.cancel_next(tasks)
+            }
+            StopStep::Side(mut tasks) => {
+                let mut seen: BTreeSet<JobId> =
+                    tasks.iter().filter_map(|task| task.child_job_id).collect();
+                for task in tasks_answer(result)? {
+                    let active = !task.state.is_terminal() || task.state == RunState::Cancelled;
+                    if active && task.child_job_id.is_some_and(|job| seen.insert(job)) {
+                        tasks.push(task);
+                    }
+                }
                 self.cancel_next(tasks)
             }
             StopStep::Cancel(name, tasks) => {

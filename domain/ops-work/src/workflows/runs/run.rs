@@ -45,7 +45,7 @@ use super::data::{
 use super::log::{AppendLogOperation, LineageLogOperation, LoadLogOperation, pages_answer};
 use super::provenance::WriteProvenanceOperation;
 use super::replica::{ReplicateLogOperation, SendReport};
-use super::tasks::{DirPageOperation, RunTaskOperation, StopTasksOperation};
+use super::tasks::{DirPageOperation, RunTaskOperation, SetAsideOperation, StopTasksOperation};
 use super::{RunChange, change_call, changed, creator_auth};
 use crate::jobs::fence::{FENCE_RECHECK, fence_read, fence_up};
 use crate::jobs::lifecycle::submit_external::IngressNode;
@@ -199,7 +199,11 @@ impl Operation for PrepareRunOperation {
                 true => Ok(Next::Done(Prepared::Fenced)),
                 false => self.claim_attempt(),
             },
-            PrepareStep::Begin => self.read_version(result),
+            PrepareStep::Begin => self.after_claim(result),
+            PrepareStep::Aside => {
+                let record = result.child::<WorkflowRunRecord, CatalogError>()??;
+                self.read_version(record)
+            }
             PrepareStep::Version => match result.child::<VersionView, CatalogError>()? {
                 Ok(view) => self.versioned(view),
                 Err(CatalogError::NotFound | CatalogError::Forbidden) => {
@@ -316,9 +320,19 @@ impl PrepareRunOperation {
         Ok(Next::Call(change_call(self.spec.run_id, changes)))
     }
 
-    /// Reads the run's workflow version with its files, as the run's creator.
-    fn read_version(&mut self, result: IoResult) -> PrepareNext {
+    /// Sets earlier task rows aside on a further attempt, then reads the workflow version.
+    fn after_claim(&mut self, result: IoResult) -> PrepareNext {
         let record = changed(result)?;
+        if record.attempts > 1 {
+            let aside = SetAsideOperation::new(record.run_id, record.attempts);
+            self.step = PrepareStep::Aside;
+            return Ok(Next::Call(IoCall::child(aside)));
+        }
+        self.read_version(record)
+    }
+
+    /// Reads the run's workflow version with its files, as the run's creator.
+    fn read_version(&mut self, record: WorkflowRunRecord) -> PrepareNext {
         let read =
             GetVersionOperation::new(&creator_auth(&record), record.workflow_id, record.version)
                 .with_files();
@@ -563,6 +577,7 @@ enum PrepareStep {
     Run,
     Fence,
     Begin,
+    Aside,
     Version,
     Tools(Box<VersionView>),
     Lower(Box<VersionView>, WorkflowSource),
