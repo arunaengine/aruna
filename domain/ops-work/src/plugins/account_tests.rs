@@ -204,6 +204,9 @@ fn repair_provisions_missing() {
     let read = repair.next(IoResult::Child(ChildOutcome::new(unready)));
     assert!(matches!(read, Ok(Next::Call(IoCall::Read(_)))));
     assert!(is_child(repair.next(values_result(vec![None])).unwrap()));
+    assert_eq!(repair.phase, RepairPhase::AwaitingHistory);
+    let held = IoResult::Child(ChildOutcome::new(Ok::<_, AccountError>(true)));
+    assert!(is_child(repair.next(held).unwrap()));
     assert_eq!(repair.phase, RepairPhase::Provisioning);
 }
 
