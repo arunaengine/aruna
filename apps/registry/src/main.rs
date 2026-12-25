@@ -42,7 +42,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(log_filter())
         .init();
     let listen = std::env::var(LISTEN_VAR).unwrap_or_else(|_| "0.0.0.0:8080".to_string());
-    let data = PathBuf::from(std::env::var(DATA_VAR).unwrap_or_else(|_| "data".to_string()));
+    let data = std::env::var(DATA_VAR).ok();
+    let data = data.filter(|data| !data.trim().is_empty());
+    let data = PathBuf::from(data.unwrap_or_else(|| "data".to_string()));
     let database = std::env::var(DATABASE_VAR)
         .map_or(Ok(DatabaseKind::default()), |name| name.parse())
         .map_err(|_: commonstorage::Error| {

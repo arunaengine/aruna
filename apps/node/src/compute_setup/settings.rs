@@ -137,6 +137,7 @@ fn collect_apptainer(
 ) -> Result<super::ApptainerSettings, ComputeBuildError> {
     let cgroup_root = env
         .var("ARUNA_COMPUTE_APPTAINER_CGROUP_ROOT")
+        .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| {
             ComputeBuildError::Invalid(
@@ -145,10 +146,12 @@ fn collect_apptainer(
         })?;
     let state_root = env
         .var("ARUNA_COMPUTE_APPTAINER_STATE_ROOT")
+        .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("./compute-state/apptainer"));
     let sif_cache = env
         .var("ARUNA_COMPUTE_APPTAINER_SIF_CACHE")
+        .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("./compute-state/sif"));
     Ok(super::ApptainerSettings {

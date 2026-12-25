@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use aruna_core::federation::{RealmTotals, Registration, Signed};
+use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
 use aruna_core::structs::identity::realm::RealmId;
 use commonstorage::{Database, DatabaseKind, Keyspace, KeyspaceOptions, OpenOptions, WriteBatch};
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,8 @@ pub enum StoreError {
     NotFound,
     #[error("registry storage is unavailable")]
     Poisoned,
+    #[error("ARUNA_REGISTRY_DATA names the database of an Aruna node; name a folder of its own")]
+    NodeDatabase,
     #[error(transparent)]
     Admin(#[from] AdminError),
     #[error(transparent)]
@@ -110,6 +113,9 @@ impl Store {
     /// no records of transactions.
     pub fn open_database(kind: DatabaseKind, path: &Path) -> Result<Self, StoreError> {
         let db = Database::open(kind, path, OpenOptions::new().transactions(false))?;
+        if db.keyspace_exists(NODE_STATE_KEYSPACE)? {
+            return Err(StoreError::NodeDatabase);
+        }
         let entries = db.keyspace("entries", KeyspaceOptions::default())?;
         let issued = db.keyspace("issued", KeyspaceOptions::default())?;
         let admin = db.keyspace("admin", KeyspaceOptions::default())?;
@@ -548,6 +554,19 @@ pub(crate) mod tests {
             verified: false,
             problems: Vec::new(),
         }
+    }
+
+    // A mistaken path must not give the database of a node the rows of a registry.
+    #[test]
+    fn refuses_node_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Database::open(DatabaseKind::default(), dir.path(), OpenOptions::new());
+        let node = open().unwrap();
+        (node.keyspace(NODE_STATE_KEYSPACE, KeyspaceOptions::default())).unwrap();
+        drop(node);
+        let refused = Store::open(dir.path()).err();
+        assert!(matches!(refused, Some(StoreError::NodeDatabase)));
+        assert!(!open().unwrap().keyspace_exists("marks").unwrap());
     }
 
     #[test]
