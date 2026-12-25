@@ -114,10 +114,13 @@ async fn workflow_run(
         Err(error) => return Err(ServerError::ServiceUnavailableReason(error.to_string())),
     };
     let creator = auth.user_id == record.created_by && auth.path_restrictions.is_none();
+    // A run that ended before its first attempt, or whose end nobody knows, writes no crate.
+    let writes = record.provenance_crate
+        && (record.state.is_active() || (record.state.is_terminal() && record.attempts > 0));
     let status = record
         .provenance_status
         .as_deref()
-        .or(record.provenance_crate.then_some("pending"))
+        .or(writes.then_some("pending"))
         .map(|status| {
             serde_json::json!({
                 "status": status,

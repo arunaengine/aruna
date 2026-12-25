@@ -204,26 +204,25 @@ async fn workflow_crate_pending() {
         Some(serde_json::json!({ "status": "pending", "resource": null }))
     );
 
-    let plain_id = Ulid::from_bytes([13; 16]);
-    record.run_id = plain_id;
-    record.provenance_crate = false;
-    let row = record.to_bytes().unwrap();
-    write(
-        &node.state,
-        WORKFLOW_RUN_KEYSPACE,
-        run_key(plain_id).to_vec(),
-        row,
-    )
-    .await;
-    let plain = get_run(
-        State(node.state.clone()),
-        RealmAuth(node.owner.clone()),
-        Extension(None),
-        HeaderMap::new(),
-        Path(plain_id.to_string()),
-    )
-    .await
-    .unwrap()
-    .0;
-    assert_eq!(plain.run_crate_status, None);
+    // No crate is asked for, the run ended before its first attempt, or nobody knows its end.
+    let without = [
+        (13, false, RunState::Running, 1),
+        (14, true, RunState::Cancelled, 0),
+        (15, true, RunState::Unknown, 1),
+    ];
+    for (id, wanted, state, attempts) in without {
+        record.run_id = Ulid::from_bytes([id; 16]);
+        (record.provenance_crate, record.state) = (wanted, state);
+        record.attempts = attempts;
+        let (key, row) = (run_key(record.run_id).to_vec(), record.to_bytes().unwrap());
+        write(&node.state, WORKFLOW_RUN_KEYSPACE, key, row).await;
+        let run = get_run(
+            State(node.state.clone()),
+            RealmAuth(node.owner.clone()),
+            Extension(None),
+            HeaderMap::new(),
+            Path(record.run_id.to_string()),
+        );
+        assert_eq!(run.await.unwrap().0.run_crate_status, None, "{state:?}");
+    }
 }
