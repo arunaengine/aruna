@@ -64,10 +64,7 @@ impl RecordGate {
         if let Some(known) = self.asked().readers.get(&document_id) {
             return known.is_some();
         }
-        let record = self.live_record(document_id).unwrap_or_else(|error| {
-            self.asked().failure.get_or_insert(error);
-            None
-        });
+        let record = self.checked_record(document_id);
         let admitted = record.filter(|record| self.check.passes(record));
         let is_mixed = admitted.as_ref().is_some_and(|record| {
             let same = policy.public == record.public
@@ -85,7 +82,7 @@ impl RecordGate {
     pub(crate) fn record(&self, graph_iri: &str) -> Option<MetadataRegistryRecord> {
         let document_id = document_of(graph_iri)?;
         let known = self.asked().readers.get(&document_id).copied().flatten()?;
-        let record = self.live_record(document_id).ok().flatten()?;
+        let record = self.checked_record(document_id)?;
         (self.readers(&record) == known).then_some(record)
     }
 
@@ -132,6 +129,14 @@ impl RecordGate {
     fn is_changing(&self, graph_iri: &str) -> bool {
         let (moved, unsure) = (self.queries).changed(vec![graph_iri.to_owned()], self.since);
         moved || !unsure.is_empty()
+    }
+
+    /// The latest record of a document. A failure is kept for the end of the read.
+    fn checked_record(&self, document_id: Ulid) -> Option<MetadataRegistryRecord> {
+        self.live_record(document_id).unwrap_or_else(|error| {
+            self.asked().failure.get_or_insert(error);
+            None
+        })
     }
 
     /// The latest record of a document, unless its graph is deleted.
@@ -367,5 +372,18 @@ mod tests {
         store.put(&record(1, false));
         drop(AppliedWrite::new(&store.queries, None));
         assert_eq!(gate.stands(), Ok(false));
+    }
+
+    // A hit whose record cannot be read a second time must not vanish without a word.
+    #[test]
+    fn failed_reread_reported() {
+        let document = record(1, true);
+        let store = Store::new(std::slice::from_ref(&document));
+        let gate = store.gate();
+        assert!(admits(&gate, &document));
+        let key = metadata_document_key(document.document_id);
+        store.records.insert(key, vec![0_u8]).unwrap();
+        assert!(gate.record(&document.graph_iri).is_none());
+        assert!(gate.stands().is_err());
     }
 }
