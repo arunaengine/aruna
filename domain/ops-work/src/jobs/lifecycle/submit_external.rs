@@ -380,10 +380,22 @@ impl SubmitExternalOperation {
             return Err(SubmitJobError::RunsOff);
         }
         // The key is fixed before the inputs resolve, as their capture is bound to the submission.
+        // No other node takes a token restricted to paths, so its run joins a family held here.
+        let writer = self.writer.as_ref();
+        let restricted = writer.is_some_and(|writer| writer.auth.path_restrictions.is_some())
+            && !is_device(&config, self.node()?.local);
+        if restricted && let SubmissionScope::Unkeyed(id) = self.submission.scope {
+            self.submission.scope = SubmissionScope::Keyed(id.to_string());
+        }
         if let SubmissionScope::Keyed(key) = &self.submission.scope
-            && self.local_family
+            && (self.local_family || restricted)
         {
-            let variants = key_variants(&config, self.submission.created_by, key);
+            let named = |n| match self.local_family {
+                true => format!("{key}/{n}"),
+                // A caller may name `key/1` itself, but nothing in the reserved namespace.
+                false => format!("{WORKFLOW_KEY_PREFIX}token/{n}/{key}"),
+            };
+            let variants = key_variants(&config, self.submission.created_by, key, named);
             return self.find_variant(config, variants, 0);
         }
         self.guard_writes(config)
@@ -562,12 +574,13 @@ pub(super) fn check_namespace(scope: &SubmissionScope) -> Result<(), SubmitJobEr
 const KEY_ROUNDS: u64 = 64;
 
 /// The variants of `key` a family choice can take, at most one per job family shard: `key`
-/// itself, then `key/1`, `key/2` and on, each where it falls into a shard no earlier one did.
+/// itself, then as `named` for 1, 2 and on, each where it falls into a shard no earlier one did.
 /// Empty while the family placement is undecided.
 fn key_variants(
     config: &RealmConfigDocument,
     created_by: UserId,
     key: &str,
+    named: impl Fn(u64) -> String,
 ) -> Vec<(String, SubmissionId)> {
     let Some(strategy) = config.strategy(&config.family_strategy_id) else {
         return Vec::new();
@@ -578,7 +591,7 @@ fn key_variants(
     for variant in 0..shards.saturating_mul(KEY_ROUNDS) {
         let candidate = match variant {
             0 => key.to_owned(),
-            n => format!("{key}/{n}"),
+            n => named(n),
         };
         let submission_id = submission_of(created_by, &SubmissionScope::Keyed(candidate.clone()));
         let Ok(placement) = config.family_placement(submission_id) else {
@@ -1025,7 +1038,8 @@ mod tests {
         let mut submit = SubmitExternalOperation::new(restricted, Some(local_ingress()))
             .with_writer(Some(writer.clone()));
         calls_child(submit.first());
-        let resolving = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+        let asked = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+        let resolving = none_found(&mut submit, asked);
         let keyed = SubmissionScope::Keyed("k".to_string());
         let scope = (local_ingress().resolve_scope(portal.user_id, &keyed, 1000, None))
             .with_config(&config)
@@ -1365,6 +1379,51 @@ mod tests {
         let asked = outsider.next(child(Ok::<_, GetConfigError>(config.clone())));
         let refused = lookups(&mut outsider, asked, None);
         assert_eq!(refused, Err(unavailable(NO_FAMILY_SHARD)));
+    }
+
+    /// Answers every lookup of a key's variants with no family.
+    fn none_found(submit: &mut SubmitExternalOperation, mut next: SubmitNext) -> SubmitNext {
+        while matches!(next, Ok(Next::Call(IoCall::Page { .. }))) {
+            let rows = Vec::new();
+            next = submit.next(IoResult::Page { rows, next: None });
+        }
+        next
+    }
+
+    // A run submitted with a token restricted to paths joins a family this node holds, with or
+    // without a key, since a forward of its token is refused.
+    #[test]
+    fn restricted_stays_here() {
+        let nodes: Vec<NodeId> = (1..=5).map(node).collect();
+        let mut config = realm(&nodes);
+        let outside = (nodes.iter()).find(|candidate| !holds(&config, **candidate, "k"));
+        let local = *outside.expect("two of five nodes hold each family");
+        config.seed_job_control(local, 0);
+        let mut auth = AuthContext::new(user(), REALM);
+        auth.path_restrictions = Some(Vec::new());
+        let unkeyed = SubmissionScope::Unkeyed(ulid::Ulid::from_parts(1, 1));
+        for scope in [SubmissionScope::Keyed("k".to_string()), unkeyed] {
+            let ingress = IngressNode {
+                local,
+                ..local_ingress()
+            };
+            let submission = ExternalSubmission {
+                scope,
+                ..submission(None)
+            };
+            let mut submit = SubmitExternalOperation::new(submission, Some(ingress))
+                .with_writer(Some(OutputWriter::submitter(auth.clone())));
+            calls_child(submit.first());
+            let asked = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+            calls_child(none_found(&mut submit, asked));
+            let SubmissionScope::Keyed(key) = &submit.submission.scope else {
+                panic!("the submission is keyed");
+            };
+            assert!(holds(&config, local, key), "{key}");
+            // No key of a caller can name the same job.
+            let scope = SubmissionScope::Keyed(key.clone());
+            assert!(key.len() == 26 || check_namespace(&scope).is_err(), "{key}");
+        }
     }
 
     // A caller's key in the workflow task namespace is refused before anything is read, so no
