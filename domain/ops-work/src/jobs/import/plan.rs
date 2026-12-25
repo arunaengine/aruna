@@ -142,7 +142,7 @@ impl ValidateSourceOperation {
         let jsonld = (self.checkpoint.metadata_json.as_ref())
             .ok_or_else(|| ImportFailure::Permanent("RO-Crate metadata is missing".into()))?;
         let hint = bucket.distribution.as_ref().map(|binding| binding.hint());
-        let entries = plan_entries(&self.run, inspection, jsonld, (self.now_ms, hint))?;
+        let (entries, stored) = plan_entries(&self.run, inspection, jsonld, (self.now_ms, hint))?;
         self.plan = Some(ImportPlan {
             metadata_json: jsonld.clone(),
             entries,
@@ -156,7 +156,7 @@ impl ValidateSourceOperation {
             row.detail.archive_path = signature.archive_path.clone();
             row
         });
-        let unknown = unknown_hint(jsonld)?;
+        let unknown = unknown_hint(&stored)?;
         self.hints = signature.into_iter().chain(unknown).collect();
         self.next_hint()
     }
@@ -292,7 +292,7 @@ fn plan_entries(
     inspection: &ArchiveInspection,
     jsonld: &str,
     (now_ms, hint): (u64, Option<SetHint>),
-) -> Result<Vec<ImportEntryPlan>, ImportFailure> {
+) -> Result<(Vec<ImportEntryPlan>, String), ImportFailure> {
     let spec = &run.spec;
     let validated = validate_document(jsonld).map_err(validation_failure)?;
     let payload = payload_entries(inspection);
@@ -346,8 +346,8 @@ fn plan_entries(
         });
     }
     entries.sort_by(|left, right| left.path.cmp(&right.path));
-    preflight_crate(spec, run.owner_node, validated.value, &entries)?;
-    Ok(entries)
+    let stored = preflight_crate(spec, run.owner_node, validated.value, &entries)?;
+    Ok((entries, stored))
 }
 
 /// The version id planned for entry `index`, carrying the destination's set hint.
