@@ -566,10 +566,15 @@ fn oversized_export_refused() {
     let too_large = vec![forwarded_export(node(2), Err(MetadataReadError::TooLarge))];
     assert_eq!(remote.collect(too_large), Err(MetadataApiError::TooLarge));
 
+    // Another holder may allow a larger export, so its silence leaves the question open.
     let mut silent = answered(caller);
-    let timed_out = vec![peer_error_result(node(2), PeerRequestError::TimedOut)];
+    silent.holders = vec![node(2), node(3)];
+    let partly = vec![
+        forwarded_export(node(2), Err(MetadataReadError::TooLarge)),
+        peer_error_result(node(3), PeerRequestError::TimedOut),
+    ];
     assert!(matches!(
-        silent.collect(timed_out),
+        silent.collect(partly),
         Ok(Next::Call(IoCall::Group(_)))
     ));
     let avoided = IoResult::Group(GroupEvent::Finished {

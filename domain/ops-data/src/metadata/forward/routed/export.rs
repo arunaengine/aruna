@@ -343,8 +343,8 @@ impl RoutedExportOperation {
                 ExportOutcome::Error(MetadataApiError::Forbidden)
             }
             ReadDecision::Unavailable if conflict || not_found > 0 => ExportOutcome::Conflict,
-            // A holder that found the page too large answered for every holder of the graph.
-            ReadDecision::Unavailable if too_large => {
+            // Without a holder that kept silent: another one may allow a larger export.
+            ReadDecision::Unavailable if too_large && !unavailable => {
                 ExportOutcome::Error(MetadataApiError::TooLarge)
             }
             ReadDecision::Auth(_) | ReadDecision::Unavailable => {
