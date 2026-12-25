@@ -327,6 +327,15 @@ impl JobsRuntime {
         }
     }
 
+    /// The container jobs running here, which a stop of the node leaves running.
+    pub fn external_jobs(&self) -> Vec<JobId> {
+        let state = self.state();
+        (state.running.iter())
+            .filter(|(_, job)| job.class == JobExecutionClass::ExternalAttempt)
+            .map(|(job_id, _)| *job_id)
+            .collect()
+    }
+
     pub fn running_waiters(&self) -> Vec<RunWaiter> {
         let state = self.state();
         (state.running.iter())

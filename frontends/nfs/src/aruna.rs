@@ -78,7 +78,6 @@ impl ArunaNfsBackend {
                 tables.closing.insert(*mount_id, binding);
             }
             tables.cookies.forget(*mount_id);
-            tables.exclusive.retain(|(mount, _), _| mount != mount_id);
             let other_mount = |object: &ObjectRef| object.mount_id != *mount_id;
             tables
                 .closed_errors
@@ -128,7 +127,7 @@ impl ArunaNfsBackend {
         held.push(range);
     }
 
-    /// Drops the ranges of `owner` the unlock covers; answers whether any lock remains.
+    /// Cuts the unlocked range out of the ranges of `owner`; answers whether any lock remains.
     fn forget_lock(&self, object: ObjectRef, owner: &OwnerKey, range: LockRange) -> bool {
         let mut tables = self.tables.lock();
         let key = (object, owner.clone());
@@ -136,10 +135,17 @@ impl ArunaNfsBackend {
             return false;
         };
         let end = range.offset.saturating_add(range.length);
-        held.retain(|lock| {
+        let pieces = held.iter().flat_map(|lock| {
             let lock_end = lock.offset.saturating_add(lock.length);
-            !(lock.offset >= range.offset && lock_end <= end)
+            let before = (lock.offset, lock_end.min(range.offset));
+            [before, (lock.offset.max(end), lock_end)]
         });
+        *held = (pieces.filter(|(start, end)| start < end))
+            .map(|(offset, end)| LockRange {
+                offset,
+                length: end - offset,
+            })
+            .collect();
         let remaining = !held.is_empty();
         if !remaining {
             tables.locks.remove(&key);
@@ -574,8 +580,6 @@ struct Tables {
     /// it over.
     created: HashMap<(ObjectRef, OwnerKey), OpenSlot>,
     cookies: CookieCache,
-    /// Exclusive create verifier and the durable handle of the file it created.
-    exclusive: HashMap<(Ulid, String), ([u8; 8], ObjectRef)>,
     locks: HashMap<(ObjectRef, OwnerKey), Vec<LockRange>>,
     write_verifier: Option<[u8; 8]>,
 }
