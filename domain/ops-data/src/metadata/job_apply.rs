@@ -161,6 +161,8 @@ pub(super) enum JobStage {
     Deleted,
     Removed,
     Policy,
+    /// Reading whether everybody may read the document that a private checkpoint joins.
+    Joined,
     /// Merging the change, or only its place in the order with the reason its content is left out.
     Change(Option<String>),
     /// Reading whether this merge opens the document.
@@ -417,11 +419,33 @@ impl MaterializationJobOperation {
         match stage {
             JobStage::Policy => match graph_event(result)? {
                 MetadataEvent::GraphPolicySet { .. } => {
+                    let checkpoint =
+                        matches!(event.payload, MetadataEventPayload::Checkpoint { .. });
+                    if checkpoint && !event.record.public {
+                        self.stage = JobStage::Joined;
+                        let key = metadata_document_key(event.record.document_id);
+                        return Ok(Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, key)));
+                    }
                     self.stage = JobStage::Change(None);
                     Ok(graph_call(graph_materialization_effect(event, None, false)))
                 }
                 other => Err(unexpected(other)),
             },
+            // The closing behind this checkpoint may still be on its way. It closes the document
+            // only if its content is new here, so the checkpoint brings none.
+            JobStage::Joined => {
+                let row = result.value()?.map(|row| postcard::from_bytes(&row));
+                let row: Option<MetadataRegistryRecord> =
+                    row.transpose().map_err(ConversionError::from)?;
+                let mut event = event.clone();
+                if row.is_some_and(|row| row.public) {
+                    event.payload = MetadataEventPayload::Checkpoint { snapshot: None };
+                }
+                self.stage = JobStage::Change(None);
+                Ok(graph_call(graph_materialization_effect(
+                    &event, None, false,
+                )))
+            }
             JobStage::Change(left_out) => match graph_event(result) {
                 Ok(MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. }) => {
                     if let Some(reason) = left_out {

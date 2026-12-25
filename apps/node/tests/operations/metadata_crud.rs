@@ -820,6 +820,40 @@ async fn closed_change_waits() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// The checkpoint that follows a closing arrives before it. An open document shows none of the new
+// words until the closing is there, and then it closes.
+#[tokio::test]
+async fn checkpoint_before_closing() -> Result<(), Box<dyn std::error::Error>> {
+    let source = build_offline_context().await?;
+    let reader = build_offline_context().await?;
+    let record = built_document(&source, "datasets/early-checkpoint").await?;
+    seed_group(&reader, record.group_id).await?;
+    replace_crate(&source, &record, (true, "Open words")).await?;
+    process_materialization_batch(&source.context).await?;
+    let events = read_create_events(&source, record.document_id).await?;
+    deliver_changes(&reader.context, events).await;
+    assert_eq!(open_names(&reader).await?, ["\"Open words\""]);
+
+    let closed = replace_crate(&source, &record, (false, "Private words")).await?;
+    process_materialization_batch(&source.context).await?;
+    let graph_iri = record.graph_iri.clone();
+    let read = MetadataEffect::GraphSnapshot { graph_iri };
+    let read = aruna_runner::testing::send_metadata_effect(&source.context, read).await;
+    let Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) = read else {
+        panic!("the graph is read");
+    };
+    let events = read_create_events(&source, record.document_id).await?;
+    let closing = events.last().ok_or("the logged closing")?.clone();
+    let mut checkpoint = later(closing.clone(), &closed);
+    let snapshot = Some(snapshot);
+    checkpoint.payload = MetadataEventPayload::Checkpoint { snapshot };
+    deliver_changes(&reader.context, vec![checkpoint]).await;
+    assert_eq!(open_names(&reader).await?, ["\"Open words\""]);
+    deliver_changes(&reader.context, vec![closing]).await;
+    assert!(open_names(&reader).await?.is_empty());
+    Ok(())
+}
+
 // A checkpoint without a snapshot is built while the change before it waits for another try, or is
 // set aside after many. It opens no closed document on its own, but an open one goes on. Once both
 // are built, everybody reads the new crate.
