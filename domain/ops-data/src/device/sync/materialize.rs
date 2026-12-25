@@ -58,6 +58,8 @@ pub struct MaterializeInput {
     /// Audit row of the explicit action this write serves, committed with the
     /// base row. Absent for the automatic sync.
     pub audit: Option<SyncActionRecord>,
+    /// Outbox row of the local version, committed only with the conflicted copy it waits for.
+    pub upload: Option<(&'static str, Key, Value)>,
     pub blob: BackendStream<Result<Bytes, StreamError>>,
 }
 
@@ -277,6 +279,9 @@ impl MaterializeEntryOperation {
                 ..audit.clone()
             })?);
         }
+        if matches!(outcome, MaterializeOutcome::Copied { .. }) {
+            rows.extend(self.input.upload.clone());
+        }
         Ok(rows)
     }
 
@@ -380,6 +385,7 @@ mod tests {
             remote: None,
             synced: None,
             audit: None,
+            upload: Some(("outbox", vec![1u8].into(), vec![2u8].into())),
             blob: BackendStream::empty(),
         })
     }
@@ -422,6 +428,25 @@ mod tests {
         };
         assert_eq!(rows.len(), 1);
         assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(())));
+    }
+
+    // The local version is queued with the copy of the remote one, and never without it.
+    #[test]
+    fn copy_queues_upload() {
+        let copied = LocalFileEvent::Copied {
+            relative: "a (conflicted copy).txt".to_string(),
+            fingerprint: String::new(),
+            blake3: [0; 32],
+            size: 0,
+        };
+        let failed = LocalFileEvent::Error {
+            message: "disk full".to_string(),
+        };
+        for (answer, queued) in [(copied, true), (failed, false)] {
+            let commit = materialize().written(Event::LocalFile(answer)).unwrap();
+            let row = commit.writes.iter().any(|(space, _, _)| *space == "outbox");
+            assert_eq!(row, queued);
+        }
     }
 
     /// The base row a written file leaves beside a synced version and the realm's newest one.

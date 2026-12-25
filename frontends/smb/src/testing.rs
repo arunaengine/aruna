@@ -87,10 +87,13 @@ pub(crate) struct MockState {
     pub cancelled: Vec<u64>,
     pub page_size: usize,
     pub fail_close: bool,
+    /// Every admission fails as after a storage error.
+    pub fail_admit: bool,
     /// A list cursor whose page fails with a temporary backend error.
     pub failing_page: Option<String>,
     pub adopted: Vec<u64>,
-    /// A path whose lookup and close wait for `gate` after notifying `reached`.
+    /// A path whose lookup and close, or an access key whose admission, wait for `gate` after
+    /// notifying `reached`.
     pub gated: Option<String>,
 }
 
@@ -136,6 +139,7 @@ impl MockBackend {
                 cancelled: Vec::new(),
                 page_size: 100,
                 fail_close: false,
+                fail_admit: false,
                 failing_page: None,
                 adopted: Vec::new(),
                 gated: None,
@@ -227,7 +231,12 @@ impl SmbBackend for MockBackend {
     }
 
     async fn admit(&self, credential: &Credential) -> Result<(), BackendError> {
-        if self.state.lock().revoked.contains(&credential.access_key) {
+        self.pause(&credential.access_key).await;
+        let state = self.state.lock();
+        if state.fail_admit {
+            return Err(BackendError::Internal("simulated storage error".into()));
+        }
+        if state.revoked.contains(&credential.access_key) {
             return Err(BackendError::Revoked);
         }
         Ok(())
@@ -783,6 +792,8 @@ pub(crate) struct TestClient {
     pub next_message: u64,
     pub preauth: PreauthHash,
     pub session_id: u64,
+    /// The session of a lost connection that a login names.
+    pub previous_session: u64,
     pub tree_id: u32,
     pub cipher: Cipher,
     pub signing: Signing,
@@ -990,6 +1001,7 @@ impl TestClient {
             next_message: 0,
             preauth: PreauthHash::default(),
             session_id: 0,
+            previous_session: 0,
             tree_id: 0,
             cipher: Cipher::Aes128Gcm,
             signing: Signing::AesCmac,
@@ -1090,7 +1102,7 @@ impl TestClient {
         body.extend_from_slice(&0u32.to_le_bytes());
         body.extend_from_slice(&((HEADER_SIZE + 24) as u16).to_le_bytes());
         body.extend_from_slice(&(security.len() as u16).to_le_bytes());
-        body.extend_from_slice(&0u64.to_le_bytes());
+        body.extend_from_slice(&self.previous_session.to_le_bytes());
         body.extend_from_slice(security);
         let message = Self::message(&header, &body);
         session.update(&message);

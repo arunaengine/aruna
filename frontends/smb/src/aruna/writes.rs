@@ -6,8 +6,8 @@
 use aruna_core::stream::{BackendStream, ByteStream};
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::vfs::{
-    BucketScope, DirectoryWitness, FileIdentity, HandleIdentity, HandleKind, NfsStageRecord,
-    PendingCloseRecord, PublishAttempt, StageBase,
+    BucketScope, DetachReason, DirectoryWitness, FileIdentity, HandleIdentity, HandleKind,
+    NfsStageRecord, PendingCloseRecord, PublishAttempt, StageBase,
 };
 use aruna_core::user::id::UserId;
 use aruna_core::vfs_effects::{InstanceSummary, ReadLockCheck, VfsProtocol};
@@ -24,7 +24,7 @@ use aruna_ops_data::vfs::{
     VfsMkdirOperation, VfsPublishOperation, VfsReadOperation, VfsRenameOperation,
     is_transient_close, owns_publish,
 };
-use aruna_runner::driver::{chunked_body, drive, node_routing};
+use aruna_runner::driver::{chunked_body, drive, drive_owned, node_routing};
 use bytes::Bytes;
 use tracing::warn;
 use ulid::Ulid;
@@ -282,7 +282,7 @@ impl ArunaSmbBackend {
         if let Some(put) = parts.marker {
             close = close.with_parent_marker(put);
         }
-        drive(close, &self.driver).await
+        drive_owned(close, &self.driver).await
     }
 
     /// The exact committed version `version_id` of `key`, else its head, with its length.
@@ -413,15 +413,18 @@ impl ArunaSmbBackend {
         }
         for _ in 0..FLUSH_TRIES {
             let summary = self.summary(open).await?.ok_or(BackendError::NotFound)?;
-            // A detached instance has no name left to publish to.
-            if !summary.dirty || summary.detached.is_some() {
-                return Ok(());
+            // A detached instance has no name left to publish to; after an outside change its
+            // edits are at best kept for recovery, so they do not count as saved.
+            match summary.detached {
+                Some(DetachReason::LostLife) if summary.dirty => return Err(BackendError::Denied),
+                None if summary.dirty => {}
+                _ => return Ok(()),
             }
             let live = current_open(open, Some(&summary));
             let stage = self.live_stage(&live, &summary).await?;
             let (input, put) = self.prepare(&live, &summary, stage).await?;
             let publish = VfsPublishOperation::new(input, put);
-            match drive(publish, &self.driver).await {
+            match drive_owned(publish, &self.driver).await {
                 Ok(published) => {
                     self.published(open, &published);
                     return Ok(());
@@ -457,6 +460,23 @@ impl ArunaSmbBackend {
         Ok(Some(self.put_config(user, bucket, prepared).await?))
     }
 
+    /// Publishes what `open` wrote into a file that an NFS user still writes, since that user may
+    /// lose the right to save it later. Fails when the file already lost its name with the edit.
+    async fn save_shared(&self, open: &FileOpen) -> Result<(), BackendError> {
+        let found = match open.write && !open.delete_on_close {
+            true => self.summary(open).await?,
+            false => None,
+        };
+        let shared = found.is_some_and(|found| {
+            let others = found.writer_count > 1 && found.handle_id.is_some();
+            (others || found.detached.is_some()) && !found.delete_pending
+        });
+        match shared {
+            true => self.flush_file(open).await,
+            false => Ok(()),
+        }
+    }
+
     /// What one close brings: the shared durable stage and the publication of the last dirty
     /// writer, each read from the live instance. The close itself turns FILE_DELETE_ON_CLOSE
     /// into delete-pending owned by this open.
@@ -482,6 +502,7 @@ impl ArunaSmbBackend {
         let mut failure = None;
         let mut time = open.version_id;
         let mut detached = false;
+        let mut saved = self.save_shared(&open).await;
         match self.summary(&open).await {
             Ok(Some(summary)) => {
                 parts.size = summary.logical_size;
@@ -523,6 +544,7 @@ impl ArunaSmbBackend {
             (CloseOutcome::Published(published), _) => {
                 self.published(&open, &published);
                 time = Some(published.version_id);
+                saved = Ok(());
             }
             (CloseOutcome::Closed | CloseOutcome::Deleted | CloseOutcome::Discarded, _) => {}
             // Persist deferred delete obligations before acknowledging a foreground SMB close.
@@ -558,6 +580,9 @@ impl ArunaSmbBackend {
                     Err(handoff) => CloseHandoff::Retained(handoff),
                 };
             }
+        }
+        if let Err(error) = saved {
+            return CloseHandoff::HandedOff(error);
         }
         let time = time.map_or(open.opened_ms, |id| id.timestamp_ms());
         CloseHandoff::Finished(file_info(object_kind(open.kind), size, time, false))
