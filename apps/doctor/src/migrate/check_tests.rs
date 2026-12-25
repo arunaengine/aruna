@@ -25,6 +25,7 @@ use aruna_core::structs::storage::share::{ShareLink, ShareTarget};
 use aruna_ops_data::shares::rules::opens_place;
 use aruna_storage::storage::sealing::row_aad;
 use commonstorage::{DatabaseKind, KeyspaceOptions};
+use iroh::SecretKey;
 
 /// The groups that node 1 and node 2 of the old realm lost. Node 3 made all of them.
 static LOST_GROUPS: [[&str; 5]; 2] = [
@@ -658,6 +659,52 @@ fn expects_own_cleanups() {
     drop((events, main));
     let after = differences([first, two.check(&two.old.from, "two.json")]);
     assert_eq!(after, before);
+}
+
+#[test]
+fn compares_pack_data() {
+    let nodes = [1, 2].map(|number| Checked::new(named_kind(), number));
+    let logs = nodes.each_ref().map(|node| node_rows(&node.old.from));
+    let first = nodes[0].check(&nodes[0].old.from, "one.json");
+    let two = &nodes[1];
+    let compare = || differences([first.clone(), two.check(&two.old.from, "two.json")]);
+    let before = compare();
+    let (row, value) = (logs[1].iter())
+        .find(|(row, value)| row.0 == names::GIT_PACK_KEYSPACE && logs[0].get(*row) == Some(value))
+        .unwrap();
+    // The second node packed the same data itself.
+    let event_id = Ulid::from_bytes([1; 16]);
+    let mut pack: GitPackRecord = decode(value).unwrap();
+    (pack.event_id, pack.occurred_at_ms) = (event_id, 7);
+    pack.node_id = SecretKey::from_bytes(&[5; 32]).public();
+    let store = |space: &str, key: &[u8], value: Vec<u8>| {
+        insert(&open_database(&two.old.from), space, key, &value);
+    };
+    store(&row.0, &row.1, encoded(&pack).unwrap());
+    let listed = logs[1].iter().find_map(|((space, key), value)| {
+        let is_entry = space == names::SHARD_MANIFEST_KEYSPACE;
+        let entry: ShardManifestEntry = is_entry.then(|| decode(value).unwrap())?;
+        (matches!(entry.target, DocumentTarget::GitPack { .. })
+            && entry.target.storage_key().as_ref() == row.1.as_slice())
+        .then_some((key, entry))
+    });
+    let (key, mut entry) = listed.unwrap();
+    entry.revision.event_id = event_id;
+    store(
+        names::SHARD_MANIFEST_KEYSPACE,
+        key,
+        encoded(&entry).unwrap(),
+    );
+    assert_eq!(compare(), before);
+
+    let mut other = pack.bytes.to_vec();
+    *other.last_mut().unwrap() ^= 1;
+    pack.bytes = other.into();
+    store(&row.0, &row.1, encoded(&pack).unwrap());
+    let after = compare();
+    let new: Vec<_> = after.iter().filter(|line| !before.contains(line)).collect();
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(new[0].contains("another content of Git packs"), "{new:?}");
 }
 
 #[test]

@@ -23,7 +23,7 @@ use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes};
 use aruna_core::document::{
     DocumentChange, DocumentSyncRevision, DocumentTarget, ShardManifestEntry,
 };
-use aruna_core::git::GitRecord;
+use aruna_core::git::{GitPackRecord, GitRecord};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces as names;
 use aruna_core::metadata::{MetadataDeleteRecord, MetadataRawRevision};
@@ -724,7 +724,8 @@ impl Check {
                 return Ok(());
             }
             names::GIT_RECORD_KEYSPACE => ("Git records", encoded(&decode::<GitRecord>(value)?)?),
-            _ => ("Git packs", value.to_vec()),
+            // Each node that packed the same data has a row of its own for it.
+            _ => ("Git packs", decode::<GitPackRecord>(value)?.bytes.to_vec()),
         };
         self.document(document).count(fact, key, &row);
         Ok(())
@@ -809,8 +810,12 @@ impl Check {
                     }
                     _ => "revisions".into(),
                 };
+                let row = match other {
+                    DocumentTarget::GitPack { .. } => Vec::new(),
+                    _ => encoded(&revision)?,
+                };
                 let held = self.entry(kind, &id, place);
-                held.add_row(fact, false, key, &encoded(&revision)?);
+                held.add_row(fact, false, key, &row);
                 return Ok(());
             }
         };
