@@ -32,10 +32,12 @@ pub(super) fn keep_status(
     incoming: ProfileValidationStatus,
     expected_revision: Ulid,
 ) {
-    let incoming_exact = incoming.dataset_revision == expected_revision;
-    let current_exact = current
-        .as_ref()
-        .is_some_and(|status| status.dataset_revision == expected_revision);
+    // Without a record here no revision is expected, and a holder without a check names none.
+    let exact = |status: &ProfileValidationStatus| {
+        !expected_revision.is_nil() && status.dataset_revision == expected_revision
+    };
+    let incoming_exact = exact(&incoming);
+    let current_exact = current.as_ref().is_some_and(exact);
     let newer = current
         .as_ref()
         .is_none_or(|status| !current_exact && incoming.dataset_revision > status.dataset_revision);
