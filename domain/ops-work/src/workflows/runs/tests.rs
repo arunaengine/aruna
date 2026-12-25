@@ -5232,8 +5232,14 @@ async fn tool_policy_start() {
     let named = start(dir_req(), Some("mcp:start_workflow_run".into())).await;
     assert_eq!(named.unwrap().record.directory_pins.len(), 2);
     // Nor when the run is repeated with the folder it kept, however its name was spelled.
-    let bare_req = || runs.request(None, json!({"dir": "s3://shared/dir"}));
-    for (request, spelled) in [(dir_req(), "/shared/dir"), (bare_req(), "/shared/dir/")] {
+    let bare = "s3://shared/dir".to_string();
+    let placed = format!("{bare}?node={}", runs.serving().0);
+    let bare_req = |dir: String| runs.request(None, json!({"dir": dir}));
+    for (request, spelled) in [
+        (dir_req(), "/shared/dir"),
+        (bare_req(bare), "/shared/dir/"),
+        (bare_req(placed), "/shared/dir/"),
+    ] {
         let rule = format!("operation.startsWith('mcp:') && path.endsWith('{spelled}')");
         seed_shared_policy(&runs, vec![mcp_deny(&rule)]).await;
         let first = start(request.clone(), Some("mcp:start_workflow_run".into())).await;

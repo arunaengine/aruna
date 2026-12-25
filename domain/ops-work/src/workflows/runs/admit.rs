@@ -292,7 +292,7 @@ impl StartRunOperation {
             // An input of the request that names the folder is asked as it is spelled there.
             let folder = root.prefix.trim_end_matches('/');
             let named = self.pending.iter().any(|input| {
-                input.source_node_id.is_none()
+                input.source_node_id.is_none_or(|node| node == self.node.0)
                     && input.bucket == root.bucket
                     && input.key.trim_end_matches('/') == folder
             });
