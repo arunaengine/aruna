@@ -1370,6 +1370,20 @@ async fn old_edit_waits() {
     }
 }
 
+// The queue goes on past a document whose status cannot be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_status_passed() {
+    let (changes, _) = three_documents();
+    let node = Node::new();
+    node.receive(&changes).await;
+    assert!(node.follow_up(&changes).await);
+    let key = materialization_status_key(document(1));
+    let broken = (MATERIALIZATION_STATUS_KEYSPACE, key, vec![255; 3].into());
+    write_entries(&node.storage, vec![broken]).await;
+    let _ = drive(Pass::new(true), &node.context).await;
+    assert!(node.graph(document(2)).await.is_some());
+}
+
 // A change that a device made and a checkpoint come after the last event too, also with a clock
 // behind it, so that the next change can name them as its base.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
