@@ -411,7 +411,7 @@ pub async fn resolve_config<H: Handle>(
     let relay_method = relay_method.with_additional_relays(additional_relay_urls);
     let temporary_bootstrap_active = temporary_bootstrap_endpoint.is_some();
     if let Some(endpoint) = temporary_bootstrap_endpoint {
-        peer_endpoints.push(endpoint);
+        peer_endpoints.insert(0, endpoint);
     }
     // Keep the bootstrap endpoint first for onboarding reads. Enrollment endpoints retain
     // realm reachability after it disappears and before discovery completes.
