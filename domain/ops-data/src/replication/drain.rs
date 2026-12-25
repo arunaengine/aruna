@@ -6,16 +6,16 @@ use aruna_core::id_mint::IdMint;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, SystemTime};
 
-use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::effects::Effect;
+use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
+use aruna_core::effects::{Effect, EffectGroup, GroupForm};
 use aruna_core::errors::ConversionError;
-use aruna_core::events::Event;
+use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     NODE_STATE_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE, REPLICATION_JOB_KEYSPACE,
     REPLICATION_OBLIGATION_KEYSPACE,
 };
-use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
 use aruna_core::rows::{SettleRowsOperation, SettledRow, outside_answer, outside_call, read_row};
 use aruna_core::structs::execution::notification_watch::{
     WatchEvent, WatchEventDetail, WatchEventKind, schedule_watch_drain, watch_event_entry,
@@ -67,6 +67,12 @@ use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError,
 use aruna_ops_identity::queue_backoff::{due_after, min_due_at, retry_delay_ms};
 
 const REPLICATION_BATCH_SIZE: usize = 64;
+
+/// Single jobs one drain runs at once; clashing jobs still wait their turn.
+const PARALLEL_JOBS: usize = 4;
+
+/// How long a window waits before a further round checks the queue.
+const ROUND_DELAY: Duration = Duration::from_secs(2);
 
 pub(super) const REPLICATION_CURSOR_KEY: &[u8] = b"blob_replication_cursor";
 
@@ -247,8 +253,8 @@ impl Default for NextTimerOperation {
     }
 }
 
-/// One drain: obligations become jobs, member jobs of reference records go out in pages, and
-/// a bounded number of other jobs is delivered one by one.
+/// One drain: runs one round up front, then drives single jobs in a window up to `PARALLEL_JOBS`
+/// while further rounds keep picking up obligations, bootstraps, pages and free singles.
 #[derive(Debug, PartialEq)]
 pub struct ProcessBatchOperation<T> {
     catch_up: CatchUpCursors,
@@ -261,29 +267,23 @@ pub struct ProcessBatchOperation<T> {
     step: BatchStep,
     repair: LiveRepairResult,
     bootstrap: bool,
-    generation: u64,
-    next_cursor: ReplicationScanCursor,
     next_due_ms: Option<u64>,
     has_more_due: bool,
     job_count: usize,
     oldest_lag_ms: u64,
-    singles: VecDeque<Job>,
+    batch: SingleBatch,
+    /// Window member index of the ticking delay or the running further round.
+    delay: Option<usize>,
+    round: Option<usize>,
+    failure: Option<BlobQueueError>,
     succeeded: usize,
     failed: usize,
 }
 
 #[derive(Debug, PartialEq)]
 enum BatchStep {
-    Repair,
-    Bootstrap,
-    Scan,
-    Deliver,
-    Relationship(Box<Job>),
-    Job(Box<Job>),
-    Retired,
-    Rescheduled,
-    Parked,
-    Cursor,
+    First,
+    Window,
 }
 
 impl<T: PageTransport> Operation for ProcessBatchOperation<T> {
@@ -292,67 +292,20 @@ impl<T: PageTransport> Operation for ProcessBatchOperation<T> {
 
     fn first(&mut self) -> BatchTurn {
         self.started_ms = self.now_ms;
-        Ok(Next::Call(
-            IoCall::child(ProcessObligationsOperation::new()),
-        ))
+        let round = self.next_round(Vec::new(), REPLICATION_BATCH_SIZE);
+        Ok(Next::Call(IoCall::child(round)))
     }
 
     fn next(&mut self, result: IoResult) -> BatchTurn {
-        match std::mem::replace(&mut self.step, BatchStep::Cursor) {
-            BatchStep::Repair => {
-                self.repair = result.child::<LiveRepairResult, BlobQueueError>()??;
-                let cursors = self.catch_up.clone();
-                let bootstrap = ProcessBootstrapOperation::new(self.serving, cursors);
-                self.call(BatchStep::Bootstrap, IoCall::child(bootstrap))
+        match std::mem::replace(&mut self.step, BatchStep::Window) {
+            BatchStep::First => {
+                let output = result.child::<RoundOutput, BlobQueueError>()??;
+                self.first_round(output)
             }
-            BatchStep::Bootstrap => {
-                self.bootstrap = match result.child::<Waited, BlobQueueError>()? {
-                    Ok((waiting, cursors)) => {
-                        self.catch_up = cursors;
-                        waiting
-                    }
-                    Err(error) => {
-                        warn!(%error, "Distributed bucket bootstrap failed; retrying");
-                        true
-                    }
-                };
-                let scan = ScanJobsOperation::new(self.now_ms, PAGE_RECORDS);
-                self.call(BatchStep::Scan, IoCall::child(scan))
-            }
-            BatchStep::Scan => {
-                let scan = result.child::<BlobJobScan, BlobQueueError>()??;
-                self.scanned(scan)
-            }
-            BatchStep::Deliver => {
-                let pages = result.child::<PageReport, BlobQueueError>()??;
-                self.delivered(pages)
-            }
-            BatchStep::Relationship(job) => {
-                let found = result.child::<Relationships, BlobQueueError>()??;
-                self.run_job(*job, found.into_values().next())
-            }
-            BatchStep::Job(job) => {
-                let run = result.child::<JobResult, BlobQueueError>()?;
-                self.job_done(*job, run.unwrap_or_else(|error| Err(error.to_string())))
-            }
-            BatchStep::Retired => {
-                result.child::<(), BlobQueueError>()??;
-                self.next_job()
-            }
-            BatchStep::Rescheduled => {
-                result.child::<(), IoError>()??;
-                self.next_job()
-            }
-            BatchStep::Parked => {
-                if let Some(due_at_ms) = result.child::<Option<u64>, BlobQueueError>()?? {
-                    self.next_due_ms = min_due_at(self.next_due_ms, due_at_ms);
-                }
-                self.next_job()
-            }
-            BatchStep::Cursor => {
-                result.child::<(), BlobQueueError>()??;
-                self.finish()
-            }
+            BatchStep::Window => match result {
+                IoResult::Group(event) => self.window_event(event),
+                other => Err(BlobQueueError::UnexpectedEvent(other.label().to_string())),
+            },
         }
     }
 
@@ -371,16 +324,17 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
             serving,
             started_ms: 0,
             scan_ms: 0,
-            step: BatchStep::Repair,
+            step: BatchStep::First,
             repair: LiveRepairResult::default(),
             bootstrap: false,
-            generation: 0,
-            next_cursor: ReplicationScanCursor::default(),
             next_due_ms: None,
             has_more_due: false,
             job_count: 0,
             oldest_lag_ms: 0,
-            singles: VecDeque::new(),
+            batch: SingleBatch::default(),
+            delay: None,
+            round: None,
+            failure: None,
             succeeded: 0,
             failed: 0,
         }
@@ -392,118 +346,160 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
         self
     }
 
-    fn call(&mut self, step: BatchStep, call: IoCall) -> BatchTurn {
-        self.step = step;
-        Ok(Next::Call(call))
+    fn next_round(&self, busy: Vec<JobLock>, single_room: usize) -> DrainRoundOperation<T> {
+        DrainRoundOperation::new(
+            self.transport.clone(),
+            self.serving,
+            self.catch_up.clone(),
+            (busy, single_room),
+            self.now_ms,
+        )
     }
 
-    fn scanned(&mut self, scan: BlobJobScan) -> BatchTurn {
-        let now_ms = self.started_ms.max(self.now_ms);
-        self.scan_ms = now_ms.saturating_sub(self.started_ms);
-        self.next_due_ms = scan.next_due_ms;
-        self.has_more_due = self.repair.has_more || scan.has_more_due;
-        self.generation = scan.generation;
-        self.next_cursor = scan.next_cursor;
-        self.job_count = scan.jobs.len();
-        // Lag counts from the obligation, which a version's id dates, not from a retry's due
-        // time.
-        self.oldest_lag_ms = (scan.jobs.iter())
-            .map(|(_, job)| now_ms.saturating_sub(job.owed_since_ms()))
-            .chain(
-                self.repair
-                    .oldest_ms
-                    .map(|owed| now_ms.saturating_sub(owed)),
-            )
-            .max()
-            .unwrap_or(0);
-        let (paged, singles): (Vec<_>, Vec<_>) =
-            (scan.jobs.into_iter()).partition(|(_, job)| pageable(job));
-        self.singles = singles.into();
-        let deliver = DeliverPagesOperation::new(self.transport.clone(), paged);
-        self.call(BatchStep::Deliver, IoCall::child(deliver))
+    fn job_members(&self, jobs: Vec<Job>) -> Vec<Effect> {
+        (jobs.into_iter())
+            .map(|job| {
+                let run =
+                    DeliverJobOperation::new(job, self.routing.clone(), self.serving, self.now_ms);
+                Effect::SubOperation(boxed_suboperation(run, |result| {
+                    Event::Child(ChildOutcome::new(result))
+                }))
+            })
+            .collect()
     }
 
-    fn delivered(&mut self, pages: PageReport) -> BatchTurn {
-        if let Some(due_at_ms) = pages.next_due_ms {
+    fn window_call(&self, members: Vec<Effect>) -> IoCall {
+        IoCall::Group(EffectGroup {
+            members,
+            // Room for one delay or further round alongside up to `PARALLEL_JOBS` running jobs.
+            limit: PARALLEL_JOBS + 1,
+            form: GroupForm::Window,
+        })
+    }
+
+    fn record_done(&mut self, done: SingleDone) {
+        self.succeeded = self.succeeded.saturating_add(done.succeeded);
+        self.failed = self.failed.saturating_add(done.failed);
+        self.has_more_due |= done.has_more_due;
+        if let Some(due_at_ms) = done.next_due_ms {
             self.next_due_ms = min_due_at(self.next_due_ms, due_at_ms);
         }
-        // A record held back for a later page is still due.
-        self.has_more_due |= pages.later > 0;
-        self.singles.extend(pages.single);
-        let singles = self.singles.make_contiguous();
-        singles.sort_by(|left, right| left.0.cmp(&right.0));
-        // Jobs past the single bound stay due; the next drain continues after the last one sent.
-        if self.singles.len() > REPLICATION_BATCH_SIZE {
-            self.singles.truncate(REPLICATION_BATCH_SIZE);
-            self.next_cursor.generation = self.generation;
-            self.next_cursor.after = self.singles.back().map(|(key, _)| key.clone());
-            self.has_more_due = true;
-        }
-        self.succeeded = pages.delivered;
-        self.failed = pages.failed;
-        self.next_job()
     }
 
-    fn next_job(&mut self) -> BatchTurn {
-        let Some(job) = self.singles.pop_front() else {
-            let advance = AdvanceCursorOperation::new(std::mem::take(&mut self.next_cursor));
-            return self.call(BatchStep::Cursor, IoCall::child(advance));
+    fn absorb_round(&mut self, output: RoundOutput, further: bool) {
+        if further && (output.jobs > 0 || output.repair.processed > 0) {
+            info!(
+                event = "pipeline.blob_replication.round",
+                jobs = output.jobs,
+                repaired_obligations = output.repair.processed,
+                repaired_jobs = output.repair.queued,
+                succeeded = output.succeeded,
+                failed = output.failed,
+                scan_ms = output.scan_ms,
+                oldest_lag_ms = output.oldest_lag_ms,
+                has_more_due = output.has_more_due,
+                "Blob replication further round"
+            );
+        }
+        self.repair.processed = self
+            .repair
+            .processed
+            .saturating_add(output.repair.processed);
+        self.repair.queued = self.repair.queued.saturating_add(output.repair.queued);
+        self.repair.has_more |= output.repair.has_more;
+        self.bootstrap = output.bootstrap;
+        self.catch_up = output.catch_up;
+        self.job_count = self.job_count.saturating_add(output.jobs);
+        self.succeeded = self.succeeded.saturating_add(output.succeeded);
+        self.failed = self.failed.saturating_add(output.failed);
+        self.oldest_lag_ms = self.oldest_lag_ms.max(output.oldest_lag_ms);
+        self.has_more_due |= output.has_more_due;
+        if let Some(due_at_ms) = output.next_due_ms {
+            self.next_due_ms = min_due_at(self.next_due_ms, due_at_ms);
+        }
+        self.batch.push_waiting(output.singles);
+    }
+
+    fn first_round(&mut self, output: RoundOutput) -> BatchTurn {
+        self.scan_ms = output.scan_ms;
+        self.absorb_round(output, false);
+        let ready = self.batch.take_ready(PARALLEL_JOBS);
+        if ready.is_empty() {
+            return self.finish();
+        }
+        let mut members = self.job_members(ready);
+        self.delay = Some(self.batch.next_index());
+        members.push(Effect::Delay(ROUND_DELAY));
+        Ok(Next::Call(self.window_call(members)))
+    }
+
+    fn window_event(&mut self, event: GroupEvent) -> BatchTurn {
+        let (index, result) = match event {
+            GroupEvent::Member { index, result } => (index, result),
+            GroupEvent::Closed => return self.after_window(),
+            GroupEvent::Finished { .. } => {
+                return Err(BlobQueueError::UnexpectedEvent(
+                    "unexpected replication group answer".to_string(),
+                ));
+            }
         };
-        // Read again for each job: a pause while the last copy ran must stop this one.
-        let read = JobRelationshipsOperation::new(std::slice::from_ref(&job));
-        self.call(BatchStep::Relationship(Box::new(job)), IoCall::child(read))
-    }
-
-    fn run_job(&mut self, (key, job): Job, relationship: Option<SyncRelationship>) -> BatchTurn {
-        let run = ProcessJobOperation::new(
-            job.clone(),
-            relationship,
-            self.routing.clone(),
-            self.serving,
-        );
-        self.call(BatchStep::Job(Box::new((key, job))), IoCall::child(run))
-    }
-
-    fn retire(&mut self, (key, job): Job, outcome: &BlobJobOutcome) -> BatchTurn {
-        let retire = RetireJobOperation::new(key, job, outcome, self.now_ms);
-        self.call(BatchStep::Retired, IoCall::child(retire))
-    }
-
-    fn reschedule(&mut self, (key, job): Job, error: String) -> BatchTurn {
-        let (row, due) = reschedule_row(key, &job, error, self.now_ms)?;
-        self.next_due_ms = min_due_at(self.next_due_ms, due);
-        self.failed = self.failed.saturating_add(1);
-        let settle = SettleRowsOperation::new(vec![row]);
-        self.call(BatchStep::Rescheduled, settle.into_call())
-    }
-
-    fn job_done(&mut self, job: Job, run: JobResult) -> BatchTurn {
-        match run {
-            Ok(outcome @ (BlobJobOutcome::Completed | BlobJobOutcome::Retired)) => {
-                self.succeeded = self.succeeded.saturating_add(1);
-                self.retire(job, &outcome)
+        let mut start_round = false;
+        if self.delay == Some(index) {
+            self.delay = None;
+            match result {
+                GroupResult::Done(event) if *event == Event::Delayed => start_round = true,
+                other => self.record_failure(BlobQueueError::UnexpectedEvent(format!("{other:?}"))),
             }
-            // A member job ends only once delivered or no longer owed: a bootstrap counts a
-            // deleted job as delivered, so a refusal retries instead.
-            Ok(BlobJobOutcome::Failed) if job.1.distribution.is_some() => {
-                self.reschedule(job, "the member did not take the version".to_string())
+        } else if self.round == Some(index) {
+            self.round = None;
+            match child_result::<RoundOutput>(result)? {
+                Ok(output) => self.absorb_round(output, true),
+                Err(error) => self.record_failure(error),
             }
-            Ok(outcome @ BlobJobOutcome::Failed) => {
-                self.failed = self.failed.saturating_add(1);
-                self.retire(job, &outcome)
+        } else {
+            self.batch.finish(index)?;
+            match child_result::<SingleDone>(result)? {
+                Ok(done) => self.record_done(done),
+                Err(error) => self.record_failure(error),
             }
-            // No attempt, no error: the next unlock of a key makes the job due again.
-            Ok(BlobJobOutcome::AwaitingKey(keys)) => {
-                let park = ParkJobOperation::new(job.0, job.1, keys, self.now_ms);
-                self.call(BatchStep::Parked, IoCall::child(park))
-            }
-            // The run saved its place: the job stays queued and due, and a later drain goes on.
-            Ok(BlobJobOutcome::Continues) => {
-                self.has_more_due = true;
-                self.next_job()
-            }
-            Err(error) => self.reschedule(job, error),
         }
+        let ready = self.batch.take_ready(PARALLEL_JOBS);
+        let mut members = self.job_members(ready);
+        // Nothing waits here once no job runs: what is free was just started.
+        if self.batch.active() == 0 && self.round.is_none() {
+            return self.after_window();
+        }
+        if self.batch.active() > 0 && self.delay.is_none() && self.round.is_none() {
+            if start_round {
+                let room = REPLICATION_BATCH_SIZE.saturating_sub(self.batch.waiting.len());
+                let round = self.next_round(self.batch.locks(), room);
+                self.round = Some(self.batch.next_index());
+                members.push(Effect::SubOperation(boxed_suboperation(round, |result| {
+                    Event::Child(ChildOutcome::new(result))
+                })));
+            } else {
+                self.delay = Some(self.batch.next_index());
+                members.push(Effect::Delay(ROUND_DELAY));
+            }
+        }
+        if members.is_empty() {
+            return Ok(Next::Wait);
+        }
+        Ok(Next::Call(self.window_call(members)))
+    }
+
+    /// Leaves the waiting jobs queued. While a long copy runs, a later round tries them again.
+    fn record_failure(&mut self, error: BlobQueueError) {
+        warn!(%error, "A blob replication job or round could not be settled");
+        self.batch.waiting.clear();
+        self.failure.get_or_insert(error);
+    }
+
+    fn after_window(&mut self) -> BatchTurn {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        self.finish()
     }
 
     fn finish(&mut self) -> BatchTurn {
