@@ -1975,3 +1975,371 @@ fn adopts_retried_attempt() {
     assert_eq!(poll, Ok(Next::Call(IoCall::child(read))));
     assert_eq!(op2.request.name, "run-7-2");
 }
+
+// A finished side row not stored in the cache (an accepted non-zero exit code or a directory
+// output) is still adopted directly from its child job and keeps its times.
+#[test]
+fn adopts_uncached_finished() {
+    use crate::jobs::records::project::ProjectedFamily;
+
+    let fixture = Family::new([2; 32]);
+    let mut run = sample_run();
+    run.attempts = 2;
+
+    // Case 1: accepted non-zero exit code skips cache storage yet adopts via side row.
+    let mut req = start_task();
+    req.spec_json = serde_json::json!({"format": 1, "success_codes": [0, 2]});
+    let key = task_key_of(&req.task_key_seed);
+    let mut side = task_record(&run, &req, &key, RunState::Succeeded);
+    side.task_key = format!("{key}/run-7-1");
+    side.child_job_id = Some(fixture.job_id);
+    side.started_at_ms = Some(11);
+    side.finished_at_ms = Some(22);
+
+    let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(req));
+    task.stamp(88);
+    task.first().expect("reads stored");
+    task.next(IoResult::Values(vec![None]))
+        .expect("checks side");
+    task.next(child(Ok::<_, CatalogError>(Some(side))))
+        .expect("polls child");
+    let projected = ProjectedFamily {
+        family: fixture.family(),
+        revision: 0,
+        projection: Some(projection(&fixture, run.node_id, Vec::new())),
+        truncated: false,
+        cached: false,
+    };
+    task.next(child(Ok::<_, JobRouteError>(Some((
+        projected,
+        fixture.spec(),
+    )))))
+    .expect("reads control");
+    let files = BTreeMap::from([
+        (String::from("exit"), b"0\n".to_vec()),
+        (String::from("usage"), b"exit_code 2\n".to_vec()),
+    ]);
+    let done = task
+        .next(child(Ok::<_, CatalogError>(files)))
+        .expect("finishes");
+    let TaskStep::Finished(finished) = &task.step else {
+        panic!("expected Finished without cache pin, got {:?}", task.step);
+    };
+    assert_eq!(
+        (finished.exit_code, finished.accepted_code),
+        (Some(0), Some(2))
+    );
+    let text = format!("{done:?}");
+    assert!(text.contains("started_at_ms: Some(11)"), "{text}");
+    assert!(text.contains("finished_at_ms: Some(22)"), "{text}");
+
+    // Case 2: directory output in manifest is returned from the adopted child job.
+    let req = start_task();
+    let key = task_key_of(&req.task_key_seed);
+    let mut side = task_record(&run, &req, &key, RunState::Succeeded);
+    side.task_key = format!("{key}/run-7-1");
+    side.child_job_id = Some(fixture.job_id);
+    let mut dir_task = RunTaskOperation::new(run.clone(), ingress(), Box::new(req));
+    dir_task.first().expect("reads stored");
+    dir_task
+        .next(IoResult::Values(vec![None]))
+        .expect("checks side");
+    dir_task
+        .next(child(Ok::<_, CatalogError>(Some(side))))
+        .expect("polls child");
+    let dir_file = OutputObject {
+        node_id: run.node_id,
+        bucket: "results".into(),
+        key: format!("hello/runs/{}/tasks/run-7-1/work/out/a.txt", run.run_id),
+        version_id: Ulid::from_bytes([9; 16]),
+        execution_id: Ulid::from_bytes([6; 16]),
+        container_path: "/uwe/work/out/a.txt".into(),
+        size: 5,
+        digest: None,
+    };
+    let projected = ProjectedFamily {
+        family: fixture.family(),
+        revision: 0,
+        projection: Some(projection(&fixture, run.node_id, vec![dir_file])),
+        truncated: false,
+        cached: false,
+    };
+    dir_task
+        .next(child(Ok::<_, JobRouteError>(Some((
+            projected,
+            fixture.spec(),
+        )))))
+        .expect("reads control");
+    let files = BTreeMap::from([
+        (String::from("exit"), b"0\n".to_vec()),
+        (String::from("manifest"), b"directory out\n".to_vec()),
+    ]);
+    dir_task
+        .next(child(Ok::<_, CatalogError>(files)))
+        .expect("collects dir");
+    let TaskStep::Pin(parts) = &dir_task.step else {
+        panic!("expected Pin for directory output, got {:?}", dir_task.step);
+    };
+    assert!(
+        parts
+            .1
+            .outputs
+            .iter()
+            .any(|out| out.path == "out" && out.directory),
+        "{:?}",
+        parts.1.outputs
+    );
+}
+
+// A pruned child job (realm Pruned or local Ok(None) on a continued run) checks the cache once:
+// a hit replaces the pruned row; a miss replaces it with a fresh restart name and records the
+// new child job id so it can be stopped.
+#[test]
+fn recovers_pruned_job() {
+    use aruna_core::structs::execution::workflow_run::WorkflowCacheRecord;
+
+    for local_only in [false, true] {
+        let mut run = sample_run();
+        run.attempts = 2;
+        run.local_only = local_only;
+        let mut start = start_task();
+        start.task_id = Some(1);
+        start.name = "run-1-1".into();
+        start.direct_inputs.clear();
+        start.staged_files.clear();
+        let key = task_key_of(&start.task_key_seed);
+        let old_job = JobId::from_bytes([4; 16]);
+        let mut side = task_record(&run, &start, &key, RunState::Succeeded);
+        side.task_id = 7;
+        side.task_key = format!("{key}/run-7-1");
+        side.child_job_id = Some(old_job);
+
+        let pruned_result = || match local_only {
+            false => child(Err::<Option<FamilyView>, _>(JobRouteError::Pruned)),
+            true => child(Ok::<Option<JobRecord>, JobMutationError>(None)),
+        };
+
+        // Path A: cache hit replaces the pruned task row and finishes.
+        let mut hit_op = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+        hit_op.first().expect("reads stored");
+        hit_op
+            .next(IoResult::Values(vec![None]))
+            .expect("checks side");
+        hit_op
+            .next(child(Ok::<_, CatalogError>(Some(side.clone()))))
+            .expect("polls");
+        hit_op.next(pruned_result()).expect("checks cache");
+        assert_eq!(hit_op.step, TaskStep::Lookup);
+        let hit = CacheHit {
+            record: WorkflowCacheRecord {
+                task_key: key.clone(),
+                scope_namespace: format!("run:{}", run.run_id),
+                exit_code: 0,
+                outputs: Vec::new(),
+                stdout_tail: Vec::new(),
+                stderr_tail: Vec::new(),
+                created_at_ms: 5,
+                producer_group_id: run.group_id,
+                producer_run_id: run.run_id,
+                deterministic: true,
+                has_secrets: false,
+            },
+            foreign: false,
+        };
+        let replaced = hit_op
+            .next(child(Ok::<_, CatalogError>(Some(hit))))
+            .expect("reuses");
+        assert!(
+            format!("{replaced:?}").contains("ReplaceTask"),
+            "{replaced:?}"
+        );
+        assert!(matches!(hit_op.step, TaskStep::Finished(_)));
+
+        // Path B: cache miss replaces the pruned row with a fresh restart job and records its id.
+        let mut miss_op = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+        miss_op.first().expect("reads stored");
+        miss_op
+            .next(IoResult::Values(vec![None]))
+            .expect("checks side");
+        miss_op
+            .next(child(Ok::<_, CatalogError>(Some(side))))
+            .expect("polls");
+        miss_op.next(pruned_result()).expect("checks cache");
+        assert_eq!(miss_op.step, TaskStep::Lookup);
+        let queued = miss_op
+            .next(child(Ok::<Option<CacheHit>, CatalogError>(None)))
+            .expect("replaces row");
+        assert_eq!(miss_op.request.name, "run-1-1.restart1");
+        let queued_text = format!("{queued:?}");
+        assert!(queued_text.contains("ReplaceTask"), "{queued_text}");
+        assert!(queued_text.contains("child_job_id: None"), "{queued_text}");
+        let submitted = miss_op
+            .next(child(Ok::<_, CatalogError>(run.clone())))
+            .expect("submits fresh");
+        let fresh_key = format!("{}/1", child_key(run.run_id, &key, 1, 1));
+        assert!(
+            format!("{submitted:?}").contains(&fresh_key),
+            "{submitted:?}"
+        );
+
+        // Path C: a second removal refuses retryably instead of looping.
+        miss_op.step = TaskStep::Poll(old_job);
+        miss_op.next(pruned_result()).expect("ends retryably");
+        let TaskStep::Finished(finished) = &miss_op.step else {
+            panic!("expected retryable end: {:?}", miss_op.step);
+        };
+        assert!(finished.retryable);
+    }
+}
+
+// Across three starts in a row, fresh jobs advance from no mark to .restart1 and .restart2,
+// and a repeated call within one start keeps the same job name and idempotency key.
+#[test]
+fn keeps_three_starts() {
+    let mut start = start_task();
+    start.task_id = Some(1);
+    start.name = "run-1-1".into();
+    start.direct_inputs.clear();
+    start.staged_files.clear();
+    let key = task_key_of(&start.task_key_seed);
+
+    for (attempts, expected_name, suffix) in
+        [(2, "run-1-1.restart1", "/1"), (3, "run-1-1.restart2", "/2")]
+    {
+        let mut run = sample_run();
+        run.attempts = attempts;
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+        task.first().expect("reads stored");
+        task.next(IoResult::Values(vec![None]))
+            .expect("checks side");
+        task.next(child(Ok::<Option<WorkflowTaskRecord>, CatalogError>(None)))
+            .expect("looks up cache");
+        assert_eq!(task.request.name, expected_name);
+        task.next(child(Ok::<Option<CacheHit>, CatalogError>(None)))
+            .expect("queues");
+        let submitted = task
+            .next(child(Ok::<_, CatalogError>(run.clone())))
+            .expect("submits");
+        let expected_key = format!("{}{suffix}", child_key(run.run_id, &key, 1, 1));
+        assert!(
+            format!("{submitted:?}").contains(&expected_key),
+            "{submitted:?}"
+        );
+
+        // A repeated call within the same start keeps the stored restart name and key.
+        let mut stored = task_record(&run, &start, &key, RunState::Queued);
+        stored.task_key = format!("{key}/{expected_name}");
+        let mut repeat = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+        repeat.first().expect("reads stored");
+        let bytes = Some(stored.to_bytes().unwrap().into());
+        repeat
+            .next(IoResult::Values(vec![bytes]))
+            .expect("looks up");
+        assert_eq!(repeat.request.name, expected_name);
+        repeat
+            .next(child(Ok::<Option<CacheHit>, CatalogError>(None)))
+            .expect("queues");
+        let submitted = repeat
+            .next(child(Ok::<_, CatalogError>(run.clone())))
+            .expect("submits same key");
+        assert!(
+            format!("{submitted:?}").contains(&expected_key),
+            "{submitted:?}"
+        );
+    }
+}
+
+// Bulk stop on a continued run also stops active side rows (including pre-change rows without
+// a job name). Named cancel matches only the current start's task number, never another task
+// that took over the old job name.
+#[test]
+fn stops_continued_tasks() {
+    let mut run = sample_run();
+    run.attempts = 2;
+    let serving = (run.node_id, run.realm_id);
+    let current_job = JobId::from_bytes([1; 16]);
+    let side_job = JobId::from_bytes([2; 16]);
+    let old_format_job = JobId::from_bytes([3; 16]);
+
+    let mut current = task_record(&run, &start_task(), "k1", RunState::Running);
+    current.task_id = 1;
+    current.task_key = "k1/run-2-1".into();
+    current.child_job_id = Some(current_job);
+
+    let mut side = task_record(&run, &start_task(), "k2", RunState::Running);
+    side.task_id = 9;
+    side.task_key = "k2/run-9-1".into();
+    side.child_job_id = Some(side_job);
+
+    let mut legacy = task_record(&run, &start_task(), "k3", RunState::Running);
+    legacy.task_id = 10;
+    legacy.task_key = "k3".into();
+    legacy.child_job_id = Some(old_format_job);
+
+    let mut bulk = StopTasksOperation::new(run.clone(), serving, None);
+    bulk.first().expect("reads current tasks");
+    let read_side = bulk.next(child(Ok::<_, CatalogError>(vec![current.clone()])));
+    assert_eq!(
+        read_side,
+        Ok(Next::Call(IoCall::child(
+            super::super::RunTasksOperation::side(run.run_id)
+        )))
+    );
+    let first_stop = bulk
+        .next(child(Ok::<_, CatalogError>(vec![side, legacy])))
+        .expect("cancels first");
+    assert!(matches!(first_stop, Next::Call(IoCall::Child(_))));
+    let second_stop = bulk
+        .next(child(Ok::<Option<()>, JobRouteError>(Some(()))))
+        .expect("cancels second");
+    assert!(matches!(second_stop, Next::Call(IoCall::Child(_))));
+    let third_stop = bulk
+        .next(child(Ok::<Option<()>, JobRouteError>(Some(()))))
+        .expect("cancels third");
+    assert!(matches!(third_stop, Next::Call(IoCall::Child(_))));
+    let done = bulk
+        .next(child(Ok::<Option<()>, JobRouteError>(Some(()))))
+        .expect("done");
+    let Next::Done(HostRpcResult::StopOrphans { stopped }) = done else {
+        panic!("expected StopOrphans, got {done:?}");
+    };
+    assert_eq!(stopped.len(), 3);
+
+    // Task 1 took over old job run-2-1; Task 2 is a new job run-2-1.restart1.
+    let job_two = JobId::from_bytes([4; 16]);
+    let mut task_two = task_record(&run, &start_task(), "k4", RunState::Running);
+    task_two.task_id = 2;
+    task_two.task_key = "k4/run-2-1.restart1".into();
+    task_two.child_job_id = Some(job_two);
+
+    let mut cancel_one = StopTasksOperation::new(run.clone(), serving, Some("run-1-1".into()));
+    cancel_one.first().expect("reads tasks");
+    let next = cancel_one
+        .next(child(Ok::<_, CatalogError>(vec![
+            current.clone(),
+            task_two.clone(),
+        ])))
+        .expect("cancels task 1");
+    assert!(
+        format!("{next:?}").contains(&format!("{current_job:?}")),
+        "{next:?}"
+    );
+    assert!(matches!(
+        cancel_one.next(child(Ok::<Option<()>, JobRouteError>(Some(())))),
+        Ok(Next::Done(HostRpcResult::TaskCancelled { .. }))
+    ));
+
+    let mut cancel_two = StopTasksOperation::new(run.clone(), serving, Some("run-2-1".into()));
+    cancel_two.first().expect("reads tasks");
+    let next = cancel_two
+        .next(child(Ok::<_, CatalogError>(vec![current, task_two])))
+        .expect("cancels only task 2");
+    assert!(
+        format!("{next:?}").contains(&format!("{job_two:?}")),
+        "{next:?}"
+    );
+    assert!(matches!(
+        cancel_two.next(child(Ok::<Option<()>, JobRouteError>(Some(())))),
+        Ok(Next::Done(HostRpcResult::TaskCancelled { .. }))
+    ));
+}
