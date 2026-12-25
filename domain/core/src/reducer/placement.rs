@@ -1037,9 +1037,12 @@ enum TransitionPart {
 
 /// Whether `path` holds a report of one node on a transition, of which only the first one counts.
 pub(super) fn is_report(path: &str) -> bool {
-    use TransitionPart::{Barrier, Drain, Proof, Stall};
+    use TransitionPart::{Barrier, Drain, Forced, Proof, Stall};
     let part = transition_part(path).map(|(_, part)| part);
-    matches!(part, Some(Barrier(..) | Proof(..) | Stall(..) | Drain(..)))
+    matches!(
+        part,
+        Some(Barrier(..) | Proof(..) | Forced(..) | Stall(..) | Drain(..))
+    )
 }
 
 fn transition_part(path: &str) -> Option<(Ulid, TransitionPart)> {

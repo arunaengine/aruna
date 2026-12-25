@@ -129,3 +129,20 @@ fn other_documents_refused() {
     assert_eq!(AdminDocumentState::joined(&states), None);
     assert_eq!(AdminDocumentState::joined(&[]), None);
 }
+
+// Two managers may force the same bucket. Every node keeps the same one of both reports.
+#[test]
+fn forced_reports_agree() {
+    let force = |seed: u8| {
+        let op = AdminDocumentOperation::TransitionBucketForced {
+            transition_id: Ulid::from_bytes([9; 16]),
+            bucket: 0,
+            at_risk_report: format!("report {seed}"),
+        };
+        realm_config_event(seed, node(seed), 1, AdminDocumentClock::default(), op)
+    };
+    let (first, second) = (force(1), force(2));
+    let base = realm_config_state();
+    let states = [&first, &second].map(|event| with(&base, &[event]));
+    assert_eq!(joined(&states.each_ref()), with(&base, &[&first, &second]));
+}
