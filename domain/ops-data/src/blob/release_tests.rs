@@ -201,12 +201,8 @@ fn purged_row_waits() {
         etag: None,
         location,
     };
-    let failed = BlobEvent::Error(BlobError::ReadError("timed out".to_string()));
-    for (event, answered) in [
-        (stat(Some(old())), true),
-        (failed, false),
-        (stat(None), true),
-    ] {
+    let failed = || BlobEvent::Error(BlobError::ReadError("timed out".to_string()));
+    for (event, answered) in [(stat(Some(old())), true), (failed(), false)] {
         let mut settle = SettleRowOperation::new(&purged, vec![2], true);
         let look = Effect::blob(BlobEffect::StatExternal {
             resolved: ResolvedBackend::new(old().backend, None),
@@ -220,13 +216,31 @@ fn purged_row_waits() {
             false => assert_eq!(turn, Ok(Next::Done(false))),
         }
     }
-    // The rows of a renamed file and of a folder go without a look at their path.
+    // Under the deleted version of a purged or renamed file may lie the empty reservation of
+    // its write, which goes too; the row follows whatever the provider answers.
+    let reservation = || {
+        IoCall::from(Effect::blob(BlobEffect::DropReservation {
+            backend: old().backend,
+            path: old().backend_path,
+            version_id: VERSION,
+        }))
+    };
+    let answer = |event| IoResult::Event(Box::new(Event::blob(event)));
+    for answered in [BlobEvent::DeleteFinished, failed()] {
+        let mut settle = SettleRowOperation::new(&purged, vec![2], true);
+        settle.first().unwrap();
+        let turn = settle.next(answer(stat(None)));
+        assert_eq!(turn, Ok(Next::Call(reservation())));
+        let turn = settle.next(answer(answered));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    }
+    let mut renamed = SettleRowOperation::new(&file(), vec![2], true);
+    assert_eq!(renamed.first(), Ok(Next::Call(reservation())));
+    // The row of a folder goes without a look at its path.
     let mut folder = purged;
     folder.location.backend_path = "raw/".to_string();
-    for file in [file(), folder] {
-        let mut settle = SettleRowOperation::new(&file, vec![2], true);
-        assert!(matches!(settle.first(), Ok(Next::Call(IoCall::Child(_)))));
-    }
+    let mut settle = SettleRowOperation::new(&folder, vec![2], true);
+    assert!(matches!(settle.first(), Ok(Next::Call(IoCall::Child(_)))));
 }
 
 fn setup() -> (TempDir, DriverContext) {
