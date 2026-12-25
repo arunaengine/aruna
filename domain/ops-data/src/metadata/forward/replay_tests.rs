@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use aruna_core::metadata::api::CreateDocumentPayload;
 use aruna_core::placement::resolve_shard_holders;
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::placement::record::METADATA_HANDLE;
@@ -173,7 +174,7 @@ fn create(
 }
 
 // The node that forwards a create again sends the text of its author, but the accepted one has its
-// ids encoded. Both are the same create.
+// ids encoded, unless it is from before the update. Both are the same create.
 #[test]
 fn replay_encodes_ids() {
     let (config, id, holder, _) = fixture();
@@ -192,7 +193,11 @@ fn replay_encodes_ids() {
         occurred_at_ms: record.created_at_ms,
     };
     let create = create(&config, (id, holder), sent);
-    for (file, same) in [("./my%20file.txt", true), ("./other.txt", false)] {
+    for (file, same) in [
+        ("./my%20file.txt", true),
+        ("./my file.txt", true),
+        ("./other.txt", false),
+    ] {
         let answer = replay_answer(&create, (record.clone(), Some(accepted(file))));
         assert_eq!(answer.is_ok(), same, "{file}");
     }
