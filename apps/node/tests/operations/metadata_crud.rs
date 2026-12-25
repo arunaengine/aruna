@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use aruna::tasks::incoming::restore::start_task_queues;
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::document::DocumentTarget;
+use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
 use aruna_core::document_apply::PlacementOutcome;
 use aruna_core::document_apply::registry::RegistryUpsertPlan;
 use aruna_core::effects::StorageEffect;
@@ -22,8 +22,9 @@ use aruna_core::keyspaces::{
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
     DeadLetterRecord, EVENT_LIMIT, GraphLifecycleRecord, MaterializationState,
-    MaterializationStatusRecord, MetadataEffect, MetadataEvent, MetadataEventPayload,
-    MetadataEventRecord, MetadataMaterializationRecord, MetadataQueryResults, RAW_BYTES_LIMIT,
+    MaterializationStatusRecord, MetadataBatchSource, MetadataEffect, MetadataEvent,
+    MetadataEventPayload, MetadataEventRecord, MetadataMaterializationRecord, MetadataQuadOp,
+    MetadataQueryResults, RAW_BYTES_LIMIT,
 };
 use aruna_core::operation::Operation;
 use aruna_core::placement::resolver::{
@@ -62,7 +63,7 @@ use aruna_p2p::NetHandle;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_scheduler::TaskHandle;
 use aruna_storage::storage::memory::MemoryStorage;
-use aruna_test_harness::metadata::process_materialization_batch;
+use aruna_test_harness::metadata::{SecondNode, deliver_changes, process_materialization_batch};
 use aruna_test_harness::projection::{drain_projection_queue, project_create_events};
 use aruna_test_harness::projection::{
     project_logged_event, replay_event_log, schedule_projection_drain,
@@ -382,16 +383,7 @@ async fn replace_crate(
     record: &MetadataRegistryRecord,
     (public, name): (bool, &str),
 ) -> Result<MetadataRegistryRecord, UpdateDocumentError> {
-    let graph_iri = &record.graph_iri;
-    let jsonld = format!(
-        r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
-            {{"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
-              "conformsTo": {{"@id": "https://w3id.org/ro/crate/1.2"}},
-              "about": {{"@id": "{graph_iri}"}}}},
-            {{"@id": "{graph_iri}", "@type": "Dataset", "name": "{name}",
-              "description": "A revision", "datePublished": "2026-12-24",
-              "license": {{"@id": "https://creativecommons.org/licenses/by/4.0/"}}}}]}}"#
-    );
+    let jsonld = named_crate(record, name);
     let update = UpdateDocumentOperation::new(UpdateDocumentConfig {
         actor: test.actor.clone(),
         group_id: record.group_id,
@@ -402,6 +394,20 @@ async fn replace_crate(
     });
     let entry = UpdateEntryOperation::new(update, Some(test.actor.node_id));
     drive(Unpaused(entry), test.context.as_ref()).await
+}
+
+/// The whole crate of the document of `record`, with this name.
+fn named_crate(record: &MetadataRegistryRecord, name: &str) -> String {
+    let graph_iri = &record.graph_iri;
+    format!(
+        r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+            {{"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+              "conformsTo": {{"@id": "https://w3id.org/ro/crate/1.2"}},
+              "about": {{"@id": "{graph_iri}"}}}},
+            {{"@id": "{graph_iri}", "@type": "Dataset", "name": "{name}",
+              "description": "A revision", "datePublished": "2026-12-24",
+              "license": {{"@id": "https://creativecommons.org/licenses/by/4.0/"}}}}]}}"#
+    )
 }
 
 // A crate that replaces another takes back all of it, also when the graph of the other one was not
@@ -508,8 +514,8 @@ async fn readers_follow_content() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-// A change that opens a document may fill the history. Its build makes room for the next change,
-// and everybody reads the new crate, and nothing before it, once that checkpoint is built too.
+// A change that opens a document may fill the history. Its build makes room for the next change, and
+// everybody reads the new crate, and nothing before it, also with that checkpoint behind it.
 #[tokio::test]
 async fn opening_checks_window() -> Result<(), Box<dyn std::error::Error>> {
     let test = build_context().await?;
@@ -545,14 +551,14 @@ async fn opening_checks_window() -> Result<(), Box<dyn std::error::Error>> {
         ["scaffold", "apply_batch", "apply_batch", "checkpoint"]
     );
     assert!(!window_due(3).await?, "a checkpoint asks for no other one");
+    let opened = format!("\"{}\"", text("b", 12));
     let early = open_names(&test).await?;
-    assert!(early.is_empty(), "{} names shown too early", early.len());
+    assert!(early == [opened.clone()], "{} names", early.len());
 
     // A node that starts now reads its log again.
     replay_event_log(context).await?;
     process_materialization_batch(context).await?;
     let shown = open_names(&test).await?;
-    let opened = format!("\"{}\"", text("b", 12));
     assert!(shown == [opened], "{} names", shown.len());
     // The checkpoint counts from the next change on, so the one after that finds room again.
     for letter in ["c", "d"] {
@@ -583,6 +589,22 @@ async fn set_aside(
         txn_id: None,
     };
     context.storage_handle.send_storage_effect(queued).await;
+    Ok(())
+}
+
+/// Moves the queued build of a change to another time.
+async fn set_due(
+    context: &DriverContext,
+    change: &MetadataEventRecord,
+    due_ms: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let key = document_job_key(change.record.document_id, change.event_id).to_vec();
+    let storage = &context.storage_handle;
+    let job = aruna_runner::testing::read_value(storage, DOCUMENT_JOB_KEYSPACE, key).await;
+    let mut job: MetadataMaterializationRecord = postcard::from_bytes(&job.ok_or("a queued job")?)?;
+    job.due_at_ms = due_ms;
+    let rows = vec![document_job_entry(&job)?, materialization_job_entry(&job)?];
+    aruna_runner::testing::write_entries(storage, rows).await;
     Ok(())
 }
 
@@ -644,22 +666,10 @@ async fn empty_checkpoint_waits() -> Result<(), Box<dyn std::error::Error>> {
         checkpoint.event_id = waiting.event_id.increment().expect("a later id");
         checkpoint.record.last_event_id = checkpoint.event_id;
         checkpoint.payload = MetadataEventPayload::Checkpoint { snapshot: None };
-        // Moves the queued job of a change to another time.
-        let due = async |event: &MetadataEventRecord, due_ms| {
-            let key = document_job_key(record.document_id, event.event_id).to_vec();
-            let storage = &context.storage_handle;
-            let job = aruna_runner::testing::read_value(storage, DOCUMENT_JOB_KEYSPACE, key).await;
-            let mut job: MetadataMaterializationRecord =
-                postcard::from_bytes(&job.ok_or("a queued job")?)?;
-            job.due_at_ms = due_ms;
-            let rows = vec![document_job_entry(&job)?, materialization_job_entry(&job)?];
-            aruna_runner::testing::write_entries(storage, rows).await;
-            Ok::<_, Box<dyn std::error::Error>>(())
-        };
         if aside {
             set_aside(context, &waiting).await?;
         } else {
-            due(&waiting, u64::MAX).await?;
+            set_due(context, &waiting, u64::MAX).await?;
         }
         write_pending_event(&test, &checkpoint).await?;
         let projected = project_create_events(context, vec![checkpoint.clone()], None).await?;
@@ -682,14 +692,277 @@ async fn empty_checkpoint_waits() -> Result<(), Box<dyn std::error::Error>> {
             let tried = drive(RequeueParkedOperation::new(), context).await?;
             assert_eq!(tried, 1, "the change set aside is tried again");
         } else {
-            due(&waiting, 1).await?;
+            set_due(context, &waiting, 1).await?;
         }
         if !open_before {
-            due(&checkpoint, 1).await?;
+            set_due(context, &checkpoint, 1).await?;
         }
         process_materialization_batch(context).await?;
         assert_eq!(open_names(&test).await?, ["\"Crate 2\""]);
     }
+    Ok(())
+}
+
+/// A person that a crate names beside its files.
+const PERSON: &str = r##"{"@id": "#person", "@type": "Person", "name": "Ada"}"##;
+
+/// Saves the whole crate at another node, which names who may read it.
+async fn save_there(
+    node: &mut SecondNode,
+    record: &MetadataRegistryRecord,
+    (public, name): (bool, &str),
+) -> MetadataEventRecord {
+    let jsonld = named_crate(record, name);
+    let mut saved = node
+        .change(MetadataBatchSource::ReplaceRoCrate { jsonld })
+        .await;
+    saved.record.public = public;
+    saved
+}
+
+/// The change of another node as if it was made right after the newest one here.
+fn later(mut change: MetadataEventRecord, newest: &MetadataRegistryRecord) -> MetadataEventRecord {
+    change.event_id = newest.last_event_id.increment().expect("a later id");
+    change.record.last_event_id = change.event_id;
+    change.record.updated_at_ms = change.event_id.timestamp_ms();
+    change
+}
+
+/// Changes a single entry of the document here, which names no visibility.
+async fn change_person(
+    test: &TestContext,
+    record: &MetadataRegistryRecord,
+) -> Result<MetadataRegistryRecord, UpdateDocumentError> {
+    let update = UpdateDocumentOperation::new(UpdateDocumentConfig {
+        actor: test.actor.clone(),
+        group_id: record.group_id,
+        document_id: record.document_id,
+        public: None,
+        mutation: UpdateDocumentMutation::UpsertContextualEntity {
+            jsonld: PERSON.to_string(),
+        },
+        expected_revision: None,
+    });
+    let entry = UpdateEntryOperation::new(update, Some(test.actor.node_id));
+    drive(Unpaused(entry), test.context.as_ref()).await
+}
+
+/// The change as the first one of yet another node, which knew the same.
+fn made_by(seed: u8, mut change: MetadataEventRecord) -> MetadataEventRecord {
+    change.node_id = iroh::SecretKey::from_bytes(&[seed; 32]).public();
+    if let MetadataEventPayload::ApplyBatch { batch, .. } = &mut change.payload {
+        (batch.actor, batch.counter) = (*change.node_id.as_bytes(), 1);
+        for op in &mut batch.ops {
+            if let MetadataQuadOp::Add { dot, .. } = op {
+                (dot.actor, dot.counter) = (batch.actor, 1);
+            }
+        }
+    }
+    change
+}
+
+/// Changes the same entry at another node.
+async fn change_there(node: &mut SecondNode) -> MetadataEventRecord {
+    let jsonld = PERSON.to_string();
+    node.change(MetadataBatchSource::UpsertContextualEntity { jsonld })
+        .await
+}
+
+// This node closed the document with new content. Another node, which did not know that yet, changed
+// a single entry a moment later. Its change opens nothing.
+#[tokio::test]
+async fn entry_opens_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/entry-after-close").await?;
+    seed_group(&test, record.group_id).await?;
+    let open = replace_crate(&test, &record, (true, "Open words")).await?;
+    process_materialization_batch(context).await?;
+    assert_eq!(open_names(&test).await?, ["\"Open words\""]);
+    let mut other = SecondNode::join(context, &open).await;
+
+    let closed = replace_crate(&test, &record, (false, "Private words")).await?;
+    process_materialization_batch(context).await?;
+    assert!(open_names(&test).await?.is_empty());
+    let entry = change_there(&mut other).await;
+    deliver_changes(context, vec![later(entry, &closed)]).await;
+    let shown = open_names(&test).await?;
+    assert!(shown.is_empty(), "read without an account: {shown:?}");
+    Ok(())
+}
+
+// The same two changes in the other order: this node changed the entry, and the change that closed
+// the document arrives afterwards. The document closes here as well.
+#[tokio::test]
+async fn late_close_counts() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/close-after-entry").await?;
+    seed_group(&test, record.group_id).await?;
+    let open = replace_crate(&test, &record, (true, "Open words")).await?;
+    process_materialization_batch(context).await?;
+    let mut other = SecondNode::join(context, &open).await;
+    let closed = save_there(&mut other, &open, (false, "Private words")).await;
+
+    let entry = change_person(&test, &open).await?;
+    assert!(entry.last_event_id > closed.event_id && entry.public);
+    process_materialization_batch(context).await?;
+    deliver_changes(context, vec![closed]).await;
+    let shown = open_names(&test).await?;
+    assert!(shown.is_empty(), "read without an account: {shown:?}");
+
+    // Other nodes may have the open entry of the newer change, so this one tells them.
+    let storage = &context.storage_handle;
+    let sent = aruna_runner::testing::scan_prefix(storage, SYNC_OUTBOX_KEYSPACE, &[]).await;
+    let sent = sent.iter().filter_map(|(_, row)| {
+        let row: DocumentOutboxRecord = postcard::from_bytes(row).ok()?;
+        match (row.target, row.event) {
+            (
+                DocumentTarget::MetadataRegistry { .. },
+                DocumentOutboxEvent::Upsert { bytes, .. },
+            ) => postcard::from_bytes::<MetadataRegistryRecord>(&bytes).ok(),
+            _ => None,
+        }
+    });
+    let newest = sent.max_by_key(MetadataRegistryRecord::freshness);
+    let newest = newest.ok_or("a sent entry")?;
+    assert_eq!(
+        (newest.public, newest.last_event_id),
+        (false, entry.last_event_id)
+    );
+    Ok(())
+}
+
+// The document is opened with a new crate, and a node that did not know that changes a single entry a
+// moment later. Everybody reads the new crate, in whichever order the two arrive.
+#[tokio::test]
+async fn opening_outlives_entry() -> Result<(), Box<dyn std::error::Error>> {
+    for opened_here in [true, false] {
+        let test = build_offline_context().await?;
+        let context = test.context.as_ref();
+        let record = built_document(&test, "datasets/entry-after-opening").await?;
+        seed_group(&test, record.group_id).await?;
+        let closed = replace_crate(&test, &record, (false, "Private words")).await?;
+        process_materialization_batch(context).await?;
+        let mut other = SecondNode::join(context, &closed).await;
+        if opened_here {
+            let opened = replace_crate(&test, &record, (true, "Open words")).await?;
+            process_materialization_batch(context).await?;
+            let entry = change_there(&mut other).await;
+            deliver_changes(context, vec![later(entry, &opened)]).await;
+        } else {
+            let opened = save_there(&mut other, &closed, (true, "Open words")).await;
+            let entry = change_person(&test, &closed).await?;
+            assert!(entry.last_event_id > opened.event_id && !entry.public);
+            process_materialization_batch(context).await?;
+            deliver_changes(context, vec![opened]).await;
+        }
+        let mut shown = open_names(&test).await?;
+        shown.sort();
+        assert_eq!(shown, ["\"Ada\"", "\"Open words\""], "here: {opened_here}");
+    }
+    Ok(())
+}
+
+// Three nodes change an open document: one closes it, one that knew that opens it again, and one that
+// knew neither changes an entry. In every order everybody reads the same at the end, and never the
+// private words.
+#[tokio::test]
+async fn orders_end_alike() -> Result<(), Box<dyn std::error::Error>> {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let test = build_offline_context().await?;
+        let context = test.context.as_ref();
+        let record = built_document(&test, "datasets/three-changes").await?;
+        seed_group(&test, record.group_id).await?;
+        let open = replace_crate(&test, &record, (true, "Open words")).await?;
+        process_materialization_batch(context).await?;
+        let mut first = SecondNode::join(context, &open).await;
+        let mut third = SecondNode::join(context, &open).await;
+        let closing = save_there(&mut first, &open, (false, "Private words")).await;
+        let opening = save_there(&mut first, &open, (true, "New words")).await;
+        let opening = made_by(78, opening);
+        let entry = later(change_there(&mut third).await, &opening.record);
+        let entry = made_by(79, entry);
+        let changes = [closing, opening, entry];
+        for change in order {
+            deliver_changes(context, vec![changes[change].clone()]).await;
+            let shown = open_names(&test).await?;
+            assert!(
+                shown.iter().all(|name| name != "\"Private words\""),
+                "{order:?}"
+            );
+        }
+        // An opening that came before the closing it knew was waiting for that one.
+        if set_due(context, &changes[1], 1).await.is_ok() {
+            process_materialization_batch(context).await?;
+        }
+        let mut shown = open_names(&test).await?;
+        shown.sort();
+        assert_eq!(shown, ["\"Ada\"", "\"New words\""], "{order:?}");
+    }
+    Ok(())
+}
+
+// Two nodes save the whole crate at the same moment, one for everybody and one not. The document
+// stays closed in both orders, until somebody who knows both opens it.
+#[tokio::test]
+async fn unknown_closing_wins() -> Result<(), Box<dyn std::error::Error>> {
+    for closing_last in [false, true] {
+        let test = build_offline_context().await?;
+        let context = test.context.as_ref();
+        let record = built_document(&test, "datasets/two-saves").await?;
+        seed_group(&test, record.group_id).await?;
+        let open = replace_crate(&test, &record, (true, "Open words")).await?;
+        process_materialization_batch(context).await?;
+        let mut first = SecondNode::join(context, &open).await;
+        let mut second = SecondNode::join(context, &open).await;
+        let closing = save_there(&mut first, &open, (false, "Private words")).await;
+        let opening = save_there(&mut second, &open, (true, "New words")).await;
+        let opening = made_by(78, later(opening, &closing.record));
+        let mut changes = [closing, opening];
+        if closing_last {
+            changes.reverse();
+        }
+        for change in changes {
+            deliver_changes(context, vec![change]).await;
+        }
+        assert!(open_names(&test).await?.is_empty(), "{closing_last}");
+
+        // The next change of an entry does not wait for that opening, and opens nothing either.
+        let entry = change_person(&test, &open).await?;
+        assert!(!entry.public);
+        process_materialization_batch(context).await?;
+        assert!(open_names(&test).await?.is_empty(), "{closing_last}");
+        replace_crate(&test, &record, (true, "Last words")).await?;
+        process_materialization_batch(context).await?;
+        assert_eq!(open_names(&test).await?, ["\"Last words\""]);
+    }
+    Ok(())
+}
+
+// Another node closes the document and leaves the crate as it is. Whoever knows that can open it.
+#[tokio::test]
+async fn plain_closing_known() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/same-crate").await?;
+    seed_group(&test, record.group_id).await?;
+    let open = replace_crate(&test, &record, (true, "Open words")).await?;
+    process_materialization_batch(context).await?;
+    let mut other = SecondNode::join(context, &open).await;
+    let closing = save_there(&mut other, &open, (false, "Open words")).await;
+    deliver_changes(context, vec![closing]).await;
+    assert!(open_names(&test).await?.is_empty());
+    replace_crate(&test, &record, (true, "Open words")).await?;
+    process_materialization_batch(context).await?;
+    assert_eq!(open_names(&test).await?, ["\"Open words\""]);
     Ok(())
 }
 
@@ -749,6 +1022,7 @@ async fn handed_over_hidden() -> Result<(), Box<dyn std::error::Error>> {
         ..record
     };
     let received = RegistryUpsertPlan {
+        node: Some(test.actor.node_id),
         primary_bytes: postcard::to_allocvec(&opened)?,
         record: opened,
     };
