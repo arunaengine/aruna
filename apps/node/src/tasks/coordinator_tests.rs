@@ -673,3 +673,271 @@ async fn rejects_broken_upload() {
     );
     finish_session(session).await;
 }
+
+/// Forwards storage effects to `real`, holding `NODE_SUBJECT_KEYSPACE` reads while `armed` is
+/// set so an upload's `WriteObjectOperation` stalls before reading chunks.
+fn gated_storage(
+    real: StorageHandle,
+) -> (StorageHandle, Arc<AtomicBool>, Arc<Notify>, Arc<Notify>) {
+    let (proxy, receivers) = real.proxy_channels();
+    let armed = Arc::new(AtomicBool::new(false));
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    for lane in [receivers.foreground, receivers.bulk] {
+        let rx = lane.into_async();
+        let (real, armed, arrived, release) = (
+            real.clone(),
+            armed.clone(),
+            arrived.clone(),
+            release.clone(),
+        );
+        tokio::spawn(async move {
+            while let Ok((effect, response, ..)) = rx.recv().await {
+                let held = armed.load(Ordering::Acquire)
+                    && match &effect {
+                        StorageEffect::Read { key_space, .. } => {
+                            *key_space == NODE_SUBJECT_KEYSPACE
+                        }
+                        StorageEffect::BatchRead { reads, .. } => reads
+                            .iter()
+                            .any(|(space, _)| *space == NODE_SUBJECT_KEYSPACE),
+                        _ => false,
+                    };
+                if held {
+                    let (real, arrived, release) = (real.clone(), arrived.clone(), release.clone());
+                    tokio::spawn(async move {
+                        arrived.notify_one();
+                        release.notified().await;
+                        let Event::Storage(event) = real.send_storage_effect(effect).await else {
+                            unreachable!("storage answers with storage events");
+                        };
+                        let _ = response.send(event);
+                    });
+                } else {
+                    let Event::Storage(event) = real.send_storage_effect(effect).await else {
+                        unreachable!("storage answers with storage events");
+                    };
+                    let _ = response.send(event);
+                }
+            }
+        });
+    }
+    (proxy, armed, arrived, release)
+}
+
+// While storage is slow to take upload chunks, another call of the same run is still answered.
+#[tokio::test]
+async fn slow_upload_unblocked() {
+    let real = MemoryStorage::open();
+    let (proxy, armed, arrived, release) = gated_storage(real);
+    let mut session = upload_session_on(proxy, None).await;
+    armed.store(true, Ordering::Release);
+    session
+        .to_host
+        .send(CoordinatorToHost::RpcRequest {
+            call_id: 1,
+            request: HostRpcRequest::StorageUploadStart {
+                address: "aruna-staging://deliveries/0".into(),
+                size: 12,
+                digest: None,
+            },
+        })
+        .await
+        .unwrap();
+    let (_, HostRpcResult::UploadStarted { upload_id }) = next_rpc(&mut session.from_host).await
+    else {
+        panic!("expected UploadStarted");
+    };
+    arrived.notified().await;
+
+    // Chunk 0 fills the single-slot stream buffer; chunk 1 then waits for storage to take it.
+    session
+        .to_host
+        .send(CoordinatorToHost::RpcRequest {
+            call_id: 2,
+            request: HostRpcRequest::StorageUploadChunk {
+                upload_id: upload_id.clone(),
+                seq: 0,
+                bytes: b"aaaa".to_vec(),
+                eof: false,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next_rpc(&mut session.from_host).await,
+        (
+            2,
+            HostRpcResult::UploadAck {
+                seq: 0,
+                receipt: None
+            }
+        )
+    );
+    session
+        .to_host
+        .send(CoordinatorToHost::RpcRequest {
+            call_id: 3,
+            request: HostRpcRequest::StorageUploadChunk {
+                upload_id: upload_id.clone(),
+                seq: 1,
+                bytes: b"bbbb".to_vec(),
+                eof: false,
+            },
+        })
+        .await
+        .unwrap();
+    session
+        .to_host
+        .send(CoordinatorToHost::RpcRequest {
+            call_id: 99,
+            request: HostRpcRequest::StorageStat {
+                address: "aruna://results/missing.txt".into(),
+            },
+        })
+        .await
+        .unwrap();
+    let (id, answer) =
+        tokio::time::timeout(Duration::from_secs(2), next_rpc(&mut session.from_host))
+            .await
+            .expect("other call answered while upload waits");
+    assert_eq!(id, 99);
+    assert!(matches!(answer, HostRpcResult::StorageStat { entry: None }));
+
+    // Releasing storage lets the waiting chunk ack and the final chunk commit the upload.
+    armed.store(false, Ordering::Release);
+    release.notify_waiters();
+    let (id, answer) =
+        tokio::time::timeout(Duration::from_secs(2), next_rpc(&mut session.from_host))
+            .await
+            .expect("stalled chunk acks once storage resumes");
+    assert_eq!(
+        (id, answer),
+        (
+            3,
+            HostRpcResult::UploadAck {
+                seq: 1,
+                receipt: None
+            }
+        )
+    );
+    session
+        .to_host
+        .send(CoordinatorToHost::RpcRequest {
+            call_id: 4,
+            request: HostRpcRequest::StorageUploadChunk {
+                upload_id,
+                seq: 2,
+                bytes: b"cccc".to_vec(),
+                eof: true,
+            },
+        })
+        .await
+        .unwrap();
+    let (id, answer) =
+        tokio::time::timeout(Duration::from_secs(2), next_rpc(&mut session.from_host))
+            .await
+            .expect("final chunk commits");
+    assert_eq!(id, 4);
+    let HostRpcResult::UploadAck {
+        seq: 2,
+        receipt: Some(receipt),
+    } = answer
+    else {
+        panic!("expected final upload receipt, got {answer:?}");
+    };
+    assert_eq!(receipt.size, 12);
+    finish_session(session).await;
+}
+
+// Cancelling the run while an upload chunk waits on storage reaches the coordinator and leaves
+// no partial object stored.
+#[tokio::test]
+async fn cancel_during_upload() {
+    let real = MemoryStorage::open();
+    let (proxy, armed, arrived, release) = gated_storage(real);
+    let mut session = upload_session_on(proxy, None).await;
+    armed.store(true, Ordering::Release);
+    session
+        .to_host
+        .send(CoordinatorToHost::RpcRequest {
+            call_id: 1,
+            request: HostRpcRequest::StorageUploadStart {
+                address: "aruna-staging://deliveries/0".into(),
+                size: 12,
+                digest: None,
+            },
+        })
+        .await
+        .unwrap();
+    let (_, HostRpcResult::UploadStarted { upload_id }) = next_rpc(&mut session.from_host).await
+    else {
+        panic!("expected UploadStarted");
+    };
+    arrived.notified().await;
+
+    session
+        .to_host
+        .send(CoordinatorToHost::RpcRequest {
+            call_id: 2,
+            request: HostRpcRequest::StorageUploadChunk {
+                upload_id: upload_id.clone(),
+                seq: 0,
+                bytes: b"aaaa".to_vec(),
+                eof: false,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next_rpc(&mut session.from_host).await,
+        (
+            2,
+            HostRpcResult::UploadAck {
+                seq: 0,
+                receipt: None
+            }
+        )
+    );
+    session
+        .to_host
+        .send(CoordinatorToHost::RpcRequest {
+            call_id: 3,
+            request: HostRpcRequest::StorageUploadChunk {
+                upload_id,
+                seq: 1,
+                bytes: b"bbbb".to_vec(),
+                eof: false,
+            },
+        })
+        .await
+        .unwrap();
+
+    // Cancel reaches the coordinator while storage is still blocked.
+    session.cancel.cancel();
+    let msg = tokio::time::timeout(Duration::from_secs(2), session.from_host.recv())
+        .await
+        .expect("cancel delivered while upload waits")
+        .expect("host stays open for cancel");
+    assert!(
+        matches!(msg, HostToCoordinator::Cancel { .. }),
+        "expected Cancel frame, got {msg:?}"
+    );
+    session
+        .to_host
+        .send(CoordinatorToHost::RunFinished(RunFinishedPayload {
+            success: false,
+            stopped: true,
+            retryable: false,
+            error: None,
+            final_summary_json: serde_json::Value::Null,
+        }))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), session.driver)
+        .await
+        .expect("session exits without waiting on stalled storage")
+        .unwrap();
+    armed.store(false, Ordering::Release);
+    release.notify_waiters();
+}
