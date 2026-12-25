@@ -206,6 +206,8 @@ pub struct MaterializationBatchOperation {
     has_more_due: bool,
     next_due_ms: Option<u64>,
     timings: MaterializationBatchTimings,
+    /// When this node stored the creates this batch built.
+    built_ms: Vec<u64>,
     chunks: VecDeque<Vec<FinishedMaterializationJob>>,
     first_error: Option<MetadataMaterializationError>,
     stage: BatchStage,
@@ -247,6 +249,11 @@ impl Operation for MaterializationBatchOperation {
             BatchStage::Groups => {
                 let finished = self.collect(result);
                 self.finish_started_ms = self.now_ms;
+                let built = finished.iter().filter_map(|job| match job {
+                    FinishedMaterializationJob::Completed(job) => job.create_ms,
+                    _ => None,
+                });
+                self.built_ms = built.collect();
                 let mut finished = finished.into_iter().peekable();
                 while finished.peek().is_some() {
                     let chunk = finished.by_ref().take(MATERIALIZATION_FINISH_CHUNK);
@@ -303,6 +310,7 @@ impl MaterializationBatchOperation {
             has_more_due: false,
             next_due_ms: None,
             timings: MaterializationBatchTimings::default(),
+            built_ms: Vec::new(),
             chunks: VecDeque::new(),
             first_error: None,
             stage: BatchStage::Scan,
@@ -446,11 +454,20 @@ impl MaterializationBatchOperation {
             true => Some(Duration::ZERO),
             false => (self.next_due_ms).map(|due_at_ms| due_after(self.now_ms, due_at_ms)),
         };
-        Ok(Next::Done(MetadataDrainResult {
+        let output = MetadataDrainResult {
             processed: timings.processed,
             has_more_due: self.has_more_due,
             next_due_after,
-        }))
+        };
+        let Some(newest_ms) = self.built_ms.iter().max() else {
+            return Ok(Next::Done(output));
+        };
+        let built = MetadataEffect::CreatesBuilt {
+            count: self.built_ms.len() as u64,
+            lag_ms: self.now_ms.saturating_sub(*newest_ms),
+        };
+        let calls = vec![metadata_call(built)];
+        Ok(Next::Then { output, calls })
     }
 }
 
@@ -470,6 +487,8 @@ struct CompletedMaterializationJob {
     public: bool,
     /// The capture mark the job wrote; the finish that stores the graph marks it ready.
     capture: Option<CaptureMark>,
+    /// When this node stored the create, if the job built one of its own at the first try.
+    create_ms: Option<u64>,
 }
 
 impl CompletedMaterializationJob {
@@ -486,6 +505,7 @@ impl CompletedMaterializationJob {
             merge: false,
             public: false,
             capture: None,
+            create_ms: None,
         }
     }
 }
