@@ -270,3 +270,16 @@ mod finish_create {
         assert!(lost.is_err());
     }
 }
+
+// A policy-state outage during create authorization stays retryable instead of denied.
+#[test]
+fn policy_outage_retries() {
+    use aruna_ops_identity::auth::error::PolicyEnforcementError;
+    let outage = CreateAuthorizedError::Authorize(AuthorizeError::Policy(
+        PolicyEnforcementError::Unavailable("down".into()),
+    ));
+    let CallEnd::None(error) = create_outcome(outage) else {
+        panic!("expected a pre-commit failure");
+    };
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+}
