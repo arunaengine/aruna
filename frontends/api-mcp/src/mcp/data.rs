@@ -322,8 +322,7 @@ pub struct QuerySqlInput {
     pub bucket: String,
     /// One read-only SELECT, WITH or EXPLAIN statement.
     pub sql: String,
-    /// Each table name with its source: {"key": "..."}, {"prefix": "...", "format": "csv"}, or
-    /// {"table": "<namespace>.<table>"} for an Iceberg table.
+    /// Each table name with its source: {"key": "..."} or {"prefix": "...", "format": "csv"}.
     pub tables: BTreeMap<String, TableSource>,
     /// Encoded inline bytes at most; 4 MiB by default.
     pub inline_max_bytes: Option<u64>,
@@ -823,7 +822,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Run one read-only SQL statement (SELECT, WITH or EXPLAIN) over the files or Iceberg tables of one bucket, each table named by a key, by a prefix and format, or by an Iceberg table (<namespace>.<table>). Every input is checked against the caller's access first; one unreadable file fails the whole query. Without output the rows come back as JSON objects, cut at inline_max_bytes (4 MiB by default) and marked truncated. With output the whole result is stored as a new Parquet, CSV, TSV, Arrow IPC or XLSX object in an ordinary bucket the caller may write to, by default under _query_results/ for one day.",
+        description = "Run one read-only SQL statement (SELECT, WITH or EXPLAIN) over the files or Iceberg tables of one bucket, each table named by a key, by a prefix and format, or by {\"table\": \"<namespace>.<table>\"} for an Iceberg table. Every input is checked against the caller's access first; one unreadable file fails the whole query. Without output the rows come back as JSON objects, cut at inline_max_bytes (4 MiB by default) and marked truncated. With output the whole result is stored as a new Parquet, CSV, TSV, Arrow IPC or XLSX object in an ordinary bucket the caller may write to, by default under _query_results/ for one day.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
