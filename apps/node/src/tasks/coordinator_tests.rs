@@ -35,6 +35,7 @@ use aruna_ops_work::jobs::JOB_MAX_ATTEMPTS;
 use aruna_ops_work::jobs::store::job_calls::ClaimOutcome;
 use aruna_runner::driver::DriverContext;
 use aruna_runner::jobs::executor::RangeTurns;
+use aruna_runner::jobs::runtime::{Admission, JobsRuntime};
 use aruna_runner::testing::{
     read_value, scan_prefix, seed_access, seed_bucket, task_context, with_blob, write_value,
 };
@@ -51,7 +52,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
-use crate::tasks::runner::run_job;
+use crate::tasks::runner::{run_job, spawn_job};
 use crate::tasks::workflow_fixtures::node_id;
 
 const RUN: Ulid = Ulid::from_bytes([10; 16]);
@@ -333,6 +334,36 @@ async fn upload_session(quota: Option<u64>) -> UploadSession {
 }
 
 async fn upload_session_on(storage: StorageHandle, quota: Option<u64>) -> UploadSession {
+    let run = claimed_run(storage, quota).await;
+    let cancel = CancellationToken::new();
+    let token = run.job.claim.as_ref().unwrap().claim_token;
+    let driver = tokio::spawn(run_job(
+        run.context,
+        run.job,
+        token,
+        (cancel.clone(), None),
+        (CancellationToken::new(), RangeTurns::default()),
+        None,
+    ));
+    UploadSession {
+        _dir: run.dir,
+        to_host: run.to_host,
+        from_host: run.from_host,
+        cancel,
+        driver,
+    }
+}
+
+/// A stored run with its claimed job, and the channel to the coordinator it will get.
+struct ClaimedRun {
+    dir: tempfile::TempDir,
+    context: Arc<DriverContext>,
+    job: JobRecord,
+    to_host: mpsc::Sender<CoordinatorToHost>,
+    from_host: mpsc::Receiver<HostToCoordinator>,
+}
+
+async fn claimed_run(storage: StorageHandle, quota: Option<u64>) -> ClaimedRun {
     let dir = tempfile::tempdir().unwrap();
     let (to_host, inbound) = mpsc::channel(8);
     let (outbound, from_host) = mpsc::channel(64);
@@ -485,22 +516,12 @@ async fn upload_session_on(storage: StorageHandle, quota: Option<u64>) -> Upload
     else {
         panic!("expected claimed job");
     };
-    let token = record.claim.as_ref().unwrap().claim_token;
-    let cancel = CancellationToken::new();
-    let driver = tokio::spawn(run_job(
-        context.clone(),
-        record,
-        token,
-        (cancel.clone(), None),
-        (CancellationToken::new(), RangeTurns::default()),
-        None,
-    ));
-    UploadSession {
-        _dir: dir,
+    ClaimedRun {
+        dir,
+        context,
+        job: record,
         to_host,
         from_host,
-        cancel,
-        driver,
     }
 }
 
@@ -1007,4 +1028,28 @@ async fn publish_outlives_run() {
     release.notify_waiters();
     let ended = async || (published().await == 1).then_some(());
     assert_eq!(poll_until(HANG_LIMIT, ended).await, Some(()));
+}
+
+// A run whose job is handed out again while its earlier start still goes on here, as after a long
+// standstill of the node, begins only when that start is over.
+#[tokio::test]
+async fn waits_for_earlier() {
+    let mut run = claimed_run(MemoryStorage::open(), None).await;
+    let runtime = JobsRuntime::new();
+    let earlier = runtime.admit(&run.job, unix_timestamp_millis(), |_| {
+        unreachable!("no stop")
+    });
+    let Admission::Run(earlier) = earlier else {
+        panic!("the earlier start runs");
+    };
+    spawn_job(&runtime, run.context.clone(), run.job.clone());
+    let begun = tokio::time::timeout(Duration::from_secs(1), run.from_host.recv()).await;
+    assert!(begun.is_err(), "began beside the earlier start: {begun:?}");
+
+    drop(earlier.ended);
+    let begun = tokio::time::timeout(HANG_LIMIT, run.from_host.recv()).await;
+    assert!(
+        matches!(begun, Ok(Some(HostToCoordinator::RunStart(_)))),
+        "{begun:?}"
+    );
 }

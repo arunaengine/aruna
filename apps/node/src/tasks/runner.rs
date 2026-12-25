@@ -94,6 +94,12 @@ pub fn spawn_job(runtime: &Arc<JobsRuntime>, context: Arc<DriverContext>, record
     let shutdown = runtime.shutdown_signal();
     let turns = runtime.turns();
     tokio::spawn(async move {
+        let _ended = slot.ended;
+        // A run has one coordinator and one start at a time. The earlier start notices within a
+        // flush that its claim is lost, and only then this one touches the run.
+        if let (JobPayload::WorkflowRun(_), Some(earlier)) = (&record.payload, slot.earlier) {
+            earlier.cancelled().await;
+        }
         // Only builds that unwind get past a panic: `supervise` fails the attempt and this guard
         // frees the slot. A release build aborts, and the next start counts the attempt.
         let _ = AssertUnwindSafe(run_job(
