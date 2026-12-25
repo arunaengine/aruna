@@ -56,6 +56,7 @@ impl<'a> Scheduler<'a> {
             format!("--output={}", logs.join("stdout").display()),
             format!("--error={}", logs.join("stderr").display()),
             "--export=NONE".to_string(),
+            "--no-requeue".to_string(),
         ];
         args.extend(limits.iter().cloned());
         if let Some(partition) = &self.config.partition {

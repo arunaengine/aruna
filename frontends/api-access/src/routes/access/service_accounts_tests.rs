@@ -465,3 +465,44 @@ async fn credential_callers_refused() {
     let missing = credential(&fixture, &fixture.admin, &unknown, lifetime(600)).await;
     assert!(matches!(missing, Err(ServerError::NotFound)));
 }
+
+#[tokio::test]
+async fn token_after_cutoff() {
+    use aruna_ops_identity::auth::revoke_token::{RevokeTokenOperation, owner_cutoff};
+    use aruna_ops_identity::session::index::MAX_USER_SESSIONS;
+
+    let fixture = fixture().await;
+    let account = create(&fixture, &fixture.admin).await.unwrap();
+    let account_id: UserId = account.id.parse().unwrap();
+    let now = unix_timestamp_secs();
+    let context = fixture.state.get_ctx();
+    for _ in 0..MAX_USER_SESSIONS {
+        drive(
+            CreateSessionOperation::new(CreateSessionConfig {
+                time: now,
+                expiry: now + MAX_SESSION_TTL,
+                user_id: account_id,
+                realm_id: fixture.admin.realm_id,
+                node_capabilities: fixture.state.node_capabilities().clone(),
+                kind: SessionKind::Api,
+                label: Some("bot".to_string()),
+                name: None,
+                restrictions: None,
+                via: None,
+                auth_time: None,
+                cutoff: None,
+            }),
+            &context,
+        )
+        .await
+        .unwrap();
+    }
+    drive(
+        RevokeTokenOperation::new(owner_cutoff(actor(&fixture), account_id, now, now)),
+        &context,
+    )
+    .await
+    .unwrap();
+    let created = token(&fixture, &account.id, None).await.unwrap();
+    assert!(handle_token(&fixture.state, &created.token).await.is_ok());
+}

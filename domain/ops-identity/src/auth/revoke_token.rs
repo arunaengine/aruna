@@ -4,8 +4,8 @@
 
 use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
 use aruna_core::auth::{
-    revocation_live, revocation_retained, session_cutoff_hash, user_cutoff_expiry,
-    user_cutoff_hash, valid_revocation_expiry, valid_token_hash,
+    REVOCATION_GRACE_SECS, revocation_live, revocation_retained, session_cutoff_hash,
+    user_cutoff_expiry, user_cutoff_hash, valid_revocation_expiry, valid_token_hash,
 };
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
@@ -69,6 +69,14 @@ pub fn owner_cutoff(actor: Actor, owner: UserId, issued_at: u64, now: u64) -> Re
         actor,
         now,
     }
+}
+
+/// The last issue date a revocation at `now` has to end: a bearer token may be dated `ahead`, at the
+/// cutoff that an earlier revocation, a deactivation or a sign-out left.
+pub fn latest_issue(ahead: Option<u64>, now: u64) -> u64 {
+    // The revocation set takes no cutoff that lies further ahead than the grace.
+    let latest = now.saturating_add(REVOCATION_GRACE_SECS - 1);
+    ahead.unwrap_or_default().clamp(now, latest)
 }
 
 /// Like [`owner_cutoff`] for `owner`'s bearer tokens alone, so S3 credentials stay valid.

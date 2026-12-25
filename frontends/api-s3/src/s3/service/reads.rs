@@ -104,6 +104,14 @@ pub(super) async fn get_object(
         .await?;
     let stale = match answer {
         MemberRead::Remote { body, stale } => {
+            adapter
+                .record_touch(
+                    &user_access.access_key,
+                    &response_bucket,
+                    &response_key,
+                    "read",
+                )
+                .await;
             let mut response = forward::reads::forwarded_get(body);
             forward::reads::mark_stale(&mut response.headers, stale.as_slice());
             return Ok(response);
@@ -158,14 +166,23 @@ pub(super) async fn get_object(
     // A link is read at its target, under the caller's own rights there.
     if let Err(aruna_ops_data::s3::object::get::GetObjectError::Link(linked)) = &result {
         let bucket = response_bucket.as_str();
-        return adapter
+        let response = adapter
             .follow_get(
                 (&user_access, req.extensions.get::<AuthContext>()),
                 bucket,
                 linked,
                 link_read,
             )
+            .await?;
+        adapter
+            .record_touch(
+                &user_access.access_key,
+                &response_bucket,
+                &response_key,
+                "read",
+            )
             .await;
+        return Ok(response);
     }
     let result = result.map_err(IntoS3Error::into_s3_error);
     let result = match result {
@@ -177,7 +194,17 @@ pub(super) async fn get_object(
             let caller = (&user_access, bucket_info.as_ref());
             let miss = adapter.missed_read(&req.extensions, caller, member_key, &error);
             return match miss.await? {
-                MemberRead::Remote { body, .. } => Ok(forward::reads::forwarded_get(body)),
+                MemberRead::Remote { body, .. } => {
+                    adapter
+                        .record_touch(
+                            &user_access.access_key,
+                            &response_bucket,
+                            &response_key,
+                            "read",
+                        )
+                        .await;
+                    Ok(forward::reads::forwarded_get(body))
+                }
                 // While the coordinator cannot answer, this copy's miss stands, marked.
                 MemberRead::Local(Some(range_id)) => {
                     Err(forward::reads::stale_error(error, range_id))
@@ -274,6 +301,12 @@ pub(super) async fn get_object_attributes(
     adapter: &ArunaS3Service,
     req: S3Request<GetObjectAttributesInput>,
 ) -> S3Result<S3Response<GetObjectAttributesOutput>> {
+    if req.extensions.get::<InputView>().is_some() {
+        return Err(s3_error!(
+            NotImplemented,
+            "The inputs of a run answer HeadObject for their size"
+        ));
+    }
     debug!(
         bucket = %req.input.bucket,
         key = %req.input.key,

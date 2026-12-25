@@ -535,7 +535,15 @@ pub async fn test_provider(
     ensure_enabled(&state)?;
     let provider = load_provider(&state, auth.user_id, provider_id).await?;
     let result = if provider.kind == AssistantProviderKind::Chatgpt {
-        chatgpt::fresh_provider(&state, provider).await.map(|_| ())
+        if provider.status != AssistantProviderStatus::Ready {
+            Err(ServerError::BadRequestReason(
+                "ChatGPT login is not ready".to_string(),
+            ))
+        } else {
+            chatgpt::refresh_provider(&state, provider)
+                .await
+                .map(|_| ())
+        }
     } else {
         proxy::fetch_models(&state, &provider).await.map(|_| ())
     };

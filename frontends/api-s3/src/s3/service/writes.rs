@@ -141,6 +141,14 @@ pub(super) async fn put_object(
         let response = adapter
             .forward_write(&user_access, &forward, request)
             .await?;
+        adapter
+            .record_touch(
+                &user_access.access_key,
+                &req.input.bucket,
+                &req.input.key,
+                "write",
+            )
+            .await;
         return Ok(ArunaS3Service::forwarded_put(&response));
     }
     // A forwarded body must end with the issuer's signed trailer.
@@ -330,8 +338,8 @@ pub(super) async fn copy_object(
         .headers
         .get(aruna_core::structs::storage::link::COPY_MODE_HEADER);
     if mode.and_then(|value| value.to_str().ok()) == Some("link") {
-        let source = (source_bucket, source_key, source_version_id);
-        return adapter
+        let source = (source_bucket.clone(), source_key.clone(), source_version_id);
+        let response = adapter
             .copy_link(
                 &req,
                 &user_access,
@@ -339,7 +347,19 @@ pub(super) async fn copy_object(
                 source,
                 condition,
             )
+            .await?;
+        adapter
+            .record_touch(&user_access.access_key, &source_bucket, &source_key, "read")
             .await;
+        adapter
+            .record_touch(
+                &user_access.access_key,
+                &req.input.bucket,
+                &req.input.key,
+                "write",
+            )
+            .await;
+        return Ok(response);
     }
     let source_extras = req
         .extensions
@@ -397,7 +417,13 @@ pub(super) async fn copy_object(
         if let Some(tag) = req.input.if_match.as_ref() {
             headers.push(("if-match".to_string(), format_etag_condition(tag)));
         }
-        return match adapter
+        let touched = (
+            source_bucket.clone(),
+            source_key.clone(),
+            dest_bucket.clone(),
+            dest_key.clone(),
+        );
+        let response = match adapter
             .copy_path(
                 &source_bucket_info,
                 (&source_key, source_version_id.is_some()),
@@ -467,7 +493,14 @@ pub(super) async fn copy_object(
                     .await?;
                 adapter.delegated_copy(response).await
             }
-        };
+        }?;
+        adapter
+            .record_touch(&user_access.access_key, &touched.0, &touched.1, "read")
+            .await;
+        adapter
+            .record_touch(&user_access.access_key, &touched.2, &touched.3, "write")
+            .await;
+        return Ok(response);
     }
     adapter
         .ensure_source(
@@ -504,8 +537,8 @@ pub(super) async fn copy_object(
     let result = drive(
         CopyObjectOperation::new(
             CopyObjectData {
-                source_bucket,
-                source_key,
+                source_bucket: source_bucket.clone(),
+                source_key: source_key.clone(),
                 source_version_id,
                 source_group_id: source_bucket_info.group_id,
                 dest_bucket: dest_bucket.clone(),
@@ -536,6 +569,12 @@ pub(super) async fn copy_object(
     .await
     .map_err(IntoS3Error::into_s3_error)?;
 
+    adapter
+        .record_touch(&user_access.access_key, &source_bucket, &source_key, "read")
+        .await;
+    adapter
+        .record_touch(&user_access.access_key, &dest_bucket, &dest_key, "write")
+        .await;
     adapter
         .queue_live_replication(
             replication_auth,
