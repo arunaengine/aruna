@@ -12,10 +12,12 @@ use thiserror::Error;
 use ulid::Ulid;
 
 use crate::id::NodeId;
-use crate::structs::identity::auth::PathRestriction;
+use crate::structs::identity::auth::{PathRestriction, SessionRef};
 use crate::structs::identity::realm::RealmId;
 use crate::structs::placement::policy::PlacementPolicyRef;
+use crate::structs::storage::blob::UserAccess;
 use crate::structs::storage::origin::VersionOrigin;
+use crate::structs::storage::share::SHARE_CREDENTIAL_PREFIX;
 use crate::types::GroupId;
 use crate::user::id::UserId;
 
@@ -73,6 +75,7 @@ pub struct Delegation {
     pub user_id: UserId,
     /// The group the originating credential is bound to.
     pub group_id: GroupId,
+    /// The access key and the session it was made in, see [`credential_id`].
     pub credential_id: String,
     pub restrictions: Option<Vec<PathRestriction>>,
     /// Unix seconds at which the originating credential expires.
@@ -110,7 +113,36 @@ pub enum DelegationError {
     RequestMismatch,
 }
 
+/// The id a delegation names for `access`: its key, then the kind and id of its session. An
+/// earlier version takes the whole as one id; a field of its own it could not decode.
+pub fn credential_id(access: &UserAccess) -> String {
+    let key = &access.access_key;
+    match &access.session {
+        Some(session) => format!("{key}:{}:{}", session.kind, session.sid),
+        None => key.clone(),
+    }
+}
+
 impl Delegation {
+    /// The access key and session that [`credential_id`] joined. A session that does not read is
+    /// an error, never a key without one; a share link's id is no key and stays whole.
+    pub fn credential(&self) -> Result<(&str, Option<SessionRef>), DelegationError> {
+        let id = self.credential_id.as_str();
+        let joined = id.split_once(':');
+        let Some((key, named)) = joined.filter(|_| !id.starts_with(SHARE_CREDENTIAL_PREFIX)) else {
+            return Ok((id, None));
+        };
+        let (kind, sid) = named.split_once(':').ok_or(DelegationError::Encoding)?;
+        let kind = serde_json::from_value(kind.into()).map_err(|_| DelegationError::Encoding)?;
+        let session = SessionRef {
+            sid: sid.to_string(),
+            kind,
+            name: None,
+            via: None,
+        };
+        Ok((key, Some(session)))
+    }
+
     pub fn signing_bytes(&self) -> Result<Vec<u8>, postcard::Error> {
         postcard::to_allocvec(&(DOMAIN, self))
     }
@@ -418,6 +450,49 @@ mod tests {
             CopyContext::decode(&encoded),
             Err(DelegationError::Encoding)
         );
+    }
+
+    // The signed credential id carries the session of a key. An id of an earlier node, which is
+    // the key alone, and a share link's id name no session; a broken one is refused.
+    #[test]
+    fn credential_names_session() {
+        use crate::structs::identity::auth::SessionKind;
+        let mut access = UserAccess {
+            access_key: "AKEY".to_string(),
+            user_identity: delegation().user_id,
+            group_id: delegation().group_id,
+            secret: crate::credential_encryption::EncryptedS3Secret::empty(),
+            expiry: std::time::SystemTime::UNIX_EPOCH,
+            path_restrictions: None,
+            issued_by: [1; 32],
+            revoked_at: None,
+            session: None,
+        };
+        assert_eq!(credential_id(&access), "AKEY");
+        assert_eq!(delegation().credential(), Ok(("AKEY", None)));
+        for kind in [
+            SessionKind::Portal,
+            SessionKind::Assistant,
+            SessionKind::Api,
+            SessionKind::Federated,
+        ] {
+            access.session = Some(SessionRef {
+                sid: "01J00000000000000000000000".to_string(),
+                kind,
+                name: None,
+                via: None,
+            });
+            let mut named = delegation();
+            named.credential_id = credential_id(&access);
+            assert_eq!(named.credential(), Ok(("AKEY", access.session.clone())));
+        }
+        let mut other = delegation();
+        other.credential_id = "share:01J00000000000000000000000".to_string();
+        assert_eq!(other.credential(), Ok((&*other.credential_id, None)));
+        for broken in ["AKEY:assistant", "AKEY:unheard:s1"] {
+            other.credential_id = broken.to_string();
+            assert_eq!(other.credential(), Err(DelegationError::Encoding));
+        }
     }
 
     #[test]

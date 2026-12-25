@@ -12,7 +12,7 @@ use crate::routes::access::credentials::{
 use crate::routes::access::sessions::{CreateSessionResponse, session_restrictions, unix_rfc3339};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
-use aruna_core::structs::identity::auth::{Actor, AuthContext, SessionKind};
+use aruna_core::structs::identity::auth::{Actor, AuthContext, SessionKind, SessionRef};
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_core::user::id::UserId;
@@ -412,6 +412,7 @@ async fn create_credential(
             expiry,
             path_restrictions,
             issued_by: *state.get_node_id().as_bytes(),
+            session: auth.session.as_ref().map(SessionRef::id_and_kind),
         },
         state.credential_encryption_key().clone(),
     )

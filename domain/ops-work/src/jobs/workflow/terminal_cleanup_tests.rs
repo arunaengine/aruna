@@ -387,6 +387,7 @@ fn user_access(access_key: &str) -> UserAccess {
         path_restrictions: None,
         issued_by: [4; 32],
         revoked_at: None,
+        session: None,
     }
 }
 
