@@ -583,26 +583,111 @@ fn extract_secrets(
     Ok((clean, found))
 }
 
-/// Puts a copy in the place of each output that is a link to a file, as a node takes no links.
-/// Of an output outside the work folder the wrapper took a copy already.
-/// The task fails when that is not possible, else its result would lack the file unseen.
-const FOLLOW: &str = r#"follow() {
-    if [ -d "$1" ] && [ ! -L "$1" ]; then
-        for entry in "$1"/* "$1"/.*; do
-            case $entry in */. | */..) ;; *) follow "$entry" ;; esac
-        done
+/// Puts a copy in the place of each linked output file or folder, as a node takes no links.
+/// Folder links outside the work folder or forming a cycle are left out with a message.
+/// The task fails when a copy cannot be made, else its result would lack files unseen.
+const FOLLOW: &str = r#"work_real=$(CDPATH= cd -- "$work" 2> /dev/null && pwd -P)
+copy_tree() {
+    local src="$1" dst="$2" seen="$3" label="$4" entry name target real
+    if [ -n "${BASH_VERSION:-}" ]; then
+        set -- "$src"/*
+    else
+        set -- "$src"/* "$src"/.[!.]* "$src"/..?*
     fi
-    [ -L "$1" ] && [ -f "$1" ] || return 0
-    copy=$1.uwe
+    for entry do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        name=${entry##*/}
+        target=$dst/$name
+        if [ -L "$entry" ] && [ -d "$entry" ]; then
+            real=$(CDPATH= cd -- "$entry" 2> /dev/null && pwd -P) || return 1
+            case $real/ in
+                "$work_real"/*) ;;
+                *)
+                    echo "skipping linked output $label/$name: target leaves the task folder" >&2
+                    continue
+                    ;;
+            esac
+            case $seen in
+                *"|$real|"*)
+                    echo "skipping linked output $label/$name: link forms a cycle" >&2
+                    continue
+                    ;;
+            esac
+            mkdir -- "$target" || return 1
+            copy_tree "$entry" "$target" "$seen$real|" "$label/$name" || return 1
+        elif [ -d "$entry" ] && [ ! -L "$entry" ]; then
+            real=$(CDPATH= cd -- "$entry" 2> /dev/null && pwd -P) || return 1
+            mkdir -- "$target" || return 1
+            copy_tree "$entry" "$target" "$seen$real|" "$label/$name" || return 1
+        elif [ -L "$entry" ] && [ -f "$entry" ]; then
+            cp -L -- "$entry" "$target" || return 1
+        elif [ -f "$entry" ]; then
+            cp -- "$entry" "$target" || return 1
+        fi
+    done
+    return 0
+}
+follow_dir() {
+    local path="$1" seen="$2" real copy
+    real=$(CDPATH= cd -- "$path" 2> /dev/null && pwd -P) || {
+        echo "no copy of the linked output $path could take its place" >&2
+        lost=1
+        return 0
+    }
+    case $real/ in
+        "$work_real"/*) ;;
+        *)
+            echo "skipping linked output $path: target leaves the task folder" >&2
+            return 0
+            ;;
+    esac
+    case $seen in
+        *"|$real|"*)
+            echo "skipping linked output $path: link forms a cycle" >&2
+            return 0
+            ;;
+    esac
+    copy=$path.uwe
     while [ -e "$copy" ] || [ -L "$copy" ]; do copy=$copy~; done
-    cp -L -- "$1" "$copy" && mv -f -- "$copy" "$1" && return 0
+    if mkdir -- "$copy" && copy_tree "$path" "$copy" "$seen$real|" "$path" \
+        && rm -f -- "$path" && mv -- "$copy" "$path"; then
+        return 0
+    fi
+    rm -rf -- "$copy"
+    echo "no copy of the linked output $path could take its place" >&2
+    lost=1
+}
+follow() {
+    local path="$1" seen="$2" entry real copy
+    if [ -d "$path" ] && [ ! -L "$path" ]; then
+        real=$(CDPATH= cd -- "$path" 2> /dev/null && pwd -P)
+        [ -n "$real" ] && seen="$seen$real|"
+        if [ -n "${BASH_VERSION:-}" ]; then
+            set -- "$path"/*
+        else
+            set -- "$path"/* "$path"/.[!.]* "$path"/..?*
+        fi
+        for entry do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            follow "$entry" "$seen"
+        done
+        return 0
+    fi
+    if [ -L "$path" ] && [ -d "$path" ]; then
+        follow_dir "$path" "$seen"
+        return 0
+    fi
+    [ -L "$path" ] && [ -f "$path" ] || return 0
+    copy=$path.uwe
+    while [ -e "$copy" ] || [ -L "$copy" ]; do copy=$copy~; done
+    cp -L -- "$path" "$copy" && mv -f -- "$copy" "$path" && return 0
     rm -f -- "$copy"
-    echo "no copy of the linked output $1 could take its place" >&2
+    echo "no copy of the linked output $path could take its place" >&2
     lost=1
 }
 lost=
 while IFS= read -r line; do
-    case ${line#* } in /*) ;; *) follow "${line#* }" ;; esac
+    case ${line#* } in /*) ;; *) follow "${line#* }" "|$work_real|" ;; esac
 done < "$control/manifest" 2>> "$control/stderr" || lost=1
 [ -z "$lost" ] || echo 1 > "$control/exit" || exit 1
 "#;
@@ -984,6 +1069,99 @@ mod tests {
     const LINKING: &str = "ln -s inputs/x.bam 'a b.bam' && ln -s inputs/x.bam kept.bam && \
                            ln -s inputs/x.bam ./-d.bam && printf mine > 'a b.bam.uwe' && \
                            mkdir -p out/deep && ln -s ../../inputs/x.bam out/deep/.y.bam";
+
+    // A linked output folder, or one inside an output folder, becomes a real folder with its files,
+    // including names with spaces, a leading hyphen and leading double dots.
+    #[test]
+    fn follows_folder_links() {
+        let tool = "mkdir -p 'real dir/sub dir' 'real dir/.hidden' 'real dir/-dash' 'real dir/..dots' && \
+                    printf data > 'real dir/sub dir/a b.txt' && \
+                    printf dot > 'real dir/.hidden/b.txt' && \
+                    printf dash > 'real dir/-dash/-file.txt' && \
+                    printf dots > 'real dir/..dots/..a' && \
+                    ln -s ../../inputs/x.bam 'real dir/sub dir/in file.bam' && \
+                    ln -s 'real dir' 'out dir' && ln -s 'real dir' ./-out && \
+                    ln -s 'real dir' ..out && mkdir -p out && \
+                    ln -s '../real dir' 'out/linked dir' && \
+                    ln -s '../real dir' out/-linked && ln -s '../real dir' out/..linked";
+        let root = run_script(tool, &["out dir", "-out", "..out", "out"]);
+        for dir in [
+            "out dir",
+            "-out",
+            "..out",
+            "out/linked dir",
+            "out/-linked",
+            "out/..linked",
+        ] {
+            let path = root.path().join("work").join(dir);
+            let meta = std::fs::symlink_metadata(&path).expect("folder exists");
+            assert!(
+                meta.file_type().is_dir(),
+                "{dir} should be a real directory"
+            );
+            for (rel, want) in [
+                ("sub dir/a b.txt", "data"),
+                (".hidden/b.txt", "dot"),
+                ("-dash/-file.txt", "dash"),
+                ("..dots/..a", "dots"),
+                ("sub dir/in file.bam", "reads"),
+            ] {
+                let file = path.join(rel);
+                assert!(
+                    std::fs::symlink_metadata(&file)
+                        .expect(rel)
+                        .file_type()
+                        .is_file(),
+                    "{dir}/{rel} should be a real file"
+                );
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+            }
+        }
+        let control = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
+        assert_eq!(control("exit").expect("a code"), "0\n");
+        assert_eq!(control("stderr").expect("a text"), "");
+    }
+
+    // Folder links leaving the task work directory or forming cycles are left out with a message.
+    #[test]
+    fn skips_unsafe_links() {
+        let outside = tempfile::tempdir().expect("outside dir");
+        std::fs::write(outside.path().join("secret.txt"), "nope").expect("writes");
+        let tool = format!(
+            "mkdir -p out/a && printf ok > out/ok.txt && \
+             ln -s '{}' out/escape && ln -s .. out/a/back && ln -s . out/self",
+            outside.path().display()
+        );
+        let root = run_script(&tool, &["out"]);
+        let work = root.path().join("work");
+        assert!(
+            std::fs::symlink_metadata(work.join("out/escape"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::symlink_metadata(work.join("out/a/back"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::symlink_metadata(work.join("out/self"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("out/ok.txt")).unwrap(),
+            "ok"
+        );
+        let control = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
+        assert_eq!(control("exit").expect("a code"), "0\n");
+        let stderr = control("stderr").expect("stderr");
+        assert!(stderr.contains("leaves the task folder"), "{stderr}");
+        assert!(stderr.contains("forms a cycle"), "{stderr}");
+    }
 
     // The wrapper took a copy of an output outside the work folder, where nobody may write.
     #[test]
