@@ -8,7 +8,7 @@ use std::sync::Arc;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::id::NodeId;
 use aruna_core::install_work::{WorkKind, WorkRow};
-use aruna_core::plugin_installs::PluginInstall;
+use aruna_core::plugin_installs::{InstallState, PluginInstall};
 use aruna_core::plugin_runs::{PluginRun, RunTrigger};
 use aruna_core::structs::identity::admin_audit::{AdminAuditAction, AdminAuditRecord, PluginAudit};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -537,8 +537,13 @@ pub async fn retry(
         Err(response) => return response,
     };
     // A removed install only keeps its runs to be read; none of them runs again.
-    if served.install.is_none() {
-        return ServerError::NotFound.into_response();
+    match &served.install {
+        None => return ServerError::NotFound.into_response(),
+        Some(install) if install.state == InstallState::Removing => {
+            let message = "the install is being removed".to_string();
+            return ServerError::Conflict(message).into_response();
+        }
+        Some(_) => {}
     }
     let Ok(run_id) = parse_id(&run) else {
         return ServerError::BadRequestReason("the run id is not valid".into()).into_response();
@@ -1116,7 +1121,6 @@ mod tests {
         seed_group_docs, seed_realm_auth, seed_realm_config, test_state, test_storage, write_doc,
     };
     use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
-    use aruna_core::plugin_installs::InstallState;
     use aruna_core::plugin_runs::RunState;
     use aruna_core::structs::identity::auth::{Actor, NodeCapabilities};
     use aruna_core::structs::identity::realm::RealmConfigDocument;
