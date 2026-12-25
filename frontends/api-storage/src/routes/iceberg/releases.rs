@@ -51,12 +51,12 @@ pub(crate) async fn publish(
     (bucket, namespace, table): (&str, &str, &str),
     spec: ReleaseSpec,
 ) -> Result<TableRelease, ServerError> {
-    let warehouse = Warehouse::open(state, auth, bucket).await?;
     if !valid_label(&spec.label) {
         return Err(
             IcebergError::bad("a release label is letters, digits, `.`, `_` and `-`").into(),
         );
     }
+    let warehouse = Warehouse::open(state, auth, bucket).await?;
     let path = format!("{TABLES_PREFIX}{namespace}/{table}");
     warehouse.allow(&path, Permission::READ).await?;
     let pointer_file = pointer_key(namespace, table);

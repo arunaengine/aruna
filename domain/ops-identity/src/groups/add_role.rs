@@ -39,7 +39,9 @@ use aruna_core::placement::target_placement_ref;
 use aruna_core::structs::execution::notification::ResourceEvent;
 use aruna_core::structs::identity::auth::Permission;
 
-const GROUP_ROLE_NAMES: &[&str] = &["admin", "user"];
+/// The built-in role of members, which joins without a chosen role fall back to.
+const MEMBER_ROLE: &str = "user";
+const GROUP_ROLE_NAMES: &[&str] = &["admin", MEMBER_ROLE];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AddRoleConfig {
@@ -52,7 +54,8 @@ pub struct AddRoleConfig {
 
 impl AddRoleConfig {
     fn validate(&self) -> Result<(), AddRoleError> {
-        if reserved_role_name(&self.role.name) {
+        // The member role may return to a group that lost it, which its document decides.
+        if reserved_role_name(&self.role.name) && self.role.name != MEMBER_ROLE {
             return Err(AddRoleError::ReservedRoleName);
         }
 
@@ -475,6 +478,10 @@ impl RoleAddition {
     ) -> Result<Next<AddedRole>, AddRoleError> {
         let mut auth_doc =
             super::parse_auth_record(auth_doc)?.ok_or(AddRoleError::GroupNotFound)?;
+        let mut names = auth_doc.roles.values().map(|role| role.name.as_str());
+        if self.input.role.name == MEMBER_ROLE && names.any(|name| name == MEMBER_ROLE) {
+            return Err(AddRoleError::ReservedRoleName);
+        }
         let target = AdminDocumentTarget::Group {
             group_id: self.input.group_id,
         };

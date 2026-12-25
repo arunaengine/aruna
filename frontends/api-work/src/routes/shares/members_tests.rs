@@ -617,6 +617,40 @@ async fn ended_link_refused() {
     assert_eq!(code(listed), "share_unavailable");
 }
 
+/// Makes the bucket on member `on` one that was created there after the link.
+async fn created_later(shared: &Shared, on: usize) {
+    use aruna_core::keyspaces::BUCKET_CREATION_KEYSPACE;
+    let node = &shared.members.nodes[on];
+    let capabilities = NodeCapabilities::user_node(shared.members.realm_id).unwrap();
+    let (context, realm_id) = (node.context.clone(), shared.members.realm_id);
+    let state = test_state(context, realm_id, node.node_id(), capabilities).await;
+    let creation = Ulid::from_parts(Ulid::generate().timestamp_ms() + 5_000, 1);
+    let (key, row) = (BUCKET.as_bytes().to_vec(), creation.to_bytes().to_vec());
+    crate::tests::distributed::write(&state, BUCKET_CREATION_KEYSPACE, key, row).await;
+}
+
+// A member whose bucket is newer than the link, as one that joined later, still serves its keys.
+// Once the bucket on the link's own node is another one, its visits end for all members' keys.
+#[tokio::test]
+async fn later_member_serves() {
+    let shared = shared().await;
+    put(&shared, 1, "y.txt", "far").await;
+    let (_, opened) = visit(&shared, ShareModeBody::ReadUpload).await;
+    created_later(&shared, 1).await;
+    let issued = ticket(&shared, &opened, "y.txt").await.unwrap();
+    assert_eq!(fetch(&shared, &issued).await.unwrap(), b"far");
+    let issued = ticket(&shared, &opened, "y.txt").await.unwrap();
+    created_later(&shared, 0).await;
+    for refused in [
+        fetch(&shared, &issued).await.map(drop),
+        ticket(&shared, &opened, "y.txt").await.map(drop),
+        page(&shared, &opened, ("", None, None)).await.map(drop),
+        upload(&shared, &opened, "z.txt", "x").await.map(drop),
+    ] {
+        assert_eq!(code(refused.unwrap_err()), "share_unavailable");
+    }
+}
+
 /// A peer S3 endpoint that lists `x/a.txt` for every listing and serves it for every read; a
 /// request whose delegation names another group than `group` is denied, as a member does.
 async fn listing_peer(group: Ulid) -> (String, tokio::task::JoinHandle<()>) {

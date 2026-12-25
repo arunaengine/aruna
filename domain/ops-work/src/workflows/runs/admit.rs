@@ -289,11 +289,19 @@ impl StartRunOperation {
             }
         }
         for root in &roots {
-            if root.source_node_id.is_none() {
+            // An input of the request that names the folder is asked as it is spelled there.
+            let folder = root.prefix.trim_end_matches('/');
+            let named = self.pending.iter().any(|input| {
+                input.source_node_id.is_none()
+                    && input.bucket == root.bucket
+                    && input.key.trim_end_matches('/') == folder
+            });
+            let asked = named && root.version_id.is_none();
+            if root.source_node_id.is_none() && !asked {
                 self.pending.push(PinnedInput {
                     name: String::new(),
                     bucket: root.bucket.clone(),
-                    key: root.prefix.trim_end_matches('/').to_owned(),
+                    key: root.prefix.clone(),
                     version_id: root.version_id.unwrap_or_else(Ulid::nil),
                     source_node_id: None,
                 });
