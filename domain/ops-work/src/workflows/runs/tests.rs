@@ -4638,15 +4638,15 @@ async fn sets_tasks_aside() {
     let take = TakeSideOperation::new(run_id, "legacy-key".into(), probe);
     assert_eq!(drive(take, context).await.unwrap(), None);
 
-    // Work floor keeps the succeeded count from before the reset.
+    // The new start took over nothing yet.
     let raw = read_value(
         &context.storage_handle,
         RUN_LOG_KEYSPACE,
         work_key(run_id).to_vec(),
     )
     .await
-    .expect("work floor stored");
-    assert_eq!(super::tasks::decode_work(&raw), Some(1));
+    .expect("the count of the start");
+    assert_eq!(super::tasks::decode_work(&raw), Some(0));
 }
 
 /// Drives `TakeSideOperation` inside `IoCall::retry`, as `RunTaskOperation` does.
@@ -4722,8 +4722,7 @@ async fn claims_side_once() {
 }
 
 // PrepareRunOperation on a second start moves tasks aside and resets step counts to zero, while
-// InterruptRunOperation respects the prior finished-work floor so re-taking old tasks does not
-// falsely count as new progress.
+// InterruptRunOperation counts only what no earlier start finished as progress.
 #[tokio::test]
 async fn resets_steps_aside() {
     use super::tasks::TakeSideOperation;
@@ -4766,7 +4765,7 @@ async fn resets_steps_aside() {
     assert_eq!(second.attempts, 2);
     assert!(second.steps.is_empty());
 
-    // Re-taking one of the two previously succeeded tasks does not exceed the floor of 2.
+    // Taking over a finished task is no progress.
     let mut req = make(10, "k1", 1);
     req.state = RunState::Queued;
     req.child_job_id = None;
@@ -4782,21 +4781,18 @@ async fn resets_steps_aside() {
     let verdict = drive(interrupt, context).await.unwrap();
     assert_eq!(verdict, Interrupted::Retry);
 
-    // Two more succeeded tasks push total finished work to 3 > 2, which counts as progress.
+    // A new result is progress, also when the start broke off before it repeated the old ones.
     let Prepared::Ready(third) = runs.prepare(&second).await else {
         panic!("third attempt prepared");
     };
-    let mut extra = vec![
-        RunChange::Task(Box::new(make(11, "k1", 1))),
-        RunChange::Task(Box::new(make(12, "k2", 2))),
-        RunChange::Task(Box::new(make(13, "k3", 3))),
-    ];
-    drive(
-        ChangeRunOperation::new(run_id, std::mem::take(&mut extra)),
-        context,
-    )
-    .await
-    .unwrap();
+    let mut req = make(11, "k1", 1);
+    (req.state, req.child_job_id) = (RunState::Queued, None);
+    let take = TakeSideOperation::new(run_id, "k1".into(), req);
+    assert!(drive(take, context).await.unwrap().is_some());
+    let new = RunChange::Task(Box::new(make(12, "k3", 3)));
+    drive(ChangeRunOperation::new(run_id, vec![new]), context)
+        .await
+        .unwrap();
     let interrupt = InterruptRunOperation::new(run_id, false, "lost").since(Some(&third));
     let verdict = drive(interrupt, context).await.unwrap();
     assert_eq!(verdict, Interrupted::Progressed);

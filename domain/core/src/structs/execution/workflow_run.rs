@@ -732,7 +732,7 @@ pub fn side_task_key(run_id: Ulid, task_key: &str, round: u32, task_id: u64) -> 
     Key::from(key)
 }
 
-/// Highest finished work count recorded before a continued run resets its step counts.
+/// How many finished tasks of earlier starts the current start of a run took over.
 pub fn work_key(run_id: Ulid) -> Key {
     let mut key = Vec::with_capacity(17);
     key.extend_from_slice(&run_id.to_bytes());

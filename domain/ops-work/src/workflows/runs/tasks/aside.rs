@@ -15,7 +15,6 @@ use ulid::Ulid;
 
 use super::job_identity;
 use crate::workflows::CatalogError;
-use crate::workflows::runs::recover::finished_work;
 use crate::workflows::runs::{Writes, change_task, events, run_row};
 
 /// Task rows moved per write transaction when a run starts again.
@@ -120,6 +119,7 @@ impl Operation for TakeSideOperation {
                         task_key(self.run_id, self.request.task_id),
                     ),
                     (RUN_LOG_KEYSPACE, side_key),
+                    (RUN_LOG_KEYSPACE, work_key(self.run_id)),
                 ])))
             }
             TakeStep::Read(side_key) => {
@@ -145,6 +145,10 @@ impl Operation for TakeSideOperation {
                 let mut writes = Vec::new();
                 change_task(&mut record, old, merged, &mut writes)?;
                 writes.push(run_row(&record)?);
+                if side.state == RunState::Succeeded {
+                    let taken = values.next().flatten().and_then(|row| decode_work(&row));
+                    writes.push(taken_row(self.run_id, taken.unwrap_or(0) + 1));
+                }
                 self.step = TakeStep::Write(side_key, Box::new(side));
                 Ok(Next::Call(IoCall::Write(writes)))
             }
@@ -225,27 +229,15 @@ impl Operation for AsideBatchOperation {
                 }
                 if next.is_none() {
                     self.step = BatchStep::Run(writes, deletes);
-                    return Ok(Next::Call(IoCall::Read(vec![
-                        (WORKFLOW_RUN_KEYSPACE, run_key(self.run_id)),
-                        (RUN_LOG_KEYSPACE, work_key(self.run_id)),
-                    ])));
+                    let run = (WORKFLOW_RUN_KEYSPACE, run_key(self.run_id));
+                    return Ok(Next::Call(IoCall::Read(vec![run])));
                 }
                 self.emit(writes, deletes, None)
             }
             BatchStep::Run(mut writes, deletes) => {
-                let mut values = result.values()?.into_iter();
-                let run = values.next().flatten().ok_or(CatalogError::NotFound)?;
+                let run = result.value()?.ok_or(CatalogError::NotFound)?;
                 let mut record = WorkflowRunRecord::from_bytes(&run)?;
-                let prior = values
-                    .next()
-                    .flatten()
-                    .and_then(|bytes| decode_work(&bytes))
-                    .unwrap_or(0);
-                let work = prior.max(finished_work(&record));
-                if work > prior {
-                    let row = ByteView::from(work.to_be_bytes().to_vec());
-                    writes.push((RUN_LOG_KEYSPACE, work_key(self.run_id), row));
-                }
+                writes.push(taken_row(self.run_id, 0));
                 if !record.steps.is_empty() {
                     for step in std::mem::take(&mut record.steps) {
                         let step = StepRecord {
@@ -307,7 +299,12 @@ impl AsideBatchOperation {
     }
 }
 
-/// Decodes the 8-byte finished-work floor stored under `work_key`.
+fn taken_row(run_id: Ulid, taken: u64) -> (KeySpace, Key, ByteView) {
+    let row = ByteView::from(taken.to_be_bytes().to_vec());
+    (RUN_LOG_KEYSPACE, work_key(run_id), row)
+}
+
+/// The count that a row under `work_key` holds.
 pub(crate) fn decode_work(bytes: &[u8]) -> Option<u64> {
     let raw: [u8; 8] = bytes.try_into().ok()?;
     Some(u64::from_be_bytes(raw))

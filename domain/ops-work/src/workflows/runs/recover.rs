@@ -102,10 +102,10 @@ impl InterruptRunOperation {
     fn settle(
         &mut self,
         record: &WorkflowRunRecord,
-        prior: u64,
+        repeated: u64,
     ) -> Result<Next<Interrupted>, CatalogError> {
-        let baseline = self.begun.map(|begun| begun.max(prior));
-        self.progressed = baseline.is_some_and(|begun| finished_work(record) > begun);
+        let old = self.begun.map(|begun| begun + repeated);
+        self.progressed = old.is_some_and(|old| finished_work(record) > old);
         let last = self.final_attempt && !self.progressed;
         let state = interrupted_state(record, last);
         let error = match state {
@@ -150,11 +150,10 @@ impl Operation for InterruptRunOperation {
                 self.settle(&record, 0)
             }
             RecoverStep::Work(record) => {
-                let prior = result
-                    .value()?
-                    .and_then(|bytes| decode_work(&bytes))
-                    .unwrap_or(0);
-                self.settle(&record, prior)
+                // A further start repeats what earlier ones finished, by their jobs or the cache.
+                let taken = result.value()?.and_then(|bytes| decode_work(&bytes));
+                let cached: u64 = record.steps.iter().map(|step| step.cached).sum();
+                self.settle(&record, taken.unwrap_or(0) + cached)
             }
             RecoverStep::Change => {
                 let record = changed(result)?;
@@ -182,7 +181,7 @@ impl Operation for InterruptRunOperation {
 
 /// The tasks that succeeded and the outputs delivered so far. Log lines do not count: a restarted
 /// coordinator writes them again, also when it gets no further.
-pub(crate) fn finished_work(run: &WorkflowRunRecord) -> u64 {
+fn finished_work(run: &WorkflowRunRecord) -> u64 {
     let tasks: u64 = run.steps.iter().map(|step| step.succeeded).sum();
     tasks + run.outputs.len() as u64
 }

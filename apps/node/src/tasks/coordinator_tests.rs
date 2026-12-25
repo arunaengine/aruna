@@ -211,8 +211,9 @@ impl LongRun {
         }
     }
 
-    /// Runs one attempt whose coordinator reports task `task_id` as finished and breaks off.
-    async fn attempt(&self, task_id: u64) -> RunState {
+    /// Runs one attempt whose coordinator reports task `task_id` as finished and breaks off;
+    /// the node answers one that an earlier attempt finished from its cache.
+    async fn attempt(&self, task_id: u64, cached: bool) -> RunState {
         let event = LiveWorkflowEvent::TaskChanged(TaskChange {
             task_id,
             name: format!("echo-{task_id}-1"),
@@ -222,7 +223,7 @@ impl LongRun {
             time_ms: 2,
             started_ms: Some(1),
             ended_ms: Some(2),
-            cached: false,
+            cached,
             exit_code: Some(0),
             error: None,
         });
@@ -259,11 +260,15 @@ async fn progress_renews_attempts() {
     let run = LongRun::new().await;
     let tasks = u64::from(JOB_MAX_ATTEMPTS) + 1;
     for task in 1..=tasks {
-        assert_eq!(run.attempt(task).await, RunState::Queued, "task {task}");
+        assert_eq!(
+            run.attempt(task, false).await,
+            RunState::Queued,
+            "task {task}"
+        );
     }
     for attempt in 2..JOB_MAX_ATTEMPTS {
-        let state = run.attempt(tasks).await;
+        let state = run.attempt(tasks, true).await;
         assert_eq!(state, RunState::Queued, "attempt {attempt}");
     }
-    assert_eq!(run.attempt(tasks).await, RunState::Unknown);
+    assert_eq!(run.attempt(tasks, true).await, RunState::Unknown);
 }
