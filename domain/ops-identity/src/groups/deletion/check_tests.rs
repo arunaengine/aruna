@@ -13,7 +13,7 @@ use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::group_delete::GroupDeletionError;
 use aruna_core::structs::identity::group_delete::MembershipFence;
-use aruna_core::structs::identity::realm::RealmNodeKind;
+use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::drive;
 use std::sync::Arc;
@@ -174,7 +174,9 @@ async fn check_scans_devices() {
 #[test]
 fn check_scans_snapshot() {
     // Every table is paged in one read snapshot; empty pages throughout end the check.
-    let mut check = CheckOperation::new(Ulid::from_bytes([4; 16]), SystemTime::UNIX_EPOCH);
+    let realm_id = RealmId::from_bytes([1; 32]);
+    let group_id = Ulid::from_bytes([4; 16]);
+    let mut check = CheckOperation::new(group_id, realm_id, node(1), SystemTime::UNIX_EPOCH);
     assert_eq!(check.transaction(), TransactionMode::ReadSnapshot);
     let mut turn = check.first();
     while let Ok(Next::Call(IoCall::Page { .. })) = turn {
@@ -234,11 +236,16 @@ async fn finished_jobs_pass() {
         None,
     );
     let key = job_id.to_bytes().to_vec();
-    for (state, expected) in [
-        (JobState::Queued, Err(super::tests::empty("job records"))),
-        (JobState::Succeeded, Ok(())),
+    let blocked = || Err(super::tests::empty("job records"));
+    // A job that used up its attempts without a known outcome never starts again.
+    for (state, exhausted, expected) in [
+        (JobState::Queued, false, blocked()),
+        (JobState::Indeterminate, false, blocked()),
+        (JobState::Indeterminate, true, Ok(())),
+        (JobState::Succeeded, false, Ok(())),
     ] {
         record.state = state;
+        record.locally_exhausted = exhausted;
         write(
             &fixture.context,
             JOB_KEYSPACE,
@@ -254,5 +261,200 @@ async fn finished_jobs_pass() {
             .await,
             expected
         );
+    }
+}
+
+async fn scan(fixture: &Fixture) -> Result<(), GroupDeletionError> {
+    let scan = ScanOperation::new(&fixture.auth, fixture.plan.group_id, node(1));
+    drive(scan, &fixture.context).await
+}
+
+async fn drop_row(fixture: &Fixture, key_space: &'static str, key: Vec<u8>) {
+    let effect = StorageEffect::Delete {
+        key_space,
+        key: key.into(),
+        txn_id: None,
+    };
+    let event = fixture
+        .context
+        .storage_handle
+        .send_storage_effect(effect)
+        .await;
+    assert!(matches!(
+        event,
+        Event::Storage(StorageEvent::DeleteResult { .. })
+    ));
+}
+
+#[tokio::test]
+async fn owned_work_blocks() {
+    use aruna_core::automation::keys::group_auto_key;
+    use aruna_core::keyspaces::*;
+    use aruna_core::structs::execution::workflow::*;
+    let fixture = Fixture::new(&[1]).await;
+    let (mine, other) = (fixture.plan.group_id, Ulid::from_bytes([6; 16]));
+    let id = Ulid::from_bytes([7; 16]);
+    let workflow = |group_id| WorkflowRecord {
+        workflow_id: id,
+        group_id,
+        name: "align".into(),
+        description: None,
+        language: StoredWorkflowLanguage::Nextflow,
+        visibility: WorkflowVisibility::Group,
+        version_count: 1,
+        edam_formats: Vec::new(),
+        created_by: fixture.auth.user_id,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        automation_id: None,
+    };
+    let tool = |group_id| ToolRecord {
+        tool_id: "reverse".into(),
+        version: "1".into(),
+        group_id,
+        title: "Reverse".into(),
+        curation: ToolCuration::Unchecked,
+        definition: "{}".into(),
+        files: Vec::new(),
+        created_by: fixture.auth.user_id,
+        created_at_ms: 1,
+    };
+    let rows = |group_id| {
+        [
+            (
+                "workflows",
+                WORKFLOW_KEYSPACE,
+                workflow_key(id),
+                workflow(group_id).to_bytes().unwrap(),
+            ),
+            (
+                "workflow tools",
+                WORKFLOW_TOOL_KEYSPACE,
+                tool_key("reverse", "1", group_id),
+                tool(group_id).to_bytes().unwrap(),
+            ),
+            (
+                "automations",
+                AUTOMATIONS_KEYSPACE,
+                group_auto_key(group_id, id),
+                Vec::new(),
+            ),
+        ]
+    };
+    for (_, space, key, value) in rows(other) {
+        write(&fixture.context, space, key.to_vec(), value).await;
+    }
+    assert_eq!(scan(&fixture).await, Ok(()), "rows of another group");
+    for (kind, space, key, value) in rows(mine) {
+        write(&fixture.context, space, key.to_vec(), value).await;
+        assert_eq!(scan(&fixture).await, Err(super::tests::empty(kind)));
+        drop_row(&fixture, space, key.to_vec()).await;
+    }
+    assert_eq!(scan(&fixture).await, Ok(()), "every row is gone again");
+}
+
+#[tokio::test]
+async fn standing_applets_block() {
+    use aruna_core::applet::record::{Access, Applet, Embedding, Grants, Lifecycle, applet_key};
+    use aruna_core::keyspaces::APPLETS_KEYSPACE;
+    let fixture = Fixture::new(&[1]).await;
+    let mut applet = Applet {
+        applet_id: Ulid::from_bytes([7; 16]),
+        group_id: fixture.plan.group_id,
+        name: "Bakta".into(),
+        slug: "bakta".into(),
+        host: "bakta.apps.example.org".into(),
+        repository: None,
+        host_node: node(1),
+        lifecycle: Lifecycle::Paused,
+        access: Access::Private,
+        live: None,
+        versions: Vec::new(),
+        drafts: Vec::new(),
+        grants: Grants::default(),
+        embedding: Embedding::default(),
+        guests: None,
+        domains: Vec::new(),
+        pending: None,
+        account: None,
+        role_id: None,
+        visitor_salt: [7; 32],
+        created_by: fixture.auth.user_id,
+        created_at_ms: 1,
+        revision: 1,
+        automations: Vec::new(),
+    };
+    let blocks = Err(super::tests::empty("applets"));
+    // Only its host node changes an applet, so a copy elsewhere could never be cleared.
+    for (lifecycle, host, expected) in [
+        (Lifecycle::Paused, 1, blocks),
+        (Lifecycle::Paused, 2, Ok(())),
+        (Lifecycle::TakenDown, 1, Ok(())),
+    ] {
+        applet.lifecycle = lifecycle;
+        applet.host_node = node(host);
+        let key = applet_key(applet.applet_id).to_vec();
+        let value = applet.to_bytes().unwrap();
+        write(&fixture.context, APPLETS_KEYSPACE, key, value).await;
+        assert_eq!(scan(&fixture).await, expected, "{lifecycle:?} on {host}");
+    }
+}
+
+#[tokio::test]
+async fn group_secrets_block() {
+    use crate::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
+    use crate::secrets::SecretChange;
+    use crate::secrets::owner::{OwnerChange, OwnerSecretOperation};
+    use aruna_core::compute::Secret;
+    use aruna_core::secret_registers::SecretOwner;
+    use aruna_core::secrets::{SecretFields, SecretKind, SecretName};
+    let fixture = Fixture::new(&[1]).await;
+    let realm = CreateRealmConfig {
+        actor: fixture.actor.clone(),
+        realm_description: "Realm".into(),
+        oidc_providers: Vec::new(),
+        node_location: None,
+        node_weight: None,
+        node_labels: Default::default(),
+    };
+    let context = aruna_runner::testing::memory_context();
+    drive(CreateRealmOperation::new(realm), &context)
+        .await
+        .unwrap();
+    let name = SecretName::try_from("catalog-key".to_string()).unwrap();
+    let create = SecretChange::Create {
+        name: name.clone(),
+        kind: SecretKind::parse("bearer").unwrap(),
+        description: "Catalog".into(),
+        settings: Default::default(),
+        uses: Vec::new(),
+        fields: SecretFields::new([("token".to_string(), Secret::new("value"))].into()),
+    };
+    let delete = SecretChange::Delete {
+        name,
+        expected: None,
+    };
+    let blocks = || Err(super::tests::empty("group secrets"));
+    let other = Ulid::from_bytes([6; 16]);
+    for (seed, group_id, change, expected) in [
+        (1, other, create.clone(), Ok(())),
+        (2, fixture.plan.group_id, create, blocks()),
+        (3, fixture.plan.group_id, delete, Ok(())),
+    ] {
+        let change = OwnerChange {
+            realm_id: fixture.actor.realm_id,
+            node_id: fixture.actor.node_id,
+            owner: SecretOwner::Group(group_id),
+            actor: fixture.actor.user_id,
+            change,
+            readable: false,
+            now_ms: seed,
+            write_ids: [1, 2, 3].map(|part| Ulid::from_parts(seed, part)),
+        };
+        drive(OwnerSecretOperation::new(change), &context)
+            .await
+            .unwrap();
+        let scan = ScanOperation::new(&fixture.auth, fixture.plan.group_id, node(1));
+        assert_eq!(drive(scan, &context).await, expected, "step {seed}");
     }
 }

@@ -15,7 +15,7 @@ use aruna_core::handle::Handle;
 use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
 use aruna_core::listener::S3ServerTimeouts;
 use aruna_core::network_config::{DiscoveryMethod, RelayMethod, parse_endpoint_config};
-use aruna_core::onboarding::OnboardingPhase;
+use aruna_core::onboarding::{OnboardingPhase, OnboardingSecret};
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::identity::auth::NodeCapabilities;
 use aruna_core::structs::identity::realm::{
@@ -330,8 +330,11 @@ pub async fn resolve_config<H: Handle>(
             let secret = onboarding_secret
                 .as_deref()
                 .expect("the bootstrap plan requires an onboarding secret");
+            let decoded = OnboardingSecret::decode(secret).map_err(IdentityError::from)?;
+            let keys = identity.enrollment_keys(&decoded).await?;
             let bootstrapped = bootstrap_node_state(
                 secret,
+                keys,
                 node_location.clone(),
                 node_weight,
                 node_labels.clone(),
@@ -340,6 +343,7 @@ pub async fn resolve_config<H: Handle>(
             )
             .await?;
             identity.persist(&bootstrapped.node_state).await?;
+            identity.drop_enrollment(&decoded).await?;
             (
                 bootstrapped.node_state,
                 Some(bootstrapped.temporary_bootstrap_endpoint),
@@ -1066,5 +1070,53 @@ mod tests {
             super::fold_components(std::path::Path::new("../..")),
             std::path::Path::new("../..")
         );
+    }
+
+    /// Reads one enrollment call whole and closes the connection without an answer.
+    async fn lost_answer(listener: &tokio::net::TcpListener) -> serde_json::Value {
+        use tokio::io::AsyncReadExt;
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        loop {
+            assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+            let text = String::from_utf8_lossy(&request);
+            let body = text.split_once("\r\n\r\n").map(|(_, body)| body);
+            if let Some(body) = body.and_then(|body| serde_json::from_str(body).ok()) {
+                return body;
+            }
+        }
+    }
+
+    // The realm may already list the node of a call whose answer was lost, so the next start
+    // has to name the same node and issuer key again.
+    #[tokio::test]
+    async fn lost_answer_repeats() {
+        use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecret};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut secret = OnboardingSecret {
+            seed_url: format!("http://{}", listener.local_addr().unwrap()),
+            enrollment_id: Default::default(),
+            secret: [2; 32],
+            mode: OnboardingMode::Server,
+            realm_id: RealmId::from_bytes([3; 32]),
+            purpose: OnboardingPurpose::NodeEnrollment,
+        };
+        let storage = MemoryStorage::open();
+        let mut calls = Vec::new();
+        for enrollment in [1, 1, 4] {
+            secret.enrollment_id.0 = enrollment;
+            let env = settings_env(&[("ONBOARDING_SECRET", &secret.encode().unwrap())]);
+            let stop = tokio_util::sync::CancellationToken::new();
+            let settings = read_settings_from(&env).unwrap();
+            let start = super::resolve_config(settings, storage.clone(), &stop);
+            let (started, call) = tokio::join!(start, lost_answer(&listener));
+            assert!(started.is_err(), "a start without an answer ends");
+            calls.push((call["node_id"].clone(), call["issuer_public_key"].clone()));
+        }
+        assert_eq!(
+            calls[0], calls[1],
+            "the same enrollment names the same node"
+        );
+        assert_ne!(calls[0].0, calls[2].0, "another enrollment is another node");
     }
 }
