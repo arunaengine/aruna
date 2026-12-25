@@ -207,7 +207,7 @@ pub(crate) fn to_craqle_batch(batch: &MetadataBatch) -> Result<Batch, Box<Craqle
 }
 
 /// The id under which the graph holds the entry sent as `sent`. One stored before ids were encoded
-/// keeps the spelling it was sent with, until the whole document is saved.
+/// keeps its spelling until the whole document is saved, also beside an entry with the encoded one.
 fn stored_id(node: &CraqleNode, graph: &GraphId, sent: &str) -> Result<String, Box<CraqleError>> {
     let (id, old) = (normalize_entity_id(sent), plain_entity_id(sent));
     let holds = |subject_id: &str| {
@@ -215,7 +215,7 @@ fn stored_id(node: &CraqleNode, graph: &GraphId, sent: &str) -> Result<String, B
         let stored = node.describe_subject(&AllowAllAuthorizer, request);
         stored.map(|stored| !stored.is_empty()).map_err(Box::new)
     };
-    let renamed = old != id && !holds(&id)? && holds(&old)?;
+    let renamed = old != id && holds(&old)?;
     Ok(if renamed { old } else { id })
 }
 

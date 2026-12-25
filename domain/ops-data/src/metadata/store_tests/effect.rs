@@ -327,21 +327,30 @@ async fn old_spelling_found() {
     assert!(merge_into(&handle, graph_iri, &changed).await);
     assert_eq!(stored().await, ["\"new\""]);
 
-    let id = "./scan%25[1].png".to_string();
-    let removal = MetadataBatchSource::RemoveDataEntity { id };
-    let removal = plan(3, removal).await.unwrap();
-    assert!(merge_into(&handle, graph_iri, &removal).await);
-    assert!(stored().await.is_empty());
+    // An encoded entry beside it is another one, and each is removed under its own id.
+    let encoded = "./scan%25%5B1%5D.png";
+    let second = plan(3, file(encoded, "second")).await.unwrap();
+    assert!(merge_into(&handle, graph_iri, &second).await);
+    for (counter, id, left) in [
+        (4, "./scan%25[1].png", &["\"second\""][..]),
+        (5, encoded, &[]),
+    ] {
+        let id = id.to_string();
+        let removal = MetadataBatchSource::RemoveDataEntity { id };
+        let removal = plan(counter, removal).await.unwrap();
+        assert!(merge_into(&handle, graph_iri, &removal).await);
+        assert_eq!(stored().await, left);
+    }
     let state = graph_state(&handle, graph_iri).await;
     assert!(state.iter().all(|(subject, ..)| !subject.contains("scan")));
 
     // `./scan%2520b.png` names another file than `./scan%20b.png`, which is the only one stored.
-    let beside = plan(4, file("./scan%20b.png", "beside")).await.unwrap();
+    let beside = plan(6, file("./scan%20b.png", "beside")).await.unwrap();
     assert!(merge_into(&handle, graph_iri, &beside).await);
     let id = "./scan%2520b.png".to_string();
     let removal = MetadataBatchSource::RemoveDataEntity { id };
-    assert_eq!(plan(5, removal).await, None);
-    let other = plan(5, file("./scan%2520b.png", "other")).await.unwrap();
+    assert_eq!(plan(7, removal).await, None);
+    let other = plan(7, file("./scan%2520b.png", "other")).await.unwrap();
     assert!(merge_into(&handle, graph_iri, &other).await);
     let mut names = stored().await;
     names.sort();
