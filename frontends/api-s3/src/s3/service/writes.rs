@@ -169,6 +169,7 @@ pub(super) async fn put_object(
     let metadata = object_metadata(
         req.input.metadata.clone().unwrap_or_default(),
         req.input.content_type.as_deref(),
+        &req.headers,
     );
     // A forwarded copy keeps its source's placement refs and origin, as a local copy does.
     let copied = forward::copy_context(&req.extensions, &req.headers)?;
@@ -445,6 +446,7 @@ pub(super) async fn copy_object(
                     object_metadata(
                         req.input.metadata.clone().unwrap_or_default(),
                         req.input.content_type.as_deref(),
+                        &req.headers,
                     )
                 });
                 let target = (dest_bucket, dest_key);
@@ -471,6 +473,7 @@ pub(super) async fn copy_object(
                     object_metadata(
                         req.input.metadata.clone().unwrap_or_default(),
                         req.input.content_type.as_deref(),
+                        &req.headers,
                     )
                 });
                 let target = (dest_bucket, dest_key);
@@ -553,6 +556,7 @@ pub(super) async fn copy_object(
                     object_metadata(
                         req.input.metadata.clone().unwrap_or_default(),
                         req.input.content_type.as_deref(),
+                        &req.headers,
                     )
                 }),
                 source_auth_context,

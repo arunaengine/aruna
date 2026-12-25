@@ -21,7 +21,7 @@ use aruna_core::member_read::{MemberBody, MemberMethod, TrailerValue};
 use aruna_core::outbound::xml_field;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
-use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
+use aruna_core::structs::storage::blob::{BucketInfo, UserAccess, kept_headers};
 use aruna_core::structs::storage::distribution::delegation::{
     COPY_CONTEXT_HEADER, CopyContext, DIGEST_HEADERS, PASSED_HEADERS, Payload, bound_header,
     request_digest,
@@ -174,6 +174,12 @@ pub(super) fn passed_headers(
     if let Some(length) = content_length {
         passed.push(("content-length".to_string(), length.to_string()));
     }
+    // Not bound by the delegation: a node of the version before would count another digest.
+    let encoding = kept_headers(|name| match name {
+        "content-encoding" => headers.get(name)?.to_str().ok(),
+        _ => None,
+    });
+    passed.extend((encoding.into_iter()).map(|(_, value)| ("content-encoding".to_string(), value)));
     passed
 }
 

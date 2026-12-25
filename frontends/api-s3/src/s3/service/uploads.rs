@@ -156,6 +156,7 @@ pub(super) async fn create_multipart_upload(
     .with_metadata(object_metadata(
         req.input.metadata.clone().unwrap_or_default(),
         req.input.content_type.as_deref(),
+        &req.headers,
     ));
     if let Some(gate) = gate {
         operation = operation.with_gate(gate);

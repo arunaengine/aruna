@@ -8,7 +8,7 @@ use super::attributes::{
 };
 use super::object::object_range_request;
 use super::response::{
-    attach_reference_refresh, full_object_checksums, reference_metadata_refresh,
+    ApplyKept, attach_reference_refresh, full_object_checksums, reference_metadata_refresh,
 };
 use super::view::InputView;
 use super::{ArunaS3Service, forward};
@@ -278,6 +278,7 @@ pub(super) async fn get_object(
         version_id: version_id.map(|version_id| version_id.to_string()),
         ..Default::default()
     };
+    output.apply_kept(response_fields.kept);
     if checksum_mode_enabled(&req.headers) {
         full_object_checksums(&mut output, &result.info);
     }
@@ -603,6 +604,7 @@ pub(super) async fn head_object(
         ..Default::default()
     };
 
+    output.apply_kept(response_fields.kept);
     // As on GET, a partial answer carries no full-object checksum.
     let checksums = slice.is_none() && checksum_mode_enabled(&req.headers);
     if checksums && let Some(info) = remote_info.as_ref() {

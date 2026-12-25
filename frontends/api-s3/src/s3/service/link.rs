@@ -26,7 +26,7 @@ use s3s::{S3Response, S3Result, s3_error};
 use super::ArunaS3Service;
 use super::object::object_range_request;
 use super::reads::ReadConditions;
-use super::response::ObjectResponseFields;
+use super::response::{ApplyKept, ObjectResponseFields};
 use crate::s3::error::IntoS3Error;
 
 pub(in crate::s3::service) fn link_error(error: LinkError) -> s3s::S3Error {
@@ -159,7 +159,7 @@ impl ArunaS3Service {
             Some(resolved) => resolved.content_length,
             None => i64::try_from(recorded.content_length).unwrap_or(i64::MAX),
         };
-        let output = GetObjectOutput {
+        let mut output = GetObjectOutput {
             body: Some(StreamingBlob::wrap(blob)),
             accept_ranges: Some("bytes".to_string()),
             content_length: Some(length),
@@ -173,6 +173,7 @@ impl ArunaS3Service {
             metadata: fields.metadata,
             ..Default::default()
         };
+        output.apply_kept(fields.kept);
         Ok(match resolved.is_some() {
             true => S3Response::with_status(output, http::StatusCode::PARTIAL_CONTENT),
             false => S3Response::new(output),

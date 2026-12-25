@@ -29,6 +29,7 @@ use super::{passed_headers, passed_query, refused_error, unix_secs};
 use crate::s3::auth::DelegatedRequest;
 use crate::s3::error::{guard_error, internal_error};
 use crate::s3::service::ArunaS3Service;
+use crate::s3::service::response::{ApplyKept, KeptHeaders};
 use aruna_ops_data::s3::object::member::read::{
     MemberRequest as ForwardRequest, MemberTarget as Forward,
 };
@@ -141,7 +142,7 @@ pub(in crate::s3::service) fn forwarded_get(body: MemberBody) -> S3Response<GetO
     // A ranged answer carries no full-object checksum, as in S3.
     let partial = body.status == http::StatusCode::PARTIAL_CONTENT.as_u16();
     let checksum = |name| text(&body, name).filter(|_| !partial);
-    let output = GetObjectOutput {
+    let mut output = GetObjectOutput {
         accept_ranges: text(&body, "accept-ranges"),
         checksum_crc32: checksum("x-amz-checksum-crc32"),
         checksum_crc32c: checksum("x-amz-checksum-crc32c"),
@@ -160,6 +161,7 @@ pub(in crate::s3::service) fn forwarded_get(body: MemberBody) -> S3Response<GetO
         body: None,
         ..Default::default()
     };
+    output.apply_kept(KeptHeaders::of(|name| text(&body, name)));
     let output = GetObjectOutput {
         body: Some(StreamingBlob::wrap(body.stream)),
         ..output
@@ -172,7 +174,7 @@ pub(in crate::s3::service) fn forwarded_get(body: MemberBody) -> S3Response<GetO
 
 /// The holder's HEAD answer as this node's; a ranged or part answer keeps its Content-Range.
 pub(in crate::s3::service) fn forwarded_head(body: &MemberBody) -> S3Response<HeadObjectOutput> {
-    S3Response::new(HeadObjectOutput {
+    let mut output = HeadObjectOutput {
         accept_ranges: text(body, "accept-ranges"),
         checksum_crc32: text(body, "x-amz-checksum-crc32"),
         checksum_crc32c: text(body, "x-amz-checksum-crc32c"),
@@ -189,7 +191,9 @@ pub(in crate::s3::service) fn forwarded_head(body: &MemberBody) -> S3Response<He
         parts_count: parts_count(body),
         version_id: text(body, "x-amz-version-id"),
         ..Default::default()
-    })
+    };
+    output.apply_kept(KeptHeaders::of(|name| text(body, name)));
+    S3Response::new(output)
 }
 
 /// The caller a delegation carries: the Everyone principal has no credential, so the
