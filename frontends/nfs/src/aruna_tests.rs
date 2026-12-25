@@ -23,9 +23,7 @@ use aruna_runner::testing::{memory_context, write_value};
 
 use super::admit::host_allows;
 use super::exports::{holds, resume_after, root_key};
-use super::writes::{
-    covers, lock_check, owner_number, replay_matches, replay_reads, replayed_create, stage_owner,
-};
+use super::writes::{covers, lock_check, owner_number, replay_reads, replayed_create, stage_owner};
 use super::*;
 use crate::backend::{ReadSource, ReplayAccess, ReplayCheck};
 use crate::rpc::RpcPrincipal;
@@ -311,32 +309,7 @@ async fn views_refuse_writes() {
     );
 }
 
-#[test]
-fn exclusive_rejects_replacement() {
-    let created = ObjectRef {
-        mount_id: Ulid(1),
-        object_id: 5,
-    };
-    let replacement = ObjectRef {
-        object_id: 6,
-        ..created
-    };
-    assert_eq!(replay_matches(created, Ok(created)), Ok(()));
-    assert_eq!(
-        replay_matches(created, Ok(replacement)),
-        Err(NfsStat4::Exist)
-    );
-    assert_eq!(
-        replay_matches(created, Err(VfsError::NotFound)),
-        Err(NfsStat4::NoEntry)
-    );
-    assert_eq!(
-        replay_matches(created, Err(VfsError::Denied)),
-        Err(NfsStat4::Access)
-    );
-}
-
-// After a restart the handle row alone decides: the create it keeps must be the same binding
+// The handle row alone decides: the create it keeps must be the same binding
 // and verifier, so a file deleted and created again refuses the retried create.
 #[test]
 fn row_decides_replay() {
@@ -372,6 +345,8 @@ fn row_decides_replay() {
     assert_eq!(directory, Err(NfsStat4::Exist));
     let gone = replayed_create(created, Err(VfsError::NotFound));
     assert_eq!(gone, Err(NfsStat4::NoEntry));
+    let denied = replayed_create(created, Err(VfsError::Denied));
+    assert_eq!(denied, Err(NfsStat4::Access));
 }
 
 #[tokio::test]

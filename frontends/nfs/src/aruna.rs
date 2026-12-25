@@ -78,7 +78,6 @@ impl ArunaNfsBackend {
                 tables.closing.insert(*mount_id, binding);
             }
             tables.cookies.forget(*mount_id);
-            tables.exclusive.retain(|(mount, _), _| mount != mount_id);
             let other_mount = |object: &ObjectRef| object.mount_id != *mount_id;
             tables
                 .closed_errors
@@ -581,8 +580,6 @@ struct Tables {
     /// it over.
     created: HashMap<(ObjectRef, OwnerKey), OpenSlot>,
     cookies: CookieCache,
-    /// Exclusive create verifier and the durable handle of the file it created.
-    exclusive: HashMap<(Ulid, String), ([u8; 8], ObjectRef)>,
     locks: HashMap<(ObjectRef, OwnerKey), Vec<LockRange>>,
     write_verifier: Option<[u8; 8]>,
 }
