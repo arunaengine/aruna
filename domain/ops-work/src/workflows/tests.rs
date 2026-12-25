@@ -1850,3 +1850,311 @@ fn oversized_preflight_invalid() {
         "{result:?}"
     );
 }
+
+// S3 folder marker objects under the prefix must be skipped so bucket imports pass path checks.
+#[test]
+fn skips_folder_markers() {
+    use super::import::{ObjectFilesOperation, checked_files};
+    use aruna_core::bucket_read::GetBucketError;
+    use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+    use aruna_core::jobs::JobEvent;
+    use aruna_core::operation::Operation;
+    use aruna_core::stream::BackendStream;
+    use aruna_core::structs::storage::blob::{BlobHeadKey, BucketInfo};
+    use aruna_core::structs::storage::multipart::MultipartChecksumType;
+    use aruna_core::structs::storage::object_read::ObjectInfo;
+    use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectResult};
+    use aruna_ops_data::s3::object::list::{ListBucketError, ListBucketResult, ListedObject};
+    use aruna_ops_identity::auth::error::AuthorizeError;
+    use std::time::UNIX_EPOCH;
+
+    let realm_id = RealmId::from_bytes([1u8; 32]);
+    let auth = AuthContext::new(UserId::local(Ulid::from_parts(1, 2), realm_id), realm_id);
+    let node_id = aruna_ops_identity::testing::node(1);
+    let info = BucketInfo {
+        group_id: Ulid::from_parts(1, 9),
+        created_at: UNIX_EPOCH,
+        created_by: auth.user_id,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    let listed = |key: &str, idx: u128| ListedObject {
+        head: BlobHeadKey {
+            bucket: "flows".into(),
+            key: key.into(),
+        },
+        version_id: Ulid::from_parts(1, idx),
+        location: None,
+        source_metadata: None,
+        referenced: false,
+        kind: None,
+        source_path: None,
+        connector_id: None,
+        origin_node_id: None,
+        last_refresh: None,
+        version_created_at: None,
+        link: None,
+    };
+    let found = || GetObjectResult {
+        blob: BackendStream::empty(),
+        location: None,
+        metadata: Default::default(),
+        info: ObjectInfo {
+            size: 0,
+            version_created_at: None,
+            etag: None,
+            checksum_type: MultipartChecksumType::FullObject,
+            hashes: Default::default(),
+            composite_hashes: Default::default(),
+            part_count: None,
+        },
+        source_metadata: None,
+        source_binding: None,
+        last_refresh: None,
+        version_id: None,
+        resolved_version_id: None,
+        resolved_range: None,
+        source_policies: Vec::new(),
+        served_source: None,
+        reference_bound: true,
+        holder_encrypted: false,
+    };
+    let mut op = ObjectFilesOperation::new(
+        &auth,
+        node_id,
+        ObjectsInput {
+            bucket: "flows".into(),
+            prefix: Some("v1/".into()),
+            keys: Vec::new(),
+            node_id: Some(node_id),
+            entrypoint: None,
+        },
+    );
+    assert!(matches!(op.first(), Ok(Next::Call(IoCall::Child(_)))));
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<
+        BucketInfo,
+        GetBucketError,
+    >(info))))
+        .unwrap();
+    op.next(IoResult::Child(ChildOutcome::new(
+        Ok::<(), AuthorizeError>(()),
+    )))
+    .unwrap();
+    let page = ListBucketResult {
+        objects: vec![
+            listed("v1/", 1),
+            listed("v1/sub/", 2),
+            listed("v1/hello.cwl", 3),
+        ],
+        common_prefixes: Vec::new(),
+        continuation_token: None,
+    };
+    let mut step = op
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            ListBucketResult,
+            ListBucketError,
+        >(page))))
+        .unwrap();
+    let (files, entry) = loop {
+        match step {
+            Next::Done(done) => break done,
+            Next::Call(_) => {
+                op.next(IoResult::Child(ChildOutcome::new(
+                    Ok::<(), AuthorizeError>(()),
+                )))
+                .unwrap();
+                op.next(IoResult::Child(ChildOutcome::new(Ok::<
+                    GetObjectResult,
+                    GetObjectError,
+                >(
+                    found()
+                ))))
+                .unwrap();
+                let bytes = JobEvent::CollectedUpTo(Ok(Some(CWL.as_bytes().to_vec())));
+                step = op
+                    .next(IoResult::Event(Box::new(Event::Job(bytes))))
+                    .unwrap();
+            }
+            other => panic!("unexpected step {other:?}"),
+        }
+    };
+    let checked = checked_files(files, &entry);
+    assert!(checked.is_ok(), "{checked:?}");
+}
+
+/// Grants `alice` viewer READ on `group_b` with `policies` so bucket `shared` enforces them.
+async fn set_shared_policy(
+    fixture: &Fixture,
+    policies: Vec<aruna_core::request_policy::RequestPolicy>,
+) {
+    let realm_id = fixture.alice.realm_id;
+    let actor = Actor {
+        node_id: fixture.node,
+        user_id: fixture.bob.user_id,
+        realm_id,
+    };
+    let mut doc = GroupAuthorizationDocument::default_group_doc(
+        fixture.bob.user_id,
+        realm_id,
+        fixture.group_b,
+    );
+    for role in doc.roles.values_mut() {
+        if role.name == "viewer" {
+            role.assigned_users.insert(fixture.alice.user_id);
+        }
+    }
+    doc.policies = policies;
+    write(
+        &fixture.context,
+        AUTH_KEYSPACE,
+        fixture.group_b.to_bytes().to_vec(),
+        doc.to_bytes(&actor).unwrap(),
+    )
+    .await;
+}
+
+// Importing or validating a workflow from another group's bucket enforces assistant-tool
+// policies on both prefix listing and explicit keys, while REST and open groups still work.
+#[tokio::test]
+async fn tool_policy_imports() {
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+    use aruna_core::stream::BackendStream;
+    use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
+    use bytes::Bytes;
+
+    let dir = tempfile::tempdir().unwrap();
+    let memory = aruna_runner::testing::memory_context();
+    let context = aruna_runner::testing::with_blob(&memory, dir.path()).await;
+    let fixture = fixture_over(context);
+    fixture.seed().await;
+    aruna_runner::testing::seed_bucket(
+        &fixture.context,
+        "shared",
+        fixture.group_b,
+        fixture.bob.user_id,
+        Vec::new(),
+    )
+    .await;
+    let routing = aruna_runner::driver::node_routing(&fixture.context).snapshot(fixture.group_b);
+    let put = PutObjectOperation::new(PutObjectConfig {
+        user_id: fixture.bob.user_id,
+        group_id: fixture.group_b,
+        realm_id: fixture.bob.realm_id,
+        node_id: fixture.node,
+        request: PutObjectInput {
+            bucket: "shared".into(),
+            key: "flows/hello.cwl".into(),
+            content_length: Some(CWL.len() as u64),
+            body: Some(BackendStream::once(Bytes::from_static(CWL.as_bytes()))),
+        },
+        expected_checksums: Vec::new(),
+        checksum_type: None,
+        exists: false,
+        version_source: None,
+        preassigned_version_id: None,
+        quota_ceiling: None,
+        routing,
+    });
+    drive(put, &fixture.context).await.unwrap();
+
+    let by_prefix = || ObjectsInput {
+        bucket: "shared".into(),
+        prefix: Some("flows/".into()),
+        keys: Vec::new(),
+        node_id: None,
+        entrypoint: None,
+    };
+    let by_key = || ObjectsInput {
+        bucket: "shared".into(),
+        prefix: Some("flows/".into()),
+        keys: vec!["flows/hello.cwl".into()],
+        node_id: None,
+        entrypoint: Some("hello.cwl".into()),
+    };
+
+    // Without policies on group_b, importing with an assistant tool works.
+    set_shared_policy(&fixture, Vec::new()).await;
+    let open = CreateWorkflowOperation::new(
+        &fixture.alice,
+        fixture.node,
+        new_workflow(fixture.group_a, "open", SourceInput::Objects(by_prefix())),
+    )
+    .for_tool(Some("mcp:create_workflow".into()));
+    let created = drive(open, &fixture.context).await.unwrap();
+
+    // A rule forbidding mcp: refuses create, version publish and draft validation with the tool.
+    let deny = RequestPolicy {
+        policy_id: Ulid::from_parts(8, 9),
+        name: "deny-mcp".to_string(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: "operation.startsWith('mcp:')".to_string(),
+        enabled: true,
+    };
+    set_shared_policy(&fixture, vec![deny]).await;
+
+    for objects in [by_prefix(), by_key()] {
+        let refused = CreateWorkflowOperation::new(
+            &fixture.alice,
+            fixture.node,
+            new_workflow(
+                fixture.group_a,
+                "mcp",
+                SourceInput::Objects(objects.clone()),
+            ),
+        )
+        .for_tool(Some("mcp:create_workflow".into()));
+        assert_eq!(
+            drive(refused, &fixture.context).await,
+            Err(CatalogError::Forbidden)
+        );
+        let allowed = CreateWorkflowOperation::new(
+            &fixture.alice,
+            fixture.node,
+            new_workflow(fixture.group_a, "rest", SourceInput::Objects(objects)),
+        );
+        assert!(drive(allowed, &fixture.context).await.is_ok());
+    }
+
+    let version_mcp = AddVersionOperation::new(
+        (&fixture.alice, fixture.node),
+        created.workflow_id,
+        SourceInput::Objects(by_key()),
+        None,
+    )
+    .for_tool(Some("mcp:publish_workflow_version".into()));
+    assert_eq!(
+        drive(version_mcp, &fixture.context).await,
+        Err(CatalogError::Forbidden)
+    );
+    let version_rest = AddVersionOperation::new(
+        (&fixture.alice, fixture.node),
+        created.workflow_id,
+        SourceInput::Objects(by_key()),
+        None,
+    );
+    assert!(drive(version_rest, &fixture.context).await.is_ok());
+
+    let draft = || Draft {
+        language: StoredWorkflowLanguage::Cwl,
+        group_id: None,
+        uwe_yaml: None,
+        files: Vec::new(),
+        entrypoint: None,
+        git: None,
+        objects: Some(by_prefix()),
+    };
+    let check_mcp = ValidateDraftOperation::new(&fixture.alice, draft())
+        .with_node(fixture.node)
+        .for_tool(Some("mcp:validate_workflow".into()));
+    assert_eq!(
+        drive(check_mcp, &fixture.context).await,
+        Err(CatalogError::Forbidden)
+    );
+    let check_rest = ValidateDraftOperation::new(&fixture.alice, draft()).with_node(fixture.node);
+    assert!(drive(check_rest, &fixture.context).await.unwrap().check.ok);
+}

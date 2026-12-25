@@ -122,7 +122,7 @@ pub fn scope_pattern(link: &ShareLink, realm_id: RealmId, nodes: NodeScope) -> O
 }
 
 /// Whether a dataset link opens a part at `key` of `bucket`, a bucket of `group_id`, or a file of
-/// `content` there. What others add to the dataset opens nothing new in buckets of other groups.
+/// `content` there. What others add to the dataset later opens no other bucket.
 pub fn opens_place(
     link: &ShareLink,
     group_id: GroupId,
@@ -138,9 +138,15 @@ pub fn opens_place(
     else {
         return true;
     };
-    let noted =
-        |place: &ShareTarget| place.covers(bucket, key) && (!folder || place.prefix().is_some());
-    group_id == link.group_id
+    let own = group_id == link.group_id;
+    // A noted bucket counts only while it belongs to the dataset's group.
+    let noted = |place: &ShareTarget| match place {
+        ShareTarget::Bucket { .. } => own && place.covers(bucket, key),
+        _ => place.covers(bucket, key) && (!folder || place.prefix().is_some()),
+    };
+    // A link that does not note the dataset was made before its own buckets were noted.
+    let whole = |place: &ShareTarget| !matches!(place, ShareTarget::Dataset { .. });
+    (own && places.iter().all(whole))
         || places.iter().any(noted)
         || content.is_some_and(|content| contents.contains(&content))
 }

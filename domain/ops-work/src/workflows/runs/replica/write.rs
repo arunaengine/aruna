@@ -542,8 +542,13 @@ impl WriteReplicaOperation {
             stored.version.is_none() && frame.version.is_none(),
             stored.source.is_none() && frame.source.is_none(),
         ];
-        // An ended run whose workflow was deleted keeps its history without catalog rows.
-        if missing.iter().all(|row| *row) && !self.run.state.is_active() {
+        let owner = stored.workflow.as_deref().map(WorkflowRecord::from_bytes);
+        let foreign = (owner.transpose()?).is_some_and(|owner| owner.group_id != self.run.group_id);
+        let carried = frame.workflow.is_some() || frame.version.is_some() || frame.source.is_some();
+        // An ended run whose workflow was deleted, or belongs to another group, keeps its history
+        // without catalog rows.
+        let absent = missing.iter().all(|row| *row) || (foreign && !carried);
+        if absent && !self.run.state.is_active() {
             return Ok(());
         }
         // Publish catalog rows and the run together only when every required row is available.

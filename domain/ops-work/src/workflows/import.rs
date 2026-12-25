@@ -393,6 +393,7 @@ pub struct PrepareVersionOperation {
     auth: AuthContext,
     node_id: NodeId,
     group_id: GroupId,
+    tool: Option<String>,
     source: Option<SourceInput>,
     prepared: Prepared,
     report: CheckReport,
@@ -553,6 +554,7 @@ impl PrepareVersionOperation {
             auth: auth.clone(),
             node_id,
             group_id,
+            tool: None,
             source: Some(source),
             prepared: Prepared {
                 language,
@@ -565,6 +567,12 @@ impl PrepareVersionOperation {
             unpinned: Vec::new(),
             stage: PrepareStage::Check,
         }
+    }
+
+    /// Judges source bucket policies for `tool` in addition to `rest`.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
+        self
     }
 
     fn source(&self) -> WorkflowSource {
@@ -693,7 +701,8 @@ impl PrepareVersionOperation {
                     ));
                 }
                 self.stage = PrepareStage::Objects;
-                let read = ObjectFilesOperation::new(&self.auth, self.node_id, objects);
+                let read = ObjectFilesOperation::new(&self.auth, self.node_id, objects)
+                    .for_tool(self.tool.clone());
                 Ok(Next::Call(IoCall::child(read)))
             }
             SourceInput::Git(git) => {
@@ -759,6 +768,7 @@ enum ObjectStage {
 pub struct ObjectFilesOperation {
     auth: AuthContext,
     node_id: NodeId,
+    tool: Option<String>,
     input: ObjectsInput,
     group_id: Option<GroupId>,
     keys: Vec<String>,
@@ -798,7 +808,8 @@ impl Operation for ObjectFilesOperation {
                         &path,
                         &Permission::READ,
                         PolicyRequestExtras::rest(),
-                    );
+                    )
+                    .for_tool(self.tool.clone());
                     return Ok(Next::Call(IoCall::child(check)));
                 }
                 if self.input.keys.len() > MAX_GIT_FILES {
@@ -819,18 +830,20 @@ impl Operation for ObjectFilesOperation {
             ObjectStage::List => {
                 let listed = result.child::<ListBucketResult, ListBucketError>()?;
                 let listed = listed.map_err(|error| CatalogError::Storage(error.to_string()))?;
-                if self.files.len() + listed.objects.len() > MAX_GIT_FILES {
+                let mut keys: Vec<String> = listed
+                    .objects
+                    .into_iter()
+                    .map(|object| object.head.key)
+                    .filter(|key| !key.ends_with('/'))
+                    .collect();
+                if self.files.len() + keys.len() > MAX_GIT_FILES {
                     return Err(CatalogError::Invalid(format!(
                         "the bucket source exceeds the limit of {MAX_GIT_FILES} files"
                     )));
                 }
+                keys.reverse();
                 self.next_token = listed.continuation_token;
-                self.keys = listed
-                    .objects
-                    .into_iter()
-                    .map(|object| object.head.key)
-                    .rev()
-                    .collect();
+                self.keys = keys;
                 self.next_key()
             }
             ObjectStage::Allowed => {
@@ -902,6 +915,7 @@ impl ObjectFilesOperation {
         Self {
             auth: auth.clone(),
             node_id,
+            tool: None,
             input,
             group_id: None,
             keys: Vec::new(),
@@ -910,6 +924,12 @@ impl ObjectFilesOperation {
             read_bytes: 0,
             stage: ObjectStage::Bucket,
         }
+    }
+
+    /// Judges listing and object policies for `tool` in addition to `rest`.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
+        self
     }
 
     fn list(
@@ -961,7 +981,8 @@ impl ObjectFilesOperation {
             &path,
             &Permission::READ,
             PolicyRequestExtras::rest(),
-        );
+        )
+        .for_tool(self.tool.clone());
         Ok(Next::Call(IoCall::child(check)))
     }
 
@@ -1143,6 +1164,7 @@ pub struct CreateWorkflowOperation {
     auth: AuthContext,
     node_id: NodeId,
     disabled_features: BTreeSet<Feature>,
+    tool: Option<String>,
     input: Option<NewWorkflow>,
     record: Option<WorkflowRecord>,
     ids: IdMint,
@@ -1156,6 +1178,7 @@ impl CreateWorkflowOperation {
             auth: auth.clone(),
             node_id,
             disabled_features: BTreeSet::new(),
+            tool: None,
             input: Some(input),
             record: None,
             ids: IdMint::default(),
@@ -1166,6 +1189,12 @@ impl CreateWorkflowOperation {
 
     pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
         self.disabled_features = disabled;
+        self
+    }
+
+    /// Judges source bucket policies for `tool` in addition to `rest`.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
         self
     }
 }
@@ -1207,7 +1236,8 @@ impl Operation for CreateWorkflowOperation {
                     input.group_id,
                     input.language,
                     input.source,
-                );
+                )
+                .for_tool(self.tool.clone());
                 self.record = Some(WorkflowRecord {
                     workflow_id: self.ids.mint(self.now_ms),
                     group_id: input.group_id,
@@ -1266,6 +1296,7 @@ pub struct AddVersionOperation {
     auth: AuthContext,
     node_id: NodeId,
     disabled_features: BTreeSet<Feature>,
+    tool: Option<String>,
     workflow_id: Ulid,
     record: Option<WorkflowRecord>,
     source: Option<SourceInput>,
@@ -1285,6 +1316,7 @@ impl AddVersionOperation {
             auth: auth.clone(),
             node_id,
             disabled_features: BTreeSet::new(),
+            tool: None,
             workflow_id,
             record: None,
             source: Some(source),
@@ -1296,6 +1328,12 @@ impl AddVersionOperation {
 
     pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
         self.disabled_features = disabled;
+        self
+    }
+
+    /// Judges source bucket policies for `tool` in addition to `rest`.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
         self
     }
 }
@@ -1332,7 +1370,8 @@ impl Operation for AddVersionOperation {
                     record.group_id,
                     Some(record.language),
                     source,
-                );
+                )
+                .for_tool(self.tool.clone());
                 Ok(Next::Call(IoCall::child(prepare)))
             }
             CreateStage::Prepare => {

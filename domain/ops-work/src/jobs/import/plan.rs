@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::events::Event;
 use aruna_core::jobs::{ArchiveRead, JobEffect, JobEvent};
+use aruna_core::metadata::MetadataError;
 use aruna_core::operation::Operation;
 use aruna_core::rocrate_archive::{
     ArchiveInspection, file_id_candidates, payload_entries, signature_entry,
@@ -18,6 +19,7 @@ use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::storage::blob::{BucketInfo, bucket_permission_path};
 use aruna_core::structs::storage::distribution::hint::{SetHint, with_hint};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_ops_data::metadata::left_out::{UnknownProperties, check_dropped};
 use ulid::Ulid;
 
 use super::reports::{system_write, written};
@@ -44,6 +46,8 @@ pub(super) struct ValidateSourceOperation {
     run: ImportRun,
     checkpoint: ImportCheckpoint,
     plan: Option<ImportPlan>,
+    /// The rows of the report that belong to no entry of the archive.
+    hints: Vec<ImportReportRow>,
     now_ms: u64,
     step: Step,
 }
@@ -54,7 +58,7 @@ enum Step {
     BucketAllowed(BucketInfo),
     MetadataAllowed(BucketInfo),
     Federated(BucketInfo),
-    Signature,
+    Hints,
     Plan,
 }
 
@@ -99,9 +103,9 @@ impl Operation for ValidateSourceOperation {
                 federated_result(result)?;
                 self.plan(bucket)
             }
-            Step::Signature => {
+            Step::Hints => {
                 written(result)?;
-                self.store_plan()
+                self.next_hint()
             }
             Step::Plan => {
                 (result.child::<(), JobMutationError>()?)
@@ -124,6 +128,7 @@ impl ValidateSourceOperation {
             run,
             checkpoint,
             plan: None,
+            hints: Vec::new(),
             now_ms: 0,
             step: Step::Bucket,
         }
@@ -137,33 +142,32 @@ impl ValidateSourceOperation {
         let jsonld = (self.checkpoint.metadata_json.as_ref())
             .ok_or_else(|| ImportFailure::Permanent("RO-Crate metadata is missing".into()))?;
         let hint = bucket.distribution.as_ref().map(|binding| binding.hint());
-        let entries = plan_entries(&self.run, inspection, jsonld, (self.now_ms, hint))?;
+        let (entries, stored) = plan_entries(&self.run, inspection, jsonld, (self.now_ms, hint))?;
         self.plan = Some(ImportPlan {
             metadata_json: jsonld.clone(),
             entries,
         });
-        match signature_entry(inspection) {
-            Some(signature) => {
-                let row = ImportReportRow {
-                    entry_key: format!("signature/{}", signature.path),
-                    code: ReasonCode::SignatureDropped,
-                    message: Some("detached signature is not retained after rewriting".to_string()),
-                    detail: ImportReportDetail {
-                        archive_path: signature.archive_path.clone(),
-                        target_key: None,
-                        version_id: None,
-                        blake3: None,
-                        size: None,
-                        arn: None,
-                        w3id: None,
-                        validation: None,
-                    },
-                };
-                self.step = Step::Signature;
-                Ok(Next::Call(system_write(&self.run, &row)?))
-            }
-            None => self.store_plan(),
-        }
+        let signature = signature_entry(inspection).map(|signature| {
+            let mut row = hint_row(
+                format!("signature/{}", signature.path),
+                ReasonCode::SignatureDropped,
+                "detached signature is not retained after rewriting".to_string(),
+            );
+            row.detail.archive_path = signature.archive_path.clone();
+            row
+        });
+        let unknown = unknown_hint(&stored)?;
+        self.hints = signature.into_iter().chain(unknown).collect();
+        self.next_hint()
+    }
+
+    /// Writes the next hint of the report, then the plan.
+    fn next_hint(&mut self) -> Result<Next<Validated>, ImportFailure> {
+        let Some(row) = self.hints.pop() else {
+            return self.store_plan();
+        };
+        self.step = Step::Hints;
+        Ok(Next::Call(system_write(&self.run, &row)?))
     }
 
     fn store_plan(&mut self) -> Result<Next<Validated>, ImportFailure> {
@@ -174,6 +178,42 @@ impl ValidateSourceOperation {
         let (job_id, token) = (self.run.job_id, self.run.claim_token);
         let rows = SettledRowsOperation::new(job_id, token, vec![row], Vec::new());
         Ok(Next::Call(IoCall::child(rows)))
+    }
+}
+
+/// Names the property names of the crate that are not kept; refuses one with invalid values.
+fn unknown_hint(jsonld: &str) -> Result<Option<ImportReportRow>, ImportFailure> {
+    let unknown = check_dropped(jsonld).map_err(|error| match error {
+        MetadataError::Validation(violations) => ImportFailure::Validation(violations),
+        error => ImportFailure::Permanent(error.to_string()),
+    })?;
+    Ok(unknown.map(|UnknownProperties { names, total }| {
+        let names = names.join(", ");
+        let text = format!("{total} property names are not known and not kept: {names}");
+        hint_row(
+            "properties/unknown".to_string(),
+            ReasonCode::Unsupported,
+            text,
+        )
+    }))
+}
+
+/// A row of the report about the whole crate.
+fn hint_row(entry_key: String, code: ReasonCode, message: String) -> ImportReportRow {
+    ImportReportRow {
+        entry_key,
+        code,
+        message: Some(message),
+        detail: ImportReportDetail {
+            archive_path: "ro-crate-metadata.json".to_string(),
+            target_key: None,
+            version_id: None,
+            blake3: None,
+            size: None,
+            arn: None,
+            w3id: None,
+            validation: None,
+        },
     }
 }
 
@@ -252,7 +292,7 @@ fn plan_entries(
     inspection: &ArchiveInspection,
     jsonld: &str,
     (now_ms, hint): (u64, Option<SetHint>),
-) -> Result<Vec<ImportEntryPlan>, ImportFailure> {
+) -> Result<(Vec<ImportEntryPlan>, String), ImportFailure> {
     let spec = &run.spec;
     let validated = validate_document(jsonld).map_err(validation_failure)?;
     let payload = payload_entries(inspection);
@@ -306,8 +346,8 @@ fn plan_entries(
         });
     }
     entries.sort_by(|left, right| left.path.cmp(&right.path));
-    preflight_crate(spec, run.owner_node, validated.value, &entries)?;
-    Ok(entries)
+    let stored = preflight_crate(spec, run.owner_node, validated.value, &entries)?;
+    Ok((entries, stored))
 }
 
 /// The version id planned for entry `index`, carrying the destination's set hint.

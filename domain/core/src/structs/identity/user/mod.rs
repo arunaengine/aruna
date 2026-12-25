@@ -57,6 +57,11 @@ impl User {
             == Some(STOPPED_BY_INSTALL)
     }
 
+    /// Whether a person switched this account off, not what the account belongs to.
+    pub fn off_by_hand(&self) -> bool {
+        self.is_deactivated() && !self.stopped_by_install()
+    }
+
     /// The owning group when this account is a service account.
     pub fn service_group(&self) -> Option<GroupId> {
         self.attributes

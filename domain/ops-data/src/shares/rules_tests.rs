@@ -236,3 +236,27 @@ fn noted_places_open() {
     let holds = |hash| opens_place(&shared, other, ("data", "b.txt"), Some([hash; 32]), false);
     assert!(holds(8) && !holds(9) && !opens("b.txt", false));
 }
+
+#[test]
+fn noted_buckets_open() {
+    let document_id = Ulid::from_bytes([7; 16]);
+    let target = |places, contents| ShareTarget::Dataset {
+        document_id,
+        places,
+        contents,
+    };
+    let bucket = ShareTarget::Bucket {
+        bucket: "data".into(),
+    };
+    let dataset = target(None, Vec::new());
+    let places = Some(vec![dataset, bucket]);
+    let shared = link(target(places, vec![[8; 32]]), ShareMode::Read);
+    let (own, other) = (shared.group_id, Ulid::from_bytes([31; 16]));
+    let opens = |group, bucket, below| opens_place(&shared, group, (bucket, "in/"), None, below);
+    assert!(opens(own, "data", false) && opens(own, "data", true));
+    // A later bucket stays closed, and so does one another group makes under a noted name.
+    assert!(!opens(own, "later", false) && !opens(own, "later", true));
+    assert!(!opens(other, "data", false) && !opens(other, "data", true));
+    let held = opens_place(&shared, own, ("later", "a"), Some([8; 32]), false);
+    assert!(held, "noted content opens where a copy lies");
+}

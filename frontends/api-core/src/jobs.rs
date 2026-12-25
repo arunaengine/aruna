@@ -1076,7 +1076,7 @@ pub struct JobStatusResponse {
     /// Absent for a distributed execution job and when this node does not know the url.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_node_url: Option<String>,
-    /// The group an execution job runs for; absent for other jobs.
+    /// The group the job belongs to; absent for a job of a person or of the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     /// The node that holds the job, or for a distributed job the node of its latest execution.

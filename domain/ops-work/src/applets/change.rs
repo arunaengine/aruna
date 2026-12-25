@@ -5,27 +5,29 @@
 
 use std::collections::BTreeSet;
 
+use aruna_core::applet::expiry::{GuestNote, note_key};
 use aruna_core::applet::hosts::{HostKind, HostRow, host_key};
 use aruna_core::applet::notices::{Notice, notice_key};
 use aruna_core::applet::record::{
     Access, Applet, ApprovalRequest, CustomDomain, DomainState, Draft, Grants, GuestPolicy,
-    Lifecycle, PinnedObject, VersionRef, VersionState,
+    Lifecycle, PinnedObject, TransitionError, VersionRef, VersionState, applet_key,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{APPLET_HOSTS_KEYSPACE, APPLETS_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::rows::{decode, encoded_row, values};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::types::{Key, KeySpace, RoleId, Value};
 use aruna_core::user::id::UserId;
 use ulid::Ulid;
 
-use super::identity::SyncIdentityOperation;
+use super::identity::{SyncIdentityOperation, identity_ids};
 use super::{
-    AppletAccessOperation, AppletError, Need, applet_answer, feature_answer, feature_call,
-    host_row, read_applet, record_rows,
+    AppletAccessOperation, AppletError, Need, feature_answer, feature_call, host_row, record_rows,
 };
+use crate::plugins::account::{AccountError, ChooseApprover};
 
 /// One change of an applet record.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +47,8 @@ pub enum AppletChange {
     },
     Pause,
     Resume,
+    /// A resume by an administrator who becomes the approver, as the stored one is gone.
+    TakeOver,
     TakeDown {
         version: Option<u32>,
     },
@@ -117,6 +121,7 @@ impl AppletChange {
                 | Self::Rollback { .. }
                 | Self::Pause
                 | Self::Resume
+                | Self::TakeOver
                 | Self::TakeDown { .. }
                 | Self::Embedding { .. }
                 | Self::Guests(_)
@@ -172,13 +177,17 @@ pub struct ChangeAppletOperation {
     local: NodeId,
     /// The account and role follow the record after the write.
     identity: bool,
+    /// The change starts an applet that a pause stopped.
+    starts: bool,
     step: ChangeStep,
 }
 
 #[derive(Debug, PartialEq)]
 enum ChangeStep {
     Access,
-    Feature,
+    Feature(Box<Applet>),
+    /// Whether this approver of a paused applet stays, or the caller takes over.
+    Approver(UserId),
     Write,
     Identity,
 }
@@ -205,17 +214,26 @@ impl Operation for ChangeAppletOperation {
                     .as_ref()
                     .is_some_and(AppletChange::requires_feature)
                 {
-                    self.step = ChangeStep::Feature;
+                    let group_id = applet.group_id;
+                    self.step = ChangeStep::Feature(Box::new(applet));
                     return Ok(Next::Call(feature_call(
                         self.auth.realm_id,
-                        applet.group_id,
+                        group_id,
                         &self.disabled_features,
                     )));
                 }
                 self.write_call()
             }
-            ChangeStep::Feature => {
+            ChangeStep::Feature(applet) => {
                 feature_answer(result)?;
+                self.choose_approver(&applet)
+            }
+            ChangeStep::Approver(stored) => {
+                let chosen = result.child::<Option<UserId>, AccountError>()?;
+                let chosen = chosen.map_err(|error| AppletError::Storage(error.0))?;
+                if chosen.ok_or(AppletError::Forbidden)? != stored {
+                    self.change = Some(AppletChange::TakeOver);
+                }
                 self.write_call()
             }
             ChangeStep::Write => {
@@ -226,7 +244,7 @@ impl Operation for ChangeAppletOperation {
                 }
                 let sync = SyncIdentityOperation::new(&applet, (self.local, self.auth.realm_id));
                 self.step = ChangeStep::Identity;
-                Ok(Next::Call(IoCall::child(sync)))
+                Ok(Next::Call(IoCall::child(sync.starting(self.starts))))
             }
             ChangeStep::Identity => result.child::<Applet, AppletError>()?.map(Next::Done),
         }
@@ -249,6 +267,7 @@ impl ChangeAppletOperation {
             disabled_features: BTreeSet::new(),
             applet_id,
             identity: change.moves_identity(),
+            starts: change == AppletChange::Resume,
             change: Some(change),
             expected,
             local,
@@ -259,6 +278,24 @@ impl ChangeAppletOperation {
     pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
         self.disabled_features = disabled;
         self
+    }
+
+    /// A paused applet with an account of its own needs an approver who still stands for it. The
+    /// write then holds only for the record that was looked at, also when it was paused just now.
+    fn choose_approver(&mut self, applet: &Applet) -> Result<Next<Applet>, AppletError> {
+        if self.change != Some(AppletChange::Resume) {
+            return self.write_call();
+        }
+        if *self.expected.get_or_insert(applet.revision) != applet.revision {
+            return Err(changed_meanwhile());
+        }
+        let Some(approver) = applet.granter().filter(|_| !applet.grants.is_empty()) else {
+            return self.write_call();
+        };
+        self.step = ChangeStep::Approver(approver);
+        let account = identity_ids(applet, self.auth.realm_id).0;
+        let choose = ChooseApprover::new(approver, &self.auth, (applet.group_id, account));
+        Ok(Next::Call(IoCall::child(choose)))
     }
 
     fn write_call(&mut self) -> Result<Next<Applet>, AppletError> {
@@ -277,6 +314,10 @@ impl ChangeAppletOperation {
         self.step = ChangeStep::Write;
         Ok(Next::Call(IoCall::retry(write, &seed)))
     }
+}
+
+fn changed_meanwhile() -> AppletError {
+    AppletError::Conflict("the applet changed meanwhile; read it again".into())
 }
 
 /// Reads the record, applies one change and writes it with its host rows in one transaction.
@@ -306,7 +347,9 @@ impl Operation for WriteChangeOperation {
     }
 
     fn first(&mut self) -> Result<Next<Applet>, AppletError> {
-        Ok(Next::Call(read_applet(self.applet_id)))
+        let id = self.applet_id;
+        let rows = [applet_key(id), note_key(id)].map(|key| (APPLETS_KEYSPACE, key));
+        Ok(Next::Call(IoCall::Read(rows.into())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AppletError> {
@@ -336,18 +379,36 @@ impl Operation for WriteChangeOperation {
             self.record = Some(record);
             return Ok(Next::Call(IoCall::Delete(deletes)));
         }
-        let mut applet = applet_answer(result)?.ok_or(AppletError::NotFound)?;
+        let [record, note] = values(result)?;
+        let mut applet = Applet::from_bytes(&record.ok_or(AppletError::NotFound)?)?;
         if self
             .expected
             .is_some_and(|expected| expected != applet.revision)
         {
-            return Err(AppletError::Conflict(
-                "the applet changed meanwhile; read it again".into(),
-            ));
+            return Err(changed_meanwhile());
         }
         let notifies = self.change.notifies();
+        let guests = applet.guests.clone();
         let moves = apply(&mut applet, self.change.clone(), self.actor, self.now_ms)?;
         let mut writes = record_rows(&applet)?;
+        if matches!(self.change, AppletChange::Guests(_)) {
+            // A clock behind the applet's creation is wrong and would start the note too early.
+            if self.now_ms < applet.created_at_ms {
+                return Err(AppletError::Unavailable(
+                    "the clock of this node is behind; try again later".into(),
+                ));
+            }
+            // The number before is noted too: it goes on when guests are switched off.
+            let mut note: GuestNote = note.as_deref().map(decode).transpose()?.unwrap_or_default();
+            let mut changed = false;
+            for policy in guests.iter().chain(&applet.guests) {
+                changed |= policy.expiry_days > 0 && note.show(policy.expiry_days, self.now_ms);
+            }
+            if changed {
+                let key = note_key(self.applet_id);
+                writes.push(encoded_row(APPLETS_KEYSPACE, key, &note)?);
+            }
+        }
         if notifies || !moves.add.is_empty() || !moves.remove.is_empty() {
             writes.push(notice_row(&applet, &moves, self.now_ms)?);
         }
@@ -402,9 +463,7 @@ pub fn apply(
     actor: UserId,
     now_ms: u64,
 ) -> Result<HostMoves, AppletError> {
-    let invalid = |error: aruna_core::applet::record::TransitionError| {
-        AppletError::Conflict(error.to_string())
-    };
+    let invalid = |error: TransitionError| AppletError::Conflict(error.to_string());
     let mut moves = HostMoves::default();
     match change {
         AppletChange::RequestApproval {
@@ -428,6 +487,12 @@ pub fn apply(
         AppletChange::Rollback { version } => applet.rollback(version).map_err(invalid)?,
         AppletChange::Pause => applet.pause().map_err(invalid)?,
         AppletChange::Resume => applet.resume().map_err(invalid)?,
+        AppletChange::TakeOver => {
+            applet.resume().map_err(invalid)?;
+            let live = applet.live;
+            let entry = (applet.versions.iter_mut()).find(|entry| Some(entry.version) == live);
+            entry.ok_or(AppletError::NotFound)?.approved_by = Some(actor);
+        }
         AppletChange::TakeDown { version } => applet.take_down(version).map_err(invalid)?,
         AppletChange::Embedding { enabled, origins } => {
             if let Some(added) =
@@ -439,6 +504,9 @@ pub fn apply(
             }
             applet.embedding.enabled = enabled;
             applet.embedding.origins = origins;
+        }
+        AppletChange::Guests(_) if applet.lifecycle == Lifecycle::TakenDown => {
+            return Err(invalid(TransitionError::TakenDown));
         }
         AppletChange::Guests(policy) => applet.guests = policy,
         AppletChange::AddDomain { host, nonce } => {

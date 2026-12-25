@@ -258,6 +258,42 @@ fn bucket_info(group_id: Ulid) -> BucketInfo {
     }
 }
 
+// The policies about an assistant tool are asked for each input of the run that it submits here,
+// and a refusal ends the run. A person's own run goes on as before.
+#[test]
+fn tool_policies_apply() {
+    use crate::jobs::output_access::OutputWriter;
+    use aruna_core::structs::identity::auth::AuthContext;
+    use aruna_core::structs::storage::read_grant::READ_OPERATION;
+    use aruna_ops_data::s3::object::read_access::{SourceReadError, SourceReadOperation};
+    let mut config = run_config(node(1), owner(2));
+    config.spec.inputs = vec![input("raw", None, None)];
+    let auth = AuthContext::new(owner(2), REALM);
+    let started = |operation: &str| {
+        let writer = OutputWriter::forwarded(auth.clone(), operation);
+        let mut run = local_run(config.clone()).with_writer(writer);
+        let call = run.next_input(0).unwrap();
+        (run, call)
+    };
+    let head = Next::Call(IoCall::child(HeadObjectOperation::new(HeadObjectInput {
+        bucket: "raw".to_string(),
+        key: "reads.fastq".to_string(),
+        version_id: None,
+    })));
+    assert_eq!(started("rest").1, head);
+    let (mut run, call) = started("mcp:submit_job");
+    let object = ("raw", "reads.fastq");
+    let check = SourceReadOperation::of_object(&auth, node(1), object, READ_OPERATION)
+        .for_tool(Some("mcp:submit_job".to_string()));
+    assert_eq!(call, Next::Call(IoCall::child(check)));
+    let refused = run.next(outcome::<GroupId, _>(Err(SourceReadError::Denied)));
+    let refusal = SubmitJobError::InputDenied("s3://raw/reads.fastq".to_string());
+    assert_eq!(refused, Err(LocalExecutionError::Submit(refusal)));
+    let (mut run, _) = started("mcp:submit_job");
+    let group = config.spec.group_id;
+    assert_eq!(run.next(outcome::<_, SourceReadError>(Ok(group))), Ok(head));
+}
+
 // The owner must be allowed to write each output bucket of the device, as the transport's caller.
 #[test]
 fn checks_output_access() {

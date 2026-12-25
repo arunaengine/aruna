@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use aruna_core::automation::record::{Automation, Spec};
+use aruna_core::automation::record::{Automation, Lifecycle, Spec};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::AuthorizationError;
 use aruna_core::id::NodeId;
@@ -13,16 +13,18 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow::workflow_permission_path;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::features::Feature;
+use aruna_core::user::id::UserId;
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::groups::admin_check::AdminCheckOperation;
 use ulid::Ulid;
 
 use super::change::{AutomationChange, WriteAutoOperation};
-use super::identity::SyncIdentityOperation;
+use super::identity::{SyncIdentityOperation, identity_ids};
 use super::tables::RefuseTablesOperation;
 use super::{
     AutomationAccessOperation, AutomationError, Need, allowed, authorize_path, check_features,
 };
+use crate::plugins::account::{AccountError, ChooseApprover};
 
 #[derive(Debug, PartialEq)]
 enum Step {
@@ -30,6 +32,8 @@ enum Step {
     Config(Box<Automation>),
     AuthWorkflow(Box<Automation>),
     Admin,
+    /// Whether the approver of a paused automation stays, or the caller takes over.
+    Approver(UserId),
     Tables,
     Write,
     Sync,
@@ -47,6 +51,8 @@ pub struct ChangeAutomationOperation {
     disabled_features: BTreeSet<Feature>,
     /// The check of the buckets that a new spec, or the one to approve, writes.
     checked: Option<RefuseTablesOperation>,
+    /// The change starts an automation that does not run now.
+    starts: bool,
     step: Step,
 }
 
@@ -65,6 +71,7 @@ impl ChangeAutomationOperation {
             local,
             disabled_features: BTreeSet::new(),
             checked: None,
+            starts: false,
             step: Step::Access,
         }
     }
@@ -113,10 +120,19 @@ impl ChangeAutomationOperation {
     }
 
     fn after_workflow_auth(&mut self, auto: &Automation) -> Next<Automation> {
+        self.starts = auto.lifecycle != Lifecycle::Active;
         if self.change.needs_admin() {
             self.step = Step::Admin;
             let check = AdminCheckOperation::new(self.auth.clone(), auto.group_id);
             return Next::Call(IoCall::child(check));
+        }
+        if let (AutomationChange::Resume, Lifecycle::Paused, Some(approver)) =
+            (&self.change, auto.lifecycle, auto.approved_by)
+        {
+            self.step = Step::Approver(approver);
+            let account = identity_ids(auto, self.auth.realm_id).0;
+            let choose = ChooseApprover::new(approver, &self.auth, (auto.group_id, account));
+            return Next::Call(IoCall::child(choose));
         }
         self.check_tables()
     }
@@ -177,6 +193,13 @@ impl Operation for ChangeAutomationOperation {
                 check_features(result, &self.disabled_features, auto.group_id, features)?;
                 if self.expected.is_none() && self.binds_checked_revision() {
                     self.expected = Some(auto.revision);
+                } else if self
+                    .expected
+                    .is_some_and(|expected| expected != auto.revision)
+                {
+                    return Err(AutomationError::Conflict(
+                        "automation changed meanwhile; read again".into(),
+                    ));
                 }
                 Ok(self.after_config(*auto))
             }
@@ -195,6 +218,14 @@ impl Operation for ChangeAutomationOperation {
                 }
                 Ok(self.check_tables())
             }
+            Step::Approver(stored) => {
+                let chosen = result.child::<Option<UserId>, AccountError>()?;
+                let chosen = chosen.map_err(|error| AutomationError::Storage(error.0))?;
+                if chosen.ok_or(AutomationError::Forbidden)? != stored {
+                    self.change = AutomationChange::TakeOver;
+                }
+                Ok(self.check_tables())
+            }
             Step::Tables => {
                 result.child::<(), AutomationError>()??;
                 Ok(self.write_call())
@@ -205,7 +236,7 @@ impl Operation for ChangeAutomationOperation {
                 if moves && (auto.wants_account() || auto.account.is_some()) {
                     self.step = Step::Sync;
                     let sync = SyncIdentityOperation::new(&auto, (self.local, self.auth.realm_id));
-                    return Ok(Next::Call(IoCall::child(sync)));
+                    return Ok(Next::Call(IoCall::child(sync.starting(self.starts))));
                 }
                 Ok(Next::Done(auto))
             }

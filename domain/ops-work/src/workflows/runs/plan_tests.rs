@@ -81,6 +81,8 @@ fn lowered_keeps_tools() {
         file: None,
         line: None,
     };
+    let names = [("first", "say"), ("second", "copy"), ("third", "copy")]
+        .map(|(step, tool)| (step.to_string(), vec![step.to_string(), tool.to_string()]));
     let lowering = ComposedLowering {
         graph: WorkflowGraph {
             nodes: vec![step],
@@ -88,12 +90,22 @@ fn lowered_keeps_tools() {
         },
         wir_json: Some(json!({"wir_version": "1"})),
         files: vec![file("generated/f00.nf")],
+        step_settings: [("first".to_string(), Default::default())].into(),
+        step_names: names.into(),
         ..ComposedLowering::default()
     };
     let mut plan = operation(Vec::new());
     plan.step = PlanStep::Lower(WorkflowSource { files });
     plan.next(preflighted(PreflightResult::LowerComposed(lowering)))
         .unwrap();
+    // A preview finds the settings of a step also by the name of its tool, but none for a name
+    // that a step with other settings shares.
+    let settings = plan.settings["first"].clone();
+    assert_eq!(plan.settings_for("wf:say"), Some(&settings));
+    assert_eq!(plan.settings_for("unsay"), None);
+    plan.settings.insert("second".into(), settings.clone());
+    assert_eq!(plan.settings_for("copy"), None);
+    assert_eq!(plan.settings_for("second"), Some(&settings));
     let (source, entry, _) = plan.source.unwrap();
     let paths: Vec<_> = source.files.iter().map(|file| file.path.as_str()).collect();
     assert_eq!(paths, ["say/2/say.cwl", "generated/f00.nf", WIR_ENTRY]);

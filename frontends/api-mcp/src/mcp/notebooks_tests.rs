@@ -50,6 +50,46 @@ async fn finds_bucket_notebooks() {
     assert_eq!(sessions["jobs"], serde_json::json!([]), "{sessions}");
 }
 
+// A policy of the group on the path of one bucket reaches the search that names the bucket.
+#[tokio::test]
+async fn bucket_policy_stops() {
+    use crate::tests::distributed::write;
+    use aruna_core::keyspaces::AUTH_KEYSPACE;
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+    let node = node_state().await;
+    let (state, group_id) = (&node.state, node.group_id);
+    let actor = Actor {
+        node_id: state.get_node_id(),
+        user_id: node.owner.user_id,
+        realm_id: state.get_realm_id(),
+    };
+    let mut group =
+        GroupAuthorizationDocument::default_group_doc(actor.user_id, actor.realm_id, group_id);
+    group.policies = vec![RequestPolicy {
+        policy_id: ulid::Ulid::from_parts(8, 9),
+        name: "no-search".to_string(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: format!("operation == 'mcp:list_notebooks' && path.endsWith('/{BUCKET}')"),
+        enabled: true,
+    }];
+    let row = group.to_bytes(&actor).unwrap();
+    write(state, AUTH_KEYSPACE, group_id.to_bytes().to_vec(), row).await;
+    let server = McpServer::new(state.clone());
+    let search = |bucket: Option<&str>| {
+        let input = ListNotebooksInput {
+            bucket: bucket.map(str::to_string),
+            ..ListNotebooksInput::default()
+        };
+        server.list_notebooks(Extension(caller(&node.owner)), Parameters(input))
+    };
+    let refused = search(Some(BUCKET)).await.err().unwrap();
+    assert_eq!(refused.structured_content.unwrap()["code"], "Forbidden");
+    assert!(search(None).await.is_ok());
+}
+
 // A search of every bucket says how many realm nodes did not answer; their notebooks are missing.
 #[tokio::test]
 async fn failed_nodes_counted() {

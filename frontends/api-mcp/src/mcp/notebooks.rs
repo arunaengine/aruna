@@ -159,6 +159,15 @@ impl McpServer {
         Parameters(input): Parameters<ListNotebooksInput>,
     ) -> Result<Json<NotebooksOutput>, CallToolResult> {
         let auth = request_auth(&parts)?;
+        // The policies of a bucket's group are known on the node that holds it.
+        if let Some(bucket) = input.bucket.as_deref() {
+            let prefix = input.prefix.as_deref().unwrap_or_default();
+            let node = self.bucket_node((&parts, &auth), bucket, None, prefix);
+            if let Some(node_id) = node.await? {
+                let found = self.forward(&parts, node_id, "list_notebooks", &input);
+                return Ok(Json(found.await?));
+            }
+        }
         let extras = tool_extras("list_notebooks", &input)?;
         super::authorize_self(&self.state, &auth, Permission::READ, extras)
             .await

@@ -92,7 +92,6 @@ const HOLDER_ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/system/assistant/central"),
     ("GET", "/system/assistant/central"),
     ("GET", "/system/assistant/providers/{id}/models"),
-    ("GET", "/system/assistant/providers/{id}/proxy/{*path}"),
     ("POST", "/system/assistant/central/test"),
     ("POST", "/system/assistant/providers/{id}/proxy/{*path}"),
     ("PUT", "/system/assistant/central"),

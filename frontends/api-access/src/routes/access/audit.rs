@@ -49,8 +49,8 @@ pub struct AdminAuditQuery {
 pub struct AdminAuditRow {
     pub audit_id: String,
     /// `account_deactivated`, `account_reactivated`, `service_account_created`,
-    /// `restricted_token_issued`, `service_credential_issued`, a `secret_` action or a `plugin_`
-    /// action.
+    /// `restricted_token_issued`, `service_credential_issued`, `guest_files_deleted`, a `secret_`
+    /// action or a `plugin_` action.
     pub action: String,
     pub actor: String,
     pub target: String,
@@ -67,6 +67,9 @@ pub struct AdminAuditRow {
     /// The use a `secret_released` or `secret_refused` row records.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret_use: Option<AuditSecretUse>,
+    /// The applet and the number of files a `guest_files_deleted` row records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_files: Option<AuditGuestFiles>,
     pub result: String,
     pub recorded_at_ms: u64,
 }
@@ -80,6 +83,12 @@ pub struct AuditSecretUse {
     /// The check step that refused the use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct AuditGuestFiles {
+    pub applet_id: String,
+    pub files: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -130,12 +139,16 @@ pub struct AdminAuditPage {
   refused use, and plugin installs, grant changes, updates, pauses, resumes and removals. Each row names the actor, the target account, the owning group when there
   is one, the session of an issued token, the secret (scope, owner, name, never its value), the
   plugin install (plugin, version, install id) and the result `succeeded`.
+- `guest_files_deleted` records that this node deleted files of an applet's guests because their
+  days were over: the applet and the number of files, never a file name. Its actor is the applet's
+  own account.
 - A row is written only after its change succeeded on this node; denied or failed attempts and
   changes made on other nodes are absent, so every page reports `partial` as true.
 - The realm rows hold every recorded change. The rows of a group hold the changes to its service
-  accounts, their tokens and its secrets, never other targets. The `me` rows hold the changes to
-  and read-backs of the caller's user secrets. A secret row records what this node did, also
-  when a concurrent write on another node later replaced it.
+  accounts, their tokens and its secrets and the deletions of guest files of its applets, never
+  other targets. The `me` rows hold the changes to and read-backs of the caller's user secrets.
+  A secret row records what this node did, also when a concurrent write on another node later
+  replaced it.
 - Tokens, path restrictions and secret values are never recorded.
 
 **Limits**
@@ -245,6 +258,14 @@ fn row(record: AdminAuditRecord) -> AdminAuditRow {
         AdminAuditAction::PluginCompletionDropped => "plugin_completion_dropped",
         AdminAuditAction::SecretReleased => "secret_released",
         AdminAuditAction::SecretRefused => "secret_refused",
+        AdminAuditAction::GuestFilesDeleted { .. } => "guest_files_deleted",
+    };
+    let guest_files = match record.action {
+        AdminAuditAction::GuestFilesDeleted { applet_id, files } => Some(AuditGuestFiles {
+            applet_id: applet_id.to_string(),
+            files,
+        }),
+        _ => None,
     };
     AdminAuditRow {
         audit_id: record.audit_id.to_string(),
@@ -269,6 +290,7 @@ fn row(record: AdminAuditRecord) -> AdminAuditRow {
             run_id: used.run_id.map(|id| id.to_string()),
             refused: used.refused,
         }),
+        guest_files,
         result: "succeeded".to_string(),
         recorded_at_ms: record.audit_id.timestamp_ms(),
     }
@@ -287,5 +309,32 @@ fn audit_secret(secret: SecretAudit) -> AuditSecret {
         name: secret.name.to_string(),
         incarnation: secret.incarnation.map(|id| id.to_string()),
         write_id: secret.write_id.map(|id| id.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aruna_core::structs::identity::realm::RealmId;
+    use aruna_core::user::id::UserId;
+
+    use super::*;
+
+    #[test]
+    fn guest_files_counted() {
+        let account = UserId::nil(RealmId([1; 32]));
+        let applet_id = Ulid::from_bytes([2; 16]);
+        let action = AdminAuditAction::GuestFilesDeleted {
+            applet_id,
+            files: 3,
+        };
+        let record = AdminAuditRecord::new(Ulid::from_parts(5, 1), action, account, account);
+        let stored = AdminAuditRecord::from_bytes(&record.to_bytes().unwrap()).unwrap();
+        let shown = row(stored);
+        assert_eq!(shown.action, "guest_files_deleted");
+        let expected = AuditGuestFiles {
+            applet_id: applet_id.to_string(),
+            files: 3,
+        };
+        assert_eq!(shown.guest_files, Some(expected));
     }
 }

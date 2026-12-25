@@ -703,3 +703,56 @@ fn debug_redacts_secrets() {
         "EncryptedS3Secret(***)"
     );
 }
+
+#[tokio::test]
+async fn own_get_proxies() {
+    let router = Router::new().route(
+        "/v1/models",
+        get(|headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer own-key");
+            r#"{"data":[{"id":"own-model"}]}"#
+        }),
+    );
+    let (base_url, handle) = spawn_mock(router).await;
+    let (_dir, state, auth) = setup_state().await;
+    let state = Arc::new(state);
+    let provider = make_provider(
+        &state,
+        &auth,
+        AssistantProviderKind::OpenaiCompatible,
+        base_url,
+        Some("own-key"),
+    );
+    let secret = provider
+        .open_secret(state.credential_encryption_key())
+        .unwrap();
+    let provider_id = provider.provider_id.clone();
+    drive(
+        CreateProviderOperation::new(
+            provider,
+            secret,
+            AssistantHeaders(BTreeMap::new()),
+            state.credential_encryption_key().clone(),
+        ),
+        &state.get_ctx(),
+    )
+    .await
+    .unwrap();
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/")
+        .body(Body::empty())
+        .unwrap();
+    let response = proxy_get(
+        State(state),
+        Extension(Some(auth)),
+        Path((provider_id, "v1/models".to_string())),
+        request,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body, br#"{"data":[{"id":"own-model"}]}"#[..]);
+    handle.abort();
+}

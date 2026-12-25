@@ -5,11 +5,12 @@
 
 use super::{JsonPayload, McpServer, bad_request, internal_error, request_auth, tool_extras};
 use crate::auth::RealmAuth;
-use crate::error::{JsonBody, ServerResult};
+use crate::error::ServerResult;
 use crate::routes::execution::workflow::run_wire::TaskLogQuery;
-use crate::routes::execution::workflow::wire::WorkflowQuery;
+use crate::routes::execution::workflow::wire::{VersionFilesQuery, WorkflowQuery};
 use crate::routes::execution::workflow::{plan, registry, reports, runs, tasks, tools, versions};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_ops_work::workflows::runs::control::Follow;
 use axum::extract::{Path, Query, State};
 use rmcp::Json;
 use rmcp::handler::server::tool::Extension;
@@ -161,7 +162,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Inspect one workflow version before running it: its sources and form, the check of what uwe can run with its diagnostics, and its step graph. Call list_workflows for the workflow_id and version.",
+        description = "Inspect one workflow version before running it: its entry source file and form, the check of what uwe can run with its diagnostics, and its step graph. Call list_workflows for the workflow_id and version.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -179,12 +180,29 @@ impl McpServer {
         let path = || Path((input.workflow_id.clone(), input.version.clone()));
         let realm = || RealmAuth(auth.clone());
         let version = versions::get_version(self.handler_state(), realm(), path()).await;
+        // Only the entry file, since a workflow may hold many large ones; `uwe_yaml` has the text
+        // of a composed workflow.
+        let entry = version
+            .as_ref()
+            .ok()
+            .and_then(|version| version.entrypoint.clone());
+        let mut entry_file = None;
+        if let Some(entry) = entry {
+            let query = Query(VersionFilesQuery { path: Some(entry) });
+            let read = versions::get_version_files(self.handler_state(), realm(), path(), query);
+            entry_file = read.await.ok().map(|body| body.0);
+        }
         let check = versions::get_check(self.handler_state(), realm(), path()).await;
+        let schema = versions::get_schema(self.handler_state(), realm(), path()).await;
         let graph = versions::get_graph(self.handler_state(), realm(), path()).await;
-        let (version, check, graph) = (value(version)?, value(check)?, value(graph)?);
-        Ok(Json(JsonPayload(
-            json!({"version": version, "check": check, "graph": graph}),
-        )))
+        let (version, check) = (value(version)?, value(check)?);
+        Ok(Json(JsonPayload(json!({
+            "version": version,
+            "files": entry_file,
+            "check": check,
+            "schema": schema.ok().map(|body| body.0),
+            "graph": graph.ok().map(|body| body.0),
+        }))))
     }
 
     #[tool(
@@ -200,14 +218,11 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<BodyInput>,
     ) -> ToolResult {
-        let auth = self
-            .checked(&parts, "validate_workflow", &input, Permission::READ)
+        let (auth, tool) = self
+            .checked_tool(&parts, "validate_workflow", &input, Permission::READ)
             .await?;
         let body = body_of(input.body)?;
-        payload(
-            registry::validate_workflow(self.handler_state(), RealmAuth(auth), JsonBody(body))
-                .await,
-        )
+        payload(registry::validate_for(&self.state, &auth, body, Some(tool)).await)
     }
 
     #[tool(
@@ -223,20 +238,12 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<BodyInput>,
     ) -> ToolResult {
-        let auth = self
-            .checked(&parts, "plan_workflow_run", &input, Permission::READ)
+        let (auth, tool) = self
+            .checked_tool(&parts, "plan_workflow_run", &input, Permission::READ)
             .await?;
         let body = body_of(input.body)?;
-        let bearer = axum::extract::Extension(super::compute::request_bearer(&parts));
-        payload(
-            plan::plan_run(
-                self.handler_state(),
-                RealmAuth(auth),
-                bearer,
-                JsonBody(body),
-            )
-            .await,
-        )
+        let bearer = super::compute::request_bearer(&parts);
+        payload(plan::plan_for(&self.state, &auth, bearer, body, Some(tool)).await)
     }
 
     #[tool(
@@ -252,19 +259,12 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<BodyInput>,
     ) -> ToolResult {
-        let auth = self
-            .checked(&parts, "start_workflow_run", &input, Permission::WRITE)
+        let (auth, tool) = self
+            .checked_tool(&parts, "start_workflow_run", &input, Permission::WRITE)
             .await?;
         let body = body_of(input.body)?;
-        let headers = axum::http::HeaderMap::new();
-        let bearer = axum::extract::Extension(super::compute::request_bearer(&parts));
-        let started = runs::start_run(
-            self.handler_state(),
-            RealmAuth(auth),
-            bearer,
-            headers,
-            JsonBody(body),
-        );
+        let bearer = super::compute::request_bearer(&parts);
+        let started = runs::start_for(&self.state, &auth, bearer, None, body, Some(tool));
         payload(started.await.map(|(_, body)| body))
     }
 
@@ -405,11 +405,11 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<BodyInput>,
     ) -> ToolResult {
-        let auth = self
-            .checked(&parts, "create_workflow", &input, Permission::WRITE)
+        let (auth, tool) = self
+            .checked_tool(&parts, "create_workflow", &input, Permission::WRITE)
             .await?;
-        let body = JsonBody(body_of(input.body)?);
-        let created = registry::create_workflow(self.handler_state(), RealmAuth(auth), body);
+        let body = body_of(input.body)?;
+        let created = registry::create_for(&self.state, &auth, body, Some(tool));
         payload(created.await.map(|(_, body)| body))
     }
 
@@ -426,17 +426,17 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<VersionBodyInput>,
     ) -> ToolResult {
-        let auth = self
-            .checked(
+        let (auth, tool) = self
+            .checked_tool(
                 &parts,
                 "publish_workflow_version",
                 &input,
                 Permission::WRITE,
             )
             .await?;
-        let body = JsonBody(body_of(input.body)?);
-        let path = Path(input.workflow_id);
-        let created = versions::create_version(self.handler_state(), RealmAuth(auth), path, body);
+        let body = body_of(input.body)?;
+        let created =
+            versions::create_for(&self.state, &auth, &input.workflow_id, body, Some(tool));
         payload(created.await.map(|(_, body)| body))
     }
 
@@ -453,12 +453,18 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<RunInput>,
     ) -> ToolResult {
-        let auth = self
-            .checked(&parts, "resume_workflow_run", &input, Permission::WRITE)
+        let (auth, tool) = self
+            .checked_tool(&parts, "resume_workflow_run", &input, Permission::WRITE)
             .await?;
-        let bearer = axum::extract::Extension(super::compute::request_bearer(&parts));
-        let path = Path(input.run_id);
-        let resumed = runs::resume_run(self.handler_state(), RealmAuth(auth), bearer, path);
+        let bearer = super::compute::request_bearer(&parts);
+        let resumed = runs::follow_for(
+            &self.state,
+            &auth,
+            bearer,
+            &input.run_id,
+            Follow::Resume,
+            Some(tool),
+        );
         payload(resumed.await.map(|(_, body)| body))
     }
 
@@ -475,12 +481,18 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<RunInput>,
     ) -> ToolResult {
-        let auth = self
-            .checked(&parts, "repeat_workflow_run", &input, Permission::WRITE)
+        let (auth, tool) = self
+            .checked_tool(&parts, "repeat_workflow_run", &input, Permission::WRITE)
             .await?;
-        let bearer = axum::extract::Extension(super::compute::request_bearer(&parts));
-        let path = Path(input.run_id);
-        let repeated = runs::repeat_run(self.handler_state(), RealmAuth(auth), bearer, path);
+        let bearer = super::compute::request_bearer(&parts);
+        let repeated = runs::follow_for(
+            &self.state,
+            &auth,
+            bearer,
+            &input.run_id,
+            Follow::Repeat,
+            Some(tool),
+        );
         payload(repeated.await.map(|(_, body)| body))
     }
 }
@@ -490,7 +502,8 @@ impl McpServer {
         State(self.state.clone())
     }
 
-    /// The caller, once the realm deny policies allow the tool; the handler checks the rest.
+    /// The caller, once the policies of the realm and the named groups allow the tool; the handler
+    /// checks the rest.
     pub(super) async fn checked<T: Serialize>(
         &self,
         parts: &http::request::Parts,
@@ -498,12 +511,27 @@ impl McpServer {
         input: &T,
         permission: Permission,
     ) -> Result<AuthContext, CallToolResult> {
+        self.checked_tool(parts, tool, input, permission)
+            .await
+            .map(|(auth, _)| auth)
+    }
+
+    /// The caller and full `mcp:<tool>` operation name, once the realm and named group policies
+    /// allow the tool.
+    async fn checked_tool<T: Serialize>(
+        &self,
+        parts: &http::request::Parts,
+        tool: &str,
+        input: &T,
+        permission: Permission,
+    ) -> Result<(AuthContext, String), CallToolResult> {
         let auth = request_auth(parts)?;
         let extras = tool_extras(tool, input)?;
+        let operation = extras.operation.clone();
         super::authorize_self(&self.state, &auth, permission, extras)
             .await
             .map_err(super::server_error)?;
-        Ok(auth)
+        Ok((auth, operation))
     }
 }
 

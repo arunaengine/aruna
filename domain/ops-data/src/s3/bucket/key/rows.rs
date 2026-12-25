@@ -14,7 +14,8 @@ use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
 use aruna_core::structs::placement::policy::document::group_admin_path;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::encryption::{
-    BucketEncryption, BucketKeyRecord, CopyTarget, GrantState, HolderOrigin, SealedCopy,
+    BucketEncryption, BucketHolder, BucketKeyRecord, CopyTarget, GrantState, HolderOrigin,
+    SealedCopy,
 };
 use aruna_core::structs::storage::holders::{HolderReport, HolderState, KeyLookup, admin_users};
 use aruna_core::structs::storage::multipart::MultipartUpload;
@@ -22,6 +23,7 @@ use aruna_core::types::{GroupId, Key, KeySpace, Value};
 use aruna_core::user::id::UserId;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
+use ulid::Ulid;
 
 pub type Row = (&'static str, Key, Value);
 
@@ -109,6 +111,22 @@ pub fn parse_authority(
         settings,
         admins,
     })
+}
+
+/// The holder grants of a person's `accounts` on a bucket, for [`names_holder`].
+pub(crate) fn grant_reads(bucket_id: Ulid, accounts: &[UserId]) -> Vec<(KeySpace, Key)> {
+    let key = |user: &UserId| [&bucket_id.to_bytes()[..], &user.to_storage_key()].concat();
+    (accounts
+        .iter()
+        .map(|user| (BUCKET_HOLDER_KEYSPACE, key(user).into())))
+    .collect()
+}
+
+/// Whether one of the grants that were read names an explicit holder.
+pub(crate) fn names_holder(grants: Vec<Option<Value>>) -> Result<bool, ConversionError> {
+    let grants = (grants.iter().flatten()).map(|grant| BucketHolder::from_bytes(grant));
+    let grants = grants.collect::<Result<Vec<_>, _>>()?;
+    Ok((grants.iter()).any(|grant| grant.origin == HolderOrigin::Explicit))
 }
 
 /// The bucket record and settings read together; the bucket must belong to `group_id`.

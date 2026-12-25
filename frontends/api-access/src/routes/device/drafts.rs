@@ -62,6 +62,10 @@ pub struct DeviceDraft {
     /// Whether a parked entry could still succeed on a later attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retryable: Option<bool>,
+    /// The RO-Crate JSON-LD of a queued create, only in the answer for a single draft.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub rocrate: Option<Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -96,6 +100,7 @@ impl From<PublishEntry> for DeviceDraft {
             attempts: None,
             last_error: None,
             retryable: None,
+            rocrate: None,
         };
         match entry.state {
             PublishState::Pending {
@@ -292,7 +297,9 @@ async fn list_drafts(
 for.
 
 **Behavior**
-- A published entry carries the realm document id it created."#,
+- A published entry carries the realm document id it created.
+- `rocrate` is the RO-Crate that was queued, so the text of a refused draft can be corrected and
+  queued again. The list leaves it out, and an edit of an existing document has none."#,
     params(("draft_id" = String, Path, description = "Local draft ULID, for example 01JDRAFT0123456789ABCDEFGH")),
     responses(
         (status = 200, description = "The queued draft and its current state", body = DeviceDraft,
@@ -304,7 +311,8 @@ for.
                 "created_at_ms": 1756000000000u64,
                 "status": "failed",
                 "last_error": "forward to holder may have applied the write",
-                "retryable": true
+                "retryable": true,
+                "rocrate": {"@context": "https://w3id.org/ro/crate/1.1/context", "@graph": []}
             })),
         (status = 400, description = "The draft id is not a ULID", body = ErrorResponse),
         (status = 404, description = "No such draft, or this node is not a user node", body = ErrorResponse),
@@ -324,7 +332,12 @@ async fn get_draft(
             InspectDraftError::NotFound => ServerError::NotFound,
             other => ServerError::InternalError(other.into()),
         })?;
-    Ok(Json(entry.into()))
+    // An edit holds no text of its own.
+    let rocrate = serde_json::from_str(&entry.jsonld).ok();
+    Ok(Json(DeviceDraft {
+        rocrate,
+        ..entry.into()
+    }))
 }
 
 #[utoipa::path(

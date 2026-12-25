@@ -11,7 +11,8 @@ use crate::metadata::model::{
     ProfileValidationResponse,
 };
 use crate::metadata::{
-    ensure_metadata_scope, forwarded_auth_token, parse_document_id, serialize_jsonld_object,
+    ensure_metadata_scope, forwarded_auth_token, parse_document_id, refused_values,
+    serialize_jsonld_object,
 };
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -215,7 +216,8 @@ pub async fn preview_profile_validation(
     let context = state.get_ctx();
     let local_node = context.net_handle.as_ref().map(|net| net.node_id());
     let preview = ProfileAssessOperation::preview(local_node, group_id, jsonld);
-    let preview = drive(preview, &context).await.map_err(ServerError::from)?;
+    let mut preview = drive(preview, &context).await.map_err(ServerError::from)?;
+    refused_values(&request.rocrate, &mut preview).await?;
     let mut response = ProfilePreviewResponse::from(preview);
     if request.public {
         let node = (state.get_realm_id(), state.get_node_id());

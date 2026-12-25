@@ -76,3 +76,49 @@ fn stored_plan_advances() {
     assert_eq!(done.checkpoint.entries_total, 1);
     assert_eq!(done.checkpoint.metadata_json, None);
 }
+
+// An import names the property names that it does not keep in its report before the plan is
+// stored, and refuses a crate with invalid values.
+#[test]
+fn left_out_named() {
+    let document = |root: serde_json::Value| {
+        let mut root = root;
+        root["@id"] = "./".into();
+        serde_json::json!({"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+            {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+                "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}, "about": {"@id": "./"}},
+            root,
+        ]})
+        .to_string()
+    };
+    let known = serde_json::json!({"@type": "Dataset", "name": "Runs", "description": "Runs",
+        "datePublished": "2026-01-01",
+        "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"}});
+    assert_eq!(unknown_hint(&document(known.clone())), Ok(None));
+    let mut unknown = known.clone();
+    unknown["sampleBatch"] = "ab".into();
+    let row = unknown_hint(&document(unknown.clone())).unwrap().unwrap();
+    assert_eq!(row.code, ReasonCode::Unsupported);
+    assert!(row.message.unwrap().ends_with(": sampleBatch"));
+
+    let mut validate = validating(Step::Federated(bucket()));
+    validate.checkpoint.metadata_json = Some(document(unknown));
+    validate.checkpoint.inspection = Some(ArchiveInspection {
+        entries: Vec::new(),
+        metadata_index: 0,
+        wrapper: None,
+        eln: false,
+    });
+    validate.next(child(Ok::<_, ImportError>(()))).unwrap();
+    assert_eq!(validate.step, Step::Hints);
+    validate.next(child(Ok::<_, JobMutationError>(()))).unwrap();
+    assert_eq!(validate.step, Step::Plan);
+
+    let mut invalid = known;
+    invalid["name"] = serde_json::json!({"@value": "Runs", "@language": "not a tag"});
+    let refused = unknown_hint(&document(invalid));
+    assert!(
+        matches!(refused, Err(ImportFailure::Validation(_))),
+        "{refused:?}"
+    );
+}

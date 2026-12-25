@@ -51,6 +51,12 @@ impl OutputWriter {
             extras: PolicyRequestExtras::operation(operation),
         })
     }
+
+    /// The operation name of the assistant tool that submits the run, if one does.
+    pub(crate) fn tool(&self) -> Option<String> {
+        let operation = &self.extras.operation;
+        (operation.starts_with("mcp:")).then(|| operation.clone())
+    }
 }
 
 /// Why a run may not write one bucket. The bucket refusals and `Denied` are verdicts; the

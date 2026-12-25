@@ -17,7 +17,7 @@ use utoipa_axum::routes;
 
 use super::wire::{AppletBody, AppletPageBody, AppletQuery, CreateAppletRequest};
 use super::{
-    applet_error, applet_id, effective_hosting, group_id, limit, require_feature, serving,
+    applet_body, applet_error, applet_id, effective_hosting, group_id, limit, require_feature,
 };
 use crate::auth::{RealmAuth, UnrestrictedAuth};
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
@@ -42,7 +42,8 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
 - Every node that holds the group's applet records answers; changes go to the applet's
   `host_node`.
 - `serving` is what the edge serves now: a live applet whose feature is switched off shows
-  `feature_paused` and comes back by itself when the feature is on again."#,
+  `feature_paused` and comes back by itself when the feature is on again. A node that does not
+  host the applet answers as far as its copy and the realm settings tell."#,
     params(AppletQuery),
     responses(
         (status = 200, description = "One page of applets", body = AppletPageBody, example = json!({
@@ -80,7 +81,7 @@ pub async fn list_applets(
     let page = drive(list, &state.get_ctx()).await.map_err(applet_error)?;
     let mut items = Vec::with_capacity(page.applets.len());
     for applet in &page.applets {
-        items.push(AppletBody::new(applet, serving(&state, applet).await?));
+        items.push(applet_body(&state, applet).await?);
     }
     Ok(Json(AppletPageBody {
         items,
@@ -159,7 +160,7 @@ pub async fn create_applet(
     let applet = drive(create, &state.get_ctx())
         .await
         .map_err(applet_error)?;
-    let body = AppletBody::new(&applet, serving(&state, &applet).await?);
+    let body = applet_body(&state, &applet).await?;
     Ok((StatusCode::CREATED, Json(body)))
 }
 
@@ -174,7 +175,10 @@ pub async fn create_applet(
 
 **Behavior**
 - `revision` rises with every change; send it back as `expected_revision` so a change made
-  meanwhile is never overwritten."#,
+  meanwhile is never overwritten.
+- `guest_deletion_at` is the first moment at which files of guests may be deleted. Only the host
+  node answers it. It is left out while no days are noted: when guests were never on, for an
+  applet that is taken down, and shortly after an update for guests that were on before."#,
     params(("applet_id" = String, Path, description = "Applet id; an unparseable id is 404")),
     responses(
         (status = 200, description = "The applet", body = AppletBody, example = json!({
@@ -203,8 +207,5 @@ pub async fn get_applet(
 ) -> ServerResult<Json<AppletBody>> {
     let read = AppletAccessOperation::new(&auth, applet_id(&id)?, Need::Read);
     let applet = drive(read, &state.get_ctx()).await.map_err(applet_error)?;
-    Ok(Json(AppletBody::new(
-        &applet,
-        serving(&state, &applet).await?,
-    )))
+    Ok(Json(applet_body(&state, &applet).await?))
 }

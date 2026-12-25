@@ -45,7 +45,8 @@ enum UpkeepPhase {
     /// The deletes of one page, counted as this kind; the phase goes on after them.
     DeleteBatch(Pruned, Box<UpkeepPhase>),
     Records(Option<Key>),
-    Sync,
+    /// The sync of an automation that was read at this revision.
+    Sync(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,7 +88,7 @@ impl AutoUpkeepOperation {
 
     fn next_repair(&mut self) -> Next<UpkeepReport> {
         if let Some(auto) = self.repair.pop() {
-            self.phase = UpkeepPhase::Sync;
+            self.phase = UpkeepPhase::Sync(auto.revision);
             return Next::Call(IoCall::child(SyncIdentityOperation::new(&auto, self.local)));
         }
         Next::Done(self.report)
@@ -130,7 +131,7 @@ impl Operation for AutoUpkeepOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<UpkeepReport>, AutomationError> {
         let cutoff = self.now_ms.saturating_sub(RETENTION_MS);
-        match std::mem::replace(&mut self.phase, UpkeepPhase::Sync) {
+        match std::mem::replace(&mut self.phase, UpkeepPhase::Sync(0)) {
             UpkeepPhase::Counters(_) => {
                 let (rows, next) = result.page()?;
                 let dead: Vec<_> = rows
@@ -214,7 +215,9 @@ impl Operation for AutoUpkeepOperation {
                 let (rows, next) = result.page()?;
                 for (_, value) in rows {
                     let auto = Automation::from_bytes(&value)?;
-                    if auto.needs_identity_sync() && auto.granter().is_some() {
+                    // One in step may hold rights that only an ended firing needed.
+                    let holds = auto.needs_identity_sync() || auto.role_id.is_some();
+                    if holds && auto.granter().is_some() {
                         self.repair.push(auto);
                     }
                 }
@@ -223,8 +226,9 @@ impl Operation for AutoUpkeepOperation {
                     None => Ok(self.next_repair()),
                 }
             }
-            UpkeepPhase::Sync => {
-                if result.child::<Automation, AutomationError>()?.is_ok() {
+            UpkeepPhase::Sync(revision) => {
+                let synced = result.child::<Automation, AutomationError>()?;
+                if synced.is_ok_and(|auto| auto.revision != revision) {
                     self.report.repaired += 1;
                 }
                 Ok(self.next_repair())

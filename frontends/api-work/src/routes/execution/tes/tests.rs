@@ -2764,3 +2764,34 @@ fn resubmits_nextflow_task() {
         .count();
     assert_eq!(added, 1);
 }
+
+#[test]
+fn projects_directory_input() {
+    let group = Ulid::from_bytes([5u8; 16]);
+    let mut task = sample_task(group);
+    task.inputs = vec![TesInput {
+        url: Some("s3://src/reads".to_string()),
+        path: "/in/reads".to_string(),
+        kind: TesFileType::Directory,
+        ..Default::default()
+    }];
+    let (spec, _) = map_execution_spec(&task, None, ExecutionTarget::Realm).unwrap();
+    assert_eq!(spec.inputs[0].dest_key, "in/reads/");
+    let record = execution_record(JobId::from_bytes([7u8; 16]), user(2), spec);
+    let mut projected = project_task(
+        &record,
+        &TaskDetails::default(),
+        TesView::Full,
+        ("http://x", realm()),
+    );
+    assert_eq!(projected.inputs[0].kind, TesFileType::Directory);
+    projected.id = None;
+    projected.state = None;
+    projected.logs.clear();
+    projected.creation_time = None;
+    for key in DERIVED_TAG_KEYS {
+        projected.tags.remove(key);
+    }
+    let (again, _) = map_execution_spec(&projected, None, ExecutionTarget::Realm).unwrap();
+    assert_eq!(again.inputs[0].dest_key, "in/reads/");
+}

@@ -153,6 +153,13 @@ pub fn submission_key(applet_id: Ulid, version_id: Ulid) -> Key {
     Key::from(row)
 }
 
+/// Prefix covering all submission receipts of `applet_id`, oldest version first.
+pub fn submission_prefix(applet_id: Ulid) -> Key {
+    let mut row = vec![SUBMISSION_ROW];
+    row.extend_from_slice(&applet_id.to_bytes());
+    Key::from(row)
+}
+
 /// Prefix covering all runs started by `visitor` under `applet_id`, newest first.
 pub fn visitor_run_prefix(applet_id: Ulid, visitor: &str) -> Key {
     let mut row = Vec::with_capacity(18 + visitor.len());
@@ -501,6 +508,7 @@ impl Applet {
             self.pending = None;
             return Ok(());
         };
+        self.alive()?;
         let entry = (self.versions.iter_mut())
             .find(|entry| entry.version == version)
             .ok_or(TransitionError::NoVersion)?;

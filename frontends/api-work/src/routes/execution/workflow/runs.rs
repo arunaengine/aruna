@@ -284,12 +284,25 @@ pub async fn start_run(
     headers: HeaderMap,
     JsonBody(request): JsonBody<WorkflowRunRequest>,
 ) -> ServerResult<(StatusCode, Json<WorkflowRunBody>)> {
+    let key = idempotency_key(&headers)?;
+    start_for(&state, &auth, bearer, key, request, None).await
+}
+
+pub async fn start_for(
+    state: &ServerState,
+    auth: &aruna_core::structs::identity::auth::AuthContext,
+    bearer: Option<crate::auth::ValidatedBearer>,
+    key: Option<String>,
+    request: WorkflowRunRequest,
+    tool: Option<String>,
+) -> ServerResult<(StatusCode, Json<WorkflowRunBody>)> {
     let token = crate::jobs::forwarded_job_auth(bearer)?;
-    let request = run_request(&state, request, idempotency_key(&headers)?)?;
+    let request = run_request(state, request, key)?;
     let node = (state.get_node_id(), state.get_realm_id());
-    let start = StartRunOperation::new(&auth, node, request)
+    let start = StartRunOperation::new(auth, node, request)
         .with_token(token)
-        .with_disabled_features(state.disabled_features());
+        .with_disabled_features(state.disabled_features())
+        .for_tool(tool);
     let admitted = drive(start, &state.get_ctx())
         .await
         .map_err(catalog_error)?;
@@ -656,8 +669,7 @@ pub async fn resume_run(
     >,
     Path(run): Path<String>,
 ) -> ServerResult<(StatusCode, Json<WorkflowRunBody>)> {
-    let token = crate::jobs::forwarded_job_auth(bearer)?;
-    follow(&state, &auth, token, &run, Follow::Resume).await
+    follow_for(&state, &auth, bearer, &run, Follow::Resume, None).await
 }
 
 #[utoipa::path(
@@ -708,23 +720,25 @@ pub async fn repeat_run(
     >,
     Path(run): Path<String>,
 ) -> ServerResult<(StatusCode, Json<WorkflowRunBody>)> {
-    let token = crate::jobs::forwarded_job_auth(bearer)?;
-    follow(&state, &auth, token, &run, Follow::Repeat).await
+    follow_for(&state, &auth, bearer, &run, Follow::Repeat, None).await
 }
 
-async fn follow(
+pub async fn follow_for(
     state: &ServerState,
     auth: &aruna_core::structs::identity::auth::AuthContext,
-    token: Option<aruna_core::metadata::AuthToken>,
+    bearer: Option<crate::auth::ValidatedBearer>,
     run: &str,
     how: Follow,
+    tool: Option<String>,
 ) -> ServerResult<(StatusCode, Json<WorkflowRunBody>)> {
+    let token = crate::jobs::forwarded_job_auth(bearer)?;
     let run = run_id(run)?;
     let node = (state.get_node_id(), state.get_realm_id());
     let follow = FollowRunOperation::new(auth, node, run, how)
         .with_token(token)
         .with_heard(heard_nodes(state))
-        .with_disabled_features(state.disabled_features());
+        .with_disabled_features(state.disabled_features())
+        .for_tool(tool);
     let record = drive(follow, &state.get_ctx())
         .await
         .map_err(catalog_error)?;

@@ -15,6 +15,7 @@ use aruna_core::structs::storage::abe::{AbeError, AbeParameters, EnvelopeArchive
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_ops_identity::abe::envelope::EnvelopeOperation;
 use aruna_ops_identity::abe::{KeyAction, KeyError, KeyOperation, KeyResult};
+use aruna_ops_identity::users::read_document::PersonAccountsOperation;
 use aruna_runner::driver::{DriverContext, drive, drive_retry};
 use axum::extract::{Query, State};
 use axum::{Extension, Json};
@@ -114,9 +115,13 @@ pub async fn drive_key(
     context: &DriverContext,
 ) -> Result<KeyResult, KeyError> {
     let seed = Ulid::generate().to_bytes();
+    let person = PersonAccountsOperation::new(auth.user_id);
+    let mut merged = (drive(person, context).await).map_err(|_| KeyError::Storage)?;
+    merged.retain(|account| *account != auth.user_id);
     let build = || {
         let now = aruna_clock::unix_timestamp_millis();
         KeyOperation::new(bucket.clone(), auth.clone(), node, action.clone(), now)
+            .merged(merged.clone())
     };
     drive_retry(build, context, &seed).await
 }

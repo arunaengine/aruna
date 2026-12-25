@@ -31,6 +31,7 @@ pub mod identifier_lookup;
 pub mod iri_index;
 #[cfg(test)]
 mod label_tests;
+pub mod left_out;
 pub mod list_documents;
 pub mod listing_page;
 pub mod live_records;

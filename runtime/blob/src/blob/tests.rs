@@ -4718,6 +4718,9 @@ mod outage;
 #[path = "reserve_tests.rs"]
 mod reserve;
 
+#[path = "outboard_tests.rs"]
+mod outboard;
+
 #[tokio::test]
 #[ignore = "requires a real S3 endpoint (ARUNA_TEST_S3_* variables)"]
 async fn s3_copies_plain() {

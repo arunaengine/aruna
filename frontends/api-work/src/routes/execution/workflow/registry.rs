@@ -147,6 +147,15 @@ pub async fn create_workflow(
     RealmAuth(auth): RealmAuth,
     JsonBody(request): JsonBody<CreateWorkflowRequest>,
 ) -> ServerResult<(StatusCode, Json<WorkflowCreated>)> {
+    create_for(&state, &auth, request, None).await
+}
+
+pub async fn create_for(
+    state: &ServerState,
+    auth: &aruna_core::structs::identity::auth::AuthContext,
+    request: CreateWorkflowRequest,
+    tool: Option<String>,
+) -> ServerResult<(StatusCode, Json<WorkflowCreated>)> {
     let group_id = ulid(&request.group_id, "group_id")?;
     let input = NewWorkflow {
         group_id,
@@ -156,8 +165,9 @@ pub async fn create_workflow(
         visibility: request.visibility.unwrap_or_default().into(),
         source: source_input(request.source)?,
     };
-    let create = CreateWorkflowOperation::new(&auth, state.get_node_id(), input)
-        .with_disabled_features(state.disabled_features());
+    let create = CreateWorkflowOperation::new(auth, state.get_node_id(), input)
+        .with_disabled_features(state.disabled_features())
+        .for_tool(tool);
     let created = drive(create, &state.get_ctx())
         .await
         .map_err(catalog_error)?;
@@ -345,6 +355,15 @@ pub async fn validate_workflow(
     RealmAuth(auth): RealmAuth,
     JsonBody(request): JsonBody<ValidateRequest>,
 ) -> ServerResult<Json<ValidateResponse>> {
+    validate_for(&state, &auth, request, None).await
+}
+
+pub async fn validate_for(
+    state: &ServerState,
+    auth: &aruna_core::structs::identity::auth::AuthContext,
+    request: ValidateRequest,
+    tool: Option<String>,
+) -> ServerResult<Json<ValidateResponse>> {
     let files =
         (request.files.into_iter().map(SourceFileBody::decoded)).collect::<Result<_, _>>()?;
     let draft = Draft {
@@ -360,7 +379,9 @@ pub async fn validate_workflow(
         git: request.git.map(git_input),
         objects: request.objects.map(objects_input).transpose()?,
     };
-    let validate = ValidateDraftOperation::new(&auth, draft).with_node(state.get_node_id());
+    let validate = ValidateDraftOperation::new(auth, draft)
+        .with_node(state.get_node_id())
+        .for_tool(tool);
     let report = drive(validate, &state.get_ctx())
         .await
         .map_err(catalog_error)?;

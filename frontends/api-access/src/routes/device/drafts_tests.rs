@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{DeviceDraft, preview_draft};
+use super::{DeviceDraft, get_draft, list_drafts, preview_draft};
 use crate::auth::OwnerAuth;
 use crate::error::{JsonBody, ServerError};
 use crate::metadata::model::ProfilePreviewRequest;
@@ -13,13 +13,14 @@ use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
 use aruna_core::structs::identity::auth::{Actor, AuthContext, NodeCapabilities};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::user::id::UserId;
+use aruna_ops_data::device::enqueue_draft::{EnqueueDraftInput, EnqueueDraftOperation};
 use aruna_ops_data::device::publish_queue::{PublishEntry, PublishState};
-use aruna_runner::driver::DriverContext;
+use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_scheduler::TaskHandle;
 use aruna_storage::storage::memory::MemoryStorage;
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use std::sync::Arc;
 use ulid::Ulid;
 
@@ -151,6 +152,33 @@ fn entry() -> PublishEntry {
         "{}".to_string(),
         aruna_clock::unix_timestamp_millis(),
     )
+}
+
+#[tokio::test]
+async fn draft_keeps_text() {
+    // The owner reads the text of one draft back, also when the realm refused it for good.
+    let (_dir, state, auth) = user_node().await;
+    let mut refused = entry();
+    refused.jsonld = r#"{"@graph":[{"@id":"./","name":"Offline"}]}"#.to_string();
+    refused.state = PublishState::Failed {
+        reason: "denied".to_string(),
+        retryable: false,
+        document_id: None,
+    };
+    let draft_id = refused.draft_id.to_string();
+    let queue = EnqueueDraftOperation::new(EnqueueDraftInput { entry: refused });
+    drive(queue, &state.get_ctx()).await.unwrap();
+
+    let owner = OwnerAuth(auth.clone());
+    let Json(draft) = get_draft(State(state.clone()), owner, Path(draft_id))
+        .await
+        .unwrap();
+    assert_eq!(draft.status, "failed");
+    let text = serde_json::json!({"@graph": [{"@id": "./", "name": "Offline"}]});
+    assert_eq!(draft.rocrate, Some(text));
+    let Json(listed) = list_drafts(State(state), OwnerAuth(auth)).await.unwrap();
+    assert_eq!(listed.drafts.len(), 1);
+    assert!(listed.drafts[0].rocrate.is_none());
 }
 
 #[test]

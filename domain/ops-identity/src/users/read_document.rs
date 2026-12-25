@@ -77,6 +77,46 @@ impl Operation for ReadUserOperation {
     }
 }
 
+/// The accounts of one person: those merged into `user_id`, then the account itself. A merge counts
+/// only when both records name it, so no account claims another one alone.
+#[derive(Debug, PartialEq)]
+pub struct PersonAccountsOperation {
+    user_id: UserId,
+    listed: bool,
+}
+
+impl PersonAccountsOperation {
+    pub fn new(user_id: UserId) -> Self {
+        let listed = false;
+        Self { user_id, listed }
+    }
+}
+
+impl Operation for PersonAccountsOperation {
+    type Output = Vec<UserId>;
+    type Error = ReadUserError;
+
+    fn first(&mut self) -> Result<Next<Vec<UserId>>, ReadUserError> {
+        let user_id = self.user_id;
+        let row = read_row(&DocumentTarget::User { user_id });
+        Ok(Next::Call(IoCall::Read(vec![row])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Vec<UserId>>, ReadUserError> {
+        let rows = result.values()?.into_iter().flatten();
+        let users = (rows.map(|row| User::from_bytes(&row))).collect::<Result<Vec<_>, _>>()?;
+        if !std::mem::replace(&mut self.listed, true) {
+            // A user of another realm has no record here.
+            let merged = users.iter().flat_map(User::merged_user_ids);
+            let rows = merged.map(|user_id| read_row(&DocumentTarget::User { user_id }));
+            return Ok(Next::Call(IoCall::Read(rows.collect())));
+        }
+        let merged = (users.iter()).filter(|user| user.merged_into() == Some(self.user_id));
+        let accounts = merged.map(|user| user.user_id).chain([self.user_id]);
+        Ok(Next::Done(accounts.collect()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

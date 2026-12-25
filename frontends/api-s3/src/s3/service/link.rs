@@ -26,6 +26,7 @@ use s3s::{S3Response, S3Result, s3_error};
 use super::ArunaS3Service;
 use super::object::object_range_request;
 use super::reads::ReadConditions;
+use super::response::ObjectResponseFields;
 use crate::s3::error::IntoS3Error;
 
 pub(in crate::s3::service) fn link_error(error: LinkError) -> s3s::S3Error {
@@ -94,6 +95,14 @@ impl ArunaS3Service {
         .map_err(link_error)
     }
 
+    /// The headers of a link, as HEAD and the listings show it: what is set on the link itself wins
+    /// over what its target recorded, and the date is that of the target.
+    pub(super) fn link_fields(&self, linked: &LinkedVersion) -> ObjectResponseFields {
+        let (metadata, refreshed) = (Some(&linked.metadata), Some(linked.last_refresh));
+        let recorded = Some(&linked.recorded);
+        self.build_response_fields(None, None, metadata, recorded, refreshed, None)
+    }
+
     /// A GetObject of a link: the target's bytes, or the asked range of them. `If-Match` holds
     /// against the recorded target, so a read after a relink fails instead of mixing targets.
     pub(super) async fn follow_get(
@@ -143,11 +152,7 @@ impl ArunaS3Service {
         let blob = drive(read, &self.state).await.map_err(link_error)?;
         let e_tag =
             (recorded.etag.as_ref()).map(|etag| ETag::Strong(etag.trim_matches('"').to_string()));
-        // As on HEAD, what is set on the link itself wins over what its target recorded.
-        let metadata = Some(&linked.metadata);
-        let (refreshed, created) = (Some(linked.last_refresh), Some(linked.created_at));
-        let fields =
-            self.build_response_fields(None, None, metadata, Some(recorded), refreshed, created);
+        let fields = self.link_fields(linked);
         // If-Match held above; the other validators decide once the target admitted the read.
         conditions.check(|_| true, e_tag.as_ref(), fields.last_modified.as_ref())?;
         let length = match &resolved {

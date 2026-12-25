@@ -48,6 +48,11 @@ pub enum AdminAuditAction {
     PluginRunRetried,
     /// A group admin dropped the held end of a plugin job, so no `job_finished` run follows.
     PluginCompletionDropped,
+    /// The node deleted `files` files that guests handed to an applet, as their days were over.
+    GuestFilesDeleted {
+        applet_id: Ulid,
+        files: u64,
+    },
 }
 
 /// One use of a secret by the install a row names: how it is delivered, the run it is for,

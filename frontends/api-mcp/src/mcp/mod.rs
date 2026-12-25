@@ -33,6 +33,7 @@ mod forward;
 mod metadata;
 mod notebooks;
 mod objects;
+mod owners;
 mod plugins;
 mod prompts;
 mod resources;
@@ -247,18 +248,34 @@ pub(crate) async fn authorize_tool(
     crate::auth::ensure_permission_with(state, auth, path, permission, extras).await
 }
 
-/// Self-scoped tools mirror REST routes that carry no permission path: only
-/// the realm deny policies apply, and unreadable policy state refuses.
+/// Self-scoped tools mirror REST routes that carry no permission path: the policies of the realm
+/// apply, then those of each group the input names. Unreadable policy state refuses.
 pub(crate) async fn authorize_self(
     state: &ServerState,
     auth: &aruna_core::structs::identity::auth::AuthContext,
     permission: aruna_core::structs::identity::auth::Permission,
     extras: aruna_core::request_policy::PolicyRequestExtras,
 ) -> Result<(), crate::error::ServerError> {
+    let own = format!("u/{}", auth.user_id);
+    ask_policies(state, auth, own, &permission, extras.clone()).await?;
+    for scope in owners::named_scopes(state, auth, &extras).await? {
+        ask_policies(state, auth, scope, &permission, extras.clone()).await?;
+    }
+    Ok(())
+}
+
+/// Refuses a tool that a policy of the realm, or of the group whose `scope` it is, forbids.
+async fn ask_policies(
+    state: &ServerState,
+    auth: &aruna_core::structs::identity::auth::AuthContext,
+    scope: String,
+    permission: &aruna_core::structs::identity::auth::Permission,
+    extras: aruna_core::request_policy::PolicyRequestExtras,
+) -> Result<(), crate::error::ServerError> {
     let realm_id = state.get_realm_id();
     let request = aruna_core::request_policy::policy_request_with(
-        &format!("/{realm_id}/u/{}", auth.user_id),
-        &permission,
+        &format!("/{realm_id}/{scope}"),
+        permission,
         Some(auth),
         extras,
     );

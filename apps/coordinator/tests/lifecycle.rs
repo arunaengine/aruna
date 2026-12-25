@@ -30,6 +30,7 @@ pub fn snakemake_start() -> RunStartPayload {
         max_pending: Some(4),
         prior_log_pages: Vec::new(),
         step_settings: BTreeMap::new(),
+        step_names: BTreeMap::new(),
         output_prefix: Some("aruna://delivered".into()),
         gathers_files: true,
     }
@@ -716,4 +717,75 @@ outputs:
             .any(|(a, d)| a.starts_with("s3://results/folder/a%253Fb") && *d == e_digest),
         "expected verified a%3Fb digest: {hashed:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lowered_step_settings() {
+    use aruna_workflow_contract::{PreflightKind, PreflightResult};
+
+    let tool_files = [
+        ("tools/reverse.yaml", REVERSE_TOOL),
+        ("tools/shout.yaml", SHOUT_TOOL),
+    ];
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Preflight, "pre-lower-run").await;
+    let mut catalog_tools = Vec::new();
+    for entry in ["tools/reverse.yaml", "tools/shout.yaml"] {
+        let extracted = host
+            .preflight(PreflightKind::ExtractTools {
+                source: source(&tool_files),
+                language: None,
+                entrypoint: entry.into(),
+            })
+            .await
+            .expect("tool extracts");
+        let PreflightResult::ExtractTools { tools } = extracted else {
+            panic!("unexpected extract result");
+        };
+        catalog_tools.extend(tools);
+    }
+    let lowered = host
+        .preflight(PreflightKind::LowerComposed {
+            uwe_yaml: COMPOSED.into(),
+            catalog_tools,
+            tool_files: source(&tool_files),
+        })
+        .await
+        .expect("composed lowers");
+    let PreflightResult::LowerComposed(lowering) = lowered else {
+        panic!("unexpected lowering result");
+    };
+    host.shutdown().await.expect("a clean end");
+
+    let wir = lowering.wir_json.expect("a wir document").to_string();
+    let mut files = vec![("workflow.wir.json", wir.as_str())];
+    files.extend(tool_files);
+    let mut workflow = source(&files);
+    workflow.files.extend(lowering.files);
+    let mut start = snakemake_start();
+    start.source = workflow;
+    start.entrypoint = "workflow.wir.json".into();
+    start.language = Some(WorkflowLanguage::Wir);
+    start.network_isolated = false;
+    start.inputs = json!({"text": INPUT});
+    start.step_settings = lowering.step_settings;
+    start.step_names = lowering.step_names;
+
+    let node = finished_run("run-lowered", start, input_node()).await;
+    let first = node
+        .tasks
+        .iter()
+        .find(|t| t.step_id == "reverse")
+        .expect("reverse");
+    assert!(
+        first.step_settings.is_some(),
+        "lowered step keeps aruna settings"
+    );
+    assert_eq!(first.resources.cpus, 2);
+    assert!(!first.network_allowed);
+    let second = node
+        .tasks
+        .iter()
+        .find(|t| t.step_id == "shout")
+        .expect("shout");
+    assert_eq!(second.site.as_deref(), Some("giessen"));
 }

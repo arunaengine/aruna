@@ -689,6 +689,7 @@ mod tests {
                 local: node(1),
                 path_restrictions: None,
                 session: None,
+                tool: None,
             },
             submission_id: SubmissionId([4; 32]),
             expires_at: 10,

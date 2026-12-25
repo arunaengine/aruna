@@ -13,7 +13,7 @@ use crate::metadata::model::{
 use crate::metadata::{
     commit_message, crate_entities, ensure_readable_files, forwarded_auth_token,
     local_write_record, parse_document_id, run_create_metadata, run_document_list,
-    serialize_jsonld_object, with_global_ids,
+    serialize_jsonld_object, unknown_properties, with_global_ids,
 };
 use crate::server::state::ServerState;
 use aruna_core::metadata::api::CreateDocumentPayload;
@@ -58,6 +58,9 @@ a holder that re-runs both checks under the caller's own token.
   default storage location applies, with `<document id>/` appended to its prefix; its bucket must
   exist on this node, belong to the group and allow WRITE. When this node cannot record the location for the new document, the
   document is still created; check it with `GET /metadata/{document_id}/storage-location`.
+
+- A property name of a full RO-Crate that no context defines is not kept. `unknown_properties` in
+  the answer names the first 50 and how many there are; it is left out when there are none.
 
 **Limits**: the document path is normalized before use and must not be empty. `message` is plain
 text of at most 4096 bytes after trimming; an empty message counts as none."#,
@@ -135,7 +138,7 @@ text of at most 4096 bytes after trimming; an empty message counts as none."#,
                 )
             )
         ),
-        (status = 400, description = "Malformed body, unknown fields, a group id that is not a ULID, an empty document path, a message over 4096 bytes or with control characters other than line breaks and tabs, a non-object RO-Crate, an invalid storage location bucket or prefix, a Profile root (prof:Profile) at a path outside profiles/, or RO-Crate validation violations, which are listed in the error body", body = ErrorResponse),
+        (status = 400, description = "Malformed body, unknown fields, a group id that is not a ULID, an empty document path, a message over 4096 bytes or with control characters other than line breaks and tabs, a non-object RO-Crate, an invalid storage location bucket or prefix, a Profile root (prof:Profile) at a path outside profiles/, or RO-Crate validation violations, which are listed in the error body: also types, language tags and property addresses that are not valid", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the group's metadata path, the new document's path or the chosen storage location", body = ErrorResponse),
         (status = 404, description = "The chosen storage location names a bucket this node does not have", body = ErrorResponse),
         (status = 409, description = "Concurrent create conflict; the create was not accepted and may be retried. Or the group's default storage location is unusable on this node, which the message explains; choose a storage location or change the group default", body = ErrorResponse),
@@ -159,6 +162,10 @@ pub async fn create_metadata_document(
     }
     .map(|location| location.location())
     .transpose()?;
+    let unknown = match &request {
+        CreateMetadataRequest::Scaffold(_) => None,
+        CreateMetadataRequest::RoCrate(request) => unknown_properties(&request.rocrate).await?,
+    };
     let (group_id, path, public, payload) = match request {
         CreateMetadataRequest::Scaffold(request) => (
             parse_group_id(&request.group_id)?,
@@ -218,7 +225,7 @@ pub async fn create_metadata_document(
     Ok((
         StatusCode::CREATED,
         Json(CreateMetadataResponse {
-            summary: MetadataDocumentSummary::from(&result),
+            summary: MetadataDocumentSummary::saved(&result, unknown),
         }),
     ))
 }

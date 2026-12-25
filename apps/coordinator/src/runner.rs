@@ -94,7 +94,7 @@ async fn prepare_and_run(
         root: workspace.path().to_owned(),
     };
     store.replay_log_pages(&payload.prior_log_pages, &relocation)?;
-    let steps = composed::step_matches(&workspace.entry, &step_settings)
+    let steps = composed::step_matches(&workspace.entry, &step_settings, &payload.step_names)
         .map_err(ContractError::workflow)?;
     let allowed_steps = composed::allowed_network_steps(&steps).map_err(ContractError::workflow)?;
     let backend = CoordinatorBackend::new(

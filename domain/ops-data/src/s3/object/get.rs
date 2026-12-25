@@ -307,7 +307,6 @@ pub struct LinkedVersion {
     pub source: VersionSourceBinding,
     pub recorded: SourceMetadata,
     pub last_refresh: SystemTime,
-    pub created_at: SystemTime,
     pub metadata: HashMap<String, String>,
 }
 
@@ -716,7 +715,6 @@ impl GetObjectOperation {
                         source,
                         recorded: cached_metadata,
                         last_refresh,
-                        created_at: version.created_at,
                         metadata: version.metadata,
                     };
                     return Err(GetObjectError::Link(Box::new(linked)));

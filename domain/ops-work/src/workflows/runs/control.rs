@@ -47,6 +47,7 @@ pub enum Follow {
 pub struct FollowRunOperation {
     auth: AuthContext,
     token: Option<AuthToken>,
+    tool: Option<String>,
     node: (NodeId, RealmId),
     disabled_features: BTreeSet<Feature>,
     /// The nodes with a fresh heartbeat, as the caller saw them; `None` while not yet known.
@@ -182,6 +183,7 @@ impl FollowRunOperation {
         Self {
             auth: auth.clone(),
             token: None,
+            tool: None,
             node,
             disabled_features: BTreeSet::new(),
             heard: Some(BTreeSet::new()),
@@ -206,6 +208,12 @@ impl FollowRunOperation {
     /// Supplies the caller's bearer token for resolving remote pinned inputs on repeat or resume.
     pub fn with_token(mut self, token: Option<AuthToken>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// Judges input, folder and output bucket policies for `tool` in addition to `rest`.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
         self
     }
 
@@ -368,7 +376,8 @@ impl FollowRunOperation {
         let mut start = StartRunOperation::new(&self.auth, self.node, request)
             .in_lineage(lineage)
             .with_token(self.token.clone())
-            .with_disabled_features(self.disabled_features.clone());
+            .with_disabled_features(self.disabled_features.clone())
+            .for_tool(self.tool.clone());
         let mut directory_pins = Vec::new();
         for mut pin in source.directory_pins.clone() {
             if source.node_id != self.node.0 {

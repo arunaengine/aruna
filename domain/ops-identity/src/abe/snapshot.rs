@@ -35,7 +35,8 @@ pub(super) struct Snapshot {
     pub checks: [Vec<RequestPolicy>; 2],
 }
 impl KeyOperation {
-    pub(super) fn snapshot_read(&mut self, values: Vec<Option<Value>>) -> Result<(), KeyError> {
+    pub(super) fn snapshot_read(&mut self, mut values: Vec<Option<Value>>) -> Result<(), KeyError> {
+        let merged = values.split_off(values.len().saturating_sub(self.merged.len()));
         if !matches!(values.len(), 8 | 9) {
             return Err(AbeError::Context.into());
         }
@@ -77,12 +78,12 @@ impl KeyOperation {
         );
         let admin = holders.contains(&self.auth.user_id);
         holders.insert(info.created_by);
-        let explicit = values[6]
-            .as_ref()
-            .map(|v| BucketHolder::from_bytes(v))
-            .transpose()
-            .map_err(|_| AbeError::Context)?
-            .is_some_and(|h| h.user_id == self.auth.user_id && h.origin == HolderOrigin::Explicit);
+        let own = |user| user == self.auth.user_id || self.merged.contains(&user);
+        let mut explicit = false;
+        for row in values[6].iter().chain(merged.iter().flatten()) {
+            let holder = BucketHolder::from_bytes(row).map_err(|_| AbeError::Context)?;
+            explicit |= own(holder.user_id) && holder.origin == HolderOrigin::Explicit;
+        }
         let recipient = self.recipient();
         let user = values[7].as_deref().map(User::from_bytes).transpose();
         let deactivated = user
@@ -134,7 +135,7 @@ impl KeyOperation {
             epoch,
             revisions,
             rules,
-            holder: info.created_by == self.auth.user_id || admin || explicit,
+            holder: own(info.created_by) || admin || explicit,
             holders,
             policies,
             due: values.get(8).is_some_and(Option::is_some),

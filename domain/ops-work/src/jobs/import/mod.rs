@@ -196,15 +196,15 @@ fn transfer_failure(error: super::repository::TransferError) -> ImportFailure {
     }
 }
 
-/// Rejects a crate that would fail validation before anything is written.
-/// Every rewritten identifier is known here, and the literal placeholder content
+/// Rejects a crate that would fail validation before anything is written, else answers it as it
+/// will be stored. Every rewritten identifier is known here, and the literal placeholder content
 /// hash cannot change the graph the validator walks.
 fn preflight_crate(
     spec: &ImportRoCrateSpec,
     node_id: NodeId,
     value: serde_json::Value,
     entries: &[ImportEntryPlan],
-) -> Result<(), ImportFailure> {
+) -> Result<String, ImportFailure> {
     let mut targets = HashMap::new();
     for entry in entries {
         let Some(file_id) = entry.described_id.clone() else {
@@ -222,7 +222,7 @@ fn preflight_crate(
         );
     }
     rewrite_document(value, &targets)
-        .map(|_| ())
+        .map(|rewritten| rewritten.jsonld)
         .map_err(validation_failure)
 }
 

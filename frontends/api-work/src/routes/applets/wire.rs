@@ -105,6 +105,7 @@ pub struct GuestBody {
     pub file_bytes: u64,
     pub hourly: u32,
     pub daily: u32,
+    /// Days after which the files of guests are deleted.
     pub expiry_days: u32,
 }
 
@@ -174,9 +175,18 @@ pub struct AppletBody {
     pub grants: GrantsBody,
     pub embedding: EmbeddingBody,
     pub guests: Option<GuestBody>,
+    /// The first moment at which files of guests may be deleted, also after guests were switched
+    /// off; left out when no days were noted yet, for an applet that is taken down and by nodes
+    /// that do not host it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_deletion_at: Option<String>,
     pub domains: Vec<DomainBody>,
     pub pending: Option<PendingBody>,
     pub account: Option<String>,
+    /// Set for a paused applet whose account was switched off by a person. It stays off until an
+    /// administrator of the group starts the applet again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_off: bool,
     pub created_by: String,
     pub created_at: String,
     /// Raised by every change; send it back as `expected_revision` to change the applet.
@@ -504,8 +514,9 @@ fn pending_body(request: &ApprovalRequest) -> PendingBody {
 }
 
 impl AppletBody {
-    /// The record as callers see it, with the serving state of this moment.
-    pub fn new(applet: &Applet, serving: Serving) -> Self {
+    /// The record as callers see it, with the serving state of this moment and the first moment
+    /// a file of a guest may go.
+    pub fn new(applet: &Applet, serving: Serving, guest_deletion_ms: Option<u64>) -> Self {
         Self {
             applet_id: applet.applet_id.to_string(),
             group_id: applet.group_id.to_string(),
@@ -525,9 +536,11 @@ impl AppletBody {
                 origins: applet.embedding.origins.clone(),
             },
             guests: applet.guests.as_ref().map(GuestBody::from),
+            guest_deletion_at: guest_deletion_ms.map(rfc3339),
             domains: applet.domains.iter().map(domain_body).collect(),
             pending: applet.pending.as_ref().map(pending_body),
             account: applet.account.map(|account| account.to_string()),
+            account_off: false,
             created_by: applet.created_by.to_string(),
             created_at: rfc3339(applet.created_at_ms),
             revision: applet.revision,

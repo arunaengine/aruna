@@ -46,6 +46,10 @@ impl Lifecycle {
     }
 }
 
+/// The text of the [`PauseReason::Error`] of an automation whose account a person switched off. A
+/// variant of its own could not be read by an older version.
+pub const ACCOUNT_OFF: &str = "its account was switched off";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PauseReason {
     Owner,

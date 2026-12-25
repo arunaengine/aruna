@@ -79,7 +79,8 @@ fn exported(export: &ExportMetadataResult, metadata_bytes: u64) -> ExportTurn {
             let reply = MetadataTransportMessage::ForwardedExport { result };
             Ok(Next::Done((reply, Some(bytes))))
         }
-        _ => refused(MetadataReadError::Unavailable),
+        Ok(_) => refused(MetadataReadError::TooLarge),
+        Err(_) => refused(MetadataReadError::Unavailable),
     }
 }
 

@@ -81,10 +81,13 @@ pub struct RunPlan {
 pub struct PlanRunOperation {
     auth: AuthContext,
     token: Option<AuthToken>,
+    tool: Option<String>,
     node: IngressNode,
     request: RunRequest,
     source: Option<(WorkflowSource, String, Option<WorkflowLanguage>)>,
     settings: BTreeMap<String, ArunaStepSettings>,
+    /// The names that the tasks of each step of a composed workflow carry.
+    step_names: BTreeMap<String, Vec<String>>,
     pending_inputs: Vec<PinnedInput>,
     plan: RunPlan,
     tasks: Vec<SimTask>,
@@ -93,6 +96,8 @@ pub struct PlanRunOperation {
     planned: BTreeMap<PreviewKey, Option<ExecutionPlan>>,
     seeds: VecDeque<(u64, String)>,
     cached: BTreeSet<u64>,
+    /// A node with saved results did not answer, so only this one is asked for the others.
+    nearby: bool,
     step: PlanStep,
 }
 
@@ -184,6 +189,7 @@ impl Operation for PlanRunOperation {
                 };
                 self.source = Some((source, WIR_ENTRY.into(), Some(WorkflowLanguage::Wir)));
                 self.settings = lowering.step_settings;
+                self.step_names = lowering.step_names;
                 self.next_input()
             }
             PlanStep::Inputs => {
@@ -232,8 +238,11 @@ impl Operation for PlanRunOperation {
             },
             PlanStep::Preview(key) => self.previewed(key, result),
             PlanStep::Cache(id) => {
-                if let Ok(Some(_)) = result.child::<Option<CacheHit>, CatalogError>()? {
-                    self.cached.insert(id);
+                match result.child::<Option<CacheHit>, CatalogError>()? {
+                    Ok(Some(_)) => _ = self.cached.insert(id),
+                    Ok(None) => {}
+                    // A preview waits for a silent node only once.
+                    Err(_) => self.nearby = true,
                 }
                 self.next_seed()
             }
@@ -255,10 +264,12 @@ impl PlanRunOperation {
         Self {
             auth: auth.clone(),
             token: None,
+            tool: None,
             node,
             request,
             source: None,
             settings: BTreeMap::new(),
+            step_names: BTreeMap::new(),
             pending_inputs,
             plan: RunPlan::default(),
             tasks: Vec::new(),
@@ -267,12 +278,19 @@ impl PlanRunOperation {
             planned: BTreeMap::new(),
             seeds: VecDeque::new(),
             cached: BTreeSet::new(),
+            nearby: false,
             step: PlanStep::Group,
         }
     }
 
     pub fn with_token(mut self, token: Option<AuthToken>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// Judges pinned input bucket policies for `tool` in addition to `rest`.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
         self
     }
 
@@ -353,7 +371,9 @@ impl PlanRunOperation {
                 local,
                 (&input.bucket, &input.key),
                 Permission::READ,
-            );
+            )
+            .for_tool(self.tool.clone())
+            .at_version(input.version_id);
             self.step = PlanStep::Inputs;
             return Ok(Next::Call(IoCall::child(access)));
         }
@@ -411,7 +431,7 @@ impl PlanRunOperation {
                 self.markers.insert(id);
             }
             let step = task["step"].as_str().unwrap_or_default().to_owned();
-            let settings = self.settings.get(&step);
+            let settings = self.settings_for(&step);
             let vault = self.vault_need(task);
             self.tasks.push(SimTask {
                 id,
@@ -479,9 +499,24 @@ impl PlanRunOperation {
         VaultNeed::Known(bound)
     }
 
+    /// The settings of the tasks named `step`, found as a run finds them. Steps that share a name
+    /// but not their settings give none, and a run refuses them.
+    fn settings_for(&self, step: &str) -> Option<&ArunaStepSettings> {
+        let named = |name: &String| {
+            let prefix = step.strip_suffix(name.as_str());
+            prefix.is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(['.', ':']))
+        };
+        let steps = (self.step_names.iter()).filter(|(_, names)| names.iter().any(named));
+        let own: Vec<_> = steps.map(|(step, _)| self.settings.get(step)).collect();
+        match own.as_slice() {
+            [] => self.settings.get(step),
+            [first, rest @ ..] => first.filter(|_| rest.iter().all(|other| other == first)),
+        }
+    }
+
     fn preview_key(&self, task: &SimTask) -> PreviewKey {
         let local = self.node.local;
-        let settings = self.settings.get(&task.step);
+        let settings = self.settings_for(&task.step);
         let tags = site_tags(None, settings, self.request.placement_site.clone());
         let network_open = settings.is_some_and(|s| s.execution.network == Some(true));
         let vault = match &task.vault {
@@ -528,7 +563,7 @@ impl PlanRunOperation {
                 description: None,
             })
             .collect();
-        let settings = self.settings.get(&task.step);
+        let settings = self.settings_for(&task.step);
         let mut tags: BTreeMap<String, String> =
             site_tags(None, settings, self.request.placement_site.clone())
                 .into_iter()
@@ -575,7 +610,8 @@ impl PlanRunOperation {
             return self.next_seed();
         };
         let preview = PreviewPlanOperation::new(self.node.clone(), spec, self.auth.clone())
-            .with_token(self.token.clone());
+            .with_token(self.token.clone())
+            .for_tool(self.tool.clone());
         self.step = PlanStep::Preview(key);
         Ok(Next::Call(IoCall::child(preview)))
     }
@@ -607,8 +643,9 @@ impl PlanRunOperation {
         let Some((id, seed)) = self.seeds.pop_front() else {
             return Ok(Next::Done(self.assemble()));
         };
-        let lookup =
+        let mut lookup =
             LookupCacheOperation::new(&self.draft(), CacheScope::Group, &task_key_of(&seed));
+        lookup.nearby = self.nearby;
         self.step = PlanStep::Cache(id);
         Ok(Next::Call(IoCall::child(lookup)))
     }

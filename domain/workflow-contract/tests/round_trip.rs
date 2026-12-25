@@ -215,6 +215,7 @@ fn preflight_results() -> Vec<PreflightResult> {
             graph,
             wir_json: Some(json!({"wir_version": "0.1"})),
             step_settings: BTreeMap::from([("sort".into(), settings())]),
+            step_names: BTreeMap::from([("sort".into(), vec!["SORT".into()])]),
             check_json: Some(json!({"fit": "fits"})),
             files: vec![SourceFile {
                 path: "generated/f00.nf".into(),
@@ -468,6 +469,7 @@ fn host_messages_travel() {
             max_pending: Some(8),
             prior_log_pages: pages(),
             step_settings: BTreeMap::from([("upper".into(), settings())]),
+            step_names: BTreeMap::from([("upper".into(), vec!["UPPER".into()])]),
             output_prefix: Some("aruna://results/run".into()),
             gathers_files: true,
         }),

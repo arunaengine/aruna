@@ -8,7 +8,7 @@ use std::sync::Arc;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::id::NodeId;
 use aruna_core::install_work::{WorkKind, WorkRow};
-use aruna_core::plugin_installs::PluginInstall;
+use aruna_core::plugin_installs::{InstallState, PluginInstall};
 use aruna_core::plugin_runs::{PluginRun, RunTrigger};
 use aruna_core::structs::identity::admin_audit::{AdminAuditAction, AdminAuditRecord, PluginAudit};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -536,6 +536,15 @@ pub async fn retry(
         Ok(served) => served,
         Err(response) => return response,
     };
+    // A removed install only keeps its runs to be read; none of them runs again.
+    match &served.install {
+        None => return ServerError::NotFound.into_response(),
+        Some(install) if install.state == InstallState::Removing => {
+            let message = "the install is being removed".to_string();
+            return ServerError::Conflict(message).into_response();
+        }
+        Some(_) => {}
+    }
     let Ok(run_id) = parse_id(&run) else {
         return ServerError::BadRequestReason("the run id is not valid".into()).into_response();
     };
@@ -1112,7 +1121,6 @@ mod tests {
         seed_group_docs, seed_realm_auth, seed_realm_config, test_state, test_storage, write_doc,
     };
     use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
-    use aruna_core::plugin_installs::InstallState;
     use aruna_core::plugin_runs::RunState;
     use aruna_core::structs::identity::auth::{Actor, NodeCapabilities};
     use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -1226,6 +1234,56 @@ mod tests {
         )
         .await;
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn retry_removed_refused() {
+        let (_dir, storage) = test_storage();
+        let realm_id = RealmId::from_bytes([1u8; 32]);
+        let node_id = iroh::SecretKey::from_bytes(&[2u8; 32]).public();
+        let ctx = Arc::new(test_context(storage));
+        let capabilities = NodeCapabilities::user_node(realm_id).unwrap();
+        let state = Arc::new(test_state(ctx.clone(), realm_id, node_id, capabilities).await);
+        let admin = UserId::new(Ulid::from_bytes([3u8; 16]), realm_id);
+        let actor = Actor {
+            node_id,
+            user_id: admin,
+            realm_id,
+        };
+        seed_realm_config(&ctx, realm_id, &actor).await;
+        seed_realm_auth(&ctx, realm_id, &actor).await;
+        let group_id = Ulid::from_bytes([4u8; 16]);
+        seed_group_docs(&ctx, realm_id, &actor, group_id, "lab", admin).await;
+
+        let install_id = Ulid::from_parts(7, 8);
+        let mut run = waiting_run(install_id, group_id);
+        drive(admit(run.clone()), &ctx).await.unwrap();
+        run.finish(RunState::Failed, Some("original failure".into()), 2);
+        drive(save_run(&run).unwrap(), &ctx).await.unwrap();
+
+        let auth = AuthContext {
+            user_id: admin,
+            realm_id,
+            path_restrictions: None,
+            session: None,
+        };
+        let path = format!(
+            "/api/v1/plugin-installs/{install_id}/runs/{}/retry",
+            run.run_id
+        );
+        let answer = retry(
+            State(state),
+            RealmAuth(auth),
+            Path((install_id.to_string(), run.run_id.to_string())),
+            OriginalUri(path.parse().unwrap()),
+            Method::POST,
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+        let kept = drive(read_run(install_id, run.run_id), &ctx).await.unwrap();
+        assert_eq!(kept.state, RunState::Failed);
+        assert_eq!(kept.message.as_deref(), Some("original failure"));
     }
 
     #[tokio::test]

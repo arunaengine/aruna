@@ -151,8 +151,18 @@ pub async fn plan_run(
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     JsonBody(request): JsonBody<WorkflowRunRequest>,
 ) -> ServerResult<Json<RunPlanBody>> {
+    plan_for(&state, &auth, bearer, request, None).await
+}
+
+pub async fn plan_for(
+    state: &ServerState,
+    auth: &aruna_core::structs::identity::auth::AuthContext,
+    bearer: Option<ValidatedBearer>,
+    request: WorkflowRunRequest,
+    tool: Option<String>,
+) -> ServerResult<Json<RunPlanBody>> {
     let token = crate::jobs::forwarded_job_auth(bearer)?;
-    let request = run_request(&state, request, None)?;
+    let request = run_request(state, request, None)?;
     let context = state.get_ctx();
     let now_ms = unix_timestamp_millis();
     let node = ingress_node(context.node_and_realm(), context.fresh_heartbeats(), now_ms)
@@ -162,7 +172,9 @@ pub async fn plan_run(
             now_ms,
             fresh: Default::default(),
         });
-    let plan = PlanRunOperation::new(&auth, node, request).with_token(token);
+    let plan = PlanRunOperation::new(auth, node, request)
+        .with_token(token)
+        .for_tool(tool);
     let plan = drive(plan, &context).await.map_err(catalog_error)?;
     Ok(Json(plan.into()))
 }

@@ -259,10 +259,14 @@ pub async fn capture_draft(
     let build = build_id(&body.build_id)?;
     let draft = applet.draft(build).ok_or(ServerError::NotFound)?;
     let job = JobId::try_from_bytes(draft.job_id.to_bytes()).map_err(|_| ServerError::NotFound)?;
-    let report = family_report(&state.get_ctx(), &auth, job)
+    let starter = AuthContext::new(draft.started_by, auth.realm_id);
+    let report = family_report(&state.get_ctx(), &starter, job)
         .await
         .ok_or(ServerError::NotFound)?
         .map_err(map_job_route)?;
+    if report.spec.group_id != applet.group_id {
+        return Err(ServerError::NotFound);
+    }
     let action = match report.state {
         LogicalJobState::Succeeded => DraftAction::Capture {
             lockfile: lockfile(&state, &applet, &report.outputs).await?,
@@ -441,4 +445,267 @@ async fn lockfile(
     };
     let bytes = read_bytes(state, applet, &pinned, MAX_LOCKFILE).await?;
     Ok(Some(Bytes::from(bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::applets::tests::sample_hosting;
+    use crate::tests::distributed::{LOCAL, node_state, write};
+    use aruna_core::applet::record::{Access, Embedding, Grants, Lifecycle, applet_key};
+    use aruna_core::applet::settings::AppletSettings;
+    use aruna_core::keyspaces::{
+        APPLETS_KEYSPACE, AUTH_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_PROJECTION_KEYSPACE,
+        FAMILY_RECORD_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    };
+    use aruna_core::structs::execution::job::family::{
+        EffectiveResources, JobAdmissionRecord, JobFamilyId, JobFamilyRecord, JobProjection,
+        JobRecordEnvelope, JobRetryPolicy, LogicalJobSpec, OutputSet, SubmissionId,
+    };
+    use aruna_core::structs::execution::job::input::{
+        CollisionPolicy, ComputeResources, ExecutionSpec,
+    };
+    use aruna_core::structs::execution::job::record_keys::{alias_key, family_prefix, record_key};
+    use aruna_core::structs::execution::job::record_rows::{
+        PROJECTION_CACHE_VERSION, ProjectionCache, to_bytes,
+    };
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::features::{Feature, FeatureMode};
+    use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+
+    /// What a teammate with the group's `role` gets for a failed build of the owner.
+    async fn captured(role: &str) -> ServerResult<Json<DraftBody>> {
+        let node = node_state().await;
+        let settings = AppletSettings {
+            hosting: Some(sample_hosting()),
+            building: None,
+        };
+        let state = Arc::new((*node.state).clone().with_applets(settings));
+        let realm_id = state.get_realm_id();
+        let node_id = state.get_node_id();
+        let owner = node.owner.user_id;
+        let actor = Actor {
+            node_id,
+            user_id: owner,
+            realm_id,
+        };
+
+        let mut config = super::super::realm_config(&state).await.unwrap();
+        config.features.insert(
+            Feature::Applets,
+            FeatureMode::Scoped {
+                default: true,
+                groups: Default::default(),
+            },
+        );
+        config.seed_default_placement();
+        config.snapshot_candidate_map();
+        write(
+            &state,
+            REALM_CONFIG_KEYSPACE,
+            realm_id.as_bytes().to_vec(),
+            config.to_bytes(&actor).unwrap(),
+        )
+        .await;
+        let mut group_auth =
+            GroupAuthorizationDocument::default_group_doc(owner, realm_id, node.group_id);
+        for given in group_auth.roles.values_mut() {
+            if given.name == role {
+                given.assigned_users.insert(node.stranger.user_id);
+            }
+        }
+        write(
+            &state,
+            AUTH_KEYSPACE,
+            node.group_id.to_bytes().to_vec(),
+            group_auth.to_bytes(&actor).unwrap(),
+        )
+        .await;
+
+        let build_id = Ulid::generate();
+        let job = JobId::from_bytes([9u8; 16]);
+        let submission_id = SubmissionId::keyed(owner, b"applet-build");
+        let request_digest = [1u8; 32];
+        let family = JobFamilyId {
+            submission_id,
+            request_digest,
+        };
+        let resources = EffectiveResources {
+            cpu_cores: 1,
+            ram_bytes: 1024,
+            disk_bytes: 2048,
+            max_walltime_ms: 60_000,
+            preemptible: false,
+            gpus: 0,
+        };
+        let payload = ExecutionSpec {
+            group_id: node.group_id,
+            name: None,
+            description: None,
+            tags: Default::default(),
+            image: "alpine:3".into(),
+            entrypoint: None,
+            command: Vec::new(),
+            workdir: None,
+            env: Default::default(),
+            resources: ComputeResources::default(),
+            executor_constraint: None,
+            backend: None,
+            inputs: Vec::new(),
+            file_outputs: Vec::new(),
+            workspace_outputs: Vec::new(),
+            output_prefixes: Vec::new(),
+            collision_policy: CollisionPolicy::default(),
+            target_node_id: None,
+            table_job: None,
+        };
+        let spec = LogicalJobSpec {
+            submission_id,
+            job_id: job,
+            origin_node_id: node_id,
+            ingress_node_id: node_id,
+            realm_id,
+            group_id: node.group_id,
+            created_by: owner,
+            created_at_ms: 1_000,
+            retention_ms: aruna_core::structs::execution::job::identity::RETENTION_MS,
+            payload,
+            request_digest,
+            spec_digest: [0u8; 32],
+            resources,
+            retry: JobRetryPolicy {
+                launches_per_witness: 2,
+            },
+            admission: JobAdmissionRecord {
+                submission_id,
+                request_digest,
+                job_id: job,
+                group_id: node.group_id,
+                admitting_node_id: node_id,
+                membership_generation: 1,
+                resources,
+                admitted_at_ms: 1_000,
+            },
+            captured_inputs: Vec::new(),
+            input_pages: None,
+            output_policies: Vec::new(),
+            placement: config.family_placement(submission_id).unwrap(),
+            session: None,
+        }
+        .store_digest()
+        .unwrap();
+        let secret = iroh::SecretKey::from_bytes(&LOCAL);
+        let envelope =
+            JobRecordEnvelope::sign(realm_id, JobFamilyRecord::Spec(Box::new(spec)), &secret)
+                .unwrap();
+        let projection = JobProjection {
+            submission_id,
+            request_digest,
+            canonical_job_id: job,
+            aliases: vec![job],
+            state: LogicalJobState::Failed,
+            canonical_execution_id: None,
+            executions: Vec::new(),
+            outputs: OutputSet::new(Vec::new()).unwrap(),
+            cancel_requested: false,
+            expiry_reason: None,
+        };
+        let cache = ProjectionCache {
+            version: PROJECTION_CACHE_VERSION,
+            revision: 1,
+            stale: false,
+            projection: Some(projection),
+        };
+        write(
+            &state,
+            FAMILY_ALIAS_KEYSPACE,
+            alias_key(job, &family).to_vec(),
+            Vec::new(),
+        )
+        .await;
+        write(
+            &state,
+            FAMILY_PROJECTION_KEYSPACE,
+            family_prefix(&family).to_vec(),
+            to_bytes(&cache).unwrap(),
+        )
+        .await;
+        write(
+            &state,
+            FAMILY_RECORD_KEYSPACE,
+            record_key(&envelope.key()).to_vec(),
+            to_bytes(&envelope).unwrap(),
+        )
+        .await;
+
+        let applet = Applet {
+            applet_id: Ulid::generate(),
+            group_id: node.group_id,
+            name: "Bakta".into(),
+            slug: "bakta".into(),
+            host: "bakta.apps.example.net".into(),
+            repository: None,
+            host_node: node_id,
+            lifecycle: Lifecycle::Private,
+            access: Access::Private,
+            live: None,
+            versions: Vec::new(),
+            drafts: vec![Draft {
+                build_id,
+                job_id: job.as_ulid(),
+                commit: "deadbeef".into(),
+                started_by: owner,
+                started_at_ms: 0,
+                expires_at_ms: u64::MAX,
+                manifest: None,
+                failed: None,
+            }],
+            grants: Grants::default(),
+            embedding: Embedding::default(),
+            guests: None,
+            domains: Vec::new(),
+            pending: None,
+            account: None,
+            role_id: None,
+            visitor_salt: [0; 32],
+            created_by: owner,
+            created_at_ms: 0,
+            revision: 1,
+            automations: Vec::new(),
+        };
+        write(
+            &state,
+            APPLETS_KEYSPACE,
+            applet_key(applet.applet_id).to_vec(),
+            applet.to_bytes().unwrap(),
+        )
+        .await;
+
+        let request = CaptureRequest {
+            build_id: build_id.to_string(),
+        };
+        let applet_id = Path(applet.applet_id.to_string());
+        capture_draft(
+            State(state),
+            UnrestrictedAuth(node.stranger),
+            applet_id,
+            JsonBody(request),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn teammate_captures_draft() {
+        let taken = captured("user").await;
+        assert!(
+            matches!(&taken, Ok(Json(body)) if body.state == DraftState::Failed),
+            "{taken:?}"
+        );
+        // Who may only read the applet takes over nothing.
+        let refused = captured("viewer").await;
+        assert!(
+            matches!(refused, Err(ServerError::Forbidden)),
+            "{refused:?}"
+        );
+    }
 }

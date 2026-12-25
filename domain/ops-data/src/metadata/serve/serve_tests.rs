@@ -287,7 +287,7 @@ fn profile_export_bounded() {
         serve("{\"@graph\": []}"),
         Ok(Next::Done((
             MetadataTransportMessage::ForwardedExport {
-                result: Err(MetadataReadError::Unavailable)
+                result: Err(MetadataReadError::TooLarge)
             },
             None
         )))

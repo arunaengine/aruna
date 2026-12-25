@@ -27,7 +27,9 @@ use super::grants::{InstallScope, READ_ROLE, WRITE_ROLE, role_name, role_paths};
 use super::rows::{StoreError, mapped_child, read_call, values};
 use aruna_ops_identity::auth::install_access::parse_grants;
 use aruna_ops_identity::groups::add_role::{AddRoleConfig, AddRoleOperation};
-use aruna_ops_identity::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
+use aruna_ops_identity::groups::remove_role::{
+    RemoveGroupConfig, RemoveGroupError, RemoveGroupOperation,
+};
 use aruna_ops_identity::users::account_status::{
     AccountStatusConfig, AccountStatusOperation, REALM_ADMIN_ROLE,
 };
@@ -255,10 +257,7 @@ impl Operation for RepairAccount {
                     .map_err(AccountError::from)
                     .map_err(StepError::at("account"))?;
                 // Read after the history, so an account that came with it counts as it is.
-                let stays = user.map_or(!held, |user| {
-                    user.is_deactivated() && !user.stopped_by_install()
-                });
-                if stays {
+                if user.as_ref().map_or(!held, User::off_by_hand) {
                     return Ok(Next::Done(false));
                 }
                 self.phase = RepairPhase::Provisioning;
@@ -673,20 +672,30 @@ impl Operation for RealmAdmin {
     }
 }
 
-/// Whether an approved account is active, and who changes it: its approver, or, where the account
-/// only loses rights, the first who may of the approver and the group's administrators by id.
+/// How an approved account stands, and who changes it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Standing {
+    /// `None` for an account that does not exist.
+    pub active: Option<bool>,
+    /// A person switched it off, not the pause or the end of what it belongs to.
+    pub by_hand: bool,
+    pub actor: Option<Actor>,
+}
+
+/// Reads how an approved account stands. Its approver changes it, or, where the account only loses
+/// rights, the first who may of the approver and the group's administrators by id.
 #[derive(Debug, PartialEq)]
 pub(crate) struct AccountStanding {
     pub account: UserId,
     pub group_id: GroupId,
     pub approver: Option<Actor>,
     pub wanted: bool,
-    /// Whether the account is active and who is still to ask, once the rows are read.
-    pub asking: Option<(Option<bool>, VecDeque<Actor>)>,
+    /// How the account stands and who is still to ask, once the rows are read.
+    pub asking: Option<(Standing, VecDeque<Actor>)>,
 }
 
 impl Operation for AccountStanding {
-    type Output = (Option<bool>, Option<Actor>);
+    type Output = Standing;
     type Error = AccountError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, AccountError> {
@@ -697,10 +706,15 @@ impl Operation for AccountStanding {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, AccountError> {
-        let (active, people) = match self.asking.take() {
+        let (mut standing, people) = match self.asking.take() {
             None => {
                 let [user, group] = values::<2>(result)?;
-                let active = stored_user(user)?.map(|user| !user.is_deactivated());
+                let user = stored_user(user)?;
+                let standing = Standing {
+                    active: user.as_ref().map(|user| !user.is_deactivated()),
+                    by_hand: user.as_ref().is_some_and(User::off_by_hand),
+                    actor: None,
+                };
                 let group = stored_auth(group)?.filter(|_| !self.wanted);
                 let mut people = VecDeque::new();
                 if let (Some(approver), Some(group)) = (&self.approver, group) {
@@ -714,29 +728,100 @@ impl Operation for AccountStanding {
                         ..approver.clone()
                     }));
                 }
-                (active, people)
+                (standing, people)
             }
-            Some((active, mut people)) => {
+            Some((mut standing, mut people)) => {
                 let allowed = result.child::<bool, AuthorizationError>()?;
                 let actor = people.pop_front();
                 if allowed.map_err(|error| AccountError(error.to_string()))? {
-                    return Ok(Next::Done((active, actor)));
+                    standing.actor = actor;
+                    return Ok(Next::Done(standing));
                 }
-                (active, people)
+                (standing, people)
             }
         };
         let Some(actor) = people.front() else {
-            if active == Some(true) && !self.wanted {
+            if standing.active == Some(true) && !self.wanted {
                 return Err(refused("no administrator of the group may change it"));
             }
-            return Ok(Next::Done((active, self.approver.take())));
+            standing.actor = self.approver.take();
+            return Ok(Next::Done(standing));
         };
         let check = ServiceCheckOperation::new(ServiceCheckConfig {
             auth_context: AuthContext::from(actor),
             group_id: self.group_id,
             target: None,
         });
-        self.asking = Some((active, people));
+        self.asking = Some((standing, people));
+        Ok(Next::Call(mapped_child(check, ServiceCheckError::allowed)))
+    }
+}
+
+/// Who approves an account that is started again: its approver while they are active and may still
+/// change the group's roles, else the caller, who then has to be allowed that. `None` is nobody.
+/// An account that a person switched off comes back only for a caller who is allowed that.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ChooseApprover {
+    group_id: GroupId,
+    account: UserId,
+    /// Who is still to ask, the stored approver first.
+    asking: VecDeque<AuthContext>,
+    checking: bool,
+}
+
+impl ChooseApprover {
+    pub(crate) fn new(
+        approver: UserId,
+        caller: &AuthContext,
+        (group_id, account): (GroupId, UserId),
+    ) -> Self {
+        let stored = AuthContext::new(approver, caller.realm_id);
+        Self {
+            group_id,
+            account,
+            asking: VecDeque::from([stored, caller.clone()]),
+            checking: false,
+        }
+    }
+}
+
+impl Operation for ChooseApprover {
+    type Output = Option<UserId>;
+    type Error = AccountError;
+
+    fn first(&mut self) -> Result<Next<Option<UserId>>, AccountError> {
+        let approver = self.asking.front().map(|auth| user_row(auth.user_id));
+        let rows = approver.into_iter().chain([user_row(self.account)]);
+        Ok(Next::Call(read_call(rows.collect())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<UserId>>, AccountError> {
+        if self.checking {
+            let allowed = result.child::<bool, AuthorizationError>()?;
+            let asked = self.asking.pop_front();
+            if allowed.map_err(|error| AccountError(error.to_string()))? {
+                return Ok(Next::Done(asked.map(|auth| auth.user_id)));
+            }
+        } else {
+            let [approver, account] = values::<2>(result)?;
+            let gone = stored_user(approver)?.is_some_and(|user| user.is_deactivated());
+            if gone
+                || stored_user(account)?
+                    .as_ref()
+                    .is_some_and(User::off_by_hand)
+            {
+                self.asking.pop_front();
+            }
+            self.checking = true;
+        }
+        let Some(auth) = self.asking.front() else {
+            return Ok(Next::Done(None));
+        };
+        let check = ServiceCheckOperation::new(ServiceCheckConfig {
+            auth_context: auth.clone(),
+            group_id: self.group_id,
+            target: None,
+        });
         Ok(Next::Call(mapped_child(check, ServiceCheckError::allowed)))
     }
 }
@@ -854,6 +939,14 @@ where
 {
     mapped_child(operation, |result| {
         result.map(drop).map_err(|error| error.to_string())
+    })
+}
+
+/// As [`step`] for the removal of a role: one that an administrator removed before is gone, too.
+pub(crate) fn remove_role(config: RemoveGroupConfig) -> IoCall {
+    mapped_child(RemoveGroupOperation::new(config), |result| match result {
+        Err(RemoveGroupError::RoleNotFound) => Ok(()),
+        result => result.map(drop).map_err(|error| error.to_string()),
     })
 }
 

@@ -11,8 +11,8 @@ pub const ATTRIBUTE_VALUE_BYTES: usize = 4096;
 pub const RESERVED_PREFIX: &str = "aruna-engine.org/";
 /// Present while the account is deactivated.
 pub const DEACTIVATED_ATTRIBUTE: &str = "aruna-engine.org/deactivated";
-/// The deactivated value a plugin install writes when it stops its own account; any other value
-/// is an explicit deactivation, which the install's repair leaves alone.
+/// The deactivated value that a plugin install, an applet or an automation writes when it stops its
+/// own account; any other value is a person's, which their repair and upkeep leave alone.
 pub const STOPPED_BY_INSTALL: &str = "plugin-install";
 /// Group that owns a service account.
 pub const SERVICE_GROUP_ATTRIBUTE: &str = "aruna-engine.org/service-group";

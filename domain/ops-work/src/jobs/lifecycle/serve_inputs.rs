@@ -346,6 +346,7 @@ mod tests {
             local: node(1),
             path_restrictions: None,
             session: portal.session,
+            tool: None,
         };
         let walk = FollowLinkOperation::new(caller, asked);
         assert_eq!(follow, Ok(Next::Call(IoCall::child(walk))));

@@ -55,7 +55,9 @@ pub struct AuthorizeOperation {
     permission: Permission,
     /// Whether a role must grant `permission`; otherwise only a role DENY refuses by role.
     grant: bool,
-    request: Option<PolicyRequest>,
+    request: PolicyRequest,
+    tool: Option<String>,
+    enforcing: bool,
 }
 
 impl AuthorizeOperation {
@@ -72,8 +74,17 @@ impl AuthorizeOperation {
             path: path.to_string(),
             permission: permission.clone(),
             grant: true,
-            request: Some(policy_request_with(path, permission, Some(auth), extras)),
+            request: policy_request_with(path, permission, Some(auth), extras),
+            tool: None,
+            enforcing: false,
         }
+    }
+
+    /// Judges the same compiled policies once more with `tool` as the operation name, in
+    /// addition to the usual check.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool.filter(|tool| !tool.is_empty());
+        self
     }
 
     /// Like [`Self::new`] without the grant: only a role DENY on `path` or a request policy
@@ -109,10 +120,21 @@ impl Operation for AuthorizeOperation {
     }
 
     fn next(&mut self, result: IoResult) -> AuthorizeTurn {
-        let Some(request) = self.request.take() else {
-            enforced(result)?;
+        if self.enforcing {
+            match self.tool.as_deref() {
+                Some(tool) => {
+                    let policies = result.child::<PolicyEvaluator, PolicyEnforcementError>()??;
+                    policies.evaluate(&self.request)?;
+                    let tool_request = PolicyRequest {
+                        operation: tool.to_string(),
+                        ..self.request.clone()
+                    };
+                    policies.evaluate(&tool_request)?;
+                }
+                None => enforced(result)?,
+            }
             return Ok(Next::Done(()));
-        };
+        }
         let allowed = match self.grant {
             true => check_answer(result)?,
             false => {
@@ -124,10 +146,19 @@ impl Operation for AuthorizeOperation {
         if !allowed {
             return Err(AuthorizeError::PermissionDenied);
         }
-        Ok(Next::Call(IoCall::child(EnforcePolicyOperation::new(
-            self.realm_id,
-            request,
-        ))))
+        self.enforcing = true;
+        let call = if self.tool.is_some() {
+            IoCall::child(PolicyLoadOperation::for_request(
+                self.realm_id,
+                &self.request,
+            ))
+        } else {
+            IoCall::child(EnforcePolicyOperation::new(
+                self.realm_id,
+                self.request.clone(),
+            ))
+        };
+        Ok(Next::Call(call))
     }
 
     fn expected_error(error: &AuthorizeError) -> bool {
