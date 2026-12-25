@@ -7,6 +7,8 @@ use crate::tests::calls::{
     bucket_realm, called, child, node, runs_child, shard_effect, shard_event,
 };
 use aruna_core::types::Value;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use ulid::Ulid;
 
 fn realm() -> RealmId {
@@ -225,6 +227,35 @@ fn marked() -> IoResult {
 
 fn marker_written() -> IoResult {
     child(Ok::<(), IoError>(()))
+}
+
+/// A stop that a test can ask for.
+fn stop_switch() -> (Arc<AtomicBool>, RecoveryStop) {
+    let asked = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&asked);
+    (
+        asked,
+        RecoveryStop::new(move || read.load(Ordering::Relaxed)),
+    )
+}
+
+// An absent holder costs a whole connection attempt, and a stopping node waits for this work.
+#[test]
+fn stop_ends_comparison() {
+    let (asked, stop) = stop_switch();
+    let mut running = converging(None).stopped_by(stop.clone());
+    let mut waiting = verifying(vec![node(2)]).stopped_by(stop.clone());
+    asked.store(true, Ordering::Relaxed);
+    let absent = child(Err::<ManifestHeader, _>(ManifestError("absent".into())));
+    assert_eq!(running.next(absent), Ok(Next::Done(None)));
+
+    let compare = || {
+        let compare = ConvergeOperation::new(realm(), placement(), &[node(2)], None);
+        compare.stopped_by(stop.clone())
+    };
+    let next = Ok(Next::Call(IoCall::child(compare())));
+    assert_eq!(waiting.next(no_marker()), next);
+    assert_eq!(compare().first(), Ok(Next::Done(None)));
 }
 
 #[test]

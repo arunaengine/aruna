@@ -26,6 +26,7 @@ use super::{
 };
 use crate::document_repository::{GetConfigError, GetConfigOperation};
 use crate::shard::pull::PullTopicsOperation;
+use crate::shard::recovery::RecoveryStop;
 use crate::sync::shard_placement::{placement_key, placement_prefix};
 
 /// Page size for scanning persisted shard verification markers.
@@ -65,6 +66,7 @@ pub struct ShardVerificationSummary {
 pub struct VerifyHeldOperation {
     node_id: NodeId,
     realm_id: RealmId,
+    stop: RecoveryStop,
     verifying: bool,
 }
 
@@ -120,8 +122,14 @@ impl VerifyHeldOperation {
         Self {
             node_id,
             realm_id,
+            stop: RecoveryStop::default(),
             verifying: false,
         }
+    }
+
+    /// Leaves the shards that are not compared yet unverified once `stop` is requested.
+    pub fn stopped_by(self, stop: RecoveryStop) -> Self {
+        Self { stop, ..self }
     }
 
     fn verify_all(&mut self, config: &RealmConfigDocument) -> Next<ShardVerificationSummary> {
@@ -132,7 +140,8 @@ impl VerifyHeldOperation {
         self.verifying = true;
         let members = (shards.into_iter())
             .map(|(placement, co_holders)| {
-                let verify = VerifyShardOperation::new(self.realm_id, placement, co_holders);
+                let verify = VerifyShardOperation::new(self.realm_id, placement, co_holders)
+                    .stopped_by(self.stop.clone());
                 Effect::SubOperation(boxed_suboperation(verify, |result| {
                     Event::Child(ChildOutcome::new(result))
                 }))
@@ -159,6 +168,7 @@ pub struct ConvergeOperation {
     holder: Option<NodeId>,
     remote: Option<ManifestHeader>,
     attempts: usize,
+    stop: RecoveryStop,
     stage: ConvergeStage,
 }
 
@@ -263,8 +273,14 @@ impl ConvergeOperation {
             holder: None,
             remote: None,
             attempts: 0,
+            stop: RecoveryStop::default(),
             stage: ConvergeStage::Fetch,
         }
+    }
+
+    /// Asks no further co-holder once `stop` is requested.
+    fn stopped_by(self, stop: RecoveryStop) -> Self {
+        Self { stop, ..self }
     }
 
     fn topic(&self) -> irokle::TopicId {
@@ -280,7 +296,8 @@ impl ConvergeOperation {
     }
 
     fn next_holder(&mut self) -> ConvergeTurn {
-        let Some(peer) = self.co_holders.pop() else {
+        let next = self.co_holders.pop();
+        let Some(peer) = next.filter(|_| !self.stop.requested()) else {
             return Ok(Next::Done(None));
         };
         self.holder = Some(peer);
@@ -391,6 +408,7 @@ struct VerifyShardOperation {
     placement: PlacementRef,
     co_holders: Vec<NodeId>,
     now_ms: u64,
+    stop: RecoveryStop,
     stage: VerifyStage,
     against: Option<NodeId>,
 }
@@ -434,7 +452,8 @@ impl Operation for VerifyShardOperation {
                 }
                 self.stage = VerifyStage::Converge;
                 let converge =
-                    ConvergeOperation::new(self.realm_id, self.placement, &self.co_holders, None);
+                    ConvergeOperation::new(self.realm_id, self.placement, &self.co_holders, None)
+                        .stopped_by(self.stop.clone());
                 Ok(Next::Call(IoCall::child(converge)))
             }
             VerifyStage::SoleExists => match shard_answer(result)? {
@@ -485,9 +504,14 @@ impl VerifyShardOperation {
             placement,
             co_holders,
             now_ms: 0,
+            stop: RecoveryStop::default(),
             stage: VerifyStage::Known,
             against: None,
         }
+    }
+
+    fn stopped_by(self, stop: RecoveryStop) -> Self {
+        Self { stop, ..self }
     }
 
     fn topic(&self) -> irokle::TopicId {
