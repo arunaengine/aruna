@@ -34,6 +34,8 @@ struct Fake {
     after_head: Option<(String, Stored)>,
     /// A request the storage refuses, as a read of an archived object.
     refused: Option<(Method, String)>,
+    /// Whether the storage answers every conditional put as not implemented.
+    unconditional: bool,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -194,6 +196,9 @@ async fn serve(
                 // A copy keeps the source's ETag, as Ceph RGW does.
                 Some(found) => found,
                 None => {
+                    if header("if-none-match").is_some() && fake.unconditional {
+                        return refuse(StatusCode::NOT_IMPLEMENTED, "NotImplemented");
+                    }
                     if header("if-none-match") == Some("*") && fake.objects.contains_key(&key) {
                         return refuse(StatusCode::PRECONDITION_FAILED, "PreconditionFailed");
                     }
@@ -662,6 +667,28 @@ async fn upload_late_write() {
             location.hashes,
             aruna_core::structs::checksum::Hasher::new_with_bytes(b"uploaded bytes").to_map()
         );
+    }
+}
+
+#[tokio::test]
+async fn unconditional_keeps_taken() {
+    // A storage without conditional writes keeps a file that took the path, and a retried
+    // completion still finds its own completed object there.
+    let (_context, handler, resolved, fake) = tenant().await;
+    fake.lock().unwrap().unconditional = true;
+    let (upload, part) = opened(&handler, &resolved, "raw/a.bin").await;
+    place(&fake, "tenant/raw/a.bin", stored(b"foreign", &[]));
+    let completed = handler.complete_upload(upload, vec![part], &[], Compression::Off, true);
+    assert!(matches!(
+        completed.await,
+        BlobEvent::Error(BlobError::PathTaken)
+    ));
+    assert_eq!(body(&fake, "tenant/raw/a.bin").unwrap(), &b"foreign"[..]);
+    let (upload, part) = opened(&handler, &resolved, "raw/b.bin").await;
+    for _ in 0..2 {
+        let parts = vec![part.clone()];
+        let completed = handler.complete_upload(upload.clone(), parts, &[], Compression::Off, true);
+        assert!(matches!(completed.await, BlobEvent::PlainWritten { .. }));
     }
 }
 

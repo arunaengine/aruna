@@ -1212,10 +1212,13 @@ fn create_keeps_existing() {
     let mut upload = in_place(Ulid::from_parts(6, 6)).create_only();
     let turn = upload.next(stat(true, Some("v0")));
     let turn = past_intent(&mut upload, turn);
+    // The provider completes only over what this upload itself left there.
     assert!(
-        turn.is_err() || provider_condition(&turn),
+        provider_condition(&turn),
         "existing file would be overwritten: {turn:?}"
     );
+    let turn = upload.next(taken());
+    let (_, turn) = past_drop(&mut upload, turn);
     assert_eq!(turn.err(), Some(CompleteUploadError::ObjectExists));
 
     // A live Aruna head refuses before any owner lookup or backend call, and abort reopens.

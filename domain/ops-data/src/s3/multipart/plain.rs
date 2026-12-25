@@ -216,7 +216,8 @@ impl CompleteUploadOperation {
             Ok(BlobEvent::Error(error)) => return Err(error.into()),
             _ => return Err(CompleteUploadError::InvalidOperationState),
         };
-        if self.create_only && exists {
+        // A provider upload may have completed there before; the provider tells it from others.
+        if self.create_only && exists && self.plain_upload().is_none() {
             return Err(CompleteUploadError::ObjectExists);
         }
         // Only a backend with versions keeps a file that appeared meanwhile; else it conflicts.
