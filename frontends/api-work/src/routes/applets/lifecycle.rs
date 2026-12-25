@@ -20,7 +20,7 @@ use super::wire::{
     AppletAutomationsRequest, AppletBody, ApprovalRequestBody, EmbeddingRequest, GuestsRequest,
     RevisionBody, TakedownRequest, VersionAction,
 };
-use super::{applet_error, applet_id, effective_hosting, require_feature, serving};
+use super::{applet_body, applet_error, applet_id, effective_hosting, require_feature};
 use crate::auth::UnrestrictedAuth;
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::access::groups::ensure_group_admin;
@@ -54,10 +54,7 @@ async fn change(
     let applet = drive(operation, &state.get_ctx())
         .await
         .map_err(applet_error)?;
-    Ok(Json(AppletBody::new(
-        &applet,
-        serving(state, &applet).await?,
-    )))
+    Ok(Json(applet_body(state, &applet).await?))
 }
 
 /// The applet as a caller that may change it reads it, for checks before a change.
@@ -422,7 +419,17 @@ pub async fn set_embedding(
     summary = "Set guest submissions",
     description = r#"Switches submissions without an account on or off with their fixed caps.
 
-**Authentication**: realm bearer token without path restrictions of a group admin of the applet's group."#,
+**Authentication**: realm bearer token without path restrictions of a group admin of the applet's group.
+
+**Behavior**
+- `expiry_days` is how long the files of guests are kept. They are deleted for good at the
+  earliest that many days after the upload, and never before the days were shown for as long.
+- `guest_deletion_at` in the answer for an applet is the first moment of a deletion. It is
+  set as soon as guests are switched on.
+- A lower number counts from the moment it is shown; until then the earlier number holds. A higher
+  number holds at once. With guests switched off, the last number goes on. 0 days are refused.
+- Files stay while a release pins them, an unfinished run names files of the guest, or the
+  submission folder lies in a distributed bucket. Newer versions by others and run results stay."#,
     params(("applet_id" = String, Path, description = "Applet id; an unparseable id is 404")),
     request_body = GuestsRequest,
     responses(
@@ -445,6 +452,15 @@ pub async fn set_guests(
     if body.guests.is_some() && !effective_hosting(&state).await?.guests {
         return Err(ServerError::Conflict(
             "this node does not allow guest submissions".to_string(),
+        ));
+    }
+    if body
+        .guests
+        .as_ref()
+        .is_some_and(|guests| guests.expiry_days == 0)
+    {
+        return Err(ServerError::BadRequestReason(
+            "expiry_days must be at least 1".to_string(),
         ));
     }
     let policy = body.guests.map(|guests| guests.policy(auth.user_id));
@@ -500,8 +516,5 @@ pub async fn set_automations(
     let applet = drive(operation, &state.get_ctx())
         .await
         .map_err(auto_error)?;
-    Ok(Json(AppletBody::new(
-        &applet,
-        serving(&state, &applet).await?,
-    )))
+    Ok(Json(applet_body(&state, &applet).await?))
 }

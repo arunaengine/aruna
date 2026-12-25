@@ -18,13 +18,14 @@ pub mod wire;
 
 use std::sync::Arc;
 
-use aruna_core::applet::record::{Applet, Serving};
+use aruna_core::applet::record::{Applet, Lifecycle, Serving};
 use aruna_core::applet::settings::HostingSettings;
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::types::GroupId;
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_work::applets::AppletError;
+use aruna_ops_work::applets::expiry::FirstDeletionOperation;
 use aruna_runner::driver::drive;
 use ulid::Ulid;
 use utoipa_axum::router::OpenApiRouter;
@@ -184,6 +185,19 @@ pub(crate) async fn serving(state: &ServerState, applet: &Applet) -> ServerResul
     Ok(applet.serving(feature, hosting_for(state, &config).is_some()))
 }
 
+/// The answer for `applet`: what the edge serves now and the first deletion of guests' files.
+pub(crate) async fn applet_body(
+    state: &ServerState,
+    applet: &Applet,
+) -> ServerResult<wire::AppletBody> {
+    let serving = serving(state, applet).await?;
+    let first = drive(FirstDeletionOperation(applet.applet_id), &state.get_ctx()).await;
+    let first = first.map_err(applet_error)?;
+    // The files of an applet that is taken down stay.
+    let first = first.filter(|_| applet.lifecycle != Lifecycle::TakenDown);
+    Ok(wire::AppletBody::new(applet, serving, first))
+}
+
 fn limit(asked: Option<usize>) -> usize {
     asked.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
@@ -194,7 +208,7 @@ mod tests {
     use crate::auth::UnrestrictedAuth;
     use crate::error::JsonBody;
     use crate::tests::realms::admin_state;
-    use aruna_core::applet::record::{Access, Applet, Embedding, Grants, Lifecycle};
+    use aruna_core::applet::record::{Access, Applet, Embedding, Grants};
     use aruna_core::applet::settings::{AppletSettings, DEFAULT_ORIGINS, HostingSettings};
     use aruna_core::effects::StorageEffect;
     use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;

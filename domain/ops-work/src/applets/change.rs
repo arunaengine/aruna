@@ -5,16 +5,18 @@
 
 use std::collections::BTreeSet;
 
+use aruna_core::applet::expiry::{GuestNote, note_key};
 use aruna_core::applet::hosts::{HostKind, HostRow, host_key};
 use aruna_core::applet::notices::{Notice, notice_key};
 use aruna_core::applet::record::{
     Access, Applet, ApprovalRequest, CustomDomain, DomainState, Draft, Grants, GuestPolicy,
-    Lifecycle, PinnedObject, VersionRef, VersionState,
+    Lifecycle, PinnedObject, VersionRef, VersionState, applet_key,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{APPLET_HOSTS_KEYSPACE, APPLETS_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::rows::{decode, encoded_row, values};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::types::{Key, KeySpace, RoleId, Value};
@@ -23,8 +25,7 @@ use ulid::Ulid;
 
 use super::identity::SyncIdentityOperation;
 use super::{
-    AppletAccessOperation, AppletError, Need, applet_answer, feature_answer, feature_call,
-    host_row, read_applet, record_rows,
+    AppletAccessOperation, AppletError, Need, feature_answer, feature_call, host_row, record_rows,
 };
 use crate::plugins::account::{AccountError, ChooseApprover};
 
@@ -336,7 +337,9 @@ impl Operation for WriteChangeOperation {
     }
 
     fn first(&mut self) -> Result<Next<Applet>, AppletError> {
-        Ok(Next::Call(read_applet(self.applet_id)))
+        let id = self.applet_id;
+        let rows = [applet_key(id), note_key(id)].map(|key| (APPLETS_KEYSPACE, key));
+        Ok(Next::Call(IoCall::Read(rows.into())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AppletError> {
@@ -366,7 +369,8 @@ impl Operation for WriteChangeOperation {
             self.record = Some(record);
             return Ok(Next::Call(IoCall::Delete(deletes)));
         }
-        let mut applet = applet_answer(result)?.ok_or(AppletError::NotFound)?;
+        let [record, note] = values(result)?;
+        let mut applet = Applet::from_bytes(&record.ok_or(AppletError::NotFound)?)?;
         if self
             .expected
             .is_some_and(|expected| expected != applet.revision)
@@ -376,8 +380,21 @@ impl Operation for WriteChangeOperation {
             ));
         }
         let notifies = self.change.notifies();
+        let guests = applet.guests.clone();
         let moves = apply(&mut applet, self.change.clone(), self.actor, self.now_ms)?;
         let mut writes = record_rows(&applet)?;
+        if matches!(self.change, AppletChange::Guests(_)) {
+            // The number before is noted too: it goes on when guests are switched off.
+            let mut note: GuestNote = note.as_deref().map(decode).transpose()?.unwrap_or_default();
+            let mut changed = false;
+            for policy in guests.iter().chain(&applet.guests) {
+                changed |= policy.expiry_days > 0 && note.show(policy.expiry_days, self.now_ms);
+            }
+            if changed {
+                let key = note_key(self.applet_id);
+                writes.push(encoded_row(APPLETS_KEYSPACE, key, &note)?);
+            }
+        }
         if notifies || !moves.add.is_empty() || !moves.remove.is_empty() {
             writes.push(notice_row(&applet, &moves, self.now_ms)?);
         }
