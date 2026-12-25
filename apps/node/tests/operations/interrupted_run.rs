@@ -602,8 +602,8 @@ async fn retried_follow_continues() -> TestResult<()> {
     h.finish("CASE8").await.map(|_| ())
 }
 
-// A run that an automation started keeps its account and exactly the approved rights over a break,
-// also when the automation gets other rights while the run is broken off.
+// A run that an automation started keeps its account over a break, and the automation keeps exactly
+// the approved rights. The run still delivers with them when the automation gets others meanwhile.
 #[tokio::test]
 #[ignore = "needs the aruna-coordinator binary"]
 async fn automated_run_continues() -> TestResult<()> {

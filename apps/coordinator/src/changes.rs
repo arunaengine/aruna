@@ -609,6 +609,8 @@ mod tests {
         };
         let stopped_first = vec![begin("run-1"), end(1, true), begin("run-1"), end(2, false)];
         assert_eq!(states(stopped_first), ["succeeded", "succeeded"]);
+        let stopped_last = vec![begin("run-1"), end(1, false), begin("run-1"), end(2, true)];
+        assert_eq!(states(stopped_last), ["succeeded", "stopped"]);
     }
 
     // A later start that broke off or was stopped early hides nothing of an earlier one, and the
