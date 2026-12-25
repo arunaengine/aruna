@@ -418,6 +418,10 @@ impl SubmitExternalOperation {
     }
 
     fn guard_writes(&mut self, config: RealmConfigDocument) -> SubmitNext {
+        // The holder checks its own buckets; one of the same name here is another bucket.
+        if is_device(&config, self.node()?.local) {
+            return self.forward_device(&config);
+        }
         let submission = &self.submission;
         let written = written_buckets(
             &submission.spec,
@@ -442,9 +446,6 @@ impl SubmitExternalOperation {
     }
 
     fn guarded(&mut self, config: RealmConfigDocument) -> SubmitNext {
-        if is_device(&config, self.node()?.local) {
-            return self.forward_device(&config);
-        }
         if self.labels.is_empty() {
             return self.resolve(config);
         }
@@ -1205,13 +1206,7 @@ mod tests {
         let mut submit = SubmitExternalOperation::new(held, Some(device));
         calls_child(submit.first());
         let config = Family::new([4; 32]).config;
-        let writer = OutputWriter::submitter(AuthContext::new(user(), REALM));
-        let scope = (payload().group_id, node(9));
-        let owner = OutputAccessOperation::new(Some(writer), scope, "dest");
-        let configured = submit.next(child(Ok::<_, GetConfigError>(config)));
-        assert_eq!(configured, Ok(Next::Call(IoCall::child(owner))));
-        let absent = OutputAccessError::NotFound("dest".to_string());
-        calls_child(submit.next(child(Err::<BucketInfo, _>(absent))));
+        calls_child(submit.next(child(Ok::<_, GetConfigError>(config))));
         assert_eq!(submit.step, SubmitStep::Accept);
     }
 
