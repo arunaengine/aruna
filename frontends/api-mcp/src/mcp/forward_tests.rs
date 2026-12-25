@@ -166,6 +166,25 @@ async fn script_follows_bucket() {
     assert_eq!(asked.iter().filter(|path| *path == "/mcp").count(), 1);
 }
 
+// A bucket of the same name in another group never gets the script, also when the caller may write
+// there: it answers as a missing bucket.
+#[tokio::test]
+async fn script_checks_group() {
+    use rmcp::handler::server::tool::Extension;
+    use rmcp::handler::server::wrapper::Parameters;
+    let fixture = node_state().await;
+    let server = McpServer::new(fixture.state.clone());
+    let run = async |group_id: String| {
+        let input = json!({"group_id": group_id, "bucket": BUCKET, "runtime": "bash",
+            "script": "echo hi", "target": "local"});
+        let input = Parameters(serde_json::from_value(input).unwrap());
+        let ran = server.run_script(Extension(caller(&fixture, true)), input);
+        body(ran.await.err().expect("nothing runs a job here"))["code"].clone()
+    };
+    assert_eq!(run(ulid::Ulid::generate().to_string()).await, "Not found");
+    assert_ne!(run(fixture.group_id.to_string()).await, "Not found");
+}
+
 fn auth_parts(auth: &AuthContext, directed: Option<NodeId>) -> http::request::Parts {
     let (mut parts, ()) = http::Request::new(()).into_parts();
     parts.extensions.insert(Some(auth.clone()));
