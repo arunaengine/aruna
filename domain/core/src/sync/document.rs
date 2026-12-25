@@ -1017,6 +1017,11 @@ fn canonical_entry_bytes(entry: &ShardManifestEntry) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(4 + target_key.len() + 8 + 16 + 32 + 8);
     bytes.extend_from_slice(&(target_key.len() as u32).to_be_bytes());
     bytes.extend_from_slice(target_key);
+    // The key of a pack is the hash of its data. Holders that packed the same data at the same time
+    // keep a revision each, and no later event makes them equal.
+    if matches!(entry.target, DocumentTarget::GitPack { .. }) {
+        return bytes;
+    }
     bytes.extend_from_slice(&entry.revision.generation.to_be_bytes());
     bytes.extend_from_slice(&entry.revision.event_id.to_bytes());
     bytes.extend_from_slice(entry.revision.actor.as_bytes());
