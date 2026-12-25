@@ -2462,6 +2462,7 @@ async fn abe_rekey() -> TestResult<()> {
             realm_id: seed.realm_id,
             node_id: seed.net.node_id(),
             caller: seed.user_id,
+            accounts: vec![seed.user_id],
             key,
             duration: None,
             now_ms: aruna_clock::unix_timestamp_millis(),

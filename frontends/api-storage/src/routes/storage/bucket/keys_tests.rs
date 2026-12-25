@@ -21,7 +21,7 @@ use aruna_core::structs::storage::encryption::{
     SealedCopy, copy_info, public_key_of, seal_copies,
 };
 use aruna_core::structs::storage::format::Compression;
-use aruna_core::user::validation::MERGED_PREFIX;
+use aruna_core::user::validation::{MERGED_INTO_ATTRIBUTE, MERGED_PREFIX};
 use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_runner::driver::DriverContext;
@@ -319,14 +319,12 @@ async fn federated_keys_checked() {
     ));
 }
 
-#[tokio::test]
-async fn merged_holder_unlocks() {
-    // The only sealed copy belongs to an account merged into the caller, whose vault opens it.
-    let fixture = fixture().await;
-    let (admin, merged) = (fixture.owner.user_id, fixture.grantee);
+/// Locks the bucket, made by `creator`, with a key whose only copy is sealed to the vault key
+/// `[6; 32]` of `holder`. Answers the bucket's private key.
+async fn locked_bucket(fixture: &Fixture, creator: UserId, holder: UserId) -> SecretBytes {
     let realm_id = fixture.owner.realm_id;
     let mut info = bucket_info(&fixture.state, BUCKET).await.unwrap();
-    info.created_by = merged;
+    info.created_by = creator;
     let settings = BucketEncryption {
         mode: EncryptionMode::VaultLocked,
         bucket_id: Some(BUCKET_ID),
@@ -338,12 +336,11 @@ async fn merged_holder_unlocks() {
     let private = SecretBytes::new(vec![5; 32]);
     let public = public_key_of(&private).unwrap();
     let record = BucketKeyRecord::new(key, Ulid::from_bytes([8; 16]), public, 1);
-    let vault_key = [6; 32];
     let target = CopyTarget {
-        user_id: merged,
+        user_id: holder,
         key_record: Ulid::from_bytes([1; 16]),
         key_id: "slot".to_string(),
-        public_key: public_key_of(&SecretBytes::new(vault_key.to_vec())).unwrap(),
+        public_key: public_key_of(&SecretBytes::new(vec![6; 32])).unwrap(),
     };
     let node_id = fixture.state.get_node_id();
     let (origin, mut rng) = ((realm_id, node_id), SeedRng::new(&[7; 32]));
@@ -367,19 +364,73 @@ async fn merged_holder_unlocks() {
     for (key_space, key, value) in rows {
         write_row(&fixture.state, key_space, key, value).await;
     }
-    let unlock = |auth: &AuthContext, opened: &[u8]| {
-        unlock_bucket(
-            State(fixture.state.clone()),
-            UnrestrictedAuth(auth.clone()),
-            Path(BUCKET.to_string()),
-            Query(UnlockQuery {
-                bucket_id: BUCKET_ID.to_string(),
-                generation: 1,
-                duration_ms: None,
-            }),
-            Bytes::copy_from_slice(opened),
-        )
+    private
+}
+
+/// Stores a user's record with these merge attributes.
+async fn store_user(fixture: &Fixture, user_id: UserId, attributes: Vec<(String, UserId)>) {
+    let attributes = attributes
+        .into_iter()
+        .map(|(key, user)| (key, user.to_string()));
+    let user = User {
+        user_id,
+        name: "person".to_string(),
+        subject_ids: Vec::new(),
+        alias_user_ids: Default::default(),
+        attributes: attributes.collect(),
     };
+    let actor = Actor {
+        node_id: fixture.state.get_node_id(),
+        user_id,
+        realm_id: user_id.realm_id,
+    };
+    let row = user.to_bytes(&actor).unwrap();
+    write_row(&fixture.state, USER_KEYSPACE, user_id.to_bytes(), row).await;
+}
+
+/// The attribute that lists `merged` on the account it was merged into.
+fn lists(merged: UserId) -> (String, UserId) {
+    (format!("{MERGED_PREFIX}{}", merged.user_ulid), merged)
+}
+
+async fn unlock(
+    fixture: &Fixture,
+    auth: &AuthContext,
+    opened: &[u8],
+) -> ServerResult<Json<UnlockView>> {
+    unlock_bucket(
+        State(fixture.state.clone()),
+        UnrestrictedAuth(auth.clone()),
+        Path(BUCKET.to_string()),
+        Query(UnlockQuery {
+            bucket_id: BUCKET_ID.to_string(),
+            generation: 1,
+            duration_ms: None,
+        }),
+        Bytes::copy_from_slice(opened),
+    )
+    .await
+}
+
+async fn copies_of(fixture: &Fixture, auth: &AuthContext) -> ServerResult<Json<CopiesResponse>> {
+    my_copies(
+        State(fixture.state.clone()),
+        UnrestrictedAuth(auth.clone()),
+        Path(BUCKET.to_string()),
+        Query(CopiesQuery { generation: 1 }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn merged_holder_unlocks() {
+    // The only sealed copy belongs to an account merged into the caller, whose vault opens it.
+    let fixture = fixture().await;
+    let (admin, merged) = (fixture.owner.user_id, fixture.grantee);
+    let realm_id = fixture.owner.realm_id;
+    let private = locked_bucket(&fixture, merged, merged).await;
+    let info = bucket_info(&fixture.state, BUCKET).await.unwrap();
+    let (key, node_id) = (BucketKeyRef::new(BUCKET_ID, 1), fixture.state.get_node_id());
     // The group role moved with the merge, or an admin granted the key; a merge must be recorded.
     let plain = UserId::local(Ulid::generate(), realm_id);
     let grant = BucketHolder {
@@ -398,34 +449,13 @@ async fn merged_holder_unlocks() {
             ..fixture.owner.clone()
         };
         assert!(matches!(
-            unlock(&auth, private.expose()).await,
+            unlock(&fixture, &auth, private.expose()).await,
             Err(ServerError::Refused(StatusCode::CONFLICT, "no_copy", _))
         ));
-        let user = User {
-            user_id: caller,
-            name: "primary".to_string(),
-            subject_ids: Vec::new(),
-            alias_user_ids: Default::default(),
-            attributes: HashMap::from([(
-                format!("{MERGED_PREFIX}{}", merged.user_ulid),
-                merged.to_string(),
-            )]),
-        };
-        let actor = Actor {
-            node_id,
-            user_id: caller,
-            realm_id,
-        };
-        let row = user.to_bytes(&actor).unwrap();
-        write_row(&fixture.state, USER_KEYSPACE, caller.to_bytes(), row).await;
-        let Json(copies) = my_copies(
-            State(fixture.state.clone()),
-            UnrestrictedAuth(auth.clone()),
-            Path(BUCKET.to_string()),
-            Query(CopiesQuery { generation: 1 }),
-        )
-        .await
-        .unwrap();
+        store_user(&fixture, caller, vec![lists(merged)]).await;
+        let back = (MERGED_INTO_ATTRIBUTE.to_string(), caller);
+        store_user(&fixture, merged, vec![back]).await;
+        let Json(copies) = copies_of(&fixture, &auth).await.unwrap();
         assert_eq!(copies.copies.len(), 1);
         // A client opens the copy with what the answer holds; its own id is not in the seal.
         let answer = serde_json::to_value(&copies.copies[0]).unwrap();
@@ -438,12 +468,88 @@ async fn merged_holder_unlocks() {
         let open = |user_id: UserId| {
             let record = text("key_record").parse().unwrap();
             let info = copy_info(realm_id, node_id, key, user_id, record);
-            open_sealed(&vault_key, &sealed, &info, &[])
+            open_sealed(&[6; 32], &sealed, &info, &[])
         };
         assert!(open(caller).is_err());
         let opened = open(text("user_id").parse().unwrap()).unwrap();
         let status = current_status(&fixture.state, BUCKET.into(), info.group_id, caller).await;
         assert!(status.unwrap().caller.ready_copy);
-        assert_eq!(unlock(&auth, &opened).await.unwrap().0.state, "unlocked");
+        assert_eq!(
+            unlock(&fixture, &auth, &opened).await.unwrap().0.state,
+            "unlocked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn merged_accounts_count() {
+    // The older account made the bucket or was granted its key, and no caller administers the
+    // group. Only the person it was merged into holds the key, and both records must say so.
+    for granted in [false, true] {
+        let fixture = fixture().await;
+        let (admin, older) = (fixture.owner.user_id, fixture.grantee);
+        let creator = if granted { admin } else { older };
+        let private = locked_bucket(&fixture, creator, older).await;
+        if granted {
+            let grant = BucketHolder {
+                bucket_id: BUCKET_ID,
+                user_id: older,
+                origin: HolderOrigin::Explicit,
+                state: GrantState::Ready,
+                granted_by: admin,
+                granted_at_ms: 1,
+            };
+            let row = grant.to_bytes().unwrap();
+            write_row(&fixture.state, BUCKET_HOLDER_KEYSPACE, grant.key(), row).await;
+        }
+        let group_id = bucket_info(&fixture.state, BUCKET).await.unwrap().group_id;
+        for (claims, confirmed) in [(false, false), (true, false), (false, true), (true, true)] {
+            let caller = UserId::local(Ulid::generate(), admin.realm_id);
+            let other = UserId::local(Ulid::generate(), admin.realm_id);
+            let auth = AuthContext {
+                user_id: caller,
+                ..fixture.owner.clone()
+            };
+            let listed = if claims {
+                vec![lists(older)]
+            } else {
+                Vec::new()
+            };
+            store_user(&fixture, caller, listed).await;
+            let primary = if confirmed { caller } else { other };
+            let back = (MERGED_INTO_ATTRIBUTE.to_string(), primary);
+            store_user(&fixture, older, vec![back]).await;
+
+            let holds = claims && confirmed;
+            let case = format!("granted {granted}, claims {claims}, confirmed {confirmed}");
+            let copies = copies_of(&fixture, &auth)
+                .await
+                .map(|Json(all)| all.copies.len());
+            let unlocked = unlock(&fixture, &auth, private.expose()).await;
+            let status = current_status(&fixture.state, BUCKET.into(), group_id, caller).await;
+            assert_eq!(status.unwrap().caller.holder, holds, "{case}");
+            let lock = lock_bucket(
+                State(fixture.state.clone()),
+                UnrestrictedAuth(auth.clone()),
+                Path(BUCKET.to_string()),
+            );
+            let locked = lock.await;
+            if holds {
+                assert_eq!(copies.unwrap(), 1, "{case}");
+                assert_eq!(unlocked.unwrap().0.state, "unlocked", "{case}");
+                assert_eq!(locked.unwrap().0.state, "locked", "{case}");
+                continue;
+            }
+            for refused in [copies.map(drop), unlocked.map(drop), locked.map(drop)] {
+                let refused = refused.unwrap_err();
+                assert!(
+                    matches!(
+                        refused,
+                        ServerError::Refused(StatusCode::FORBIDDEN, "not_holder", _)
+                    ),
+                    "{case}: {refused:?}"
+                );
+            }
+        }
     }
 }
