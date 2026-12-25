@@ -711,10 +711,13 @@ mod tests {
         let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
             .expect("graph opens");
         let before = graph.inner.queries.stamp(0);
-        let mut write =
-            Box::pin(graph.delete_graph("https://w3id.org/aruna/abandoned".to_string()));
-        assert!(futures_util::poll!(&mut write).is_pending());
-        drop(write);
+        {
+            // The deletion waits for the store until its caller has gone.
+            let _held = graph.inner.node.write().unwrap();
+            let write = graph.delete_graph("https://w3id.org/aruna/abandoned".to_string());
+            assert!(futures_util::FutureExt::now_or_never(write).is_none());
+            assert_eq!(graph.inner.queries.stamp(0), before);
+        }
         let counted = async {
             while graph.inner.queries.stamp(0) == before {
                 tokio::task::yield_now().await;
