@@ -168,22 +168,32 @@ impl Operation for ReferenceEntriesOperation {
     }
 }
 
+/// A place right behind `id` for a cursor that must not name a hidden document. Only an id of the
+/// same millisecond, the same shard and the same first half of its random part could be passed over.
+fn behind(id: Ulid) -> Ulid {
+    Ulid(id.0 | 0xff_ffff)
+}
+
 #[derive(Debug, PartialEq)]
 enum ReferencesStage {
     Backlinks,
     Documents(Option<Ulid>),
-    Graph(Option<Ulid>),
+    Graph,
 }
 
-/// Reads one local page of the documents naming the request's IRI as an object, by document id
-/// after `after`; each must be live at the posting's cursor and readable. An empty first page
-/// for a known graph IRI, or `resolve`, returns one predicate-less summary.
+/// Reads one local page of the live and readable documents that name the request's IRI, by id after
+/// `after`. It goes on past hidden ones, and its cursor never names one of them. An empty first
+/// page for a known graph IRI, or `resolve`, returns one predicate-less summary.
 #[derive(Debug, PartialEq)]
 pub struct ReferencesOperation {
     realm_id: RealmId,
     request: MetadataReferencesRequest,
     limit: usize,
-    references: Vec<MetadataReferenceEntry>,
+    budget: LinkBudget,
+    /// The last document looked at, once the read goes on behind the first rows.
+    passed: Option<Ulid>,
+    /// The references of each readable document.
+    found: Vec<Vec<MetadataReferenceEntry>>,
     stage: ReferencesStage,
 }
 
@@ -197,7 +207,9 @@ impl ReferencesOperation {
             realm_id,
             request,
             limit,
-            references: Vec::new(),
+            budget: REFERENCE_BUDGET,
+            passed: None,
+            found: Vec::new(),
             stage: ReferencesStage::Backlinks,
         }
     }
@@ -206,11 +218,17 @@ impl ReferencesOperation {
         (self.realm_id, self.request.auth.clone())
     }
 
-    fn graph(
+    fn backlinks(
         &mut self,
-        next_after: Option<Ulid>,
+        (after, limit): (Option<Ulid>, usize),
     ) -> Result<Next<MetadataReferencesExecution>, MetadataApiError> {
-        self.stage = ReferencesStage::Graph(next_after);
+        let iris = (self.request.iri.as_str(), self.request.predicate.as_deref());
+        let read = BacklinksOperation::new(iris, (after, limit), self.budget);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn graph(&mut self) -> Result<Next<MetadataReferencesExecution>, MetadataApiError> {
+        self.stage = ReferencesStage::Graph;
         let graph = ReferenceEntriesOperation::graph(self.caller(), &self.request.iri);
         Ok(Next::Call(IoCall::child(graph)))
     }
@@ -244,15 +262,26 @@ impl ReferencesOperation {
         &mut self,
         next_after: Option<Ulid>,
     ) -> Result<Next<MetadataReferencesExecution>, MetadataApiError> {
-        if self.references.is_empty() && self.request.after.is_none() && next_after.is_none() {
-            return self.graph(next_after);
+        if self.found.len() < self.limit && next_after.is_some() {
+            self.passed = next_after;
+            return self.backlinks((next_after, REFERENCES_MAX_LIMIT));
         }
-        Ok(Next::Done(self.done(next_after)))
+        if self.found.is_empty() && self.request.after.is_none() {
+            return self.graph();
+        }
+        let more = next_after.is_some() || self.found.len() > self.limit;
+        self.found.truncate(self.limit);
+        let last = (self.found.last()).and_then(|entries| entries.first());
+        let last = last.and_then(|entry| Ulid::from_string(&entry.document_id).ok());
+        Ok(Next::Done(self.done(last.filter(|_| more))))
     }
 
     fn done(&mut self, next_after: Option<Ulid>) -> MetadataReferencesExecution {
         MetadataReferencesExecution {
-            references: std::mem::take(&mut self.references),
+            references: std::mem::take(&mut self.found)
+                .into_iter()
+                .flatten()
+                .collect(),
             next_after,
         }
     }
@@ -276,15 +305,9 @@ impl Operation for ReferencesOperation {
             return Err(MetadataApiError::BadRequest);
         }
         if self.request.resolve {
-            return self.graph(None);
+            return self.graph();
         }
-        let request = &self.request;
-        let read = BacklinksOperation::new(
-            (&request.iri, request.predicate.as_deref()),
-            (request.after, self.limit),
-            REFERENCE_BUDGET,
-        );
-        Ok(Next::Call(IoCall::child(read)))
+        self.backlinks((self.request.after, self.limit))
     }
 
     fn next(
@@ -293,8 +316,16 @@ impl Operation for ReferencesOperation {
     ) -> Result<Next<MetadataReferencesExecution>, MetadataApiError> {
         match std::mem::replace(&mut self.stage, ReferencesStage::Backlinks) {
             ReferencesStage::Backlinks => {
-                let read = result.child::<(BacklinkPage, LinkBudget), BacklinkError>()?;
-                let (page, _) = read.map_err(|_| MetadataApiError::ServiceUnavailable)?;
+                let (page, budget) = match result.child::<(BacklinkPage, LinkBudget), _>()? {
+                    Ok(read) => read,
+                    // The next page goes on from here with a new budget.
+                    Err(BacklinkError::BudgetExhausted) if self.passed.is_some() => {
+                        let next_after = self.passed.map(behind);
+                        return Ok(Next::Done(self.done(next_after)));
+                    }
+                    Err(_) => return Err(MetadataApiError::ServiceUnavailable),
+                };
+                self.budget = budget;
                 self.documents(page)
             }
             ReferencesStage::Documents(next_after) => {
@@ -309,15 +340,15 @@ impl Operation for ReferencesOperation {
                         return Err(MetadataApiError::ServiceUnavailable);
                     };
                     let entries = outcome.take::<Vec<MetadataReferenceEntry>, MetadataApiError>();
-                    self.references
-                        .extend(entries.ok_or(MetadataApiError::ServiceUnavailable)??);
+                    let entries = entries.ok_or(MetadataApiError::ServiceUnavailable)??;
+                    self.found.extend((!entries.is_empty()).then_some(entries));
                 }
                 self.listed(next_after)
             }
-            ReferencesStage::Graph(next_after) => {
+            ReferencesStage::Graph => {
                 let entries = result.child::<Vec<MetadataReferenceEntry>, MetadataApiError>()??;
-                self.references.extend(entries);
-                Ok(Next::Done(self.done(next_after)))
+                self.found.push(entries);
+                Ok(Next::Done(self.done(None)))
             }
         }
     }
