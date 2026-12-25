@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::crate_ids::encode_id;
 use crate::structs::identity::realm::RealmId;
 use crate::structs::storage::global_id::GlobalId;
 use crate::structs::storage::replication::{
@@ -50,13 +51,12 @@ pub struct DataIdentity {
 
 impl DataIdentity {
     /// Reads every supported form: versioned ARN or its W3ID, content hash W3ID or ARN, global
-    /// id URLs and `s3://` URLs. The first location of the content URLs wins over that of the id,
-    /// which is an address and may hold `%20` where the key has a space.
+    /// id URLs and `s3://` URLs. The first location found wins, but a content URL that names the
+    /// same place as the id has the key itself, where the id has `%20` for a space.
     pub fn read(entity_id: &str, content_urls: &[String]) -> Self {
+        let same_place = content_urls.iter().find(|url| encode_id(url) == entity_id);
         let mut identity = Self {
-            location: content_urls
-                .iter()
-                .find_map(|url| ObjectLocation::parse(url)),
+            location: same_place.and_then(|url| ObjectLocation::parse(url)),
             ..Self::default()
         };
         for value in std::iter::once(entity_id).chain(content_urls.iter().map(String::as_str)) {
@@ -246,6 +246,8 @@ mod tests {
         assert_eq!((url.location, url.hash), (Some(location), None));
         let spaced = DataIdentity::read("s3://b/a%20b", &["s3://b/a b".to_string()]);
         assert_eq!(spaced.location.unwrap().key, "a b");
+        let elsewhere = DataIdentity::read("s3://b/a", &["s3://c/a".to_string()]);
+        assert_eq!(elsewhere.location.unwrap().bucket, "b");
         let arn = format!(
             "arn:aruna:{}:{}:ch/blake3/{}",
             realm(),
