@@ -13,7 +13,7 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
 use chrono::{DateTime, Utc};
-use commonstorage::{KeyspaceOptions, OpenOptions, Readable};
+use commonstorage::{Durability, KeyspaceOptions, OpenOptions, Readable};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -104,7 +104,7 @@ fn seed_output(database_path: &str, backend: &str) -> Result<SeedOutput, Explore
     let value = ReclaimCandidate { enqueued_at }
         .to_bytes()
         .map_err(|error| ExplorerError::Decode(error.to_string()))?;
-    let mut batch = db.batch();
+    let mut batch = db.batch().durability(Durability::SyncAll);
     for key in &queued {
         batch.insert(&candidates, key.clone(), value.clone());
     }
