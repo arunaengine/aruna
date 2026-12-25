@@ -56,7 +56,8 @@ enum Step {
     /// Collects the rows of the automation's firings that go on.
     Active(Vec<(KeySpace, Key)>),
     Scopes,
-    Standing,
+    /// Whether the change adds no right, so the approver need not be there any more.
+    Standing(bool),
     Tasks,
 }
 
@@ -109,10 +110,13 @@ impl Operation for SyncIdentityOperation {
                 return Ok(Next::Call(IoCall::Read(reads)));
             }
             Step::Scopes => return self.settle(result.values()?),
-            Step::Standing => {
+            Step::Standing(narrows) => {
                 let standing = result.child::<(Option<bool>, Option<Actor>), AccountError>()?;
-                let active;
-                (active, self.actor) = standing.map_err(storage)?;
+                let (active, actor) = standing.map_err(storage)?;
+                // Only the approver's own authority switches the account on again.
+                if !narrows || active == Some(true) {
+                    self.actor = actor;
+                }
                 self.tasks = self.plan(active);
                 return self.next_task();
             }
@@ -181,12 +185,13 @@ impl SyncIdentityOperation {
             (stored.get(path)).is_some_and(|held| held == wanted || *held == Permission::WRITE)
         };
         let known = self.auto.account.is_some() && self.auto.role_id.is_some();
-        let narrows = known && own.iter().all(covered);
+        let assigned = self.members.contains(&self.account);
+        let narrows = known && assigned && own.iter().all(covered);
         if !self.trims {
             widen(&mut self.paths, own);
             self.members = HashSet::from([self.account]);
         }
-        self.step = Step::Standing;
+        self.step = Step::Standing(narrows);
         Ok(Next::Call(IoCall::child(AccountStanding {
             account: self.account,
             group_id: self.auto.group_id,

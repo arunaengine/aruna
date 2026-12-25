@@ -1496,6 +1496,18 @@ async fn others_narrow_rights() {
     let held = &env.group_auth().await.roles[&id].permissions;
     let holds = |prefix| held.contains_key(&path(prefix));
     assert_eq!((holds("runs"), holds("more")), (true, false));
+
+    // The authority of another administrator brings back no membership that was taken away.
+    env.empty_role(id).await;
+    let update = AutomationChange::Update {
+        name: None,
+        description: Some("later".into()),
+        spec: None,
+        workflow_id: None,
+    };
+    let change = ChangeAutomationOperation::new(&env.stranger, (id, None), update, env.node);
+    assert!(drive(change, &env.ctx).await.is_err());
+    assert!(env.group_auth().await.roles[&id].assigned_users.is_empty());
 }
 
 #[tokio::test]
