@@ -270,8 +270,7 @@ impl EmptyCheck {
                 // A finished job only waits for its retention purge, so it does not block.
                 JOB_KEYSPACE => {
                     let record = JobRecord::from_bytes(&value)?;
-                    record.payload.owner_group() == Some(self.group_id)
-                        && !record.state.is_terminal()
+                    record.payload.owner_group() == Some(self.group_id) && !record.is_settled()
                 }
                 FAMILY_PENDING_KEYSPACE => {
                     let pending: aruna_core::structs::execution::job::record_rows::PendingRecord =

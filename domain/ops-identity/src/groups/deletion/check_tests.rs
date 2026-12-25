@@ -236,11 +236,16 @@ async fn finished_jobs_pass() {
         None,
     );
     let key = job_id.to_bytes().to_vec();
-    for (state, expected) in [
-        (JobState::Queued, Err(super::tests::empty("job records"))),
-        (JobState::Succeeded, Ok(())),
+    let blocked = || Err(super::tests::empty("job records"));
+    // A job that used up its attempts without a known outcome never starts again.
+    for (state, exhausted, expected) in [
+        (JobState::Queued, false, blocked()),
+        (JobState::Indeterminate, false, blocked()),
+        (JobState::Indeterminate, true, Ok(())),
+        (JobState::Succeeded, false, Ok(())),
     ] {
         record.state = state;
+        record.locally_exhausted = exhausted;
         write(
             &fixture.context,
             JOB_KEYSPACE,
