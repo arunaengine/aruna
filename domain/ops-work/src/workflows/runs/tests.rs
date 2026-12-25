@@ -4528,3 +4528,358 @@ fn stats_linked_size() {
     };
     assert_eq!(entry.size, 10);
 }
+
+/// Stops a batched `SetAsideOperation` after its first batch, like a break mid-move.
+#[derive(Debug, PartialEq)]
+struct FirstAsideBatch {
+    aside: super::tasks::SetAsideOperation,
+    batches: usize,
+}
+
+impl Operation for FirstAsideBatch {
+    type Output = WorkflowRunRecord;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<WorkflowRunRecord>, CatalogError> {
+        self.batches = 1;
+        self.aside.first()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<WorkflowRunRecord>, CatalogError> {
+        let next = self.aside.next(result)?;
+        if matches!(next, Next::Call(IoCall::Child(_))) {
+            self.batches += 1;
+            if self.batches > 1 {
+                return Err(CatalogError::Storage("stopped".into()));
+            }
+        }
+        Ok(next)
+    }
+}
+
+// Moving tasks aside runs in bounded batches, survives a break in the middle without losing or
+// doubling rows, drops failed/cancelled/unknown rows, and keeps pre-change rows for cancel only.
+#[tokio::test]
+async fn sets_tasks_aside() {
+    use super::RunTasksOperation;
+    use super::tasks::{SetAsideOperation, TakeSideOperation};
+    use aruna_core::structs::execution::workflow_run::{side_prefix, work_key};
+    use aruna_runner::testing::read_value;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let record = runs.started().await;
+    let Prepared::Ready(record) = runs.prepare(&record).await else {
+        panic!("run prepared");
+    };
+    let run_id = record.run_id;
+
+    let make = |id: u64, state: RunState, key: &str, child_id: Option<u8>| {
+        let mut task = changed_task(&record, state);
+        task.task_id = id;
+        task.state = state;
+        task.task_key = key.into();
+        task.child_job_id = child_id.map(|seed| JobId::from_bytes([seed; 16]));
+        task
+    };
+    let tasks = vec![
+        make(1, RunState::Running, "k1/run-1-1", Some(1)),
+        make(2, RunState::Succeeded, "k2/run-2-1", Some(2)),
+        make(3, RunState::Queued, "k3/run-3-1", None),
+        make(4, RunState::Failed, "k4/run-4-1", Some(4)),
+        make(5, RunState::Cancelled, "k5/run-5-1", Some(5)),
+        make(6, RunState::Unknown, "k6/run-6-1", Some(6)),
+        make(7, RunState::Running, "legacy-key", Some(7)),
+        make(8, RunState::Queued, "", None),
+    ];
+    let changes: Vec<_> = tasks
+        .into_iter()
+        .map(|task| RunChange::Task(Box::new(task)))
+        .collect();
+    let changed = drive(ChangeRunOperation::new(run_id, changes), context)
+        .await
+        .unwrap();
+    assert!(!changed.steps.is_empty());
+
+    let broken = FirstAsideBatch {
+        aside: SetAsideOperation::new(run_id, 2).with_batch(2),
+        batches: 0,
+    };
+    assert!(drive(broken, context).await.is_err());
+    let left = rows(context, WORKFLOW_TASK_KEYSPACE, run_prefix(run_id).to_vec()).await;
+    assert_eq!(left, 6);
+
+    let finished = drive(SetAsideOperation::new(run_id, 3).with_batch(2), context)
+        .await
+        .unwrap();
+    assert!(finished.steps.is_empty());
+    assert_eq!(
+        rows(context, WORKFLOW_TASK_KEYSPACE, run_prefix(run_id).to_vec()).await,
+        0
+    );
+    assert_eq!(
+        rows(context, RUN_LOG_KEYSPACE, side_prefix(run_id).to_vec()).await,
+        4
+    );
+    let side = drive(RunTasksOperation::side(run_id), context)
+        .await
+        .unwrap();
+    let ids: Vec<u64> = side.iter().map(|task| task.task_id).collect();
+    assert_eq!(side.len(), 4);
+    for expected in [1, 2, 3, 7] {
+        assert!(ids.contains(&expected), "{ids:?}");
+    }
+    // The pre-change row without a job name is never taken over by TakeSideOperation.
+    let probe = make(9, RunState::Queued, "legacy-key/run-9-1", None);
+    let take = TakeSideOperation::new(run_id, "legacy-key".into(), probe);
+    assert_eq!(drive(take, context).await.unwrap(), None);
+
+    // Work floor keeps the succeeded count from before the reset.
+    let raw = read_value(
+        &context.storage_handle,
+        RUN_LOG_KEYSPACE,
+        work_key(run_id).to_vec(),
+    )
+    .await
+    .expect("work floor stored");
+    assert_eq!(super::tasks::decode_work(&raw), Some(1));
+}
+
+/// Drives `TakeSideOperation` inside `IoCall::retry`, as `RunTaskOperation` does.
+#[derive(Debug, PartialEq)]
+struct RetryTake {
+    run_id: Ulid,
+    take: Option<super::tasks::TakeSideOperation>,
+}
+
+impl Operation for RetryTake {
+    type Output = Option<WorkflowTaskRecord>;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, CatalogError> {
+        let take = self.take.take().expect("one take");
+        Ok(Next::Call(IoCall::retry(take, &self.run_id.to_bytes())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CatalogError> {
+        Ok(Next::Done(result.child::<Self::Output, CatalogError>()??))
+    }
+}
+
+// Two identical tasks asking at the same time never take the same side row: one gets it and
+// writes its new task record, the other gets None.
+#[tokio::test]
+async fn claims_side_once() {
+    use super::tasks::{SetAsideOperation, TakeSideOperation};
+    use aruna_core::structs::execution::workflow_run::side_prefix;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let record = runs.started().await;
+    let Prepared::Ready(record) = runs.prepare(&record).await else {
+        panic!("run prepared");
+    };
+    let run_id = record.run_id;
+
+    let mut original = changed_task(&record, RunState::Running);
+    original.task_id = 7;
+    original.task_key = "same-key/run-7-1".into();
+    original.child_job_id = Some(JobId::from_bytes([9; 16]));
+    drive(
+        ChangeRunOperation::new(run_id, vec![RunChange::Task(Box::new(original))]),
+        context,
+    )
+    .await
+    .unwrap();
+    drive(SetAsideOperation::new(run_id, 2), context)
+        .await
+        .unwrap();
+
+    let req = |id: u64| {
+        let mut task = changed_task(&record, RunState::Queued);
+        task.task_id = id;
+        task.task_key = format!("same-key/run-{id}-1");
+        RetryTake {
+            run_id,
+            take: Some(TakeSideOperation::new(run_id, "same-key".into(), task)),
+        }
+    };
+    let (a, b) = tokio::join!(drive(req(1), context), drive(req(2), context));
+    let outcomes = [a.unwrap().is_some(), b.unwrap().is_some()];
+    assert_eq!(outcomes.into_iter().filter(|got| *got).count(), 1);
+    assert_eq!(
+        rows(context, RUN_LOG_KEYSPACE, side_prefix(run_id).to_vec()).await,
+        0
+    );
+    assert_eq!(
+        rows(context, WORKFLOW_TASK_KEYSPACE, run_prefix(run_id).to_vec()).await,
+        1
+    );
+}
+
+// PrepareRunOperation on a second start moves tasks aside and resets step counts to zero, while
+// InterruptRunOperation respects the prior finished-work floor so re-taking old tasks does not
+// falsely count as new progress.
+#[tokio::test]
+async fn resets_steps_aside() {
+    use super::tasks::TakeSideOperation;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let record = runs.started().await;
+    let Prepared::Ready(first) = runs.prepare(&record).await else {
+        panic!("first attempt prepared");
+    };
+    let run_id = first.run_id;
+    let make = |id: u64, key: &str, seed: u8| {
+        let mut task = changed_task(&first, RunState::Succeeded);
+        task.task_id = id;
+        task.state = RunState::Succeeded;
+        task.task_key = format!("{key}/run-{id}-1");
+        task.child_job_id = Some(JobId::from_bytes([seed; 16]));
+        task
+    };
+    drive(
+        ChangeRunOperation::new(
+            run_id,
+            vec![
+                RunChange::Task(Box::new(make(1, "k1", 1))),
+                RunChange::Task(Box::new(make(2, "k2", 2))),
+            ],
+        ),
+        context,
+    )
+    .await
+    .unwrap();
+    let interrupted = drive(InterruptRunOperation::new(run_id, false, "lost"), context)
+        .await
+        .unwrap();
+    assert_eq!(interrupted, Interrupted::Retry);
+
+    let Prepared::Ready(second) = runs.prepare(&first).await else {
+        panic!("second attempt prepared");
+    };
+    assert_eq!(second.attempts, 2);
+    assert!(second.steps.is_empty());
+
+    // Re-taking one of the two previously succeeded tasks does not exceed the floor of 2.
+    let mut req = make(10, "k1", 1);
+    req.state = RunState::Queued;
+    req.child_job_id = None;
+    let took = drive(TakeSideOperation::new(run_id, "k1".into(), req), context)
+        .await
+        .unwrap();
+    assert!(took.is_some());
+    let stored = stored_run(&runs, run_id).await;
+    assert_eq!(stored.steps.len(), 1);
+    assert_eq!(stored.steps[0].succeeded, 1);
+
+    let interrupt = InterruptRunOperation::new(run_id, false, "lost").since(Some(&second));
+    let verdict = drive(interrupt, context).await.unwrap();
+    assert_eq!(verdict, Interrupted::Retry);
+
+    // Two more succeeded tasks push total finished work to 3 > 2, which counts as progress.
+    let Prepared::Ready(third) = runs.prepare(&second).await else {
+        panic!("third attempt prepared");
+    };
+    let mut extra = vec![
+        RunChange::Task(Box::new(make(11, "k1", 1))),
+        RunChange::Task(Box::new(make(12, "k2", 2))),
+        RunChange::Task(Box::new(make(13, "k3", 3))),
+    ];
+    drive(
+        ChangeRunOperation::new(run_id, std::mem::take(&mut extra)),
+        context,
+    )
+    .await
+    .unwrap();
+    let interrupt = InterruptRunOperation::new(run_id, false, "lost").since(Some(&third));
+    let verdict = drive(interrupt, context).await.unwrap();
+    assert_eq!(verdict, Interrupted::Progressed);
+}
+
+// Cancelling a continued run stops both current tasks and leftover side tasks (including a
+// pre-change row with no job name).
+#[tokio::test]
+async fn cancels_continued_run() {
+    use super::tasks::SetAsideOperation;
+    use crate::jobs::store::row_calls::{insert_job, read_job_record};
+    use aruna_core::structs::execution::job::identity::JobState;
+    use aruna_core::structs::execution::job::input::JobPayload;
+    use aruna_core::structs::execution::job::local::JobRecord;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.user_id;
+    let mut record = runs.started().await;
+    record = stored_run(&runs, record.run_id).await;
+    record.local_only = true;
+    record.attempts = 2;
+    record.state = RunState::Running;
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(record.run_id).to_vec(),
+        record.to_bytes().unwrap(),
+    )
+    .await;
+
+    let probe = || JobPayload::Probe {
+        steps: 1,
+        step_sleep_ms: 0,
+        fail_at: None,
+        panic_at: None,
+        cleanup_marker: None,
+    };
+    let current_id = JobId::from_bytes([11; 16]);
+    let side_id = JobId::from_bytes([12; 16]);
+    let legacy_id = JobId::from_bytes([13; 16]);
+    for id in [current_id, side_id, legacy_id] {
+        let job = JobRecord::new(id, probe(), alice, runs.fixture.node, 1, 1, None);
+        drive(insert_job(&job), context).await.unwrap();
+    }
+
+    let make = |id: u64, key: &str, job_id: JobId| {
+        let mut task = changed_task(&record, RunState::Running);
+        task.task_id = id;
+        task.task_key = key.into();
+        task.child_job_id = Some(job_id);
+        task
+    };
+    drive(
+        ChangeRunOperation::new(
+            record.run_id,
+            vec![
+                RunChange::Task(Box::new(make(1, "k1/run-1-1", side_id))),
+                RunChange::Task(Box::new(make(2, "legacy-key", legacy_id))),
+            ],
+        ),
+        context,
+    )
+    .await
+    .unwrap();
+    drive(SetAsideOperation::new(record.run_id, 2), context)
+        .await
+        .unwrap();
+    drive(
+        ChangeRunOperation::new(
+            record.run_id,
+            vec![RunChange::Task(Box::new(make(
+                3,
+                "k3/run-3-1.restart1",
+                current_id,
+            )))],
+        ),
+        context,
+    )
+    .await
+    .unwrap();
+
+    let cancel = CancelRunOperation::new(&runs.fixture.alice, record.run_id, runs.serving());
+    let ended = drive(cancel, context).await.unwrap();
+    assert_eq!(ended.state, RunState::Cancelled);
+    for id in [current_id, side_id, legacy_id] {
+        let job = drive(read_job_record(id), context).await.unwrap().unwrap();
+        assert_eq!(job.state, JobState::Cancelled, "job {id} was not stopped");
+    }
+}
