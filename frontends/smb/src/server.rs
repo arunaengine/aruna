@@ -382,6 +382,10 @@ impl<B: SmbBackend> Connection<B> {
             None => {
                 let async_id = self.interim(&element.header, session_id).await;
                 let Some(async_id) = async_id else {
+                    // The client is gone, but a change that began runs to its end.
+                    if may_copy(element.header.command) {
+                        work.await;
+                    }
                     self.state.lock().waiting.remove(&message_id);
                     return;
                 };

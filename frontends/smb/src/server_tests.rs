@@ -669,6 +669,34 @@ async fn slow_create_waits() {
     slow_change(Command::Create).await;
 }
 
+/// A change goes on to its end when the interim answer no longer reaches the client.
+#[tokio::test(start_paused = true)]
+async fn lost_client_finishes() {
+    let (mut client, harness, backend) = logged_in().await;
+    backend.put("slow", ObjectKind::File, b"data");
+    let access = DELETE | FILE_WRITE_DATA;
+    let file = client.create("slow", access, OPEN, 0).await.file_id();
+    backend.state.lock().gated = Some("slow".to_owned());
+    let echo = client.header(Command::Echo, 1);
+    let empty = crate::messages::empty_body();
+    client
+        .send_sealed(&TestClient::message(&echo, &empty))
+        .await;
+    let rename = client.header(Command::SetInfo, 1);
+    let target = rename_buffer(false, "moved");
+    let body = set_body(INFO_FILE, class::RENAME, file, &target);
+    client
+        .send_sealed(&TestClient::message(&rename, &body))
+        .await;
+    drop(client);
+    backend.reached.notified().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    harness.task.await.expect("connection ends");
+    assert_eq!(backend.data("moved"), Some(b"data".to_vec()));
+}
+
 /// A client that renames with one compound still gets its other requests answered meanwhile.
 #[tokio::test(start_paused = true)]
 async fn slow_compound_waits() {
