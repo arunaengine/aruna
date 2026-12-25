@@ -6,9 +6,9 @@ use super::holders::pin_holder;
 use super::resolve::resolve_object;
 use super::{
     BULK_PROBE_CONCURRENCY, DATA_PREFIX, DRS_ROUTED_TIMEOUT, DrsAccessMethod, DrsAccessUrl,
-    DrsBulk, DrsBulkBody, DrsBulkItem, DrsChecksum, DrsError, DrsErrorPayload, DrsObjectResponse,
-    DrsPartOf, MAX_OBJECT_IDS, ResolveOutcome, ResolvedObject, drs_auth, drs_denied_error,
-    drs_json_response, encode_component, routed_deadline,
+    DrsBulk, DrsBulkBody, DrsBulkItem, DrsBulkSummary, DrsChecksum, DrsError, DrsErrorPayload,
+    DrsObjectResponse, DrsPartOf, DrsUnresolved, MAX_OBJECT_IDS, ResolveOutcome, ResolvedObject,
+    drs_auth, drs_denied_error, drs_json_response, encode_component, routed_deadline,
 };
 use crate::forwarded::{DirectOrigin, external_base_url};
 use crate::server::state::ServerState;
@@ -18,9 +18,10 @@ use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::time::Instant;
 
@@ -41,6 +42,8 @@ anonymous caller resolves only publicly readable objects.
   so a batch costs no more wall time than a single lookup.
 - The request itself succeeds with 200 whenever the body parses and stays inside the cap; entries
   come back in request order, one per identifier, including duplicates.
+- A request that names its identifiers `bulk_object_ids`, as GA4GH DRS does, is answered with
+  `summary`, `resolved_drs_object` and `unresolved_drs_objects` instead of `objects`.
 
 **Limits**
 - At most 100 identifiers may be named, and a longer list is rejected before anything is resolved.
@@ -71,6 +74,7 @@ anonymous caller resolves only publicly readable objects.
                         "name": "content-000102030405",
                         "description": null,
                         "size": 10485760,
+                        "created_time": "2026-01-01T12:00:00+00:00",
                         "checksums": [
                             {
                                 "type": "blake3",
@@ -113,7 +117,11 @@ pub async fn post_objects(
     headers: HeaderMap,
     Json(body): Json<DrsBulkBody>,
 ) -> Response {
-    if body.object_ids.len() > MAX_OBJECT_IDS {
+    let (object_ids, standard) = match body {
+        DrsBulkBody::Standard { bulk_object_ids } => (bulk_object_ids, true),
+        DrsBulkBody::Older { object_ids } => (object_ids, false),
+    };
+    if object_ids.len() > MAX_OBJECT_IDS {
         return DrsError::bad_request(format!(
             "a bulk request names at most {MAX_OBJECT_IDS} identifiers"
         ))
@@ -137,7 +145,7 @@ pub async fn post_objects(
     let node = state.as_ref();
     let auth = &auth;
     let base_url = &base_url;
-    let objects: Vec<DrsBulkItem> = futures_util::stream::iter(body.object_ids)
+    let objects: Vec<DrsBulkItem> = futures_util::stream::iter(object_ids)
         .map(|object_id| async move {
             let result = match resolve_object(node, auth, &object_id, deadline).await {
                 Ok(ResolveOutcome::Found(mut resolved)) => {
@@ -166,7 +174,38 @@ pub async fn post_objects(
         .buffered(BULK_PROBE_CONCURRENCY)
         .collect()
         .await;
-    drs_json_response(StatusCode::OK, DrsBulk { objects })
+    let answer = match standard {
+        true => standard_bulk(objects),
+        false => DrsBulk::Older { objects },
+    };
+    drs_json_response(StatusCode::OK, answer)
+}
+
+/// The bulk answer of GA4GH DRS: the objects found, and the identifiers of each error.
+fn standard_bulk(items: Vec<DrsBulkItem>) -> DrsBulk {
+    let requested = items.len();
+    let mut failed = BTreeMap::<u64, Vec<String>>::new();
+    let mut found = Vec::new();
+    for DrsBulkItem { object_id, result } in items {
+        match result["status_code"].as_u64() {
+            Some(code) => failed.entry(code).or_default().push(object_id),
+            None => found.push(result),
+        }
+    }
+    DrsBulk::Standard {
+        summary: DrsBulkSummary {
+            requested,
+            resolved: found.len(),
+            unresolved: requested - found.len(),
+        },
+        unresolved_drs_objects: (failed.into_iter())
+            .map(|(error_code, object_ids)| DrsUnresolved {
+                error_code,
+                object_ids,
+            })
+            .collect(),
+        resolved_drs_object: found,
+    }
 }
 
 #[utoipa::path(
@@ -227,6 +266,7 @@ objects.
             "name": "content-000102030405",
             "description": null,
             "size": 10485760,
+            "created_time": "2026-01-01T12:00:00+00:00",
             "checksums": [
                 {
                     "type": "blake3",
@@ -374,6 +414,8 @@ pub(super) fn build_object_response(
         name: object_name(resolved),
         description: None,
         size: Some(resolved.size),
+        // Every node that answers for a version knows its id, and the id holds the time.
+        created_time: DateTime::<Utc>::from(resolved.version_id.datetime()).to_rfc3339(),
         checksums,
         mime_type: resolved.content_type.clone(),
         aliases,

@@ -315,6 +315,51 @@ async fn resolves_versioned_ids() {
 }
 
 #[tokio::test]
+async fn names_standard_fields() {
+    // Registries read the names of GA4GH service-info; the older name stays for its readers.
+    let (_dir, state) = test_state().await;
+    let peer = ConnectInfo("127.0.0.1:1".parse().unwrap());
+    let (_, info) = super::get_service_info(State(state), peer, None, HeaderMap::new()).await;
+    let info = serde_json::to_value(&info.0).unwrap();
+    assert!(info["version"].is_string(), "{info}");
+    assert_eq!(info["documentationUrl"], info["documentation_url"]);
+    assert_eq!(info["maxBulkRequestLength"], MAX_OBJECT_IDS);
+}
+
+#[tokio::test]
+async fn bulk_answers_alike() {
+    // A request with the field name of GA4GH DRS is answered in the form of that standard.
+    let (_dir, state) = test_state().await;
+    let (auth, _, arn) = seed_version(state.as_ref()).await;
+    let missing = format!("{DATA_PREFIX}{}", hex::encode([1u8; 32]));
+    let ask = async |name: &str| {
+        let body = serde_json::json!({ name: [arn.to_string(), &missing] });
+        let response = post_objects(
+            State(state.clone()),
+            Extension(Some(auth.clone())),
+            ConnectInfo("127.0.0.1:1".parse().unwrap()),
+            None,
+            HeaderMap::new(),
+            axum::Json(serde_json::from_value(body).unwrap()),
+        )
+        .await;
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    let older = ask("object_ids").await;
+    assert_eq!(older["objects"][0]["object_id"], arn.to_string());
+    assert_eq!(older["objects"][1]["result"]["status_code"], 404);
+    let standard = ask("bulk_object_ids").await;
+    let object = &older["objects"][0]["result"];
+    let expected = serde_json::json!({
+        "summary": { "requested": 2, "resolved": 1, "unresolved": 1 },
+        "unresolved_drs_objects": [{ "error_code": 404, "object_ids": [missing] }],
+        "resolved_drs_object": [object]
+    });
+    assert_eq!(standard, expected);
+}
+
+#[tokio::test]
 async fn rejects_nonlocal_version() {
     let (_dir, state) = test_state().await;
     let auth = AuthContext {
@@ -433,7 +478,7 @@ async fn caps_bulk_ids() {
         ConnectInfo("127.0.0.1:1".parse().unwrap()),
         None,
         HeaderMap::new(),
-        axum::Json(DrsBulkBody { object_ids }),
+        axum::Json(DrsBulkBody::Older { object_ids }),
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -479,6 +524,10 @@ fn canonical_response_complete() {
     );
     assert_eq!(response.access_methods.len(), 1);
     assert_eq!(response.access_methods[0].kind, "https");
+    let object = serde_json::to_value(&response).unwrap();
+    let created = object["created_time"].as_str().unwrap_or_default();
+    let created = chrono::DateTime::parse_from_rfc3339(created).unwrap();
+    assert_eq!(created.timestamp_millis(), 0x0505_0505_0505);
     // No route answers an access id, so none may be promised.
     let method = serde_json::to_value(&response.access_methods[0]).unwrap();
     assert_eq!(method.get("access_id"), None);
@@ -994,7 +1043,7 @@ mod global {
             ConnectInfo("127.0.0.1:1".parse().unwrap()),
             None,
             HeaderMap::new(),
-            Json(DrsBulkBody {
+            Json(DrsBulkBody::Older {
                 object_ids: vec![id.clone()],
             }),
         )
