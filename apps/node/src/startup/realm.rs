@@ -233,6 +233,7 @@ async fn join_realm(
             warn!(error = %error, "Failed to refresh realm peers after onboarding document fetch");
         }
     }
+    warn_ignored_providers(config, driver_ctx.as_ref()).await;
     sync_placement_subject(driver_ctx.as_ref(), config).await?;
     seed_node_info(driver_ctx.as_ref(), config).await?;
     let documents = match is_device(config) {
