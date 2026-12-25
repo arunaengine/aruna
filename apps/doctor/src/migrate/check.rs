@@ -499,9 +499,9 @@ impl Check {
                     Form::New => decode(&link)?,
                 };
                 let is_narrow = match &link.target {
-                    ShareTarget::Dataset { places, .. } => {
-                        places.as_ref().is_some_and(Vec::is_empty)
-                    }
+                    ShareTarget::Dataset {
+                        places, contents, ..
+                    } => places.as_ref().is_some_and(Vec::is_empty) && contents.is_empty(),
                     _ => false,
                 };
                 if self.node.form() == Form::New && is_narrow && link.revoked_at.is_none() {

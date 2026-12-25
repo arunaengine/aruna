@@ -860,6 +860,27 @@ fn narrows_dataset_links() {
     assert!(notes.iter().any(|note| note.starts_with(told)), "{notes:?}");
     let told = format!("after, this node, {told}, the first is {id}");
     assert!(found.notes.contains(&told), "{found}");
+
+    // A new link may name only contents, and nobody has to make it again.
+    let (node, mut rows) = (Checked::new(named_kind(), 1), rows);
+    let target = ShareTarget::Dataset {
+        document_id,
+        places: Some(Vec::new()),
+        contents: vec![[1; 32]],
+    };
+    let made = ShareLink { target, ..link }.to_bytes().unwrap();
+    let sealed = seal_bytes(
+        &secret,
+        &made,
+        &row_aad(space, &document_id.to_bytes()),
+        [1; 24],
+    );
+    rows.insert(row(document_id), sealed.unwrap());
+    let folder = node.dir.path().join("new");
+    write_rows(&folder, &rows);
+    let found = Check::read(node.request(&folder)).unwrap().findings();
+    let mut narrow = found.into_iter().filter(|found| found.what == NARROW_LINKS);
+    assert_eq!(narrow.next().unwrap().number, 1);
 }
 
 // The old release stored the open jobs of a group in another form. A node counts them anew at its
