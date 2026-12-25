@@ -53,9 +53,9 @@ pub enum AppletError {
     Invalid(String),
     #[error("{0}")]
     Conflict(String),
-    /// A visitor, a guest or the whole applet used up a cap.
+    /// A visitor, a guest or the whole applet used up a cap, which opens again after the seconds.
     #[error("{0}")]
-    Limited(String),
+    Limited(String, u64),
     /// A hand-in is larger than the applet takes.
     #[error("{0}")]
     TooLarge(String),

@@ -240,7 +240,7 @@ fn map_applet(error: AppletError) -> AutomationError {
             AutomationError::Invalid(reason)
         }
         AppletError::Conflict(reason) => AutomationError::Conflict(reason),
-        AppletError::Limited(reason) => AutomationError::limited(reason, APPLET_RETRY_SECONDS),
+        AppletError::Limited(reason, _) => AutomationError::limited(reason, APPLET_RETRY_SECONDS),
         AppletError::Elsewhere(node) => AutomationError::Conflict(format!(
             "the applet is hosted on node {node}; send changes there"
         )),
