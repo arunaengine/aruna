@@ -229,12 +229,72 @@ fn rows_follow_rule() {
     unmarked(&mut operation, turn);
 }
 
-/// A resumed removal after the read of its removal mark, answered with `value`.
+/// A resumed removal after the read of its removal mark, answered with `value`, and of a
+/// cleanup queue without releases.
 fn resumed(value: Option<Vec<u8>>) -> (RemoveImportOperation, RemoveTurn) {
     let mut operation = RemoveImportOperation::resume(Ulid::from_parts(2, 2));
     assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(_)))));
-    let turn = operation.next(IoResult::Values(vec![value.map(Into::into)]));
+    let queue = operation.next(IoResult::Values(vec![value.map(Into::into)]));
+    assert!(matches!(
+        queue,
+        Ok(Next::Call(IoCall::Page {
+            space: BLOB_CLEANUP_KEYSPACE,
+            ..
+        }))
+    ));
+    let turn = operation.next(page(0));
     (operation, turn)
+}
+
+/// The planned release of a purged file of rule `import_id`.
+fn planned(import_id: Ulid) -> IoResult {
+    use aruna_core::structs::storage::blob::BackendLocation;
+    let location = BackendLocation {
+        backend: BackendRef::Group(cleanup().backend_id),
+        storage_class: None,
+        root: String::new(),
+        storage_bucket: String::new(),
+        backend_path: "team-a-x/a.csv".to_string(),
+        ulid: Ulid::from_parts(5, 5),
+        format: Default::default(),
+        created_by: Default::default(),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        staging: false,
+        partial: false,
+        blob_size: 3,
+        hashes: Default::default(),
+    };
+    let work = BlobCleanupWork::ReleasePlanned {
+        job_id: Ulid::from_parts(6, 6),
+        location,
+        import_id,
+        version_id: Ulid::from_parts(7, 7),
+        version: String::new(),
+    };
+    IoResult::Page {
+        rows: vec![(Key::from(vec![1]), work.to_bytes().unwrap().into())],
+        next: None,
+    }
+}
+
+#[test]
+fn waits_for_releases() {
+    // The release deletes an unversioned file only by the ETag in the rule's row.
+    let answer = |import_id| {
+        let mut operation = RemoveImportOperation::resume(Ulid::from_parts(2, 2));
+        operation.first().unwrap();
+        let mark: Value = marked(Some(cleanup())).into();
+        operation.next(IoResult::Values(vec![Some(mark)])).unwrap();
+        operation.next(planned(import_id))
+    };
+    assert!(answer(Ulid::from_parts(2, 2)).is_err());
+    assert!(matches!(
+        answer(Ulid::from_parts(8, 8)),
+        Ok(Next::Call(IoCall::Page {
+            space: IMPORTED_OBJECT_KEYSPACE,
+            ..
+        }))
+    ));
 }
 
 fn marked(cleanup: Option<ProviderCleanup>) -> Vec<u8> {

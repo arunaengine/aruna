@@ -66,12 +66,15 @@ pub struct RemoveImportOperation {
     /// The intent rows that go once their settlements are queued.
     pending: Vec<(&'static str, Key)>,
     claims_queued: bool,
+    /// The cleanup queue, where a purge planned the release of its files.
+    releases: PrefixPages,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RemoveState {
     DropRule,
     ReadMark,
+    Releases,
     Scan,
     Purge,
     QueueMoves,
@@ -105,6 +108,7 @@ impl Operation for RemoveImportOperation {
                 self.scan()
             }
             RemoveState::ReadMark => self.mark_read(result.value()?),
+            RemoveState::Releases => self.releases_read(result),
             RemoveState::Scan => self.purge(result.page()?.0),
             RemoveState::Purge => {
                 result.done()?;
@@ -153,6 +157,7 @@ impl RemoveImportOperation {
             space: IMPORTED_OBJECT_KEYSPACE,
             pending: Vec::new(),
             claims_queued: false,
+            releases: PrefixPages::new(BLOB_CLEANUP_KEYSPACE, Key::from(Vec::new()), DELETE_PAGE),
         }
     }
 
@@ -176,7 +181,28 @@ impl RemoveImportOperation {
             self.cleanup = mark.cleanup;
             self.bucket = Some(mark.bucket);
         }
-        self.scan()
+        self.call(RemoveState::Releases, self.releases.call())
+    }
+
+    /// A purge releases its files after the bucket is gone and needs their rows for the ETag,
+    /// so the rows and the provider bucket wait for these releases.
+    fn releases_read(&mut self, result: IoResult) -> RemoveTurn {
+        let rows = self.releases.take(result)?;
+        let planned = rows
+            .iter()
+            .any(|(_, value)| match BlobCleanupWork::from_bytes(value) {
+                Ok(BlobCleanupWork::ReleasePlanned { import_id, .. }) => {
+                    import_id == self.import_id
+                }
+                _ => false,
+            });
+        match (planned, self.releases.done()) {
+            (true, _) => Err(ImportRuleError::Conflict(
+                "purged files of the rule are not released yet".to_string(),
+            )),
+            (false, true) => self.scan(),
+            (false, false) => Ok(Next::Call(self.releases.call())),
+        }
     }
 
     /// The rule's delete claims and moved-row records go with it, through the cleanup queue.
