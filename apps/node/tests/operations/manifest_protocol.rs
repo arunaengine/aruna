@@ -194,6 +194,7 @@ async fn new_holder_verifies() -> Result<(), Box<dyn std::error::Error>> {
     let stopped = VerifyHeldOperation::new(nodes[1].net.node_id(), realm_id)
         .stopped_by(RecoveryStop::new(|| true));
     let stopped = drive(stopped, &nodes[1].context).await.unwrap_or_default();
+    assert!(stopped.held > 0);
     assert_eq!(
         (stopped.newly_verified, stopped.unverified),
         (0, stopped.held)
