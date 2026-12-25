@@ -1777,6 +1777,26 @@ fn keeps_normal_run() {
     );
 }
 
+// Stopping a run passes over any number of tasks without a job on a small stack.
+#[test]
+fn stops_large_scatter() {
+    let run = sample_run();
+    let key = task_key_of(&start_task().task_key_seed);
+    let waiting = task_record(&run, &start_task(), &key, RunState::Cancelled);
+    let mut stop = StopTasksOperation::new(run.clone(), (run.node_id, run.realm_id), None);
+    let thread = std::thread::Builder::new().stack_size(256 * 1024);
+    let stopped = thread.spawn(move || {
+        stop.first().expect("the tasks are read");
+        stop.next(child(Ok::<_, CatalogError>(vec![waiting; 20_000])))
+    });
+    let stopped = stopped.expect("a thread").join().expect("no overflow");
+    let none = Vec::new();
+    assert_eq!(
+        stopped,
+        Ok(Next::Done(HostRpcResult::StopOrphans { stopped: none }))
+    );
+}
+
 // When task numbers swap places after a break, each task takes its own side row by content key,
 // keeps the old job's folder, and preserves start and end times.
 #[test]
