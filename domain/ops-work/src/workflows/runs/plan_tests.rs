@@ -88,12 +88,16 @@ fn lowered_keeps_tools() {
         },
         wir_json: Some(json!({"wir_version": "1"})),
         files: vec![file("generated/f00.nf")],
+        step_settings: [("first".to_string(), Default::default())].into(),
+        step_names: [("first".to_string(), vec!["first".into(), "say".into()])].into(),
         ..ComposedLowering::default()
     };
     let mut plan = operation(Vec::new());
     plan.step = PlanStep::Lower(WorkflowSource { files });
     plan.next(preflighted(PreflightResult::LowerComposed(lowering)))
         .unwrap();
+    // A preview finds the settings of a step also by the name of its tool.
+    assert!(plan.settings.contains_key("say"));
     let (source, entry, _) = plan.source.unwrap();
     let paths: Vec<_> = source.files.iter().map(|file| file.path.as_str()).collect();
     assert_eq!(paths, ["say/2/say.cwl", "generated/f00.nf", WIR_ENTRY]);

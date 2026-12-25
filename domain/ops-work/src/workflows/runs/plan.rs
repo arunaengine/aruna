@@ -93,6 +93,8 @@ pub struct PlanRunOperation {
     planned: BTreeMap<PreviewKey, Option<ExecutionPlan>>,
     seeds: VecDeque<(u64, String)>,
     cached: BTreeSet<u64>,
+    /// A node with saved results did not answer, so only this one is asked for the others.
+    nearby: bool,
     step: PlanStep,
 }
 
@@ -183,7 +185,7 @@ impl Operation for PlanRunOperation {
                     return Ok(Next::Done(std::mem::take(&mut self.plan)));
                 };
                 self.source = Some((source, WIR_ENTRY.into(), Some(WorkflowLanguage::Wir)));
-                self.settings = lowering.step_settings;
+                self.settings = named_settings(lowering.step_settings, &lowering.step_names);
                 self.next_input()
             }
             PlanStep::Inputs => {
@@ -235,8 +237,8 @@ impl Operation for PlanRunOperation {
                 match result.child::<Option<CacheHit>, CatalogError>()? {
                     Ok(Some(_)) => _ = self.cached.insert(id),
                     Ok(None) => {}
-                    // A preview waits for a silent node once; the other tasks count as not saved.
-                    Err(_) => self.seeds.clear(),
+                    // A preview waits for a silent node only once.
+                    Err(_) => self.nearby = true,
                 }
                 self.next_seed()
             }
@@ -270,6 +272,7 @@ impl PlanRunOperation {
             planned: BTreeMap::new(),
             seeds: VecDeque::new(),
             cached: BTreeSet::new(),
+            nearby: false,
             step: PlanStep::Group,
         }
     }
@@ -610,8 +613,9 @@ impl PlanRunOperation {
         let Some((id, seed)) = self.seeds.pop_front() else {
             return Ok(Next::Done(self.assemble()));
         };
-        let lookup =
+        let mut lookup =
             LookupCacheOperation::new(&self.draft(), CacheScope::Group, &task_key_of(&seed));
+        lookup.nearby = self.nearby;
         self.step = PlanStep::Cache(id);
         Ok(Next::Call(IoCall::child(lookup)))
     }
@@ -836,6 +840,20 @@ fn pinned_reads(task: &Value, pins: &[(String, PinnedInput)]) -> Vec<(String, Pi
         reads.push((path, pin.clone()));
     }
     reads
+}
+
+/// The settings of each step, also under the names that the tasks of its tool carry.
+fn named_settings(
+    settings: BTreeMap<String, ArunaStepSettings>,
+    names: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, ArunaStepSettings> {
+    let mut named = settings.clone();
+    for (step, own) in settings {
+        for name in names.get(&step).into_iter().flatten() {
+            named.entry(name.clone()).or_insert_with(|| own.clone());
+        }
+    }
+    named
 }
 
 /// The ceilings of a simulated task; the step's `aruna` settings win over the workflow's.

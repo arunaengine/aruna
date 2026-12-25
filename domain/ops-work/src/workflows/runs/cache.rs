@@ -83,6 +83,8 @@ pub struct LookupCacheOperation {
     pending: Vec<String>,
     candidate: Option<WorkflowCacheRecord>,
     checks: Vec<RunFile>,
+    /// Results on other nodes count as not found, since one of these did not answer before.
+    pub nearby: bool,
     step: LookupStep,
 }
 
@@ -98,6 +100,7 @@ impl LookupCacheOperation {
             pending,
             candidate: None,
             checks: Vec::new(),
+            nearby: false,
             step: LookupStep::Row,
         }
     }
@@ -127,6 +130,9 @@ impl LookupCacheOperation {
             return self.next_namespace();
         };
         if let Some(holder) = file.node_id.filter(|node| *node != self.run.node_id) {
+            if self.nearby {
+                return self.next_namespace();
+            }
             let version = file.version_id.as_deref().and_then(|v| v.parse().ok());
             let target = Target {
                 bucket,
@@ -204,8 +210,10 @@ impl Operation for LookupCacheOperation {
             },
             LookupStep::Remote => match result.child::<BaoReadOutput, BaoReadError>()? {
                 Ok(BaoReadOutput::Metadata { .. }) => self.next_check(),
-                // The node did not answer, so the caller asks for no further results there.
-                Err(error @ (BaoReadError::Blob(_) | BaoReadError::NotFinished)) => {
+                // The node did not answer, which the caller has to know for its next lookups.
+                Err(error @ (BaoReadError::Blob(_) | BaoReadError::NotFinished))
+                    if self.pending.is_empty() =>
+                {
                     Err(CatalogError::Storage(error.to_string()))
                 }
                 _ => self.next_namespace(),
