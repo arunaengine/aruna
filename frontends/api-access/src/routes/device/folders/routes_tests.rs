@@ -1089,8 +1089,11 @@ async fn wipe_names_jobs() {
     let fixture = setup().await;
     let auth = owner_auth(&fixture);
     let state = Arc::into_inner(fixture.state).expect("the only holder of the state");
-    let wipe = aruna_core::device_wipe::DeviceWipe::new(Vec::new(), Vec::new());
-    let state = Arc::new(state.with_device_wipe(Arc::new(wipe)));
+    let wipe = Arc::new(aruna_core::device_wipe::DeviceWipe::new(
+        Vec::new(),
+        Vec::new(),
+    ));
+    let state = Arc::new(state.with_device_wipe(wipe.clone()));
     let ask = async || {
         let request = WipeDeviceRequest {
             confirm_node_id: state.get_node_id().to_string(),
@@ -1105,9 +1108,11 @@ async fn wipe_names_jobs() {
     runtime.register_test_execution(import, JobExecutionClass::InProcess);
     let answer = ask().await;
     assert_eq!((answer.exit_code, answer.incomplete_reason), (79, None));
+    assert!(!wipe.keeps_roots());
     runtime.register_test_execution(container, JobExecutionClass::ExternalAttempt);
     let answer = ask().await;
     assert_eq!(answer.exit_code, 80);
+    assert!(wipe.keeps_roots());
     let reason = answer.incomplete_reason.expect("the reason");
     assert!(reason.contains(&container.to_string()), "{reason}");
     assert!(!reason.contains(&import.to_string()), "{reason}");

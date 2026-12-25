@@ -112,6 +112,11 @@ pub(super) async fn wipe_device(
         WipeDeviceError::ConfirmationMismatch => ServerError::BadRequestReason(error.to_string()),
         other => ServerError::InternalError(other.into()),
     })?;
+    // A job that ends during the stop must not let the wipe erase what this answer says it keeps.
+    let running = state.jobs_runtime().external_jobs();
+    if !running.is_empty() {
+        wipe.keep_roots();
+    }
     wipe.arm();
     // A backend this process cannot erase and a container job that outlives the stop are known
     // before the wipe runs, so the owner is told now rather than left to read a successful status.
@@ -122,7 +127,6 @@ pub(super) async fn wipe_device(
             wipe.unsupported().join(", ")
         ));
     }
-    let running = state.jobs_runtime().external_jobs();
     if !running.is_empty() {
         let jobs: Vec<String> = running.iter().map(ToString::to_string).collect();
         reasons.push(format!(

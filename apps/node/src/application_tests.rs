@@ -588,6 +588,15 @@ fn wipe_roots_retained() {
         "an unfinished shutdown must not erase the roots"
     );
 
+    // The owner was told that nothing is erased, also when the job ended during the stop.
+    let kept = device_wipe::DeviceWipe::new(wipe.roots().to_vec(), Vec::new());
+    kept.keep_roots();
+    assert_eq!(
+        decide_wipe(&kept, true, aruna_scheduler::wipe::purge),
+        ProcessOutcome::WipeIncomplete
+    );
+    assert!(root.path().join("object").exists());
+
     assert_eq!(
         decide_wipe(&wipe, true, aruna_scheduler::wipe::purge),
         ProcessOutcome::WipeComplete

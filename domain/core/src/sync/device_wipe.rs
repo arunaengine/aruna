@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::watch;
 
@@ -23,6 +24,7 @@ pub struct DeviceWipe {
     roots: Vec<PathBuf>,
     unsupported: Vec<String>,
     armed: watch::Sender<bool>,
+    kept: AtomicBool,
 }
 
 impl DeviceWipe {
@@ -34,11 +36,21 @@ impl DeviceWipe {
             roots,
             unsupported,
             armed: watch::Sender::new(false),
+            kept: AtomicBool::new(false),
         }
     }
 
     pub fn arm(&self) {
         self.armed.send_replace(true);
+    }
+
+    /// Lets the armed wipe erase nothing, since its owner was told so.
+    pub fn keep_roots(&self) {
+        self.kept.store(true, Ordering::Release);
+    }
+
+    pub fn keeps_roots(&self) -> bool {
+        self.kept.load(Ordering::Acquire)
     }
 
     pub fn is_armed(&self) -> bool {

@@ -476,18 +476,19 @@ fn exit_effect(service: Service, message: &str) -> Option<&str> {
     }
 }
 
-/// Decides the armed wipe: an unfinished shutdown declines the destructive
-/// purge and leaves the armed intent in place, so no unfinished owner is erased
-/// behind. A completed sequence purges exactly once and classifies the result.
+/// Decides the armed wipe: an unfinished shutdown, or container jobs that ran at
+/// the request, declines the destructive purge and leaves the armed intent in
+/// place, so no unfinished owner is erased behind. A completed sequence purges exactly once and classifies the result.
 fn decide_wipe(
     wipe: &device_wipe::DeviceWipe,
     shutdown_complete: bool,
     purge: impl FnOnce(&[std::path::PathBuf]) -> Vec<std::path::PathBuf>,
 ) -> ProcessOutcome {
-    if !shutdown_complete {
+    if !shutdown_complete || wipe.keeps_roots() {
         tracing::error!(
             backends = wipe.unsupported().join(","),
-            "The device wipe was declined because the shutdown sequence did not complete"
+            shutdown_complete,
+            "The device wipe was declined: the shutdown did not complete or container jobs ran"
         );
         return ProcessOutcome::WipeIncomplete;
     }
