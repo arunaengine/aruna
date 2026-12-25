@@ -532,14 +532,17 @@ fn content_response_aliases() {
 
 #[test]
 fn names_versioned_objects() {
-    // All version ids of a realm start the same, so the end of the key names the object.
+    // All version ids of a realm start the same, so the end of the key names the object. One
+    // asked for by its content hash is named after the hash, wherever the hash was found.
     let version_id = Ulid::from_bytes([5u8; 16]);
     let unnamed = format!("content-{version_id}");
-    for (key, name) in [
-        ("runs/a.csv", "a.csv"),
-        ("runs/b 1.csv", "b_1.csv"),
-        ("runs/", unnamed.as_str()),
-        ("runs/..", unnamed.as_str()),
+    let hash = format!("{DATA_PREFIX}{}", hex::encode([9u8; 32]));
+    for (asked, key, name) in [
+        (None, "runs/a.csv", "a.csv"),
+        (None, "runs/b 1.csv", "b_1.csv"),
+        (None, "runs/", unnamed.as_str()),
+        (None, "runs/..", unnamed.as_str()),
+        (Some(hash), "runs/a.csv", "content-090909090909"),
     ] {
         let arn = VersionedObjectArn::new(test_realm_id(), test_node_id(), "data", key, version_id);
         let arn = arn.unwrap();
@@ -549,7 +552,7 @@ fn names_versioned_objects() {
             group_id: Ulid::from_bytes([4u8; 16]),
             version_id,
             canonical_w3id: arn.to_w3id(),
-            requested_id: arn.to_string(),
+            requested_id: asked.unwrap_or_else(|| arn.to_string()),
             size: 42,
             hashes: Default::default(),
             content_type: None,

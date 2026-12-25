@@ -386,10 +386,13 @@ pub(super) fn build_object_response(
 /// A file name of the characters DRS allows: the start of a content hash, or the end of the key,
 /// because the ids of all versions of a realm start the same.
 fn object_name(resolved: &ResolvedObject) -> String {
-    let id = resolved.canonical_w3id.strip_prefix(DATA_PREFIX);
-    let id = id.unwrap_or_default();
-    if !id.contains(['/', ':']) {
-        return format!("content-{}", &id[..id.len().min(12)]);
+    // A hash found through a distributed bucket answers with the id of a version.
+    let ids = [&resolved.canonical_w3id, &resolved.requested_id];
+    let mut ids = ids
+        .into_iter()
+        .filter_map(|id| id.strip_prefix(DATA_PREFIX));
+    if let Some(hash) = ids.find(|id| !id.contains(['/', ':'])) {
+        return format!("content-{}", &hash[..hash.len().min(12)]);
     }
     match resolved.key.rsplit('/').next().unwrap_or_default() {
         "" | "." | ".." => format!("content-{}", resolved.version_id),
