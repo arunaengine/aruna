@@ -1909,11 +1909,11 @@ fn waits_for_quota() {
     assert_eq!(poll, Next::Call(IoCall::child(read)));
 }
 
-// Upload chunks stream in seq order until EOF, enforcing declared size, quota and sequence bounds.
+// Upload chunks stream in seq order until EOF, enforcing the declared size and the order.
 #[test]
 fn collects_uploads() {
     let mut uploads = Uploads::default();
-    uploads.open(4, Some(3), Some(10));
+    uploads.open(4, 3);
     let id = super::run::upload_id(4);
     assert_eq!(
         uploads.chunk(&id, 0, b"ab".to_vec(), false),
@@ -1935,7 +1935,7 @@ fn collects_uploads() {
     ));
 
     // A repeated or skipped chunk sequence aborts the open upload.
-    uploads.open(5, None, None);
+    uploads.open(5, 3);
     let dup = super::run::upload_id(5);
     assert!(matches!(
         uploads.chunk(&dup, 0, b"a".to_vec(), false),
@@ -1950,8 +1950,8 @@ fn collects_uploads() {
         Chunk::Answer(HostRpcResult::Failed(_))
     ));
 
-    // Exceeding the group quota ceiling aborts the upload before EOF.
-    uploads.open(6, None, Some(4));
+    // More bytes than declared abort the upload.
+    uploads.open(6, 4);
     let capped = super::run::upload_id(6);
     assert!(matches!(
         uploads.chunk(&capped, 0, b"123".to_vec(), false),
@@ -1959,7 +1959,7 @@ fn collects_uploads() {
     ));
     assert!(matches!(
         uploads.chunk(&capped, 1, b"45".to_vec(), true),
-        Chunk::Abort(aruna_workflow_contract::ContractError::Unsupported { .. })
+        Chunk::Abort(aruna_workflow_contract::ContractError::Invalid { .. })
     ));
 }
 

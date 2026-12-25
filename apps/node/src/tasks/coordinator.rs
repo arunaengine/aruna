@@ -16,18 +16,18 @@ use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowRu
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_ops_work::jobs::lifecycle::submit_external::IngressNode;
 use aruna_ops_work::jobs::node_inputs::ingress_node;
-use aruna_ops_work::workflows::runs::data::{WriteBody, WriteObjectOperation, bytes_of};
+use aruna_ops_work::workflows::runs::data::{Target, WriteBody, WriteObjectOperation, bytes_of};
 use aruna_ops_work::workflows::runs::recover::{
     InterruptRunOperation, Interrupted, interrupt_outcome,
 };
 use aruna_ops_work::workflows::runs::replica::ReplicateLogOperation;
 use aruna_ops_work::workflows::runs::run::{
     AnswerCallOperation, ApplyEventOperation, CANCEL_GRACE, CallNode, Chunk, FinalizeRunOperation,
-    FinishRunOperation, Inbound, OpenUploadOperation, OpenedUpload, PrepareRunOperation,
-    REPLICATE_EVERY, SessionOperation, Uploads, call_failure, claim_digest, finish_outcome,
-    inbound, prepared_outcome, upload_id,
+    FinishRunOperation, Inbound, OpenUploadOperation, PrepareRunOperation, REPLICATE_EVERY,
+    SessionOperation, Uploads, call_failure, claim_digest, finish_outcome, inbound,
+    prepared_outcome, upload_id,
 };
-use aruna_runner::driver::{DriverContext, drive, node_routing};
+use aruna_runner::driver::{DriverContext, drive, drive_owned, node_routing};
 use aruna_runner::jobs::context::JobContext;
 use aruna_workflow_contract::ContractError;
 use aruna_workflow_contract::host::HostRpcResult;
@@ -334,7 +334,7 @@ impl<'a> Session<'a> {
     }
 
     /// Opens a streaming blob write for an accepted upload so chunks never accumulate in RAM.
-    fn open_upload(&mut self, call_id: u64, opened: OpenedUpload) {
+    fn open_upload(&mut self, call_id: u64, target: Target, size: u64) {
         let (chunk_tx, chunk_rx) = mpsc::channel(UPLOAD_QUEUE);
         let (body_tx, body_rx) = mpsc::channel(STREAM_BUFFER);
         let completed = Arc::new(AtomicBool::new(false));
@@ -343,10 +343,10 @@ impl<'a> Session<'a> {
         let write = WriteObjectOperation::new(
             (self.run.clone(), node.node_id),
             node.routing,
-            opened.target,
+            target,
             WriteBody::Stream {
                 body: upload_stream(body_rx, completed.clone()),
-                size: Some(opened.size),
+                size: Some(size),
             },
         );
         let driver = self.ctx.driver.clone();
@@ -354,7 +354,8 @@ impl<'a> Session<'a> {
         let stop = abort.clone();
         self.calls.spawn(async move {
             let write_fut = async {
-                match drive(write, &driver).await {
+                // On a task of its own, as only a write that ends frees what it holds in storage.
+                match drive_owned(write, &driver).await {
                     Ok(result) => result,
                     Err(error) => HostRpcResult::Failed(call_failure(error)),
                 }
@@ -371,7 +372,7 @@ impl<'a> Session<'a> {
                 send_reply(&driver, run_id, reply_id, result).await;
             }
         });
-        self.uploads.open(call_id, Some(opened.size), opened.limit);
+        self.uploads.open(call_id, size);
         self.streams.insert(
             upload_id(call_id),
             UploadStream {
@@ -433,10 +434,9 @@ impl<'a> Session<'a> {
                     self.ctx.owner_node_id,
                     call_id,
                     address,
-                )
-                .with_size(size);
+                );
                 match drive(open, &self.ctx.driver).await {
-                    Ok(Some(opened)) => self.open_upload(call_id, opened),
+                    Ok(Some(target)) => self.open_upload(call_id, target, size),
                     Ok(None) => {}
                     Err(error) => warn!(%error, run = %self.run.run_id, "an upload was not opened"),
                 }

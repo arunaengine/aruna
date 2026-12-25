@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aruna_clock::unix_timestamp_millis;
+use aruna_clock::{testing::poll_until, unix_timestamp_millis};
 use aruna_compute::registry::ExecutorRegistry;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::Event;
 use aruna_core::keyspaces::{
-    NODE_SUBJECT_KEYSPACE, REALM_CONFIG_KEYSPACE, WORKFLOW_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
-    WORKFLOW_SOURCE_KEYSPACE, WORKFLOW_VERSION_KEYSPACE,
+    BLOB_HEAD_KEYSPACE, NODE_SUBJECT_KEYSPACE, REALM_CONFIG_KEYSPACE, WORKFLOW_KEYSPACE,
+    WORKFLOW_RUN_KEYSPACE, WORKFLOW_SOURCE_KEYSPACE, WORKFLOW_VERSION_KEYSPACE,
 };
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::JobPayload;
@@ -36,7 +36,7 @@ use aruna_ops_work::jobs::store::job_calls::ClaimOutcome;
 use aruna_runner::driver::DriverContext;
 use aruna_runner::jobs::executor::RangeTurns;
 use aruna_runner::testing::{
-    read_value, seed_access, seed_bucket, task_context, with_blob, write_value,
+    read_value, scan_prefix, seed_access, seed_bucket, task_context, with_blob, write_value,
 };
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
@@ -46,7 +46,7 @@ use aruna_workflow_contract::message::{
     CoordinatorToHost, HostToCoordinator, LiveWorkflowEvent, RunFinishedPayload, TaskChange,
     TaskState,
 };
-use aruna_workflow_contract::{DATA_CHUNK_BYTES, MAX_UPLOAD_BYTES};
+use aruna_workflow_contract::{ContractError, DATA_CHUNK_BYTES, MAX_UPLOAD_BYTES};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
@@ -56,6 +56,8 @@ use crate::tasks::workflow_fixtures::node_id;
 
 const RUN: Ulid = Ulid::from_bytes([10; 16]);
 const WORKFLOW: Ulid = Ulid::from_bytes([9; 16]);
+/// Only ends a hung session; never a performance assertion.
+const HANG_LIMIT: Duration = Duration::from_secs(60);
 
 /// A coordinator that sends its one frame and then breaks off, as at the end of its walltime.
 #[derive(Default)]
@@ -578,31 +580,49 @@ async fn streams_large_upload() {
     finish_session(session).await;
 }
 
-// An upload exceeding the group quota ceiling is refused at open without writing bytes.
+/// Uploads one file of `size` bytes in one chunk and gives the answer to that chunk.
+async fn upload_once(session: &mut UploadSession, call_id: u64, size: usize) -> HostRpcResult {
+    let start = HostRpcRequest::StorageUploadStart {
+        address: format!("aruna-staging://deliveries/{call_id}"),
+        size: size as u64,
+        digest: None,
+    };
+    let request = |call_id, request| CoordinatorToHost::RpcRequest { call_id, request };
+    session.to_host.send(request(call_id, start)).await.unwrap();
+    let answer = next_rpc(&mut session.from_host).await;
+    let (_, HostRpcResult::UploadStarted { upload_id }) = answer else {
+        panic!("expected UploadStarted, got {answer:?}");
+    };
+    let chunk = HostRpcRequest::StorageUploadChunk {
+        upload_id,
+        seq: 0,
+        bytes: vec![1; size],
+        eof: true,
+    };
+    let chunk = request(call_id + 1, chunk);
+    session.to_host.send(chunk).await.unwrap();
+    let (id, answer) = next_rpc(&mut session.from_host).await;
+    assert_eq!(id, call_id + 1);
+    answer
+}
+
+// A file above the group quota, or above what is left of it, is refused for good.
 #[tokio::test]
 async fn enforces_upload_quota() {
     let mut session = upload_session(Some(1024)).await;
-    session
-        .to_host
-        .send(CoordinatorToHost::RpcRequest {
-            call_id: 1,
-            request: HostRpcRequest::StorageUploadStart {
-                address: "aruna-staging://deliveries/0".into(),
-                size: 2048,
-                digest: None,
-            },
-        })
-        .await
-        .unwrap();
-    let (id, answer) = next_rpc(&mut session.from_host).await;
-    assert_eq!(id, 1);
+    let refused = |answer: &HostRpcResult| {
+        let kind = |error: &ContractError| matches!(error, ContractError::Unsupported { .. });
+        matches!(answer, HostRpcResult::Failed(error) if kind(error))
+    };
+    let answer = upload_once(&mut session, 1, 2048).await;
+    assert!(refused(&answer), "{answer:?}");
+    let answer = upload_once(&mut session, 3, 800).await;
     assert!(
-        matches!(
-            answer,
-            HostRpcResult::Failed(aruna_workflow_contract::ContractError::Unsupported { .. })
-        ),
-        "expected quota refusal, got {answer:?}"
+        matches!(answer, HostRpcResult::UploadAck { .. }),
+        "{answer:?}"
     );
+    let answer = upload_once(&mut session, 5, 800).await;
+    assert!(refused(&answer), "{answer:?}");
     finish_session(session).await;
 }
 
@@ -665,10 +685,7 @@ async fn rejects_broken_upload() {
     let (id, answer) = next_rpc(&mut session.from_host).await;
     assert_eq!(id, 3);
     assert!(
-        matches!(
-            answer,
-            HostRpcResult::Failed(aruna_workflow_contract::ContractError::Invalid { .. })
-        ),
+        matches!(answer, HostRpcResult::Failed(ContractError::Invalid { .. })),
         "expected invalid seq refusal, got {answer:?}"
     );
     finish_session(session).await;
@@ -797,20 +814,18 @@ async fn slow_upload_unblocked() {
         })
         .await
         .unwrap();
-    let (id, answer) =
-        tokio::time::timeout(Duration::from_secs(2), next_rpc(&mut session.from_host))
-            .await
-            .expect("other call answered while upload waits");
+    let (id, answer) = tokio::time::timeout(HANG_LIMIT, next_rpc(&mut session.from_host))
+        .await
+        .expect("other call answered while upload waits");
     assert_eq!(id, 99);
     assert!(matches!(answer, HostRpcResult::StorageStat { entry: None }));
 
     // Releasing storage lets the waiting chunk ack and the final chunk commit the upload.
     armed.store(false, Ordering::Release);
     release.notify_waiters();
-    let (id, answer) =
-        tokio::time::timeout(Duration::from_secs(2), next_rpc(&mut session.from_host))
-            .await
-            .expect("stalled chunk acks once storage resumes");
+    let (id, answer) = tokio::time::timeout(HANG_LIMIT, next_rpc(&mut session.from_host))
+        .await
+        .expect("stalled chunk acks once storage resumes");
     assert_eq!(
         (id, answer),
         (
@@ -834,10 +849,9 @@ async fn slow_upload_unblocked() {
         })
         .await
         .unwrap();
-    let (id, answer) =
-        tokio::time::timeout(Duration::from_secs(2), next_rpc(&mut session.from_host))
-            .await
-            .expect("final chunk commits");
+    let (id, answer) = tokio::time::timeout(HANG_LIMIT, next_rpc(&mut session.from_host))
+        .await
+        .expect("final chunk commits");
     assert_eq!(id, 4);
     let HostRpcResult::UploadAck {
         seq: 2,
@@ -915,7 +929,7 @@ async fn cancel_during_upload() {
 
     // Cancel reaches the coordinator while storage is still blocked.
     session.cancel.cancel();
-    let msg = tokio::time::timeout(Duration::from_secs(2), session.from_host.recv())
+    let msg = tokio::time::timeout(HANG_LIMIT, session.from_host.recv())
         .await
         .expect("cancel delivered while upload waits")
         .expect("host stays open for cancel");
@@ -934,10 +948,63 @@ async fn cancel_during_upload() {
         }))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), session.driver)
+    tokio::time::timeout(HANG_LIMIT, session.driver)
         .await
         .expect("session exits without waiting on stalled storage")
         .unwrap();
     armed.store(false, Ordering::Release);
     release.notify_waiters();
+}
+
+// An upload that is complete is published to its end, also when the run ends meanwhile.
+#[tokio::test]
+async fn publish_outlives_run() {
+    let real = MemoryStorage::open();
+    let (proxy, armed, arrived, release) = gated_storage(real.clone());
+    let mut session = upload_session_on(proxy, None).await;
+    let start = HostRpcRequest::StorageUploadStart {
+        address: "aruna-staging://deliveries/0".into(),
+        size: 3,
+        digest: None,
+    };
+    let request = |call_id, request| CoordinatorToHost::RpcRequest { call_id, request };
+    session.to_host.send(request(1, start)).await.unwrap();
+    let answer = next_rpc(&mut session.from_host).await;
+    let (_, HostRpcResult::UploadStarted { upload_id }) = answer else {
+        panic!("expected UploadStarted, got {answer:?}");
+    };
+    let chunk = |seq: u64| HostRpcRequest::StorageUploadChunk {
+        upload_id: upload_id.clone(),
+        seq,
+        bytes: vec![1],
+        eof: seq == 2,
+    };
+    // Storage has taken the first chunk once the second one is answered.
+    for seq in [0, 1] {
+        session
+            .to_host
+            .send(request(seq + 2, chunk(seq)))
+            .await
+            .unwrap();
+        let (_, answer) = next_rpc(&mut session.from_host).await;
+        assert!(
+            matches!(answer, HostRpcResult::UploadAck { .. }),
+            "{answer:?}"
+        );
+    }
+    armed.store(true, Ordering::Release);
+    session.to_host.send(request(4, chunk(2))).await.unwrap();
+    arrived.notified().await;
+    let published = async || scan_prefix(&real, BLOB_HEAD_KEYSPACE, &[]).await.len();
+    assert_eq!(
+        published().await,
+        0,
+        "the bytes are written, the version is not"
+    );
+
+    finish_session(session).await;
+    armed.store(false, Ordering::Release);
+    release.notify_waiters();
+    let ended = async || (published().await == 1).then_some(());
+    assert_eq!(poll_until(HANG_LIMIT, ended).await, Some(()));
 }

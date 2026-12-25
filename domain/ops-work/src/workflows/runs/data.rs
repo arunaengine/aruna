@@ -1278,7 +1278,7 @@ impl Operation for WriteObjectOperation {
                 let put = result.child::<PutObjectResult, PutObjectError>()?;
                 match put {
                     Ok(put) => self.written(put),
-                    Err(PutObjectError::QuotaGateError(error)) => {
+                    Err(error @ PutObjectError::QuotaExceeded { .. }) => {
                         Self::failed(ContractError::unsupported(error.to_string()))
                     }
                     Err(PutObjectError::IncompleteBody) => Self::failed(ContractError::invalid(
