@@ -84,6 +84,8 @@ pub enum BaoReadOutput {
         blake3: [u8; 32],
         etag: Option<String>,
         hashes: HashMap<String, Vec<u8>>,
+        /// The placement policies that the holder named for the version.
+        policies: Vec<PlacementPolicyRef>,
         encrypted: bool,
     },
 }
@@ -208,6 +210,8 @@ impl Operation for BaoReadOperation {
                     blake3,
                     etag: self.accepted_etag.take(),
                     hashes: std::mem::take(&mut self.accepted_hashes),
+                    // The holder serves only a request that names them all.
+                    policies: std::mem::take(&mut self.request.known_refs),
                     encrypted: self.accepted_encrypted,
                 }))
             }

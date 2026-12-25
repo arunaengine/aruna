@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_workflow_contract::MAX_UPLOAD_BYTES;
+
 use super::*;
 
 #[test]
@@ -344,6 +346,55 @@ fn rewrites_nested_dirs() {
         prefix_for("aruna://results/run/", "bundle/nested"),
         "aruna://results/run/bundle/nested/"
     );
+}
+
+// The task that made a file decides which of several outputs of equal content it is. Without one
+// that made such a file, only a single output with that content counts, and none for an empty file.
+#[test]
+fn picks_known_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let fetched = FetchedFiles::default();
+    let file = dir.path().join("file");
+    for (text, makers) in [("both", &["a", "b"][..]), ("one", &["a"]), ("", &["a"])] {
+        std::fs::write(&file, text).unwrap();
+        let made = makers
+            .iter()
+            .map(|maker| (maker.to_string(), format!("at {maker}")));
+        let key = file_digest(&file).unwrap();
+        fetched.lock().unwrap().insert(key, made.collect());
+    }
+    for (text, maker, known) in [
+        ("both", Some("a"), Some("at a")),
+        ("both", Some("b"), Some("at b")),
+        ("both", None, None),
+        ("one", None, Some("at a")),
+        ("one", Some("b"), Some("at a")),
+        ("", Some("a"), Some("at a")),
+        ("", None, None),
+        ("new", None, None),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let found = match_fetched(&file, maker.map(str::to_owned), &fetched, MAX_UPLOAD_BYTES);
+        assert_eq!(found.as_deref(), known, "{text:?} of {maker:?}");
+    }
+}
+
+// No upload carries such a file, and a delivered one needs none, so any output with its content is
+// better than none.
+#[test]
+fn finds_large_outputs() {
+    let made = ["b", "a"].map(|maker| (maker.to_owned(), format!("at {maker}")));
+    let made = HashMap::from(made);
+    let limit = MAX_UPLOAD_BYTES as u64;
+    for (size, upload, known) in [
+        (limit, limit, None),
+        (limit + 1, limit, Some("at a")),
+        (1, 0, Some("at a")),
+        (0, 0, None),
+    ] {
+        let found = pick_known(&made, None, size, upload);
+        assert_eq!(found.map(String::as_str), known, "{size}, {upload}");
+    }
 }
 
 #[test]

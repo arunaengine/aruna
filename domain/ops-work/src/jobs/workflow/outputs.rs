@@ -461,7 +461,11 @@ impl CaptureOutputsOperation {
             matched = matched.len(),
             "Expanded wildcard output"
         );
-        let inputs = &self.scope.spec.inputs;
+        // A step gives back a staged input that it names as a result, as it left the file.
+        let inputs = match self.results {
+            Some(_) => &[][..],
+            None => &self.scope.spec.inputs,
+        };
         let expanded = expand_selection(&output, matched, inputs)?;
         self.selections.extend(expanded);
         self.resolve_next()
