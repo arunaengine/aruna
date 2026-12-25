@@ -973,12 +973,27 @@ fn requeue_drops_orphan() {
     assert_eq!(requeue.next(IoResult::Done), Ok(Next::Done(false)));
 }
 
-// A later change does not hold what an earlier merge adds. So the merge is tried on beside it for
-// about a day, while an earlier create is dropped as before.
+// A later change does not hold what an earlier merge adds. So the merge is tried on beside it. Only
+// the public save of a whole document, which may never be built, is given up after about a day. An
+// earlier create is dropped as before.
 #[test]
 fn passed_merge_kept() {
-    let mut merge = event();
-    merge.payload = MetadataEventPayload::Checkpoint { snapshot: None };
+    let batch = |authored: MetadataBatchSource| {
+        let mut merge = event();
+        let batch = MetadataBatch {
+            graph_iri: merge.record.graph_iri.clone(),
+            actor: [7; 32],
+            counter: 1,
+            base_clock: craqle::VectorClock::default(),
+            ops: Vec::new(),
+            timestamp_millis: 1,
+        };
+        merge.payload = MetadataEventPayload::ApplyBatch { batch, authored };
+        merge
+    };
+    let jsonld = || "{}".to_string();
+    let merge = batch(MetadataBatchSource::UpsertDataEntity { jsonld: jsonld() });
+    let whole = batch(MetadataBatchSource::ReplaceRoCrate { jsonld: jsonld() });
     let later = MaterializationStatusRecord {
         event_id: Ulid::from_parts(32, 1),
         state: MaterializationState::Materialized,
@@ -986,8 +1001,9 @@ fn passed_merge_kept() {
     };
     let later = || Some(materialization_status_entry(&later).unwrap().2);
     for (event, parks, kept) in [
-        (&merge, PASSED_PARKS - 1, true),
-        (&merge, PASSED_PARKS, false),
+        (&merge, u32::MAX, true),
+        (&whole, PASSED_PARKS - 1, true),
+        (&whole, PASSED_PARKS, false),
         (&event(), 1, false),
     ] {
         let mut letter = dead_letter(1);

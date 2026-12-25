@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::job_apply::may_open;
 use super::{
     MATERIALIZATION_MAX_FAILURES, MaterializationTurn, MetadataMaterializationError, PASSED_PARKS,
     REQUEUE_BASE_MS, REQUEUE_MAX_MS, REQUEUE_PAGE_SIZE, decode_status, event_read, logged_event,
@@ -230,13 +231,13 @@ impl RequeueJobOperation {
         // A later change does not hold what an earlier merge adds, so that merge is tried again.
         let passed = merges(&event)
             && (superseding.as_ref()).is_some_and(|current| current.event_id > job.event_id);
-        if passed && job.parks >= PASSED_PARKS {
+        if passed && may_open(&event) && job.parks >= PASSED_PARKS {
             warn!(
                 event = "materialization.deadletter.given_up",
                 document_id = %job.document_id,
                 event_id = %job.event_id,
                 error = %self.dead_letter.last_error,
-                "Gave up a metadata change that later changes passed"
+                "Gave up the save of a whole document that later changes passed"
             );
             return self.drop_letter(&job);
         }

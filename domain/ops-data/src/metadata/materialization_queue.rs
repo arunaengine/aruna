@@ -70,7 +70,7 @@ const MATERIALIZATION_MAX_FAILURES: u32 = 10;
 const REQUEUE_BASE_MS: u64 = 60_000;
 const REQUEUE_MAX_MS: u64 = 3_600_000;
 const REQUEUE_PAGE_SIZE: usize = 256;
-// A merge that later changes passed is given up after this many parks, about a day.
+// A save that later changes passed and that may never be built is given up after about a day.
 const PASSED_PARKS: u32 = 30;
 // Jobs per finish transaction. Small enough that a failed commit costs little,
 // large enough that a full batch commits in a handful of transactions.

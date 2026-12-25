@@ -639,17 +639,25 @@ impl MaterializationJobOperation {
     }
 }
 
-/// The place of a change in the order without its content. A save of the whole document has none
-/// if it is public: only such a save can open a document, and what it takes back must not show.
+/// The place of a change in the order without its content. A change that may open the document has
+/// none, since what it takes back must not show.
 fn without_content(event: &MetadataEventRecord) -> Option<MetadataBatch> {
-    let MetadataEventPayload::ApplyBatch { batch, authored } = &event.payload else {
-        return None;
+    match &event.payload {
+        MetadataEventPayload::ApplyBatch { batch, .. } if !may_open(event) => Some(MetadataBatch {
+            ops: Vec::new(),
+            ..batch.clone()
+        }),
+        _ => None,
+    }
+}
+
+/// Whether the change is a public save of the whole document, as only such a save can open it. If
+/// the graph store rejects its content, it is never built.
+pub(super) fn may_open(event: &MetadataEventRecord) -> bool {
+    let MetadataEventPayload::ApplyBatch { authored, .. } = &event.payload else {
+        return false;
     };
-    let whole = matches!(authored, MetadataBatchSource::ReplaceRoCrate { .. });
-    (!(event.record.public && whole)).then(|| MetadataBatch {
-        ops: Vec::new(),
-        ..batch.clone()
-    })
+    event.record.public && matches!(authored, MetadataBatchSource::ReplaceRoCrate { .. })
 }
 
 pub(super) fn graph_materialization_effect(
