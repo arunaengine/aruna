@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::groups::add_member::{AddUserInput, AddUserOperation};
 use crate::groups::add_role::{AddRoleConfig, AddRoleError, AddRoleOperation, RoleAddition};
+use crate::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
 use aruna_core::admin_documents::{
     AdminDocumentDot, AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
 };
@@ -94,7 +95,7 @@ fn rejects_reserved_names() {
         realm_id,
     };
 
-    for name in ["admin", "user", " admin "] {
+    for name in ["admin", " user ", " admin "] {
         let mut operation = AddRoleOperation::new(AddRoleConfig {
             auth_context: aruna_core::structs::identity::auth::AuthContext {
                 user_id,
@@ -118,6 +119,45 @@ fn rejects_reserved_names() {
 
         assert_eq!(operation.first(), Err(AddRoleError::ReservedRoleName));
     }
+}
+
+// The member role keeps its name while the group has it, and may return once it was deleted.
+#[tokio::test]
+async fn lost_role_returns() {
+    let (context, _dir) = test_context().await;
+    let (actor, group, auth_doc) = setup_group(&context).await;
+    let member_role = |role_id| AddRoleConfig {
+        auth_context: auth_context(&actor),
+        actor: actor.clone(),
+        realm_id: actor.realm_id,
+        group_id: group.group_id,
+        role: Role {
+            role_id,
+            name: "user".to_string(),
+            permissions: HashMap::from([(
+                format!("/{}/g/{}/data/**", actor.realm_id, group.group_id),
+                Permission::READ,
+            )]),
+            assigned_users: HashSet::new(),
+        },
+    };
+    let added = AddRoleOperation::new(member_role(Ulid::generate()));
+    let refused = drive(added, &context).await;
+    assert_eq!(refused.unwrap_err(), AddRoleError::ReservedRoleName);
+
+    let built_in = named_role_ids(&auth_doc, "user").into_iter().next();
+    let removal = RemoveGroupOperation::new(RemoveGroupConfig {
+        auth_context: auth_context(&actor),
+        actor: actor.clone(),
+        realm_id: actor.realm_id,
+        group_id: group.group_id,
+        role_id: built_in.unwrap(),
+    });
+    drive(removal, &context).await.unwrap();
+    let role_id = Ulid::generate();
+    let added = AddRoleOperation::new(member_role(role_id));
+    let (_, auth_doc) = drive(added, &context).await.unwrap();
+    assert_eq!(named_role_ids(&auth_doc, "user"), HashSet::from([role_id]));
 }
 
 #[test]
