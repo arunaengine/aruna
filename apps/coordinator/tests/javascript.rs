@@ -214,6 +214,27 @@ async fn runs_expression_step() {
     host.shutdown().await.expect("a clean end");
 }
 
+// The standard output is the channel to the node here, so a CWL tool in a Snakemake rule must not
+// print its results there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_snakemake_rule() {
+    let (mut host, id) = FakeHost::program(CoordinatorMode::Run, "js-rule").await;
+    let mut node = MockNode::new(TaskMode::Succeed);
+    let rule =
+        "rule shout:\n    output: 'said.txt'\n    params: message='hola'\n    cwl: 'tool.cwl'\n";
+    let mut start = snakemake_start();
+    start.source = source(&[("Snakefile", rule), ("tool.cwl", &tool(SHOUT))]);
+    host.send(&HostToCoordinator::RunStart(start)).await;
+    let finished = drive_run(&mut host, &mut node, None).await;
+    assert_eq!(children(id), [0; 0]);
+    assert!(finished.success, "the run failed: {:?}", finished.error);
+    let told: Vec<String> = (node.tasks.iter())
+        .map(|task| task.spec_json.to_string())
+        .collect();
+    assert!(told.iter().any(|spec| spec.contains("HOLA")), "{told:?}");
+    host.shutdown().await.expect("a clean end");
+}
+
 // A script at a limit of its worker ends its own request with a reason, and the coordinator
 // answers the next request with a new worker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
