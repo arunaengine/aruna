@@ -42,8 +42,8 @@ use utoipa_axum::routes;
 
 use super::relay::share_access;
 use super::visit::{
-    TicketResponse, VisitListQuery, VisitListing, authorize_object, head_version, list_below,
-    sign_ticket, unavailable, visit_scope, visited_link,
+    TicketResponse, VisitListQuery, VisitListing, authorize_object, head_version, linked_bucket,
+    list_below, sign_ticket, unavailable, visit_scope, visited_link,
 };
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
@@ -656,10 +656,9 @@ async fn part_scope(
     content: Option<[u8; 32]>,
     folder: bool,
 ) -> ServerResult<(String, BucketInfo, AuthContext)> {
-    let info = bucket_info(state, bucket)
-        .await
-        .map_err(|_| unavailable())?;
-    if !opens_place(link, &info, (bucket, key), content, folder) {
+    let (info, known) = linked_bucket(state, link, bucket).await?;
+    let scope = (info.group_id, known);
+    if !opens_place(link, scope, (bucket, key), content, folder) {
         return Err(unavailable());
     }
     let nodes = NodeScope::of(&info, state.get_node_id());

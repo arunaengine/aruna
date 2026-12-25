@@ -338,10 +338,11 @@ async fn visit_stays_scoped() {
 }
 
 // A link belongs to the bucket it was made for: once another one has its name, the link has ended
-// for new visits and for one that goes on, and nothing tells that the new bucket is there.
+// for new visits and for one that goes on, and nothing tells that the new bucket is there. The
+// date of the bucket does not count: a dataset or a sync gives it an older one.
 #[tokio::test]
 async fn later_bucket_ends() {
-    use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
+    use aruna_core::keyspaces::BUCKET_CREATION_KEYSPACE;
     let node = node_state().await;
     put_text(&node, "a.txt", "alpha").await;
     let request = bucket_request(ShareModeBody::ReadUpload);
@@ -349,11 +350,9 @@ async fn later_bucket_ends() {
     let visit = open(&node, &link.token, None).await.unwrap();
     assert_eq!(list(&node, &visit, "").await.unwrap(), ["a.txt"]);
 
-    let mut info = bucket_info(&node.state, BUCKET).await.unwrap();
-    info.created_at = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-    let key = BUCKET.as_bytes().to_vec();
-    let row = info.to_bytes().unwrap();
-    crate::tests::distributed::write(&node.state, S3_BUCKET_KEYSPACE, key, row).await;
+    let creation = Ulid::from_parts(Ulid::generate().timestamp_ms() + 5_000, 1);
+    let (key, row) = (BUCKET.as_bytes().to_vec(), creation.to_bytes().to_vec());
+    crate::tests::distributed::write(&node.state, BUCKET_CREATION_KEYSPACE, key, row).await;
     for refused in [
         open(&node, &link.token, None).await.map(drop),
         list(&node, &visit, "").await.map(drop),
