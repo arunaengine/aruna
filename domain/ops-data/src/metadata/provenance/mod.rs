@@ -73,7 +73,9 @@ impl ProvenanceCrate {
         let asked = asked(&hop.target);
         match self.label(&asked) {
             Some(entity) => {
-                self.link(hop, &entity);
+                if !entity.is_empty() {
+                    self.link(hop, &entity);
+                }
                 true
             }
             None => false,
@@ -189,10 +191,8 @@ impl ProvenanceCrate {
         let Target::Release(version) = &hop.target else {
             return None;
         };
-        let digest = blake3::hash(version.as_bytes()).to_hex();
-        let folder = format!("releases/{}/", &digest[..16]);
-        self.set_label(&asked(&hop.target), &folder);
         let Some(release_crate) = release_crate else {
+            self.set_label(&asked(&hop.target), "");
             self.add_text(
                 version,
                 "description",
@@ -200,6 +200,9 @@ impl ProvenanceCrate {
             );
             return None;
         };
+        let digest = blake3::hash(version.as_bytes()).to_hex();
+        let folder = format!("releases/{}/", &digest[..16]);
+        self.set_label(&asked(&hop.target), &folder);
         let mut nested = entity(&folder, "Dataset");
         nested.insert("name".into(), json!(format!("Release crate {version}")));
         nested.insert("conformsTo".into(), json!({ "@id": NESTED_CRATE }));
@@ -209,6 +212,13 @@ impl ProvenanceCrate {
         let bytes = serde_json::to_vec_pretty(release_crate).unwrap_or_default();
         let path = format!("{folder}ro-crate-metadata.json");
         Some(CrateFile { path, bytes })
+    }
+
+    /// Records a release whose crate could not be read for reasons other than access.
+    pub(super) fn missing_release(&mut self, hop: &Hop, reason: &str) {
+        if let Target::Release(version) = &hop.target {
+            self.add_text(version, "description", reason);
+        }
     }
 
     /// The dataset that describes a database bucket now, as a Dataset the version is part of.
@@ -249,6 +259,20 @@ impl ProvenanceCrate {
         if let Some(url) = origin["source"]["url"].as_str() {
             self.add_ref(id, "isBasedOn", url);
         }
+    }
+
+    /// Records a run whose record or crate did not answer before the walk ended.
+    pub(super) fn missing_run(&mut self, hop: &Hop, reason: &str) {
+        let Target::Run(run_id) = &hop.target else {
+            return;
+        };
+        let key = format!("#run-{run_id}");
+        self.set_label(&asked(&hop.target), &key);
+        let mut run = entity(&key, "CreateAction");
+        run.insert("name".into(), json!(format!("Run {run_id}")));
+        run.insert("description".into(), json!(reason));
+        self.put(&key, &run);
+        self.add_ref(&key, "result", &hop.from);
     }
 
     /// Records a run and its crate, written as a nested crate; returns the run's inputs.
