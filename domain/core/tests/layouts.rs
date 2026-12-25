@@ -197,6 +197,25 @@ fn rows_match_golden() {
     }
 }
 
+/// The credentials of the golden file were stored before they named a session: they still read
+/// and open, and their session is unknown.
+#[test]
+fn earlier_credentials_read() {
+    let text = std::fs::read_to_string(golden_path()).expect("golden file reads");
+    let golden: Golden = serde_json::from_str(&text).expect("golden file decodes");
+    let stored = |name: &str| {
+        let kept = golden.records.iter().find(|kept| kept.name == name);
+        hex::decode(&kept.expect("golden row exists").value).expect("golden row is hex")
+    };
+    let key = CredentialEncryptionKey::derive(&[0x33; 32]);
+    let access = UserAccess::from_bytes(&stored("s3 credential")).expect("credential reads");
+    assert_eq!(access.open_secret(&key).expect("opens"), "sample secret");
+    let session = S3Session::from_bytes(&stored("s3 session")).expect("session reads");
+    let secret = session.open_secret(&key).expect("opens");
+    assert_eq!(secret, "sample session secret");
+    assert_eq!((access.session, session.session), (None, None));
+}
+
 /// The node identity, the layout row, the heartbeat floor, the realm documents and the user.
 fn identity_rows() -> Vec<Sample> {
     let actor = actor();
@@ -334,6 +353,7 @@ fn credential_rows() -> Vec<Sample> {
         path_restrictions: Some(vec![restriction()]),
         issued_by,
         revoked_at: Some(at(1_790_000_000)),
+        session: None,
     };
     let mut session = S3Session {
         access_key: S3Session::build_access_key(&SESSION.to_string()).expect("session key"),
@@ -350,6 +370,7 @@ fn credential_rows() -> Vec<Sample> {
             token_hash: "sample previous token hash".to_string(),
             expiry: at(1_790_000_200),
         }),
+        session: None,
     };
     session
         .encrypt_secret(&secret_key, "sample session secret", [0x66; 24])
