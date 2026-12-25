@@ -1324,6 +1324,66 @@ async fn aside_opening_forgets() {
     }
 }
 
+// A build that stopped left its hold on the Git view of the document. The next one takes it away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn left_hold_goes() {
+    let (node, _) = revised_node(&revisions(&[true, true])).await;
+    let hold = document_job_key(document(1), Ulid::from_parts(1_002, 1));
+    let space = MATERIALIZATION_CAPTURE_KEYSPACE;
+    write_entries(
+        &node.storage,
+        vec![(space, hold.clone(), Vec::new().into())],
+    )
+    .await;
+    node.materialize(true).await;
+    assert_eq!(status_event(&node, document(1)), Ulid::from_parts(1_002, 1));
+    assert!(!MemoryStorage::rows(&node.storage).contains_key(&(space, hold)));
+}
+
+// The clock of the node that made an old edit was behind that of the create. The edit holds the
+// whole graph of now, so it is joined after the create, which would take its content away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_edit_waits() {
+    let (migrated, _) = revised_node(&revisions(&[true, true])).await;
+    migrated.materialize(true).await;
+    let graph_iri = MetadataRegistryRecord::graph_iri_for(document(1));
+    let graph = MetadataEffect::GraphSnapshot { graph_iri };
+    let graph = send_metadata_effect(&migrated.context, graph).await;
+    let Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) = graph else {
+        panic!("the graph is there: {graph:?}");
+    };
+    let mut edit = create_event(document(1), Ulid::from_parts(1_000, 1), "readers");
+    edit.record.establishing_event_id = Ulid::from_parts(1_001, 1);
+    edit.payload = MetadataEventPayload::Checkpoint {
+        snapshot: Some(snapshot),
+    };
+    assert!(edit.restates());
+    let mut changes = revisions(&[true]);
+    changes.push(Change::Event(edit));
+    for as_set in [true, false] {
+        let node = Node::new();
+        node.receive(&changes).await;
+        assert!(node.follow_up(&changes).await);
+        node.materialize(as_set).await;
+        let graph = node.graph(document(1)).await.expect("the graph is there");
+        assert!(graph.contains("open 2"), "as a set: {as_set}");
+    }
+}
+
+// The queue goes on past a document whose status cannot be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_status_passed() {
+    let (changes, _) = three_documents();
+    let node = Node::new();
+    node.receive(&changes).await;
+    assert!(node.follow_up(&changes).await);
+    let key = materialization_status_key(document(1));
+    let broken = (MATERIALIZATION_STATUS_KEYSPACE, key, vec![255; 3].into());
+    write_entries(&node.storage, vec![broken]).await;
+    let _ = drive(Pass::new(true), &node.context).await;
+    assert!(node.graph(document(2)).await.is_some());
+}
+
 // A change that a device made and a checkpoint come after the last event too, also with a clock
 // behind it, so that the next change can name them as its base.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

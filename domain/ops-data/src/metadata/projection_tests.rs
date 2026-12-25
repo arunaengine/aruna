@@ -7,10 +7,14 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTa
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::handle::Handle;
-use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload, MetadataLifecycleRecord};
+use aruna_core::keyspaces::DOCUMENT_JOB_KEYSPACE;
+use aruna_core::metadata::{
+    MaterializationState, MetadataBatchSource, MetadataEventPayload, MetadataLifecycleRecord,
+};
 use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW};
 use aruna_core::storage_entries::{
-    commit_message_entry, create_event_entry, lifecycle_revision_change, pending_projection_key,
+    commit_message_entry, create_event_entry, lifecycle_revision_change,
+    materialization_status_entry, pending_projection_entry, pending_projection_key,
     registry_index_entries, registry_write_entries, shard_revision_entry, shard_revision_read,
     shard_revision_value,
 };
@@ -810,7 +814,7 @@ async fn update_minds_aside() {
         };
         let mut left = event.record.clone();
         left.public = false;
-        event.event_id = Ulid::generate();
+        event.event_id = Ulid::from_parts(event.event_id.timestamp_ms() + 1, 1);
         event.record.last_event_id = event.event_id;
         event.record.updated_at_ms += 1;
         event.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
@@ -830,6 +834,91 @@ async fn update_minds_aside() {
         let row = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, row).await;
         let row: MetadataRegistryRecord = postcard::from_bytes(&row.expect("a row")).unwrap();
         assert_eq!((row.public, row.last_event_id), (!aside, event.event_id));
+    }
+}
+
+// An older event that comes while the entry is aside changes neither that entry nor its status.
+#[tokio::test]
+async fn older_keeps_aside() {
+    for is_create in [true, false] {
+        let storage = MemoryStorage::open();
+        let mut older = create_event();
+        older.record.placement = PlacementRef {
+            strategy_id: Ulid::from_parts(9, 9),
+            shard: 4,
+        };
+        let mut newer = older.clone();
+        newer.event_id = Ulid::from_parts(older.event_id.timestamp_ms() + 2, 2);
+        newer.record.last_event_id = newer.event_id;
+        newer.record.updated_at_ms += 2;
+        (newer.record.public, newer.record.document_path) = (false, "datasets/new".to_string());
+        if !is_create {
+            older.payload = MetadataEventPayload::Checkpoint { snapshot: None };
+        }
+        let left = left_record_key(&newer.record.placement, newer.record.document_id);
+        let value = ByteView::from(postcard::to_allocvec(&newer.record).unwrap());
+        let mut status = MaterializationStatusRecord::pending(&newer, 1);
+        status.state = MaterializationState::Materialized;
+        let rows = vec![
+            (LEFT_RECORD_KEYSPACE, left.clone(), value.clone()),
+            materialization_status_entry(&status).unwrap(),
+        ];
+        write_entries(&storage, rows).await;
+        let context = test_context(storage.clone());
+        project_create_event(&context, older.clone(), Some(node(2)))
+            .await
+            .expect("projection succeeds");
+        let row = metadata_document_key(older.record.document_id).to_vec();
+        let entered = read_value(&storage, DOCUMENT_INDEX_KEYSPACE, row).await;
+        let entered = entered.map(|row| postcard::from_bytes(&row).unwrap());
+        assert!(entered.is_none_or(|entered: MetadataRegistryRecord| entered == newer.record));
+        let key = materialization_status_key(older.record.document_id).to_vec();
+        let stored = read_value(&storage, MATERIALIZATION_STATUS_KEYSPACE, key).await;
+        let stored: MaterializationStatusRecord = postcard::from_bytes(&stored.unwrap()).unwrap();
+        assert_eq!(stored, status, "a create: {is_create}");
+    }
+}
+
+// A late old edit is queued once, wherever the node stops: its marker goes with the commit that
+// queues its job. A second time it would close a document that was opened since.
+#[tokio::test]
+async fn marker_goes_along() {
+    let mut edit = create_event();
+    let newest = edit.event_id;
+    edit.event_id = Ulid::from_parts(newest.timestamp_ms() - 1, 1);
+    edit.record.public = false;
+    edit.payload = MetadataEventPayload::Checkpoint {
+        snapshot: Some(Box::new(craqle::GraphReplicaSnapshot {
+            graph: craqle::GraphId::new(&edit.record.graph_iri),
+            clock: craqle::VectorClock::default(),
+            quads: Vec::new(),
+        })),
+    };
+    assert!(edit.restates());
+    let mut status = MaterializationStatusRecord::pending(&edit, 1);
+    status.event_id = newest;
+    let mut entry = edit.record.clone();
+    entry.public = true;
+    let count = async |storage: &StorageHandle, space| scan_prefix(storage, space, b"").await.len();
+    for at in 0.. {
+        let storage = MemoryStorage::open();
+        let mut rows = registry_write_entries(&entry).unwrap();
+        rows.push(materialization_status_entry(&status).unwrap());
+        rows.push(create_event_entry(&edit).unwrap());
+        rows.push(pending_projection_entry(&edit));
+        write_entries(&storage, rows).await;
+        let context = test_context(storage.clone());
+        let project = project_create_event(&context, edit.clone(), Some(node(2)));
+        let stop = async {
+            let jobs = count(&storage, DOCUMENT_JOB_KEYSPACE).await;
+            let markers = count(&storage, PENDING_PROJECTION_KEYSPACE).await;
+            assert_eq!(jobs + markers, 1, "before call {at}");
+        };
+        if run_between(&storage, at, project, stop).await.is_none() {
+            assert!(at > 3, "the projection makes too few calls");
+            break;
+        }
+        assert_eq!(count(&storage, DOCUMENT_JOB_KEYSPACE).await, 1);
     }
 }
 
@@ -1599,8 +1688,8 @@ fn empty_projects_nothing() {
 
 #[test]
 fn received_create_projects() {
-    // A create received from another node is projected, committed, cached and its marker
-    // removed; it wakes the materialization drain.
+    // A create received from another node is projected, committed with its marker and cached; it
+    // wakes the materialization drain.
     let event = create_event();
     let mut project = ProjectEventsOperation::new(vec![event.clone()], None);
     project.stamp(event.occurred_at_ms);
@@ -1643,17 +1732,7 @@ fn received_create_projects() {
         after: Duration::ZERO,
         key: TaskKey::DrainMaterializationQueue,
     }));
-    let Ok(Next::Call(IoCall::Delete(markers))) = project.next(woken) else {
-        panic!("expected the marker delete");
-    };
-    assert_eq!(
-        markers,
-        vec![delete_projection_entry(
-            event.record.document_id,
-            event.event_id
-        )]
-    );
-    assert_eq!(project.next(IoResult::Done), Ok(Next::Done(1)));
+    assert_eq!(project.next(woken), Ok(Next::Done(1)));
 }
 
 #[test]

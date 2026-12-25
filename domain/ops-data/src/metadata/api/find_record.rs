@@ -29,14 +29,16 @@ type Found = Option<MetadataRegistryRecord>;
 
 type FindTurn = Result<Next<Found>, StorageReadError>;
 
-/// The registry record of one document, read from this node or else from a holder of its shard;
-/// `None` when it does not exist. The caller's rights are not checked, so whoever answers a user
-/// with it must do that. No answer of any holder is a timeout, never a missing document.
+/// The registry record of one document, read from this node, or from a holder if its shard is
+/// elsewhere; `None` when it does not exist. The caller's rights are not checked, so whoever
+/// answers a user must do that. No answer of any holder is a timeout, never a missing document.
 #[derive(Debug, PartialEq)]
 pub struct FindRecordOperation {
     document_id: Ulid,
     local_node: Option<NodeId>,
     realm_id: Option<RealmId>,
+    /// The row here, which may be an old one if this node has left the shard.
+    found: Found,
     stage: FindStage,
 }
 
@@ -55,6 +57,7 @@ impl FindRecordOperation {
             document_id,
             local_node: None,
             realm_id: None,
+            found: None,
             stage: FindStage::Local,
         }
     }
@@ -68,12 +71,12 @@ impl FindRecordOperation {
     /// part in reads that skip the rights of a caller.
     fn configured(&mut self, config: &RealmConfigDocument) -> FindTurn {
         let (Some(node), Some(realm_id)) = (self.local_node, self.realm_id) else {
-            return Ok(Next::Done(None));
+            return Ok(Next::Done(self.found.take()));
         };
         let placement = resolve_metadata_id(config, realm_id, None, self.document_id);
         let elsewhere = placement.is_ok_and(|placement| !serves_shard(config, &placement, node));
         if !elsewhere || !is_sync_eligible(config, node) {
-            return Ok(Next::Done(None));
+            return Ok(Next::Done(self.found.take()));
         }
         let scope = MetadataFanoutScope::new(None, None, false).over_document(self.document_id);
         let calls = RecordCalls {
@@ -97,20 +100,20 @@ impl Operation for FindRecordOperation {
 
     fn next(&mut self, result: IoResult) -> FindTurn {
         match self.stage {
-            FindStage::Local => match result.child::<Found, StorageReadError>()?? {
-                Some(record) => Ok(Next::Done(Some(record))),
-                None => self.ask(FindStage::Node, NetEffect::LocalNode),
-            },
+            FindStage::Local => {
+                self.found = result.child::<Found, StorageReadError>()??;
+                self.ask(FindStage::Node, NetEffect::LocalNode)
+            }
             FindStage::Node => {
                 let Event::Net(NetEvent::LocalNode(Some(node))) = result.event()? else {
-                    return Ok(Next::Done(None));
+                    return Ok(Next::Done(self.found.take()));
                 };
                 self.local_node = Some(node);
                 self.ask(FindStage::Realm, NetEffect::LocalRealm)
             }
             FindStage::Realm => {
                 let Event::Net(NetEvent::LocalRealm(Some(realm_id))) = result.event()? else {
-                    return Ok(Next::Done(None));
+                    return Ok(Next::Done(self.found.take()));
                 };
                 self.realm_id = Some(realm_id);
                 self.stage = FindStage::Config;
@@ -120,7 +123,7 @@ impl Operation for FindRecordOperation {
                 match result.child::<RealmConfigDocument, GetConfigError>()? {
                     Ok(config) => self.configured(&config),
                     // Before a realm has a config, every document is local.
-                    Err(GetConfigError::DocumentNotFound) => Ok(Next::Done(None)),
+                    Err(GetConfigError::DocumentNotFound) => Ok(Next::Done(self.found.take())),
                     Err(_) => Err(StorageReadError::Storage(StorageError::Timeout)),
                 }
             }
@@ -191,26 +194,66 @@ mod call_tests {
         IoResult::Event(Box::new(Event::Net(event)))
     }
 
-    // An own row answers at once; without a network this node is the only place to look.
+    // Without a network this node is the only place to look.
     #[test]
-    fn own_row_first() {
+    fn own_row_alone() {
         let record: MetadataRegistryRecord =
             postcard::from_bytes(&record_bytes(document(1), 5)).expect("record decodes");
-        let mut find = FindRecordOperation::new(record.document_id);
-        assert!(matches!(find.first(), Ok(Next::Call(IoCall::Child(_)))));
-        assert_eq!(
-            find.next(child(Some(record.clone()))),
-            Ok(Next::Done(Some(record.clone())))
-        );
-        let mut alone = FindRecordOperation::new(record.document_id);
-        alone.first().unwrap();
-        assert!(matches!(
-            alone.next(child(None)),
-            Ok(Next::Call(IoCall::Effect(_)))
-        ));
-        assert_eq!(
-            alone.next(net(NetEvent::LocalNode(None))),
-            Ok(Next::Done(None))
-        );
+        for found in [Some(record.clone()), None] {
+            let mut alone = FindRecordOperation::new(record.document_id);
+            assert!(matches!(alone.first(), Ok(Next::Call(IoCall::Child(_)))));
+            assert!(matches!(
+                alone.next(child(found.clone())),
+                Ok(Next::Call(IoCall::Effect(_)))
+            ));
+            let answer = alone.next(net(NetEvent::LocalNode(None)));
+            assert_eq!(answer, Ok(Next::Done(found)));
+        }
+    }
+
+    // A node that has left the shard may still have the row of then, so a holder answers.
+    #[test]
+    fn left_shard_asks() {
+        use aruna_core::structs::identity::realm::RealmNodeKind;
+        use aruna_core::structs::placement::record::METADATA_HANDLE;
+        use aruna_core::structured_id::{BucketId, MetaResourceId, PlacementHandle, StructuredId};
+
+        let realm = RealmId([1; 32]);
+        let node = |seed: u8| iroh::SecretKey::from_bytes(&[seed; 32]).public();
+        let mut config = RealmConfigDocument::default_for_realm(realm, Vec::new());
+        config.seed_default_placement();
+        for seed in 1..=6 {
+            config.ensure_node(node(seed), RealmNodeKind::Server);
+        }
+        for serves in [true, false] {
+            let mut ids = (0..).map(|shard| {
+                let handle = PlacementHandle::new(METADATA_HANDLE).unwrap();
+                let bucket = BucketId::new(shard).unwrap();
+                let id = MetaResourceId::from_parts(1, handle, bucket, 7);
+                id.unwrap().as_ulid()
+            });
+            let id = ids.find(|id| {
+                let shard = resolve_metadata_id(&config, realm, None, *id).unwrap();
+                serves_shard(&config, &shard, node(1)) == serves
+            });
+            let id = id.expect("a shard here and one of other nodes");
+            let record: MetadataRegistryRecord =
+                postcard::from_bytes(&record_bytes(id, 5)).expect("record decodes");
+            let mut find = FindRecordOperation::new(id);
+            find.first().unwrap();
+            let config = Ok::<_, GetConfigError>(config.clone());
+            let answers = [
+                child(Some(record.clone())),
+                net(NetEvent::LocalNode(Some(node(1)))),
+                net(NetEvent::LocalRealm(Some(realm))),
+                IoResult::Child(ChildOutcome::new(config)),
+            ];
+            let mut turns = answers.into_iter().map(|answer| find.next(answer).unwrap());
+            let found = turns.find_map(|turn| match turn {
+                Next::Done(found) => Some(found),
+                _ => None,
+            });
+            assert_eq!(found, serves.then_some(Some(record)));
+        }
     }
 }

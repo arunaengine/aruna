@@ -248,7 +248,6 @@ struct Current {
     event: MetadataEventRecord,
     step: Step,
     registry: Option<MetadataRegistryRecord>,
-    moved: Option<MetadataRegistryRecord>,
     needs_materialization: bool,
     needs_projection: bool,
     mint_pending: bool,
@@ -620,7 +619,6 @@ impl ProjectEventsOperation {
             event,
             step: Step::Lifecycle,
             registry: None,
-            moved: None,
             needs_materialization: false,
             needs_projection: false,
             mint_pending: false,
@@ -757,7 +755,7 @@ impl ProjectEventsOperation {
         current: &mut Current,
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
-        if current.registry.is_none() && !current.event.is_create() {
+        if current.registry.is_none() {
             let record = &current.event.record;
             let key = left_record_key(&record.placement, record.document_id);
             let row = (LEFT_RECORD_KEYSPACE, key);
@@ -766,7 +764,7 @@ impl ProjectEventsOperation {
             };
             let moved = self.held_value(row, result)?;
             let moved = moved.map(|bytes| decode::<MetadataRegistryRecord>(&bytes));
-            current.moved = moved.transpose()?;
+            current.registry = moved.transpose()?;
         }
         current.step = Step::Status;
         Ok(Flow::Continue)
@@ -1075,7 +1073,7 @@ impl ProjectEventsOperation {
                 public: newer.public && !(event.closes() && current.needs_materialization),
                 ..newer.clone()
             },
-            stored => event_record(stored.as_ref().or(current.moved.as_ref()), &event),
+            stored => event_record(stored.as_ref(), &event),
         };
         self.drop_stale(current, &record);
         if current.needs_materialization {
@@ -1146,7 +1144,8 @@ impl ProjectEventsOperation {
                     .push_back(Tail::Markers(markers.iter().copied().collect()));
             }
         }
-        if !self.pending_deletes.is_empty() {
+        // A commit takes the markers along, so that no stop leaves one behind a change that is in.
+        if !self.pending_deletes.is_empty() && self.writes.is_empty() {
             self.tail.push_back(Tail::Unmark);
         }
         if !self.mint_retries.is_empty() {
@@ -1176,6 +1175,10 @@ impl ProjectEventsOperation {
                 Answer::Ignored,
             ),
             Tail::Commit => {
+                let markers = std::mem::take(&mut self.pending_deletes).into_iter();
+                (self.stale_rows).extend(
+                    markers.map(|(document, event)| delete_projection_entry(document, event)),
+                );
                 let graph_iris = (self.projected_records.iter())
                     .map(|record| record.graph_iri.clone())
                     .chain(std::mem::take(&mut self.late_graphs))
@@ -1898,6 +1901,10 @@ fn event_rows(event: &MetadataEventRecord, now_ms: u64) -> Vec<Row> {
             graph_lifecycle_key(&event.record.graph_iri),
         ),
         (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)),
+        (
+            LEFT_RECORD_KEYSPACE,
+            left_record_key(&event.record.placement, document_id),
+        ),
         (
             MATERIALIZATION_STATUS_KEYSPACE,
             materialization_status_key(document_id),

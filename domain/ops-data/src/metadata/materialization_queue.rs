@@ -858,11 +858,11 @@ fn plan_rows(
                 let old_index_delete = (MATERIALIZATION_JOB_KEYSPACE, ByteView::from(job_key));
                 let current = guard_status(snapshot, &planned, job.document_id);
                 if current.is_some_and(|current| job_superseded(current, &job, merge)) {
+                    let key = document_job_key(job.document_id, job.event_id);
                     plan.deletes.push(old_index_delete);
-                    plan.deletes.push((
-                        DOCUMENT_JOB_KEYSPACE,
-                        document_job_key(job.document_id, job.event_id),
-                    ));
+                    plan.deletes
+                        .push((MATERIALIZATION_CAPTURE_KEYSPACE, key.clone()));
+                    plan.deletes.push((DOCUMENT_JOB_KEYSPACE, key));
                     continue;
                 }
                 let attempts = job.attempts.saturating_add(1);
@@ -1612,12 +1612,11 @@ impl JobGroupOperation {
         self.stage = GroupStage::Job(job.event_id);
         let status = self.group.status.clone();
         let cache = std::mem::take(&mut self.cache);
-        let earlier = (self.group.pending.iter()).any(|pending| {
-            pending.event_id < job.event_id && !self.advanced.contains(&pending.event_id)
-        });
+        let unbuilt = (self.group.pending.iter()).map(|pending| pending.event_id);
+        let unbuilt = unbuilt.filter(|id| !self.advanced.contains(id)).collect();
         let mut run =
             MaterializationJobOperation::new((job_key, job), status, cache, self.node.clone());
-        run.earlier = earlier;
+        run.unbuilt = unbuilt;
         Ok(Next::Call(IoCall::child(run.with_mode(self.mode))))
     }
 

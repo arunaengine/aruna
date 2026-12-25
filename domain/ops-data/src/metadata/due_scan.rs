@@ -354,13 +354,20 @@ impl DueJobsOperation {
         let mut values = values.into_iter();
         let mut statuses = HashMap::new();
         for (document_id, value) in documents.into_iter().zip(values.by_ref()) {
-            if let Some(status) = decode_status(value)? {
-                statuses.insert(document_id, status);
+            match decode_status(value) {
+                Ok(status) => statuses.extend(status.map(|status| (document_id, status))),
+                Err(error) => {
+                    warn!(%document_id, %error, "Passing over a document with an unreadable status");
+                    self.skipped.insert(document_id);
+                }
             }
         }
         let mut live = Vec::with_capacity(due.len());
         for (key, job) in due {
             let event = logged_event_value(job.event_id, &mut values);
+            if self.skipped.contains(&job.document_id) {
+                continue;
+            }
             let merge = (event.as_ref())
                 .and_then(|event| postcard::from_bytes::<MetadataEventRecord>(event).ok())
                 .is_some_and(|event| merges(&event));

@@ -1363,6 +1363,37 @@ fn requeue_reads_guard() {
     assert_eq!(requeue.next(IoResult::Done), Ok(Next::Done(true)));
 }
 
+// A retry of a job that the document has moved past takes its hold on the Git view along.
+#[tokio::test]
+async fn superseded_retry_releases() {
+    let storage = MemoryStorage::open();
+    let document_id = Ulid::from_bytes([56u8; 16]);
+    let event = create_event(document_id, Ulid::from_parts(1, 1), "old");
+    let newer = create_event(document_id, Ulid::from_parts(2, 1), "newer");
+    let status = materialized_status(document_id, &newer);
+    let job = MetadataMaterializationRecord::new(&event, 1);
+    let hold = document_job_key(document_id, event.event_id);
+    let rows = vec![
+        materialization_status_entry(&status).unwrap(),
+        (
+            MATERIALIZATION_CAPTURE_KEYSPACE,
+            hold.clone(),
+            Vec::new().into(),
+        ),
+    ];
+    write_entries(&storage, rows).await;
+    let failure = application_failure();
+    let retry =
+        defer_materialization_job(&materialization_job_key(&job), &job, &event, &failure, 5);
+    assert!(matches!(
+        retry,
+        FinishedMaterializationJob::Rescheduled { .. }
+    ));
+    let context = aruna_runner::testing::test_context(storage.clone());
+    finish_chunk(&context, vec![retry]).await.unwrap();
+    assert!(!storage_key_exists(&storage, MATERIALIZATION_CAPTURE_KEYSPACE, hold.to_vec()).await);
+}
+
 #[tokio::test]
 async fn park_skips_superseded() {
     // Parking a job the document has already moved past must not leave a
