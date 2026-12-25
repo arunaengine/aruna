@@ -292,15 +292,19 @@ pub(crate) async fn note_places(state: &ServerState, link: &mut ShareLink) -> Se
     for part in local_parts(state, link, None).await?.2 {
         let (bucket, key) = (part.bucket, part.key);
         if let Ok(info) = bucket_info(state, &bucket).await {
+            let mine = info.group_id == link.group_id;
             // The key of a copy that the hash or version led to is no place the dataset names.
-            if let FilePlace::Hash(hash, path, _) = &part.file.place {
+            if let FilePlace::Hash(hash, path, version) = &part.file.place {
                 contents.push(*hash);
                 let named = |path: &ObjectLocation| path.bucket == bucket && path.key == key;
-                if !path.as_ref().is_some_and(named) {
+                // Saving turns the path of a file in a distributed bucket into its version.
+                let moved = version.is_some() && *version == part.version_id;
+                let moved = mine && info.distribution.is_some() && moved;
+                if !moved && !path.as_ref().is_some_and(named) {
                     continue;
                 }
             }
-            if info.group_id == link.group_id {
+            if mine {
                 own.insert(bucket);
                 continue;
             }

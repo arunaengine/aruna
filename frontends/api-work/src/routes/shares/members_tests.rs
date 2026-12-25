@@ -1191,7 +1191,8 @@ async fn named_hash_decides() {
     let owner = (&test.state, &test.auth, test.group_id);
     let files = vec![file(replaced), file(current)];
     let describe = crate::tests::datasets::describe_entities(owner, "/shared", false, files);
-    let visit = dataset_visit(&test, describe.await).await;
+    let document_id = describe.await;
+    let visit = dataset_visit(&test, document_id).await;
     for (hash, version) in [(replaced, first), (current, later)] {
         let request = JsonBody(DatasetTicketRequest {
             entity_id: content_id(hash),
@@ -1209,4 +1210,21 @@ async fn named_hash_decides() {
         let body: TicketBody = postcard::from_bytes(&body.unwrap()).unwrap();
         assert_eq!(body.version_id, Some(version), "{twin} holds the same");
     }
+    // The bucket held a part when the link was made, so a later file there is open, too.
+    let added = GlobalId::Version {
+        realm_id: test.auth.realm_id,
+        version_id: index_content(&test.state, set_id, [7; 32]).await,
+    }
+    .to_url();
+    let entity = serde_json::json!({"@id": added, "@type": "File", "name": "later"});
+    let saved = crate::routes::metadata::rocrate::add_data_entity(
+        State(test.state.clone()),
+        crate::auth::RealmAuth(test.auth.clone()),
+        axum::Extension(None),
+        Path(document_id.to_string()),
+        JsonBody(entity),
+    );
+    let _ = saved.await.unwrap();
+    crate::tests::metadata_fixtures::drain_metadata_background(&test.state).await;
+    assert!(listed_parts(&test, &visit).await.contains(&added));
 }
