@@ -9,8 +9,8 @@ use aruna_core::metadata::{MetadataEffect, MetadataError, MetadataEvent};
 use aruna_core::profile_shapes::ProfileShaclReport;
 use aruna_core::telemetry::{duration_ms, record_duration_ms, record_elapsed_ms, record_error};
 use craqle::{
-    ActorId, AllowAllAuthorizer, CraqleError, CraqleNode, CraqleRequestDurability, GraphId,
-    PolicyWrite, RoCrateError,
+    ActorId, AllowAllAuthorizer, CraqleError, CraqleErrorKind, CraqleNode, CraqleRequestDurability,
+    GraphId, PolicyWrite, RoCrateError,
 };
 use tracing::{Span, debug_span, field, warn};
 
@@ -331,13 +331,23 @@ fn validate_effect(
             let started = Instant::now();
             let result = call_span
                 .in_scope(|| {
-                    node.validate_rocrate_document_checked_with_policy(
-                        auth,
-                        GraphId::new(&graph_iri),
-                        &jsonld,
-                        craqle_graph_policy(policy),
-                    )
-                    .map_err(Box::new)
+                    let mut attempt = 0;
+                    loop {
+                        attempt += 1;
+                        let checked = node.validate_rocrate_document_checked_with_policy(
+                            auth,
+                            GraphId::new(&graph_iri),
+                            &jsonld,
+                            craqle_graph_policy(policy.clone()),
+                        );
+                        match checked {
+                            // An earlier write of the document may be built during the check.
+                            Err(error)
+                                if attempt < 8
+                                    && error.kind() == CraqleErrorKind::StalePreparedState => {}
+                            checked => break checked.map_err(Box::new),
+                        }
+                    }
                 })
                 .map(|_| MetadataEvent::ValidationResult {
                     graph_iri: graph_iri.clone(),
