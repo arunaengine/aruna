@@ -200,6 +200,10 @@ impl ListVisibleOperation {
         }
         self.after = end;
         if self.rounds_left == 0 {
+            // Without reaching `offset`, `next` cannot resume the skipped count.
+            if self.skipped < self.offset {
+                return Err(MetadataApiError::ServiceUnavailable);
+            }
             self.next = end;
             return self.summaries();
         }
@@ -564,6 +568,29 @@ mod call_tests {
         assert_eq!(times(&page), vec![49], "60 waits behind the first node");
         assert_eq!(page.next.map(|(_, id)| id.timestamp_ms()), Some(50));
         assert_eq!(page.total_estimate, None, "no node could tell the total");
+    }
+
+    // An offset that does not reach its skipped count within the round budget fails instead of
+    // answering complete with an unresumable cursor.
+    #[test]
+    fn unreached_offset_fails() {
+        let mut list = distributed(ListVisibleRequest {
+            limit: Some(2),
+            offset: Some(3),
+            ..request(None)
+        });
+        let empty = |place: u64| DocumentNodePage {
+            end: Some((0, Ulid::from_parts(place, 3))),
+            ..DocumentNodePage::default()
+        };
+        for place in 1..=EXTRA_ROUNDS as u64 {
+            let pages = vec![empty(place), empty(place + 100)];
+            let turn = list.next(parts(pages, MetadataFanoutStats::default()));
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        }
+        let last = vec![node_page(&[50], true), empty(150)];
+        let turn = list.next(parts(last, MetadataFanoutStats::default()));
+        assert_eq!(turn, Err(MetadataApiError::ServiceUnavailable));
     }
 
     // The next request starts where the last page ended, whatever was created before it.
