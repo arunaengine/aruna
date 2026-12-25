@@ -530,9 +530,19 @@ fn task_image(request: &StartTask) -> Option<String> {
     })
 }
 
-/// Extracts secret-free command arguments from `spec_json`, replacing any leaked placeholders.
+const WDL_WORK: &str = "/@uwe@/";
+const WDL_HERE: &str =
+    "case $PWD in *[![:alnum:]._/+@%:=,-]*) uwe_here=;; *) uwe_here=$PWD/;; esac\n";
+const WDL_WORDS: &str =
+    "uwe_words=()\nfor uwe_word; do uwe_words+=(\"${uwe_word//\\/@uwe@\\//$uwe_here}\"); done\n";
+const WDL_EXEC: &str = "exec \"${uwe_words[@]}\"\n";
+const WDL_SET: &str = "set -- \"${uwe_words[@]}\"\n";
+const WDL_SED_END: &str = "printf '%s' \"$PWD\" > .wdl/folder\n";
+
+/// Extracts secret-free command arguments from `spec_json`, replacing placeholders and uwe's
+/// internal `/@uwe@/` work marker with the task's real work folder.
 fn task_command(request: &StartTask) -> Vec<String> {
-    (request.spec_json.get("arguments"))
+    let args = (request.spec_json.get("arguments"))
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
@@ -546,5 +556,37 @@ fn task_command(request: &StartTask) -> Vec<String> {
             }
             clean
         })
-        .collect()
+        .collect();
+    clean_command(args, &request.folders.work)
+}
+
+/// Strips uwe's WDL `/@uwe@/` rewrite wrappers and substitutes the real work folder path.
+fn clean_command(mut args: Vec<String>, work: &str) -> Vec<String> {
+    let base = work.trim_end_matches('/');
+    let prefix = match base.is_empty() {
+        true => String::new(),
+        false => format!("{base}/"),
+    };
+    let replace = |arg: String| arg.replace(WDL_WORK, &prefix);
+    if let [shell, flag, script, rest @ ..] = args.as_slice()
+        && (shell.as_str(), flag.as_str()) == ("bash", "-c")
+        && let Some(after_here) = script.strip_prefix(WDL_HERE)
+    {
+        if let Some(after_words) = after_here.strip_prefix(WDL_WORDS) {
+            if after_words == WDL_EXEC && rest.first().map(String::as_str) == Some("uwe") {
+                return rest[1..].iter().cloned().map(replace).collect();
+            }
+            if let Some(body) = after_words.strip_prefix(WDL_SET) {
+                args[2] = body.to_owned();
+                return args.into_iter().map(replace).collect();
+            }
+        }
+        if after_here.contains("sed \"s|/@uwe@/|$uwe_here|g\"")
+            && rest.first().map(String::as_str) == Some("uwe")
+            && let Some((_, runner)) = after_here.split_once(WDL_SED_END)
+        {
+            return vec!["bash".into(), "-c".into(), replace(runner.to_owned())];
+        }
+    }
+    args.into_iter().map(replace).collect()
 }
