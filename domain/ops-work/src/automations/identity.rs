@@ -17,7 +17,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::{Key, KeySpace, RoleId, Value};
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::groups::add_role::{AddRoleConfig, AddRoleOperation};
-use aruna_ops_identity::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
+use aruna_ops_identity::groups::remove_role::RemoveGroupConfig;
 use aruna_ops_identity::users::account_status::{AccountStatusConfig, AccountStatusOperation};
 use aruna_ops_identity::users::service_account::create::{
     CreateServiceConfig, CreateServiceOperation,
@@ -26,7 +26,9 @@ use aruna_ops_identity::users::service_account::create::{
 use super::change::{AutomationChange, WriteAutoOperation};
 use super::firing_reads::decode_ulid;
 use super::{AutomationError, active_page};
-use crate::plugins::account::{AccountError, AccountStanding, ReadGroupAuth, approver_actor, step};
+use crate::plugins::account::{
+    AccountError, AccountStanding, ReadGroupAuth, approver_actor, remove_role, step,
+};
 
 /// The permission of each path of a role.
 type Paths = HashMap<String, Permission>;
@@ -56,7 +58,7 @@ enum Step {
     /// Collects the rows of the automation's firings that go on.
     Active(Vec<(KeySpace, Key)>),
     Scopes,
-    /// Whether the change adds no right, so the approver need not be there any more.
+    /// Whether the account stays and gains no right, so the approver need not be there any more.
     Standing(bool),
     Tasks,
 }
@@ -184,9 +186,10 @@ impl SyncIdentityOperation {
         let covered = |(path, wanted): (&String, &Permission)| {
             (stored.get(path)).is_some_and(|held| held == wanted || *held == Permission::WRITE)
         };
+        let keeps = self.auto.wants_account() && !self.trims;
         let known = self.auto.account.is_some() && self.auto.role_id.is_some();
         let assigned = self.members.contains(&self.account);
-        let narrows = known && assigned && own.iter().all(covered);
+        let narrows = keeps && known && assigned && own.iter().all(covered);
         if !self.trims {
             widen(&mut self.paths, own);
             self.members = HashSet::from([self.account]);
@@ -196,7 +199,7 @@ impl SyncIdentityOperation {
             account: self.account,
             group_id: self.auto.group_id,
             approver: self.actor.clone(),
-            wanted: self.auto.wants_account() && !self.trims && !narrows,
+            wanted: keeps && !narrows,
             asking: None,
         })))
     }
@@ -270,13 +273,13 @@ impl SyncIdentityOperation {
                     role,
                 }))
             }
-            Task::RemoveRole => step(RemoveGroupOperation::new(RemoveGroupConfig {
+            Task::RemoveRole => remove_role(RemoveGroupConfig {
                 auth_context: auth,
                 actor: actor.clone(),
                 realm_id: actor.realm_id,
                 group_id,
                 role_id: self.role_id,
-            })),
+            }),
             Task::Record => {
                 let (account, role_id) = self.target;
                 let id = self.auto.automation_id;

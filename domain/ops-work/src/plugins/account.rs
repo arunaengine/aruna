@@ -27,7 +27,9 @@ use super::grants::{InstallScope, READ_ROLE, WRITE_ROLE, role_name, role_paths};
 use super::rows::{StoreError, mapped_child, read_call, values};
 use aruna_ops_identity::auth::install_access::parse_grants;
 use aruna_ops_identity::groups::add_role::{AddRoleConfig, AddRoleOperation};
-use aruna_ops_identity::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
+use aruna_ops_identity::groups::remove_role::{
+    RemoveGroupConfig, RemoveGroupError, RemoveGroupOperation,
+};
 use aruna_ops_identity::users::account_status::{
     AccountStatusConfig, AccountStatusOperation, REALM_ADMIN_ROLE,
 };
@@ -891,6 +893,14 @@ where
 {
     mapped_child(operation, |result| {
         result.map(drop).map_err(|error| error.to_string())
+    })
+}
+
+/// As [`step`] for the removal of a role: one that an administrator removed before is gone, too.
+pub(crate) fn remove_role(config: RemoveGroupConfig) -> IoCall {
+    mapped_child(RemoveGroupOperation::new(config), |result| match result {
+        Err(RemoveGroupError::RoleNotFound) => Ok(()),
+        result => result.map(drop).map_err(|error| error.to_string()),
     })
 }
 

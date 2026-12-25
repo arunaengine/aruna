@@ -255,6 +255,30 @@ async fn resume_replaces_approver() {
     assert!(resumed.account.is_some() && resumed.role_id.is_some());
 }
 
+#[tokio::test]
+async fn removed_role_ends() {
+    // An applet whose role an administrator removed by hand can still be paused.
+    use aruna_ops_identity::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
+    let (context, applet, approver) = live_applet().await;
+    let remove = RemoveGroupOperation::new(RemoveGroupConfig {
+        auth_context: approver.clone(),
+        actor: Actor {
+            node_id: applet.host_node,
+            user_id: approver.user_id,
+            realm_id: approver.realm_id,
+        },
+        realm_id: approver.realm_id,
+        group_id: applet.group_id,
+        role_id: applet.role_id.unwrap(),
+    });
+    drive(remove, &context).await.unwrap();
+    let target = (applet.applet_id, None);
+    let pause =
+        ChangeAppletOperation::new(&approver, target, AppletChange::Pause, applet.host_node);
+    let paused = drive(pause, &context).await.unwrap();
+    assert_eq!(paused.role_id, None);
+}
+
 async fn rights_end(pruned: bool) {
     let (context, mut synced, approver) = live_applet().await;
     let (realm, node) = (approver.realm_id, synced.host_node);

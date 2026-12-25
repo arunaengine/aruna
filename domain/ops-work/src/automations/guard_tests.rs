@@ -1511,6 +1511,55 @@ async fn others_narrow_rights() {
 }
 
 #[tokio::test]
+async fn deletion_always_ends() {
+    // An automation can be deleted also when its approver has left and another administrator
+    // switched its account off, or removed its role by hand; neither account nor role stays.
+    use aruna_core::keyspaces::USER_KEYSPACE;
+    use aruna_core::structs::identity::user::User;
+    use aruna_core::user::id::UserId;
+    use aruna_ops_identity::users::account_status::{AccountStatusConfig, AccountStatusOperation};
+    for by_hand in [false, true] {
+        let env = Env::new().await;
+        let (id, _) = delivering_auto(&env).await;
+        let account = UserId::new(id, env.realm);
+        let asker = if by_hand { &env.owner } else { &env.stranger };
+        if by_hand {
+            let remove = RemoveGroupOperation::new(RemoveGroupConfig {
+                auth_context: env.owner.clone(),
+                actor: env.actor(),
+                realm_id: env.realm,
+                group_id: env.group,
+                role_id: id,
+            });
+            drive(remove, &env.ctx).await.unwrap();
+        } else {
+            let off = AccountStatusOperation::new(AccountStatusConfig {
+                actor: env.actor(),
+                auth_context: env.owner.clone(),
+                target: account,
+                active: false,
+                now: 1,
+            });
+            drive(off, &env.ctx).await.unwrap();
+            let admins = [env.owner.user_id, env.stranger.user_id];
+            env.replace_admins(&admins, env.owner.user_id).await;
+        }
+        let delete = AutomationChange::Delete;
+        let delete = ChangeAutomationOperation::new(asker, (id, None), delete, env.node);
+        let deleted = drive(delete, &env.ctx).await.unwrap();
+        assert_eq!(deleted.role_id, None, "by hand {by_hand}");
+        assert!(!env.group_auth().await.roles.contains_key(&id));
+        let key = account.to_bytes().to_vec();
+        let row = aruna_runner::testing::read_value(&env.ctx.storage_handle, USER_KEYSPACE, key);
+        assert!(
+            User::from_bytes(&row.await.unwrap())
+                .unwrap()
+                .is_deactivated()
+        );
+    }
+}
+
+#[tokio::test]
 async fn pause_restores_nothing() {
     // A role that an administrator took away comes back with a resume, not with a pause.
     let env = Env::new().await;
