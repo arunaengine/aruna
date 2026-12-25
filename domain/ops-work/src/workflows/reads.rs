@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use aruna_core::automation::keys::record_key as automation_key;
+use aruna_core::automation::keys::{record_key as automation_key, record_prefix};
 use aruna_core::automation::record::{Automation, Lifecycle};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
@@ -21,7 +21,7 @@ use aruna_core::structs::execution::workflow::{
 use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::features::Feature;
-use aruna_core::types::{GroupId, Key};
+use aruna_core::types::{GroupId, Key, KeySpace};
 use ulid::Ulid;
 
 use super::{
@@ -29,7 +29,6 @@ use super::{
     WorkflowAccessOperation, access_answer, feature_answer, feature_call, page_of, scan_answer,
     version_rows,
 };
-use crate::automations::autos_page;
 
 /// A workflow and whether the caller may change it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,14 +369,23 @@ impl DeleteWorkflowOperation {
 
     // Read before the transaction that deletes: read inside it, every run that writes its row
     // meanwhile would end the delete with a conflict.
-    fn check_runs(&mut self, after: Option<Key>) -> Next<()> {
-        self.step = RemoveStep::Runs;
+    fn page(space: KeySpace, prefix: Key, after: Option<Key>) -> Next<()> {
         Next::Call(IoCall::Page {
-            space: WORKFLOW_RUN_KEYSPACE,
-            prefix: Key::from(Vec::new()),
+            space,
+            prefix,
             after,
             limit: SCAN_ROWS,
         })
+    }
+
+    fn check_automations(&mut self, workflow: Box<WorkflowRecord>, after: Option<Key>) -> Next<()> {
+        self.step = RemoveStep::Automations(workflow);
+        Self::page(AUTOMATIONS_KEYSPACE, record_prefix(), after)
+    }
+
+    fn check_runs(&mut self, after: Option<Key>) -> Next<()> {
+        self.step = RemoveStep::Runs;
+        Self::page(WORKFLOW_RUN_KEYSPACE, Key::from(Vec::new()), after)
     }
 }
 
@@ -394,8 +402,7 @@ impl Operation for DeleteWorkflowOperation {
         match std::mem::replace(&mut self.step, RemoveStep::Rows) {
             RemoveStep::Access => {
                 let (workflow, _) = result.child::<(WorkflowRecord, Access), CatalogError>()??;
-                self.step = RemoveStep::Automations(Box::new(workflow));
-                Ok(Next::Call(autos_page(None)))
+                Ok(self.check_automations(Box::new(workflow), None))
             }
             RemoveStep::Automations(workflow) => {
                 let (rows, next) = result.page()?;
@@ -410,8 +417,7 @@ impl Operation for DeleteWorkflowOperation {
                     }
                 }
                 if next.is_some() {
-                    self.step = RemoveStep::Automations(workflow);
-                    return Ok(Next::Call(autos_page(next)));
+                    return Ok(self.check_automations(workflow, next));
                 }
                 Ok(self.check_runs(None))
             }
