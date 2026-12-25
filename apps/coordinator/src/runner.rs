@@ -690,8 +690,10 @@ async fn deliver_outputs(
                 Some(remote) => remote,
                 None => {
                     let staging = format!("{STAGING_SCHEME}deliveries/{index}");
-                    let receipt = storage::upload_file(rpc, &item.local, &staging).await?;
-                    receipt.address
+                    match storage::upload_file(rpc, &item.local, &staging).await {
+                        Err(ContractError::Cancelled { .. }) => return Ok(()),
+                        receipt => receipt?.address,
+                    }
                 }
             },
         };
