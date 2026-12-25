@@ -708,7 +708,9 @@ impl Operation for MemberReadOperation {
                 Ok(body) => Self::remote(body, None),
                 // A replica may lag behind the coordinator, which is asked once.
                 Err(refusal)
-                    if refusal.status() == NOT_FOUND && self.holder != self.coordinator =>
+                    if (refusal.status() == NOT_FOUND
+                        || (self.pinned() && refusal.unreachable()))
+                        && self.holder != self.coordinator =>
                 {
                     self.step = ReadStep::Coordinating;
                     Ok(Next::Call(self.ask_coordinator()?))

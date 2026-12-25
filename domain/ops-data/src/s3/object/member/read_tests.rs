@@ -214,6 +214,20 @@ fn replica_miss_retried() {
     assert_eq!(answer, Err(refusal(404, Some("NoSuchKey")).into()));
 }
 
+// A holder that fails leaves the read to the coordinator, which is asked once.
+#[test]
+fn failed_holder_retried() {
+    let mut read = read(Some(Ulid::from_bytes([9; 16])));
+    pinned_at(&mut read, node(3));
+    read.next(refused(503, None)).unwrap();
+    assert_eq!(read.step, ReadStep::Coordinating);
+    let answer = read.next(answered());
+    assert!(matches!(
+        answer,
+        Ok(Next::Done(MemberRead::Remote { stale: None, .. }))
+    ));
+}
+
 #[test]
 fn coordinator_miss_final() {
     let mut read = read(Some(Ulid::from_bytes([9; 16])));
