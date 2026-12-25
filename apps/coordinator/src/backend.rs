@@ -584,9 +584,26 @@ fn extract_secrets(
 }
 
 /// Puts a copy in the place of each linked output file or folder, as a node takes no links.
-/// Folder links outside the work folder or forming a cycle are left out with a message.
+/// Folder links that leave the work folder or lead back above themselves stay, with a message.
 /// The task fails when a copy cannot be made, else its result would lack files unseen.
 const FOLLOW: &str = r#"work_real=$(CDPATH= cd -- "$work" 2> /dev/null && pwd -P)
+# Whether the folder $1 that $2 links to may be copied below $into: it lies in the work folder and
+# holds neither $into nor itself, as the chain $3 of copied folders shows.
+may_copy() {
+    case $1/ in
+        "$work_real"/*) ;;
+        *)
+            echo "skipping linked output $2: target leaves the task folder" >&2
+            return 1
+            ;;
+    esac
+    case $into/ in
+        "$1"/*) ;;
+        *) case $3 in *"|$1|"*) ;; *) return 0 ;; esac ;;
+    esac
+    echo "skipping linked output $2: link forms a cycle" >&2
+    return 1
+}
 copy_tree() {
     local src="$1" dst="$2" seen="$3" label="$4" entry name target real
     if [ -n "${BASH_VERSION:-}" ]; then
@@ -598,70 +615,35 @@ copy_tree() {
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         name=${entry##*/}
         target=$dst/$name
-        if [ -L "$entry" ] && [ -d "$entry" ]; then
+        if [ -d "$entry" ]; then
             real=$(CDPATH= cd -- "$entry" 2> /dev/null && pwd -P) || return 1
-            case $real/ in
-                "$work_real"/*) ;;
-                *)
-                    echo "skipping linked output $label/$name: target leaves the task folder" >&2
-                    continue
-                    ;;
-            esac
-            case $seen in
-                *"|$real|"*)
-                    echo "skipping linked output $label/$name: link forms a cycle" >&2
-                    continue
-                    ;;
-            esac
+            [ ! -L "$entry" ] || may_copy "$real" "$label/$name" "$seen" || continue
             mkdir -- "$target" || return 1
             copy_tree "$entry" "$target" "$seen$real|" "$label/$name" || return 1
-        elif [ -d "$entry" ] && [ ! -L "$entry" ]; then
-            real=$(CDPATH= cd -- "$entry" 2> /dev/null && pwd -P) || return 1
-            mkdir -- "$target" || return 1
-            copy_tree "$entry" "$target" "$seen$real|" "$label/$name" || return 1
-        elif [ -L "$entry" ] && [ -f "$entry" ]; then
-            cp -L -- "$entry" "$target" || return 1
         elif [ -f "$entry" ]; then
-            cp -- "$entry" "$target" || return 1
+            cp -L -- "$entry" "$target" || return 1
         fi
     done
     return 0
 }
 follow_dir() {
-    local path="$1" seen="$2" real copy
-    real=$(CDPATH= cd -- "$path" 2> /dev/null && pwd -P) || {
-        echo "no copy of the linked output $path could take its place" >&2
-        lost=1
-        return 0
-    }
-    case $real/ in
-        "$work_real"/*) ;;
-        *)
-            echo "skipping linked output $path: target leaves the task folder" >&2
-            return 0
-            ;;
-    esac
-    case $seen in
-        *"|$real|"*)
-            echo "skipping linked output $path: link forms a cycle" >&2
-            return 0
-            ;;
-    esac
-    copy=$path.uwe
-    while [ -e "$copy" ] || [ -L "$copy" ]; do copy=$copy~; done
-    if mkdir -- "$copy" && copy_tree "$path" "$copy" "$seen$real|" "$path" \
-        && rm -f -- "$path" && mv -- "$copy" "$path"; then
-        return 0
+    local path="$1" real copy
+    case $path in */*) into=${path%/*} ;; *) into=. ;; esac
+    if into=$(CDPATH= cd -- "$into" 2> /dev/null && pwd -P) \
+        && real=$(CDPATH= cd -- "$path" 2> /dev/null && pwd -P); then
+        may_copy "$real" "$path" "" || return 0
+        copy=$path.uwe
+        while [ -e "$copy" ] || [ -L "$copy" ]; do copy=$copy~; done
+        mkdir -- "$copy" && copy_tree "$path" "$copy" "|$real|" "$path" \
+            && rm -f -- "$path" && mv -- "$copy" "$path" && return 0
+        rm -rf -- "$copy"
     fi
-    rm -rf -- "$copy"
     echo "no copy of the linked output $path could take its place" >&2
     lost=1
 }
 follow() {
-    local path="$1" seen="$2" entry real copy
+    local path="$1" entry copy
     if [ -d "$path" ] && [ ! -L "$path" ]; then
-        real=$(CDPATH= cd -- "$path" 2> /dev/null && pwd -P)
-        [ -n "$real" ] && seen="$seen$real|"
         if [ -n "${BASH_VERSION:-}" ]; then
             set -- "$path"/*
         else
@@ -669,12 +651,12 @@ follow() {
         fi
         for entry do
             [ -e "$entry" ] || [ -L "$entry" ] || continue
-            follow "$entry" "$seen"
+            follow "$entry"
         done
         return 0
     fi
     if [ -L "$path" ] && [ -d "$path" ]; then
-        follow_dir "$path" "$seen"
+        follow_dir "$path"
         return 0
     fi
     [ -L "$path" ] && [ -f "$path" ] || return 0
@@ -685,9 +667,27 @@ follow() {
     echo "no copy of the linked output $path could take its place" >&2
     lost=1
 }
+# Puts copies in the place of linked folders above $1. Fails when one stays, as its content is
+# not the task's to change.
+follow_above() {
+    local rest="$1" path=
+    case /$rest/ in */../*) return 1 ;; esac
+    while :; do
+        case $rest in */*) ;; *) return 0 ;; esac
+        path=$path${rest%%/*}
+        rest=${rest#*/}
+        if [ -L "$path" ]; then
+            [ ! -d "$path" ] || follow_dir "$path"
+            [ ! -L "$path" ] || return 1
+        fi
+        path=$path/
+    done
+}
 lost=
 while IFS= read -r line; do
-    case ${line#* } in /*) ;; *) follow "${line#* }" "|$work_real|" ;; esac
+    line=${line#* }
+    case $line in /*) continue ;; esac
+    if follow_above "$line"; then follow "$line"; fi
 done < "$control/manifest" 2>> "$control/stderr" || lost=1
 [ -z "$lost" ] || echo 1 > "$control/exit" || exit 1
 "#;
@@ -1161,6 +1161,49 @@ mod tests {
         let stderr = control("stderr").expect("stderr");
         assert!(stderr.contains("leaves the task folder"), "{stderr}");
         assert!(stderr.contains("forms a cycle"), "{stderr}");
+    }
+
+    // An output below a linked folder is delivered too. A link that leads back to a folder above
+    // itself or out of the work folder stays, and nothing outside the work folder is changed.
+    #[test]
+    fn follows_links_above() {
+        let outside = tempfile::tempdir().expect("outside dir");
+        std::fs::write(outside.path().join("own.txt"), "own").expect("writes");
+        let beyond = outside.path().join("link.txt");
+        std::os::unix::fs::symlink("own.txt", &beyond).expect("links");
+        let tool = format!(
+            "mkdir real loop pair && printf a > real/x.txt && printf b > loop/y.txt && \
+             ln -s real out && ln -s . loop/self && ln -s ../real pair/one && \
+             ln -s ../pair real/back && ln -s '{}' ext",
+            outside.path().display()
+        );
+        let root = run_script(
+            &tool,
+            &["out/*.txt", "loop/self", "pair/one", "ext/link.txt"],
+        );
+        let work = root.path().join("work");
+        let linked = |path: &std::path::Path| {
+            let meta = std::fs::symlink_metadata(path).expect("still there");
+            meta.file_type().is_symlink()
+        };
+        assert!(!linked(&work.join("out")) && !linked(&work.join("pair/one")));
+        for file in ["out/x.txt", "pair/one/x.txt"] {
+            assert_eq!(std::fs::read_to_string(work.join(file)).expect(file), "a");
+        }
+        assert!(linked(&work.join("loop/self")) && linked(&work.join("ext")) && linked(&beyond));
+        assert_eq!(
+            std::fs::read_dir(work.join("loop")).expect("lists").count(),
+            2
+        );
+        assert_eq!(std::fs::read_dir(outside.path()).expect("lists").count(), 2);
+        let control = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
+        assert_eq!(control("exit").expect("a code"), "0\n");
+        let stderr = control("stderr").expect("stderr");
+        assert!(stderr.contains("loop/self: link forms a cycle"), "{stderr}");
+        assert!(
+            stderr.contains("ext: target leaves the task folder"),
+            "{stderr}"
+        );
     }
 
     // The wrapper took a copy of an output outside the work folder, where nobody may write.
