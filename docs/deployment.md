@@ -114,8 +114,8 @@ The database also holds the document sync rows and the metadata graphs. Earlier 
 in databases of their own: the sync rows in `<DATABASE_DIR>/document-sync` or where
 `DOCUMENT_SYNC_STORAGE_PATH` named it, the graphs in `store` below `CRAQLE_STORAGE_PATH`. A node that
 finds such a database does not serve: it stays up, `/healthz` answers 503, and the log names the
-command that brings the databases together (see
-[Bringing the databases of an earlier release together](#bringing-the-databases-of-an-earlier-release-together)).
+folder. Only data of release 3.0.0-alpha.159 can be brought to this release, with
+`aruna-doctor migrate`. For any other, start the release that wrote the data.
 Without a sync database, remove `DOCUMENT_SYNC_STORAGE_PATH`; the node refuses to start while it is
 set. `CRAQLE_STORAGE_PATH` still names the folder of the full text index.
 
@@ -929,52 +929,12 @@ Stored blob locations name the blob folder they were written to. Restore the blo
 `CONTENT_DIR` path the node used before, and keep that path in the restored `.env`. The full text
 index is not part of a bundle; the node builds it again.
 
-### Bringing the databases of an earlier release together
-
-Earlier releases kept the document sync rows and the metadata graphs in databases of their own. This
-release keeps them in the database of the node. A node that finds one of the old databases does not
-serve: it stays up, `/healthz` answers 503, and the log names the command below with the right
-paths.
-
-```bash
-cd /srv/aruna
-docker compose stop aruna
-docker run --rm -v /srv/aruna/data:/data ghcr.io/arunaengine/aruna:<pinned-tag> \
-  /run/aruna-doctor merge-databases --database-path /data
-docker compose up -d
-```
-
-Add `--craqle-path` when `CRAQLE_STORAGE_PATH` is set, and `--sync-path` when
-`DOCUMENT_SYNC_STORAGE_PATH` is set. Remove the second setting afterwards; the first one still names
-the folder of the full text index.
-
-The command refuses to run while the node is up. It first checks the free space, since the rows
-exist twice until you delete the old folders. Then it copies the rows into the database of the node,
-opens that again, compares every row with its source, and checks that the cursors, clocks and
-documents of the node fit to them. Open work stays open: the node goes on with it. One last commit
-makes the node database the complete one, and only then the command moves the old folders aside, to
-`document-sync.merged-<time>` and `craqle/store.merged-<time>`.
-
-A run that fails or is killed before that commit leaves the old databases as they were, so the
-earlier release still starts. After it, the node database holds every row. In both cases run the
-command again: it starts over or finishes.
-
-> [!CAUTION]
-> Do not start an earlier release on the node after the command ended. It would find neither of its
-> databases, create empty ones, and lose the graphs and the sync state from its view.
-
-At its end the command prints the rows and checksums of each keyspace and the results of its checks.
-Delete the moved folders once the node runs well. They hold the node's data.
-
-`aruna-doctor restore` takes backups and bundles of earlier releases as before and puts the rows of
-all three databases into the one of the new folder.
-
 ### Moving a node to another database
 
 A node keeps its state in one of two embedded databases, which `ARUNA_DATABASE` names: `fjall` (the
 default) or `sqlite`. The setting does not convert stored data. `aruna-doctor copy-database` copies
 a stopped node into a new folder on the database you choose, and leaves the old folder as it is. It
-refuses a node with databases of an earlier release until they were brought together.
+refuses a node of an earlier release.
 Use it to change the database of a node. For backups, use `backup` or `bundle`.
 
 Both folders exist at the same time, so check the free space first. The new folder needs room for
@@ -1006,6 +966,8 @@ At its end the command prints the rows and the checksum of each keyspace and the
   were written to.
 - The command names the entries of the old folder that it did not copy. Move `blobstore/` into the
   new folder when `CONTENT_DIR` is not set. `spool/` and other temporary folders are created again.
+- Folders outside the old one that settings name, such as `ARUNA_VFS_STAGE_DIR`, are not copied. Keep
+  them and their settings.
 - If `CRAQLE_STORAGE_PATH` is set, name that folder with `--craqle-path`. The copy holds it in
   `craqle/`. Move it to a new folder and change the setting, or remove the setting.
 
@@ -1038,7 +1000,13 @@ the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
    ```
 
    The restore raises the heartbeat floor to a value from the wall clock, so peers accept the
-   restored node's heartbeats again; that value is safe when the host clock is about right.
+   restored node's heartbeats again; that value is safe when the host clock is about right. If you
+   restore a node again, its clock must be ahead of that of the earlier restore, or peers ignore its
+   heartbeats and announcements.
+
+   A backup or bundle of an earlier release that kept three databases is refused. Restore it with
+   that release. Data of release 3.0.0-alpha.159 can then be brought here with
+   `aruna-doctor migrate`.
 
 3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until
    verified) and start the node with `docker compose up -d`.
