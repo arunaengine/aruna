@@ -748,6 +748,19 @@ fn strips_image_tag() {
     assert_eq!(repository_name("alpine:3.24"), "alpine");
 }
 
+// Logs that cannot be kept within their limit end the job; its supervisor stays until then.
+#[test]
+fn trim_failure_ends() {
+    assert_eq!(runtime::trim_failure(Ok(false)), None);
+    let full = runtime::trim_failure(Ok(true));
+    assert!(matches!(full, Some(AttemptPhase::Failed { .. })));
+    let broken = runtime::trim_failure(Err(BackendError::Api("disk error".to_string())));
+    let Some(AttemptPhase::SystemError { reason }) = broken else {
+        panic!("a failed trim is a system error");
+    };
+    assert!(reason.contains("disk error"), "{reason}");
+}
+
 #[tokio::test]
 async fn reads_punched_tail() {
     let root = tempdir().unwrap();

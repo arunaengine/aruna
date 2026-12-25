@@ -78,16 +78,17 @@ pub fn supervisor(attempt_dir: &Path) -> Result<(), BackendError> {
     let started = Instant::now();
     let mut cancelled = false;
     let mut timed_out = false;
-    let mut log_limited = false;
+    let mut log_failure;
     let mut log_punched = [None; 2];
     let status = loop {
-        if trim_logs(
+        let trimmed = trim_logs(
             attempt_dir,
             &mut log_punched,
             LOG_FILE_LIMIT,
             LOG_PUNCH_STEP,
-        )? {
-            log_limited = true;
+        );
+        log_failure = trim_failure(trimmed);
+        if log_failure.is_some() {
             terminate(
                 &launch.cgroup,
                 Some(&read_json(&attempt_dir.join("payload.json"))?),
@@ -126,13 +127,7 @@ pub fn supervisor(attempt_dir: &Path) -> Result<(), BackendError> {
         kill_cgroup(&launch.cgroup)?;
         wait_empty(&launch.cgroup, Duration::from_secs(5))?;
     }
-    let phase = if log_limited {
-        AttemptPhase::Failed {
-            reason: "log limit exceeded".to_string(),
-        }
-    } else {
-        exit_phase(status, cancelled, timed_out)
-    };
+    let phase = log_failure.unwrap_or_else(|| exit_phase(status, cancelled, timed_out));
     write_json(
         &attempt_dir.join("status.json"),
         &StatusRecord {
@@ -381,6 +376,19 @@ fn exit_phase(status: ExitStatus, cancelled: bool, timed_out: bool) -> AttemptPh
         AttemptPhase::Failed {
             reason: "payload terminated by signal".to_string(),
         }
+    }
+}
+
+/// How a job ends whose logs cannot be kept within their limit; `None` while they can.
+pub(super) fn trim_failure(trimmed: Result<bool, BackendError>) -> Option<AttemptPhase> {
+    match trimmed {
+        Ok(false) => None,
+        Ok(true) => Some(AttemptPhase::Failed {
+            reason: "log limit exceeded".to_string(),
+        }),
+        Err(error) => Some(AttemptPhase::SystemError {
+            reason: format!("the job logs could not be trimmed: {error}"),
+        }),
     }
 }
 
