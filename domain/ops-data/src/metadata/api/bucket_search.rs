@@ -15,7 +15,8 @@ use aruna_core::structs::identity::realm::RealmId;
 use tracing::Span;
 
 use super::bucket_page::{
-    BucketCursor, NodePosition, decode_cursor, encode_cursor, merge_pages, retired_nodes,
+    BucketCursor, NodePosition, bucket_fingerprint, decode_cursor, encode_cursor, merge_pages,
+    retired_nodes,
 };
 use super::distributed::record_bucket_result;
 use super::fanout_types::{MetadataFanoutOperation, MetadataFanoutScope, fanout_bearer};
@@ -23,7 +24,7 @@ use super::node_fanout::{
     FanoutParts, NodeCalls, NodeFanoutOperation, child_part, peer_answer, peer_request,
 };
 use super::search_types::{BucketSearchExecution, BucketSearchRequest};
-use super::{ApiQueryMode, MetadataApiError, MetadataReadError, query_fingerprint};
+use super::{ApiQueryMode, MetadataApiError, MetadataReadError};
 use crate::s3::bucket::local_search::LocalBucketSearch;
 use crate::s3::bucket::search::{SearchBucketsError, SearchBucketsInput};
 use aruna_core::metadata::protocol::MetadataTransportMessage;
@@ -48,8 +49,20 @@ impl Operation for BucketSearchOperation {
         let request = (self.request.take())
             .ok_or_else(|| MetadataApiError::Internal("search already started".to_string()))?;
         let mode = Some(ApiQueryMode::Distributed);
-        let subject = query_fingerprint(&request.query, None, mode, None, None);
-        let cursor = decode_cursor(request.cursor.as_deref())?;
+        let subject = bucket_fingerprint(
+            self.realm_id,
+            &request.query,
+            request.key.as_deref(),
+            request.group_id,
+            request.database,
+        );
+        let mut cursor = decode_cursor(request.cursor.as_deref())?;
+        if request.cursor.is_some() && cursor.fingerprint != subject {
+            return Err(MetadataApiError::InvalidCursor(
+                "bucket search cursor does not match query".to_string(),
+            ));
+        }
+        cursor.fingerprint = subject;
         let done = (cursor.positions.iter())
             .filter(|entry| entry.done)
             .filter_map(|entry| NodeId::from_bytes(&entry.node_id).ok())
@@ -288,5 +301,40 @@ mod call_tests {
             (request.peer, request.timeout),
             (node(2), Duration::from_secs(2))
         );
+    }
+
+    #[test]
+    fn cursor_checks_query() {
+        // A cursor from one query must be rejected when reused with changed filters.
+        let mut first = search_buckets_distributed(realm(), node(1), request(None));
+        first.first().unwrap();
+        let cut = BucketPage {
+            scanned_to: Some(b"m".to_vec()),
+            ..BucketPage::default()
+        };
+        let Ok(Next::Done(page)) = first.next(fanout(vec![(node(1), cut)])) else {
+            panic!("expected a page with a cursor");
+        };
+        let cursor = page.next_cursor.expect("a cursor");
+        let mut same = search_buckets_distributed(realm(), node(1), request(Some(cursor.clone())));
+        assert!(matches!(same.first(), Ok(Next::Call(IoCall::Child(_)))));
+        let mut changed_query = request(Some(cursor.clone()));
+        changed_query.query = "other".to_string();
+        assert!(matches!(
+            search_buckets_distributed(realm(), node(1), changed_query).first(),
+            Err(MetadataApiError::InvalidCursor(_))
+        ));
+        let mut changed_group = request(Some(cursor.clone()));
+        changed_group.group_id = Some(ulid::Ulid::from_parts(9, 9));
+        assert!(matches!(
+            search_buckets_distributed(realm(), node(1), changed_group).first(),
+            Err(MetadataApiError::InvalidCursor(_))
+        ));
+        let mut changed_db = request(Some(cursor));
+        changed_db.database = true;
+        assert!(matches!(
+            search_buckets_distributed(realm(), node(1), changed_db).first(),
+            Err(MetadataApiError::InvalidCursor(_))
+        ));
     }
 }
