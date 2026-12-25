@@ -1314,6 +1314,9 @@ async fn built_node(
                 entries::materialization_status_entry(&status).unwrap(),
             ];
             write_entries(&storage, rows).await;
+            for _ in 0..3 {
+                process_materialization_batch(&context).await.unwrap();
+            }
             let requeued = drive(RequeueParkedOperation::new(), &context).await;
             assert_eq!(requeued.unwrap(), 1);
         }
@@ -1381,6 +1384,29 @@ async fn unbuildable_change_passes() {
     };
     assert!(holds("other") && holds("later") && !holds("never"));
     assert!(graphs.iter().all(|graph| *graph == graphs[0]));
+}
+
+// Two holders change a document at once. The change of one is set aside on a node after its build
+// failed too often, and the other one is built there. The first comes in with its next try.
+#[tokio::test]
+async fn passed_change_returns() {
+    use aruna_core::metadata::MaterializationState;
+
+    let shared = shared_record(true);
+    let root = shared.graph_iri.as_str();
+    let create = create_event(&shared);
+    let first = worded_change(&shared, (7, 1, 2), (root, "one"));
+    let second = worded_change(&shared, (8, 1, 3), (root, "two"));
+    let mut graphs = Vec::new();
+    for set_aside in [None, Some(&first)] {
+        let steps: [&[_]; 1] = [&[&first, &second]];
+        let (waiting, _, status, graph) = built_node(&create, &steps, set_aside).await;
+        assert!(!waiting);
+        assert_eq!(status.event_id, second.event_id);
+        assert_eq!(status.state, MaterializationState::Materialized);
+        graphs.push(graph);
+    }
+    assert_eq!(graphs[0], graphs[1]);
 }
 
 // The document was closed after such a change. That neither stops the builds nor lets the nodes

@@ -70,6 +70,8 @@ const MATERIALIZATION_MAX_FAILURES: u32 = 10;
 const REQUEUE_BASE_MS: u64 = 60_000;
 const REQUEUE_MAX_MS: u64 = 3_600_000;
 const REQUEUE_PAGE_SIZE: usize = 256;
+// A save that later changes passed and that may never be built is given up after about a day.
+const PASSED_PARKS: u32 = 30;
 // Jobs per finish transaction. Small enough that a failed commit costs little,
 // large enough that a full batch commits in a handful of transactions.
 const MATERIALIZATION_FINISH_CHUNK: usize = 256;
@@ -510,6 +512,8 @@ enum FinishedMaterializationJob {
         job_key: Vec<u8>,
         job: MetadataMaterializationRecord,
         status: MaterializationStatusRecord,
+        /// A merge that later events never make obsolete.
+        merge: bool,
     },
 }
 
@@ -682,6 +686,7 @@ fn plan_rows(
                 job_key,
                 job,
                 status,
+                merge,
             } => {
                 let current = guard_status(snapshot, &planned, job.document_id);
                 let job_deletes = [
@@ -698,11 +703,12 @@ fn plan_rows(
                 ];
                 // An already-superseded job must not leave a dead letter behind:
                 // requeueing it later would resurrect an obsolete event.
-                if current.is_some_and(|current| retry_already_advanced(current, &job)) {
+                if current.is_some_and(|current| job_superseded(current, &job, merge)) {
                     plan.deletes.extend(job_deletes);
                     continue;
                 }
-                if should_write_final(current, &status) {
+                let newest = should_write_final(current, &status);
+                if newest {
                     plan.writes.push(materialization_status_entry(&status)?);
                 }
                 let previous = parked.get(&(job.document_id, job.event_id));
@@ -719,7 +725,9 @@ fn plan_rows(
                     error = status.last_error.as_deref().unwrap_or_default(),
                     "Parked metadata materialization job as dead letter"
                 );
-                planned.insert(status.document_id, status);
+                if newest {
+                    planned.insert(status.document_id, status);
+                }
             }
         }
     }
@@ -1022,6 +1030,7 @@ fn defer_materialization_job(
             job_key: job_key.to_vec(),
             job: job.clone(),
             status: materialization_failure_status(job, event, (message, failures), true, now_ms),
+            merge: merges(event),
         }
     } else {
         FinishedMaterializationJob::Rescheduled {

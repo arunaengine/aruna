@@ -2,10 +2,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::job_apply::may_open;
 use super::{
-    MATERIALIZATION_MAX_FAILURES, MaterializationTurn, MetadataMaterializationError,
+    MATERIALIZATION_MAX_FAILURES, MaterializationTurn, MetadataMaterializationError, PASSED_PARKS,
     REQUEUE_BASE_MS, REQUEUE_MAX_MS, REQUEUE_PAGE_SIZE, decode_status, event_read, logged_event,
-    status_obsoletes_job, status_read,
+    merges, status_obsoletes_job, status_read,
 };
 use aruna_core::backoff::capped_backoff;
 use aruna_core::calls::{IoCall, IoResult, Next};
@@ -225,9 +226,22 @@ impl RequeueJobOperation {
             }
             Err(error) => return Err(error),
         };
-        if let Some(current) = decode_status(status)?
-            && dead_letter_superseded(&current, &job)
-        {
+        let superseding =
+            decode_status(status)?.filter(|current| dead_letter_superseded(current, &job));
+        // A later change does not hold what an earlier merge adds, so that merge is tried again.
+        let passed = merges(&event)
+            && (superseding.as_ref()).is_some_and(|current| current.event_id > job.event_id);
+        if passed && may_open(&event) && job.parks >= PASSED_PARKS {
+            warn!(
+                event = "materialization.deadletter.given_up",
+                document_id = %job.document_id,
+                event_id = %job.event_id,
+                error = %self.dead_letter.last_error,
+                "Gave up the save of a whole document that later changes passed"
+            );
+            return self.drop_letter(&job);
+        }
+        if let Some(current) = superseding.filter(|_| !passed) {
             info!(
                 event = "materialization.deadletter.superseded",
                 document_id = %job.document_id,
@@ -242,11 +256,12 @@ impl RequeueJobOperation {
             ..MaterializationStatusRecord::pending(&event, self.now_ms)
         };
         self.stage = ParkedStage::Written;
-        Ok(Next::Call(IoCall::Write(vec![
-            materialization_status_entry(&status)?,
-            materialization_job_entry(&job)?,
-            document_job_entry(&job)?,
-        ])))
+        let mut rows = vec![materialization_job_entry(&job)?, document_job_entry(&job)?];
+        // The status of the later change stays.
+        if !passed {
+            rows.insert(0, materialization_status_entry(&status)?);
+        }
+        Ok(Next::Call(IoCall::Write(rows)))
     }
 }
 

@@ -17,7 +17,7 @@ use super::{
     CommitFinishOperation, CompletedMaterializationJob, FinishedMaterializationJob, GroupJobs,
     GroupJobsOperation, JobGroupOperation, MATERIALIZATION_PAGE_SIZE,
     MaterializationBatchOperation, MaterializationGroupOutcome, MaterializationTurn,
-    MetadataDrainResult, MetadataMaterializationError, NextTimerOperation,
+    MetadataDrainResult, MetadataMaterializationError, NextTimerOperation, PASSED_PARKS,
     ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, event_read, graph_call, sidecar_read,
     status_read,
 };
@@ -480,6 +480,7 @@ fn plan_parks_job() {
         job_key: job_key(),
         job: job(1),
         status,
+        merge: false,
     };
     let mut commit = CommitFinishOperation::new(vec![parked]);
     commit.stamp(5);
@@ -507,6 +508,7 @@ fn commit_writes_first() {
         job_key: job_key(),
         job: job(1),
         status,
+        merge: false,
     };
     let mut commit = CommitFinishOperation::new(vec![parked]);
     assert_eq!(commit.transaction(), TransactionMode::Write);
@@ -969,6 +971,72 @@ fn requeue_drops_orphan() {
     let delete = vec![(DEAD_LETTER_KEYSPACE, dead_letter_key(document_id, event_id))];
     assert_eq!(dropped, Ok(Next::Call(IoCall::Delete(delete))));
     assert_eq!(requeue.next(IoResult::Done), Ok(Next::Done(false)));
+}
+
+// A later change does not hold what an earlier merge adds. So the merge is tried on beside it. Only
+// the public save of a whole document, which may never be built, is given up after about a day. An
+// earlier create is dropped as before.
+#[test]
+fn passed_merge_kept() {
+    let batch = |authored: MetadataBatchSource| {
+        let mut merge = event();
+        let batch = MetadataBatch {
+            graph_iri: merge.record.graph_iri.clone(),
+            actor: [7; 32],
+            counter: 1,
+            base_clock: craqle::VectorClock::default(),
+            ops: Vec::new(),
+            timestamp_millis: 1,
+        };
+        merge.payload = MetadataEventPayload::ApplyBatch { batch, authored };
+        merge
+    };
+    let jsonld = || "{}".to_string();
+    let merge = batch(MetadataBatchSource::UpsertDataEntity { jsonld: jsonld() });
+    let whole = batch(MetadataBatchSource::ReplaceRoCrate { jsonld: jsonld() });
+    let later = MaterializationStatusRecord {
+        event_id: Ulid::from_parts(32, 1),
+        state: MaterializationState::Materialized,
+        ..MaterializationStatusRecord::pending(&event(), 1)
+    };
+    let later = || Some(materialization_status_entry(&later).unwrap().2);
+    for (event, parks, kept) in [
+        (&merge, u32::MAX, true),
+        (&whole, PASSED_PARKS - 1, true),
+        (&whole, PASSED_PARKS, false),
+        (&event(), 1, false),
+    ] {
+        let mut letter = dead_letter(1);
+        letter.parks = parks;
+        let mut requeue = RequeueJobOperation::new(letter);
+        requeue.first().unwrap();
+        let row = create_event_entry(event).unwrap().2;
+        let spaces = match requeue.next(IoResult::Values(vec![Some(row), later()])) {
+            Ok(Next::Call(IoCall::Write(rows))) => rows.iter().map(|(space, ..)| *space).collect(),
+            Ok(Next::Call(IoCall::Delete(_))) => Vec::new(),
+            other => panic!("expected a new try or a removal, got {other:?}"),
+        };
+        let tried = [MATERIALIZATION_JOB_KEYSPACE, DOCUMENT_JOB_KEYSPACE];
+        assert_eq!(spaces, if kept { &tried[..] } else { &[] }, "{parks}");
+    }
+
+    let status = materialization_failure_status(&job(1), &merge, ("boom".into(), 10), true, 5);
+    for merge in [true, false] {
+        let mut commit = CommitFinishOperation::new(vec![FinishedMaterializationJob::Parked {
+            job_key: job_key(),
+            job: job(1),
+            status: status.clone(),
+            merge,
+        }]);
+        commit.first().unwrap();
+        let spaces: Vec<_> = match commit.next(IoResult::Values(vec![later(), None])) {
+            Ok(Next::Call(IoCall::Write(rows))) => rows.iter().map(|(space, ..)| *space).collect(),
+            Ok(Next::Call(IoCall::Delete(_))) => Vec::new(),
+            other => panic!("expected the finish, got {other:?}"),
+        };
+        let kept = [DEAD_LETTER_KEYSPACE];
+        assert_eq!(spaces, if merge { &kept[..] } else { &[] });
+    }
 }
 
 #[test]
