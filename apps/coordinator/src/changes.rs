@@ -410,6 +410,45 @@ pub fn logged_starts(run: &str, pages: &[RunLogPage]) -> (usize, u64) {
     (starts, last)
 }
 
+/// The start of a run that its records keep, counted from 1: the last one that ended, or else the
+/// last of those that finished the most tasks.
+fn kept_start(run: &str, pages: &[RunLogPage]) -> usize {
+    let (mut own, mut start, mut done) = (false, 0, 0);
+    let (mut kept, mut most) = (0, 0);
+    for entry in pages.iter().flat_map(|page| &page.entries) {
+        match entry {
+            RunLogEntry::Begin { run_start_json } => {
+                own = run_start_json["id"] == run;
+                start += usize::from(own);
+                done = 0;
+            }
+            RunLogEntry::Change { change_json, .. } if own => {
+                match change_json["change"].as_str() {
+                    Some("ended") => done = usize::MAX,
+                    Some("finished") if change_json["retried"] != true => done += 1,
+                    _ => {}
+                }
+            }
+            RunLogEntry::Change { .. } => {}
+        }
+        if own && done >= most {
+            (kept, most) = (start, done);
+        }
+    }
+    kept
+}
+
+/// The pages of the runs that `run` resumes, which come before its own.
+pub fn lineage_pages<'a>(run: &str, pages: &'a [RunLogPage]) -> &'a [RunLogPage] {
+    let own = pages.iter().position(|page| {
+        page.entries.iter().any(|entry| match entry {
+            RunLogEntry::Begin { run_start_json } => run_start_json["id"] == run,
+            RunLogEntry::Change { .. } => false,
+        })
+    });
+    &pages[..own.unwrap_or(pages.len())]
+}
+
 /// Marks the runs without a recorded end as stopped: their coordinators broke off, and uwe
 /// resumes no run that still runs.
 pub fn end_runs(store: &MemoryStore) -> Result<(), ContractError> {
@@ -425,14 +464,14 @@ pub fn end_runs(store: &MemoryStore) -> Result<(), ContractError> {
 }
 
 /// Fills a store with recorded runs, page by page in log order. A change belongs to the run
-/// of the last start record before it. Of a run that started again only the last start counts.
+/// of the last start record before it. Of a run that started again only [`kept_start`] counts.
 pub fn replay_pages(
     store: &MemoryStore,
     pages: &[RunLogPage],
     relocation: Option<&Relocation>,
 ) -> Result<(), ContractError> {
-    // How often each run started so far, and the run that it resumed at first.
-    let mut started: HashMap<String, (usize, Option<String>)> = HashMap::new();
+    // How often each run started so far.
+    let mut started: HashMap<String, usize> = HashMap::new();
     let mut skipped = false;
     let starts = pages.iter().flat_map(|page| &page.entries);
     let starts = starts.filter_map(|entry| match entry {
@@ -455,11 +494,9 @@ pub fn replay_pages(
                 if let Some(relocation) = relocation {
                     relocation.apply(&mut start);
                 }
-                let (count, resumes) =
-                    (started.entry(start.id.clone())).or_insert_with(|| (0, start.resumes.clone()));
+                let count = started.entry(start.id.clone()).or_default();
                 *count += 1;
-                start.resumes.clone_from(resumes);
-                skipped = *count < logged_starts(&start.id, pages).0;
+                skipped = *count != kept_start(&start.id, pages);
                 if skipped {
                     continue;
                 }
@@ -508,4 +545,46 @@ fn invalid_log(message: String) -> ContractError {
 
 fn replay_error(error: run_database::DatabaseError) -> ContractError {
     ContractError::invalid(format!("the run log does not replay: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn page(entries: &[(&str, bool)]) -> RunLogPage {
+        let entries = entries.iter().enumerate().map(|(seq, (kind, retried))| {
+            let seq = seq as u64;
+            match kind.strip_prefix("run-") {
+                Some(_) => RunLogEntry::Begin {
+                    run_start_json: json!({ "id": kind }),
+                },
+                None => RunLogEntry::Change {
+                    seq,
+                    change_json: json!({ "change": kind, "retried": retried }),
+                },
+            }
+        });
+        RunLogPage {
+            entries: entries.collect(),
+        }
+    }
+
+    // A later start that broke off early hides nothing of an earlier one, and the start that
+    // ended counts even when an earlier one tried its tasks more often.
+    #[test]
+    fn keeps_fullest_start() {
+        let done = ("finished", false);
+        let source = page(&[("run-0", false), done, ("ended", false)]);
+        let first = page(&[("run-1", false), done, ("finished", true), done]);
+        let early = page(&[("run-1", false), ("finished", true)]);
+        let ended = page(&[("run-1", false), done, ("ended", false)]);
+        let kept = |last: &RunLogPage| {
+            let pages = [source.clone(), first.clone(), last.clone()];
+            assert_eq!(lineage_pages("run-1", &pages), &pages[..1]);
+            kept_start("run-1", &pages)
+        };
+        assert_eq!((kept(&early), kept(&first), kept(&ended)), (1, 2, 2));
+    }
 }

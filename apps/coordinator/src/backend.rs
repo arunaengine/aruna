@@ -525,7 +525,8 @@ fn task_key_seed(
             let mut keyed = clean.clone();
             for secret in secrets {
                 let env_name = secret.env_name.as_deref().unwrap_or(&secret.name);
-                let marker = format!("__ARUNA_SECRET_{}__", secret.name);
+                // No variable holds a NUL, so no task without the secret has this key.
+                let marker = format!("\0secret:{}", secret.name);
                 keyed
                     .environment
                     .insert(env_name.to_owned(), EnvironmentValue::Literal(marker));

@@ -141,6 +141,29 @@ async fn continues_interrupted_run() {
     }
 }
 
+// A run that resumes another one still does so when it starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continues_resumed_run() {
+    let node = MockNode::new(TaskMode::Succeed);
+    let first = finished_run("run-source", snakemake_start(), node).await;
+    let mut pages = log_pages(&first);
+    let resumed = |pages: &[RunLogPage]| {
+        let mut start = snakemake_start();
+        start.resume_lineage = Some("run-source".into());
+        start.prior_log_pages = pages.to_vec();
+        finished_run("run-next", start, MockNode::new(TaskMode::Succeed))
+    };
+    let mut broken = resumed(&pages).await;
+    broken.log.truncate(broken.log.len() / 2);
+    pages.extend(log_pages(&broken));
+    let again = resumed(&pages).await;
+    let begun = again.log.iter().find_map(|entry| match entry {
+        RunLogEntry::Begin { run_start_json } => Some(run_start_json["resumes"].clone()),
+        RunLogEntry::Change { .. } => None,
+    });
+    assert_eq!(begun, Some(json!("run-source")));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runs_mocked_tasks() {
     let node = MockNode::new(TaskMode::Succeed);
