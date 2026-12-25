@@ -405,7 +405,9 @@ impl VfsOpenOperation {
     /// An existing stage is joined with its own identity; a committed head opens its life.
     fn instance_read(&mut self, result: IoResult) -> OpenTurn {
         match vfs_event(result)? {
-            VfsEvent::Instance(Some(summary)) if summary.detached.is_none() => {
+            VfsEvent::Instance(Some(summary))
+                if summary.detached.is_none() && !self.outdated(&summary) =>
+            {
                 self.identity = Some(summary.identity.clone());
                 self.base_size = summary.base_limit;
                 self.joined = Some(summary);
@@ -421,6 +423,18 @@ impl VfsOpenOperation {
             }
             other => Err(unexpected(&other)),
         }
+    }
+
+    /// Whether a newer version replaced the file while readers alone hold it unchanged. A new open
+    /// gets that version, and the readers keep the one they opened.
+    fn outdated(&self, summary: &InstanceSummary) -> bool {
+        let head = self.head.as_ref();
+        let head = head.filter(|head| live_life(Some(head)).is_some());
+        let unchanged = !summary.dirty && summary.stage_id.is_none() && summary.writer_count == 0;
+        unchanged
+            && head
+                .zip(summary.base_version)
+                .is_some_and(|(head, base)| head.version_id != base)
     }
 
     fn version_read(&mut self, result: IoResult) -> OpenTurn {

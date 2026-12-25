@@ -229,11 +229,16 @@ fn shares_with(existing: &ShareMode, wanted: &ShareMode) -> bool {
     admits(existing, wanted) && admits(wanted, existing)
 }
 
-/// Whether a request for `identity` joins `instance` rather than replacing it.
-fn joins(instance: &Instance, identity: &HandleIdentity) -> bool {
-    match (&instance.identity, identity) {
+/// Whether `request` joins `instance` rather than replacing it, as one for another identity or
+/// for another version of an unchanged file does.
+fn joins(instance: &Instance, request: &OpenRequest) -> bool {
+    match (&instance.identity, &request.identity) {
         (HandleIdentity::Directory(_), HandleIdentity::Directory(_)) => true,
-        (held, wanted) => held == wanted,
+        (held, wanted) => {
+            let versions = instance.base_version.zip(request.base_version);
+            let other = versions.is_some_and(|(held, wanted)| held != wanted);
+            held == wanted && (!other || instance.unpublished())
+        }
     }
 }
 
@@ -337,7 +342,7 @@ impl VfsHandle {
         let existing = bucket.by_key.get(&request.key).copied();
         let joined = existing.filter(|id| {
             let instance = bucket.instances.get(id);
-            instance.is_some_and(|instance| joins(instance, &request.identity))
+            instance.is_some_and(|instance| joins(instance, &request))
         });
         if let Some(id) = joined {
             let instance = bucket.instances.get(&id).ok_or(VfsFailure::NotFound)?;

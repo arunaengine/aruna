@@ -253,6 +253,44 @@ async fn share_conflict_symmetric() {
     assert_eq!(answer, VfsEvent::Failed(VfsFailure::ShareViolation));
 }
 
+/// An open for another version of a file that readers hold gets an instance of its own, and the
+/// readers stay on theirs; edits of a file are joined whatever version the open names.
+#[tokio::test]
+async fn newer_version_apart() {
+    let (_folder, handle) = booted().await;
+    let version = |version| OpenRequest {
+        base_version: Some(Ulid::from_parts(version, 1)),
+        ..request("a.txt", committed(), reader())
+    };
+    let first = opened(&handle, version(1)).await;
+    assert_eq!(opened(&handle, version(1)).await, first);
+    let second = opened(&handle, version(2)).await;
+    assert_ne!(second, first, "a new open joined the replaced version");
+    let summary = |instance_id| VfsEffect::LookupById {
+        scope: scope(),
+        instance_id,
+    };
+    let VfsEvent::Instance(Some(held)) = handle.execute(summary(first)).await else {
+        panic!("the readers lost their instance");
+    };
+    assert_eq!(held.open_count, 2);
+    assert_eq!(held.base_version, Some(Ulid::from_parts(1, 1)));
+    let truncate = VfsEffect::TruncateStage {
+        scope: scope(),
+        instance_id: second,
+        owner_id: 1,
+        new_size: 1,
+        group_id: group(),
+    };
+    let answer = handle.execute(truncate).await;
+    assert!(!matches!(answer, VfsEvent::Failed(_)), "{answer:?}");
+    assert_eq!(
+        opened(&handle, version(3)).await,
+        second,
+        "edits are joined"
+    );
+}
+
 #[tokio::test]
 async fn delete_pending_blocks() {
     let (_folder, handle) = booted().await;

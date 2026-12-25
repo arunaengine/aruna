@@ -102,6 +102,56 @@ async fn cross_steps(mounts: &Mounts) -> TestResult<()> {
 }
 
 #[tokio::test]
+async fn upload_reaches_mounts() -> TestResult<()> {
+    let mounts = Mounts::start(true, Some(loopback_tls())).await?;
+    let result = upload_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// A viewer keeps a file open on a mount while S3 replaces it. Everybody who opens the file from
+/// then on gets the new version, and the viewer reads on in the version it opened.
+async fn upload_steps(mounts: &Mounts) -> TestResult<()> {
+    let smb_address = mounts.smb.ok_or("no SMB listener")?;
+    let nfs_address = mounts.nfs.ok_or("no NFS listener")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let mut nfs = nfs_client::plain(nfs_address).await?;
+    let root = nfs.export_root(&mount.mount_id).await?;
+    let mut viewer = SmbClient::login(smb_address, &mounts.keys, BUCKET).await?;
+    let mut other = SmbClient::login(smb_address, &mounts.keys, BUCKET).await?;
+    let (old, new) = (&b"first version"[..], &b"the second, longer version"[..]);
+    let reader = READ_DATA | READ_ATTRIBUTES;
+    mounts.put("report.txt", old).await?;
+    let held = viewer.open("report.txt", reader, FILE_OPEN, NOT_DIRECTORY);
+    let held = held.await?;
+    let (stateid, kept) = nfs.open(&root, "report.txt", READER).await?;
+    mounts.put("report.txt", new).await?;
+    let file = other.open("report.txt", reader, FILE_OPEN, NOT_DIRECTORY);
+    let file = file.await?;
+    let shown = other.read_all(file, new.len()).await?;
+    assert_eq!(shown, new, "a new SMB open gets the new version");
+    other.close(file).await?;
+    let shown = nfs.read_file(&root, "report.txt").await?;
+    assert_eq!(shown, new, "a new NFS open gets the new version");
+    let shown = viewer.read_all(held, old.len()).await?;
+    assert_eq!(shown, old, "the viewer keeps its version");
+    let shown = nfs.read(&kept, &stateid).await?;
+    assert_eq!(shown, old, "the NFS viewer keeps its version");
+    // Another user edits the new version while the viewers still hold the old one.
+    let file = other.open("report.txt", WRITER, FILE_OPEN, NOT_DIRECTORY);
+    let file = file.await?;
+    other.write(file, 0, b"The").await?;
+    other.close(file).await?;
+    let edited = b"The second, longer version";
+    assert_eq!(mounts.get("report.txt").await?, edited, "the edit is saved");
+    viewer.close(held).await?;
+    nfs.close(&kept, &stateid).await?;
+    let shown = nfs.read_file(&root, "report.txt").await?;
+    assert_eq!(shown, edited, "nothing of the old version stays");
+    Ok(())
+}
+
+#[tokio::test]
 async fn smb_tracks_rename() -> TestResult<()> {
     let mounts = Mounts::start(true, Some(loopback_tls())).await?;
     let result = tracking_steps(&mounts).await;
