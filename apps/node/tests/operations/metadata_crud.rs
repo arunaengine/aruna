@@ -46,6 +46,7 @@ use aruna_core::structs::placement::record::{NodePlacementEntry, PlacementRef};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::StructuredId;
 use aruna_ops_data::metadata::api::MetadataApiError;
+use aruna_ops_data::metadata::api::export::SummaryOperation;
 use aruna_ops_data::metadata::api::export_types::GetVisibleRequest;
 use aruna_ops_data::metadata::checkpoint_window::{CheckpointWindowOperation, due};
 use aruna_ops_data::metadata::create_document::{
@@ -59,9 +60,9 @@ use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
 use aruna_ops_data::metadata::local_query::LocalQueryOperation;
 use aruna_ops_data::metadata::materialization_queue::RequeueParkedOperation;
 use aruna_ops_data::metadata::profile::validation::ValidationStatusOperation;
+use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::metadata::registry_cache::RegistryReadOperation;
 use aruna_ops_data::metadata::text_search::LocalSearchOperation;
-use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::metadata::update_document::{
     UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,
 };
@@ -936,6 +937,26 @@ fn made_by(seed: u8, mut change: MetadataEventRecord) -> MetadataEventRecord {
     change
 }
 
+/// The newest entry that this node sends to the others.
+async fn newest_sent(
+    test: &TestContext,
+) -> Result<MetadataRegistryRecord, Box<dyn std::error::Error>> {
+    let storage = &test.context.storage_handle;
+    let sent = aruna_runner::testing::scan_prefix(storage, SYNC_OUTBOX_KEYSPACE, &[]).await;
+    let sent = sent.iter().filter_map(|(_, row)| {
+        let row: DocumentOutboxRecord = postcard::from_bytes(row).ok()?;
+        match (row.target, row.event) {
+            (
+                DocumentTarget::MetadataRegistry { .. },
+                DocumentOutboxEvent::Upsert { bytes, .. },
+            ) => postcard::from_bytes::<MetadataRegistryRecord>(&bytes).ok(),
+            _ => None,
+        }
+    });
+    let newest = sent.max_by_key(MetadataRegistryRecord::freshness);
+    Ok(newest.ok_or("a sent entry")?)
+}
+
 /// Changes the same entry at another node.
 async fn change_there(node: &mut SecondNode) -> MetadataEventRecord {
     let jsonld = PERSON.to_string();
@@ -987,22 +1008,9 @@ async fn late_close_counts() -> Result<(), Box<dyn std::error::Error>> {
     assert!(shown.is_empty(), "read without an account: {shown:?}");
 
     // Other nodes may have the open entry of the newer change, so this one tells them.
-    let storage = &context.storage_handle;
-    let sent = aruna_runner::testing::scan_prefix(storage, SYNC_OUTBOX_KEYSPACE, &[]).await;
-    let sent = sent.iter().filter_map(|(_, row)| {
-        let row: DocumentOutboxRecord = postcard::from_bytes(row).ok()?;
-        match (row.target, row.event) {
-            (
-                DocumentTarget::MetadataRegistry { .. },
-                DocumentOutboxEvent::Upsert { bytes, .. },
-            ) => postcard::from_bytes::<MetadataRegistryRecord>(&bytes).ok(),
-            _ => None,
-        }
-    });
-    let newest = sent.max_by_key(MetadataRegistryRecord::freshness);
-    let newest = newest.ok_or("a sent entry")?;
+    let sent = newest_sent(&test).await?;
     assert_eq!(
-        (newest.public, newest.last_event_id),
+        (sent.public, sent.last_event_id),
         (false, entry.last_event_id)
     );
     Ok(())
@@ -1030,7 +1038,15 @@ async fn opening_outlives_entry() -> Result<(), Box<dyn std::error::Error>> {
             let entry = change_person(&test, &closed).await?;
             assert!(entry.last_event_id > opened.event_id && !entry.public);
             process_materialization_batch(context).await?;
+            // Somebody with rights reads the summary of the closed document.
+            let before = drive(SummaryOperation::new(&entry), context).await?;
+            assert!(before.contains("Private words"), "{before}");
             deliver_changes(context, vec![opened]).await;
+            let now = drive(DocumentRecordOperation::new(entry.document_id), context).await?;
+            let now = now.ok_or("the entry")?;
+            assert_eq!((now.public, now.last_event_id), (true, entry.last_event_id));
+            let summary = drive(SummaryOperation::new(&now), context).await?;
+            assert!(!summary.contains("Private words"), "{summary}");
         }
         let mut shown = open_names(&test).await?;
         shown.sort();
@@ -1118,6 +1134,95 @@ async fn unknown_closing_wins() -> Result<(), Box<dyn std::error::Error>> {
         replace_crate(&test, &record, (true, "Last words")).await?;
         process_materialization_batch(context).await?;
         assert_eq!(open_names(&test).await?, ["\"Last words\""]);
+    }
+    Ok(())
+}
+
+// This node opens a closed document while another one saves it for few readers again. The opening opens
+// nothing, and the nodes that only list the document hear that their open entry does not count.
+#[tokio::test]
+async fn refused_opening_told() -> Result<(), Box<dyn std::error::Error>> {
+    let test = build_offline_context().await?;
+    let context = test.context.as_ref();
+    let record = built_document(&test, "datasets/refused-opening").await?;
+    seed_group(&test, record.group_id).await?;
+    let closed = replace_crate(&test, &record, (false, "Private words")).await?;
+    process_materialization_batch(context).await?;
+    let mut other = SecondNode::join(context, &closed).await;
+    let closing = save_there(&mut other, &closed, (false, "Other private words")).await;
+    let opening = replace_crate(&test, &record, (true, "Open words")).await?;
+    assert!(newest_sent(&test).await?.public, "sent with the save");
+    deliver_changes(context, vec![closing]).await;
+    for _ in 0..2 {
+        drain_projection_queue(context).await?;
+        let sent = newest_sent(&test).await?;
+        assert_eq!(
+            (sent.public, sent.last_event_id),
+            (false, opening.last_event_id)
+        );
+        assert_eq!(sent.updated_at_ms, opening.updated_at_ms + 1, "sent once");
+    }
+    assert!(open_names(&test).await?.is_empty());
+
+    replace_crate(&test, &record, (true, "Last words")).await?;
+    process_materialization_batch(context).await?;
+    drain_projection_queue(context).await?;
+    assert_eq!(open_names(&test).await?, ["\"Last words\""]);
+    assert!(newest_sent(&test).await?.public);
+    Ok(())
+}
+
+// One holder learns of a closing before the opening that did not know it, the other one afterwards. A
+// node that only lists the document has it closed in every order, until the next opening.
+#[tokio::test]
+async fn listing_follows_holders() -> Result<(), Box<dyn std::error::Error>> {
+    let holders = [
+        build_offline_context().await?,
+        build_offline_context().await?,
+    ];
+    let record = built_document(&holders[0], "datasets/listed").await?;
+    let closed = replace_crate(&holders[0], &record, (false, "Private words")).await?;
+    process_materialization_batch(&holders[0].context).await?;
+    let before = read_create_events(&holders[0], record.document_id).await?;
+    deliver_changes(&holders[1].context, before).await;
+    let mut other = SecondNode::join(&holders[0].context, &closed).await;
+    let mut third = SecondNode::join(&holders[0].context, &closed).await;
+    let closing = save_there(&mut other, &closed, (false, "Other private words")).await;
+    let opening = save_there(&mut third, &closed, (true, "Open words")).await;
+    let opening = made_by(78, later(opening, &closing.record));
+    let mut refused = Vec::new();
+    for (holder, changes) in [[&closing, &opening], [&opening, &closing]]
+        .iter()
+        .enumerate()
+    {
+        for change in changes {
+            deliver_changes(&holders[holder].context, vec![(*change).clone()]).await;
+            drain_projection_queue(&holders[holder].context).await?;
+        }
+        refused.push(newest_sent(&holders[holder]).await?);
+    }
+    assert_eq!(refused[0], refused[1], "both holders send the same");
+
+    let next = replace_crate(&holders[0], &record, (true, "Last words")).await?;
+    for (entries, open) in [
+        (vec![&opening.record, &refused[0]], false),
+        (vec![&refused[0], &opening.record], false),
+        (vec![&opening.record, &refused[0], &next], true),
+        (vec![&next, &refused[0], &opening.record], true),
+    ] {
+        let listing = build_offline_context().await?;
+        for entry in entries {
+            let received = RegistryUpsertPlan {
+                node: None,
+                primary_bytes: postcard::to_allocvec(entry)?,
+                record: entry.clone(),
+            };
+            let applied = drive(PlanOperation::new(received), &listing.context).await?;
+            assert_eq!(applied, PlacementOutcome::Accepted(()));
+        }
+        let read = DocumentRecordOperation::new(record.document_id);
+        let listed = drive(read, &listing.context).await?;
+        assert_eq!(listed.map(|entry| entry.public), Some(open));
     }
     Ok(())
 }
