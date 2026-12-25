@@ -488,9 +488,11 @@ impl EntryActionOperation {
 
     fn publish(&mut self, base: &SyncBase) -> EntryTurn {
         // A file that the realm deleted goes out only while nothing newer is there. The base goes
-        // too, so that a file another person put there meanwhile never replaces the kept one.
-        let deleted = matches!(base.entry, EntryState::RemoteDeleted { .. });
-        let head = (base.pending_at.as_ref()).and_then(|mark| mark.remote_version);
+        // too, so that a file another person put there meanwhile never replaces the kept one. The
+        // same holds when the owner asks once more before the next pass.
+        let again = base.entry == EntryState::LocalChanged && base.synced.is_none();
+        let deleted = again || matches!(base.entry, EntryState::RemoteDeleted { .. });
+        let head = base.remote.as_ref().and_then(|remote| remote.version_id);
         let guard = (deleted && self.folder.mode == FolderMode::TwoWay)
             .then(|| head.unwrap_or(Ulid::nil()));
         let cleared = SyncBase {

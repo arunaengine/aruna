@@ -133,6 +133,10 @@ fn keep_renews_version() {
     };
     let marker = Some(Ulid::from_bytes([5; 16]));
     let deleted = SyncBase {
+        remote: Some(EntrySide {
+            version_id: marker,
+            ..local.clone()
+        }),
         local: Some(local),
         pending_at: Some(PendingMark {
             fingerprint: Some("4-1".to_string()),
@@ -142,23 +146,32 @@ fn keep_renews_version() {
             remote_version: Ulid::from_bytes([4; 16]),
         })
     };
-    let mut keep = entry(node(), input(ActionKind::KeepLocal));
-    keep.first().unwrap();
-    assert!(matches!(
-        keep.next(row(&deleted)),
-        Ok(Next::Call(IoCall::Child(_)))
-    ));
-    assert_eq!(keep.step, EntryStep::Renewed);
-    let version = Ulid::from_bytes([9; 16]);
-    let written = keep.next(child(Ok::<_, OfferedDirectoryError>(version)));
-    assert!(written.is_ok() && keep.step == EntryStep::Kept);
-    let mut renewed = deleted;
-    renewed.local.as_mut().unwrap().version_id = Some(version);
-    // Only over the deletion that the owner saw, never over a newer file of another person.
-    let mut upload = queued_upload(folder().folder_id, "a.txt", &renewed, 0).unwrap();
-    upload.remote_version = marker;
-    let row = upload_entry(&upload).unwrap();
-    assert!(format!("{written:?}").contains(&format!("{:?}", row.2)));
+    // Also when the owner asks again before the next pass, as after a lost answer.
+    let again = SyncBase {
+        entry: EntryState::LocalChanged,
+        pending_at: None,
+        synced: None,
+        ..deleted.clone()
+    };
+    for asked in [deleted, again] {
+        let mut keep = entry(node(), input(ActionKind::KeepLocal));
+        keep.first().unwrap();
+        assert!(matches!(
+            keep.next(row(&asked)),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        assert_eq!(keep.step, EntryStep::Renewed);
+        let version = Ulid::from_bytes([9; 16]);
+        let written = keep.next(child(Ok::<_, OfferedDirectoryError>(version)));
+        assert!(written.is_ok() && keep.step == EntryStep::Kept);
+        let mut renewed = asked;
+        renewed.local.as_mut().unwrap().version_id = Some(version);
+        // Only over the deletion that the owner saw, never over a newer file of another person.
+        let mut upload = queued_upload(folder().folder_id, "a.txt", &renewed, 0).unwrap();
+        upload.remote_version = marker;
+        let row = upload_entry(&upload).unwrap();
+        assert!(format!("{written:?}").contains(&format!("{:?}", row.2)));
+    }
 }
 
 // A conflict the owner saw may be settled since. Without a named version there is nothing to
