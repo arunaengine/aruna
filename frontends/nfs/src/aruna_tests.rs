@@ -23,9 +23,7 @@ use aruna_runner::testing::{memory_context, write_value};
 
 use super::admit::host_allows;
 use super::exports::{holds, resume_after, root_key};
-use super::writes::{
-    covers, lock_check, owner_number, replay_matches, replay_reads, replayed_create, stage_owner,
-};
+use super::writes::{covers, lock_check, owner_number, replay_reads, replayed_create, stage_owner};
 use super::*;
 use crate::backend::{ReadSource, ReplayAccess, ReplayCheck};
 use crate::rpc::RpcPrincipal;
@@ -311,32 +309,7 @@ async fn views_refuse_writes() {
     );
 }
 
-#[test]
-fn exclusive_rejects_replacement() {
-    let created = ObjectRef {
-        mount_id: Ulid(1),
-        object_id: 5,
-    };
-    let replacement = ObjectRef {
-        object_id: 6,
-        ..created
-    };
-    assert_eq!(replay_matches(created, Ok(created)), Ok(()));
-    assert_eq!(
-        replay_matches(created, Ok(replacement)),
-        Err(NfsStat4::Exist)
-    );
-    assert_eq!(
-        replay_matches(created, Err(VfsError::NotFound)),
-        Err(NfsStat4::NoEntry)
-    );
-    assert_eq!(
-        replay_matches(created, Err(VfsError::Denied)),
-        Err(NfsStat4::Access)
-    );
-}
-
-// After a restart the handle row alone decides: the create it keeps must be the same binding
+// The handle row alone decides: the create it keeps must be the same binding
 // and verifier, so a file deleted and created again refuses the retried create.
 #[test]
 fn row_decides_replay() {
@@ -372,6 +345,8 @@ fn row_decides_replay() {
     assert_eq!(directory, Err(NfsStat4::Exist));
     let gone = replayed_create(created, Err(VfsError::NotFound));
     assert_eq!(gone, Err(NfsStat4::NoEntry));
+    let denied = replayed_create(created, Err(VfsError::Denied));
+    assert_eq!(denied, Err(NfsStat4::Access));
 }
 
 #[tokio::test]
@@ -587,6 +562,27 @@ async fn revoked_mount_releases() {
     assert!(backend.tables.lock().closing.is_empty());
     let again = backend.unlock(&caller, object, &owner, range).await;
     assert_eq!(again, Err(NfsStat4::Stale));
+}
+
+// A lock released in pieces is gone with its last piece, also one up to the end of the file.
+#[test]
+fn unlock_cuts_ranges() {
+    let backend = backend();
+    let object = ObjectRef {
+        mount_id: Ulid::from_parts(2, 1),
+        object_id: 5,
+    };
+    let owner = client_owner(b"owner");
+    let range = |offset, length| LockRange { offset, length };
+    for (held, rest) in [
+        (range(0, 100), range(50, 50)),
+        (LockRange::ALL, range(50, u64::MAX)),
+    ] {
+        backend.remember_lock(object, &owner, held);
+        assert!(backend.forget_lock(object, &owner, range(10, 40)));
+        assert!(backend.forget_lock(object, &owner, rest));
+        assert!(!backend.forget_lock(object, &owner, range(0, 10)));
+    }
 }
 
 // A worker pool host mounts the per-attempt binding of another owner; any other host only its

@@ -232,6 +232,7 @@ mod tests {
             path_restrictions: None,
             issued_by: [9; 32],
             revoked_at: None,
+            session: None,
         }
     }
 
@@ -402,6 +403,7 @@ mod tests {
             path_restrictions: None,
             issued_by: [0u8; 32],
             revoked_at: None,
+            session: None,
         };
 
         let _ = storage_handle
@@ -479,6 +481,7 @@ mod tests {
             path_restrictions: None,
             issued_by: [0u8; 32],
             revoked_at: None,
+            session: None,
         };
         let write = |key_space: &'static str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
             key_space,

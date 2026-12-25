@@ -17,7 +17,7 @@ use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::permission_path::{RestrictionLimitError, validate_restriction_limits};
 use aruna_core::rows::{PrefixPages, values};
 use aruna_core::structs::identity::admin_audit::{AdminAuditAction, AdminAuditRecord};
-use aruna_core::structs::identity::auth::PathRestriction;
+use aruna_core::structs::identity::auth::{PathRestriction, SessionRef};
 use aruna_core::structs::identity::group_delete::check_group_write;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
@@ -81,6 +81,8 @@ pub struct CreateUserConfig {
     pub expiry: SystemTime,
     pub path_restrictions: Option<Vec<PathRestriction>>,
     pub issued_by: [u8; 32],
+    /// The session of the caller; none for a credential the node makes itself.
+    pub session: Option<SessionRef>,
 }
 
 /// Creates the credential, its owner index entry and audit rows in one transaction.
@@ -246,6 +248,7 @@ impl CreateUserOperation {
             path_restrictions: self.config.path_restrictions.clone(),
             issued_by: self.config.issued_by,
             revoked_at: None,
+            session: self.config.session.clone(),
         };
         access.encrypt_secret(
             &self.encryption_key,

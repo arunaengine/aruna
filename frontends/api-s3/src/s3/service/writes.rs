@@ -808,6 +808,11 @@ pub(super) async fn delete_objects(
     };
     let bucket = req.input.bucket;
 
+    let rule_auth = AuthContext {
+        session: user_access.session.clone(),
+        ..replication_auth.clone()
+    };
+
     // DeleteObjects has no object key in its path: load the realm and
     // group policy sets once and decide every entry against them.
     let policy_evaluator = drive(
@@ -853,7 +858,7 @@ pub(super) async fn delete_objects(
         let policy_request = aruna_core::request_policy::policy_request_with(
             &object_path,
             &Permission::WRITE,
-            Some(&replication_auth),
+            Some(&rule_auth),
             extras.clone(),
         );
         if !allowed || policy_evaluator.evaluate(&policy_request).is_err() {

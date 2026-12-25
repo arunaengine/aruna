@@ -11,8 +11,11 @@ use crate::staging::read_source::{
 };
 use crate::staging::snapshot_reuse::{Reusable, SnapshotReuseError, SnapshotReuseOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::effects::Effect;
 use aruna_core::errors::{ConversionError, StorageError};
+use aruna_core::events::Event;
 use aruna_core::id::NodeId;
+use aruna_core::jobs::{ByteStream, JobEffect, JobEvent};
 use aruna_core::operation::Operation;
 use aruna_core::structs::checksum::ExpectedChecksum;
 use aruna_core::structs::execution::source_access::SourceMetadata;
@@ -100,6 +103,7 @@ pub struct StageSnapshotOperation {
     source: Option<(SourceConnector, SourceMetadata)>,
     version_source: Option<VersionSourceBinding>,
     snapshot: Option<RoutingSnapshot>,
+    gate: Option<GateContext>,
     /// The runner's clock, which dates the policy gate.
     now_ms: u64,
 }
@@ -111,6 +115,7 @@ enum SnapshotStep {
     Reuse,
     Routing,
     Gate,
+    Guard,
     Put,
 }
 
@@ -154,8 +159,17 @@ impl Operation for StageSnapshotOperation {
                 Ok(Next::Call(IoCall::child(gate)))
             }
             SnapshotStep::Gate => {
-                self.put(result.child::<Option<GateContext>, GateContextError>()??)
+                self.gate = result.child::<Option<GateContext>, GateContextError>()??;
+                self.guard()
             }
+            SnapshotStep::Guard => match result.event()? {
+                Event::Job(JobEvent::Stream(stream)) => self.put(stream),
+                other => Err(IoError::Unexpected {
+                    expected: "the guarded stream",
+                    got: other.label(),
+                }
+                .into()),
+            },
             SnapshotStep::Put => {
                 let stored = result.child::<PutObjectResult, PutObjectError>()??;
                 self.finish(stored.location, stored.version_id)
@@ -177,6 +191,7 @@ impl StageSnapshotOperation {
             source: None,
             version_source: None,
             snapshot: None,
+            gate: None,
             now_ms: 0,
         }
     }
@@ -238,8 +253,17 @@ impl StageSnapshotOperation {
         }))
     }
 
-    fn put(&mut self, gate: Option<GateContext>) -> SnapshotTurn {
+    /// A stop of the job that stages the file ends its read, however much of it is left.
+    fn guard(&mut self) -> SnapshotTurn {
         let read = self.read.take().ok_or(IoError::Unfinished)?;
+        self.source = Some((read.connector, read.metadata));
+        self.step = SnapshotStep::Guard;
+        let guard = Effect::Job(JobEffect::StoppableStream(read.stream));
+        Ok(Next::Call(IoCall::Effect(Box::new(guard))))
+    }
+
+    fn put(&mut self, stream: ByteStream) -> SnapshotTurn {
+        let (_, metadata) = self.source.as_ref().ok_or(IoError::Unfinished)?;
         let routing = self.snapshot.take().ok_or(IoError::Unfinished)?;
         let input = &self.input;
         let mut put = PutObjectOperation::new(PutObjectConfig {
@@ -250,8 +274,8 @@ impl StageSnapshotOperation {
             request: PutObjectInput {
                 bucket: input.bucket.clone(),
                 key: input.key.clone(),
-                content_length: Some(read.metadata.content_length),
-                body: Some(read.stream),
+                content_length: Some(metadata.content_length),
+                body: Some(stream),
             },
             expected_checksums: input.expected_checksums.clone(),
             checksum_type: None,
@@ -266,10 +290,9 @@ impl StageSnapshotOperation {
         .with_version_origin(Some(VersionOrigin::Source {
             job_id: input.job_id,
         }));
-        if let Some(gate) = gate {
+        if let Some(gate) = self.gate.take() {
             put = put.with_gate(gate);
         }
-        self.source = Some((read.connector, read.metadata));
         self.step = SnapshotStep::Put;
         Ok(Next::Call(IoCall::child(put)))
     }
