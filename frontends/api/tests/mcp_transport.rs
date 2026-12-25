@@ -1687,6 +1687,14 @@ async fn owner_policy_stops() {
             json!({ "body": { "group_id": own.0, "name": "a" } }),
         ),
         ("get_bucket_usage", json!({ "bucket": "mcp-data" })),
+        (
+            "plan_workflow_run",
+            json!({ "body": { "inputs": { "reads": [{ "bucket": "mcp-data", "key": "a" }] } } }),
+        ),
+        (
+            "start_workflow_run",
+            json!({ "body": { "values": { "reads": "s3://mcp-data/a" } } }),
+        ),
     ]);
     let names: Vec<&str> = calls.iter().map(|(tool, _)| *tool).collect();
     let tools = || deny("operation.startsWith(\"mcp:\")");
@@ -1706,6 +1714,18 @@ async fn owner_policy_stops() {
     let removed = json!({ "automation_id": Ulid::from_bytes([53u8; 16]) });
     let removed = code(&call(&client, "automation_get", removed).await);
     assert_eq!(removed, "Not found");
+    // Its runs are still listed, so the policies apply there.
+    let runs = json!({ "automation_id": Ulid::from_bytes([53u8; 16]) });
+    let runs = code(&call(&client, "list_workflow_runs", runs).await);
+    assert_eq!(runs, "Forbidden");
+    // A bucket that a job reads from is asked at its own path.
+    let rule = "operation == \"mcp:submit_job\" && path.endsWith(\"/mcp-data\")";
+    write_rules(&fixture, own, deny(rule)).await;
+    let job = json!({ "spec": { "group_id": own.0, "image": "a", "inputs": [
+        { "bucket": "mcp-data", "key": "a", "dest_key": "a", "container_path": "/a" },
+    ] } });
+    let job = code(&call(&client, "submit_job", job).await);
+    assert_eq!(job, "Forbidden");
 
     client.cancel().await.unwrap();
     shutdown.cancel();

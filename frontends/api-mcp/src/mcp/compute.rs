@@ -583,6 +583,7 @@ impl McpServer {
         if Ulid::from_string(&input.group_id).is_ok_and(|group_id| group_id != owner) {
             return Err(map_bucket_error(GetBucketError::NotFound));
         }
+        compute_probe(self, &auth, Permission::WRITE, extras.clone()).await?;
         let plan = plan_script(input)?;
         let bearer = request_bearer(&parts);
         let relay = (&parts.headers, bearer.as_ref());
@@ -650,6 +651,7 @@ impl McpServer {
     ) -> Result<Json<JsonPayload>, CallToolResult> {
         let auth = request_auth(&parts)?;
         let extras = tool_extras("submit_job", &input)?;
+        compute_probe(self, &auth, Permission::WRITE, extras.clone()).await?;
         let response = crate::jobs::admit_execution(
             &self.state,
             Some(auth),
