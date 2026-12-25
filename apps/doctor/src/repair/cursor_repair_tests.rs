@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::tests::fixtures::{open_database, open_graphs, open_sync};
-use aruna_core::keyspaces::GRAPH_SPACE_PREFIX;
+use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, RETIRED_KEYSPACES};
 use aruna_core::metadata::{MetadataBatch, MetadataBatchSource, MetadataEventPayload};
 use aruna_core::testing::batch_payload;
 use commonstorage::{ErrorKind, KeyspaceOptions};
@@ -678,6 +678,18 @@ fn refuses_missing_stores() {
     assert_eq!(store_state(bare.path()), before);
 }
 
+/// Rows of an earlier release are told as such, before the repair reads one of them.
+#[test]
+fn refuses_retired_rows() {
+    let (temp, request) = replaced_replica(Setup::default());
+    let old = event_log_prefix(document()).to_vec();
+    for space in [EVENT_LOG_KEYSPACE, RETIRED_KEYSPACES[0]] {
+        super::super::tests::write(temp.path(), space, vec![(&old, b"old".to_vec())]);
+    }
+    let refused = repair_output(&request).unwrap_err().to_string();
+    assert!(refused.contains("aruna-doctor migrate"), "{refused}");
+}
+
 /// Only an Aruna metadata graph IRI in its canonical form names a document to inspect.
 #[test]
 fn refuses_foreign_graph() {
@@ -743,9 +755,15 @@ fn refuses_device_actor() {
 #[test]
 fn apply_repairs_cursor() {
     let (temp, mut request) = replaced_replica(Setup::default());
+    let before = store_state(temp.path());
     request.apply = true;
     let output = repair_output(&request).unwrap();
     assert!(output.applied && output.replacement_cursor_digest.is_some());
+    let mut after = store_state(temp.path());
+    after.retain(|key, value| before.get(key) != Some(value));
+    let changed: Vec<_> = (after.keys().map(|(name, key)| (name.as_str(), key[0]))).collect();
+    let expected = [AUDIT_PREFIX, CURSOR_PREFIX].map(|kind| (CRAQLE_GRAPHS_KEYSPACE, kind));
+    assert_eq!(changed, expected);
     let error = repair_output(&request).unwrap_err();
     assert!(
         matches!(error, ExplorerError::Refused(_)),
@@ -754,15 +772,9 @@ fn apply_repairs_cursor() {
 
     assert_reconciles(temp.path());
 }
-    let before = store_state(temp.path());
 
 /// Craqle opens the node at `path` with sync, and its graph has the content of both geneses.
 fn assert_reconciles(path: &Path) {
-    let mut after = store_state(temp.path());
-    after.retain(|key, value| before.get(key) != Some(value));
-    let changed: Vec<_> = (after.keys().map(|(name, key)| (name.as_str(), key[0]))).collect();
-    let expected = [AUDIT_PREFIX, CURSOR_PREFIX].map(|kind| (CRAQLE_GRAPHS_KEYSPACE, kind));
-    assert_eq!(changed, expected);
     let replica_sync = replica_irokle(path);
     let replica = member(replica_sync.storage().database(), &replica_sync, &[]);
     replica.reconcile_irokle().unwrap();

@@ -147,10 +147,12 @@ fn repair_output(request: &CursorRepair) -> Result<RepairOutput, ExplorerError> 
     // The database stays open, and so locked, from validation through the durable write; the lock
     // also refuses while the node runs.
     let db = open_stopped(storage, OpenOptions::new())?;
-    let writers = local_writers(&db, document_id)?;
+    // A newer release's graph is not this release's to change, and an earlier one's not to read.
+    refuse_newer(stored_layout(&db)?)?;
     let sync = open_sync(&db)?.ok_or_else(|| {
         ExplorerError::Refused("the node never stored any document sync rows".to_string())
     })?;
+    let writers = local_writers(&db, document_id)?;
     let graphs = graph_rows(&db)?;
     let topic = graph_topic(&graph);
     let applied = applied_dots(&db, &graph)?
@@ -489,8 +491,6 @@ fn local_writers(
     db: &Database,
     document_id: Ulid,
 ) -> Result<BTreeMap<[u8; 32], String>, ExplorerError> {
-    // Runs before the repair writes: a newer release's graph is not this release's to change.
-    refuse_newer(stored_layout(db)?)?;
     let state = topic_rows::persisted_node_state(db)?
         .ok_or_else(|| ExplorerError::Refused("node has no stored identity".to_string()))?;
     let node_id = iroh::SecretKey::from_bytes(&state.net_secret_key).public();

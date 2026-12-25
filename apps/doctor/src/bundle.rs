@@ -8,6 +8,7 @@ use crate::error::CliError;
 use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
 use crate::storage::unix_now;
+use aruna_core::keyspaces::RETIRED_KEYSPACES;
 use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX};
 use commonstorage::backup::{BackupError, BackupStats, BackupWriter};
 use commonstorage::{Database, DatabaseKind, ErrorKind, OpenOptions};
@@ -26,6 +27,10 @@ const ENV_FILE: &str = ".env";
 const BACKENDS_FILE: &str = "backends.toml";
 /// The configuration files a bundle may carry; `.env` is required.
 pub(crate) const CONFIG_FILES: [&[u8]; 2] = [ENV_FILE.as_bytes(), BACKENDS_FILE.as_bytes()];
+
+/// What a refusal of older data names, as only one release can be brought to the rows of this one.
+pub(crate) const NO_UPGRADE: &str = "only data of release 3.0.0-alpha.159 can be brought here, with \
+     `aruna-doctor migrate`; for any other, use the release that wrote the data";
 
 /// The files of one stopped node that a bundle covers.
 pub struct BundleSources {
@@ -148,6 +153,7 @@ pub(crate) fn open_node(database_dir: &Path, craqle_path: &Path) -> Result<Datab
     if main.keyspace_names()?.is_empty() {
         return Err(BackupError::InvalidStructure("node store has no keyspaces"));
     }
+    refuse_retired(&main)?;
     Ok(main)
 }
 
@@ -163,10 +169,22 @@ pub(crate) fn refuse_old_stores(
     ] {
         if DatabaseKind::detect(&folder)?.is_some() {
             let message = format!(
-                "{} holds a database of an earlier release, which this command does not read; run \
-                 `aruna-doctor merge-databases` first",
+                "{} holds a database of an earlier release, which this command does not read: \
+                 {NO_UPGRADE}",
                 folder.display()
             );
+            return Err(commonstorage::Error::new(ErrorKind::Unsupported, message));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a node database with rows of an earlier release that no code reads any more.
+pub(crate) fn refuse_retired(main: &Database) -> Result<(), commonstorage::Error> {
+    for name in RETIRED_KEYSPACES {
+        let rows = main.existing_keyspace(name)?;
+        if !rows.map_or(Ok(true), |rows| rows.is_empty())? {
+            let message = format!("the rows in {name} are of an earlier release: {NO_UPGRADE}");
             return Err(commonstorage::Error::new(ErrorKind::Unsupported, message));
         }
     }

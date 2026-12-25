@@ -225,7 +225,7 @@ fn copies_moved_index() {
     assert!(steps.contains("CRAQLE_STORAGE_PATH"), "{steps}");
 }
 
-// A node of an earlier release has its other databases merged first.
+// A node of an earlier release is only brought here by the migration.
 #[test]
 fn refuses_old_stores() {
     for store in ["document-sync", "craqle/store"] {
@@ -235,7 +235,7 @@ fn refuses_old_stores() {
         let to = dir.path().join("copy");
         let refused = copy_node(&request(&from, to.clone(), named_kind()));
         let refused = refused.unwrap_err().to_string();
-        assert!(refused.contains("merge-databases"), "{refused}");
+        assert!(refused.contains("aruna-doctor migrate"), "{refused}");
         assert!(!to.exists() && !leftovers(dir.path()));
     }
 }

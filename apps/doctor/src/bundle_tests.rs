@@ -7,7 +7,7 @@ use crate::backup::restore_backup;
 use crate::tests::fixtures::{BUCKET, OBJECT_DATA, OBJECT_KEY};
 use crate::tests::fixtures::{env_lock, node_env, open_database, open_graphs, open_sync};
 use crate::tests::fixtures::{named_kind, seed_node, start_node};
-use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
+use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE, RETIRED_KEYSPACES};
 use aruna_core::structs::identity::node_state::{
     BootOrigin, PersistedNodeIdentity, PersistedNodeState, PersistedNodeStatus,
 };
@@ -360,9 +360,29 @@ fn refuses_old_stores() {
         drop(open_database(sources.database_dir.join(store)));
         let file = dir.path().join("node.bundle");
         let refused = write_bundle(&sources, &file).unwrap_err().to_string();
-        assert!(refused.contains("merge-databases"), "{refused}");
+        assert!(refused.contains("aruna-doctor migrate"), "{refused}");
         assert!(!file.exists());
     }
+}
+
+// Neither are rows that no code of this release reads.
+#[test]
+fn refuses_retired_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = stopped_node(dir.path());
+    let retired = RETIRED_KEYSPACES[1];
+    insert(
+        &open_database(&sources.database_dir),
+        retired,
+        b"key",
+        b"row",
+    );
+    let file = dir.path().join("node.bundle");
+    let refused = write_bundle(&sources, &file).unwrap_err().to_string();
+    for part in [retired, "aruna-doctor migrate"] {
+        assert!(refused.contains(part), "{refused}");
+    }
+    assert!(!file.exists());
 }
 
 #[test]

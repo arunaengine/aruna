@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::bundle::refuse_old_stores;
+use crate::bundle::{refuse_old_stores, refuse_retired};
 use crate::explorer::ExplorerError;
 use aruna_core::document::DocumentOutboxRecord;
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE, SYNC_SPACE_PREFIX};
@@ -116,6 +116,7 @@ pub(super) fn open_sync(db: &Database) -> Result<Option<DatabaseStorage>, Explor
     if let Some(folder) = db.path() {
         refuse_old_stores(folder, &folder.join("craqle"))?;
     }
+    refuse_retired(db)?;
     // Opening them creates the keyspace, and an inspection writes nothing.
     if !db.keyspace_exists(&format!("{SYNC_SPACE_PREFIX}records"))? {
         return Ok(None);
