@@ -6,6 +6,7 @@ use super::{ArunaS3Service, reference_etag};
 use crate::s3::checksum::{
     ApplyChecksums, ChecksumSelection, UploadChecksumRequest, encode_checksums,
 };
+use crate::s3::error::IntoS3Error;
 use crate::s3::util::{checksum_response_hashes, map_checksum_type, sse_header, stored_encrypted};
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::HASH_MD5;
@@ -24,7 +25,7 @@ use s3s::dto::{
     CompleteMultipartUploadOutput, DeleteObjectOutput, DeleteObjectsOutput, DeletedObject, ETag,
     Error as S3DeleteError, GetObjectOutput, LastModified, PutObjectOutput,
 };
-use s3s::{S3Response, S3Result, s3_error};
+use s3s::{S3ErrorCode, S3Response, S3Result, s3_error};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -271,10 +272,14 @@ impl ArunaS3Service {
                 }),
                 Err(err) => {
                     warn!(error = %err, key = %outcome.key, "DeleteObjects entry failed");
-                    errors.push(internal_delete_error(
-                        outcome.key,
-                        outcome.requested_version_id,
-                    ));
+                    let refusal = err.into_s3_error();
+                    let mut entry =
+                        internal_delete_error(outcome.key, outcome.requested_version_id);
+                    if *refusal.code() != S3ErrorCode::InternalError {
+                        entry.code = Some(refusal.code().as_str().to_string());
+                        entry.message = refusal.message().map(str::to_string);
+                    }
+                    errors.push(entry);
                 }
             }
         }
@@ -528,6 +533,41 @@ mod tests {
         let errors = output.errors.expect("partial errors are reported");
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].key.as_deref(), Some("missing"));
+    }
+
+    #[tokio::test]
+    async fn maps_bulk_refusal() {
+        let (_dir, service) = test_service().await;
+        let outcomes = vec![
+            BulkDeleteOutcome {
+                key: "versioned".to_string(),
+                requested_version_id: Some(Ulid::generate()),
+                result: Err(DeleteObjectError::DistributedVersion),
+            },
+            BulkDeleteOutcome {
+                key: "fault".to_string(),
+                requested_version_id: None,
+                result: Err(DeleteObjectError::StorageError(
+                    aruna_core::errors::StorageError::ReadError("secret".to_string()),
+                )),
+            },
+        ];
+        let response = service
+            .delete_objects_response(
+                false,
+                "bucket".to_string(),
+                AuthContext::anonymous(RealmId([7u8; 32])),
+                (vec![], vec![]),
+                outcomes,
+            )
+            .await;
+        let errors = response.output.errors.expect("delete errors are reported");
+        assert_eq!(errors[0].code.as_deref(), Some("InvalidRequest"));
+        assert_eq!(errors[1].code.as_deref(), Some("InternalError"));
+        assert_eq!(
+            errors[1].message.as_deref(),
+            Some("We encountered an internal error. Please try again.")
+        );
     }
 
     #[tokio::test]
