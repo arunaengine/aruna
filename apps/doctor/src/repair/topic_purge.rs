@@ -369,6 +369,21 @@ mod tests {
         assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE).len(), 4);
     }
 
+    // A queued change can wait for a topic that this node has not received yet.
+    #[test]
+    fn keeps_waiting_changes() {
+        let store = two_topics();
+        let config = DocumentTarget::RealmConfig { realm_id: REALM };
+        let topic = config.sync_topic_id(REALM, &PlacementRef::NIL);
+        let row = (b"waiting".as_slice(), outbox(config));
+        write(&store.path, SYNC_OUTBOX_KEYSPACE, vec![row]);
+
+        let error = run(&store, &topic.to_string(), true).unwrap_err();
+
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE).len(), 3);
+    }
+
     #[test]
     fn refuses_missing_topic() {
         let store = two_topics();

@@ -16,7 +16,7 @@ use craqle::{
     GraphReplicaSnapshot, GraphSearchRequest, QueryCancellation, QueryOptions, QueryRequest,
     QueryResults, SearchHit, SearchRequest,
 };
-use oxrdf::{NamedNode, Term};
+use oxrdf::Term;
 use tokio::sync::Semaphore;
 use tracing::{Span, warn};
 
@@ -449,7 +449,7 @@ pub(crate) fn visible_references(
     orphaned: Vec<String>,
 ) -> Vec<(String, String, String)> {
     let orphaned = (orphaned.into_iter())
-        .map(|entity| EncodedTerm::from_named_node(&NamedNode::new_unchecked(entity)))
+        .map(|entity| EncodedTerm::from_subject_id(&entity))
         .collect::<HashSet<_>>();
     let visible = (snapshot.quads.iter())
         .filter(|quad| !orphaned.contains(&quad.subject) && !orphaned.contains(&quad.object));
