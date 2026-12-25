@@ -26,9 +26,10 @@ impl NodePosition {
 /// Where every node's scan stands, and the distributed buckets already shown.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct BucketCursor {
-    pub(super) fingerprint: [u8; 32],
     pub(super) positions: Vec<NodePosition>,
     pub(super) shown: Vec<ShownSet>,
+    /// The search the cursor belongs to; an older node leaves these last bytes unread.
+    pub(super) fingerprint: [u8; 32],
 }
 
 /// A distributed bucket a page showed, kept while one of its members may still reach it.
