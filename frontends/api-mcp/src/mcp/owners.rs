@@ -74,45 +74,13 @@ pub(super) async fn named_scopes(
         groups.extend(visible(&context, read).await?.map(|found| found.group_id));
     }
     let mut scopes: BTreeSet<_> = groups.iter().map(|group| format!("g/{group}")).collect();
-    let mut buckets: BTreeSet<_> = params.get("bucket").cloned().into_iter().collect();
-    for field in ["inputs", "objects", "output", "values"] {
-        name_buckets(&body[field], &mut buckets);
-    }
-    for field in ["inputs", "spec"] {
-        let value = params.get(field).map(|text| serde_json::from_str(text));
-        name_buckets(
-            &value.and_then(Result::ok).unwrap_or_default(),
-            &mut buckets,
-        );
-    }
     // Every caller of the realm may learn that a bucket of this node exists.
-    for bucket in buckets {
+    if let Some(bucket) = params.get("bucket") {
         let read = GetBucketOperation::new(bucket.clone());
         let found = visible(&context, read).await?;
         scopes.extend(found.map(|found| format!("g/{}/data/{node}/{bucket}", found.group_id)));
     }
     Ok(scopes)
-}
-
-/// Adds the buckets that `value` names at any depth: in a field `bucket` or an `s3://` address.
-fn name_buckets(value: &serde_json::Value, buckets: &mut BTreeSet<String>) {
-    use serde_json::Value;
-    match value {
-        Value::Object(fields) => {
-            let named = fields.get("bucket").and_then(Value::as_str);
-            buckets.extend(named.map(str::to_string));
-            (fields.values()).for_each(|value| name_buckets(value, buckets));
-        }
-        Value::Array(items) => items.iter().for_each(|value| name_buckets(value, buckets)),
-        Value::String(text) => {
-            let path = text.strip_prefix("s3://");
-            buckets.extend(
-                path.and_then(|path| path.split('/').next())
-                    .map(str::to_string),
-            );
-        }
-        _ => {}
-    }
 }
 
 /// What `read` answers the caller, `None` for what it cannot see or what does not exist.
