@@ -4915,7 +4915,6 @@ async fn end_stops_jobs() {
 
     use RunState::{Cancelled, Failed};
     let kinds = [
-        (Stops::None, Failed, [false, false, false]),
         (Stops::Running, Cancelled, [true, false, true]),
         (Stops::Running, Failed, [true, true, true]),
         (Stops::All, Cancelled, [true, true, true]),
@@ -4981,6 +4980,47 @@ async fn end_stops_jobs() {
         let ended = |task: &WorkflowTaskRecord| task.state == RunState::Cancelled;
         assert!(tasks.len() == 3 && (attempts == 1 || tasks.iter().all(ended)));
     }
+}
+
+// Cancelling a run whose coordinator is gone also stops a job that was accepted before its id
+// reached the task.
+#[tokio::test]
+async fn cancel_stops_lost() {
+    use crate::jobs::store::row_calls::{insert_job, read_job_record};
+    use aruna_core::structs::execution::job::identity::JobState;
+    use aruna_core::structs::execution::job::input::JobPayload;
+    use aruna_core::structs::execution::job::local::{JobRecord, user_dedup_key};
+
+    let runs = runs().await;
+    let (context, alice) = (&runs.fixture.context, runs.fixture.alice.clone());
+    let run_id = runs.started().await.run_id;
+    let mut record = stored_run(&runs, run_id).await;
+    (record.local_only, record.attempts, record.state) = (true, 1, RunState::Running);
+    let (key, row) = (run_key(run_id).to_vec(), record.to_bytes().unwrap());
+    write(context, WORKFLOW_RUN_KEYSPACE, key, row).await;
+    let probe = JobPayload::Probe {
+        steps: 1,
+        step_sleep_ms: 0,
+        fail_at: None,
+        panic_at: None,
+        cleanup_marker: None,
+    };
+    let job_id = JobId::from_bytes([12; 16]);
+    let dedup = user_dedup_key(alice.user_id, &child_key(run_id, "k0", 1, 1));
+    let node = runs.fixture.node;
+    let job = JobRecord::new(job_id, probe, alice.user_id, node, 1, 1, Some(dedup));
+    drive(insert_job(&job), context).await.unwrap();
+    let mut task = changed_task(&record, RunState::Queued);
+    (task.task_id, task.child_job_id) = (1, None);
+    task.task_key = "k0/run-1-1".into();
+    let change = ChangeRunOperation::new(run_id, vec![RunChange::Task(Box::new(task))]);
+    drive(change, context).await.unwrap();
+
+    let cancel = CancelRunOperation::new(&alice, run_id, runs.serving());
+    let cancelled = drive(cancel, context).await.unwrap();
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    let job = drive(read_job_record(job_id), context).await.unwrap();
+    assert_eq!(job.expect("the job").state, JobState::Cancelled);
 }
 
 // Cancelling a continued run stops both current tasks and leftover side tasks (including a

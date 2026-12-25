@@ -1310,8 +1310,6 @@ enum FinalizeStep {
 /// The jobs that a [`FinalizeRunOperation`] stops first, as an ended run needs none of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stops {
-    /// None: all of them were stopped just before.
-    None,
     /// Those of tasks that still run by the record: the coordinator reported the end.
     Running,
     /// Also those of cancelled tasks, which no coordinator stopped for sure.
@@ -1363,9 +1361,6 @@ impl Operation for FinalizeRunOperation {
     type Error = CatalogError;
 
     fn first(&mut self) -> Result<Next<()>, CatalogError> {
-        if self.stops == Stops::None {
-            return self.restore();
-        }
         self.step = FinalizeStep::Run;
         Ok(Next::Call(super::read_run(self.run_id)))
     }
