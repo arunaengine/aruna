@@ -343,7 +343,8 @@ impl RowPlan for DeleteRegistryPlan {
             Some(value) => {
                 let record: MetadataRegistryRecord =
                     postcard::from_bytes(&value).map_err(invalid)?;
-                if record.freshness() > (current.generation, current.event_id) {
+                let stored = (record.updated_at_ms, record.last_event_id);
+                if stored > (current.generation, current.event_id) {
                     return Ok(Planned::output(()));
                 }
                 registry_delete_entries(&record)

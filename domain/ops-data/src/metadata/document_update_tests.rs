@@ -1394,6 +1394,22 @@ fn shared_record(public: bool) -> MetadataRegistryRecord {
     shared
 }
 
+// Two nodes with a clock behind change the document in the same millisecond. A closing that arrives
+// between the two moves the time of the first entry, but the second one is still the newest.
+#[tokio::test]
+async fn corrected_entry_advances() {
+    let shared = shared_record(true);
+    let root = shared.graph_iri.as_str();
+    let first = worded_change(&shared, (7, 1, 3), (root, "first"));
+    let closing = worded_save(&shared, (8, 1, 2), (root, "closed"), false);
+    let mut second = worded_change(&shared, (8, 2, 3), (root, "second"));
+    second.record.public = false;
+    let steps: [&[_]; 3] = [&[&first], &[&closing], &[&second]];
+    let (_, row, built, _) = built_node(&create_event(&shared), &steps, None).await;
+    assert_eq!(row.last_event_id, built.event_id);
+    assert!(!row.public);
+}
+
 // A change that no node can build keeps its place in the order without its content. All nodes then
 // hold the same document: one that builds the changes in order, one that gets this change late, and
 // one that set it aside before it could leave out content.
@@ -1652,7 +1668,7 @@ fn next_save_newest() {
     record.last_event_id = Ulid::from_parts(record.updated_at_ms, u128::MAX >> 48);
     record.establishing_event_id = record.last_event_id;
     let saved = holder_change(&record, 9, [1, 2]);
-    let refused = (record.updated_at_ms + 1, record.last_event_id);
+    let refused = (record.last_event_id, record.updated_at_ms + 1);
     assert!(saved.record.freshness() > refused, "{:?}", saved.record);
 }
 

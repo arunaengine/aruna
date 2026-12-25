@@ -731,8 +731,7 @@ impl ProjectEventsOperation {
             return Ok(Flow::Continue);
         }
         let event_is_newer = current.registry.as_ref().is_none_or(|record| {
-            (current.event.record.updated_at_ms, current.event.event_id)
-                > (record.updated_at_ms, record.last_event_id)
+            (current.event.event_id, current.event.record.updated_at_ms) > record.freshness()
         });
         let holders_changed = holders_changed(current);
         current.needs_projection = current.registry.is_none()
@@ -1665,7 +1664,7 @@ impl ProjectionRunOperation {
 fn holders_changed(current: &Current) -> bool {
     let event = &current.event;
     (current.registry.as_ref()).is_some_and(|stored| {
-        (stored.updated_at_ms, stored.last_event_id) <= (event.record.updated_at_ms, event.event_id)
+        stored.freshness() <= (event.event_id, event.record.updated_at_ms)
             && stored.holder_node_ids != event.record.holder_node_ids
     })
 }
