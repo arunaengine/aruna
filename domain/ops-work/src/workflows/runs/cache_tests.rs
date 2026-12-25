@@ -421,6 +421,68 @@ async fn follows_lineage() {
     );
 }
 
+// A cached output naming the coordinating node itself stays on the local check path.
+#[test]
+fn checks_local_cache() {
+    use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+    use aruna_core::operation::Operation;
+    use aruna_core::structs::storage::blob::BucketInfo;
+
+    let run = sample_run();
+    let version = Ulid::from_bytes([9; 16]);
+    let record = WorkflowCacheRecord {
+        task_key: "k-local".into(),
+        scope_namespace: format!("group:{}", run.group_id),
+        exit_code: 0,
+        outputs: vec![RunFile {
+            name: "out.txt".into(),
+            bucket: Some("results".into()),
+            key: Some("run/tasks/t/work/out.txt".into()),
+            version_id: Some(version.to_string()),
+            node_id: Some(run.node_id),
+            size: Some(5),
+            digest: None,
+        }],
+        stdout_tail: Vec::new(),
+        stderr_tail: Vec::new(),
+        created_at_ms: 1,
+        producer_group_id: run.group_id,
+        producer_run_id: run.run_id,
+        deterministic: true,
+        has_secrets: false,
+    };
+    let info = BucketInfo {
+        group_id: run.group_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: run.created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    let mut op = LookupCacheOperation::new(&run, CacheScope::Group, "k-local");
+    assert!(matches!(op.first(), Ok(Next::Call(IoCall::Read(_)))));
+    let next = op
+        .next(IoResult::Values(vec![Some(
+            record.to_bytes().unwrap().into(),
+        )]))
+        .unwrap();
+    let text = format!("{next:?}");
+    assert!(text.contains("ObjectAccessOperation"), "{text}");
+    assert!(!text.contains("ManagedReadOperation"), "{text}");
+    let head = op
+        .next(IoResult::Child(ChildOutcome::new(Ok::<_, CatalogError>(
+            info,
+        ))))
+        .unwrap();
+    assert!(
+        format!("{head:?}").contains("HeadObjectOperation"),
+        "{head:?}"
+    );
+}
+
 // Listing a folder outside the run's own area filters objects and common prefixes through the
 // creator's scoped READ permissions so explicitly denied child names are never disclosed.
 #[tokio::test]
@@ -543,4 +605,52 @@ async fn hides_denied_listing() {
         ))),
     )));
     assert!(matches!(unavailable, Err(CatalogError::Storage(_))));
+}
+
+// A cached output written on another executor node must be verified on that node, not locally.
+#[test]
+fn checks_remote_cache() {
+    use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+    use aruna_core::operation::Operation;
+    use aruna_ops_data::replication::bao_read::{BaoReadError, BaoReadOutput};
+
+    let run = sample_run();
+    let executor = aruna_ops_identity::testing::node(9);
+    assert_ne!(executor, run.node_id);
+    let version = Ulid::from_bytes([9; 16]);
+    let record = WorkflowCacheRecord {
+        task_key: "k-remote".into(),
+        scope_namespace: format!("group:{}", run.group_id),
+        exit_code: 0,
+        outputs: vec![RunFile {
+            name: "out.txt".into(),
+            bucket: Some("run-area-other".into()),
+            key: Some("run/tasks/t/work/out.txt".into()),
+            version_id: Some(version.to_string()),
+            node_id: Some(executor),
+            size: Some(5),
+            digest: None,
+        }],
+        stdout_tail: Vec::new(),
+        stderr_tail: Vec::new(),
+        created_at_ms: 1,
+        producer_group_id: run.group_id,
+        producer_run_id: run.run_id,
+        deterministic: true,
+        has_secrets: false,
+    };
+    let mut op = LookupCacheOperation::new(&run, CacheScope::Group, "k-remote");
+    assert!(matches!(op.first(), Ok(Next::Call(IoCall::Read(_)))));
+    let next = op
+        .next(IoResult::Values(vec![Some(
+            record.to_bytes().unwrap().into(),
+        )]))
+        .unwrap();
+    assert!(
+        format!("{next:?}").contains("ManagedReadOperation"),
+        "{next:?}"
+    );
+    // A node that does not answer is an error, so a preview does not wait for it again.
+    let silent = ChildOutcome::new(Err::<BaoReadOutput, _>(BaoReadError::NotFinished));
+    assert!(op.next(IoResult::Child(silent)).is_err());
 }

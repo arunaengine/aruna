@@ -232,8 +232,11 @@ impl Operation for PlanRunOperation {
             },
             PlanStep::Preview(key) => self.previewed(key, result),
             PlanStep::Cache(id) => {
-                if let Ok(Some(_)) = result.child::<Option<CacheHit>, CatalogError>()? {
-                    self.cached.insert(id);
+                match result.child::<Option<CacheHit>, CatalogError>()? {
+                    Ok(Some(_)) => _ = self.cached.insert(id),
+                    Ok(None) => {}
+                    // A preview waits for a silent node once; the other tasks count as not saved.
+                    Err(_) => self.seeds.clear(),
                 }
                 self.next_seed()
             }
