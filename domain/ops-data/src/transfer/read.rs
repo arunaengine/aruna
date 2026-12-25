@@ -52,7 +52,9 @@ use crate::transfer::copy::CopySourceConditions;
 use crate::transfer::pull::{PullThroughOperation, Pulled, pin_call, pinned};
 use crate::transfer::source_keep::{KeepFirstOperation, KeepStart};
 use aruna_core::replication_protocol::{BaoReadRefusal, BaoReadRequest, BaoReadTarget};
-use aruna_core::structs::storage::object_read::ObjectInfo;
+use aruna_core::structs::storage::object_read::{
+    ObjectInfo, ObjectRangeRequest, ResolvedObjectRange,
+};
 use aruna_ops_identity::abe::envelope::EnvelopeOperation;
 
 type Turn<T> = Result<Next<T>, GetObjectError>;
@@ -164,7 +166,7 @@ impl HolderFailures {
 }
 
 /// Reads an object, continuing at the realm's holders when a User node has the record but not
-/// the bytes; a routed range streams the whole blob and skips to it. A token admits a read of a
+/// the bytes; a routed range asks the holder for that range only. A token admits a read of a
 /// locked bucket key, and a pending version is promoted first.
 #[derive(Debug, PartialEq)]
 pub struct GetRoutedOperation {
@@ -216,7 +218,7 @@ impl Operation for GetRoutedOperation {
                 if !result.child::<bool, IoError>()?.unwrap_or(false) {
                     return Err(GetObjectError::GetObjectFailed);
                 }
-                let holders = HolderReadOperation::new(*read, false);
+                let holders = HolderReadOperation::new(*read, false, self.input.range.clone());
                 self.call(RoutedStep::Holders, IoCall::child(holders))
             }
             RoutedStep::Pin(read) => {
@@ -334,13 +336,7 @@ impl GetRoutedOperation {
         let HolderRead::Blob(result) = found else {
             return Err(GetObjectError::GetObjectFailed);
         };
-        let mut result = *result;
-        if let Some(range) = self.input.range.clone() {
-            let resolved = range.resolve(result.info.size)?;
-            result.blob = result.blob.slice(resolved.range.clone());
-            result.resolved_range = Some(resolved);
-        }
-        Ok(Next::Done(result))
+        Ok(Next::Done(*result))
     }
 }
 
@@ -789,7 +785,7 @@ impl Operation for ObjectInfoOperation {
                         source_policies: read.source_policies,
                     });
                 }
-                let holders = HolderReadOperation::new(*read, true);
+                let holders = HolderReadOperation::new(*read, true, None);
                 Ok(Next::Call(IoCall::child(holders)))
             }
             InfoStep::Holders => match result.child::<HolderRead, GetObjectError>()?? {
@@ -1035,6 +1031,10 @@ impl TokenObjectOperation {
 struct HolderReadOperation {
     read: Option<RoutedRead>,
     metadata_only: bool,
+    range: Option<ObjectRangeRequest>,
+    resolved: Option<ResolvedObjectRange>,
+    full_size: Option<u64>,
+    current: Option<NodeId>,
     holders: VecDeque<NodeId>,
     summary: Option<MultipartObjectSummary>,
     failures: HolderFailures,
@@ -1088,15 +1088,23 @@ impl Operation for HolderReadOperation {
 }
 
 impl HolderReadOperation {
-    fn new(read: RoutedRead, metadata_only: bool) -> Self {
+    fn new(read: RoutedRead, metadata_only: bool, range: Option<ObjectRangeRequest>) -> Self {
         Self {
             read: Some(read),
             metadata_only,
+            range,
+            resolved: None,
+            full_size: None,
+            current: None,
             holders: VecDeque::new(),
             summary: None,
             failures: HolderFailures::default(),
             step: HolderStep::Node,
         }
+    }
+
+    fn probing(&self) -> bool {
+        self.metadata_only || (self.range.is_some() && self.resolved.is_none())
     }
 
     fn read(&self) -> Result<&RoutedRead, IoError> {
@@ -1119,6 +1127,7 @@ impl HolderReadOperation {
         let Some(holder) = self.holders.pop_front() else {
             return Err(self.failures.into_error());
         };
+        self.current = Some(holder);
         let read = self.read()?;
         let request = BaoReadRequest {
             auth_context: AuthContext {
@@ -1130,10 +1139,10 @@ impl HolderReadOperation {
             realm_id: read.realm_id,
             target: BaoReadTarget::Blake3(read.blake3),
             expected_blake3: Some(read.blake3),
-            metadata_only: self.metadata_only,
+            metadata_only: self.probing(),
             destination: None,
             known_refs: Vec::new(),
-            range: None,
+            range: self.resolved.as_ref().map(|range| range.range.clone()),
             disallow_encrypted: false,
         };
         self.step = HolderStep::Read;
@@ -1142,14 +1151,23 @@ impl HolderReadOperation {
     }
 
     fn answered(&mut self, answer: Result<BaoReadOutput, BaoReadError>) -> Turn<HolderRead> {
-        if self.metadata_only {
+        if self.probing() {
             return match answer {
                 Ok(BaoReadOutput::Metadata {
                     size, etag, hashes, ..
-                }) => {
+                }) if self.metadata_only => {
                     let summary = self.summary.take();
                     let info = routed_info(self.read()?, size, etag, hashes, summary);
                     Ok(Next::Done(HolderRead::Info(Box::new(info))))
+                }
+                Ok(BaoReadOutput::Metadata { size, .. }) => {
+                    let range = self.range.as_ref().ok_or(IoError::Unfinished)?;
+                    self.resolved = Some(range.resolve(size)?);
+                    self.full_size = Some(size);
+                    if let Some(holder) = self.current.take() {
+                        self.holders.push_front(holder);
+                    }
+                    self.next_holder()
                 }
                 Ok(BaoReadOutput::Stream { .. } | BaoReadOutput::Authorized) => {
                     self.failures.unavailable = true;
@@ -1171,7 +1189,9 @@ impl HolderReadOperation {
             }) => {
                 let read = self.read.take().ok_or(IoError::Unfinished)?;
                 let summary = self.summary.take();
-                let result = routed_result(read, blob, size, etag, hashes, summary);
+                let total = self.full_size.unwrap_or(size);
+                let mut result = routed_result(read, blob, total, etag, hashes, summary);
+                result.resolved_range = self.resolved.take();
                 Ok(Next::Done(HolderRead::Blob(Box::new(result))))
             }
             _ => self.next_holder(),
@@ -1284,7 +1304,6 @@ mod tests {
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::StorageEvent;
     use aruna_core::structs::checksum::{HASH_MD5, HASH_SHA256};
-    use aruna_core::structs::storage::object_read::ObjectRangeRequest;
     use aruna_runner::driver::drive;
     use futures_util::stream;
 
@@ -1428,7 +1447,7 @@ mod tests {
             source_policies: Vec::new(),
             restrictions: None,
         };
-        let mut holders = HolderReadOperation::new(read, true);
+        let mut holders = HolderReadOperation::new(read, true, None);
         holders.first().unwrap();
         let none = Event::Net(NetEvent::LocalNode(None));
         let answer = holders.next(IoResult::Event(Box::new(none)));
@@ -1681,5 +1700,83 @@ mod tests {
                 bucket_id()
             )))
         );
+    }
+
+    #[test]
+    fn ranged_holder_read() {
+        let base = input();
+        let holder = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let range = ObjectRangeRequest::StartEnd { start: 10, end: 19 };
+        let routed = RoutedRead {
+            user_id: base.user_identity,
+            realm_id: base.realm_id,
+            blake3: [7u8; 32],
+            version_id: None,
+            metadata: HashMap::new(),
+            version_created_at: None,
+            source_policies: Vec::new(),
+            restrictions: None,
+        };
+        let mut op = HolderReadOperation::new(routed, false, Some(range.clone()));
+        assert!(op.first().is_ok());
+        let local = Event::Net(NetEvent::LocalNode(Some(base.node_id)));
+        assert!(op.next(IoResult::Event(Box::new(local))).is_ok());
+        let holders: Result<Vec<NodeId>, GetHoldersError> = Ok(vec![holder]);
+        let probe = op.next(IoResult::Child(ChildOutcome::new(holders)));
+        let mut request = BaoReadRequest {
+            auth_context: AuthContext {
+                user_id: base.user_identity,
+                realm_id: base.realm_id,
+                path_restrictions: None,
+                session: None,
+            },
+            realm_id: base.realm_id,
+            target: BaoReadTarget::Blake3([7u8; 32]),
+            expected_blake3: Some([7u8; 32]),
+            metadata_only: true,
+            destination: None,
+            known_refs: Vec::new(),
+            range: None,
+            disallow_encrypted: false,
+        };
+        assert_eq!(
+            probe,
+            Ok(Next::Call(IoCall::child(ManagedReadOperation::new(
+                holder,
+                request.clone(),
+            ))))
+        );
+        let meta: Result<BaoReadOutput, BaoReadError> = Ok(BaoReadOutput::Metadata {
+            size: 100,
+            blake3: [7u8; 32],
+            etag: None,
+            hashes: HashMap::new(),
+        });
+        let ranged = op.next(IoResult::Child(ChildOutcome::new(meta)));
+        request.metadata_only = false;
+        request.range = Some(10..20);
+        assert_eq!(
+            ranged,
+            Ok(Next::Call(IoCall::child(ManagedReadOperation::new(
+                holder, request,
+            ))))
+        );
+        let chunk = Bytes::from_static(b"0123456789");
+        let streamed: Result<BaoReadOutput, BaoReadError> = Ok(BaoReadOutput::Stream {
+            blob: BackendStream::new(stream::iter(vec![Ok::<Bytes, std::io::Error>(chunk)])),
+            size: 10,
+            blake3: [7u8; 32],
+            etag: None,
+            hashes: HashMap::new(),
+            policies: Vec::new(),
+            encrypted: false,
+        });
+        let Ok(Next::Done(HolderRead::Blob(result))) =
+            op.next(IoResult::Child(ChildOutcome::new(streamed)))
+        else {
+            panic!("expected routed blob");
+        };
+        assert_eq!(result.info.size, 100);
+        assert_eq!(result.resolved_range, Some(range.resolve(100).unwrap()));
     }
 }
