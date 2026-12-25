@@ -346,5 +346,5 @@ pub fn list_order(order: MetadataListOrder, left: ListPosition, right: ListPosit
 }
 
 #[cfg(test)]
-#[path = "record_page_tests.rs"]
+#[path = "listing_page_tests.rs"]
 mod tests;

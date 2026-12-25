@@ -16,7 +16,6 @@ pub mod delete_document;
 pub mod deletion_guard;
 pub mod device;
 pub mod device_pull;
-pub mod document_groups;
 pub mod entities;
 #[cfg(test)]
 mod fault_tests;
@@ -24,6 +23,7 @@ pub mod forward;
 pub mod get_document;
 pub mod global_entries;
 pub mod graph_deleted;
+pub mod groups;
 #[cfg(test)]
 mod history_tests;
 pub mod id_mapping;
@@ -32,6 +32,7 @@ pub mod iri_index;
 #[cfg(test)]
 mod label_tests;
 pub mod list_documents;
+pub mod listing_page;
 pub mod live_records;
 pub mod local_query;
 pub mod materialization_queue;
@@ -56,7 +57,6 @@ pub mod raw_revision;
 pub mod read_peer;
 pub mod realm_counts;
 pub mod record_counts;
-pub mod record_page;
 pub mod record_reads;
 pub mod registry_cache;
 pub mod repository;

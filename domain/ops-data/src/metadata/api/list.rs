@@ -28,7 +28,7 @@ use super::{
     AuthContext, AuthToken, DISTRIBUTED_QUERY_DEADLINE, Event, MetadataApiError, MetadataReadError,
     MetadataRegistryRecord, MetadataTransportMessage, NodeId, QUERY_FANOUT_LIMIT, RealmId,
 };
-use crate::metadata::record_page::{list_order, position_of};
+use crate::metadata::listing_page::{list_order, position_of};
 use crate::metadata::record_reads::RecordMaterializedOperation;
 
 /// Records one page asks of a node at a time; a deep offset asks for several such pages.

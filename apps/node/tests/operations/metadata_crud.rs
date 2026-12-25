@@ -54,10 +54,10 @@ use aruna_ops_data::metadata::forward::routed::status::LocalStatusOperation;
 use aruna_ops_data::metadata::get_document::{GetDocumentError, GetDocumentOperation};
 use aruna_ops_data::metadata::iri_index::ReferenceLookupOperation;
 use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
+use aruna_ops_data::metadata::listing_page::{RecordPageOperation, RecordWalk};
 use aruna_ops_data::metadata::local_query::LocalQueryOperation;
 use aruna_ops_data::metadata::materialization_queue::RequeueParkedOperation;
 use aruna_ops_data::metadata::profile::validation::ValidationStatusOperation;
-use aruna_ops_data::metadata::record_page::{RecordPageOperation, RecordWalk};
 use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::metadata::update_document::{
     UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,

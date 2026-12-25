@@ -6,7 +6,7 @@ use super::auth::auth_storage;
 use super::effect::memory_handle;
 use super::lifecycle::registry_record;
 use super::*;
-use crate::metadata::record_page::{RecordPageOperation, RecordWalk};
+use crate::metadata::listing_page::{RecordPageOperation, RecordWalk};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::metadata::GraphLifecycleRecord;

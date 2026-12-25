@@ -22,7 +22,7 @@ use ulid::Ulid;
 
 use crate::metadata::api::MetadataApiError;
 use crate::metadata::api::access::{ReadAccess, ReadAccessOperation};
-use crate::metadata::document_groups::DocumentGroupsOperation;
+use crate::metadata::groups::DocumentGroupsOperation;
 use crate::metadata::iri_index::{MetadataIriError, ReferenceLookupOperation, ReferenceMatches};
 use crate::metadata::registry_cache::cache_answer;
 use crate::metadata::search_cursor::{SEARCH_DEPTH, compare_hits, tie_order};
@@ -88,6 +88,46 @@ pub struct LocalSearchOperation {
     tries: u32,
     stage: SearchStage,
     timing: ReadTiming,
+}
+
+impl Operation for LocalSearchOperation {
+    type Output = Vec<MetadataSearchHit>;
+    type Error = MetadataError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.timing.stamp(now_ms);
+    }
+
+    fn first(&mut self) -> Turn {
+        self.timing.open(debug_span!(
+            "metadata.search.local",
+            query_len = self.query.len() as u64,
+            limit = self.limit as u64,
+            graph_filter_count = self.graph_iris.as_ref().map_or(0, Vec::len) as u64,
+            registry_records = field::Empty,
+            authorized_graphs = field::Empty,
+            readable_groups = field::Empty,
+            lazy = self.checks_graphs(),
+            registry_ms = field::Empty,
+            authorization_ms = field::Empty,
+            craqle_search_ms = field::Empty,
+            elapsed_ms = field::Empty,
+            result = field::Empty,
+            hit_count = field::Empty,
+        ));
+        if (self.graph_iris.as_ref()).is_some_and(|graphs| graphs.len() > GRAPH_FILTER_LIMIT) {
+            return Err(MetadataError::Backend(
+                "too many graphs in the filter".to_string(),
+            ));
+        }
+        Ok(Next::Call(graph_call(MetadataEffect::QueryCacheStamp)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        let turn = self.step(result);
+        self.settle(&turn);
+        turn
+    }
 }
 
 impl LocalSearchOperation {
@@ -218,46 +258,6 @@ impl LocalSearchOperation {
             .map(|(record, subject)| (record.clone(), subject.clone()))
             .collect();
         graph_call(MetadataEffect::DescribeHits { targets, skipped })
-    }
-}
-
-impl Operation for LocalSearchOperation {
-    type Output = Vec<MetadataSearchHit>;
-    type Error = MetadataError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.timing.stamp(now_ms);
-    }
-
-    fn first(&mut self) -> Turn {
-        self.timing.open(debug_span!(
-            "metadata.search.local",
-            query_len = self.query.len() as u64,
-            limit = self.limit as u64,
-            graph_filter_count = self.graph_iris.as_ref().map_or(0, Vec::len) as u64,
-            registry_records = field::Empty,
-            authorized_graphs = field::Empty,
-            readable_groups = field::Empty,
-            lazy = self.checks_graphs(),
-            registry_ms = field::Empty,
-            authorization_ms = field::Empty,
-            craqle_search_ms = field::Empty,
-            elapsed_ms = field::Empty,
-            result = field::Empty,
-            hit_count = field::Empty,
-        ));
-        if (self.graph_iris.as_ref()).is_some_and(|graphs| graphs.len() > GRAPH_FILTER_LIMIT) {
-            return Err(MetadataError::Backend(
-                "too many graphs in the filter".to_string(),
-            ));
-        }
-        Ok(Next::Call(graph_call(MetadataEffect::QueryCacheStamp)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        let turn = self.step(result);
-        self.settle(&turn);
-        turn
     }
 }
 

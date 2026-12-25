@@ -36,10 +36,10 @@ use ulid::Ulid;
 use crate::metadata::api::export::ExportOperation;
 use crate::metadata::api::export_types::ExportMetadataRequest;
 use crate::metadata::delete_document::DeleteDocumentOperation;
+use crate::metadata::listing_page::{RecordPageOperation, RecordWalk};
 use crate::metadata::local_query::LocalQueryOperation;
 use crate::metadata::materialization_queue::MaterializationBatchOperation;
 use crate::metadata::projection::ProjectEventsOperation;
-use crate::metadata::record_page::{RecordPageOperation, RecordWalk};
 use crate::metadata::text_search::LocalSearchOperation;
 use crate::tests::metadata_api::{public_record, rename_payload};
 

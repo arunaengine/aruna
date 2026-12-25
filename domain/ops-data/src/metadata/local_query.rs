@@ -23,8 +23,8 @@ use tracing::{debug_span, field};
 use crate::metadata::api::MetadataApiError;
 use crate::metadata::api::access::{ReadAccess, ReadAccessOperation};
 use crate::metadata::api::fanout_types::pattern_contains_service;
-use crate::metadata::document_groups::DocumentGroupsOperation;
 use crate::metadata::entities::EntityScope;
+use crate::metadata::groups::DocumentGroupsOperation;
 use crate::metadata::query_cache::{LocalScopeKind, ScopeDigest, graphs_digest, local_key};
 use crate::metadata::registry_cache::cache_answer;
 use crate::metadata::span_timing::ReadTiming;
@@ -105,6 +105,49 @@ pub struct LocalQueryOperation {
     stage: QueryStage,
     entities: Option<EntityScope>,
     timing: ReadTiming,
+}
+
+impl Operation for LocalQueryOperation {
+    type Output = MetadataQueryResults;
+    type Error = MetadataError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.timing.stamp(now_ms);
+    }
+
+    // The stamp is taken before any read, so a change racing this query keeps its result out
+    // of the cache.
+    fn first(&mut self) -> Turn {
+        let span = debug_span!(
+            "metadata.query.local",
+            query_len = self.sparql.len() as u64,
+            graph_filter_count = self.graph_iris.as_ref().map_or(0, Vec::len) as u64,
+            registry_records = field::Empty,
+            authorized_graphs = field::Empty,
+            registry_ms = field::Empty,
+            authorization_ms = field::Empty,
+            craqle_query_ms = field::Empty,
+            elapsed_ms = field::Empty,
+            result = field::Empty,
+            row_count = field::Empty,
+            triple_count = field::Empty,
+            cache = field::Empty,
+        );
+        self.timing.open(span);
+        parse_metadata_query(&self.sparql)?;
+        if (self.graph_iris.as_ref()).is_some_and(|graphs| graphs.len() > GRAPH_FILTER_LIMIT) {
+            return Err(MetadataError::Backend(
+                "too many graphs in the filter".to_string(),
+            ));
+        }
+        Ok(Next::Call(graph_call(MetadataEffect::QueryCacheStamp)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        let turn = self.step(result);
+        self.settle(&turn);
+        turn
+    }
 }
 
 impl LocalQueryOperation {
@@ -242,49 +285,6 @@ impl LocalQueryOperation {
         self.tries += 1;
         self.stage = QueryStage::Stamp;
         Ok(Next::Call(graph_call(MetadataEffect::QueryCacheStamp)))
-    }
-}
-
-impl Operation for LocalQueryOperation {
-    type Output = MetadataQueryResults;
-    type Error = MetadataError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.timing.stamp(now_ms);
-    }
-
-    // The stamp is taken before any read, so a change racing this query keeps its result out
-    // of the cache.
-    fn first(&mut self) -> Turn {
-        let span = debug_span!(
-            "metadata.query.local",
-            query_len = self.sparql.len() as u64,
-            graph_filter_count = self.graph_iris.as_ref().map_or(0, Vec::len) as u64,
-            registry_records = field::Empty,
-            authorized_graphs = field::Empty,
-            registry_ms = field::Empty,
-            authorization_ms = field::Empty,
-            craqle_query_ms = field::Empty,
-            elapsed_ms = field::Empty,
-            result = field::Empty,
-            row_count = field::Empty,
-            triple_count = field::Empty,
-            cache = field::Empty,
-        );
-        self.timing.open(span);
-        parse_metadata_query(&self.sparql)?;
-        if (self.graph_iris.as_ref()).is_some_and(|graphs| graphs.len() > GRAPH_FILTER_LIMIT) {
-            return Err(MetadataError::Backend(
-                "too many graphs in the filter".to_string(),
-            ));
-        }
-        Ok(Next::Call(graph_call(MetadataEffect::QueryCacheStamp)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        let turn = self.step(result);
-        self.settle(&turn);
-        turn
     }
 }
 

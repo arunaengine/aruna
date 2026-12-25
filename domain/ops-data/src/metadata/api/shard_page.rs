@@ -13,11 +13,11 @@ use super::export_types::GetVisibleRequest;
 use super::list::{RecordSummaryOperation, record_matches_filters};
 use super::shown_count::ShownCountOperation;
 use super::{AuthContext, MetadataApiError, MetadataRegistryRecord, RealmId, Ulid};
-use crate::metadata::live_records::LiveRecordsError;
-use crate::metadata::path_claims::PathClaimsOperation;
-use crate::metadata::record_page::{
+use crate::metadata::listing_page::{
     RecordPage, RecordPageOperation, RecordWalk, list_order, position_of,
 };
+use crate::metadata::live_records::LiveRecordsError;
+use crate::metadata::path_claims::PathClaimsOperation;
 
 type Records = Vec<MetadataRegistryRecord>;
 

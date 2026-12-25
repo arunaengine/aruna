@@ -50,6 +50,31 @@ pub struct PathClaimsOperation {
     stage: ClaimStage,
 }
 
+impl Operation for PathClaimsOperation {
+    type Output = Claimed;
+    type Error = LiveRecordsError;
+
+    fn first(&mut self) -> ClaimTurn {
+        match self.group_id {
+            Some(group_id) => self.claims_of(group_id),
+            None => self.next_group(None),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> ClaimTurn {
+        match std::mem::replace(&mut self.stage, ClaimStage::Claims) {
+            ClaimStage::Group => self.grouped(result),
+            ClaimStage::Claims => self.claimed(result),
+            ClaimStage::Records => self.records(result.values()?),
+            ClaimStage::Live(mut live) => Ok(some(live.next(result)?)),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+}
+
 impl PathClaimsOperation {
     /// The documents at `document_path` in a group.
     pub fn new(group_id: GroupId, document_path: &str) -> Self {
@@ -195,30 +220,5 @@ fn some(turn: Next<Records>) -> Next<Claimed> {
         | Next::Then {
             output: records, ..
         } => Next::Done(Some(records)),
-    }
-}
-
-impl Operation for PathClaimsOperation {
-    type Output = Claimed;
-    type Error = LiveRecordsError;
-
-    fn first(&mut self) -> ClaimTurn {
-        match self.group_id {
-            Some(group_id) => self.claims_of(group_id),
-            None => self.next_group(None),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> ClaimTurn {
-        match std::mem::replace(&mut self.stage, ClaimStage::Claims) {
-            ClaimStage::Group => self.grouped(result),
-            ClaimStage::Claims => self.claimed(result),
-            ClaimStage::Records => self.records(result.values()?),
-            ClaimStage::Live(mut live) => Ok(some(live.next(result)?)),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
     }
 }
