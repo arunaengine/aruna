@@ -17,7 +17,9 @@ use run_database::{
 };
 use workflow_graph::ExecutionGraph;
 
-use crate::changes::{LoggedChange, LoggedStart, Relocation, replay_pages, timed};
+use crate::changes::{
+    LoggedChange, LoggedStart, Relocation, attempt_id, earlier_attempts, replay_pages, timed,
+};
 use crate::protocol::RpcClient;
 
 /// Forwards each write to the host before it applies it to its own database, so that the
@@ -62,15 +64,19 @@ impl CoordinatorRunStore {
         None
     }
 
-    /// Loads the recorded runs of a lineage before the run that resumes them starts, with
-    /// their workflow where this attempt keeps it. They are in the host's log already, so
-    /// nothing is forwarded.
+    /// Loads the recorded runs of a lineage, which the host's log has already, before `run`
+    /// starts, with their workflow where this attempt keeps it. Gives the id of the last attempt
+    /// of `run` that broke off; new changes go on with its numbers.
     pub fn replay_log_pages(
         &self,
         pages: &[RunLogPage],
         relocation: &Relocation,
-    ) -> Result<(), ContractError> {
-        replay_pages(&self.inner, pages, Some(relocation))
+        run: &str,
+    ) -> Result<Option<String>, ContractError> {
+        replay_pages(&self.inner, pages, Some(relocation), Some(run))?;
+        let (attempts, last) = earlier_attempts(pages, run);
+        *self.sequence.lock().unwrap_or_else(PoisonError::into_inner) = last;
+        Ok((attempts > 0).then(|| attempt_id(run, attempts)))
     }
 
     fn forward(&self, request: HostRpcRequest) -> Result<(), DatabaseError> {
@@ -101,11 +107,10 @@ fn host_error(message: String) -> DatabaseError {
 
 impl RunStore for CoordinatorRunStore {
     fn begin(&self, run: &RunStart) -> Result<(), DatabaseError> {
-        let mut sequence = self.sequence.lock().unwrap_or_else(PoisonError::into_inner);
+        let _sending = self.sequence.lock().unwrap_or_else(PoisonError::into_inner);
         let time = now();
         let run_start_json = timed(serde_json::to_value(LoggedStart::from(run))?, time);
         self.forward(HostRpcRequest::RunLogBegin { run_start_json })?;
-        *sequence = 0;
         self.inner.begin_at(run, time)
     }
 

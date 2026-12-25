@@ -571,7 +571,7 @@ fn replayed(lists: &[&[RunLogPage]], root: &Path) -> Result<MemoryStore, Contrac
         root: root.to_owned(),
     };
     for pages in lists {
-        replay_pages(&store, pages, Some(&relocation))?;
+        replay_pages(&store, pages, Some(&relocation), None)?;
     }
     Ok(store)
 }

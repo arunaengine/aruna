@@ -3,11 +3,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use aruna_workflow_contract::ContractError;
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
-use run_database::{Change, MemoryStore, RemoteFile, RunStart, Source, SourceKind, now};
+use run_database::{Change, MemoryStore, RemoteFile, RunReader, RunStart, Source, SourceKind, now};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use workflow_graph::{Edge, Language, Outcome, Task, TaskId};
@@ -392,13 +393,40 @@ impl Relocation {
     }
 }
 
+/// The attempts of `run` that the pages hold, and the number of its last change.
+pub fn earlier_attempts(pages: &[RunLogPage], run: &str) -> (usize, u64) {
+    let (mut own, mut attempts, mut last) = (false, 0, 0);
+    for entry in pages.iter().flat_map(|page| &page.entries) {
+        match entry {
+            RunLogEntry::Begin { run_start_json } => {
+                own = run_start_json["id"] == run;
+                attempts += usize::from(own);
+            }
+            RunLogEntry::Change { seq, .. } if own => last = *seq,
+            RunLogEntry::Change { .. } => {}
+        }
+    }
+    (attempts, last)
+}
+
+/// The id of an attempt of a run that started again after its coordinator broke off; the last
+/// attempt has the id of the run.
+pub fn attempt_id(run: &str, attempt: usize) -> String {
+    format!("{run}.{attempt}")
+}
+
 /// Fills a store with recorded runs, page by page in log order. A change belongs to the run
-/// of the last start record before it.
+/// of the last start record before it. With `starting`, a further attempt of that run starts
+/// next, so every run in the pages is over.
 pub fn replay_pages(
     store: &MemoryStore,
     pages: &[RunLogPage],
     relocation: Option<&Relocation>,
+    starting: Option<&str>,
 ) -> Result<(), ContractError> {
+    // Each run with the time of its last entry, and whether it is known to be over.
+    let mut begun: Vec<(String, i64, bool)> = Vec::new();
+    let mut attempts: HashMap<String, usize> = HashMap::new();
     let starts = pages.iter().flat_map(|page| &page.entries);
     let starts = starts.filter_map(|entry| match entry {
         RunLogEntry::Begin { run_start_json } => run_start_json[TIME_KEY].as_i64(),
@@ -420,9 +448,17 @@ pub fn replay_pages(
                 if let Some(relocation) = relocation {
                     relocation.apply(&mut start);
                 }
+                let attempt = attempts.entry(start.id.clone()).or_default();
+                *attempt += 1;
+                let last = earlier_attempts(pages, &start.id).0 == *attempt;
+                if !last || starting == Some(start.id.as_str()) {
+                    start.id = attempt_id(&start.id, *attempt);
+                }
+                let time = logged_time(run_start_json);
                 store
-                    .begin_at(&RunStart::from(start.clone()), logged_time(run_start_json))
+                    .begin_at(&RunStart::from(start.clone()), time)
                     .map_err(replay_error)?;
+                begun.push((start.id.clone(), time, !last || starting.is_some()));
                 run = Some(start.id);
                 last_seq = None;
             }
@@ -436,8 +472,23 @@ pub fn replay_pages(
                 last_seq = Some(*seq);
                 let change: LoggedChange = serde_json::from_value(change_json.clone())
                     .map_err(|error| invalid_log(format!("change {seq}: {error}")))?;
-                change.apply_to(store, current, logged_time(change_json))?;
+                let time = logged_time(change_json);
+                change.apply_to(store, current, time)?;
+                if let Some(run) = begun.last_mut() {
+                    run.1 = time;
+                }
             }
+        }
+    }
+    // A coordinator that broke off recorded no end, and uwe continues only a run that ended.
+    for (run, time, _) in begun.iter().filter(|(.., over)| *over) {
+        let recorded = store.run(run).map_err(replay_error)?;
+        if recorded.is_some_and(|recorded| recorded.state == "running") {
+            let ended = Change::Ended {
+                error: Some("the coordinator broke off"),
+                stopped: true,
+            };
+            store.apply_at(run, ended, *time).map_err(replay_error)?;
         }
     }
     Ok(())
