@@ -163,6 +163,14 @@ fn artifact_location_schemes() {
     );
     assert_eq!(artifact_location("s3://bucket/"), None);
     assert_eq!(artifact_location("ftp://host/bucket/key"), None);
+    for (address, key) in [
+        ("s3://lab/my shapes.ttl", "my shapes.ttl"),
+        ("s3://lab/prüf#1?v=2.ttl", "prüf#1?v=2.ttl"),
+        ("https://host/lab/my%20pr%C3%BCf.ttl", "my prüf.ttl"),
+    ] {
+        let place = Some(("lab".to_string(), key.to_string()));
+        assert_eq!(artifact_location(address), place);
+    }
 }
 
 #[test]

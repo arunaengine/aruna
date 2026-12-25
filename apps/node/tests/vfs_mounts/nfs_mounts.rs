@@ -59,6 +59,11 @@ async fn lifecycle_steps(mounts: &Mounts) -> TestResult<()> {
     );
     assert_eq!(client.read_file(&dest, "hello.txt").await?, hello);
 
+    // A new file is stored also when nothing was written to it.
+    let (stateid, file) = client.open(&root, "empty.txt", CREATOR).await?;
+    client.close(&file, &stateid).await?;
+    assert!(mounts.exists("empty.txt").await, "the new file is stored");
+
     // An unpublished file renamed over a committed name replaces it atomically.
     mounts.put("live.txt", b"live bytes").await?;
     let draft = b"the draft replaces the live object".to_vec();

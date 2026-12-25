@@ -10,6 +10,7 @@ use super::super::path::{
 use super::super::policy::{
     VfsAccess, VfsAccessContext, VfsGrant, VfsRequest, authorize_call, grant_of,
 };
+use super::super::publish::unwritten;
 use super::super::recovery::{ReceiptInput, ReceiptOutcome, VfsReceiptOperation};
 use super::super::{
     VfsError, head_key, head_of, live_life, name_reads, state_read, token_of, unexpected, vfs_call,
@@ -75,7 +76,7 @@ pub struct VfsRenameOperation {
     unknown: bool,
     now_ms: u64,
     /// The prepared write of the source's exact version under the destination key.
-    destination: Option<PutObjectConfig>,
+    destination: Option<PutObjectOperation>,
     /// The prepared write of the source parent's marker, used when it is admitted.
     pub(super) marker: Option<PutObjectConfig>,
     /// The caller may not write the parent marker, so an implicit parent may not lose a child.
@@ -111,6 +112,8 @@ enum RenameStep {
     /// Staged names below a moved directory make it nonempty.
     Emptied,
     Probe,
+    Released,
+    Copy,
     Change,
     Synced,
     Receipt,
@@ -178,13 +181,18 @@ impl Operation for VfsRenameOperation {
             }
             RenameStep::ShareFrom => {
                 let own_smb = self.input.context.protocol == VfsProtocol::Smb;
-                share_checked(result, own_smb)?;
+                let found = share_checked(result, own_smb, VfsError::Conflict)?;
+                // An open that came after the caller looked moves with the file.
+                if let Some(found) = found.filter(|found| found.identity == self.input.identity) {
+                    self.input.handle_id = found.handle_id.or(self.input.handle_id);
+                    self.input.instance_id = Some(found.instance_id);
+                }
                 let (scope, key) = (self.scope()?, self.input.to.clone());
                 let lookup = VfsEffect::LookupInstance { scope, key };
                 self.call(RenameStep::ShareTo, vfs_call(lookup))
             }
             RenameStep::ShareTo => {
-                share_checked(result, false)?;
+                share_checked(result, false, VfsError::Conflict)?;
                 self.shared()
             }
             RenameStep::Parent => self.parent_read(result),
@@ -196,6 +204,11 @@ impl Operation for VfsRenameOperation {
             RenameStep::Staged => self.staged_read(result),
             RenameStep::TargetProbe | RenameStep::Probe => self.probed(result),
             RenameStep::Emptied => self.emptied_read(result),
+            RenameStep::Released => {
+                vfs_event(result)?;
+                self.copy(None)
+            }
+            RenameStep::Copy => self.copy(Some(result)),
             RenameStep::Change => self.changed(result),
             RenameStep::Synced => {
                 result.done()?;
@@ -217,7 +230,9 @@ impl Operation for VfsRenameOperation {
 
     fn abort(&mut self) -> Vec<IoCall> {
         let resolved = (self.begun && !self.unknown).then_some(self.input.attempt_id);
-        self.held.abandon(resolved)
+        let mut calls = self.held.abandon(resolved);
+        calls.extend(self.destination.iter_mut().flat_map(Operation::abort));
+        calls
     }
 
     fn stamp(&mut self, now_ms: u64) {
@@ -255,8 +270,10 @@ impl VfsRenameOperation {
     /// The write of a committed source's pinned version, a directory's empty marker, or an
     /// unpublished source's stage image when it replaces a live destination, under the
     /// destination key; its body streams the source bytes outside the namespace permit.
-    pub fn with_destination_put(mut self, put: PutObjectConfig) -> Self {
-        self.destination = Some(put);
+    pub fn with_destination_put(mut self, mut put: PutObjectConfig) -> Self {
+        put.preassigned_version_id
+            .get_or_insert(self.input.attempt_id);
+        self.destination = Some(PutObjectOperation::new(put).with_preserve_envelope(true));
         self
     }
 
@@ -564,13 +581,12 @@ impl VfsRenameOperation {
             HandleKind::File => head_of(at(2).as_ref())?,
             HandleKind::Directory => head_of(at(4).as_ref())?,
         };
-        let mut config = self.destination.take().ok_or(VfsError::Conflict)?;
-        if config.request.key != target {
+        let put = self.destination.as_ref().ok_or(VfsError::Conflict)?;
+        let (key, version_id) = put.planned();
+        if key != target {
             return Err(VfsError::InvalidName);
         }
-        let version_id = *config
-            .preassigned_version_id
-            .get_or_insert(self.input.attempt_id);
+        let version_id = version_id.ok_or(VfsError::Conflict)?;
         let (fresh, marker_version) = (self.ids.mint(self.now_ms), self.ids.mint(self.now_ms));
         let plan = committed_move(
             &self.input,
@@ -617,9 +633,9 @@ impl VfsRenameOperation {
             deleted_by: grant.owner,
             marker_version,
         });
-        let mut put = PutObjectOperation::new(config)
+        let put = self.destination.take().ok_or(VfsError::Conflict)?;
+        let mut put = put
             .with_bucket_guard(grant.bucket.clone())
-            .with_preserve_envelope(true)
             .with_life(fresh)
             .with_expected_head(target_head.as_ref().map(|head| head.version_id))
             .with_expected_life(live_life(target_head.as_ref()))
@@ -634,9 +650,28 @@ impl VfsRenameOperation {
         self.call(RenameStep::Change, IoCall::child(put))
     }
 
+    /// Copies the bytes while the bucket is free, then checks everything again from the start.
+    fn copy(&mut self, result: Option<IoResult>) -> RenameTurn {
+        let put = self.destination.as_mut().ok_or(VfsError::Conflict)?;
+        let call = put.write_ahead(result, (self.now_ms, &mut self.ids));
+        match call.map_err(unwritten)? {
+            Some(call) => self.call(RenameStep::Copy, call),
+            None => {
+                self.committed = false;
+                self.input.context.now_ms = self.now_ms;
+                self.first()
+            }
+        }
+    }
+
     /// The source token, handle, reverse rows and stage move to a fresh destination token.
     fn change(&mut self) -> RenameTurn {
         if self.committed {
+            // Every open of the bucket waits for the permit, so it goes before the copy.
+            if (self.destination.as_ref()).is_some_and(PutObjectOperation::unwritten) {
+                let release = self.held.release().pop().ok_or(VfsError::Conflict)?;
+                return self.call(RenameStep::Released, release);
+            }
             return self.joint_change();
         }
         let token = self.ids.mint(self.now_ms);
@@ -669,7 +704,8 @@ impl VfsRenameOperation {
         self.call(RenameStep::Synced, IoCall::Sync)
     }
 
-    /// The settled move releases the permit and detaches the instance it displaced.
+    /// The settled move releases the permit, detaches the instance it displaced and drops a copy
+    /// it did not need.
     fn settled(&mut self) -> Result<Vec<IoCall>, VfsError> {
         let mut calls = Vec::new();
         if let Some(handle_id) = self.displaced.take() {
@@ -681,6 +717,7 @@ impl VfsRenameOperation {
             }));
         }
         calls.extend(self.held.release());
+        calls.extend(self.destination.iter_mut().flat_map(Operation::abort));
         Ok(calls)
     }
 

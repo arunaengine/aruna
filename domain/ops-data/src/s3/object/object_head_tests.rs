@@ -422,6 +422,61 @@ fn head_resolves_native() {
     assert_eq!(result.version_id, Some(version_id));
 }
 
+// Only a caller that asks for it is answered from a record without bytes; the source of a
+// reference to another node is asked either way.
+#[test]
+fn record_describes_version() {
+    use crate::connectors::resolver::NATIVE_SET_ID;
+    let version_id = Ulid::from_parts(1, 1);
+    let answer = |config: &str, records: bool| {
+        let source = VersionSourceBinding {
+            strategy: StagingStrategy::Reference,
+            descriptor: PortableSourceDescriptor {
+                kind: SourceConnectorKind::ArunaNative,
+                public_config: HashMap::from([(config.to_string(), version_id.to_string())]),
+                source_path: "mybucket/hello.txt".to_string(),
+                version_selector: Some(format!("version:{version_id}")),
+                capabilities: Vec::new(),
+                origin_node_id: None,
+                namespace: None,
+                root: None,
+            },
+            connector_id: None,
+            mirrors: Vec::new(),
+        };
+        let record = FoundVersion {
+            source_metadata: Some(SourceMetadata {
+                content_length: 11,
+                content_type: None,
+                etag: None,
+                last_modified: Some(SystemTime::UNIX_EPOCH),
+                source_version: None,
+                digests: Default::default(),
+            }),
+            metadata: HashMap::from([("lab".to_string(), "spire".to_string())]),
+            version_id: Some(version_id),
+            native_reference: Some(source),
+            ..FoundVersion::default()
+        };
+        let mut head = head_operation(Some(version_id));
+        if records {
+            head = head.with_records();
+        }
+        head.first().unwrap();
+        match head.next(looked_up(Ok(record))).unwrap() {
+            Next::Done(head) => Some(head),
+            _ => None,
+        }
+    };
+    let head = answer(NATIVE_SET_ID, true).expect("the record answers");
+    let source = head.source_metadata.unwrap();
+    assert_eq!(source.content_length, 11);
+    assert_eq!(source.last_modified, Some(SystemTime::UNIX_EPOCH));
+    assert_eq!(head.metadata["lab"], "spire");
+    assert!(answer(NATIVE_SET_ID, false).is_none());
+    assert!(answer("relationship_id", true).is_none());
+}
+
 #[tokio::test]
 async fn cached_metadata_returned() {
     let temp_handle = tempdir().unwrap();

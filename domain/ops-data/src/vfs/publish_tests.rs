@@ -4,9 +4,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::handles_tests::{
-    asked, child, context, denied, granted, id, instance, scope, user, vfs,
+    asked, child, context, denied, granted, id, instance, no_open, scope, user, vfs,
 };
-use super::super::mutate::tests::{prepared, put_done, stored};
+use super::super::mutate::tests::{prepared, put_done, sized, store_bytes, stored};
 use super::super::path::marker_key;
 use super::super::recovery_tests::{binding, host};
 use super::*;
@@ -83,25 +83,42 @@ fn waiting() -> DirectoryWitness {
     }
 }
 
-/// A publication of the new name `p/a` whose parent handle 8 rests on it, run up to its
-/// attempt registration.
+/// A publication of the new name `p/a` whose parent handle 8 rests on it, run up to its put.
 fn publishing() -> VfsPublishOperation {
-    let mut operation = guarded(publish_input());
+    let mut operation = guarded(publish_input(), prepared("p/a"));
     let turn = operation.next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }));
-    answer_rows(&mut operation, turn);
+    let turn = answer_rows(&mut operation, turn);
+    let turn = attempted(&mut operation, turn);
+    let turn = permitted(&mut operation, turn);
+    let turn = answer_rows(&mut operation, turn);
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
     operation
 }
 
-/// Runs a publication through admission and the permit up to its guard.
-fn guarded(input: PublishInput) -> VfsPublishOperation {
-    let mut operation = VfsPublishOperation::new(input, prepared("p/a"));
+/// Runs a publication through admission up to its guard.
+fn guarded(input: PublishInput, put: PutObjectConfig) -> VfsPublishOperation {
+    let mut operation = VfsPublishOperation::new(input, put);
     operation.seed(5);
     operation.first().unwrap();
-    operation.next(granted()).unwrap();
+    let turn = operation.next(granted());
+    assert!(matches!(asked(&turn), VfsEffect::AcquireGuards { .. }));
     operation
-        .next(vfs(VfsEvent::PermitAcquired { permit_id: id(9) }))
-        .unwrap();
-    operation
+}
+
+type Turn = Result<Next<Published>, VfsError>;
+
+/// Registers the attempt of a checked publication.
+fn attempted(operation: &mut VfsPublishOperation, turn: Turn) -> Turn {
+    assert!(matches!(asked(&turn), VfsEffect::BeginAttempt { .. }));
+    operation.next(vfs(VfsEvent::Done))
+}
+
+/// Admits a publication again once its bytes are written, then gives it the permit.
+fn permitted(operation: &mut VfsPublishOperation, turn: Turn) -> Turn {
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let turn = operation.next(granted());
+    assert!(matches!(asked(&turn), VfsEffect::AcquirePermit { .. }));
+    operation.next(vfs(VfsEvent::PermitAcquired { permit_id: id(9) }))
 }
 
 fn publish_input() -> PublishInput {
@@ -126,8 +143,8 @@ fn publish_input() -> PublishInput {
     }
 }
 
-/// Answers the rows a publication reads under its guard, up to its attempt registration.
-fn answer_rows(operation: &mut VfsPublishOperation, turn: Result<Next<Published>, VfsError>) {
+/// Answers the rows a publication reads, first under its guard and again under its permit.
+fn answer_rows(operation: &mut VfsPublishOperation, turn: Turn) -> Turn {
     // The reverse row and the parent's handle are read with the stage and the file handle.
     let Ok(Next::Call(IoCall::Read(reads))) = turn else {
         panic!("the publication reads its rows");
@@ -144,8 +161,7 @@ fn answer_rows(operation: &mut VfsPublishOperation, turn: Result<Next<Published>
         None,
         Some(handle("p", HandleIdentity::Directory(waiting()))),
     ];
-    let turn = operation.next(IoResult::Values(rows));
-    assert!(matches!(asked(&turn), VfsEffect::BeginAttempt { .. }));
+    operation.next(IoResult::Values(rows))
 }
 
 #[test]
@@ -184,10 +200,100 @@ fn new_name_binds() {
 #[test]
 fn new_name_publishes() {
     // The bound rows ride the version's own transaction as one put.
-    let mut operation = publishing();
-    let turn = operation.next(vfs(VfsEvent::Done));
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let operation = publishing();
     assert_eq!(operation.version_id, Some(id(22)));
+}
+
+/// An SMB save of the new name `p/a`, run until its bytes are written and it holds the permit.
+fn bytes_written() -> VfsPublishOperation {
+    let input = PublishInput {
+        handle_id: None,
+        stage: None,
+        updates: Vec::new(),
+        expected_edit: Some(3),
+        ..publish_input()
+    };
+    let mut operation = guarded(input, sized("p/a"));
+    let turn = operation.next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }));
+    assert!(matches!(asked(&turn), VfsEffect::LookupInstance { .. }));
+    let unnamed = InstanceSummary {
+        handle_id: None,
+        ..instance()
+    };
+    let turn = operation.next(vfs(VfsEvent::Instance(Some(unnamed))));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
+    let turn = operation.next(IoResult::Values(vec![None]));
+    let turn = attempted(&mut operation, turn);
+    // The bytes move while the rest of the bucket is free.
+    let turn = store_bytes(turn, |result| operation.next(result));
+    let turn = permitted(&mut operation, turn);
+    assert!(matches!(asked(&turn), VfsEffect::LookupInstance { .. }));
+    operation
+}
+
+/// `calls` end the attempt, give back guard and permit and remove the written bytes.
+fn assert_cleans(calls: &[IoCall]) {
+    let given = [
+        VfsEffect::FinishAttempt { attempt_id: id(22) },
+        VfsEffect::ReleaseGuard { guard_id: id(10) },
+        VfsEffect::ReleasePermit { permit_id: id(9) },
+    ];
+    assert_eq!(calls[..3], given.map(vfs_call));
+    assert!(matches!(calls[3..], [IoCall::Child(_)]));
+}
+
+#[test]
+fn copy_renews_time() {
+    // A key that expires during a long copy is refused, since the second check asks as of now.
+    let mut operation = guarded(publish_input(), sized("p/a"));
+    let turn = operation.next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }));
+    let turn = answer_rows(&mut operation, turn);
+    let turn = attempted(&mut operation, turn);
+    operation.stamp(90);
+    let turn = store_bytes(turn, |result| operation.next(result));
+    let later = VfsAccessContext {
+        now_ms: 90,
+        ..context()
+    };
+    let mut request = VfsRequest::new(VfsAccess::Put, "bucket", Some("p/a"));
+    request.length = Some(publish_input().logical_size);
+    assert_eq!(turn, Ok(Next::Call(authorize_call(&later, request))));
+}
+
+#[test]
+fn refused_bytes_removed() {
+    // A file that lost its name while its bytes were written refuses the version.
+    let mut operation = bytes_written();
+    assert_eq!(operation.next(no_open()), Err(VfsError::Conflict));
+    assert_cleans(&operation.abort());
+}
+
+#[test]
+fn saved_bytes_removed() {
+    // Another publication saved the same edits meanwhile: these bytes are not needed.
+    let mut operation = bytes_written();
+    let saved = InstanceSummary {
+        dirty: false,
+        ..instance()
+    };
+    let turn = operation.next(vfs(VfsEvent::Instance(Some(saved))));
+    let Ok(Next::Then { output, calls }) = turn else {
+        panic!("nothing is left to publish");
+    };
+    assert_eq!(output.version_id, id(2));
+    assert_cleans(&calls);
+}
+
+#[test]
+fn later_handle_joins() {
+    // The handle of an NFS open that came while the bytes were written takes the new life.
+    let mut operation = bytes_written();
+    let turn = operation.next(vfs(VfsEvent::Instance(Some(instance()))));
+    let Ok(Next::Call(IoCall::Read(reads))) = turn else {
+        panic!("the publication reads its rows");
+    };
+    let handle = state_key(&VfsKey::Handle(scope(), 4)).unwrap();
+    assert!(reads.iter().any(|(_, key)| *key == handle));
 }
 
 fn summary(remaining_writers: usize) -> CloseSummary {
@@ -557,7 +663,7 @@ fn changed_stage_conflicts() {
 
 /// The guarded instance check of a publication with `input`, answered with `summary`.
 fn checked(input: PublishInput, summary: InstanceSummary) -> Result<Next<Published>, VfsError> {
-    let mut operation = guarded(input);
+    let mut operation = guarded(input, prepared("p/a"));
     let turn = operation.next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }));
     assert!(matches!(
         asked(&turn),
@@ -608,8 +714,7 @@ fn saved_edits_return() {
     };
     assert_eq!(output, published);
     let guard = VfsEffect::ReleaseGuard { guard_id: id(10) };
-    let permit = VfsEffect::ReleasePermit { permit_id: id(9) };
-    assert_eq!(calls, vec![vfs_call(guard), vfs_call(permit)]);
+    assert_eq!(calls, vec![vfs_call(guard)]);
 }
 
 #[test]
@@ -639,7 +744,6 @@ fn returned_writer_refused() {
 fn publish_completes_put() {
     // A settled publication drops its checkpoint and runs the ordinary post-PUT completion.
     let mut operation = publishing();
-    operation.next(vfs(VfsEvent::Done)).unwrap();
     let turn = operation.next(put_done(Ok(stored())));
     assert_eq!(turn, Ok(Next::Call(IoCall::Sync)));
     operation.next(IoResult::Done).unwrap();

@@ -226,6 +226,58 @@ fn guard_allows_edit() {
 }
 
 #[test]
+fn ahead_bytes_publish() {
+    // Bytes written ahead commit through the version transaction of an ordinary put, so all
+    // its checks run then.
+    let mut config = config();
+    config.request.content_length = Some(1);
+    config.preassigned_version_id = Some(Ulid::from_parts(1, 1));
+    let location = hashed(test_location(config.user_id));
+    let put = || {
+        let mut config = config.without_body();
+        config.request.body = Some(BackendStream::empty());
+        PutObjectOperation::new(config)
+    };
+    let absent = || values(vec![None]);
+    let (mut ordinary, mut ahead, mut ids) = (put(), put(), IdMint::new(1));
+    ordinary.first().unwrap();
+    assert!(ahead.unwritten());
+    assert!(ahead.write_ahead(None, (1, &mut ids)).unwrap().is_some());
+    // The planned version, the bucket, its purge fence and its encryption settings are absent.
+    for _ in 0..4 {
+        ordinary.next(absent()).unwrap();
+        let call = ahead.write_ahead(Some(absent()), (1, &mut ids));
+        assert!(call.unwrap().is_some());
+    }
+    let written = || {
+        let location = location.clone();
+        event(Event::blob(BlobEvent::WriteFinished { location }))
+    };
+    let turn = ordinary.next(written());
+    let call = ahead.write_ahead(Some(written()), (1, &mut ids));
+    assert_eq!(call, Ok(None));
+    assert!(!ahead.unwritten());
+    assert_eq!(ahead.first(), turn);
+    let turn = ordinary.next(absent());
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(ahead.next(absent()), turn);
+}
+
+#[test]
+fn unused_ahead_removed() {
+    // A caller that never commits the version gives the bytes back.
+    let mut operation = PutObjectOperation::new(config());
+    operation.state = PutObjectState::WriteBlob;
+    let location = test_location(operation.config.user_id);
+    let written = Event::blob(BlobEvent::WriteFinished {
+        location: location.clone(),
+    });
+    let call = operation.write_ahead(Some(event(written)), (1, &mut IdMint::new(1)));
+    assert_eq!(call, Ok(None));
+    assert_rolls_back(&operation.abort(), &location);
+}
+
+#[test]
 fn stale_encoding_rejected() {
     // The setting changed while the bytes streamed: the raw copy must not become a version a
     // finished migration would never revisit.

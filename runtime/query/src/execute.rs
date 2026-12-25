@@ -12,6 +12,8 @@ use aruna_core::query::{
     ColumnStats, FileCompression, FileFormat, FileReport, InputFile, InputTable, QueryError,
     QueryOutput, QueryTask, ResultTarget, RowGroupInfo,
 };
+use datafusion::arrow::array::{ArrayRef, AsArray};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::csv::reader::Format;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::ipc::convert::fb_to_schema;
@@ -27,8 +29,12 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::options::{ArrowReadOptions, JsonReadOptions};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::parquet::arrow::ParquetRecordBatchStreamBuilder;
+use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use datafusion::parquet::arrow::async_reader::ParquetObjectReader;
+use datafusion::parquet::errors::ParquetError;
+use datafusion::parquet::file::metadata::RowGroupMetaData;
 use datafusion::parquet::file::statistics::Statistics;
+use datafusion::parquet::schema::types::{SchemaDescriptor, Type};
 use datafusion::prelude::{
     CsvReadOptions, DataFrame, ParquetReadOptions, SQLOptions, SessionConfig, SessionContext,
 };
@@ -295,18 +301,21 @@ impl<'a> Worker<'a> {
             .map_err(failed)?;
         let metadata = builder.metadata();
         let rows = u64::try_from(metadata.file_metadata().num_rows()).ok();
-        let groups = (metadata.row_groups().iter())
-            .map(|group| RowGroupInfo {
+        let groups = metadata.row_groups();
+        let bounds = text_bounds(builder.schema(), builder.parquet_schema(), groups);
+        let bounds = bounds.map_err(failed)?;
+        let groups = (groups.iter().enumerate())
+            .map(|(row, group)| RowGroupInfo {
                 rows: u64::try_from(group.num_rows()).unwrap_or_default(),
                 bytes: u64::try_from(group.total_byte_size()).unwrap_or_default(),
-                columns: (group.columns().iter())
-                    .map(|column| {
+                columns: (group.columns().iter().zip(&bounds))
+                    .map(|(column, (mins, maxes))| {
                         let stats = column.statistics();
                         ColumnStats {
                             column: column.column_path().string(),
                             null_count: stats.and_then(Statistics::null_count_opt),
-                            min: stats.and_then(|stats| bound_text(stats, true)),
-                            max: stats.and_then(|stats| bound_text(stats, false)),
+                            min: mins.as_ref().and_then(|mins| mins[row].clone()),
+                            max: maxes.as_ref().and_then(|maxes| maxes[row].clone()),
                         }
                     })
                     .collect(),
@@ -597,23 +606,37 @@ fn object_url(host: &str, key: &str) -> String {
     format!("s3://{host}/{}", segments.collect::<Vec<_>>().join("/"))
 }
 
-/// A Parquet bound as text; byte arrays show as UTF-8 when they are.
-fn bound_text(stats: &Statistics, min: bool) -> Option<String> {
-    fn pick<T: ToString>(min: bool, low: Option<&T>, high: Option<&T>) -> Option<String> {
-        if min { low } else { high }.map(ToString::to_string)
-    }
-    match stats {
-        Statistics::Boolean(s) => pick(min, s.min_opt(), s.max_opt()),
-        Statistics::Int32(s) => pick(min, s.min_opt(), s.max_opt()),
-        Statistics::Int64(s) => pick(min, s.min_opt(), s.max_opt()),
-        Statistics::Float(s) => pick(min, s.min_opt(), s.max_opt()),
-        Statistics::Double(s) => pick(min, s.min_opt(), s.max_opt()),
-        Statistics::Int96(_) => None,
-        Statistics::ByteArray(s) => if min { s.min_opt() } else { s.max_opt() }
-            .and_then(|value| value.as_utf8().ok().map(str::to_string)),
-        Statistics::FixedLenByteArray(s) => if min { s.min_opt() } else { s.max_opt() }
-            .and_then(|value| value.as_utf8().ok().map(str::to_string)),
-    }
+/// One bound of a column as text by row group, where its type has a text form.
+type Bounds = Option<Vec<Option<String>>>;
+
+/// The minimum and maximum of each leaf column in the form of its Arrow type, as in the rows.
+fn text_bounds(
+    schema: &Schema,
+    parquet: &SchemaDescriptor,
+    groups: &[RowGroupMetaData],
+) -> Result<Vec<(Bounds, Bounds)>, ParquetError> {
+    // The converter finds only top-level columns by name, so each leaf becomes one of its own.
+    let mut leaves = Vec::new();
+    schema.fields().filter_leaves(|index, field| {
+        leaves.push(field.as_ref().clone().with_name(index.to_string()));
+        true
+    });
+    let schema = Schema::new(leaves);
+    let leaves = parquet.columns().iter().map(|leaf| leaf.self_type_ptr());
+    let root = Type::group_type_builder("leaves").with_fields(leaves.collect());
+    let parquet = SchemaDescriptor::new(Arc::new(root.build()?));
+    let text = |values: Result<ArrayRef, ParquetError>| {
+        let values = cast(&values.ok()?, &DataType::Utf8).ok()?;
+        let values = values.as_string::<i32>().iter();
+        Some(values.map(|value| value.map(str::to_string)).collect())
+    };
+    (schema.fields().iter())
+        .map(|leaf| {
+            let bounds = StatisticsConverter::try_new(leaf.name(), &schema, &parquet)?;
+            let maxes = bounds.row_group_maxes(groups);
+            Ok((text(bounds.row_group_mins(groups)), text(maxes)))
+        })
+        .collect()
 }
 
 #[cfg(test)]

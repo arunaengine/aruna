@@ -70,6 +70,11 @@ pub(crate) struct Instance {
 
 impl Instance {
     pub(crate) fn new(id: u64, key: String, identity: HandleIdentity, group_id: GroupId) -> Self {
+        // A new file is saved also when nobody writes to it.
+        let dirty = matches!(
+            identity,
+            HandleIdentity::File(FileIdentity::Unpublished { .. })
+        );
         Self {
             id,
             key,
@@ -84,7 +89,7 @@ impl Instance {
             disposition_owner: None,
             detached: None,
             group_id,
-            dirty: false,
+            dirty,
             restored: false,
             change: 0,
             stage: Stage::default(),
@@ -155,6 +160,7 @@ impl Instance {
             allows_delete: self.allows_delete(),
             sealed_edit: self.stage.sealed.map(|sealed| sealed.edits),
             draft: self.draft,
+            saving: false,
         }
     }
 
@@ -468,7 +474,11 @@ impl VfsHandle {
             let id = bucket.by_key.get(key)?;
             bucket.instances.get(id)
         });
-        Ok(VfsEvent::Instance(instance.map(Instance::summary)))
+        let summary = instance.map(|instance| InstanceSummary {
+            saving: state.permits.pending(&[instance.id]).is_some(),
+            ..instance.summary()
+        });
+        Ok(VfsEvent::Instance(summary))
     }
 
     pub(crate) fn lookup_handle(&self, scope: &BucketScope, handle_id: u64) -> Answer {
@@ -624,9 +634,13 @@ impl VfsHandle {
                 .touch(&bucket_name, &request.key, true)?;
             self.shared.changes.touch(&bucket_name, &old_key, true)?;
             instance.change = change;
-            let summary = instance.summary();
+            let (summary, idle) = (instance.summary(), instance.idle());
             state.budget.release(group_id, cleared);
-            (summary, cleared > 0)
+            // A saved file that nobody has open is read from the bucket again.
+            if idle {
+                reclaim(&mut state, &request.scope, request.instance_id);
+            }
+            (summary, idle || cleared > 0)
         };
         if cleared {
             let path = self.path(&stages::volatile_name(summary.instance_id));

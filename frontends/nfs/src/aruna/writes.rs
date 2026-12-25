@@ -1145,7 +1145,9 @@ impl ArunaNfsBackend {
             let marker = self.marker_put(binding, &from_parent.key).await?;
             rename = rename.with_parent_marker(marker);
         }
-        drive(rename, &self.context).await.map_err(status_of)?;
+        drive_owned(rename, &self.context)
+            .await
+            .map_err(status_of)?;
         let source_after = self.change_of(binding, &from_parent.key).await;
         let target_after = self.change_of(binding, &to_parent.key).await;
         Ok((

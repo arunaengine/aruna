@@ -115,13 +115,18 @@ impl SheetWriter {
             }
             data_type if data_type.is_integer() => {
                 let values = cast(array, &DataType::Int64).map_err(failed)?;
+                let text = ArrayFormatter::try_new(array, &FormatOptions::default());
+                let text = text.map_err(failed)?;
                 for (offset, value) in values.as_primitive::<Int64Type>().iter().enumerate() {
                     match value {
                         Some(value) if value.abs() <= EXACT_INTEGER => {
                             sheet.write_number(at(offset), index, value as f64)
                         }
-                        Some(value) => sheet.write_string(at(offset), index, value.to_string()),
-                        None => continue,
+                        // An unsigned value above the signed range has no `value`, only its text.
+                        _ if array.is_valid(offset) => {
+                            sheet.write_string(at(offset), index, text.value(offset).to_string())
+                        }
+                        _ => continue,
                     }
                     .map_err(excel_error)?;
                 }
@@ -523,7 +528,7 @@ pub(crate) fn write_all(
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::Int32Array;
+    use datafusion::arrow::array::{Int32Array, UInt64Array};
 
     use super::*;
 
@@ -656,6 +661,17 @@ mod tests {
             (1i64 << 60).to_string()
         );
         assert_eq!(read.column(2).null_count(), 1);
+    }
+
+    #[test]
+    fn writes_large_unsigned() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::UInt64, true)]));
+        let ids = UInt64Array::from(vec![Some(u64::MAX), None, Some(42)]);
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(ids)]).unwrap();
+        let read = read(&write_all(&schema, &[batch]).unwrap(), None, true).unwrap();
+        let ids = cast(read.batch.column(0), &DataType::Utf8).unwrap();
+        let ids: Vec<_> = ids.as_string::<i32>().iter().collect();
+        assert_eq!(ids, [Some("18446744073709551615"), None, Some("42")]);
     }
 
     #[test]

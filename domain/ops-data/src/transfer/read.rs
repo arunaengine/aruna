@@ -48,6 +48,7 @@ use crate::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
 use crate::s3::object::lookup::{LookupError, summary_from_value};
+use crate::transfer::copy::CopySourceConditions;
 use crate::transfer::pull::{PullThroughOperation, Pulled, pin_call, pinned};
 use crate::transfer::source_keep::{KeepFirstOperation, KeepStart};
 use aruna_core::replication_protocol::{BaoReadRefusal, BaoReadRequest, BaoReadTarget};
@@ -350,6 +351,7 @@ pub struct ReadSourceOperation {
     input: GetObjectInput,
     restrictions: Option<Vec<PathRestriction>>,
     token: Option<TokenRead>,
+    streamed: bool,
     pulling: bool,
 }
 
@@ -372,7 +374,8 @@ impl Operation for ReadSourceOperation {
         }
         match read {
             Err(GetObjectError::HeldElsewhere(held)) => {
-                let request = pull_request(&self.input, self.restrictions.take(), *held);
+                let mut request = pull_request(&self.input, self.restrictions.take(), *held);
+                request.streamed = self.streamed;
                 self.pulling = true;
                 Ok(Next::Call(IoCall::child(PullReadOperation::new(request))))
             }
@@ -391,8 +394,15 @@ impl ReadSourceOperation {
             input,
             restrictions,
             token,
+            streamed: false,
             pulling: false,
         }
+    }
+
+    /// For a copy with `conditions`: they are checked on the answer, so no byte is kept before.
+    pub fn under(mut self, conditions: &CopySourceConditions) -> Self {
+        self.streamed = *conditions != CopySourceConditions::default();
+        self
     }
 }
 
@@ -1192,6 +1202,7 @@ fn pull_request(
             session: None,
         },
         held,
+        streamed: false,
     }
 }
 

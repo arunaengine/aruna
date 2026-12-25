@@ -880,6 +880,7 @@ dependencies = [
  "hex",
  "http",
  "iroh",
+ "percent-encoding",
  "rmcp",
  "serde",
  "serde_json",
@@ -1946,6 +1947,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
  "ulid 3.0.0",
 ]
 

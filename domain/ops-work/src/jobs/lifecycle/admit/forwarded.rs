@@ -18,6 +18,7 @@ use aruna_core::structs::execution::job::input::{Tagged, plugin_tag, tagged};
 use aruna_core::structs::execution::job::pages::{InputPage, PageManifest, spec_entries};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::features::{Feature, resolve};
+use aruna_core::structs::identity::group_delete::GroupWriteError;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::blob::{BucketInfo, group_permission_path};
 use aruna_core::types::GroupId;
@@ -70,7 +71,7 @@ enum ForwardedStep {
     Screen(Box<RealmConfigDocument>),
     /// A plugin task's grants checked again on the inputs its pages brought.
     Rescreen(Box<RealmConfigDocument>),
-    /// The group of the next written bucket is confirmed before the bucket is guarded.
+    /// The group and the caller's write of the next bucket are confirmed before its guard.
     Owner(
         Box<(RealmConfigDocument, RequestIdentity)>,
         VecDeque<String>,
@@ -139,8 +140,7 @@ impl Operation for AdmitForwardedOperation {
                         Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
                     }
                     // Another group's bucket is refused as a missing one, never as what it is.
-                    Err(error @ OutputAccessError::NotFound(_)) => Err(refusal_of(error.into())),
-                    Err(_) => Err(SubmissionRefusal::Unavailable),
+                    Err(error) => Err(device_refusal(error.into())),
                 }
             }
             ForwardedStep::Guard(state, buckets) => match result.child::<(), BucketGuardError>()? {
@@ -384,7 +384,7 @@ impl AdmitForwardedOperation {
         // An output or a workspace of another ingress node is that node's bucket, not the holder's.
         let spec = &self.request.spec;
         if !resolve(&config, &self.disabled, Feature::Runs, Some(&spec.group_id)).on {
-            return Err(refused(SubmitJobError::RunsOff));
+            return Err(SubmissionRefusal::RunsOff);
         }
         let (_, workspace) = aruna_core::job_request::workspace_of(spec);
         let local = self.node()?.local;
@@ -402,7 +402,7 @@ impl AdmitForwardedOperation {
     ) -> ForwardedNext {
         if let Some(bucket) = buckets.pop_front() {
             let scope = (self.request.spec.group_id, self.node()?.local);
-            let owner = OutputAccessOperation::new(None, scope, &bucket);
+            let owner = OutputAccessOperation::new(self.writer.clone(), scope, &bucket);
             self.step = ForwardedStep::Owner(state, buckets, bucket);
             return Ok(Next::Call(IoCall::child(owner)));
         }
@@ -576,6 +576,8 @@ fn admission_refusal(error: SubmitJobError, plugin_task: bool) -> SubmissionRefu
         SubmitJobError::JobPlanConflict { existing_job_id } => {
             SubmissionRefusal::Conflict { existing_job_id }
         }
+        SubmitJobError::GroupWrite(GroupWriteError::Frozen) => SubmissionRefusal::GroupFrozen,
+        SubmitJobError::GroupWrite(GroupWriteError::Deleted) => SubmissionRefusal::GroupDeleted,
         // A plugin task's sender must tell a refusal that committed nothing from a lost answer.
         error @ (SubmitJobError::QuotaDenied(_) | SubmitJobError::InvalidWorkspace(_))
             if plugin_task =>
@@ -868,14 +870,16 @@ mod tests {
     }
 
     // When the holder is the ingress node, its workspace and outputs are its own and guarded,
-    // each once the run's group is known to own it.
+    // each once the run's group is known to own it and the caller may write it.
     #[test]
     fn holder_buckets_guarded() {
         let mut config = Family::new([4; 32]).config;
         config.seed_job_control(node(1), 0);
         let mut admit = written_on(node(1));
+        admit.writer = Some(OutputWriter::submitter(auth(user())));
         let scope = (admit.request.spec.group_id, node(1));
-        let owner = IoCall::child(OutputAccessOperation::new(None, scope, "work"));
+        let owner = OutputAccessOperation::new(admit.writer.clone(), scope, "work");
+        let owner = IoCall::child(owner);
         assert_eq!(admit.check_request(config, node(1)), Ok(Next::Call(owner)));
         let ForwardedStep::Owner(_, rest, bucket) = &admit.step else {
             panic!(
@@ -1081,18 +1085,30 @@ mod tests {
         assert_eq!(refused.writer, None);
     }
 
-    // A holder whose operator turned runs off refuses the run once it decides it.
+    // A holder whose operator turned runs off refuses the run once it decides it, and the asking
+    // node's caller reads the refusal its own node would give.
     #[test]
     fn runs_off_refused() {
         let mut config = Family::new([4; 32]).config;
         config.seed_job_control(node(1), 0);
         let mut admit = operation(Some(local_ingress()));
         admit.disabled = BTreeSet::from([Feature::Runs]);
-        let reason = SubmitJobError::RunsOff.to_string();
-        assert_eq!(
-            admit.check_request(config, node(2)),
-            Err(SubmissionRefusal::Invalid { reason })
-        );
+        let refusal = admit.check_request(config, node(2));
+        let refusal = refusal.expect_err("the holder refuses");
+        assert_eq!(asked_answer(refusal), SubmitJobError::RunsOff);
+    }
+
+    // Through the asking node, a group that is being deleted reads as it does on a holder, so no
+    // client repeats the request.
+    #[test]
+    fn deleted_group_refused() {
+        for (deleted, local) in [
+            (GroupWriteError::Frozen, GroupWriteError::Frozen),
+            (GroupWriteError::Deleted, GroupWriteError::Deleted),
+        ] {
+            let refusal = admission_refusal(SubmitJobError::GroupWrite(deleted), false);
+            assert_eq!(asked_answer(refusal), SubmitJobError::GroupWrite(local));
+        }
     }
 
     /// The holder's refusal of a run that writes the table bucket `lake` of its group.

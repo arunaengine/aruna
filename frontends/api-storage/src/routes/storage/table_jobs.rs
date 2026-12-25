@@ -396,11 +396,11 @@ WRITE on its group.
             "output_bucket": "results",
             "output_prefix": "_query_results/01jmprt0123456789abcdefghk/"
         })),
-        (status = 400, description = "The request or a table is not valid", body = ErrorResponse),
+        (status = 400, description = "The request or a table is not valid, or a placement rule refuses the job's query file (`placement_policy_denied`)", body = ErrorResponse),
         (status = 403, description = "A permission is missing or a bucket is vault locked", body = ErrorResponse),
         (status = 404, description = "The output bucket is missing or the caller has neither WRITE nor READ on its group", body = ErrorResponse),
-        (status = 409, description = "The output bucket is a table bucket, or a prefix of a distributed bucket is named as a table", body = ErrorResponse),
-        (status = 503, description = "This node runs no query workers or has no job image", body = ErrorResponse)
+        (status = 409, description = "The output bucket is a table bucket, its storage or the group's quota is full, the group is being deleted, or a prefix of a distributed bucket is named as a table", body = ErrorResponse),
+        (status = 503, description = "This node runs no query workers or has no job image, or the output bucket takes no writes right now", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
