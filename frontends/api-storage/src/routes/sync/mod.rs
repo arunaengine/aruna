@@ -912,6 +912,7 @@ creator may run a relationship, and READ on the source bucket is checked as well
 - Only the source node can run it: a mirror this node merely holds as a target reads as not found.
 - A relationship left in the failed state is returned to enabled first, with its last error and
   consecutive-failure count cleared, so a run is also how a stalled relationship is resumed.
+- A paused relationship is refused with 409; resume it through PATCH before starting a run.
 - The 202 means the backfill job is durably queued on this node; nothing has been copied and no
   object has been compared yet.
 - The call is idempotent per relationship: the job is keyed by the relationship and its scope, so
@@ -935,6 +936,7 @@ creator may run a relationship, and READ on the source bucket is checked as well
         (status = 400, description = "The path segment is not a valid relationship ULID, or the stored relationship has no usable source bucket", body = ErrorResponse),
         (status = 403, description = "Token from another realm or path-restricted, the relationship was created by another user, or no READ on the source bucket", body = ErrorResponse),
         (status = 404, description = "This node holds no source-side relationship with that id, or the source bucket has gone", body = ErrorResponse),
+        (status = 409, description = "The relationship is paused; resume it before starting a run", body = ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -948,6 +950,11 @@ pub async fn run_sync(
         get_relationship(&state, id, SyncRelationshipDirection::Outgoing).await?;
     ensure_creator(&auth, &relationship)?;
     ensure_source_read(&state, &auth, &relationship).await?;
+    if matches!(relationship.state, SyncState::Paused) {
+        return Err(ServerError::Conflict(
+            "sync relationship is paused; resume it before running".to_string(),
+        ));
+    }
     if matches!(relationship.state, SyncState::Failed { .. }) {
         relationship.state = SyncState::Enabled;
         relationship.status.last_error = None;
