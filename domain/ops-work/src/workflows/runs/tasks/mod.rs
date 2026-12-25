@@ -1296,8 +1296,8 @@ impl RunTaskOperation {
         };
         // The wrapper reports 0 for another code that the task accepts, and notes that one here.
         let mut accepted_code = noted("exit_code ");
-        // After a kill for lack of memory the result may lack a part, so no code is accepted.
-        if accepted_code.is_some() && noted("oom_kills ") > Some(0) {
+        // After a kill for lack of memory the result may lack a part, so zero is not accepted.
+        if (exit_code == Some(0) || accepted_code.is_some()) && noted("oom_kills ") > Some(0) {
             (exit_code, accepted_code) = (Some(137), None);
         }
         let has_secrets = !self.request.secret_placeholders.is_empty();

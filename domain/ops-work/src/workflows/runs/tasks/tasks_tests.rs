@@ -419,6 +419,27 @@ fn killed_tool_fails() {
     }
 }
 
+// Even when the tool itself exits 0, a cgroup OOM kill fails the task so half results are refused.
+#[test]
+fn oom_exits_zero() {
+    let ran = projection(&Family::new([1; 32]), node(2), Vec::new());
+    let files = BTreeMap::from([
+        ("exit".to_owned(), b"0\n".to_vec()),
+        (
+            "usage".to_owned(),
+            b"memory_peak 2048\noom_kills 1\n".to_vec(),
+        ),
+    ]);
+    let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
+    let _ = task
+        .collected(ChildSummary::from_projection(&ran), files)
+        .expect("an answer");
+    let TaskStep::Finished(ref finished) = task.step else {
+        panic!("expected a finished task, got {:?}", task.step);
+    };
+    assert_eq!(finished.exit_code, Some(137));
+}
+
 /// Stores a control file of the sample task as its child job would.
 async fn store_control(
     context: &aruna_runner::driver::DriverContext,
@@ -2356,4 +2377,70 @@ fn stops_continued_tasks() {
         cancel_two.next(child(Ok::<Option<()>, JobRouteError>(Some(())))),
         Ok(Next::Done(HostRpcResult::TaskCancelled { .. }))
     ));
+}
+
+// Recorded WDL commands replace uwe's internal `/@uwe@/` work marker with the real work folder.
+#[test]
+fn cleans_wdl_command() {
+    let run = sample_run();
+    let here = "case $PWD in *[![:alnum:]._/+@%:=,-]*) uwe_here=;; *) uwe_here=$PWD/;; esac\n";
+    let resolve_words = "uwe_words=()\nfor uwe_word; do uwe_words+=(\"${uwe_word//\\/@uwe@\\//$uwe_here}\"); done\n";
+
+    // WIR-lowered WDL command wrapped in `exec "${uwe_words[@]}"`.
+    let mut exec_req = start_task();
+    exec_req.spec_json = serde_json::json!({
+        "arguments": [
+            "bash",
+            "-c",
+            format!("{here}{resolve_words}exec \"${{uwe_words[@]}}\"\n"),
+            "uwe",
+            "fastqc",
+            "/@uwe@/inputs/0/reads.fq"
+        ]
+    });
+    let stored = task_record(&run, &exec_req, "k1", RunState::Queued);
+    assert_eq!(
+        stored.command,
+        vec!["fastqc", "/uwe/work/inputs/0/reads.fq"]
+    );
+
+    // WIR-lowered WDL `bash -c` command wrapped with `set -- "${uwe_words[@]}"`.
+    let mut set_req = start_task();
+    set_req.spec_json = serde_json::json!({
+        "arguments": [
+            "bash",
+            "-c",
+            format!("{here}{resolve_words}set -- \"${{uwe_words[@]}}\"\ncat \"$1\""),
+            "wdl",
+            "/@uwe@/inputs/0/a.txt"
+        ]
+    });
+    let stored = task_record(&run, &set_req, "k2", RunState::Queued);
+    assert_eq!(
+        stored.command,
+        vec![
+            "bash",
+            "-c",
+            "cat \"$1\"",
+            "wdl",
+            "/uwe/work/inputs/0/a.txt"
+        ]
+    );
+
+    // Direct WDL task runner that runs `sed "s|/@uwe@/|$uwe_here|g"` on staged files.
+    let runner = "mkdir -p .wdl\nbash .wdl/command.sh > .wdl/stdout 2> .wdl/stderr\nstatus=$?\ncat .wdl/stdout\ncat .wdl/stderr >&2\nexit $status\n";
+    let resolve_files = "for uwe_file; do\n  sed \"s|/@uwe@/|$uwe_here|g\" \"$uwe_file\" > \"$uwe_file.new\" && mv -f \"$uwe_file.new\" \"$uwe_file\" || {\n    echo \"uwe: cannot put the work folder in $uwe_file; the image needs sed and mv\" >&2\n    exit 125\n  }\ndone\nprintf '%s' \"$PWD\" > .wdl/folder\n";
+    let mut direct_req = start_task();
+    direct_req.spec_json = serde_json::json!({
+        "arguments": [
+            "bash",
+            "-c",
+            format!("{here}{resolve_files}{runner}"),
+            "uwe",
+            ".wdl/command.sh"
+        ]
+    });
+    let stored = task_record(&run, &direct_req, "k3", RunState::Queued);
+    assert_eq!(stored.command, vec!["bash", "-c", runner]);
+    assert!(!stored.command.iter().any(|arg| arg.contains("/@uwe@/")));
 }

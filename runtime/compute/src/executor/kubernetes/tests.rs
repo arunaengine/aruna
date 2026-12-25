@@ -1797,6 +1797,23 @@ async fn task_exit_permanent() {
 }
 
 #[tokio::test]
+async fn oom_zero_fails() {
+    // An OOM kill never counts as a success, also when the container ended with zero.
+    let mut job = job_json("running");
+    job["status"] = json!({
+        "startTime": POD_START, "completionTime": POD_END,
+        "conditions": [{"type": "Complete", "status": "True"}]
+    });
+    let status = ended_status(job, vec![ended_pod(0, "OOMKilled", json!({}))]).await;
+    assert!(
+        matches!(status.phase, AttemptPhase::Failed { .. }),
+        "oom-killed with exit 0 must be Failed, got {:?}",
+        status.phase
+    );
+    assert_eq!(status.detail.as_deref(), Some("OOMKilled"));
+}
+
+#[tokio::test]
 async fn deadline_exceeded_fails() {
     // A Job ended at its activeDeadlineSeconds exceeded its walltime, not the cluster.
     let mut job = failed_job();
