@@ -496,6 +496,17 @@ mod tests {
     }
 
     #[test]
+    fn maps_rejected_merge() {
+        // Only the content of a change is invalid input. A merge that fails on disk or waits for
+        // an earlier change must stay apart, since a build leaves out invalid content.
+        let map = |error| error_from_craqle(CraqleError::Merge(error));
+        let rejected = map(craqle::MergeError::InputRejected("term".to_string()));
+        assert_eq!(rejected, MetadataError::InvalidInput("term".to_string()));
+        let missing = map(craqle::MergeError::MissingDependencies(Vec::new()));
+        assert!(matches!(missing, MetadataError::MissingDependencies(_)));
+    }
+
+    #[test]
     fn maps_cancelled_work() {
         // Cancelled or budget-limited work clears on retry, so it must not be parked.
         let error = error_from_craqle(CraqleError::QueryCancelled);
@@ -531,7 +542,7 @@ mod tests {
         };
         // The read whose answer is checked and kept.
         let summaries = &graph.inner.queries.summaries;
-        let number = summaries.begin(&graph_iri, cursor);
+        let number = summaries.begin(&graph_iri);
         summaries.finish(&graph_iri, number, "{\"cached\":true}");
         let kept = graph.run(keep).await;
         assert_eq!(graph.run(at(cursor)).await, kept);

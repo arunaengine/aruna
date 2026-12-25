@@ -1396,7 +1396,7 @@ type ReadEvent = ((u64, Ulid), Vec<u8>, Option<Vec<u8>>);
 /// numbers. Only the new one has a state for an edit from before release 3.0.0-alpha.134.
 fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<ReadEvent, RowError> {
     type Head = (Ulid, MetadataRegistryRecord, UserId, NodeId);
-    let (head, rest) = postcard::take_from_bytes::<Head>(value)?;
+    let (mut head, rest) = postcard::take_from_bytes::<Head>(value)?;
     let (number, payload) = rest.split_first().ok_or_else(too_short)?;
     let (event_id, document_id) = (head.0, head.1.document_id);
     let revision = (head.1.updated_at_ms, event_id);
@@ -1417,6 +1417,10 @@ fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<ReadEvent, RowErro
     };
     if key != expected.as_ref() {
         return Err(RowError::unreadable("its key names another event"));
+    }
+    // The first edit of an old form takes the readers of the entry, which is compared by itself.
+    if kind == "checkpoint" && !head.2.is_nil() {
+        head.1.public = false;
     }
     let mut content = encoded(&(head, kind))?;
     let state = match (kind, form, number) {

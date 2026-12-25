@@ -38,7 +38,6 @@ pub mod recent;
 pub mod records;
 pub mod remote_key;
 pub mod repository;
-mod rocrate_jsonld;
 pub mod route;
 pub(crate) mod run_rows;
 pub mod runs;

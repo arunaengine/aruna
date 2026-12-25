@@ -6,20 +6,20 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
-pub(super) const RDF_TYPE_IRI: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-pub(super) const SCHEMA_MEDIA_IRI: &str = "http://schema.org/MediaObject";
-pub(super) const MEDIA_HTTPS_IRI: &str = "https://schema.org/MediaObject";
+pub const RDF_TYPE_IRI: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+pub const SCHEMA_MEDIA_IRI: &str = "http://schema.org/MediaObject";
+pub const MEDIA_HTTPS_IRI: &str = "https://schema.org/MediaObject";
 
-pub(super) fn is_file_type(value: &str) -> bool {
+pub fn is_file_type(value: &str) -> bool {
     matches!(value, SCHEMA_MEDIA_IRI | MEDIA_HTTPS_IRI)
 }
 
-pub(super) struct JsonLdKeywords {
+pub struct JsonLdKeywords {
     terms: HashMap<String, Option<String>>,
 }
 
 impl JsonLdKeywords {
-    pub(super) fn new(document: &Value) -> Self {
+    pub fn new(document: &Value) -> Self {
         let mut terms = HashMap::new();
         if let Some(context) = document.get("@context") {
             collect_terms(context, &mut terms);
@@ -27,7 +27,7 @@ impl JsonLdKeywords {
         Self { terms }
     }
 
-    pub(super) fn is_id(&self, key: &str) -> bool {
+    pub fn is_id(&self, key: &str) -> bool {
         key == "@id"
             || self
                 .terms
@@ -35,7 +35,7 @@ impl JsonLdKeywords {
                 .is_some_and(|iri| iri.as_deref() == Some("@id"))
     }
 
-    pub(super) fn is_graph(&self, key: &str) -> bool {
+    pub fn is_graph(&self, key: &str) -> bool {
         key == "@graph"
             || self
                 .terms
@@ -43,7 +43,7 @@ impl JsonLdKeywords {
                 .is_some_and(|iri| iri.as_deref() == Some("@graph"))
     }
 
-    pub(super) fn expands_to(&self, key: &str, values: &[&str]) -> bool {
+    pub fn expands_to(&self, key: &str, values: &[&str]) -> bool {
         match self.terms.get(key) {
             Some(Some(iri)) => values.contains(&iri.as_str()),
             Some(None) => false,
@@ -51,7 +51,7 @@ impl JsonLdKeywords {
         }
     }
 
-    pub(super) fn term_matches(&self, term: &str, values: &[&str]) -> bool {
+    pub fn term_matches(&self, term: &str, values: &[&str]) -> bool {
         match self.terms.get(term) {
             Some(Some(iri)) => values.contains(&iri.as_str()),
             Some(None) => false,
@@ -59,10 +59,7 @@ impl JsonLdKeywords {
         }
     }
 
-    pub(super) fn object_id<'a>(
-        &self,
-        object: &'a Map<String, Value>,
-    ) -> Option<(&'a str, &'a str)> {
+    pub fn object_id<'a>(&self, object: &'a Map<String, Value>) -> Option<(&'a str, &'a str)> {
         object.iter().find_map(|(key, value)| {
             self.is_id(key)
                 .then(|| value.as_str().map(|value| (key.as_str(), value)))
@@ -70,14 +67,14 @@ impl JsonLdKeywords {
         })
     }
 
-    pub(super) fn graph_mut<'a>(&self, document: &'a mut Value) -> Option<&'a mut Vec<Value>> {
+    pub fn graph_mut<'a>(&self, document: &'a mut Value) -> Option<&'a mut Vec<Value>> {
         document
             .as_object_mut()?
             .iter_mut()
             .find_map(|(key, value)| self.is_graph(key).then(|| value.as_array_mut()).flatten())
     }
 
-    pub(super) fn graph<'a>(&self, document: &'a Value) -> Option<&'a Vec<Value>> {
+    pub fn graph<'a>(&self, document: &'a Value) -> Option<&'a Vec<Value>> {
         document
             .as_object()?
             .iter()

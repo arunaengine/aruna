@@ -58,17 +58,21 @@ pub(crate) fn metadata_test() -> MetadataTest {
 }
 
 /// The change of the event `new` that gives a document its name in place of the one the event
-/// `old` gave it; `jsonld` is the whole crate with the new name.
+/// `old` gave it; `jsonld` is the whole crate with the new name. Its author knew all events of `known`.
 pub(crate) fn rename_payload(
     graph_iri: &str,
     old: (Ulid, &str),
     new: (Ulid, &str),
-    jsonld: String,
+    (jsonld, known): (String, &[Ulid]),
 ) -> MetadataEventPayload {
     // Materializing a create gives its quads this actor too.
     let actor = |event_id| deterministic_materialization_actor(event_id);
     let mut witnessed = VectorClock::default();
     witnessed.advance(ActorId::from_bytes(actor(old.0)), 1);
+    let mut base_clock = witnessed.clone();
+    for event_id in known {
+        base_clock.advance(ActorId::from_bytes(actor(*event_id)), 1);
+    }
     let subject = format!("<{graph_iri}>");
     let predicate = "<http://schema.org/name>".to_string();
     let ops = vec![
@@ -93,7 +97,7 @@ pub(crate) fn rename_payload(
             graph_iri: graph_iri.to_string(),
             actor: actor(new.0),
             counter: 1,
-            base_clock: witnessed,
+            base_clock,
             ops,
             timestamp_millis: 1,
         },

@@ -13,20 +13,20 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
-    DOCUMENT_IRI_KEYSPACE, DOCUMENT_JOB_KEYSPACE, DOCUMENT_LINK_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
-    MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
+    DOCUMENT_IRI_KEYSPACE, DOCUMENT_JOB_KEYSPACE, DOCUMENT_LINK_KEYSPACE, EVENT_LOG_KEYSPACE,
+    GRAPH_LIFECYCLE_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
     MATERIALIZATION_STATUS_KEYSPACE, REPOSITORY_LINK_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord,
     MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
-    MetadataGraphPolicy, MetadataMaterializationRecord,
+    MetadataGraphPolicy, MetadataMaterializationRecord, OpeningRule,
 };
 use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
 use aruna_core::repository::link::{link_change_entry, schedule_drain};
 use aruna_core::storage_entries::{
     capture_key, dead_letter_entry, dead_letter_key, document_job_entry, document_job_key,
-    document_job_prefix, graph_lifecycle_key, materialization_job_entry,
+    document_job_prefix, event_log_prefix, graph_lifecycle_key, materialization_job_entry,
     materialization_status_entry, materialization_status_key, metadata_document_key,
     registry_write_entries,
 };
@@ -89,6 +89,10 @@ const MATERIALIZATION_MAX_FAILURES: u32 = 10;
 const REQUEUE_BASE_MS: u64 = 60_000;
 const REQUEUE_MAX_MS: u64 = 3_600_000;
 const REQUEUE_PAGE_SIZE: usize = 256;
+// A save that later changes passed and that may never be built is given up after about a day.
+const PASSED_PARKS: u32 = 30;
+// How many events of a log are read at once to find what closed the document.
+const OPENING_PAGE_SIZE: usize = 128;
 
 pub const MATERIALIZATION_POLL_AFTER: Duration = Duration::from_secs(5);
 pub const MATERIALIZATION_RETRY_AFTER: Duration = Duration::from_secs(1);
@@ -638,7 +642,7 @@ struct CompletedMaterializationJob {
     validation_write: Option<(&'static str, ByteView, ByteView)>,
     /// A merge renders the whole merged graph, so its raw state stays valid under a newer status.
     merge: bool,
-    /// Whether everybody may read the document once its row says so with this graph.
+    /// Whether the event may open its document, which the finish decides.
     opens: bool,
     /// Whether the job wrote a hold that keeps refreshes to the graph.
     held: bool,
@@ -699,6 +703,8 @@ enum FinishedMaterializationJob {
         job_key: Vec<u8>,
         job: MetadataMaterializationRecord,
         status: MaterializationStatusRecord,
+        /// A merge that later events never make obsolete.
+        merge: bool,
     },
 }
 
@@ -748,7 +754,7 @@ struct FinishPlan {
 fn plan_rows(
     finished: Vec<FinishedMaterializationJob>,
     snapshot: &HashMap<Ulid, Status>,
-    records: &HashMap<Ulid, MetadataRegistryRecord>,
+    opened: Vec<MetadataRegistryRecord>,
     parked: &HashMap<(Ulid, Ulid), DeadLetterRecord>,
     (now_ms, mut sequences): (u64, HashMap<Ulid, Option<u64>>),
 ) -> Result<(FinishPlan, Vec<Ulid>), MetadataMaterializationError> {
@@ -759,6 +765,10 @@ fn plan_rows(
     let mut planned: HashMap<Ulid, MaterializationStatusRecord> = HashMap::new();
     let mut superseding: HashMap<Ulid, Ulid> = HashMap::new();
     let mut counted: BTreeMap<Ulid, u64> = BTreeMap::new();
+    for record in opened {
+        plan.writes.extend(registry_write_entries(&record)?);
+        plan.outcome.opened.push(record);
+    }
     for finished in finished {
         match finished {
             FinishedMaterializationJob::Completed(job) => {
@@ -774,21 +784,6 @@ fn plan_rows(
                     ready = newer.then_some(status.document_id);
                     if should_write_final(current, &status) {
                         ready = Some(status.document_id);
-                        let record = records.get(&status.document_id);
-                        // Only the graph of the newest event lets in the readers it names.
-                        if job.opens
-                            && let Some(record) = record.filter(|record| {
-                                !record.public && record.last_event_id == status.event_id
-                            })
-                        {
-                            let public = true;
-                            let record = MetadataRegistryRecord {
-                                public,
-                                ..record.clone()
-                            };
-                            plan.writes.extend(registry_write_entries(&record)?);
-                            plan.outcome.opened.push(record);
-                        }
                         superseding.insert(status.document_id, status.event_id);
                         plan.writes.extend(job.iri_index_writes);
                         plan.deletes.extend(job.link_deletes);
@@ -897,6 +892,7 @@ fn plan_rows(
                 job_key,
                 job,
                 status,
+                merge,
             } => {
                 let current = guard_status(snapshot, &planned, job.document_id);
                 let job_deletes = [
@@ -913,11 +909,12 @@ fn plan_rows(
                 ];
                 // An already-superseded job must not leave a dead letter behind:
                 // requeueing it later would resurrect an obsolete event.
-                if current.is_some_and(|current| retry_already_advanced(current, &job)) {
+                if current.is_some_and(|current| job_superseded(current, &job, merge)) {
                     plan.deletes.extend(job_deletes);
                     continue;
                 }
-                if should_write_final(current, &status) {
+                let newest = should_write_final(current, &status);
+                if newest {
                     plan.writes.push(materialization_status_entry(&status)?);
                 }
                 let previous = parked.get(&(job.document_id, job.event_id));
@@ -934,7 +931,9 @@ fn plan_rows(
                     error = status.last_error.as_deref().unwrap_or_default(),
                     "Parked metadata materialization job as dead letter"
                 );
-                planned.insert(status.document_id, status);
+                if newest {
+                    planned.insert(status.document_id, status);
+                }
             }
         }
     }
@@ -955,10 +954,20 @@ enum CommitStage {
     OldLinks(Box<StagedGraph>),
     OldReferences(Box<StagedGraph>),
     Read,
+    /// Whether a finished event knew every one that closed its document.
+    Opening(Opening),
     /// The first repository link of the node, for the documents whose status changed.
     Links(Vec<Ulid>),
     Written,
     Deleted,
+}
+
+/// A closed document whose public saves are finished: what they knew, and what closed it.
+#[derive(Debug, PartialEq)]
+struct Opening {
+    record: MetadataRegistryRecord,
+    events: BTreeSet<Ulid>,
+    rule: OpeningRule,
 }
 
 /// Settles one part of a set in one write transaction, which starts with the graphs it stages:
@@ -974,12 +983,15 @@ struct CommitFinishOperation {
     /// The documents of the staged graphs, which must not be deleted.
     created: BTreeSet<Ulid>,
     documents: BTreeSet<Ulid>,
-    /// The documents everybody may read once their graph is there.
-    public: BTreeSet<Ulid>,
+    /// The finished saves of each document that may open it.
+    public: BTreeMap<Ulid, BTreeSet<Ulid>>,
     parked: BTreeSet<(Ulid, Ulid)>,
     /// The documents of jobs that hold a capture.
     captures: BTreeSet<Ulid>,
     now_ms: u64,
+    values: Vec<Option<Value>>,
+    openings: Vec<Opening>,
+    opened: Vec<MetadataRegistryRecord>,
     plan: FinishPlan,
     stage: CommitStage,
 }
@@ -1037,7 +1049,8 @@ impl Operation for CommitFinishOperation {
                     None => self.store_graph(*graph),
                 }
             }
-            CommitStage::Read => self.plan(result.values()?),
+            CommitStage::Read => self.rows_read(result.values()?),
+            CommitStage::Opening(opening) => self.closings_read(opening, result),
             CommitStage::Links(changed) => {
                 let (links, _) = result.page()?;
                 if !links.is_empty() {
@@ -1075,10 +1088,13 @@ impl CommitFinishOperation {
             graphs: VecDeque::new(),
             created: BTreeSet::new(),
             documents: BTreeSet::new(),
-            public: BTreeSet::new(),
+            public: BTreeMap::new(),
             parked: BTreeSet::new(),
             captures: BTreeSet::new(),
             now_ms: 0,
+            values: Vec::new(),
+            openings: Vec::new(),
+            opened: Vec::new(),
             plan: FinishPlan::default(),
             stage: CommitStage::Read,
         }
@@ -1168,7 +1184,10 @@ impl CommitFinishOperation {
             self.documents.insert(document_id);
             match finished {
                 FinishedMaterializationJob::Completed(job) => {
-                    self.public.extend(job.opens.then_some(document_id));
+                    if let Some(status) = job.status.as_ref().filter(|_| job.opens) {
+                        let events = self.public.entry(document_id).or_default();
+                        events.insert(status.event_id);
+                    }
                     let captures = job.capture.is_some();
                     self.captures.extend(captures.then_some(document_id));
                 }
@@ -1183,7 +1202,7 @@ impl CommitFinishOperation {
             .documents
             .iter()
             .map(|document_id| status_read(*document_id));
-        let records = (self.public.iter()).map(|document_id| record_read(*document_id));
+        let records = (self.public.keys()).map(|document_id| record_read(*document_id));
         let dead_letters = (self.parked.iter()).map(|(document_id, event_id)| {
             let key = dead_letter_key(*document_id, *event_id);
             (DEAD_LETTER_KEYSPACE, key)
@@ -1198,6 +1217,65 @@ impl CommitFinishOperation {
             return self.plan(Vec::new());
         }
         Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    /// Takes out the closed documents that a finished save may open.
+    fn rows_read(&mut self, mut values: Vec<Option<Value>>) -> MaterializationTurn<CommitOutcome> {
+        let first = self.created.len() + self.documents.len();
+        let rows = values.drain(first..first + self.public.len());
+        for (events, row) in std::mem::take(&mut self.public).into_values().zip(rows) {
+            let row = row.map(|row| postcard::from_bytes(&row)).transpose();
+            let row: Option<MetadataRegistryRecord> = row.map_err(ConversionError::from)?;
+            let closed = row.filter(|row| !row.public);
+            self.openings.extend(closed.map(|record| Opening {
+                record,
+                events,
+                rule: OpeningRule::default(),
+            }));
+        }
+        self.values = values;
+        self.next_opening()
+    }
+
+    fn next_opening(&mut self) -> MaterializationTurn<CommitOutcome> {
+        match self.openings.pop() {
+            Some(opening) => Ok(self.log_page(opening, None)),
+            None => {
+                let values = std::mem::take(&mut self.values);
+                self.plan(values)
+            }
+        }
+    }
+
+    fn log_page(&mut self, opening: Opening, after: Option<Key>) -> Next<CommitOutcome> {
+        let prefix = event_log_prefix(opening.record.document_id);
+        self.stage = CommitStage::Opening(opening);
+        Next::Call(IoCall::Page {
+            space: EVENT_LOG_KEYSPACE,
+            prefix,
+            after,
+            limit: OPENING_PAGE_SIZE,
+        })
+    }
+
+    fn closings_read(
+        &mut self,
+        mut opening: Opening,
+        result: IoResult,
+    ) -> MaterializationTurn<CommitOutcome> {
+        let (rows, next) = result.page()?;
+        for (_, value) in rows {
+            let event = postcard::from_bytes(&value).map_err(ConversionError::from)?;
+            opening.rule.take(event, |id| opening.events.contains(&id));
+        }
+        if next.is_some() {
+            return Ok(self.log_page(opening, next));
+        }
+        if opening.rule.opens() {
+            opening.record.public = true;
+            self.opened.push(opening.record);
+        }
+        self.next_opening()
     }
 
     fn plan(&mut self, values: Vec<Option<Value>>) -> MaterializationTurn<CommitOutcome> {
@@ -1215,13 +1293,6 @@ impl CommitFinishOperation {
                 snapshot.insert(*document_id, status);
             }
         }
-        let mut records = HashMap::new();
-        for (document_id, value) in self.public.iter().zip(values.by_ref()) {
-            let record = value.map(|value| postcard::from_bytes(&value)).transpose();
-            if let Some(record) = record.map_err(ConversionError::from)? {
-                records.insert(*document_id, record);
-            }
-        }
         let mut parked = HashMap::new();
         for (target, value) in self.parked.iter().zip(values.by_ref()) {
             if let Some(record) = value.and_then(|value| postcard::from_bytes(&value).ok()) {
@@ -1236,7 +1307,8 @@ impl CommitFinishOperation {
         }
         let finished = std::mem::take(&mut self.finished);
         let counted = (self.now_ms, sequences);
-        let (plan, changed) = plan_rows(finished, &snapshot, &records, &parked, counted)?;
+        let opened = std::mem::take(&mut self.opened);
+        let (plan, changed) = plan_rows(finished, &snapshot, opened, &parked, counted)?;
         self.plan = plan;
         if changed.is_empty() {
             return self.write();
@@ -1436,6 +1508,7 @@ fn defer_materialization_job(
             job_key: job_key.to_vec(),
             job: job.clone(),
             status: materialization_failure_status(job, event, (message, failures), true, now_ms),
+            merge: merges(event),
         }
     } else {
         FinishedMaterializationJob::Rescheduled {

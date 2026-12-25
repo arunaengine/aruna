@@ -12,17 +12,20 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
     DATA_LINK_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, LINK_CHANGE_KEYSPACE,
     NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE,
+    VALIDATION_STATUS_KEYSPACE,
 };
 use aruna_core::metadata::api::{
     ExportMetadataResult, MetadataRawView, RoCrateExportView, UpdateDocumentMutation,
 };
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MetadataBatch, MetadataBatchSource, MetadataDot, MetadataQuadOp,
-    MetadataQueryResults, MetadataSearchHit,
+    CRATE_PROFILE_IRI, GraphLifecycleRecord, MetadataBatch, MetadataBatchSource, MetadataDot,
+    MetadataQuadOp, MetadataQueryResults, MetadataSearchHit, ProfileValidationState,
+    ProfileValidationStatus,
 };
 use aruna_core::shard_records::leave_records;
 use aruna_core::storage_entries::{
     create_event_key, create_projection_entries, graph_lifecycle_entry, metadata_document_key,
+    profile_validation_key,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::RealmId;
@@ -769,7 +772,9 @@ fn revisions(readers: &[bool]) -> Vec<Change> {
         {
             let (old_id, old_name) = named(turn - 1);
             let (old, new) = ((old_id, old_name.as_str()), (event_id, name.as_str()));
-            event.payload = rename_payload(&event.record.graph_iri, old, new, jsonld.clone());
+            let known: Vec<_> = (1..turn).map(|before| named(before).0).collect();
+            let crate_of = (jsonld.clone(), &known[..]);
+            event.payload = rename_payload(&event.record.graph_iri, old, new, crate_of);
         }
         event.record.public = *public;
         event.record.establishing_event_id = Ulid::from_parts(1_001, 1);
@@ -831,8 +836,8 @@ async fn readers_follow_graph() {
     }
 }
 
-// The newest row by time may belong to an event with a lower id, as when the clocks of two holders
-// differ. The graph of the higher id must not open the document that this row closed.
+// The change that closes a document may have a lower id than the save it closes, as when the clocks
+// of two holders differ. The graph of the higher id must not open the document.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn newest_row_decides() {
     let mut changes = revisions(&[false, true, false]);
@@ -840,13 +845,9 @@ async fn newest_row_decides() {
         event.event_id = Ulid::from_parts(2_000, 1);
         event.record.last_event_id = event.event_id;
     }
-    // A merge with a lower id leaves the row alone, but a checkpoint takes it.
-    if let Change::Event(event) = &mut changes[2] {
-        event.payload = MetadataEventPayload::Checkpoint { snapshot: None };
-    }
     let (node, realm_id) = revised_node(&changes).await;
     node.materialize(true).await;
-    assert!(!is_open(&node), "the newest row is private");
+    assert!(!is_open(&node), "the save did not know the closing");
     assert_eq!(open_names(&node, realm_id).await, [""; 0]);
 }
 
@@ -1258,6 +1259,68 @@ async fn left_document_returns() {
     for built in 0..3 {
         let (stayed, returned) = (run(false, built).await, run(true, built).await);
         returned.assert_same(&stayed, &format!("built at step {built}"));
+    }
+}
+
+// An opening that is built while the entry is aside keeps no text from before either: everybody
+// may read the document once it returns. The text before it comes from a public change that did not
+// know the document as closed, and the opening has a description too many for its Profile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aside_opening_forgets() {
+    let mut changes = revisions(&[false, true]);
+    let Some(Change::Event(mut opening)) = changes.pop() else {
+        panic!("a revision is an event");
+    };
+    let mut noted = create_event(document(1), Ulid::from_parts(1_001, 5), "readers");
+    noted.payload = mention(document(1), 3);
+    noted.record.establishing_event_id = Ulid::from_parts(1_001, 1);
+    (noted.record.updated_at_ms, noted.occurred_at_ms) = (1, 1);
+    assert!(noted.record.public);
+    changes.push(Change::Event(noted));
+    let placement = opening.record.placement;
+    let MetadataEventPayload::ApplyBatch { batch, .. } = &mut opening.payload else {
+        panic!("the second revision is a merge");
+    };
+    let (actor, counter) = (batch.actor, batch.counter);
+    let profile = format!("<{CRATE_PROFILE_IRI}>");
+    for (predicate, object) in [
+        ("<http://purl.org/dc/terms/conformsTo>", profile.as_str()),
+        ("<http://schema.org/description>", "\"One too many\""),
+    ] {
+        batch.ops.push(MetadataQuadOp::Add {
+            subject: format!("<{}>", batch.graph_iri),
+            predicate: predicate.to_string(),
+            object: object.to_string(),
+            dot: MetadataDot { actor, counter },
+        });
+    }
+    let opening = [Change::Event(opening)];
+    for (away, as_set) in [(false, true), (true, true), (true, false)] {
+        let (node, _) = revised_node(&changes).await;
+        node.materialize(true).await;
+        assert!(!is_open(&node));
+        node.receive(&opening).await;
+        assert!(node.follow_up(&opening).await);
+        if away {
+            move_aside(&node, document(1)).await;
+        }
+        node.materialize(as_set).await;
+        if away {
+            let enter = ShardRecordsOperation::new(REALM, placement);
+            let entered = drive(enter, &node.context).await;
+            entered.expect("the entry returns");
+        }
+        let key = (
+            VALIDATION_STATUS_KEYSPACE,
+            profile_validation_key(document(1)),
+        );
+        let verdict = MemoryStorage::rows(&node.storage).remove(&key).unwrap();
+        let verdict: ProfileValidationStatus = postcard::from_bytes(&verdict).unwrap();
+        assert_eq!(verdict.state, ProfileValidationState::Invalid);
+        let raw = node.raw(document(1)).await;
+        let raw = raw.expect("everybody may read the document");
+        let shown = ["secret 1", "open 2"].map(|name| raw.revision.jsonld.contains(name));
+        assert_eq!(shown, [false, true], "away: {away}, as a set: {as_set}");
     }
 }
 

@@ -152,7 +152,7 @@ impl<'a> EventReader<'a> {
         key: &[u8],
         value: &[u8],
     ) -> Result<MetadataEventRecord, RowError> {
-        let event: OldEvent = decode(value)?;
+        let mut event: OldEvent = decode(value)?;
         let document_id = event.record.document_id;
         if key != document_event_key(document_id, event.event_id).as_ref() {
             return Err(RowError::unreadable("its key names another event"));
@@ -185,6 +185,11 @@ impl<'a> EventReader<'a> {
                 };
                 if is_first && snapshot.is_none() {
                     self.stateless.push((document_id, event.record.placement));
+                }
+                // That state has the readers of now, and not those the edit gave it once.
+                let entry = metadata_document_key(document_id);
+                if is_first && let Some(entry) = self.old.get(DOCUMENT_INDEX_KEYSPACE, &entry)? {
+                    event.record.public = decode::<MetadataRegistryRecord>(&entry)?.public;
                 }
                 MetadataEventPayload::Checkpoint { snapshot }
             }
@@ -288,7 +293,7 @@ fn read_graphs(old: &OldNode) -> Result<CraqleNode, BackupError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::rows::NewRows;
     use super::super::tests::OldFolder;
     use super::*;
@@ -303,7 +308,7 @@ mod tests {
 
     /// The payloads that no release writes since 3.0.0-alpha.134, at their stored numbers.
     #[derive(Serialize)]
-    enum OldEdit {
+    pub(in crate::migrate) enum OldEdit {
         _Scaffold,
         _RoCrate,
         ReplaceRoCrate { jsonld: String },
@@ -312,7 +317,7 @@ mod tests {
     }
 
     /// The create of a document that has a graph, with its key.
-    fn first_create(old: &OldFolder) -> (Vec<u8>, OldEvent) {
+    pub(in crate::migrate) fn first_create(old: &OldFolder) -> (Vec<u8>, OldEvent) {
         let rows = node_rows(&old.from);
         let creates = rows
             .iter()
@@ -328,7 +333,12 @@ mod tests {
     }
 
     /// Adds `edit` to the document of `event`, `later` milliseconds after it.
-    fn add_edit(old: &OldFolder, event: &OldEvent, later: u64, edit: OldEdit) -> Vec<u8> {
+    pub(in crate::migrate) fn add_edit(
+        old: &OldFolder,
+        event: &OldEvent,
+        later: u64,
+        edit: OldEdit,
+    ) -> Vec<u8> {
         let event_id = Ulid::from_parts(event.event_id.timestamp_ms() + later, 1);
         let row = (
             event_id,
@@ -452,7 +462,9 @@ mod tests {
     #[test]
     fn old_edits_restate() {
         let old = OldFolder::new(named_kind(), 1);
-        let (_, event) = first_create(&old);
+        let (_, mut event) = first_create(&old);
+        // The edits gave the document other readers than its entry has now.
+        event.record.public = !event.record.public;
         let jsonld = || "{}".to_string();
         let edits = [
             OldEdit::ReplaceRoCrate { jsonld: jsonld() },
@@ -470,12 +482,15 @@ mod tests {
         assert!(new.notes[0].starts_with("3 edits"), "{:?}", new.notes);
         for (number, key) in edits.into_iter().enumerate() {
             let log = (EVENT_LOG_KEYSPACE.to_string(), key.clone());
-            let event: MetadataEventRecord = decode(&new.rows[&log]).unwrap();
-            let MetadataEventPayload::Checkpoint { snapshot } = event.payload else {
-                panic!("an old edit became {:?}", event.payload);
+            let restated: MetadataEventRecord = decode(&new.rows[&log]).unwrap();
+            assert_eq!(restated.restates(), number == 0);
+            let (record, then) = (restated.record, event.record.public);
+            let MetadataEventPayload::Checkpoint { snapshot } = restated.payload else {
+                panic!("an old edit became {:?}", restated.payload);
             };
-            // The first one holds the state, which the others do not change.
+            // The first one holds the state with its readers, which the others do not change.
             assert_eq!(snapshot.is_some(), number == 0);
+            assert_eq!(record.public == then, number > 0);
             assert!(snapshot.is_none_or(|snapshot| !snapshot.quads.is_empty()));
             let marker = (METADATA_CHECKPOINT_KEYSPACE.to_string(), key);
             assert_eq!(new.rows.get(&marker), Some(&Vec::new()));

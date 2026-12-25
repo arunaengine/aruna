@@ -5,13 +5,14 @@
 use super::MetadataListOrder::{Created, Recent};
 use super::*;
 use crate::metadata::path_claims::PathClaimsOperation;
-use aruna_core::metadata::MetadataEventPayload;
+use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload};
 use aruna_core::storage_entries::{
     create_projection_entries, pending_projection_entry, registry_delete_entries,
     registry_write_entries, stale_index_deletes,
 };
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::testing::batch_payload;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::write_entries;
@@ -341,9 +342,13 @@ async fn many_waiting_creates() {
 #[test]
 fn pending_holds_readers() {
     let mut row = record(group(1), 1, 10);
+    row.last_event_id = Ulid::from_parts(10, 1);
     for (before, after) in [(true, false), (false, true), (true, true)] {
         row.public = before;
         let mut waiting = update(&row, 20);
+        waiting.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+            jsonld: "{}".to_string(),
+        });
         waiting.record.public = after;
         let listed = changed(Some(row.clone()), &waiting).unwrap();
         assert_eq!(listed.last_event_id, waiting.event_id);

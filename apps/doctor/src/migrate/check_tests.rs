@@ -682,7 +682,12 @@ fn compares_restated_edits() {
     let (head, _) = postcard::take_from_bytes::<Head>(value).unwrap();
     let event_id = Ulid::from_parts(head.0.timestamp_ms() + 1, 1);
     let replaced = (2_u8, "{}", 7_u64);
-    let edit = encoded(&((event_id, &head.1, head.2, head.3), replaced)).unwrap();
+    // The entry has other readers by now, which the new form of the edit takes over.
+    let then = MetadataRegistryRecord {
+        public: !head.1.public,
+        ..head.1.clone()
+    };
+    let edit = encoded(&((event_id, then, head.2, head.3), replaced)).unwrap();
     let key = [&key[..16], &event_id.to_bytes()].concat();
     let row = (names::EVENT_LOG_KEYSPACE.to_string(), key);
     // The old release wrote a checkpoint of its own later.
@@ -693,8 +698,9 @@ fn compares_restated_edits() {
         quads: Vec::new(),
     };
     state.clock.0.insert(craqle::ActorId([5; 32]), 3);
+    let nobody = UserId::nil(head.1.realm_id);
     let written = |number: u8, state: Option<&GraphReplicaSnapshot>| {
-        encoded(&((later, &head.1, head.2, head.3), number, state, 8_u64)).unwrap()
+        encoded(&((later, &head.1, nobody, head.3), number, state, 8_u64)).unwrap()
     };
     let own = [&row.1[..16], &later.to_bytes()].concat();
     let own = (row.0.clone(), own);
@@ -738,10 +744,26 @@ fn compares_restated_edits() {
         found.len() == 1 && found[0].contains(&later.to_string()),
         "{found:?}"
     );
-    let (_, found) = checked("other", &|state| {
+    let (files, found) = checked("other", &|state| {
         state.clock.0.insert(craqle::ActorId([5; 32]), 1);
     });
     assert_eq!(found.len(), 1, "{found:?}");
+    // Other readers of the document itself are found by its entry.
+    let mut opened = new[1].clone();
+    let entry = metadata_registry_key(head.1.group_id, head.1.document_id).to_vec();
+    let entry = opened.get_mut(&(names::METADATA_INDEX_KEYSPACE.to_string(), entry));
+    let entry = entry.unwrap();
+    let mut record: MetadataRegistryRecord = decode(entry).unwrap();
+    record.public = !record.public;
+    *entry = encoded(&record).unwrap();
+    let folder = nodes[1].dir.path().join("opened");
+    write_rows(&folder, &opened);
+    let [first, _] = files;
+    let found = differences([first, nodes[1].check(&folder, "opened.json")]);
+    let document = format!("document {}: ", head.1.document_id);
+    let document = found.iter().find(|text| text.starts_with(&document));
+    let document = document.expect("a difference of the document");
+    assert!(document.contains("another content of record"), "{document}");
 }
 
 #[tokio::test]

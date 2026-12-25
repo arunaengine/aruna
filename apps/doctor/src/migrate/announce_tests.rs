@@ -5,6 +5,7 @@
 
 use super::super::admin_events::OpenChange;
 use super::super::compare::Comparison;
+use super::super::events::tests::{OldEdit, add_edit, first_create};
 use super::super::kinds::{Kind, kind_of};
 use super::super::rows::{NewRows, RowCount, Run};
 use super::super::tests::OldFolder;
@@ -616,6 +617,44 @@ fn late_clock_ordered() {
         .collect();
     assert_eq!(told.len(), events.len());
     assert_eq!(told[..2], [create.event_id, early.event_id]);
+}
+
+// The holders may have different graphs, so only the first one tells the graph that an edit from
+// before release 3.0.0-alpha.134 stands for, and not its author. It comes right behind the create.
+#[test]
+fn one_holder_restates() {
+    let folders = old_nodes();
+    let (_, create) = first_create(&folders[0]);
+    for folder in &folders {
+        let jsonld = "{}".to_string();
+        let ahead_ms = 1_000_000_000;
+        add_edit(
+            folder,
+            &create,
+            ahead_ms,
+            OldEdit::UpsertDataEntity { jsonld },
+        );
+    }
+    let tellers = |open: Option<ShardSet>| {
+        let mut nodes = Vec::new();
+        for folder in &folders {
+            let announced = Announced::of(folder, open.clone());
+            let told = announced.records.iter().filter_map(logged);
+            let told: Vec<_> = told
+                .filter(|event| event.record.document_id == create.record.document_id)
+                .collect();
+            if let Some(at) = told.iter().position(MetadataEventRecord::restates) {
+                assert!(at == 1 && told[0].is_create());
+                nodes.push(announced.node);
+            }
+        }
+        nodes
+    };
+    let agreed = tellers(Some(ShardSet::default()));
+    assert_eq!(agreed.len(), 1);
+    // Where the nodes disagree about the holders, each one tells it, so that it does not get lost.
+    let each = tellers(None);
+    assert!(each.len() > 1 && each.contains(&agreed[0]));
 }
 
 // A document from before the shard manifest is entered there, with its newest change.

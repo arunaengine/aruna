@@ -18,9 +18,8 @@ use aruna_core::keyspaces::{
     PENDING_PROJECTION_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataEffect,
-    MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
-    MetadataMaterializationRecord,
+    GraphLifecycleRecord, MaterializationStatusRecord, MetadataEffect, MetadataError,
+    MetadataEvent, MetadataEventPayload, MetadataEventRecord, MetadataMaterializationRecord,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::fence::WriteFence;
@@ -34,7 +33,7 @@ use aruna_core::storage_entries::{
     delete_projection_entry, document_event_key, document_job_entry, graph_lifecycle_key,
     logged_event_reads, logged_event_value, materialization_job_entry, materialization_status_key,
     metadata_document_key, pending_projection_key, pending_projection_target,
-    registry_delete_entries, shard_revision_value, stale_index_deletes,
+    registry_delete_entries, registry_write_entries, shard_revision_value, stale_index_deletes,
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::persistent_id::{PersistentIdMapping, persistent_id_key};
@@ -50,7 +49,7 @@ use crate::metadata::owned_events::{Owned, OwnedEventsOperation};
 use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::repository::{
     create_materialization_entries, create_outbox_entries, create_outbox_record, event_audit,
-    held_record, metadata_audit_key, schedule_materialization, schedule_projection,
+    event_record, metadata_audit_key, schedule_materialization, schedule_projection,
 };
 use aruna_core::errors::StorageReadError;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
@@ -879,28 +878,54 @@ impl ProjectEventsOperation {
         let superseded = (self.status_cache.get(&document_id))
             .and_then(Option::as_ref)
             .is_some_and(|status| status.event_id > current.event.event_id);
-        if superseded && let MetadataEventPayload::ApplyBatch { batch, .. } = &current.event.payload
-        {
-            let Some(result) = answer else {
-                return Ok(Flow::Call(metadata_call(MetadataEffect::ContainsDot {
+        let restates = current.event.restates();
+        let asks = match &current.event.payload {
+            MetadataEventPayload::ApplyBatch { batch, .. } if superseded => {
+                Some(metadata_call(MetadataEffect::ContainsDot {
                     graph_iri: current.event.record.graph_iri.clone(),
                     actor: batch.actor,
                     counter: batch.counter,
-                })));
+                }))
+            }
+            // The marker of its arrival goes with the job, so a replay joins its graph no second time.
+            _ if superseded && restates => {
+                let key = pending_projection_key(document_id, current.event.event_id);
+                Some(read_row(PENDING_PROJECTION_KEYSPACE, key))
+            }
+            _ => None,
+        };
+        if let Some(call) = asks {
+            let Some(result) = answer else {
+                return Ok(Flow::Call(call));
             };
-            if !dot_answer(result.event()?)? {
+            let is_missing = match restates {
+                true => result.value()?.is_some(),
+                false => !dot_answer(result.event()?)?,
+            };
+            if is_missing {
                 let job = MetadataMaterializationRecord::new(&current.event, self.now_ms);
                 self.writes.push(materialization_job_entry(&job)?);
                 self.writes.push(document_job_entry(&job)?);
                 self.late_graphs
                     .insert(current.event.record.graph_iri.clone());
                 self.needs_materialization_drain = true;
+                // Nobody who knew this closing can be built yet, so it always counts.
+                if current.event.closes()
+                    && let Some(open) = current.registry.clone().filter(|record| record.public)
+                {
+                    let closed = MetadataRegistryRecord {
+                        public: false,
+                        ..open
+                    };
+                    self.drop_stale(current, &closed);
+                    self.writes.extend(registry_write_entries(&closed)?);
+                    self.enter(closed);
+                }
                 return Ok(Flow::EventDone);
             }
         }
         let event_is_newer = current.registry.as_ref().is_none_or(|record| {
-            (current.event.record.updated_at_ms, current.event.event_id)
-                > (record.updated_at_ms, record.last_event_id)
+            (current.event.event_id, current.event.record.updated_at_ms) > record.freshness()
         });
         let holders_changed = holders_changed(current);
         current.needs_projection = current.registry.is_none()
@@ -1043,30 +1068,16 @@ impl ProjectEventsOperation {
             self.writes.extend(audited_entries(&source)?);
         }
         let audit = (!current.audited).then(|| event_audit(&event, message.as_deref()));
-        // An older event may still owe its outbox row or its job, but the newer entry stays. While
-        // the graph of an older private change is built, it lets nobody new in either.
-        let newer = (current.registry.as_ref()).filter(|stored| {
-            (stored.updated_at_ms, stored.last_event_id)
-                > (event.record.updated_at_ms, event.event_id)
-        });
-        let record = match (newer, self.has_graph(&event)) {
-            (Some(stored), _) => MetadataRegistryRecord {
-                public: stored.public && (event.record.public || !current.needs_materialization),
-                ..stored.clone()
+        // An older event may still owe its outbox row or its job, but the newer entry stays. One that
+        // closes the document lets nobody new in either while its graph is built.
+        let record = match &current.registry {
+            Some(newer) if newer.freshness() > event.record.freshness() => MetadataRegistryRecord {
+                public: newer.public && !(event.closes() && current.needs_materialization),
+                ..newer.clone()
             },
-            (None, true) => event.record.clone(),
-            (None, false) => {
-                let stored = current.registry.as_ref().or(current.moved.as_ref());
-                held_record(stored, &event.record)
-            }
+            stored => event_record(stored.as_ref().or(current.moved.as_ref()), &event),
         };
-        if let Some(stored) = &current.registry {
-            let stale = stale_index_deletes(stored, &record);
-            // An earlier event of this batch may have planned such a row, which must not return.
-            self.writes
-                .retain(|(space, key, _)| !stale.iter().any(|row| *row == (*space, key.clone())));
-            self.stale_rows.extend(stale);
-        }
+        self.drop_stale(current, &record);
         if current.needs_materialization {
             let status = MaterializationStatusRecord::pending(&event, self.now_ms);
             let job = MetadataMaterializationRecord::new(&event, self.now_ms);
@@ -1089,19 +1100,27 @@ impl ProjectEventsOperation {
             )?);
         }
         self.has_outboxes |= outbox.is_some();
-        self.registry_cache
-            .insert(document_id, Some(record.clone()));
-        self.projected_records.push(record);
+        self.enter(record);
         self.projected = self.projected.saturating_add(1);
         Ok(Flow::EventDone)
     }
 
-    /// Whether the graph shows exactly this event, so its readers need not wait for it.
-    fn has_graph(&self, event: &MetadataEventRecord) -> bool {
-        let status = self.status_cache.get(&event.record.document_id);
-        status.and_then(Option::as_ref).is_some_and(|status| {
-            status.event_id == event.event_id && status.state == MaterializationState::Materialized
-        })
+    /// Deletes the index rows of the stored entry that `record` leaves behind.
+    fn drop_stale(&mut self, current: &Current, record: &MetadataRegistryRecord) {
+        if let Some(stored) = &current.registry {
+            let stale = stale_index_deletes(stored, record);
+            // An earlier event of this batch may have planned such a row, which must not return.
+            self.writes
+                .retain(|(space, key, _)| !stale.iter().any(|row| *row == (*space, key.clone())));
+            self.stale_rows.extend(stale);
+        }
+    }
+
+    /// Notes the entry that the commit stores, for the events after it and the cache.
+    fn enter(&mut self, record: MetadataRegistryRecord) {
+        self.registry_cache
+            .insert(record.document_id, Some(record.clone()));
+        self.projected_records.push(record);
     }
 
     fn plan_tail(&mut self) {
@@ -1910,7 +1929,7 @@ fn journaled_rows(event: &MetadataEventRecord, source: &SourceEvent) -> [Row; 2]
 fn holders_changed(current: &Current) -> bool {
     let event = &current.event;
     (current.registry.as_ref()).is_some_and(|stored| {
-        (stored.updated_at_ms, stored.last_event_id) <= (event.record.updated_at_ms, event.event_id)
+        stored.freshness() <= (event.event_id, event.record.updated_at_ms)
             && stored.holder_node_ids != event.record.holder_node_ids
     })
 }

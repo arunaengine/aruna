@@ -27,7 +27,7 @@ use aruna_core::keyspaces::{
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
     EventSize, MetadataEffect, MetadataError, MetadataEvent, MetadataEventRecord,
-    MetadataLifecycleRecord, ProfileValidationState,
+    MetadataLifecycleRecord, OpeningRule, ProfileValidationState,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW, SourceEvent};
@@ -95,8 +95,19 @@ impl History {
     /// The event the registry shows.
     fn newest(&self) -> MetadataEventRecord {
         let events = self.events().into_iter();
-        let newest = events.max_by_key(|event| (event.record.updated_at_ms, event.event_id));
+        let newest = events.max_by_key(|event| event.record.freshness());
         newest.expect("an accepted document has a create")
+    }
+
+    /// Whether everybody may read the document once all its events are built.
+    fn is_open(&self) -> bool {
+        let mut rule = OpeningRule::default();
+        let events = self.events();
+        let closed = events.iter().any(MetadataEventRecord::closes);
+        events
+            .into_iter()
+            .for_each(|event| rule.take(event, |_| true));
+        !closed || rule.opens()
     }
 }
 
@@ -582,7 +593,7 @@ impl Holder {
         let (record, accepted) = rows.unwrap().expect("a registry row");
         assert_eq!(accepted, create);
         assert_eq!(record.last_event_id, newest.event_id);
-        assert_eq!(record.public, newest.record.public);
+        assert_eq!(record.public, history.is_open());
         let budget = RawLoadBudget::default();
         let read = RawEventsOperation::new(document_id, None, None, None, budget);
         let events = drive(read, &self.context).await.unwrap();

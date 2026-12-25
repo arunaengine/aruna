@@ -115,9 +115,13 @@ fn crate_named(graph_iri: &str, name: &str) -> String {
 }
 
 /// Revision `number` of a document. Four private ones, which name a secret, follow four public ones.
+fn revision_id(number: usize) -> Ulid {
+    Ulid::from_parts(number as u64 + 2, 1)
+}
+
 fn revision(record: &MetadataRegistryRecord, number: usize) -> ReviseOperation {
     let public = (number / 4).is_multiple_of(2);
-    let event_id = Ulid::from_parts(number as u64 + 2, 1);
+    let event_id = revision_id(number);
     let kind = if public { "open" } else { "secret" };
     ReviseOperation {
         record: MetadataRegistryRecord {
@@ -361,7 +365,8 @@ async fn receive(context: &DriverContext, record: &MetadataRegistryRecord, numbe
         Some(before) => {
             let old = (before.record.last_event_id, before.name.as_str());
             let new = (record.last_event_id, name.as_str());
-            rename_payload(&record.graph_iri, old, new, jsonld)
+            let earlier = (0..number).map(revision_id).collect::<Vec<_>>();
+            rename_payload(&record.graph_iri, old, new, (jsonld, &earlier))
         }
     };
     let event = MetadataEventRecord {
