@@ -655,6 +655,26 @@ async fn record_with(
     stored.record
 }
 
+// A workflow deleted after a caller read it starts no run any more.
+#[tokio::test]
+async fn deleted_workflow_refused() {
+    use aruna_core::keyspaces::WORKFLOW_KEYSPACE;
+    use aruna_core::structs::execution::workflow::workflow_key;
+
+    let runs = runs().await;
+    let mut record = runs.started().await;
+    record.run_id = Ulid::from_bytes([71; 16]);
+    let effect = aruna_core::effects::StorageEffect::Delete {
+        key_space: WORKFLOW_KEYSPACE,
+        key: workflow_key(runs.workflow_id),
+        txn_id: None,
+    };
+    let context = &runs.fixture.context;
+    context.storage_handle.send_storage_effect(effect).await;
+    let refused = drive(RecordRunOperation::new(record, None), context).await;
+    assert_eq!(refused, Err(CatalogError::NotFound));
+}
+
 /// Drops the run's job from its record, as a stop between submission and attachment leaves it.
 async fn detach(runs: &Runs, record: &WorkflowRunRecord) {
     use aruna_core::structs::execution::workflow_run::run_key;

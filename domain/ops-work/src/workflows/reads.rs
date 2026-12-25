@@ -6,25 +6,30 @@
 use std::collections::BTreeSet;
 
 use aruna_core::automation::keys::record_key as automation_key;
-use aruna_core::automation::record::Automation;
+use aruna_core::automation::record::{Automation, Lifecycle};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    AUTOMATIONS_KEYSPACE, WORKFLOW_KEYSPACE, WORKFLOW_SOURCE_KEYSPACE, WORKFLOW_VERSION_KEYSPACE,
+    AUTOMATIONS_KEYSPACE, WORKFLOW_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_SOURCE_KEYSPACE,
+    WORKFLOW_VERSION_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::execution::workflow::{
     StoredWorkflowLanguage, WorkflowRecord, WorkflowVisibility, workflow_key,
 };
+use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::types::{GroupId, Key};
 use ulid::Ulid;
 
 use super::{
-    Access, CatalogError, GroupAccessOperation, Need, ScanOperation, WorkflowAccessOperation,
-    access_answer, feature_answer, feature_call, page_of, scan_answer, version_rows,
+    Access, CatalogError, GroupAccessOperation, Need, SCAN_ROWS, ScanOperation,
+    WorkflowAccessOperation, access_answer, feature_answer, feature_call, page_of, scan_answer,
+    version_rows,
 };
+use crate::automations::autos_page;
 
 /// A workflow and whether the caller may change it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -340,17 +345,39 @@ impl Operation for PatchRowOperation {
 #[derive(Debug, PartialEq)]
 pub struct DeleteWorkflowOperation {
     auth: AuthContext,
+    node: NodeId,
     workflow_id: Ulid,
-    removing: bool,
+    step: RemoveStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum RemoveStep {
+    Access,
+    Automations(Box<WorkflowRecord>),
+    Runs,
+    Rows,
 }
 
 impl DeleteWorkflowOperation {
-    pub fn new(auth: &AuthContext, workflow_id: Ulid) -> Self {
+    pub fn new((auth, node): (&AuthContext, NodeId), workflow_id: Ulid) -> Self {
         Self {
             auth: auth.clone(),
+            node,
             workflow_id,
-            removing: false,
+            step: RemoveStep::Access,
         }
+    }
+
+    // Read before the transaction that deletes: read inside it, every run that writes its row
+    // meanwhile would end the delete with a conflict.
+    fn check_runs(&mut self, after: Option<Key>) -> Next<()> {
+        self.step = RemoveStep::Runs;
+        Next::Call(IoCall::Page {
+            space: WORKFLOW_RUN_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after,
+            limit: SCAN_ROWS,
+        })
     }
 }
 
@@ -364,24 +391,74 @@ impl Operation for DeleteWorkflowOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, CatalogError> {
-        if self.removing {
-            return Ok(Next::Done(result.child::<(), CatalogError>()??));
+        match std::mem::replace(&mut self.step, RemoveStep::Rows) {
+            RemoveStep::Access => {
+                let (workflow, _) = result.child::<(WorkflowRecord, Access), CatalogError>()??;
+                self.step = RemoveStep::Automations(Box::new(workflow));
+                Ok(Next::Call(autos_page(None)))
+            }
+            RemoveStep::Automations(workflow) => {
+                let (rows, next) = result.page()?;
+                for (_, value) in rows {
+                    if needs_workflow(&Automation::from_bytes(&value)?, &workflow) {
+                        return Err(CatalogError::Conflict(
+                            "an automation runs the workflow; delete the automation or take the \
+                             workflow out of it. Automations of other groups count while the \
+                             workflow is public"
+                                .into(),
+                        ));
+                    }
+                }
+                if next.is_some() {
+                    self.step = RemoveStep::Automations(workflow);
+                    return Ok(Next::Call(autos_page(next)));
+                }
+                Ok(self.check_runs(None))
+            }
+            RemoveStep::Runs => {
+                let (rows, next) = result.page()?;
+                for (_, value) in rows {
+                    let run = WorkflowRunRecord::from_bytes(&value)?;
+                    // Another node drives its own runs with its own copy of the workflow.
+                    let here = run.workflow_id == self.workflow_id && run.node_id == self.node;
+                    if here && run.state.is_active() {
+                        return Err(CatalogError::Conflict(
+                            "a run of the workflow has not ended; wait for it or cancel it".into(),
+                        ));
+                    }
+                }
+                if next.is_some() {
+                    return Ok(self.check_runs(next));
+                }
+                let rows = DeleteRowsOperation {
+                    workflow_id: self.workflow_id,
+                    now_ms: 0,
+                    keys: Vec::new(),
+                    unlink: None,
+                    step: DeleteStep::ReadWorkflow,
+                };
+                Ok(Next::Call(IoCall::child(rows)))
+            }
+            RemoveStep::Rows => Ok(Next::Done(result.child::<(), CatalogError>()??)),
         }
-        result.child::<(WorkflowRecord, Access), CatalogError>()??;
-        self.removing = true;
-        let rows = DeleteRowsOperation {
-            workflow_id: self.workflow_id,
-            now_ms: 0,
-            keys: Vec::new(),
-            unlink: None,
-            step: DeleteStep::ReadWorkflow,
-        };
-        Ok(Next::Call(IoCall::child(rows)))
     }
 
     fn expected_error(error: &CatalogError) -> bool {
-        matches!(error, CatalogError::NotFound | CatalogError::Forbidden)
+        error.is_expected()
     }
+}
+
+/// Whether `automation` may still start a run of `workflow`.
+fn needs_workflow(automation: &Automation, workflow: &WorkflowRecord) -> bool {
+    let live = matches!(
+        automation.lifecycle,
+        Lifecycle::WaitingForApproval | Lifecycle::Active | Lifecycle::Paused
+    );
+    let allowed = automation.group_id == workflow.group_id
+        || workflow.visibility == WorkflowVisibility::Public;
+    let pending = automation.pending.as_ref().map(|change| &change.spec);
+    let mut specs = std::iter::once(&automation.spec).chain(pending);
+    live && allowed && specs.any(|spec| spec.runs_workflow(workflow.workflow_id))
 }
 
 #[derive(Debug, PartialEq)]
