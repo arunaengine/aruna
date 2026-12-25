@@ -747,6 +747,40 @@ async fn lease_expiry_reported() {
     assert_eq!(harness.run(ops).await.sequence(), 0);
 }
 
+// A client cannot renew its lease while the server still runs a request of it, so a close that
+// takes longer than the lease ends no other open of the client.
+#[tokio::test(start_paused = true)]
+async fn running_request_renews() {
+    let mut harness = Harness::new().await;
+    let held = harness.open("held").await;
+    let closing = harness.open("data").await;
+    let file = harness.backend.state.lock().next_object - 1;
+    harness.backend.state.lock().gated = Some(file);
+    let handle = harness.handle(&harness.fixture.export, file);
+    let ops = harness.ops().putfh(&handle).close(&closing);
+    let late = harness.now + LEASE + Duration::from_secs(1);
+    let sweeping = async {
+        harness.backend.reached.notified().await;
+        // The sweep itself waits when it closes the same file once more.
+        let sweep = harness.engine.sweep(late);
+        let _ = tokio::time::timeout(Duration::from_secs(60), sweep).await;
+        harness.backend.state.lock().gated = None;
+        harness.backend.gate.notify_one();
+    };
+    let (closed, ()) = tokio::join!(harness.run(ops), sweeping);
+    assert_eq!(closed.status, 0);
+    let ops = harness.ops().test_stateids(&[held]);
+    let mut result = harness.run(ops).await;
+    assert_eq!(result.sequence(), 0, "the client lost state");
+    assert_eq!(result.next(NfsOp4::TestStateid), 0);
+    assert_eq!(result.u32(), 1);
+    assert_eq!(result.u32(), 0, "the other open stays");
+    harness.engine.sweep(late + LEASE * 2).await;
+    let ops = harness.ops().test_stateids(&[held]);
+    let flags = harness.run(ops).await.sequence();
+    assert_eq!(flags, sequence_flag::EXPIRED_ALL, "a silent client expires");
+}
+
 // Deleting one binding revokes only its state, reported as admin revocation.
 #[tokio::test]
 async fn binding_revocation_scoped() {
