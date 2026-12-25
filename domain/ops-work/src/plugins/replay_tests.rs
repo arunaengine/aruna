@@ -548,3 +548,68 @@ mod replay_pass {
         assert_eq!(plans.next(answer), Ok(Next::Done(0)));
     }
 }
+
+#[tokio::test]
+async fn narrowed_drops_replay() {
+    // Narrowing grants while a widening replay is queued must not let the old replay
+    // overwrite the narrowed coverage row.
+    let fixture = aruna_test_harness::plugins::Fixture::new().await;
+    let install = installed(&fixture).await;
+    let (local, now, auth) = (
+        fixture.actor.node_id,
+        unix_timestamp_millis(),
+        fixture.auth(),
+    );
+    let base = created(&install, "").1;
+    let id = install.install_id;
+    let grant = |paths: &[&str]| scoped(paths.iter().map(|p| format!("{base}/{p}")).collect());
+    set_grants(
+        &fixture.ctx,
+        &fixture.actor,
+        &auth,
+        id,
+        &grant(&["A/**", "B/**"]),
+    )
+    .await
+    .unwrap();
+    let rev2 = config(&fixture).await;
+    plan_replays(&fixture.ctx, &rev2, local, now, no_clock)
+        .await
+        .unwrap();
+    run_replays(&fixture.ctx, now, (JOURNAL_PAGE, usize::MAX))
+        .await
+        .unwrap();
+    set_grants(
+        &fixture.ctx,
+        &fixture.actor,
+        &auth,
+        id,
+        &grant(&["A/**", "B/**", "C/**"]),
+    )
+    .await
+    .unwrap();
+    let rev3 = config(&fixture).await;
+    assert_eq!(
+        plan_replays(&fixture.ctx, &rev3, local, now, no_clock).await,
+        Ok(1)
+    );
+    set_grants(&fixture.ctx, &fixture.actor, &auth, id, &grant(&["A/**"]))
+        .await
+        .unwrap();
+    let rev4 = config(&fixture).await;
+    assert_eq!(
+        plan_replays(&fixture.ctx, &rev4, local, now, no_clock).await,
+        Ok(0)
+    );
+    run_replays(&fixture.ctx, now, (JOURNAL_PAGE, usize::MAX))
+        .await
+        .unwrap();
+    let key = row_key(COVERAGE_ROW, id);
+    let stored = Txn::direct(&fixture.ctx)
+        .read(PLUGIN_REPLAYS_KEYSPACE, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    let row: CoverageRow = decode(&stored).unwrap();
+    assert_eq!(row.revision, rev4.installs[0].revision);
+}

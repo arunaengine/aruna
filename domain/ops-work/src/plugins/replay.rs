@@ -438,6 +438,8 @@ pub(crate) enum ReplayPlan {
 pub(crate) struct PlanReplay {
     install: PluginInstall,
     target: Option<Target>,
+    /// The coverage row to write once the replay of an older revision is deleted.
+    coverage: Option<CoverageRow>,
     writing: bool,
 }
 
@@ -446,8 +448,16 @@ impl PlanReplay {
         Self {
             install,
             target: Some(target),
+            coverage: None,
             writing: false,
         }
+    }
+
+    fn write(&mut self, coverage: &CoverageRow) -> Result<Next<ReplayPlan>, StoreError> {
+        self.writing = true;
+        let key = row_key(COVERAGE_ROW, self.install.install_id);
+        let row = row_of(PLUGIN_REPLAYS_KEYSPACE, key, encode(coverage)?);
+        Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }
 
@@ -466,6 +476,10 @@ impl Operation for PlanReplay {
             done(answer)?;
             return Ok(Next::Done(ReplayPlan::Nothing));
         }
+        if let Some(coverage) = self.coverage.take() {
+            done(answer)?;
+            return self.write(&coverage);
+        }
         let rows = answer.child::<(Option<CoverageRow>, Option<ReplayRow>), StoreError>()??;
         let (row, task) = rows;
         let target = self.target.take().ok_or(IoError::Unfinished)?;
@@ -475,6 +489,7 @@ impl Operation for PlanReplay {
             coverage: target.coverage.clone(),
             note: None,
         };
+        let queued = task.is_some();
         if task.is_some_and(|task| task.next.revision == next.revision) {
             return Ok(Next::Done(ReplayPlan::Nothing));
         }
@@ -483,10 +498,16 @@ impl Operation for PlanReplay {
             if !row.is_some_and(|row| row.revision != next.revision) {
                 return Ok(Next::Done(ReplayPlan::Nothing));
             }
-            self.writing = true;
-            let key = row_key(COVERAGE_ROW, self.install.install_id);
-            let coverage = row_of(PLUGIN_REPLAYS_KEYSPACE, key, encode(&next)?);
-            return Ok(Next::Call(IoCall::Write(vec![coverage])));
+            if !queued {
+                return self.write(&next);
+            }
+            // The replay of an older revision would put its wider coverage back at its end.
+            self.coverage = Some(next);
+            let replay = row_key(REPLAY_ROW, self.install.install_id);
+            return Ok(Next::Call(delete_call(vec![(
+                PLUGIN_REPLAYS_KEYSPACE,
+                replay,
+            )])));
         };
         Ok(Next::Done(ReplayPlan::Start {
             target: Box::new(target),
