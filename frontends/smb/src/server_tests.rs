@@ -4,19 +4,22 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::access::{FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, GENERIC_WRITE};
+use crate::access::{
+    DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, GENERIC_WRITE, INFO_FILE,
+};
 use crate::backend::ObjectKind;
 use crate::crypto::{
     CIPHER_AES128_CCM, CIPHER_AES256_CCM, CIPHER_AES256_GCM, Cipher, HASH_SHA512, SIGNING_HMAC,
     Signing,
 };
+use crate::info::class;
 use crate::messages::{LOCK_EXCLUSIVE, LOCK_IMMEDIATE, LOCK_UNLOCK};
 use crate::spnego::{ClientToken, NTLMSSP_OID, parse_client};
 use crate::testing::{
     ACCESS_KEY, BUCKET, MockBackend, Response, SECRET, TestClient, Wrapping, close_body,
     connect_body, create_body, default_contexts, list_context, lock_body, logged_in,
-    negotiate_request, ntlm_negotiate, principal, read_body, runtime, seeded, setup_body, start,
-    test_limits, tight_limits, write_body,
+    negotiate_request, ntlm_negotiate, principal, read_body, rename_buffer, runtime, seeded,
+    set_body, setup_body, start, test_limits, tight_limits, write_body,
 };
 use crate::wire::{FLAG_SIGNED, FileId, RELATED_FILE, utf16_bytes};
 use proptest::collection::vec;
@@ -604,6 +607,100 @@ async fn compound_lock_cancel() {
         .map(|part| Header::decode(part).expect("header").status)
         .collect();
     assert_eq!(statuses, vec![status::SUCCESS, status::CANCELLED]);
+}
+
+/// Runs `command` on a file whose backend call waits. The client gets an interim answer, an ECHO
+/// is answered meanwhile, and a CANCEL does not end the work.
+async fn slow_change(command: Command) {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("slow", ObjectKind::File, b"data");
+    let access = DELETE | FILE_WRITE_DATA;
+    let file = client.create("slow", access, OPEN, 0).await.file_id();
+    backend.state.lock().gated = Some("slow".to_owned());
+    let body = match command {
+        Command::Close => close_body(file, 0),
+        Command::SetInfo => {
+            let target = rename_buffer(false, "moved");
+            set_body(INFO_FILE, class::RENAME, file, &target)
+        }
+        _ => create_body("slow", access, OPEN, 0),
+    };
+    let answer = tokio::time::timeout(Duration::from_secs(60), client.call(command, &body)).await;
+    let interim = answer.unwrap_or_else(|_| panic!("a slow {command:?} gets no interim answer"));
+    assert_eq!(interim.status(), status::PENDING);
+    let cancel = Header {
+        command: Command::Cancel.code(),
+        flags: FLAG_ASYNC,
+        message_id: interim.header.message_id,
+        async_id: interim.header.async_id,
+        session_id: client.session_id,
+        ..Header::default()
+    };
+    let empty = crate::messages::empty_body();
+    client
+        .send_sealed(&TestClient::message(&cancel, &empty))
+        .await;
+    let echo = client.call(Command::Echo, &empty).await;
+    assert_eq!(echo.header.command, Command::Echo.code());
+    assert_eq!(echo.status(), status::SUCCESS);
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    let last = client.receive().await.expect("final response");
+    assert_eq!(last.header.message_id, interim.header.message_id);
+    assert_eq!(
+        last.status(),
+        status::SUCCESS,
+        "{command:?} runs to its end"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_close_waits() {
+    slow_change(Command::Close).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_rename_waits() {
+    slow_change(Command::SetInfo).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_create_waits() {
+    slow_change(Command::Create).await;
+}
+
+/// A client that renames with one compound still gets its other requests answered meanwhile.
+#[tokio::test(start_paused = true)]
+async fn slow_compound_waits() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("slow", ObjectKind::File, b"data");
+    backend.state.lock().gated = Some("slow".to_owned());
+    let header = client.header(Command::Create, 1);
+    let create = TestClient::message(&header, &create_body("slow", DELETE, OPEN, 0));
+    let target = rename_buffer(false, "moved");
+    let body = set_body(INFO_FILE, class::RENAME, RELATED_FILE, &target);
+    let rename = related(&mut client, Command::SetInfo, &body);
+    let close = related(&mut client, Command::Close, &close_body(RELATED_FILE, 0));
+    client
+        .send_sealed(&wire::join_compound(vec![create, rename, close]))
+        .await;
+    let empty = crate::messages::empty_body();
+    let echo = client.call(Command::Echo, &empty);
+    let echo = tokio::time::timeout(Duration::from_secs(60), echo).await;
+    let echo = echo.expect("a slow compound leaves the connection free");
+    assert_eq!(echo.header.command, Command::Echo.code());
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    let response = client.receive().await.expect("compound response");
+    let parts = wire::split_compound(&response.raw).expect("compound splits");
+    assert_eq!(parts.len(), 3);
+    for part in parts {
+        assert_eq!(
+            Header::decode(part).expect("header").status,
+            status::SUCCESS
+        );
+    }
+    assert_eq!(backend.data("moved"), Some(b"data".to_vec()));
 }
 
 #[tokio::test]
