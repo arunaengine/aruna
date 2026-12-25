@@ -429,7 +429,13 @@ fn kept_start(run: &str, pages: &[RunLogPage]) -> usize {
                     {
                         done = usize::MAX;
                     }
-                    Some("finished") if change_json["retried"] != true => done += 1,
+                    // The tasks that a stop cut off are reported as finished, too.
+                    Some("finished")
+                        if change_json["retried"] != true
+                            && change_json["error"] != "cancelled" =>
+                    {
+                        done += 1;
+                    }
                     _ => {}
                 }
             }
@@ -571,13 +577,19 @@ mod tests {
     fn page(entries: &[(&str, bool)]) -> RunLogPage {
         let entries = entries.iter().enumerate().map(|(seq, (kind, retried))| {
             let seq = seq as u64;
+            let (kind, error) = match kind.split_once(' ') {
+                Some((kind, error)) => (kind, Some(error)),
+                None => (*kind, None),
+            };
             match kind.strip_prefix("run-") {
                 Some(_) => RunLogEntry::Begin {
                     run_start_json: json!({ "id": kind }),
                 },
                 None => RunLogEntry::Change {
                     seq,
-                    change_json: json!({ "change": kind, "retried": retried, "stopped": retried }),
+                    change_json: json!({
+                        "change": kind, "error": error, "retried": retried, "stopped": retried
+                    }),
                 },
             }
         });
@@ -622,13 +634,15 @@ mod tests {
         let first = page(&[("run-1", false), done, ("finished", true), done]);
         let early = page(&[("run-1", false), ("finished", true)]);
         let stopped = page(&[("run-1", false), done, ("ended", true)]);
+        let cut = ("finished cancelled", false);
+        let cut_off = page(&[("run-1", false), done, cut, cut, ("ended", true)]);
         let ended = page(&[("run-1", false), done, ("ended", false)]);
         let kept = |last: &RunLogPage| {
             let pages = [source.clone(), first.clone(), last.clone()];
             assert_eq!(lineage_pages("run-1", &pages), &pages[..1]);
             kept_start("run-1", &pages)
         };
-        assert_eq!((kept(&early), kept(&stopped)), (1, 1));
+        assert_eq!((kept(&early), kept(&stopped), kept(&cut_off)), (1, 1, 1));
         assert_eq!((kept(&first), kept(&ended)), (2, 2));
     }
 }
