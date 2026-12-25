@@ -7,7 +7,9 @@ use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::routes::onboarding::{authorize_onboarding_admin, enrollment_status};
 use crate::server::state::ServerState;
 use aruna_core::errors::StorageError;
-use aruna_core::structs::identity::auth::{Actor, AuthContext};
+use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
+use aruna_ops_identity::auth::check_permissions::CheckPermissionsConfig;
+use aruna_ops_identity::auth::checked_write::CheckedWrite;
 use aruna_ops_identity::device_node::remove_node::{
     DeviceEvictionScope, RemoveNodeConfig, RemoveNodeError, RemoveNodeOperation,
 };
@@ -305,9 +307,15 @@ async fn evict_node(
         scope,
         enrollments,
     };
+    // The right to remove a device of somebody else has to last until the removal is stored.
+    let check = (scope == DeviceEvictionScope::RealmAdmin).then(|| CheckPermissionsConfig {
+        auth_context: auth.clone(),
+        path: format!("/{}/admin/onboarding", auth.realm_id),
+        required_permission: Permission::WRITE,
+    });
     // Inbound config changes write the rows the removal reads, so a lost commit reruns it.
-    let removal = || RemoveNodeOperation::new(config.clone());
-    drive_retry(removal, &state.get_ctx(), node_id.as_bytes())
+    let removal = || CheckedWrite::new(check.clone(), RemoveNodeOperation::new(config.clone()));
+    let removed = drive_retry(removal, &state.get_ctx(), node_id.as_bytes())
         .await
         .map_err(|err| match err {
             RemoveNodeError::DeviceNotFound { .. } | RemoveNodeError::ConfigMissing => {
@@ -322,7 +330,7 @@ async fn evict_node(
             }
             other => ServerError::InternalError(other.into()),
         })?;
-    Ok(())
+    removed.map(drop).ok_or(ServerError::Forbidden)
 }
 
 /// Every enrollment whose secret the node claimed, so an eviction retires them all.

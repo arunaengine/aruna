@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use aruna_coordinator::{ServeError, ServeOptions, serve_streams};
 use aruna_workflow_contract::host::{
-    ListEntry, StartTask, StorageEntry, TaskFinished, TaskOutput, UploadReceipt,
+    DirectoryFile, ListEntry, StartTask, StorageEntry, TaskFinished, TaskOutput, UploadReceipt,
 };
 use aruna_workflow_contract::message::RunFinishedPayload;
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
@@ -162,6 +162,12 @@ pub enum TaskMode {
 /// The fake node: its storage, uploads, run log and tasks.
 pub struct MockNode {
     pub mode: TaskMode,
+    /// The code other than 0 that every tool ends with and its task accepts.
+    pub accepted_code: Option<i32>,
+    /// Every output of a task lies on another node.
+    pub away: bool,
+    /// The content of every output, in place of one that names its task.
+    pub content: Option<&'static str>,
     pub files: HashMap<String, Vec<u8>>,
     uploads: HashMap<String, (String, Vec<u8>)>,
     pub log: Vec<RunLogEntry>,
@@ -183,6 +189,9 @@ impl MockNode {
     pub fn new(mode: TaskMode) -> MockNode {
         MockNode {
             mode,
+            accepted_code: None,
+            away: false,
+            content: None,
             files: HashMap::new(),
             uploads: HashMap::new(),
             log: Vec::new(),
@@ -412,22 +421,33 @@ impl MockNode {
             if expected.pattern == "cwl.output.json" {
                 continue;
             }
-            let address = format!("aruna://object/{}-{index}", task.name);
-            let content = format!("output {} of {}\n", expected.pattern, task.step_id);
+            let query = if self.away { "?node=peer" } else { "" };
+            let address = format!("aruna://object/{}-{index}{query}", task.name);
+            let content = match self.content {
+                Some(content) => content.to_owned(),
+                None => format!("output {} of {}\n", expected.pattern, task.step_id),
+            };
+            // An output of this name is a folder with one file.
+            let inside = (expected.pattern.trim_end_matches('/') == "dir").then(|| DirectoryFile {
+                path: "in.txt".into(),
+                address: address.clone(),
+                size: content.len() as u64,
+            });
             self.files
                 .insert(address.clone(), content.clone().into_bytes());
             outputs.push(TaskOutput {
-                path: expected.pattern.clone(),
-                directory: false,
+                path: expected.pattern.trim_end_matches('/').to_owned(),
+                directory: inside.is_some(),
                 address,
                 digest: None,
                 size: content.len() as u64,
-                files: Vec::new(),
+                files: inside.into_iter().collect(),
                 files_token: None,
             });
         }
         TaskFinished {
             exit_code: Some(0),
+            accepted_code: self.accepted_code,
             outputs,
             stdout_tail: format!("ran {}\n", task.name).into_bytes(),
             started: Some(1_700_000_000.5),

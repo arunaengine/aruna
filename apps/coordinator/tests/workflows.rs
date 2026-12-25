@@ -50,6 +50,54 @@ workflow {
 }
 "#;
 
+/// Two tasks, one after the other, whose files a third one reads.
+pub const EQUAL_FILES: &str = r#"process EARLY {
+    container 'debian:stable-slim'
+    publishDir 'early'
+
+    output:
+    path 'done.txt', emit: done
+    path 'dir', emit: dir
+
+    script:
+    "touch done.txt"
+}
+
+process LATE {
+    container 'debian:stable-slim'
+    publishDir 'late'
+
+    input:
+    path early
+
+    output:
+    path 'done.txt'
+
+    script:
+    "touch done.txt"
+}
+
+process READ {
+    container 'debian:stable-slim'
+
+    input:
+    path early, stageAs: 'early.txt'
+    path late, stageAs: 'late.txt'
+    path folder
+    path merged
+
+    script:
+    "cat *.txt"
+}
+
+workflow {
+    EARLY()
+    LATE(EARLY.out.done)
+    merged = LATE.out.collectFile(name: 'merged.txt')
+    READ(EARLY.out.done, LATE.out, EARLY.out.dir, merged)
+}
+"#;
+
 pub const SNAKEMAKE: &str = r#"workdir: workflow.basedir
 
 GREETINGS = ["Hello", "Hola"]

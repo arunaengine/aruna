@@ -266,6 +266,41 @@ async fn user_secret_readback() {
     assert!(!serde_json::to_string(&own).unwrap().contains(CANARY));
 }
 
+// The right went away after the check of the route, which these calls do not repeat. The write asks
+// again. A refused call stored nothing, else the name would be taken for the admin.
+#[tokio::test]
+async fn lost_right_refused() {
+    let (_dir, state, admin) = setup_state().await;
+    let [owner, member] = [0; 2].map(|_| UserId::local(Ulid::generate(), state.get_realm_id()));
+    let config = CreateGroupConfig {
+        actor: Actor {
+            node_id: state.get_node_id(),
+            user_id: owner,
+            realm_id: state.get_realm_id(),
+        },
+        display_name: "secret group".to_string(),
+        owner_cap: None,
+    };
+    let created = drive(CreateGroupOperation::new(config), &state.get_ctx()).await;
+    let group = SecretOwner::Group(created.unwrap().0.group_id);
+    let check = |answer: ServerResult<()>, is_allowed| match is_allowed {
+        true => assert!(answer.is_ok(), "{answer:?}"),
+        false => assert!(matches!(answer, Err(ServerError::Forbidden)), "{answer:?}"),
+    };
+    let secret = |name| create_change(create(name).0).unwrap();
+    for user in [member, owner, admin] {
+        let auth = auth(&state, user);
+        let node = node::change(&state, &auth, secret("a")).await;
+        check(node.map(drop), user == admin);
+        let realm = realm::change(&state, &auth, secret("a")).await;
+        check(realm.map(drop), user == admin);
+        // The right of the group or the one of the realm is enough here.
+        let name = if user == owner { "b" } else { "a" };
+        let stored = owner_change(&state, &auth, group, secret(name), false).await;
+        check(stored.map(drop), user != member);
+    }
+}
+
 #[tokio::test]
 async fn group_secret_managers() {
     let (_dir, state, admin) = setup_state().await;

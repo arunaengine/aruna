@@ -15,7 +15,7 @@ use super::parked_requeue::{RequeueJobOperation, RequeueParkedOperation};
 use super::tests::create_event;
 use super::{
     CommitFinishOperation, CompletedMaterializationJob, FinishedMaterializationJob, GroupJobs,
-    GroupJobsOperation, JobGroupOperation, MATERIALIZATION_PAGE_SIZE,
+    GroupJobsOperation, JobGroupOperation, MATERIALIZATION_FINISH_CHUNK, MATERIALIZATION_PAGE_SIZE,
     MaterializationBatchOperation, MaterializationGroupOutcome, MaterializationTurn,
     MetadataDrainResult, MetadataMaterializationError, NextTimerOperation,
     ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, event_read, graph_call, sidecar_read,
@@ -448,6 +448,7 @@ fn materialized(raw_revision: Option<MetadataRawRevision>) -> MaterializedCreate
         raw_revision,
         raw_state_write: state_write,
         validation_write: None,
+        newest: ids().1,
     }
 }
 
@@ -762,6 +763,39 @@ fn finishing() -> MaterializationBatchOperation {
     };
     assert!(is_child(&batch.next(group_answer(outcome))));
     batch
+}
+
+// Every finish takes whole documents, also when one of them has more jobs than a finish has room.
+#[test]
+fn finish_keeps_documents() {
+    let mut batch = MaterializationBatchOperation::new(GitNode::default(), 2, true);
+    batch.first().unwrap();
+    let scanned: DueJobs = (vec![(job_key(), job(1))], false, None);
+    batch.next(child(Ok::<_, Error>(scanned))).unwrap();
+    let finished = |document: u128, count: usize| {
+        let document_id = Ulid::from_parts(31, document);
+        let jobs = (0..count).map(move |event| {
+            let event_id = Ulid::from_parts(32, event as u128);
+            let job = MetadataMaterializationRecord {
+                document_id,
+                event_id,
+                ..job(1)
+            };
+            let key = materialization_job_key(&job).to_vec();
+            CompletedMaterializationJob::without_rows(key, sidecar_key(), None)
+        });
+        jobs.map(FinishedMaterializationJob::Completed)
+    };
+    let outcome = MaterializationGroupOutcome {
+        finished: finished(1, 2)
+            .chain(finished(2, MATERIALIZATION_FINISH_CHUNK + 1))
+            .chain(finished(3, 1))
+            .collect(),
+        ..MaterializationGroupOutcome::default()
+    };
+    assert!(is_child(&batch.next(group_answer(outcome))));
+    let left: Vec<_> = batch.chunks.iter().map(Vec::len).collect();
+    assert_eq!(left, [1], "the first finish took both other documents");
 }
 
 fn scheduled(key: TaskKey) -> IoResult {
