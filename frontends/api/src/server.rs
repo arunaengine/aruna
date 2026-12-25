@@ -551,6 +551,10 @@ mod tests {
         assert_eq!((status, body["code"].as_str()), (400, Some("Bad request")));
         assert!(body["error"].as_str().unwrap().contains("limit"), "{body}");
 
+        let resolve = "/api/v1/resolve/example?here=invalid";
+        let (status, body) = answer(Method::GET, resolve, json, "").await;
+        assert_eq!((status, &body["status_code"]), (400, &400.into()));
+
         let tasks = "/api/v1/ga4gh/tes/v1/tasks";
         for (content_type, expected) in [(json, 400), ("text/plain", 415)] {
             let (status, body) =

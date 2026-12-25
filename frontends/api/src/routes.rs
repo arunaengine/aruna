@@ -172,7 +172,10 @@ fn rest_api() -> OpenApiRouter<Arc<ServerState>> {
 
 /// Answers a refused query, path or body with the documented error object of the route.
 async fn json_rejections(request: Request, next: Next) -> Response {
-    let ga4gh = request.uri().path().starts_with("/ga4gh/");
+    let called = request.uri().path();
+    let ga4gh = ["/ga4gh/", "/resolve/"]
+        .iter()
+        .any(|start| called.starts_with(start));
     let shape = |status: StatusCode, text: String| match status {
         _ if ga4gh => {
             let body = json!({ "status_code": status.as_u16(), "msg": text });

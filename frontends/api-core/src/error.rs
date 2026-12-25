@@ -643,8 +643,12 @@ where
     }
 }
 
+/// Marks an answer another service or node gave, which passes as it is.
+#[derive(Clone, Copy, Debug)]
+pub struct Relayed;
+
 /// Gives the text with which axum refused a query, path or body to `shape`; other answers pass.
-/// A text sent on from elsewhere, such as from an assistant provider, is a stream without a size.
+/// A text sent on from elsewhere is marked as relayed or a stream without a size.
 pub async fn shape_rejection(
     response: Response,
     shape: impl FnOnce(StatusCode, String) -> Response,
@@ -657,7 +661,8 @@ pub async fn shape_rejection(
     };
     let plain = (response.headers().get(header::CONTENT_TYPE))
         .is_some_and(|value| value == "text/plain; charset=utf-8");
-    if !plain || response.body().size_hint().exact().is_none() {
+    let relayed = response.extensions().get::<Relayed>().is_some();
+    if !plain || relayed || response.body().size_hint().exact().is_none() {
         return response;
     }
     let text = to_bytes(response.into_body(), usize::MAX).await;
@@ -754,6 +759,24 @@ mod tests {
             response.headers().get(axum::http::header::RETRY_AFTER),
             Some(&axum::http::HeaderValue::from_static("1"))
         );
+    }
+
+    #[tokio::test]
+    async fn relayed_text_passes() {
+        // Only an own refusal is put into the documented form, not one of another service.
+        for relayed in [false, true] {
+            let mut refused = (StatusCode::UNPROCESSABLE_ENTITY, "no").into_response();
+            if relayed {
+                refused.extensions_mut().insert(super::Relayed);
+            }
+            let shape = |status: StatusCode, _| status.into_response();
+            let shaped = super::shape_rejection(refused, shape).await;
+            let expected = match relayed {
+                true => StatusCode::UNPROCESSABLE_ENTITY,
+                false => StatusCode::BAD_REQUEST,
+            };
+            assert_eq!(shaped.status(), expected);
+        }
     }
 
     #[test]
