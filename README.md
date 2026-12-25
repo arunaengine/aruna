@@ -227,10 +227,9 @@ SECRET=$(docker run --rm -v aruna-data:/data -v "$PWD/aruna.env:/run/.env:ro" \
 docker start aruna
 ```
 
-If you run a portal (or connect with Aruna Desktop), open **Settings > Advanced: API connection**
-while signed out, paste `$SECRET` into **Onboarding secret (first admin, optional)**, and click the
-**Sign in** button inside Settings. On a headless node like the minimal Docker setup above with
-Direct Access Grants enabled on your OIDC client, you can also mint an admin token on the CLI:
+In the web portal or Aruna Desktop, open the sign-in screen, expand **Claim initial administrator**,
+paste `$SECRET` into **Onboarding secret** and sign in. On a headless node like the minimal Docker
+setup above with Direct Access Grants enabled on your OIDC client, you can also mint an admin token on the CLI:
 
 ```bash
 export ARUNA_OIDC_PASSWORD='<password of your OIDC user>'
