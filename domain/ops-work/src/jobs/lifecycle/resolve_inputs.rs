@@ -83,6 +83,7 @@ impl ResolveScope {
     }
 
     pub(super) fn with_writer(mut self, writer: OutputWriter) -> Self {
+        self.caller.tool = writer.tool();
         self.writer = Some(writer);
         self
     }
@@ -387,6 +388,7 @@ mod tests {
                 local: node(1),
                 path_restrictions: None,
                 session: None,
+                tool: None,
             },
             submission_id: SubmissionId([4; 32]),
             expires_at: 10,
@@ -418,6 +420,20 @@ mod tests {
 
     fn calls_child(next: ResolveNext) {
         assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))), "{next:?}");
+    }
+
+    // The policies about the inputs judge the assistant tool that submits the job, too.
+    #[test]
+    fn tool_reaches_inputs() {
+        for (name, tool) in [
+            ("mcp:submit_job", Some("mcp:submit_job".to_string())),
+            ("rest", None),
+        ] {
+            let auth = AuthContext::new(user(), REALM);
+            let writer = OutputWriter::forwarded(auth, name).unwrap();
+            let scope = operation(Vec::new()).scope.with_writer(writer);
+            assert_eq!(scope.capture_caller().input.tool, tool);
+        }
     }
 
     // An input named on another node must pin its version before anything is read.
@@ -501,6 +517,7 @@ mod tests {
                 local: node(1),
                 path_restrictions: None,
                 session: None,
+                tool: None,
             },
             submission_id: SubmissionId([4; 32]),
             expires_at: 10,

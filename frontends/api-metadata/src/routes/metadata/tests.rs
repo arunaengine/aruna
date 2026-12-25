@@ -88,6 +88,95 @@ async fn write_status(state: &ServerState, status: &MaterializationStatusRecord)
     }
 }
 
+// Create and replace name the property names that they do not keep, and refuse invalid values
+// before anything is stored.
+#[tokio::test]
+async fn left_out_named() {
+    let test = setup_network_state().await;
+    let dataset = |extra: serde_json::Value| {
+        let mut root = json!({
+            "@id": "urn:aruna-test:named", "@type": "Dataset", "name": "Runs",
+            "description": "Runs", "datePublished": "2026-01-01",
+            "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"}
+        });
+        let fields = extra.as_object().unwrap().clone();
+        root.as_object_mut().unwrap().extend(fields);
+        json!({"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+            {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+                "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"},
+                "about": {"@id": "urn:aruna-test:named"}},
+            root,
+        ]})
+    };
+    let create = async |path: &str, rocrate| {
+        create_metadata_document(
+            State(test.state.clone()),
+            RealmAuth(test.auth.clone()),
+            Extension(None),
+            JsonBody(CreateMetadataRequest::RoCrate(CreateRoCrateRequest {
+                group_id: test.group_id.to_string(),
+                path: path.to_string(),
+                public: false,
+                rocrate,
+                message: None,
+                storage_location: None,
+            })),
+        )
+        .await
+        .map(|(_, Json(created))| created.summary)
+    };
+    let invalid = json!({"name": {"@value": "Runs", "@language": "not a tag"}});
+    let refused = create("datasets/invalid", dataset(invalid.clone())).await;
+    assert!(matches!(refused, Err(ServerError::MetadataValidation(_))));
+    let preview = async |rocrate| {
+        let request = ProfilePreviewRequest {
+            rocrate,
+            group_id: None,
+            public: false,
+        };
+        let preview = preview_profile_validation(
+            State(test.state.clone()),
+            RealmAuth(test.auth.clone()),
+            JsonBody(request),
+        );
+        let (_, Json(answer)) = preview.await.unwrap();
+        let codes = answer
+            .structural_violations
+            .into_iter()
+            .map(|found| found.code);
+        (answer.accepted, codes.collect::<Vec<_>>())
+    };
+    let (accepted, codes) = preview(dataset(invalid)).await;
+    assert!(!accepted && codes.iter().any(|code| code == "invalid_language"));
+    assert_eq!(preview(dataset(json!({}))).await, (true, Vec::new()));
+    let known = create("datasets/known", dataset(json!({}))).await.unwrap();
+    assert!(known.unknown_properties.is_none());
+    let unknown = json!({"sampleBatch": "ab", "size": "1"});
+    let created = create("datasets/unknown", dataset(unknown.clone())).await;
+    let created = created.unwrap();
+    let named = |summary: &MetadataDocumentSummary| {
+        let unknown = summary.unknown_properties.as_ref().unwrap();
+        (unknown.names.clone(), unknown.total)
+    };
+    assert_eq!(named(&created), (vec!["sampleBatch".to_string()], 1));
+    // A dataset with such names can be saved again.
+    crate::tests::metadata_fixtures::drain_metadata_background(&test.state).await;
+    let replaced = replace_metadata_rocrate(
+        State(test.state.clone()),
+        RealmAuth(test.auth.clone()),
+        Extension(None),
+        Path(created.document_id.clone()),
+        JsonBody(ReplaceRoCrateRequest {
+            rocrate: dataset(unknown),
+            public: None,
+            expected_revision: None,
+            message: None,
+        }),
+    );
+    let (_, Json(replaced)) = replaced.await.unwrap();
+    assert_eq!(named(&replaced), named(&created));
+}
+
 #[tokio::test]
 async fn public_routes_work() {
     let test = setup_network_state().await;

@@ -21,6 +21,9 @@ use crate::workflows::{CatalogError, Need};
 /// Steps with at most this many tasks list them in the snapshot; wider scatters leave them out.
 pub const LISTED_TASKS: u64 = 25;
 
+/// A run with at most this many outputs tells each one as it is delivered.
+pub(super) const TOLD_OUTPUTS: usize = 16;
+
 /// Milliseconds since the Unix epoch as an RFC 3339 time.
 pub fn time_text(ms: u64) -> Option<String> {
     let ms = i64::try_from(ms).ok()?;
@@ -71,6 +74,12 @@ pub fn outputs_json(record: &WorkflowRunRecord) -> Value {
         "run_id": record.run_id.to_string(),
         "outputs": record.outputs.iter().map(output_json).collect::<Vec<_>>(),
     })
+}
+
+/// Whether an event tells the outputs at this count. Each one lists all of them, so a run with many
+/// files tells them eight times until their number doubles, and all of them when it ends.
+pub(super) fn tells_outputs(count: usize) -> bool {
+    count <= TOLD_OUTPUTS || count.is_multiple_of(1 << (count.ilog2() - 3))
 }
 
 fn output_json(file: &RunFile) -> Value {

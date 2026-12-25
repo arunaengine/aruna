@@ -343,8 +343,8 @@ impl RoutedExportOperation {
                 ExportOutcome::Error(MetadataApiError::Forbidden)
             }
             ReadDecision::Unavailable if conflict || not_found > 0 => ExportOutcome::Conflict,
-            // A holder that found the page too large answered for every holder of the graph.
-            ReadDecision::Unavailable if too_large => {
+            // Without a holder that kept silent: another one may allow a larger export.
+            ReadDecision::Unavailable if too_large && !unavailable => {
                 ExportOutcome::Error(MetadataApiError::TooLarge)
             }
             ReadDecision::Auth(_) | ReadDecision::Unavailable => {
@@ -428,7 +428,6 @@ impl Operation for ExportWithinOperation {
                 self.request.limit = Some(limit / 2);
                 Ok(Next::Call(self.export()))
             }
-            Err(_) if page => Err(MetadataApiError::TooLarge),
             Err(error) => Err(error),
         }
     }
@@ -587,7 +586,7 @@ pub fn ensure_export_limit(
         ExportMetadataResult::Raw { raw, .. } => raw.revision.jsonld.len(),
     };
     if u64::try_from(length).unwrap_or(u64::MAX) > metadata_bytes {
-        return Err(MetadataApiError::ServiceUnavailable);
+        return Err(MetadataApiError::TooLarge);
     }
     Ok(())
 }

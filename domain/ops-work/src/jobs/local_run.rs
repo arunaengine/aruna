@@ -21,13 +21,15 @@ use aruna_core::structs::identity::auth::{AuthContext, SessionRef};
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::BucketInfo;
+use aruna_core::structs::storage::read_grant::READ_OPERATION;
+use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use thiserror::Error;
 use tracing::warn;
 use ulid::Ulid;
 
 use crate::jobs::device_admission::{BackendAdmission, select_offer};
-use crate::jobs::lifecycle::written_buckets;
+use crate::jobs::lifecycle::{input_reference, source_error, written_buckets};
 use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::store::list_jobs::{ListJobsError, ListJobsOperation};
 use crate::jobs::submit::execution::{ExecutionSubmission, SubmitExecutionOperation};
@@ -37,6 +39,7 @@ use aruna_ops_data::s3::bucket::write_guard::{BucketGuardError, BucketGuardOpera
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
+use aruna_ops_data::s3::object::read_access::{SourceReadError, SourceReadOperation};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::realm::mutate_placement::node_kind;
 
@@ -122,6 +125,11 @@ enum RunStep {
     Access(VecDeque<String>),
     Offers,
     Admission,
+    /// The policies of the input at `index` about the assistant tool that submits the run.
+    Allowed {
+        index: usize,
+        version: Option<Ulid>,
+    },
     /// The head of the input at `index`, requested at `version` when the run named one.
     Input {
         index: usize,
@@ -186,6 +194,13 @@ impl Operation for LocalRunOperation {
                 let admission = result.child::<LocalAdmission, LocalExecutionError>()??;
                 self.admission = Some(admission);
                 self.next_input(0)
+            }
+            RunStep::Allowed { index, version } => {
+                let allowed = result.child::<GroupId, SourceReadError>()?;
+                let (bucket, key) = self.object_of(index)?;
+                let reference = input_reference(bucket, key, None);
+                allowed.map_err(|error| source_error(&reference, error))?;
+                self.head_input(index, version)
             }
             RunStep::Input { index, version } => self.pin_input(index, version, result),
             RunStep::Submit => {
@@ -313,15 +328,40 @@ impl LocalRunOperation {
             let version = (version_id.as_deref().map(Ulid::from_string))
                 .transpose()
                 .map_err(|_| missing_input(bucket, key))?;
-            let head = HeadObjectOperation::new(HeadObjectInput {
-                bucket: bucket.clone(),
-                key: key.clone(),
-                version_id: version,
-            });
-            self.step = RunStep::Input { index, version };
-            return Ok(Next::Call(IoCall::child(head)));
+            let asked = (self.writer.as_ref()).and_then(|writer| Some((writer, writer.tool()?)));
+            let Some((writer, tool)) = asked else {
+                return self.head_input(index, version);
+            };
+            // The run reads as its owner later, so only here the tool is known.
+            let object = (bucket.as_str(), key.as_str());
+            let check =
+                SourceReadOperation::of_object(&writer.auth, node_id, object, READ_OPERATION);
+            self.step = RunStep::Allowed { index, version };
+            return Ok(Next::Call(IoCall::child(check.for_tool(Some(tool)))));
         }
         self.submit()
+    }
+
+    /// The bucket and key that the input at `index` names.
+    fn object_of(&self, index: usize) -> Result<(&str, &str), LocalExecutionError> {
+        let input = (self.config.spec.inputs.get(index)).ok_or(IoError::Unfinished)?;
+        match &input.source {
+            InputSource::S3 { bucket, key, .. } => Ok((bucket, key)),
+            InputSource::Inline { .. } => Err(LocalExecutionError::Unsupported(
+                "inline inputs are for plugin tasks only",
+            )),
+        }
+    }
+
+    fn head_input(&mut self, index: usize, version: Option<Ulid>) -> RunTurn {
+        let (bucket, key) = self.object_of(index)?;
+        let head = HeadObjectOperation::new(HeadObjectInput {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            version_id: version,
+        });
+        self.step = RunStep::Input { index, version };
+        Ok(Next::Call(IoCall::child(head)))
     }
 
     /// Pins the input to the exact local version the run will read, from the head when the

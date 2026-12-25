@@ -2205,3 +2205,38 @@ async fn hang_limit_answers() {
     assert_eq!(event, Event::Hung { effect: "storage" });
     assert_eq!(started.elapsed(), Duration::from_secs(1));
 }
+
+/// Opens a window with a short and a long delay and finishes as soon as the short one wakes.
+#[derive(Debug, PartialEq)]
+struct FinishFirst;
+
+impl Operation for FinishFirst {
+    type Output = usize;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<usize>, IoError> {
+        let members = vec![
+            Effect::Delay(Duration::from_secs(1)),
+            Effect::Delay(Duration::from_secs(60)),
+        ];
+        Ok(Next::Call(IoCall::Group(EffectGroup {
+            members,
+            limit: 2,
+            form: GroupForm::Window,
+        })))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<usize>, IoError> {
+        match result {
+            IoResult::Group(GroupEvent::Member { index, .. }) => Ok(Next::Done(index)),
+            other => panic!("unexpected result {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn window_drops_delays() {
+    let started = Instant::now();
+    assert_eq!(drive(FinishFirst, &bare_context()).await, Ok(0));
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+}

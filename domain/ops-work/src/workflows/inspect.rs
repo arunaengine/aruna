@@ -336,6 +336,7 @@ pub struct DraftReport {
 pub struct ValidateDraftOperation {
     auth: AuthContext,
     node_id: Option<NodeId>,
+    tool: Option<String>,
     draft: Draft,
     report: DraftReport,
     stage: DraftStage,
@@ -416,7 +417,8 @@ impl Operation for ValidateDraftOperation {
                 objects.entrypoint = self.draft.entrypoint.clone();
             }
             self.stage = DraftStage::Objects;
-            let read = ObjectFilesOperation::new(&self.auth, node_id, objects);
+            let read =
+                ObjectFilesOperation::new(&self.auth, node_id, objects).for_tool(self.tool.clone());
             return Ok(Next::Call(IoCall::child(read)));
         }
         self.check()
@@ -546,6 +548,7 @@ impl ValidateDraftOperation {
         Self {
             auth: auth.clone(),
             node_id: None,
+            tool: None,
             draft,
             report: DraftReport::default(),
             stage: DraftStage::Access,
@@ -554,6 +557,12 @@ impl ValidateDraftOperation {
 
     pub fn with_node(mut self, node_id: NodeId) -> Self {
         self.node_id = Some(node_id);
+        self
+    }
+
+    /// Judges source bucket policies for `tool` in addition to `rest`.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
         self
     }
 

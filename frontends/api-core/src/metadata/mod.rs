@@ -37,6 +37,8 @@ use aruna_ops_data::metadata::forward::authorized_create::{
     AuthorizedCreateOperation, DocumentCreate,
 };
 use aruna_ops_data::metadata::forward::write::MetadataWriteError;
+use aruna_ops_data::metadata::left_out::{UnknownProperties, check_dropped};
+use aruna_ops_data::metadata::profile::validation::MetadataProfilePreview;
 use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::metadata::update_document::UpdateDocumentError;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
@@ -204,6 +206,30 @@ pub fn commit_message(message: Option<String>) -> ServerResult<Option<String>> {
         ));
     }
     Ok(Some(message.to_string()))
+}
+
+/// Checks a whole crate as the caller sent it, before its save: refuses values that the save would
+/// drop as invalid and answers the property names that it does not keep. A crate with global ids
+/// would tell a caller without rights which files exist.
+pub async fn unknown_properties(rocrate: &Value) -> ServerResult<Option<UnknownProperties>> {
+    let jsonld = serialize_jsonld_object(rocrate)?;
+    // Large crates do not hold up other requests.
+    let checked = tokio::task::spawn_blocking(move || check_dropped(&jsonld)).await;
+    Ok(checked.map_err(|error| ServerError::InternalError(error.into()))??)
+}
+
+/// Adds to the `preview` of a crate the values for which its save is refused.
+pub async fn refused_values(
+    rocrate: &Value,
+    preview: &mut MetadataProfilePreview,
+) -> ServerResult<()> {
+    match unknown_properties(rocrate).await {
+        Err(ServerError::MetadataValidation(violations)) => {
+            preview.structural_violations.extend(violations);
+        }
+        checked => _ = checked?,
+    }
+    Ok(())
 }
 
 pub async fn run_create_metadata(

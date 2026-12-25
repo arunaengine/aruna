@@ -15,7 +15,7 @@ use crate::metadata::model::{
 use crate::metadata::{
     commit_message, crate_entities, ensure_readable_files, forwarded_auth_token,
     load_document_record, local_write_record, map_export_response, map_export_view,
-    parse_document_id, serialize_jsonld_object, with_global_ids,
+    parse_document_id, serialize_jsonld_object, unknown_properties, with_global_ids,
 };
 use crate::routes::repository::links::{
     connector, ensure_capable, ensure_requirements, validate_record_id,
@@ -518,6 +518,8 @@ caller's own token.
 - The submitted crate replaces the stored one wholesale, so any entity omitted from it is
   dropped.
 - Omitting `public` leaves the current visibility unchanged.
+- A property name that no context defines is not kept. `unknown_properties` in the answer names
+  the first 50 and how many there are; it is left out when there are none.
 - The optional `message` becomes the Git commit message of the document's ARC snapshot for this
   revision. The `Aruna-Revision` trailer is always added, and lines starting with `Aruna-` are
   dropped from the message. Without a message the snapshot is named after the change; earlier
@@ -585,7 +587,7 @@ as none."#,
                 )
             )
         ),
-        (status = 400, description = "Malformed body, unknown fields, a missing `rocrate` field, a document id that is not a structured metadata id, a message over 4096 bytes or with control characters other than line breaks and tabs, a non-object RO-Crate, a Profile root (prof:Profile) for a document outside profiles/, or RO-Crate validation violations, which are listed in the error body", body = ErrorResponse),
+        (status = 400, description = "Malformed body, unknown fields, a missing `rocrate` field, a document id that is not a structured metadata id, a message over 4096 bytes or with control characters other than line breaks and tabs, a non-object RO-Crate, a Profile root (prof:Profile) for a document outside profiles/, or RO-Crate validation violations, which are listed in the error body: also types, language tags and property addresses that are not valid", body = ErrorResponse),
         (status = 401, description = "Missing or invalid bearer token, or a holder rejected the forwarded credential", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document", body = ErrorResponse),
         (status = 404, description = "No holder knows this document", body = ErrorResponse),
@@ -613,6 +615,8 @@ pub async fn replace_metadata_rocrate(
         .map(str::parse::<ulid::Ulid>)
         .transpose()
         .map_err(|_| ServerError::BadRequestMessage("expected_revision is not a ULID".into()))?;
+    let jsonld = serialize_jsonld_object(&with_global_ids(&state, &request.rocrate).await?)?;
+    let unknown = unknown_properties(&request.rocrate).await?;
     let updated = aruna_runner::driver::drive(
         RouteUpdateOperation::new(
             (
@@ -622,11 +626,7 @@ pub async fn replace_metadata_rocrate(
             (record.clone(), document_id),
             DocumentUpdate {
                 public: request.public,
-                mutation: UpdateDocumentMutation::ReplaceRoCrate {
-                    jsonld: serialize_jsonld_object(
-                        &with_global_ids(&state, &request.rocrate).await?,
-                    )?,
-                },
+                mutation: UpdateDocumentMutation::ReplaceRoCrate { jsonld },
                 expected_revision,
                 commit_message: message,
             },
@@ -639,7 +639,7 @@ pub async fn replace_metadata_rocrate(
 
     Ok((
         StatusCode::OK,
-        Json(MetadataDocumentSummary::from(&updated)),
+        Json(MetadataDocumentSummary::saved(&updated, unknown)),
     ))
 }
 

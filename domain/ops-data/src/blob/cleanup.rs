@@ -10,9 +10,10 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::events::{BlobEvent, DhtEvent, Event, NetEvent};
 use aruna_core::keyspaces::{
-    BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, CLEANUP_CURSOR_KEYSPACE, COPY_OWNER_KEYSPACE,
-    JOB_KEYSPACE, PENDING_LOCATION_KEYSPACE, RECEIPT_EXPIRY_KEYSPACE, RENAMED_ROW_KEYSPACE,
-    STORAGE_BACKEND_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
+    BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_OUTBOARD_KEYSPACE,
+    CLEANUP_CURSOR_KEYSPACE, COPY_OWNER_KEYSPACE, JOB_KEYSPACE, PENDING_LOCATION_KEYSPACE,
+    RECEIPT_EXPIRY_KEYSPACE, RENAMED_ROW_KEYSPACE, STORAGE_BACKEND_KEYSPACE, UPLOAD_KEYSPACE,
+    UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::rows::{PrefixPages, outside_call, read_row};
@@ -1120,11 +1121,11 @@ fn work_backend(work: &BlobCleanupWork) -> Option<&BackendRef> {
     work.location().map(|location| &location.backend)
 }
 
-/// The key space a stored `DropRows` row names. Only a removed import rule queues one, for
-/// its renamed rows; any other name fails the row.
+/// The key space a stored `DropRows` row names; any other name fails the row.
 fn drop_rows_space(stored: &str) -> Result<KeySpace, MigrationError> {
     match stored {
         RENAMED_ROW_KEYSPACE => Ok(RENAMED_ROW_KEYSPACE),
+        BLOB_OUTBOARD_KEYSPACE => Ok(BLOB_OUTBOARD_KEYSPACE),
         other => Err(MigrationError::Failed(format!(
             "unknown key space {other} in a cleanup row"
         ))),

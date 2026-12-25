@@ -841,3 +841,69 @@ fn sweep_reaches_later() {
     );
     assert_eq!(sweep.outcome.failed, CLEANUP_PAGE_SIZE);
 }
+
+#[tokio::test]
+async fn drops_outboard_rows() {
+    use aruna_core::keyspaces::BLOB_OUTBOARD_KEYSPACE;
+    use aruna_core::structs::storage::outboard::{
+        OUTBOARD_CHUNK_LOG, OUTBOARD_MIN_SIZE, outboard_key, outboard_prefix,
+    };
+    let (_dir, storage, context) = setup_context();
+    let prefix = outboard_prefix([7u8; 32], OUTBOARD_MIN_SIZE, OUTBOARD_CHUNK_LOG);
+    let other_prefix = outboard_prefix([8u8; 32], OUTBOARD_MIN_SIZE, OUTBOARD_CHUNK_LOG);
+    let writes = vec![
+        (
+            BLOB_OUTBOARD_KEYSPACE,
+            outboard_key(&prefix, 0),
+            vec![1; 40].into(),
+        ),
+        (
+            BLOB_OUTBOARD_KEYSPACE,
+            outboard_key(&prefix, 1),
+            vec![2; 40].into(),
+        ),
+        (
+            BLOB_OUTBOARD_KEYSPACE,
+            outboard_key(&other_prefix, 0),
+            vec![3; 40].into(),
+        ),
+    ];
+    let batch = StorageEffect::BatchWrite {
+        writes,
+        txn_id: None,
+    };
+    storage.send_storage_effect(batch).await;
+    let work = BlobCleanupWork::DropRows {
+        key_space: BLOB_OUTBOARD_KEYSPACE.to_string(),
+        prefix: prefix.clone(),
+    };
+    write_rows(&storage, vec![work.to_bytes().unwrap()]).await;
+
+    let first = process_cleanup_batch(&context).await.unwrap();
+    assert_eq!((first.kept, first.failed), (1, 0));
+    let second = process_cleanup_batch(&context).await.unwrap();
+    assert_eq!((second.processed, second.failed), (1, 0));
+    assert_eq!(remaining_rows(&storage).await, 0);
+    let (target, _) = iter_prefix_page(
+        &storage,
+        BLOB_OUTBOARD_KEYSPACE,
+        Some(prefix.into()),
+        None,
+        10,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(target.is_empty());
+    let (kept, _) = iter_prefix_page(
+        &storage,
+        BLOB_OUTBOARD_KEYSPACE,
+        Some(other_prefix.into()),
+        None,
+        10,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(kept.len(), 1);
+}

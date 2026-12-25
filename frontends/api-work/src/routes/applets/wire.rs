@@ -183,6 +183,10 @@ pub struct AppletBody {
     pub domains: Vec<DomainBody>,
     pub pending: Option<PendingBody>,
     pub account: Option<String>,
+    /// Set for a paused applet whose account was switched off by a person. It stays off until an
+    /// administrator of the group starts the applet again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_off: bool,
     pub created_by: String,
     pub created_at: String,
     /// Raised by every change; send it back as `expected_revision` to change the applet.
@@ -536,6 +540,7 @@ impl AppletBody {
             domains: applet.domains.iter().map(domain_body).collect(),
             pending: applet.pending.as_ref().map(pending_body),
             account: applet.account.map(|account| account.to_string()),
+            account_off: false,
             created_by: applet.created_by.to_string(),
             created_at: rfc3339(applet.created_at_ms),
             revision: applet.revision,

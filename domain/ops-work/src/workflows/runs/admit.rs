@@ -171,6 +171,7 @@ pub struct AdmittedRun {
 pub struct StartRunOperation {
     auth: AuthContext,
     token: Option<AuthToken>,
+    tool: Option<String>,
     node: (NodeId, RealmId),
     disabled_features: BTreeSet<Feature>,
     request: RunRequest,
@@ -227,6 +228,7 @@ impl StartRunOperation {
         Self {
             auth: auth.clone(),
             token: None,
+            tool: None,
             node,
             disabled_features: BTreeSet::new(),
             pending,
@@ -256,6 +258,12 @@ impl StartRunOperation {
     /// Supplies the caller's bearer token for resolving remote pinned inputs at admission.
     pub fn with_token(mut self, token: Option<AuthToken>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// Judges input, folder and output bucket policies for `tool` in addition to `rest`.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
         self
     }
 
@@ -648,7 +656,9 @@ impl StartRunOperation {
                 local,
                 (&input.bucket, &input.key),
                 Permission::READ,
-            );
+            )
+            .for_tool(self.tool.clone())
+            .at_version(input.version_id);
             self.step = AdmitStep::Inputs(Box::new(view));
             return Ok(Next::Call(IoCall::child(access)));
         }
@@ -769,6 +779,7 @@ impl StartRunOperation {
             if retained {
                 continue;
             }
+            // The tool was asked for the path as it was named, and is for each entry below.
             let access = ObjectAccessOperation::new(
                 &self.auth,
                 self.node.0,
@@ -795,7 +806,8 @@ impl StartRunOperation {
             self.node.0,
             (&output.bucket, output.prefix.trim_end_matches('/')),
             Permission::WRITE,
-        );
+        )
+        .for_tool(self.tool.clone());
         self.step = AdmitStep::Output(Box::new(view));
         Ok(Next::Call(IoCall::child(access)))
     }
@@ -891,26 +903,27 @@ impl StartRunOperation {
 
     fn next_dir_auth(&mut self, view: VersionView, mut scan: DirScan) -> AdmitNext {
         if let Some((key, version_id)) = scan.pending.pop_front() {
-            let path = object_permission_path(
-                self.auth.realm_id,
-                scan.group_id,
-                self.node.0,
-                &scan.bucket,
-                &key,
-            );
-            let check = AuthorizeOperation::new(
-                self.auth.realm_id,
-                &self.auth,
-                &path,
-                &Permission::READ,
-                PolicyRequestExtras::rest(),
-            );
+            let (local, read) = (self.node.0, Permission::READ);
+            let call = if self.tool.is_some() {
+                let object = (scan.bucket.as_str(), key.as_str());
+                let access = ObjectAccessOperation::new(&self.auth, local, object, read)
+                    .for_tool(self.tool.clone())
+                    .at_version(version_id);
+                IoCall::child(access)
+            } else {
+                let (realm, group) = (self.auth.realm_id, scan.group_id);
+                let path = object_permission_path(realm, group, local, &scan.bucket, &key);
+                let extras = PolicyRequestExtras::rest();
+                IoCall::child(AuthorizeOperation::new(
+                    realm, &self.auth, &path, &read, extras,
+                ))
+            };
             scan.checking = Some((key, version_id));
             self.step = AdmitStep::DirAuth {
                 view: Box::new(view),
                 scan: Box::new(scan),
             };
-            return Ok(Next::Call(IoCall::child(check)));
+            return Ok(Next::Call(call));
         }
         if scan.next_token.is_some() {
             return self.list_dir(view, scan);
@@ -927,17 +940,26 @@ impl StartRunOperation {
         result: IoResult,
     ) -> AdmitNext {
         let checking = scan.checking.take();
-        match result.child::<(), AuthorizeError>()? {
+        let allowed = match self.tool.is_some() {
+            true => super::data::bucket_answer(result).map(drop),
+            false => result
+                .child::<(), AuthorizeError>()?
+                .map_err(|error| match error {
+                    AuthorizeError::PermissionDenied
+                    | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }) => {
+                        CatalogError::Forbidden
+                    }
+                    error => CatalogError::Storage(error.to_string()),
+                }),
+        };
+        match allowed {
             Ok(()) => {
                 if let Some((key, version_id)) = checking {
                     self.capture_entry(&scan.bucket, key, version_id)?;
                 }
             }
-            Err(
-                AuthorizeError::PermissionDenied
-                | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }),
-            ) => {}
-            Err(error) => return Err(CatalogError::Storage(error.to_string())),
+            Err(CatalogError::Forbidden | CatalogError::NotFound) => {}
+            Err(error) => return Err(error),
         }
         self.next_dir_auth(*view, scan)
     }

@@ -42,15 +42,16 @@ filtered by the caller's READ permission, so an unreadable referencing document 
   references held solely by other nodes are missing and a just-accepted write may not be indexed
   yet.
 - Documents are returned in document id order, with one entry per predicate that names `iri`.
-  Each returned document is checked for its current revision and the caller's READ permission;
-  a page can therefore hold fewer than `limit` documents while `next_after` is still set.
+  Each returned document is checked for its current revision and the caller's READ permission.
+- A page goes on until it holds `limit` readable documents. It holds fewer, or none, while
+  `next_after` is still set, if the index rows that one page may read are used up before.
 - When the first page is empty and `iri` is a known graph IRI, or when `resolve` is set, the
   matching document's summary is returned as a single predicate-less entry.
 
 **Limits**
 - At most `limit` documents per page; continue with `after` set to the previous `next_after`.
-- A lookup that would read more index rows than one page allows answers 503 instead of
-  scanning."#,
+- A lookup whose first step would read more index rows than one page allows answers 503
+  instead of scanning."#,
     params(
         ("iri" = String, Query, description = "Referenced object IRI to find backlinks for, such as a document graph IRI or any IRI appearing as a triple object. Must be a valid absolute IRI"),
         ("predicate" = Option<String>, Query, description = "Optional exact predicate IRI filter, such as http://schema.org/conformsTo. Must be a valid absolute IRI and is matched exactly"),

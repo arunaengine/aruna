@@ -1985,3 +1985,176 @@ fn skips_folder_markers() {
     let checked = checked_files(files, &entry);
     assert!(checked.is_ok(), "{checked:?}");
 }
+
+/// Grants `alice` viewer READ on `group_b` with `policies` so bucket `shared` enforces them.
+async fn set_shared_policy(
+    fixture: &Fixture,
+    policies: Vec<aruna_core::request_policy::RequestPolicy>,
+) {
+    let realm_id = fixture.alice.realm_id;
+    let actor = Actor {
+        node_id: fixture.node,
+        user_id: fixture.bob.user_id,
+        realm_id,
+    };
+    let mut doc = GroupAuthorizationDocument::default_group_doc(
+        fixture.bob.user_id,
+        realm_id,
+        fixture.group_b,
+    );
+    for role in doc.roles.values_mut() {
+        if role.name == "viewer" {
+            role.assigned_users.insert(fixture.alice.user_id);
+        }
+    }
+    doc.policies = policies;
+    write(
+        &fixture.context,
+        AUTH_KEYSPACE,
+        fixture.group_b.to_bytes().to_vec(),
+        doc.to_bytes(&actor).unwrap(),
+    )
+    .await;
+}
+
+// Importing or validating a workflow from another group's bucket enforces assistant-tool
+// policies on both prefix listing and explicit keys, while REST and open groups still work.
+#[tokio::test]
+async fn tool_policy_imports() {
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+    use aruna_core::stream::BackendStream;
+    use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
+    use bytes::Bytes;
+
+    let dir = tempfile::tempdir().unwrap();
+    let memory = aruna_runner::testing::memory_context();
+    let context = aruna_runner::testing::with_blob(&memory, dir.path()).await;
+    let fixture = fixture_over(context);
+    fixture.seed().await;
+    aruna_runner::testing::seed_bucket(
+        &fixture.context,
+        "shared",
+        fixture.group_b,
+        fixture.bob.user_id,
+        Vec::new(),
+    )
+    .await;
+    let routing = aruna_runner::driver::node_routing(&fixture.context).snapshot(fixture.group_b);
+    let put = PutObjectOperation::new(PutObjectConfig {
+        user_id: fixture.bob.user_id,
+        group_id: fixture.group_b,
+        realm_id: fixture.bob.realm_id,
+        node_id: fixture.node,
+        request: PutObjectInput {
+            bucket: "shared".into(),
+            key: "flows/hello.cwl".into(),
+            content_length: Some(CWL.len() as u64),
+            body: Some(BackendStream::once(Bytes::from_static(CWL.as_bytes()))),
+        },
+        expected_checksums: Vec::new(),
+        checksum_type: None,
+        exists: false,
+        version_source: None,
+        preassigned_version_id: None,
+        quota_ceiling: None,
+        routing,
+    });
+    drive(put, &fixture.context).await.unwrap();
+
+    let by_prefix = || ObjectsInput {
+        bucket: "shared".into(),
+        prefix: Some("flows/".into()),
+        keys: Vec::new(),
+        node_id: None,
+        entrypoint: None,
+    };
+    let by_key = || ObjectsInput {
+        bucket: "shared".into(),
+        prefix: Some("flows/".into()),
+        keys: vec!["flows/hello.cwl".into()],
+        node_id: None,
+        entrypoint: Some("hello.cwl".into()),
+    };
+
+    // Without policies on group_b, importing with an assistant tool works.
+    set_shared_policy(&fixture, Vec::new()).await;
+    let open = CreateWorkflowOperation::new(
+        &fixture.alice,
+        fixture.node,
+        new_workflow(fixture.group_a, "open", SourceInput::Objects(by_prefix())),
+    )
+    .for_tool(Some("mcp:create_workflow".into()));
+    let created = drive(open, &fixture.context).await.unwrap();
+
+    // A rule forbidding mcp: refuses create, version publish and draft validation with the tool.
+    let deny = RequestPolicy {
+        policy_id: Ulid::from_parts(8, 9),
+        name: "deny-mcp".to_string(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: "operation.startsWith('mcp:')".to_string(),
+        enabled: true,
+    };
+    set_shared_policy(&fixture, vec![deny]).await;
+
+    for objects in [by_prefix(), by_key()] {
+        let refused = CreateWorkflowOperation::new(
+            &fixture.alice,
+            fixture.node,
+            new_workflow(
+                fixture.group_a,
+                "mcp",
+                SourceInput::Objects(objects.clone()),
+            ),
+        )
+        .for_tool(Some("mcp:create_workflow".into()));
+        assert_eq!(
+            drive(refused, &fixture.context).await,
+            Err(CatalogError::Forbidden)
+        );
+        let allowed = CreateWorkflowOperation::new(
+            &fixture.alice,
+            fixture.node,
+            new_workflow(fixture.group_a, "rest", SourceInput::Objects(objects)),
+        );
+        assert!(drive(allowed, &fixture.context).await.is_ok());
+    }
+
+    let version_mcp = AddVersionOperation::new(
+        (&fixture.alice, fixture.node),
+        created.workflow_id,
+        SourceInput::Objects(by_key()),
+        None,
+    )
+    .for_tool(Some("mcp:publish_workflow_version".into()));
+    assert_eq!(
+        drive(version_mcp, &fixture.context).await,
+        Err(CatalogError::Forbidden)
+    );
+    let version_rest = AddVersionOperation::new(
+        (&fixture.alice, fixture.node),
+        created.workflow_id,
+        SourceInput::Objects(by_key()),
+        None,
+    );
+    assert!(drive(version_rest, &fixture.context).await.is_ok());
+
+    let draft = || Draft {
+        language: StoredWorkflowLanguage::Cwl,
+        group_id: None,
+        uwe_yaml: None,
+        files: Vec::new(),
+        entrypoint: None,
+        git: None,
+        objects: Some(by_prefix()),
+    };
+    let check_mcp = ValidateDraftOperation::new(&fixture.alice, draft())
+        .with_node(fixture.node)
+        .for_tool(Some("mcp:validate_workflow".into()));
+    assert_eq!(
+        drive(check_mcp, &fixture.context).await,
+        Err(CatalogError::Forbidden)
+    );
+    let check_rest = ValidateDraftOperation::new(&fixture.alice, draft()).with_node(fixture.node);
+    assert!(drive(check_rest, &fixture.context).await.unwrap().check.ok);
+}

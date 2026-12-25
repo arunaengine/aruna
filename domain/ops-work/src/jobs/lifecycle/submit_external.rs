@@ -74,6 +74,7 @@ impl IngressNode {
             local: self.local,
             path_restrictions: None,
             session: None,
+            tool: None,
         }
     }
 
