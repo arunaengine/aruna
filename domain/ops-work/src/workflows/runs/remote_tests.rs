@@ -972,6 +972,92 @@ fn propagates_backend_failure() {
     ));
 }
 
+// Copying a plain object without a link alias skips LinkAccess and HeadObject on any pin.
+#[test]
+fn copies_without_link() {
+    use super::super::data::{WriteBody, WriteObjectOperation};
+    use aruna_core::calls::ChildOutcome;
+    use aruna_core::structs::storage::blob::BucketInfo;
+    use aruna_core::structs::storage::routing::NodeRouting;
+
+    let run = base_run();
+    let info = BucketInfo {
+        group_id: run.group_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: run.created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    let delivery = Target {
+        bucket: "results".into(),
+        key: "out.txt".into(),
+        version: None,
+        owned: false,
+        node: None,
+    };
+    let remote = Target {
+        bucket: "data".into(),
+        key: "plain.txt".into(),
+        version: Some(Ulid::from_parts(2, 1)),
+        owned: false,
+        node: Some(node(2)),
+    };
+    let mut op = WriteObjectOperation::new(
+        (run.clone(), node(1)),
+        NodeRouting::default(),
+        delivery.clone(),
+        WriteBody::Copy(remote),
+    );
+    assert!(matches!(op.first().unwrap(), Next::Call(IoCall::Child(_))));
+    let next = op
+        .next(IoResult::Child(ChildOutcome::new(Ok::<_, CatalogError>(
+            info.clone(),
+        ))))
+        .unwrap();
+    let text = format!("{next:?}");
+    assert!(text.contains("GetConfigOperation"), "{text}");
+    assert!(!text.contains("LinkAccess"), "{text}");
+
+    let local = Target {
+        bucket: "data".into(),
+        key: "plain.txt".into(),
+        version: Some(Ulid::from_parts(2, 2)),
+        owned: false,
+        node: None,
+    };
+    let mut op = WriteObjectOperation::new(
+        (run, node(1)),
+        NodeRouting::default(),
+        delivery,
+        WriteBody::Copy(local),
+    );
+    assert!(matches!(op.first().unwrap(), Next::Call(IoCall::Child(_))));
+    let next = op
+        .next(IoResult::Child(ChildOutcome::new(Ok::<_, CatalogError>(
+            info.clone(),
+        ))))
+        .unwrap();
+    assert!(
+        format!("{next:?}").contains("ObjectAccessOperation"),
+        "{next:?}"
+    );
+    let enc = op
+        .next(IoResult::Child(ChildOutcome::new(Ok::<_, CatalogError>(
+            info,
+        ))))
+        .unwrap();
+    assert!(matches!(enc, Next::Call(IoCall::Read(_))));
+    let after = op.next(IoResult::Values(vec![None])).unwrap();
+    assert!(
+        format!("{after:?}").contains("GetConfigOperation"),
+        "{after:?}"
+    );
+}
+
 // Stat on a precaptured remote directory marker routes through folder auth and reports a dir.
 #[test]
 fn stats_captured_marker() {
@@ -1080,4 +1166,79 @@ fn stats_captured_marker() {
             entries: Vec::new(),
         })
     );
+}
+
+// Copying a precaptured link must check LinkAccess on the link pin before reading the target.
+#[test]
+fn copies_check_link() {
+    use super::super::data::{WriteBody, WriteObjectOperation};
+    use aruna_core::calls::ChildOutcome;
+    use aruna_core::structs::storage::blob::BucketInfo;
+    use aruna_core::structs::storage::routing::NodeRouting;
+
+    let link_ver = Ulid::from_parts(2, 1);
+    let real_ver = Ulid::from_parts(3, 1);
+    let sel = InputSelection {
+        source: InputSource::S3 {
+            bucket: "other".into(),
+            key: "real.txt".into(),
+            version_id: Some(real_ver.to_string()),
+        },
+        source_node_id: Some(node(1)),
+        dest_key: "data/standalone.link".into(),
+        mode: InputMode::Snapshot,
+        container_path: None,
+        name: None,
+        description: None,
+    };
+    let mut cap = captured_input(&sel, node(1));
+    cap.version_id = real_ver;
+    let mut run = base_run();
+    run.captured_remote.push(PrecapturedInput {
+        pin_node_id: node(2),
+        pin_bucket: "data".into(),
+        pin_key: "standalone.link".into(),
+        pin_version_id: link_ver,
+        resolved: sel,
+        captured: cap,
+    });
+    let info = BucketInfo {
+        group_id: run.group_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: run.created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    let delivery = Target {
+        bucket: "results".into(),
+        key: "out.txt".into(),
+        version: None,
+        owned: false,
+        node: None,
+    };
+    let link = Target {
+        bucket: "data".into(),
+        key: "standalone.link".into(),
+        version: Some(link_ver),
+        owned: false,
+        node: Some(node(2)),
+    };
+    let mut op = WriteObjectOperation::new(
+        (run, node(1)),
+        NodeRouting::default(),
+        delivery,
+        WriteBody::Copy(link),
+    );
+    assert!(matches!(op.first().unwrap(), Next::Call(IoCall::Child(_))));
+    let next = op
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            BucketInfo,
+            CatalogError,
+        >(info))))
+        .unwrap();
+    assert!(format!("{next:?}").contains("LinkAccess"), "{next:?}");
 }

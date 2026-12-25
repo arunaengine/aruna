@@ -163,6 +163,8 @@ outputs:
         .filter(|item| item.severity == Severity::Error)
         .collect();
     assert!(errors.is_empty(), "{errors:?}");
+    // Two steps may use one such tool with other settings, so its own names do not count.
+    assert_eq!(lowered.step_names["run"], ["run"]);
     let wir = lowered.wir_json.expect("lowers container command tool");
     let task = &wir["graphs"][0]["ops"][0]["kind"]["task"];
     assert_eq!(task["replaces_entrypoint"], serde_json::json!(true));
@@ -496,4 +498,76 @@ outputs:
             .expect("data-only object default must lower cleanly");
         assert!(!wir["graphs"][0]["inputs"][0]["default"].is_null());
     }
+}
+
+#[test]
+fn refuses_lowered_conflicts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tools_dir = dir.path().join("tools");
+    std::fs::create_dir_all(&tools_dir).expect("makes folder");
+    let tool_path = tools_dir.join("shout.nf");
+    let script = "\
+process SHOUT {
+    container 'debian:stable-slim'
+    input:
+    path text
+    output:
+    path 'upper.txt', emit: out
+    script:
+    \"tr a-z A-Z < $text > upper.txt\"
+}
+";
+    std::fs::write(&tool_path, script).expect("writes tool");
+    let mut tools = uwe::tools::extract(&tool_path).expect("extracts");
+    if let Some(source) = tools[0].source.as_mut() {
+        source.address = "tools/shout.nf".into();
+    }
+    let catalog = [serde_json::to_value(&tools[0]).expect("json")];
+    let workflow = "\
+uwe_version: \"1\"
+name: shared_nf
+inputs:
+  text:
+    type: file
+steps:
+  first:
+    tool: shout
+    in:
+      text: text
+    aruna:
+      resources:
+        cpus: 2
+      execution:
+        network: true
+  second:
+    tool: shout
+    in:
+      text: first/out
+outputs:
+  result: second/out
+";
+    let lowering = lower_composed(workflow, &catalog, dir.path());
+    let wir = lowering.wir_json.expect("lowers");
+    let run_dir = tempfile::tempdir().expect("tempdir");
+    let wir_path = run_dir.path().join("workflow.wir.json");
+    std::fs::write(&wir_path, wir.to_string()).expect("writes wir");
+    for file in &lowering.files {
+        let path = run_dir.path().join(&file.path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("makes folder");
+        }
+        std::fs::write(&path, &file.content).expect("writes wrapper");
+    }
+
+    let matches =
+        step_matches(&wir_path, &lowering.step_settings, &lowering.step_names).expect("matches");
+    let conflict = settings_for(&matches, "SHOUT").unwrap_err();
+    assert!(conflict.contains("distinct tools"), "{conflict}");
+    let network = allowed_network_steps(&matches).unwrap_err();
+    assert!(network.contains("shares tool name"), "{network}");
+    assert!(
+        step_matches(&wir_path, &BTreeMap::new(), &lowering.step_names)
+            .expect("empty")
+            .is_empty()
+    );
 }

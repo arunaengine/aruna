@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 pub mod diff;
+pub mod expiry;
 pub mod feature;
 pub mod hosts;
 pub mod manifest;

@@ -5,7 +5,9 @@
 
 use crate::s3::bucket::audit_retry::{AuditError, KeepAudit};
 use crate::s3::bucket::key::lock::{answers_timer, lock_timer};
-use crate::s3::bucket::key::rows::{SettingsError, authority_keys, parse_authority};
+use crate::s3::bucket::key::rows::{
+    SettingsError, authority_keys, grant_reads, names_holder, parse_authority,
+};
 use crate::s3::object::put::abe::keyed;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::SharedSecret;
@@ -14,17 +16,12 @@ use aruna_core::errors::{BlobError, ConversionError, StorageError};
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{
-    BUCKET_AUDIT_KEYSPACE, BUCKET_HOLDER_KEYSPACE, BUCKET_KEY_KEYSPACE, KEY_COPY_KEYSPACE,
-    USER_KEYSPACE,
-};
+use aruna_core::keyspaces::{BUCKET_AUDIT_KEYSPACE, BUCKET_KEY_KEYSPACE, KEY_COPY_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::values;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::encryption::{
-    BucketHolder, BucketKeyError, BucketKeyRecord, BucketKeyRef, HolderOrigin, KeyState, KeyTicket,
-    SealedCopy, UnlockStatus, deadline_after,
+    BucketKeyError, BucketKeyRecord, BucketKeyRef, KeyState, KeyTicket, SealedCopy, UnlockStatus,
+    deadline_after,
 };
 use aruna_core::structs::storage::key_audit::{AuditAction, AuditOutcome, BucketAuditRecord};
 use aruna_core::task::TaskEffect;
@@ -46,6 +43,8 @@ pub struct UnlockInput {
     pub realm_id: RealmId,
     pub node_id: NodeId,
     pub caller: UserId,
+    /// The accounts of the caller, as `PersonAccountsOperation` answers them.
+    pub accounts: Vec<UserId>,
     pub key: BucketKeyRef,
     pub duration: Option<Duration>,
     pub now_ms: u64,
@@ -131,7 +130,7 @@ impl Operation for UnlockBucketOperation {
             implicit: false,
             max: None,
             private_key: Some(private_key),
-            owners: Vec::new(),
+            owners: self.input.accounts.clone(),
             record: None,
             ticket: None,
             intent: None,
@@ -306,7 +305,7 @@ struct UnlockIntent {
     implicit: bool,
     max: Option<Duration>,
     private_key: Option<SharedSecret>,
-    /// Accounts whose copies are still to be looked for, the caller last.
+    /// The accounts of the caller, their own last; the copies of each are looked for.
     owners: Vec<UserId>,
     record: Option<BucketKeyRecord>,
     ticket: Option<KeyTicket>,
@@ -340,7 +339,7 @@ impl Operation for UnlockIntent {
     fn next(&mut self, result: IoResult) -> IntentTurn {
         match self.step {
             IntentStep::ReadBucket => self.read_key(result.values()?),
-            IntentStep::ReadKey => self.check_holder(values::<3>(result)?),
+            IntentStep::ReadKey => self.check_holder(result.values()?),
             IntentStep::ReadCopy => self.copy_read(result.page()?.0),
             IntentStep::PrepareKey => self.prepared(result.event()?),
             IntentStep::WriteIntent => {
@@ -379,7 +378,8 @@ impl UnlockIntent {
         let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
         let state = parse_authority(keyed(&read), realm_id, group_id)?;
         let caller = self.input.caller;
-        self.implicit = state.info.created_by == caller || state.admins.contains(&caller);
+        self.implicit =
+            self.owners.contains(&state.info.created_by) || state.admins.contains(&caller);
         let settings = state.settings;
         let key = self.input.key;
         if settings.bucket_id != Some(key.bucket_id) {
@@ -397,18 +397,15 @@ impl UnlockIntent {
         if asked.is_some_and(|asked| deadline_after(self.input.now_ms, asked).is_none()) {
             return Err(BucketKeyError::InvalidDuration.into());
         }
-        let grant = [&key.bucket_id.to_bytes()[..], &caller.to_storage_key()].concat();
-        let reads = vec![
-            (BUCKET_KEY_KEYSPACE, key.key().into()),
-            (BUCKET_HOLDER_KEYSPACE, grant.into()),
-            (USER_KEYSPACE, caller.to_bytes().into()),
-        ];
+        let mut reads = vec![(BUCKET_KEY_KEYSPACE, key.key().into())];
+        reads.extend(grant_reads(key.bucket_id, &self.owners));
         self.call(IntentStep::ReadKey, IoCall::Read(reads))
     }
 
     /// The generation must still be needed, and the caller must hold it now.
-    fn check_holder(&mut self, [record, grant, user]: [Option<Value>; 3]) -> IntentTurn {
-        let record = record
+    fn check_holder(&mut self, mut rows: Vec<Option<Value>>) -> IntentTurn {
+        let grants = rows.split_off(rows.len().min(1));
+        let record = (rows.pop().flatten())
             .map(|value| BucketKeyRecord::from_bytes(&value))
             .transpose()?
             .filter(|record| record.state != KeyState::Retired)
@@ -416,16 +413,9 @@ impl UnlockIntent {
                 requested: self.input.key.generation,
                 current: 0,
             })?;
-        let grant = grant
-            .map(|value| BucketHolder::from_bytes(&value))
-            .transpose()?;
-        let explicit = grant.is_some_and(|grant| grant.origin == HolderOrigin::Explicit);
-        if !(explicit || self.implicit) {
+        if !(names_holder(grants)? || self.implicit) {
             return Err(UnlockError::NotHolder);
         }
-        let user = user.map(|value| User::from_bytes(&value)).transpose()?;
-        self.owners = user.map(|user| user.merged_user_ids()).unwrap_or_default();
-        self.owners.push(self.input.caller);
         self.record = Some(record);
         self.read_copy()
     }

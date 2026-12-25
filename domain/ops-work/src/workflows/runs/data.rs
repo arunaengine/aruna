@@ -1004,6 +1004,8 @@ pub struct WriteObjectOperation {
     routing: NodeRouting,
     target: Target,
     body: Option<WriteBody>,
+    /// Original link pin that must pass READ before copying a resolved target.
+    link_pin: Option<Target>,
     /// The path a delivery names, recorded with the run's outputs.
     delivered: Option<String>,
     source: Option<BucketInfo>,
@@ -1021,6 +1023,10 @@ pub struct WriteObjectOperation {
 #[derive(Debug, PartialEq)]
 enum WriteStep {
     Target,
+    PinRemote(Box<BucketInfo>),
+    PinAccess(Box<(BucketInfo, Target)>),
+    PinEncrypt(Box<(BucketInfo, Target)>),
+    PinHead(Box<(BucketInfo, String)>),
     Source(Box<BucketInfo>),
     SourceEncryption(Box<BucketInfo>),
     Config(Box<BucketInfo>),
@@ -1079,17 +1085,57 @@ impl Operation for WriteObjectOperation {
                     Ok(info) => info,
                     Err(error) => return Self::failed(refusal(error, &address)?),
                 };
-                match &self.body {
-                    // The holder authorizes the creator's read of its own copy.
-                    Some(WriteBody::Copy(source)) if source.remote(self.node_id).is_some() => {
-                        self.config(info)
+                if let Some(pin) = self.link_pin.take() {
+                    return self.check_pin(info, pin);
+                }
+                self.check_source(info)
+            }
+            WriteStep::PinRemote(info) => match remote::read_answer(result)? {
+                Ok(BaoReadOutput::Authorized) => self.check_source(*info),
+                Ok(_) => Err(IoError::Unfinished.into()),
+                Err(error) => Self::failed(error),
+            },
+            WriteStep::PinAccess(parts) => {
+                let (info, pin) = *parts;
+                let address = address_of(&pin.bucket, &pin.key, pin.version);
+                match bucket_answer(result) {
+                    Ok(_) if !self.run.protected && !pin.owned => {
+                        let key = aruna_core::types::Key::from(pin.bucket.as_bytes().to_vec());
+                        self.step = WriteStep::PinEncrypt(Box::new((info, pin)));
+                        Ok(Next::Call(IoCall::Read(vec![(
+                            aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE,
+                            key,
+                        )])))
                     }
-                    Some(WriteBody::Copy(source)) => {
-                        let call = self.access(source, Permission::READ);
-                        self.step = WriteStep::Source(Box::new(info));
-                        Ok(Next::Call(call))
-                    }
-                    _ => self.config(info),
+                    Ok(_) => self.head_pin(info, pin),
+                    Err(error) => Self::failed(refusal(error, &address)?),
+                }
+            }
+            WriteStep::PinEncrypt(parts) => {
+                let (info, pin) = *parts;
+                let row = result.value()?;
+                let settings =
+                    aruna_core::structs::storage::encryption::BucketEncryption::from_row(
+                        row.as_deref(),
+                    )
+                    .map_err(|error| CatalogError::Storage(error.to_string()))?;
+                if settings.is_encrypted() {
+                    return Self::failed(denied(
+                        "an unprotected run cannot copy from an encrypted bucket",
+                    ));
+                }
+                self.head_pin(info, pin)
+            }
+            WriteStep::PinHead(parts) => {
+                let (info, address) = *parts;
+                match result.child::<HeadObjectResult, HeadObjectError>()? {
+                    Ok(_) => self.check_source(info),
+                    Err(
+                        HeadObjectError::NoSuchKey
+                        | HeadObjectError::NoSuchVersion
+                        | HeadObjectError::DeleteMarker,
+                    ) => Self::failed(not_found(format!("{address} does not exist"))),
+                    Err(error) => Err(CatalogError::Storage(error.to_string())),
                 }
             }
             WriteStep::Source(info) => {
@@ -1231,11 +1277,13 @@ impl WriteObjectOperation {
         target: Target,
         body: WriteBody,
     ) -> Self {
-        let body = match body {
+        let (body, link_pin) = match body {
             WriteBody::Copy(source) => {
-                WriteBody::Copy(remote::resolve_precaptured(&run, source, node_id))
+                let (pin, resolved) = remote::resolve_pin(&run, source, node_id);
+                let link_pin = remote::is_link_alias(&pin, &resolved, node_id).then_some(pin);
+                (WriteBody::Copy(resolved), link_pin)
             }
-            other => other,
+            other => (other, None),
         };
         Self {
             run,
@@ -1243,6 +1291,7 @@ impl WriteObjectOperation {
             routing,
             target,
             body: Some(body),
+            link_pin,
             delivered: None,
             source: None,
             stream: None,
@@ -1261,6 +1310,46 @@ impl WriteObjectOperation {
 
     fn failed(error: ContractError) -> WriteNext {
         Ok(Next::Done(HostRpcResult::Failed(error)))
+    }
+
+    fn check_pin(&mut self, info: BucketInfo, pin: Target) -> WriteNext {
+        if let Some(holder) = pin.remote(self.node_id) {
+            let Some(check) = remote::link_check(&self.run, holder, &pin) else {
+                let message = "an object on another node is copied by its exact version";
+                return Self::failed(ContractError::invalid(message));
+            };
+            self.step = WriteStep::PinRemote(Box::new(info));
+            return Ok(Next::Call(check));
+        }
+        let call = self.access(&pin, Permission::READ);
+        self.step = WriteStep::PinAccess(Box::new((info, pin)));
+        Ok(Next::Call(call))
+    }
+
+    fn head_pin(&mut self, info: BucketInfo, pin: Target) -> WriteNext {
+        let address = address_of(&pin.bucket, &pin.key, pin.version);
+        let head = HeadObjectOperation::new(HeadObjectInput {
+            bucket: pin.bucket,
+            key: pin.key,
+            version_id: pin.version,
+        });
+        self.step = WriteStep::PinHead(Box::new((info, address)));
+        Ok(Next::Call(IoCall::child(head)))
+    }
+
+    fn check_source(&mut self, info: BucketInfo) -> WriteNext {
+        match &self.body {
+            // The holder authorizes the creator's read of its own copy.
+            Some(WriteBody::Copy(source)) if source.remote(self.node_id).is_some() => {
+                self.config(info)
+            }
+            Some(WriteBody::Copy(source)) => {
+                let call = self.access(source, Permission::READ);
+                self.step = WriteStep::Source(Box::new(info));
+                Ok(Next::Call(call))
+            }
+            _ => self.config(info),
+        }
     }
 
     /// A restricted creator's write is checked also in the run's own area, which its paths may

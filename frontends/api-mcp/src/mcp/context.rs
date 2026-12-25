@@ -372,8 +372,8 @@ pub(crate) async fn member_groups(
     Ok(memberships)
 }
 
-/// Directory reads carry no permission path in REST either, so the gate is the
-/// realm deny-policy layer and the membership rule each route enforces itself.
+/// Directory reads carry no permission path in REST either, so the gate is the policies of the
+/// realm and the named group, and the membership rule each route enforces itself.
 async fn authorize_read(
     server: &McpServer,
     auth: &AuthContext,

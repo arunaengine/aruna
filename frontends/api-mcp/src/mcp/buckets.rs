@@ -371,8 +371,8 @@ impl McpServer {
 }
 
 impl McpServer {
-    /// Admits a bucket tool that runs here under the realm deny policies; the handler checks
-    /// the bucket's own permission.
+    /// Admits a bucket tool that runs here under the policies of the realm and the bucket's
+    /// group; the handler checks the bucket's own permission.
     async fn allowed<T: Serialize>(
         &self,
         auth: &AuthContext,

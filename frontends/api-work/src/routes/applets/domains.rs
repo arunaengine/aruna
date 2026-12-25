@@ -201,6 +201,7 @@ on the applet's host node.
             "checked_at": "2026-11-24T08:00:00+00:00"})),
         (status = 403, description = "No WRITE on the group's data", body = ErrorResponse),
         (status = 404, description = "No such applet or domain", body = ErrorResponse),
+        (status = 409, description = "The applet is hosted elsewhere", body = ErrorResponse),
         (status = 500, description = "DNS could not be asked", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -211,8 +212,9 @@ pub async fn verify_domain(
     Path((id, domain)): Path<(String, String)>,
 ) -> ServerResult<Json<DomainBody>> {
     let host = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let check = VerifyDomainOperation::new(Some(&auth), (applet_id(&id)?, &host))
-        .with_disabled_features(state.disabled_features());
+    let check =
+        VerifyDomainOperation::new(Some(&auth), (applet_id(&id)?, &host), state.get_node_id())
+            .with_disabled_features(state.disabled_features());
     let applet = drive(check, &state.get_ctx()).await.map_err(applet_error)?;
     Ok(Json(domain_of(&applet, &host)?))
 }

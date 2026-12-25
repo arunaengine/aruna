@@ -28,6 +28,7 @@ use aruna_core::structs::storage::abe_access::*;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::encryption::{BucketEncryption, BucketKeyError, EncryptionMode};
 use aruna_core::types::{Key, Value};
+use aruna_core::user::id::UserId;
 use snapshot::Snapshot;
 use thiserror::Error;
 use ulid::Ulid;
@@ -139,6 +140,8 @@ pub struct KeyOperation {
     /// A listing that runs in a write transaction to delete the stale rows it finds.
     sweep: bool,
     managed: bool,
+    /// The accounts merged into the caller, whose holder rows are read last.
+    merged: Vec<UserId>,
     result: Option<KeyResult>,
     ids: IdMint,
 }
@@ -294,9 +297,15 @@ impl KeyOperation {
             quiet: false,
             sweep: false,
             managed: false,
+            merged: Vec::new(),
             result: None,
             ids: IdMint::default(),
         }
+    }
+    /// Counts what the accounts `merged` into the caller made or were granted as the caller's own.
+    pub fn merged(mut self, merged: Vec<UserId>) -> Self {
+        self.merged = merged;
+        self
     }
     /// Sends no holder notifications and walks no reissue pages, for reissue's own runs.
     pub fn quiet(mut self) -> Self {
@@ -332,10 +341,10 @@ impl KeyOperation {
             return self.fail(KeyError::Missing);
         };
         let realm = self.auth.realm_id.as_bytes().to_vec();
-        let holder = [
-            key.bucket_id.to_bytes().to_vec(),
-            self.auth.user_id.to_storage_key(),
-        ];
+        let holder = |user: &UserId| -> (_, Key) {
+            let row = [key.bucket_id.to_bytes().to_vec(), user.to_storage_key()];
+            (BUCKET_HOLDER_KEYSPACE, row.concat().into())
+        };
         self.state = State::Snapshot;
         let bucket_id = key.bucket_id.to_bytes().to_vec();
         // Raises and node issuance read the due row; listing and grant reads never conflict.
@@ -352,11 +361,12 @@ impl KeyOperation {
                 (ABE_PARAMETERS_KEYSPACE, key.key().into()),
                 (ABE_EPOCH_KEYSPACE, key.bucket_id.to_bytes().to_vec().into()),
                 (BUCKET_KEY_KEYSPACE, key.key().into()),
-                (BUCKET_HOLDER_KEYSPACE, holder.concat().into()),
+                holder(&self.auth.user_id),
                 (USER_KEYSPACE, self.recipient().to_bytes().into()),
             ]
             .into_iter()
             .chain(due)
+            .chain(self.merged.iter().map(holder))
             .collect(),
         )))
     }
@@ -518,11 +528,12 @@ impl KeyOperation {
     /// A write run of this listing that deletes the stale rows it still finds.
     fn sweep_call(&self) -> IoCall {
         let (bucket, auth, node) = (self.bucket.clone(), self.auth.clone(), self.node);
-        let (action, now) = (self.action.clone(), self.now);
+        let (action, now, merged) = (self.action.clone(), self.now, self.merged.clone());
         let seed = bucket.clone().into_bytes();
         let build = move || KeyOperation {
             sweep: true,
             ..KeyOperation::new(bucket.clone(), auth.clone(), node, action.clone(), now)
+                .merged(merged.clone())
         };
         IoCall::retry_with(build, &seed)
     }

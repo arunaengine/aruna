@@ -40,7 +40,7 @@ use aruna_ops_data::s3::unlock_limit::{UnlockLimitError, UnlockLimitInput, Unloc
 use aruna_ops_data::transfer::key_status::{
     AbeSnapshot, KeySnapshot, KeyStatusError, KeyStatusOperation,
 };
-use aruna_ops_identity::users::read_document::{ReadUserError, ReadUserOperation};
+use aruna_ops_identity::users::read_document::PersonAccountsOperation;
 use aruna_runner::driver::{DriverContext, drive};
 use axum::Json;
 use axum::extract::{Path, State};
@@ -339,7 +339,8 @@ pub async fn list_bucket_tokens(
 ) -> ServerResult<Json<TokenListView>> {
     let group_id = bucket_info(&state, &bucket).await?.group_id;
     let snapshot = read_snapshot(&state, &bucket, group_id).await?;
-    if !is_holder(&snapshot, auth.user_id) {
+    let accounts = accounts_of(&state, auth.user_id).await?;
+    if !is_holder(&snapshot, auth.user_id, &accounts) {
         ensure_group_admin(&state, &auth, group_id).await?;
     }
     let Some(bucket_id) = snapshot.settings.bucket_id else {
@@ -472,25 +473,20 @@ pub(crate) async fn holder_report(
     ))
 }
 
-/// The accounts whose sealed copies the vault of `user` opens: its own and those merged into it.
-pub(crate) async fn copy_owners(state: &ServerState, user: UserId) -> ServerResult<Vec<UserId>> {
-    let mut owners = match drive(ReadUserOperation::new(user), &state.get_ctx()).await {
-        Ok(record) => record.merged_user_ids(),
-        // A user of another realm has no record here.
-        Err(ReadUserError::NotFound) => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
-    owners.push(user);
-    Ok(owners)
+/// The account of `user` and those merged into it. What they made or were granted counts for the
+/// person, whose vault opens the copies sealed to them.
+pub(crate) async fn accounts_of(state: &ServerState, user: UserId) -> ServerResult<Vec<UserId>> {
+    Ok(drive(PersonAccountsOperation::new(user), &state.get_ctx()).await?)
 }
 
-/// Whether `user` holds implicit or explicit key authority of the bucket now.
-pub(crate) fn is_holder(snapshot: &KeySnapshot, user: UserId) -> bool {
+/// Whether `user` holds implicit or explicit key authority of the bucket now: as group
+/// administrator, or because one of their `accounts` made the bucket or was granted its key.
+pub(crate) fn is_holder(snapshot: &KeySnapshot, user: UserId, accounts: &[UserId]) -> bool {
     let creator = snapshot.info.as_ref().map(|info| info.created_by);
-    creator == Some(user)
+    creator.is_some_and(|creator| accounts.contains(&creator))
         || snapshot.admins.contains(&user)
         || snapshot.grants.iter().any(|grant| {
-            grant.user_id == user
+            accounts.contains(&grant.user_id)
                 && grant.origin == aruna_core::structs::storage::encryption::HolderOrigin::Explicit
         })
 }
@@ -627,7 +623,7 @@ pub(crate) fn build_status(
         transition: snapshot.transition.as_ref().map(TransitionView::from),
         abe: snapshot.abe.as_ref().map(AbeView::from),
         caller: CallerView {
-            holder: is_holder(snapshot, caller),
+            holder: is_holder(snapshot, caller, &[caller]),
             ready_copy,
             admin: snapshot.admins.contains(&caller),
         },
@@ -643,19 +639,17 @@ pub(crate) async fn current_status(
     let mut snapshot = read_snapshot(state, &bucket, group_id).await?;
     let report = holder_report(state, &snapshot).await;
     // The status shows a copy the caller's vault opens as the caller's own.
-    let owners = copy_owners(state, caller).await?;
+    let owners = accounts_of(state, caller).await?;
+    let holder = is_holder(&snapshot, caller, &owners);
     for copy in &mut snapshot.copies {
         if owners.contains(&copy.user_id) {
             copy.user_id = caller;
         }
     }
-    Ok(build_status(
-        bucket,
-        &snapshot,
-        report.as_ref(),
-        caller,
-        unix_timestamp_millis(),
-    ))
+    let now_ms = unix_timestamp_millis();
+    let mut status = build_status(bucket, &snapshot, report.as_ref(), caller, now_ms);
+    status.caller.holder = holder;
+    Ok(status)
 }
 
 #[utoipa::path(

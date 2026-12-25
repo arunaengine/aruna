@@ -32,8 +32,11 @@ const TOP_SECONDS: u64 = 86_400;
 pub async fn file(gateway: &Gateway, visit: &Visit, request: Request) -> Response {
     let decision = &visit.answer.decision;
     let frame = visit.frame();
+    // The node decides who may see a chosen draft or version of an applet that serves nobody.
+    let picked = (visit.preview.as_ref()).is_some_and(|session| session.pick.is_some());
     let (status, title, message) = match decision.serving {
         Serving::Live | Serving::Preview => (StatusCode::OK, "", ""),
+        Serving::Gone | Serving::Paused if picked => (StatusCode::OK, "", ""),
         Serving::Gone => (
             StatusCode::GONE,
             "This applet was taken down",
