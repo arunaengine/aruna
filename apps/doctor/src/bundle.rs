@@ -7,7 +7,7 @@ use crate::backup::publish_file;
 use crate::error::CliError;
 use crate::repair::node_state;
 use crate::storage::unix_now;
-use aruna_storage::snapshot::{GIT_KEYSPACE, PREFIXES};
+use aruna_storage::snapshot::{GIT_KEYSPACE, PREFIXES, skips_git};
 use aruna_storage::snapshot::{SnapshotError, SnapshotStats, SnapshotWriter};
 use fjall::OptimisticTxDatabase;
 use std::collections::BTreeSet;
@@ -82,7 +82,7 @@ pub fn write_bundle(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
             Ok(meta) if meta.file_type().is_dir() => {
-                writer.tree(&git, |name| name.ends_with(".lock"), |_| ())?;
+                writer.tree(&git, skips_git, |_| ())?;
             }
             Ok(_) => {
                 return Err(std::io::Error::new(
