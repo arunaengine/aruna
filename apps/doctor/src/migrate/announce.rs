@@ -16,13 +16,13 @@ use aruna_core::document::{
 use aruna_core::git::{GitPackRecord, GitRecord, record_change};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    COMMIT_MESSAGE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
-    EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE, NODE_INFO_KEYSPACE, NODE_STATE_KEY,
-    NODE_STATE_KEYSPACE, NODE_STATS_KEYSPACE, PENDING_PROJECTION_KEYSPACE, REALM_CONFIG_KEYSPACE,
-    SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE, VAULT_RETIRED_KEYSPACE,
-    WATCH_INTEREST_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE,
+    COMMIT_MESSAGE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
+    DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE, NODE_INFO_KEYSPACE,
+    NODE_STATE_KEY, NODE_STATE_KEYSPACE, NODE_STATS_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    VAULT_RETIRED_KEYSPACE, WATCH_INTEREST_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE,
 };
-use aruna_core::metadata::{MetadataEventRecord, MetadataLifecycleRecord};
+use aruna_core::metadata::{MetadataEventRecord, MetadataLifecycleRecord, RAW_BYTES_LIMIT};
 use aruna_core::placement::try_resolve_holders;
 use aruna_core::repository::link::RepositoryLink;
 use aruna_core::storage_entries::{
@@ -317,6 +317,12 @@ impl<'a> Announcer<'a> {
                  release",
             ));
         }
+        if let Some(restated) = events.iter().find(|event| event.restates())
+            && !is_deleted
+            && self.holds(&placement)?
+        {
+            self.check_restated(restated, &events)?;
+        }
         let mut newest: Option<DocumentSyncRevision> = None;
         let mut last_id: Option<Ulid> = None;
         for event in events {
@@ -351,6 +357,44 @@ impl<'a> Announcer<'a> {
             Some(newest) => self.check_listed(new, (document_id, placement), newest, &waiting),
             None => Ok(()),
         }
+    }
+
+    /// Refuses an old edit whose graph cannot stand for it on the other nodes.
+    fn check_restated(
+        &mut self,
+        restated: &MetadataEventRecord,
+        events: &[MetadataEventRecord],
+    ) -> Result<(), RowError> {
+        let is_open = self.is_open(&restated.record.placement);
+        if is_open && self.holders(&restated.record.placement)?.len() > 1 {
+            return Err(RowError::unreadable(
+                "it has an edit from before release 3.0.0-alpha.134, and its holders were not \
+                 compared or disagree. Compare the files of all nodes first",
+            ));
+        }
+        // The entry shows a change before its graph has it, and that graph may hold older words.
+        for event in events {
+            let key = document_event_key(event.record.document_id, event.event_id);
+            for space in [
+                PENDING_PROJECTION_KEYSPACE,
+                DOCUMENT_JOB_KEYSPACE,
+                DEAD_LETTER_KEYSPACE,
+            ] {
+                if self.old.get(space, &key)?.is_some() {
+                    return Err(RowError::unreadable(
+                        "it has an edit from before release 3.0.0-alpha.134, and its graph lacks \
+                         a later one. Start all nodes of the old release again until it went through",
+                    ));
+                }
+            }
+        }
+        if postcard::experimental::serialized_size(restated)? as u64 > RAW_BYTES_LIMIT {
+            return Err(RowError::unreadable(
+                "it has an edit from before release 3.0.0-alpha.134, and its graph is too large \
+                 to be sent to the other nodes",
+            ));
+        }
+        Ok(())
     }
 
     /// Looks a live document up in the shard manifest, which every later holder has to reach, and
@@ -579,19 +623,22 @@ impl<'a> Announcer<'a> {
     /// Whether this node announces a document of `author` that every holder may announce.
     fn announces(&mut self, author: NodeId, placement: &PlacementRef) -> Result<bool, RowError> {
         // Without a list nobody compared the holders, and any of them may lack something.
-        let is_open = (self.open).is_none_or(|open| open.shards.contains(placement));
+        let is_open = self.is_open(placement);
         let node = self.node;
         let holders = self.holders(placement)?;
         Ok(holders.contains(&node) && (is_open || author == node || !holders.contains(&author)))
     }
 
-    /// Whether this node is the first holder. In an open shard the nodes may disagree about that, so
-    /// there each holder counts.
+    /// Whether this node tells for all holders. The nodes agree about who they are, and the smallest
+    /// id does not depend on their order.
     fn leads(&mut self, placement: &PlacementRef) -> Result<bool, RowError> {
-        let is_open = (self.open).is_none_or(|open| open.shards.contains(placement));
         let node = self.node;
-        let holders = self.holders(placement)?;
-        Ok(holders.first() == Some(&node) || is_open && holders.contains(&node))
+        Ok(self.holders(placement)?.iter().min() == Some(&node))
+    }
+
+    /// Whether nobody compared the holders of the shard, or they disagree about who they are.
+    fn is_open(&self, placement: &PlacementRef) -> bool {
+        (self.open).is_none_or(|open| open.shards.contains(placement))
     }
 
     fn holds(&mut self, placement: &PlacementRef) -> Result<bool, RowError> {
