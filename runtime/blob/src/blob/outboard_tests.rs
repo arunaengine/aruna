@@ -372,3 +372,260 @@ async fn repairs_bad_outboard() {
         );
     }
 }
+
+#[tokio::test]
+async fn skips_encrypted_outboard() {
+    let context = setup_blob_handle(16).await;
+    let handler = context.blob_handle.handler.clone();
+    let mut stream_rx = capture_streams(&handler);
+    let seal = seal_plan(33);
+    unlock_key(&handler, seal, 33);
+
+    // Serving a Pithos copy never persists outboard rows, even if persist is set to true.
+    let data = payload(33, 3 * MIB);
+    let blake3 = *blake3::hash(&data).as_bytes();
+    let size = data.len() as u64;
+    let sealed_backend = ResolvedBackend::node_default().with_encryption(Some(seal));
+    let BlobEvent::WriteFinished { location } = handler
+        .write_blob(
+            "bucket",
+            "sealed.bin",
+            sealed_backend.clone(),
+            test_user_id(),
+            stream_from_bytes(&data),
+        )
+        .await
+    else {
+        panic!("sealed write failed")
+    };
+    assert!(matches!(location.format.layout, StoredLayout::Pithos(_)));
+
+    for persist in [false, true] {
+        evict_outboard(blake3, size);
+        let BlobEvent::ReadAdmitted { lease } = handler
+            .admit_read(seal.key, ArchiveKey::of(&location))
+            .await
+        else {
+            panic!("admit_read failed")
+        };
+        let reader = handler.sealed_reader(&location, lease).await.unwrap();
+        let (client, server) = open_pair(&handler, &mut stream_rx).await;
+        let target = (location.clone(), blake3, Some(0..100));
+        let (served, got) = tokio::join!(
+            handler.serve_with(server, target, reader, (persist, MIN_SIZE, PAGE_BYTES)),
+            read_served(&handler, client, size, blake3, Some(0..100)),
+        );
+        assert!(matches!(served, BlobEvent::ReadServed { .. }), "{served:?}");
+        assert_eq!(got, &data[0..100]);
+        assert_eq!(
+            keyspace_count(&context.storage_handle, BLOB_OUTBOARD_KEYSPACE).await,
+            0
+        );
+    }
+
+    // Receiving plain bytes into an encrypting bucket (receive_sealing) leaves no outboard row.
+    let plain_data = payload(34, 3 * MIB);
+    let BlobEvent::WriteFinished { location: source } = handler
+        .write_blob(
+            "bucket",
+            "plain.bin",
+            ResolvedBackend::node_default(),
+            test_user_id(),
+            stream_from_bytes(&plain_data),
+        )
+        .await
+    else {
+        panic!("plain write failed")
+    };
+    let (send_id, recv_id) = open_pair(&handler, &mut stream_rx).await;
+    let rep_id = Ulid::generate();
+    let (sent, received) = tokio::join!(
+        handler.replicate_blob(rep_id, send_id, source, false),
+        handler.receive_replica(
+            Some(rep_id),
+            recv_id,
+            (sealed_backend, None),
+            false,
+            (MIN_SIZE, PAGE_BYTES),
+        ),
+    );
+    assert!(
+        matches!(sent, BlobEvent::ReplicationFinished { .. }),
+        "{sent:?}"
+    );
+    let BlobEvent::ReplicationFinished { location: sealed } = received else {
+        panic!("receive_sealing failed: {received:?}")
+    };
+    assert!(matches!(sealed.format.layout, StoredLayout::Pithos(_)));
+    assert_eq!(
+        keyspace_count(&context.storage_handle, BLOB_OUTBOARD_KEYSPACE).await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn replica_stores_outboard() {
+    let context = setup_blob_handle(16).await;
+    let handler = context.blob_handle.handler.clone();
+    let mut stream_rx = capture_streams(&handler);
+    let data = payload(44, 3 * MIB);
+    let size = data.len() as u64;
+    let blake3 = *blake3::hash(&data).as_bytes();
+    let BlobEvent::WriteFinished { location: source } = handler
+        .write_blob(
+            "bucket",
+            "replica.bin",
+            ResolvedBackend::node_default(),
+            test_user_id(),
+            stream_from_bytes(&data),
+        )
+        .await
+    else {
+        panic!("source write failed")
+    };
+    assert!(
+        outboard_rows(&context.storage_handle, blake3, size)
+            .await
+            .is_empty()
+    );
+
+    let (send_id, recv_id) = open_pair(&handler, &mut stream_rx).await;
+    let rep_id = Ulid::generate();
+    let (sent, received) = tokio::join!(
+        handler.replicate_blob(rep_id, send_id, source, false),
+        handler.receive_replica(
+            Some(rep_id),
+            recv_id,
+            (ResolvedBackend::node_default(), None),
+            false,
+            (MIN_SIZE, PAGE_BYTES),
+        ),
+    );
+    assert!(
+        matches!(sent, BlobEvent::ReplicationFinished { .. }),
+        "{sent:?}"
+    );
+    let BlobEvent::ReplicationFinished { location: replica } = received else {
+        panic!("receive_replica failed: {received:?}")
+    };
+
+    let computed = PreOrderOutboard::<BytesMut>::create(Bytes::from(data.clone()), BAO_BLOCK_SIZE)
+        .await
+        .unwrap();
+    let rows = outboard_rows(&context.storage_handle, blake3, size).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        decode_outboard(&rows, computed.data.len()),
+        Some(computed.data.freeze())
+    );
+
+    // First read after restart (empty RAM cache) uses the replica's stored outboard directly.
+    evict_outboard(blake3, size);
+    let range = (2 * MIB as u64)..(2 * MIB as u64 + 100);
+    let (got, read_bytes) = serve_range(
+        &handler,
+        &mut stream_rx,
+        replica,
+        Bytes::from(data.clone()),
+        range.clone(),
+        (true, MIN_SIZE, PAGE_BYTES),
+    )
+    .await;
+    assert_eq!(got, &data[range.start as usize..range.end as usize]);
+    assert!(read_bytes <= MIB as u64, "read {read_bytes} bytes");
+}
+
+#[tokio::test]
+async fn concurrent_readers_coalesce() {
+    let context = setup_blob_handle(16).await;
+    let handler = context.blob_handle.handler.clone();
+    let mut stream_rx = capture_streams(&handler);
+    let data = Bytes::from(payload(55, 3 * MIB));
+    let size = data.len() as u64;
+    let blake3 = *blake3::hash(&data).as_bytes();
+    let location = plain_location(blake3, size);
+    let opts = (true, MIN_SIZE, PAGE_BYTES);
+
+    let lock = compute_lock(blake3, size);
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (client_one, server_one) = open_pair(&handler, &mut stream_rx).await;
+    let (client_two, server_two) = open_pair(&handler, &mut stream_rx).await;
+    let bytes_one = Arc::new(AtomicU64::new(0));
+    let bytes_two = Arc::new(AtomicU64::new(0));
+
+    let task_one = tokio::spawn({
+        let (handler, location, data) = (handler.clone(), location.clone(), data.clone());
+        let (bytes, entered, release) = (bytes_one.clone(), entered.clone(), release.clone());
+        async move {
+            let reader = CountingReader {
+                data,
+                bytes,
+                gate: Some((entered, release)),
+            };
+            let target = (location, blake3, Some(0..100));
+            tokio::join!(
+                handler.serve_with(server_one, target, reader, opts),
+                read_served(&handler, client_one, size, blake3, Some(0..100)),
+            )
+        }
+    });
+    timeout(Duration::from_secs(60), entered.notified())
+        .await
+        .expect("first reader did not enter outboard build");
+
+    let range_two = (2 * MIB as u64)..(2 * MIB as u64 + 100);
+    let task_two = tokio::spawn({
+        let (handler, location, data) = (handler.clone(), location.clone(), data.clone());
+        let (bytes, range) = (bytes_two.clone(), range_two.clone());
+        async move {
+            let reader = CountingReader {
+                data,
+                bytes,
+                gate: None,
+            };
+            let target = (location, blake3, Some(range.clone()));
+            tokio::join!(
+                handler.serve_with(server_two, target, reader, opts),
+                read_served(&handler, client_two, size, blake3, Some(range)),
+            )
+        }
+    });
+    // Wait until the second reader holds the shared compute lock before releasing the first.
+    timeout(Duration::from_secs(60), async {
+        while Arc::strong_count(&lock) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second reader did not reach compute lock");
+    assert_eq!(bytes_two.load(Ordering::SeqCst), 0);
+
+    release.notify_one();
+    let ((served_one, got_one), (served_two, got_two)) = timeout(Duration::from_secs(60), async {
+        (task_one.await.unwrap(), task_two.await.unwrap())
+    })
+    .await
+    .expect("concurrent readers timed out");
+
+    assert!(
+        matches!(served_one, BlobEvent::ReadServed { .. }),
+        "{served_one:?}"
+    );
+    assert!(
+        matches!(served_two, BlobEvent::ReadServed { .. }),
+        "{served_two:?}"
+    );
+    assert_eq!(got_one, &data[0..100]);
+    assert_eq!(
+        got_two,
+        &data[range_two.start as usize..range_two.end as usize]
+    );
+    assert_eq!(bytes_one.load(Ordering::SeqCst), 4 * MIB as u64);
+    assert_eq!(bytes_two.load(Ordering::SeqCst), MIB as u64);
+    assert_eq!(
+        outboard_rows(&context.storage_handle, blake3, size)
+            .await
+            .len(),
+        2
+    );
+}
