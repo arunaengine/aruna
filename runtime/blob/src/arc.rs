@@ -5,7 +5,8 @@
 use crate::git::{command, exchange};
 use aruna_core::git::{GitSnapshot, LfsObject, LinkedObject, MAX_GIT_BYTES, MergeOutcome, Refs};
 use aruna_core::repo_layout::{
-    ARUNA_FILE, CRATE_FILE, INVESTIGATION, Layout, is_file, metadata_layout, metadata_text,
+    ARUNA_FILE, CRATE_FILE, INVESTIGATION, Layout, entity_path, is_file, metadata_layout,
+    metadata_text,
 };
 use aruna_core::structs::checksum::{HASH_SHA256, Hasher};
 use aruna_core::structs::storage::data::identity::{DataIdentity, text_values};
@@ -590,8 +591,13 @@ async fn reconcile(
         }
         _ => false,
     };
+    // An imported dataset names a file of main by its path alone.
+    let named: Pointers = (derived["@graph"].as_array().into_iter().flatten())
+        .filter(|entity| is_file(entity))
+        .filter_map(entity_path)
+        .collect();
     for (path, object) in written.iter().filter(|_| !unread && !arc) {
-        if files.contains_key(path) || removed.contains(path) {
+        if files.contains_key(path) || removed.contains(path) || named.contains(path) {
             continue;
         }
         let existing = command(directory, &["show", &format!("{main}:{path}")])

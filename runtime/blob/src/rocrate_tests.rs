@@ -382,7 +382,8 @@ async fn removes_unlinked_files() {
             .await
             .expect("generate runs")
             .expect("plain snapshot");
-        let main = main.expect("main follows");
+        // A main that already holds the snapshot stays.
+        let main = main.unwrap_or_else(|| refs["refs/heads/main"].clone());
         git(path, &["reset", "-q", "--hard", &main]).await;
         refs.insert("refs/heads/aruna".into(), aruna);
         refs.insert("refs/heads/main".into(), main);
@@ -407,6 +408,17 @@ async fn removes_unlinked_files() {
     );
     assert!(
         listing.iter().any(|name| name == "notes.txt"),
+        "{listing:?}"
+    );
+
+    // A dataset imported again names the file by its path alone, so main keeps it.
+    advance(&live, vec![linked.clone()], &mut refs).await;
+    let file = json!({"@id": "data/c.csv", "@type": "File", "name": "c.csv"});
+    let imported = document(json!([{"@id": "data/c.csv"}]), vec![file]);
+    advance(&imported, Vec::new(), &mut refs).await;
+    let listing = tree(path, &refs["refs/heads/main"]).await;
+    assert!(
+        listing.iter().any(|name| name == "data/c.csv"),
         "{listing:?}"
     );
 
