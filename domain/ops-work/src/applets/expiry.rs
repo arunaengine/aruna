@@ -260,10 +260,9 @@ impl ExpireGuestsOperation {
             // A distributed bucket refuses each delete of a single version.
             _ => return self.next_bucket(),
         };
-        let receipts = self.batch.iter().map(|(_, receipt)| receipt);
-        let mut files: Vec<_> = receipts.flat_map(handed_in).collect();
-        files.sort_by_key(|file| file.version_id);
-        files.dedup();
+        let files: Vec<_> = (self.batch.iter())
+            .map(|(_, receipt)| handed_in(receipt))
+            .collect();
         let mut reads = Vec::with_capacity(files.len());
         for file in &files {
             let key = VersionKey::new(&bucket, &file.key, file.version_id).to_bytes()?;
@@ -315,10 +314,10 @@ impl ExpireGuestsOperation {
         self.drop_receipts(&kept)
     }
 
-    /// Drops each receipt of the batch that has no file among `kept`.
+    /// Drops each receipt of the batch whose file is not among `kept`.
     fn drop_receipts(&mut self, kept: &[MembershipQuery]) -> Turn {
         let gone = (self.batch.drain(..))
-            .filter(|(_, receipt)| !handed_in(receipt).any(|file| kept.contains(&file)))
+            .filter(|(_, receipt)| !kept.contains(&handed_in(receipt)))
             .map(|(key, _)| (APPLETS_KEYSPACE, key));
         self.step = Step::Receipted;
         Ok(Next::Call(IoCall::Delete(gone.collect())))
@@ -363,19 +362,13 @@ fn text(row: &Value) -> String {
     String::from_utf8_lossy(row).into_owned()
 }
 
-/// The hand-in itself and the uploads its form names. A guest wrote those names, so only files
-/// directly beside the form count, which leaves out the results of runs.
-fn handed_in(receipt: &SubmissionReceipt) -> impl Iterator<Item = MembershipQuery> + '_ {
-    let folder = |key: &str| key.rsplit_once('/').map(|(folder, _)| folder.to_string());
-    let own = folder(&receipt.key);
-    let named = (receipt.files.iter())
-        .filter(move |file| file.bucket == receipt.bucket && folder(&file.key) == own)
-        .map(|file| (&file.key, file.version_id));
-    let files = std::iter::once((&receipt.key, receipt.version_id)).chain(named);
-    files.map(|(key, version_id)| MembershipQuery {
-        key: key.clone(),
-        version_id,
-    })
+/// The version the node stored for the guest of `receipt`. What its form names besides is no
+/// proof, since the guest wrote those names; each upload has a receipt of its own.
+fn handed_in(receipt: &SubmissionReceipt) -> MembershipQuery {
+    MembershipQuery {
+        key: receipt.key.clone(),
+        version_id: receipt.version_id,
+    }
 }
 
 #[cfg(test)]

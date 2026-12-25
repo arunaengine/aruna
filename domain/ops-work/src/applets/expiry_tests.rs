@@ -41,6 +41,7 @@ use bytes::Bytes;
 use ulid::Ulid;
 
 use super::super::change::tests::applet;
+use super::super::change::{AppletChange, WriteChangeOperation};
 use super::super::identity::identity_ids;
 use super::super::record_rows;
 use super::super::upkeep::UpkeepOperation;
@@ -272,15 +273,16 @@ async fn old_files_wait() {
     assert!(!env.stored(&key, version).await);
 }
 
-// Only what the guest handed in goes: a form can also name a result of a run or a member's file.
+// Only what a receipt proves goes: a form can also name a result of a run, a file of a member or
+// one that somebody moved there.
 #[tokio::test]
 async fn other_files_stay() {
     let env = Env::new().await;
-    let upload = env.put("in/ab12/reads.fasta", env.account, START).await;
+    let moved = env.put("in/ab12/reads.fasta", env.account, START).await;
     let result = env.put("in/ab12/runs/out.gff", env.account, START).await;
     let note = env.put("in/ab12/note.txt", env.member, START).await;
     let named = [
-        ("in/ab12/reads.fasta", upload),
+        ("in/ab12/reads.fasta", moved),
         ("in/ab12/runs/out.gff", result),
         ("in/ab12/note.txt", note),
     ];
@@ -289,8 +291,8 @@ async fn other_files_stay() {
     env.pass(START).await;
     env.pass(START + 400 * DAY).await;
     assert!(!env.stored(&form, form_id).await);
-    assert!(!env.stored("in/ab12/reads.fasta", upload).await);
     assert!(!env.receipted(form_id).await);
+    assert!(env.stored("in/ab12/reads.fasta", moved).await);
     assert!(env.stored("in/ab12/runs/out.gff", result).await);
     assert!(env.stored("in/ab12/note.txt", note).await);
     assert!(env.stored(&visitor, visitor_id).await && env.receipted(visitor_id).await);
@@ -334,6 +336,24 @@ async fn pinned_file_stays() {
     env.pass(START + 31 * DAY).await;
     assert!(env.stored(&pinned, pinned_id).await && env.receipted(pinned_id).await);
     assert!(!env.stored(&free, free_id).await && !env.receipted(free_id).await);
+}
+
+// A higher number holds from the change on, also when guests are switched off before a pass.
+#[tokio::test]
+async fn raised_days_hold() {
+    let mut env = Env::new().await;
+    env.set_days(7).await;
+    let (key, version) = env.hand_in(("ab12", true), START, &[]).await;
+    env.pass(START).await;
+    for guests in [Some(policy(env.member, 30)), None] {
+        let change = AppletChange::Guests(guests);
+        let write = WriteChangeOperation::node(env.applet.applet_id, change, env.member);
+        drive(write, &env.context).await.unwrap();
+    }
+    env.pass(START + 29 * DAY).await;
+    assert!(env.stored(&key, version).await);
+    env.pass(START + 30 * DAY).await;
+    assert!(!env.stored(&key, version).await);
 }
 
 // A lower number starts its own note; a higher one holds at once.
