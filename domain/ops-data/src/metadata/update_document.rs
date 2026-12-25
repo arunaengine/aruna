@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::crate_ids::encode_document;
 use aruna_core::effects::{Effect, IterStart, StorageEffect};
 use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
@@ -204,7 +205,10 @@ impl Operation for UpdateDocumentOperation {
 }
 
 impl UpdateDocumentOperation {
-    pub fn new(config: UpdateDocumentConfig) -> Self {
+    pub fn new(mut config: UpdateDocumentConfig) -> Self {
+        if let UpdateDocumentMutation::ReplaceRoCrate { jsonld } = &mut config.mutation {
+            encode_document(jsonld);
+        }
         let route_profile_status = match &config.mutation {
             UpdateDocumentMutation::ReplaceRoCrate { jsonld }
                 if !submission_profile_tag(jsonld) =>

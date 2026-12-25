@@ -237,11 +237,19 @@ pub(crate) fn plan_batch(
                 node.plan_patch_contextual(auth, &entity(jsonld)?)
             }
             MetadataBatchSource::RemoveDataEntity { id } => {
-                let request = RemoveEntityRequest {
+                let mut request = RemoveEntityRequest {
                     graph: graph.clone(),
                     entity_id: normalize_entity_id(id),
                 };
-                node.plan_remove_data(auth, &request)
+                let planned = node.plan_remove_data(auth, &request);
+                // An entry stored before ids were encoded still has its own spelling.
+                match planned {
+                    Err(CraqleError::RoCrate(RoCrateError::EntityNotFound(_))) => {
+                        request.entity_id.clone_from(id);
+                        node.plan_remove_data(auth, &request)
+                    }
+                    planned => planned,
+                }
             }
             MetadataBatchSource::ReplaceDataEntity { jsonld } => {
                 // Every stored predicate of the subject is replaced, so the ones the entity omits go.

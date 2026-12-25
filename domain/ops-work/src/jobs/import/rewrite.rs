@@ -4,33 +4,19 @@
 
 use std::collections::{HashMap, HashSet};
 
+use aruna_core::crate_ids::encode_document;
 use aruna_core::metadata::MetadataValidationViolation;
+use aruna_core::rocrate_jsonld::{JsonLdKeywords, RDF_TYPE_IRI, is_file_type};
 use aruna_core::structs::storage::data::identity::{LOCAL_PATH_IRI, ensure_local_term};
 use craqle::{RoCrateError, UpdateError};
 use oxrdf::{NamedOrBlankNode, Term};
 use oxttl::NQuadsParser;
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde_json::{Map, Value};
 use thiserror::Error;
 use url::Url;
 
-use aruna_core::rocrate_jsonld::{JsonLdKeywords, RDF_TYPE_IRI, is_file_type};
-
 const JSONLD_BASE_IRI: &str = "https://craqle.invalid/";
 const SCHEMA_CONTENT_IRI: &str = "http://schema.org/contentUrl";
-/// ASCII characters an IRI cannot carry literally. `%` is excluded so an already
-/// encoded identifier normalizes to itself.
-const ID_ENCODE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'<')
-    .add(b'>')
-    .add(b'\\')
-    .add(b'^')
-    .add(b'`')
-    .add(b'{')
-    .add(b'|')
-    .add(b'}');
 
 #[derive(Debug, Error)]
 pub enum CrateValidationError {
@@ -65,12 +51,11 @@ pub struct RewriteOutcome {
 /// Normalization edits the document itself, because the JSON-LD parser would
 /// otherwise drop an identifier only a normalized copy makes valid.
 pub fn validate_document(jsonld: &str) -> Result<ValidatedDocument, CrateValidationError> {
-    let mut value: Value = serde_json::from_str(jsonld)
+    let mut normalized = jsonld.to_string();
+    encode_document(&mut normalized);
+    let value: Value = serde_json::from_str(&normalized)
         .map_err(|error| CrateValidationError::Invalid(error.to_string()))?;
     let keywords = JsonLdKeywords::new(&value);
-    normalize_ids(&mut value, &keywords);
-    let normalized = serde_json::to_string(&value)
-        .map_err(|error| CrateValidationError::Invalid(error.to_string()))?;
     let canonical = craqle::validate_rocrate_jsonld(&normalized).map_err(map_validation_error)?;
     let file_subjects = file_subjects(&canonical.nquads)?;
     let mut file_ids = Vec::new();
@@ -165,31 +150,6 @@ fn collect_file_ids(
         _ => {}
     }
     Ok(())
-}
-
-fn normalize_ids(value: &mut Value, keywords: &JsonLdKeywords) {
-    match value {
-        Value::Array(values) => values
-            .iter_mut()
-            .for_each(|value| normalize_ids(value, keywords)),
-        Value::Object(object) => {
-            for (key, value) in object.iter_mut() {
-                if let Value::String(id) = value
-                    && keywords.is_id(key)
-                    && let Some(canonical) = canonical_id(id)
-                {
-                    *id = canonical;
-                }
-                normalize_ids(value, keywords);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn canonical_id(id: &str) -> Option<String> {
-    let canonical = utf8_percent_encode(id, ID_ENCODE_SET).to_string();
-    (canonical != id).then_some(canonical)
 }
 
 /// Keys every target by its resolved IRI, so an entity and the references to it

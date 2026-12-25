@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 pub mod archive_path;
+pub mod crate_ids;
 pub mod crate_merge;
 pub mod entity_patch;
 pub mod git;
