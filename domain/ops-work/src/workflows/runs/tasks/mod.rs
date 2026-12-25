@@ -11,7 +11,7 @@ mod stop;
 pub use control::{ControlFilesOperation, TAIL_BYTES};
 pub use pages::DirPageOperation;
 pub use spec::{child_key, task_key_of, task_number, task_spec};
-pub(crate) use spec::{image_digest, site_tags, task_record};
+pub(crate) use spec::{image_digest, replacing_ending, site_tags, task_record};
 pub use stop::StopTasksOperation;
 
 use super::cache::{
@@ -84,7 +84,8 @@ const INLINE_DIR_BYTES: usize = 2 * 1024 * 1024;
 const DIR_PAGE_BYTES: usize = 1024 * 1024;
 
 /// Runs one attempt of a task as a keyed child job and answers the coordinator's `StartTask`
-/// when the child ended. A child that already exists for the attempt is adopted, never doubled.
+/// when the child ended. A child that already exists for the attempt is adopted, never doubled;
+/// one of another task that had the number before is stopped, as nothing reads it any more.
 #[derive(Debug, PartialEq)]
 pub struct RunTaskOperation {
     run: WorkflowRunRecord,
@@ -106,6 +107,7 @@ pub struct RunTaskOperation {
 #[derive(Debug, PartialEq)]
 enum TaskStep {
     Stored,
+    Replaced,
     Lookup,
     Copy(Box<Copying>, RunFile),
     Queued,
@@ -161,19 +163,33 @@ impl Operation for RunTaskOperation {
                     .value()?
                     .map(|value| WorkflowTaskRecord::from_bytes(&value)))
                 .transpose()?;
-                // An earlier attempt of this node submitted the child: adopt it.
-                let adopted = stored
-                    .filter(|task| task.attempt == self.request.attempt)
-                    .and_then(|task| task.child_job_id);
-                match adopted {
-                    Some(job_id) => self.poll(job_id),
-                    None => {
-                        let lookup =
-                            LookupCacheOperation::new(&self.run, self.scope, &self.task_key);
-                        self.step = TaskStep::Lookup;
-                        Ok(Next::Call(IoCall::child(lookup)))
-                    }
+                let Some(task) = stored else {
+                    return self.lookup();
+                };
+                let known = task.task_key.is_empty() || task.task_key == self.task_key;
+                let ending = replacing_ending(&self.task_key);
+                if !known || task.name.ends_with(&ending) {
+                    self.request.task_id = Some(task_number(&self.request));
+                    self.request.name.push_str(&ending);
                 }
+                if !known {
+                    let serving = (self.node.local, self.node.realm_id);
+                    let stop = StopTasksOperation::new(self.run.clone(), serving, Some(task.name));
+                    self.step = TaskStep::Replaced;
+                    return Ok(Next::Call(IoCall::child(stop)));
+                }
+                // An earlier attempt of this node submitted the child: adopt it.
+                match task.child_job_id {
+                    Some(job_id) if task.attempt == self.request.attempt => self.poll(job_id),
+                    _ => self.lookup(),
+                }
+            }
+            TaskStep::Replaced => {
+                let stopped = result.child::<HostRpcResult, CatalogError>()?;
+                if !matches!(stopped, Ok(HostRpcResult::TaskCancelled { .. })) {
+                    warn!(?stopped, run = %self.run.run_id, "a replaced child job was not stopped");
+                }
+                self.lookup()
             }
             TaskStep::Lookup => match result.child::<Option<CacheHit>, CatalogError>()? {
                 Ok(hit) => self.found(hit),
@@ -309,6 +325,12 @@ impl RunTaskOperation {
             task.staged_bytes = Some(placed.staged_bytes);
         }
         task
+    }
+
+    fn lookup(&mut self) -> TaskNext {
+        let lookup = LookupCacheOperation::new(&self.run, self.scope, &self.task_key);
+        self.step = TaskStep::Lookup;
+        Ok(Next::Call(IoCall::child(lookup)))
     }
 
     /// Queues the attempt for a child job, as no cached result can answer it.

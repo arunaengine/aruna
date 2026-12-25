@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::job_request::LABEL_TAG_PREFIX;
+use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
 use aruna_core::structs::execution::job::family::{
     ExecutionRole, OutputSet, PhysicalExecutionState, ProjectedExecution,
 };
@@ -1694,4 +1695,83 @@ fn child_keeps_session() {
         let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start));
         assert_eq!(task.submit(), Ok(Next::Call(child)), "local {local_only}");
     }
+}
+
+// A run that started again may give the number of a task to another one. That one stops the job
+// of the first, replaces its record and keeps its files apart, also when the run starts again.
+#[test]
+fn replaces_other_task() {
+    let mut run = sample_run();
+    run.steps = vec![aruna_core::structs::execution::workflow_run::StepRecord {
+        step: "other".into(),
+        succeeded: 1,
+        ..Default::default()
+    }];
+    let start = start_task();
+    let key = task_key_of(&start.task_key_seed);
+    let mut other = task_record(&run, &start, "other-key", RunState::Succeeded);
+    other.step = "other".into();
+    other.child_job_id = Some(JobId::from_bytes([9; 16]));
+    let merge = |old: &WorkflowTaskRecord, new: WorkflowTaskRecord| {
+        let change = vec![RunChange::Task(Box::new(new))];
+        let mut merge = super::super::ChangeRunOperation::new(run.run_id, change);
+        merge.first().expect("reads both rows");
+        let rows = [run.to_bytes().unwrap(), old.to_bytes().unwrap()];
+        let rows = rows.map(|row| Some(row.into())).to_vec();
+        let Ok(Next::Call(IoCall::Write(writes))) = merge.next(IoResult::Values(rows)) else {
+            panic!("the record is stored");
+        };
+        let row = |space: &str| writes.iter().find(|(name, _, _)| *name == space);
+        let (_, _, task) = row(WORKFLOW_TASK_KEYSPACE).expect("task row");
+        let (_, _, run) = row(WORKFLOW_RUN_KEYSPACE).expect("run row");
+        (
+            WorkflowTaskRecord::from_bytes(task).unwrap(),
+            WorkflowRunRecord::from_bytes(run).unwrap(),
+        )
+    };
+    let resumed = |stored: &WorkflowTaskRecord| {
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+        task.first().expect("reads the record");
+        let stored = Some(stored.to_bytes().unwrap().into());
+        let next = task.next(IoResult::Values(vec![stored]));
+        (task, next)
+    };
+
+    let (mut task, next) = resumed(&other);
+    let serving = (ingress().local, ingress().realm_id);
+    let stop = StopTasksOperation::new(run.clone(), serving, Some(other.name.clone()));
+    assert_eq!(next, Ok(Next::Call(IoCall::child(stop))));
+    let stopped = HostRpcResult::TaskCancelled {
+        name: other.name.clone(),
+    };
+    let lookup = task.next(child(Ok::<_, CatalogError>(stopped)));
+    assert!(matches!(lookup, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(task.step, TaskStep::Lookup);
+
+    let name = format!("{}{}", start.name, replacing_ending(&key));
+    let (mut stored, changed) = merge(&other, task.record(RunState::Queued));
+    assert_eq!((&stored.name, &stored.task_key), (&name, &key));
+    assert_eq!(
+        (stored.state, stored.child_job_id),
+        (RunState::Queued, None)
+    );
+    let counts = |step: &str| {
+        let step = changed.steps.iter().find(|known| known.step == step);
+        step.map(|step| (step.queued, step.succeeded))
+    };
+    assert_eq!(counts("other"), Some((0, 0)));
+    assert_eq!(counts(&stored.step), Some((1, 0)));
+
+    // The coordinator reports the task by its own name.
+    stored.child_job_id = Some(JobId::from_bytes([8; 16]));
+    let mut report = stored.clone();
+    report.name = start.name.clone();
+    report.task_key = String::new();
+    let (stored, _) = merge(&stored, report);
+    assert_eq!(stored.name, name);
+    let (task, next) = resumed(&stored);
+    let poll = FamilyProjectionOperation::new(JobId::from_bytes([8; 16]), 0);
+    let poll = poll.for_reader(run.created_by);
+    assert_eq!(next, Ok(Next::Call(IoCall::child(poll))));
+    assert_eq!(task.request.name, name);
 }

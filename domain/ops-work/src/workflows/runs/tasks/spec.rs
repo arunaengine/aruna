@@ -42,6 +42,12 @@ pub fn task_number(request: &StartTask) -> u64 {
     request.task_id.unwrap_or_else(|| named_task(&request.name))
 }
 
+/// The ending of the job names of a task whose number belonged to another task before its run
+/// started again, so that the files of both stay apart.
+pub fn replacing_ending(task_key: &str) -> String {
+    format!(".{}", task_key.get(..8).unwrap_or(task_key))
+}
+
 /// The folder of one attempt's files in the run's area.
 pub(super) fn attempt_folder(record: &WorkflowRunRecord, name: &str) -> Option<(String, String)> {
     let (bucket, prefix) = area_of(record)?;

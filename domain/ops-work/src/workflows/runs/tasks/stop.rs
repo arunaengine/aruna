@@ -18,6 +18,12 @@ use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowTa
 use aruna_workflow_contract::{ContractError, HostRpcResult};
 use tracing::warn;
 
+/// Whether `stored` is the job of the attempt that the coordinator calls `name`.
+fn names_job(stored: &str, name: &str) -> bool {
+    let rest = stored.strip_prefix(name);
+    rest.is_some_and(|rest| rest.is_empty() || (rest.len() == 9 && rest.starts_with('.')))
+}
+
 #[derive(Debug, PartialEq)]
 enum StopStep {
     Tasks,
@@ -129,7 +135,7 @@ impl Operation for StopTasksOperation {
                         !task.state.is_terminal()
                             || (name.is_none() && task.state == RunState::Cancelled)
                     })
-                    .filter(|task| name.as_ref().is_none_or(|name| *name == task.name))
+                    .filter(|task| (name.as_ref()).is_none_or(|name| names_job(&task.name, name)))
                     .collect();
                 self.cancel_next(tasks)
             }

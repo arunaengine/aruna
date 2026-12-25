@@ -344,14 +344,29 @@ fn change_run(
     }
 }
 
+/// Whether two records of one number are of different tasks: a run that started again after its
+/// coordinator broke off may number its tasks in another order.
+fn other_task(task: &WorkflowTaskRecord, old: &WorkflowTaskRecord) -> bool {
+    let keys = [&task.task_key, &old.task_key];
+    keys.iter().all(|key| !key.is_empty()) && keys[0] != keys[1]
+}
+
 /// Stores the newest attempt of a task: an older attempt, or a running answer after the attempt
-/// ended, never replaces what is stored.
+/// ended, never replaces what is stored. Another task of the same number always does.
 fn change_task(
     record: &mut WorkflowRunRecord,
     old: Option<WorkflowTaskRecord>,
     mut task: WorkflowTaskRecord,
     writes: &mut Writes,
 ) -> Result<(), CatalogError> {
+    let replaced = old.as_ref().filter(|old| other_task(&task, old));
+    if let Some(old) = replaced
+        && let Some(step) = record.steps.iter_mut().find(|step| step.step == old.step)
+    {
+        step.count(Some(old.state), None);
+        step.cached = step.cached.saturating_sub(u64::from(old.cached));
+    }
+    let old = old.filter(|old| !other_task(&task, old));
     if let Some(old) = &old {
         let stale = task.attempt < old.attempt
             || (task.attempt == old.attempt
@@ -407,6 +422,10 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
     }
     take(&mut task.task_key, &old.task_key);
     take(&mut task.name, &old.name);
+    let ending = tasks::replacing_ending(&task.task_key);
+    if old.name.ends_with(&ending) && !task.name.ends_with(&ending) {
+        task.name.push_str(&ending);
+    }
     task.node_id = task.node_id.or(old.node_id);
     task.index = task.index.or(old.index);
     task.mode = task.mode.take().or_else(|| old.mode.clone());
