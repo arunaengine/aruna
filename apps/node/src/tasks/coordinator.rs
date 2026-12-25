@@ -3,37 +3,48 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::id::NodeId;
 use aruna_core::jobs::JobRunOutcome;
+use aruna_core::stream::{BackendStream, ByteStream};
 use aruna_core::structs::execution::job::local::JobError;
 use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowRunSpec};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_ops_work::jobs::lifecycle::submit_external::IngressNode;
 use aruna_ops_work::jobs::node_inputs::ingress_node;
+use aruna_ops_work::workflows::runs::data::{WriteBody, WriteObjectOperation, bytes_of};
 use aruna_ops_work::workflows::runs::recover::{
     InterruptRunOperation, Interrupted, interrupt_outcome,
 };
 use aruna_ops_work::workflows::runs::replica::ReplicateLogOperation;
 use aruna_ops_work::workflows::runs::run::{
     AnswerCallOperation, ApplyEventOperation, CANCEL_GRACE, CallNode, Chunk, FinalizeRunOperation,
-    FinishRunOperation, Inbound, OpenUploadOperation, PrepareRunOperation, REPLICATE_EVERY,
-    SessionOperation, Uploads, claim_digest, finish_outcome, inbound, prepared_outcome,
+    FinishRunOperation, Inbound, OpenUploadOperation, OpenedUpload, PrepareRunOperation,
+    REPLICATE_EVERY, SessionOperation, Uploads, call_failure, claim_digest, finish_outcome,
+    inbound, prepared_outcome, upload_id,
 };
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::jobs::context::JobContext;
+use aruna_workflow_contract::ContractError;
 use aruna_workflow_contract::host::HostRpcResult;
 use aruna_workflow_contract::message::{CoordinatorToHost, HostToCoordinator, RunFinishedPayload};
+use futures_util::StreamExt;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use ulid::Ulid;
 
 /// Frames read ahead of the session loop.
 const FRAME_QUEUE: usize = 64;
+/// Chunks queued per open upload before backpressure rejects pipelined bursts.
+const UPLOAD_QUEUE: usize = 4;
+/// Chunks buffered between the forwarder and the blob writer.
+const STREAM_BUFFER: usize = 1;
 
 /// Runs one attempt of `spec`'s run on this node until the run ends, the job is cancelled or
 /// the node shuts down.
@@ -103,12 +114,103 @@ async fn read_frames(
     }
 }
 
+struct UploadPart {
+    call_id: u64,
+    seq: u64,
+    bytes: Vec<u8>,
+    eof: bool,
+}
+
+struct UploadStream {
+    tx: mpsc::Sender<UploadPart>,
+    abort: CancellationToken,
+}
+
+/// Sends one coordinator RPC reply from any session task.
+async fn send_reply(driver: &DriverContext, run_id: Ulid, call_id: u64, result: HostRpcResult) {
+    let message = HostToCoordinator::RpcResponse { call_id, result };
+    let send = SessionOperation::send(run_id, message);
+    if let Err(error) = drive(send, driver).await {
+        warn!(%error, run = %run_id, "a coordinator answer was not sent");
+    }
+}
+
+/// Feeds queued upload chunks into `body_tx` on the upload task so slow storage never stalls
+/// the session loop. Returns the waiting `(call_id, seq)` when EOF or an early write failure hits,
+/// and closes `body_tx` with that.
+async fn forward_upload(
+    target: (&DriverContext, Ulid),
+    mut chunks: mpsc::Receiver<UploadPart>,
+    body_tx: mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
+    completed: Arc<AtomicBool>,
+    abort: CancellationToken,
+) -> Option<(u64, u64)> {
+    let (driver, run_id) = target;
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = abort.cancelled() => return None,
+            item = chunks.recv() => item,
+        };
+        let part = next?;
+        if !part.bytes.is_empty() {
+            let sent = tokio::select! {
+                biased;
+                () = abort.cancelled() => return None,
+                sent = body_tx.send(Ok(part.bytes)) => sent,
+            };
+            if sent.is_err() {
+                return Some((part.call_id, part.seq));
+            }
+        }
+        if part.eof {
+            completed.store(true, Ordering::Release);
+            return Some((part.call_id, part.seq));
+        }
+        let ack = HostRpcResult::UploadAck {
+            seq: part.seq,
+            receipt: None,
+        };
+        send_reply(driver, run_id, part.call_id, ack).await;
+    }
+}
+
+/// Streams chunks from `rx` into a blob write; closing without `completed` yields an error so a
+/// dropped or aborted upload is never committed.
+fn upload_stream(
+    mut rx: mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+    completed: Arc<AtomicBool>,
+) -> ByteStream {
+    let mut failed = false;
+    let chunks = futures_util::stream::poll_fn(move |cx| {
+        if failed {
+            return std::task::Poll::Ready(None);
+        }
+        match rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(item)) => std::task::Poll::Ready(Some(item)),
+            std::task::Poll::Ready(None) => {
+                if completed.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(None)
+                } else {
+                    failed = true;
+                    std::task::Poll::Ready(Some(Err(std::io::Error::other(
+                        "upload ended before completion",
+                    ))))
+                }
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    });
+    BackendStream::new(chunks.map(|item| item.map(bytes_of)))
+}
+
 /// One open coordinator session of a run.
 struct Session<'a> {
     ctx: &'a JobContext,
     realm_id: RealmId,
     run: WorkflowRunRecord,
     uploads: Uploads,
+    streams: BTreeMap<String, UploadStream>,
     calls: JoinSet<()>,
     /// The log pages the holders of the run group's records got so far.
     sent: Arc<AtomicU32>,
@@ -128,6 +230,7 @@ impl<'a> Session<'a> {
             realm_id: spec.realm_id,
             run,
             uploads: Uploads::default(),
+            streams: BTreeMap::new(),
             calls: JoinSet::new(),
             sent: Arc::default(),
             replicate_gate,
@@ -230,13 +333,87 @@ impl<'a> Session<'a> {
         });
     }
 
+    /// Opens a streaming blob write for an accepted upload so chunks never accumulate in RAM.
+    fn open_upload(&mut self, call_id: u64, opened: OpenedUpload) {
+        let (chunk_tx, chunk_rx) = mpsc::channel(UPLOAD_QUEUE);
+        let (body_tx, body_rx) = mpsc::channel(STREAM_BUFFER);
+        let completed = Arc::new(AtomicBool::new(false));
+        let abort = CancellationToken::new();
+        let node = self.call_node();
+        let write = WriteObjectOperation::new(
+            (self.run.clone(), node.node_id),
+            node.routing,
+            opened.target,
+            WriteBody::Stream {
+                body: upload_stream(body_rx, completed.clone()),
+                size: Some(opened.size),
+            },
+        );
+        let driver = self.ctx.driver.clone();
+        let run_id = self.run.run_id;
+        let stop = abort.clone();
+        self.calls.spawn(async move {
+            let write_fut = async {
+                match drive(write, &driver).await {
+                    Ok(result) => result,
+                    Err(error) => HostRpcResult::Failed(call_failure(error)),
+                }
+            };
+            let forward_fut = forward_upload((&driver, run_id), chunk_rx, body_tx, completed, stop);
+            let (answer, waiting) = tokio::join!(write_fut, forward_fut);
+            if let Some((reply_id, seq)) = waiting {
+                let result = match answer {
+                    HostRpcResult::UploadAck { receipt, .. } => {
+                        HostRpcResult::UploadAck { seq, receipt }
+                    }
+                    other => other,
+                };
+                send_reply(&driver, run_id, reply_id, result).await;
+            }
+        });
+        self.uploads.open(call_id, Some(opened.size), opened.limit);
+        self.streams.insert(
+            upload_id(call_id),
+            UploadStream {
+                tx: chunk_tx,
+                abort,
+            },
+        );
+    }
+
+    /// Enqueues one upload chunk without waiting for storage; refuses overflow or ended uploads.
+    async fn queue_part(&mut self, id: &str, call_id: u64, part: UploadPart) {
+        let send = match part.eof {
+            true => self
+                .streams
+                .remove(id)
+                .map(|stream| (stream.tx.try_send(part), stream.abort)),
+            false => self
+                .streams
+                .get(id)
+                .map(|stream| (stream.tx.try_send(part), stream.abort.clone())),
+        };
+        let error = match send {
+            Some((Ok(()), _)) => return,
+            Some((Err(mpsc::error::TrySendError::Full(_)), abort)) => {
+                abort.cancel();
+                ContractError::invalid(format!("too many pending chunks for {id}"))
+            }
+            Some((Err(mpsc::error::TrySendError::Closed(_)), _)) => {
+                ContractError::internal("upload ended")
+            }
+            None => ContractError::internal("lost upload"),
+        };
+        self.uploads.abort(id);
+        if let Some(stream) = self.streams.remove(id) {
+            stream.abort.cancel();
+        }
+        self.reply(call_id, HostRpcResult::Failed(error)).await;
+    }
+
     /// Sends one answer the session decided without an operation of its own.
     async fn reply(&self, call_id: u64, result: HostRpcResult) {
-        let message = HostToCoordinator::RpcResponse { call_id, result };
-        let send = SessionOperation::send(self.run.run_id, message);
-        if let Err(error) = drive(send, &self.ctx.driver).await {
-            warn!(%error, run = %self.run.run_id, "a coordinator answer was not sent");
-        }
+        send_reply(&self.ctx.driver, self.run.run_id, call_id, result).await;
     }
 
     async fn frame(&mut self, frame: CoordinatorToHost) -> Option<JobRunOutcome> {
@@ -246,15 +423,20 @@ impl<'a> Session<'a> {
                     AnswerCallOperation::new(self.run.clone(), self.call_node(), call_id, request);
                 self.spawn(answer);
             }
-            Inbound::UploadStart { call_id, address } => {
+            Inbound::UploadStart {
+                call_id,
+                address,
+                size,
+            } => {
                 let open = OpenUploadOperation::new(
                     self.run.clone(),
                     self.ctx.owner_node_id,
                     call_id,
                     address,
-                );
+                )
+                .with_size(size);
                 match drive(open, &self.ctx.driver).await {
-                    Ok(Some(target)) => self.uploads.open(call_id, target),
+                    Ok(Some(opened)) => self.open_upload(call_id, opened),
                     Ok(None) => {}
                     Err(error) => warn!(%error, run = %self.run.run_id, "an upload was not opened"),
                 }
@@ -267,12 +449,29 @@ impl<'a> Session<'a> {
                 eof,
             } => match self.uploads.chunk(&upload_id, seq, bytes, eof) {
                 Chunk::Answer(result) => self.reply(call_id, result).await,
-                Chunk::Store { target, bytes, seq } => {
-                    let node = self.call_node();
-                    let store = (target, bytes, seq);
-                    let answer =
-                        AnswerCallOperation::upload(self.run.clone(), node, call_id, store);
-                    self.spawn(answer);
+                Chunk::Abort(error) => {
+                    if let Some(stream) = self.streams.remove(&upload_id) {
+                        stream.abort.cancel();
+                    }
+                    self.reply(call_id, HostRpcResult::Failed(error)).await;
+                }
+                Chunk::Forward { seq, bytes } => {
+                    let part = UploadPart {
+                        call_id,
+                        seq,
+                        bytes,
+                        eof: false,
+                    };
+                    self.queue_part(&upload_id, call_id, part).await;
+                }
+                Chunk::Finish { seq, bytes } => {
+                    let part = UploadPart {
+                        call_id,
+                        seq,
+                        bytes,
+                        eof: true,
+                    };
+                    self.queue_part(&upload_id, call_id, part).await;
                 }
             },
             Inbound::Event(event) => {
