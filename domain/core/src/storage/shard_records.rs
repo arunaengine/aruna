@@ -152,7 +152,7 @@ fn opened_record(
         let event = event.map(|bytes| decoded::<MetadataEventRecord>(&bytes));
         let event = (event.transpose()?).filter(|event| event.record.public);
         record.public = match event {
-            Some(event) => event.is_create() || opens(rows, &record)?,
+            Some(event) => opens(rows, &record, event.is_create())?,
             None => false,
         };
     }
@@ -160,16 +160,24 @@ fn opened_record(
 }
 
 /// Whether the newest event of a closed document, which is built, opens it as its commit would have.
+/// A create opens only what no edit has closed.
 fn opens(
     rows: &mut PlanRows,
     record: &MetadataRegistryRecord,
+    is_create: bool,
 ) -> Result<bool, PlanStop<ApplyError>> {
     let log = event_log_prefix(record.document_id);
     let mut rule = OpeningRule::default();
+    let mut closed = false;
     for (_, event) in rows.scan(EVENT_LOG_KEYSPACE, Some(log))? {
-        rule.take(decoded(&event)?, |id| id == record.last_event_id);
+        let event: MetadataEventRecord = decoded(&event)?;
+        closed |= event.closes();
+        rule.take(event, |id| id == record.last_event_id);
     }
-    Ok(rule.opens())
+    Ok(match is_create {
+        true => !closed,
+        false => rule.opens(),
+    })
 }
 
 fn decoded<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApplyError> {
