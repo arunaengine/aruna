@@ -14,14 +14,17 @@ use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::job_service::submit_staging_job;
 use crate::lookup::bucket_info;
 use crate::routes::management_relay::RELAY_HOP_HEADER;
-use crate::routes::relay::{RestForward, relay_json};
-use crate::routes::storage::connectors::{CreateConnectorRequest, SourceConnectorResponse};
+use crate::routes::relay::{RestForward, relay_json, relay_json_with};
+use crate::routes::storage::connectors::{
+    ApiConnectorKind, CreateConnectorRequest, SourceConnectorResponse,
+};
 use crate::server::state::ServerState;
 use aruna_core::id::NodeId;
 use aruna_core::job_request::SubmitJobError;
 use aruna_core::structs::execution::job::input::{
     StagingJobItem, StagingJobPrefix, StagingJobSpec,
 };
+use aruna_core::structs::execution::source_connector::SourceConnector;
 use aruna_core::structs::execution::staging::StagingStrategy;
 use aruna_core::structs::execution::table::{
     TableImport, TableSource, source_path as table_source_path,
@@ -34,9 +37,13 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use utoipa::ToSchema;
+
+/// Names the settings of the connector on the relaying node; an older node ignores it.
+pub(super) const CONNECTOR_HEADER: &str = "x-aruna-connector-digest";
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 #[schema(as = SubmitStagingJobResponse)]
@@ -120,7 +127,8 @@ Nothing is authorized later while the job runs.
 - In a distributed bucket every coordinator imports only the keys of the ranges it coordinates:
   this node relays the job to the other coordinators with the caller's bearer token and lists their
   jobs in `coordinator_jobs`; it starts no job of its own when it coordinates no range.
-- Every coordinator imports with its own copy of the connector under the same id. A connector
+- Every coordinator imports with its own copy of the connector under the same id; one whose copy
+  of a connector without credentials has other settings refuses the job. A connector
   without credentials is registered on another coordinator when missing; credentials never leave
   this node, so a connector holding some must be registered on each coordinator by its owner with
   the same `connector_id`, else that coordinator's entry names the missing connector.
@@ -343,6 +351,14 @@ pub async fn submit_staging(
 
     crate::routes::relay::relayed_set(&bucket_info, &headers)?;
     let source = local_connector(&state, group_id, connector_id).await?;
+    if let Some(expected) = headers.get(CONNECTOR_HEADER)
+        && expected.as_bytes() != settings_digest(&source.connector)?.as_bytes()
+    {
+        return Err(ServerError::Conflict(format!(
+            "connector {connector_id} has other settings on this node; register it with the same \
+             settings on every coordinator"
+        )));
+    }
     // A distributed bucket imports by range: every coordinator runs a job for its own keys.
     let fan_out =
         (bucket_info.distribution.as_ref()).filter(|_| !headers.contains_key(RELAY_HOP_HEADER));
@@ -427,6 +443,15 @@ async fn local_connector(
     }
 }
 
+/// One value for the kind and the public settings of a connector, which two nodes compare.
+fn settings_digest(connector: &SourceConnector) -> ServerResult<String> {
+    let settings: BTreeMap<_, _> = connector.public_config.iter().collect();
+    let settings = (ApiConnectorKind::from(connector.kind), settings);
+    let bytes =
+        serde_json::to_vec(&settings).map_err(|error| ServerError::InternalError(error.into()))?;
+    Ok(blake3::hash(&bytes).to_string())
+}
+
 /// Registers a connector without credentials on another coordinator under its own id;
 /// credentials are never sent, so a connector holding some must be registered there by its owner.
 async fn share_connector(
@@ -488,28 +513,35 @@ async fn coordinator_jobs(
             });
         }
     }
+    // The owner registers a connector with credentials on each node, as each node needs it.
+    let expected = match source.has_secret_config {
+        true => Vec::new(),
+        false => {
+            let digest = settings_digest(&source.connector)?;
+            vec![(CONNECTOR_HEADER.to_string(), digest)]
+        }
+    };
     let mut jobs = Vec::with_capacity(nodes.len());
     for forward in nodes {
         let path = "/data/staging/jobs";
+        let submit = || {
+            let headers = expected.clone();
+            relay_json_with::<SubmitStagingResponse>(
+                state, &forward, path, bearer, request, headers,
+            )
+        };
         // Relay the job first; share a public connector only when the peer lacks it.
-        let answer =
-            match relay_json::<SubmitStagingResponse>(state, &forward, path, bearer, request).await
+        let answer = match submit().await {
+            Err(ServerError::Refused(StatusCode::NOT_FOUND, "connector_not_found", _))
+                if !source.has_secret_config =>
             {
-                Err(ServerError::Refused(StatusCode::NOT_FOUND, "connector_not_found", _))
-                    if !source.has_secret_config =>
-                {
-                    match share_connector(state, &forward, bearer, source).await {
-                        Ok(()) => {
-                            relay_json::<SubmitStagingResponse>(
-                                state, &forward, path, bearer, request,
-                            )
-                            .await
-                        }
-                        Err(error) => Err(error),
-                    }
+                match share_connector(state, &forward, bearer, source).await {
+                    Ok(()) => submit().await,
+                    Err(error) => Err(error),
                 }
-                answer => answer,
-            };
+            }
+            answer => answer,
+        };
         let (job_id, error) = match answer {
             Ok((_, answer)) => (Some(answer.job_id), None),
             Err(error) => (None, Some(error.to_string())),

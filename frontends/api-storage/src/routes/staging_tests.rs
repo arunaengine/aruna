@@ -1179,6 +1179,52 @@ mod distributed {
         );
     }
 
+    // A coordinator whose own connector has other settings refuses the job it is sent.
+    #[tokio::test]
+    async fn other_settings_refused() {
+        use crate::routes::staging::submit::CONNECTOR_HEADER;
+        use axum::http::HeaderMap;
+
+        let node = node_state().await;
+        replicate(&node.state, node.group_id, BUCKET).await;
+        store_connector(&node, false).await;
+        let sent = Arc::new(std::sync::Mutex::new(HeaderMap::new()));
+        let record = sent.clone();
+        let answer = move |headers: HeaderMap| {
+            *record.lock().unwrap() = headers;
+            async { (StatusCode::ACCEPTED, r#"{"job_id":"j1"}"#) }
+        };
+        let router = axum::Router::new().fallback(answer);
+        let (url, task) = crate::tests::assistant::spawn_mock(router).await;
+        publish_api(&node.state, node_id(PEER), &url).await;
+        let _ = submit(&node, batch(&node, &["data/a.bin"], &[]))
+            .await
+            .unwrap();
+        task.abort();
+
+        // The same relay reaches a node with the same connector, then one with another.
+        let mut headers = sent.lock().unwrap().clone();
+        let relayed = |headers: HeaderMap| {
+            submit_staging(
+                State(node.state.clone()),
+                RealmAuth(node.owner.clone()),
+                bearer(),
+                headers,
+                JsonBody(batch(&node, &["data/a.bin"], &[])),
+            )
+        };
+        // This test has no place for jobs, which is asked after the comparison.
+        let same = relayed(headers.clone()).await;
+        assert!(matches!(
+            same,
+            Err(ServerError::ServiceUnavailableReason(_))
+        ));
+        let other = blake3::hash(b"other").to_string();
+        headers.insert(CONNECTOR_HEADER, other.parse().unwrap());
+        let refused = relayed(headers).await;
+        assert!(matches!(refused, Err(ServerError::Conflict(_))));
+    }
+
     async fn submit(
         node: &Node,
         request: StageBatchRequest,
