@@ -397,6 +397,217 @@ fn reports_failed_child() {
     );
 }
 
+// A tool that lost a process for lack of memory may have left a part of its result, so no code of
+// it is accepted and the task fails with the code of a kill.
+#[test]
+fn killed_tool_fails() {
+    let ran = projection(&Family::new([1; 32]), node(2), Vec::new());
+    for (kills, codes) in [(0, (Some(0), Some(1))), (2, (Some(137), None))] {
+        let usage = format!("memory_peak 2048\noom_kills {kills}\nexit_code 1\n");
+        let files = [("exit", "0\n"), ("usage", usage.as_str())];
+        let files = files.map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()));
+        let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
+        let _ = task
+            .collected(ChildSummary::from_projection(&ran), files.into())
+            .expect("an answer");
+        let TaskStep::Finished(ref finished) = task.step else {
+            panic!("expected a finished task, got {:?}", task.step);
+        };
+        assert_eq!((finished.exit_code, finished.accepted_code), codes);
+        assert_eq!(finished.usage, None);
+    }
+}
+
+/// Stores a control file of the sample task as its child job would.
+async fn store_control(
+    context: &aruna_runner::driver::DriverContext,
+    run: &WorkflowRunRecord,
+    (name, text): (&str, &str),
+) {
+    let (bucket, folder) = attempt_folder(run, "run-7-1").expect("an output bucket");
+    let target = Target {
+        bucket,
+        key: format!("{folder}control/{name}"),
+        version: None,
+        owned: true,
+        node: None,
+    };
+    let write = WriteObjectOperation::new(
+        (run.clone(), run.node_id),
+        NodeRouting::default(),
+        target,
+        WriteBody::Bytes(text.into()),
+    );
+    let answer = aruna_runner::driver::drive(write, context).await;
+    assert!(
+        matches!(answer, Ok(HostRpcResult::UploadAck { .. })),
+        "{answer:?}"
+    );
+}
+
+// The code of an accepted end reaches the coordinator from the stored control files, without the
+// other numbers beside it, and the result is not kept, as a reuse would answer with 0.
+#[tokio::test]
+async fn passes_accepted_code() {
+    use aruna_runner::driver::drive;
+
+    let runs = runs().await;
+    let dir = tempfile::tempdir().expect("a folder");
+    let context = aruna_runner::testing::with_blob(&runs.fixture.context, dir.path()).await;
+    let run = runs.started().await;
+    let usage = "vmem 4096\nmemory_peak 2048\nexit_code 1\n";
+    for file in [
+        ("exit", "0\n"),
+        ("manifest", "file out.txt\n"),
+        ("usage", usage),
+    ] {
+        store_control(&context, &run, file).await;
+    }
+    let (bucket, folder) = attempt_folder(&run, "run-7-1").expect("an output bucket");
+    let read = ControlFilesOperation::new(&run, bucket, format!("{folder}control/"));
+    let files = drive(read, &context).await.expect("the control files");
+
+    let ran = projection(&Family::new([1; 32]), run.node_id, Vec::new());
+    let mut task = RunTaskOperation::new(run, ingress(), Box::new(start_task()));
+    let _ = task
+        .collected(ChildSummary::from_projection(&ran), files)
+        .expect("an answer");
+    let TaskStep::Finished(ref finished) = task.step else {
+        panic!("expected a result that is not kept, got {:?}", task.step);
+    };
+    assert_eq!(
+        (finished.exit_code, finished.accepted_code),
+        (Some(0), Some(1))
+    );
+    assert_eq!((finished.outputs.len(), finished.usage), (1, None));
+}
+
+// A file that is not there says that the wrapper wrote none: one that cannot be read fails the
+// read where it tells how the task ended or what it made, so that no wrong result is kept.
+#[tokio::test]
+async fn unread_control_fails() {
+    use aruna_runner::driver::drive;
+
+    let runs = runs().await;
+    let run = runs.started().await;
+    let (bucket, folder) = attempt_folder(&run, "run-7-1").expect("an output bucket");
+    let folder = format!("{folder}control/");
+    for name in ["exit", "manifest", "usage"] {
+        let dir = tempfile::tempdir().expect("a folder");
+        let context = aruna_runner::testing::with_blob(&runs.fixture.context, dir.path()).await;
+        let read = || ControlFilesOperation::new(&run, bucket.clone(), folder.clone());
+        store_control(&context, &run, (name, "1\n")).await;
+        let there = drive(read(), &context).await.expect("the control files");
+        assert!(there.contains_key(name), "{name}");
+        std::fs::remove_dir_all(dir.path()).expect("removes the stored bytes");
+        let unread = drive(read(), &context).await;
+        assert!(unread.is_err(), "{name}: {unread:?}");
+    }
+}
+
+// A task with secrets gives back its usage file, and nothing fails where the wrapper wrote none:
+// only a pattern may match no file. The output streams stay out.
+#[test]
+fn secrets_keep_usage() {
+    use aruna_core::compute::{OutputMatcher, has_wildcard};
+    use aruna_core::secrets::SecretName;
+    use aruna_core::structs::execution::workflow_run::{
+        WorkflowSecretBinding, WorkflowSecretScope,
+    };
+    use aruna_workflow_contract::host::SecretPlaceholder;
+
+    let mut run = sample_run();
+    let binding = WorkflowSecretBinding {
+        scope: WorkflowSecretScope::User,
+        name: SecretName::try_from("tok".to_owned()).expect("a name"),
+        field: None,
+    };
+    run.secrets.insert("TOKEN".into(), binding);
+    let mut request = start_task();
+    request.secret_placeholders.push(SecretPlaceholder {
+        name: "TOKEN".into(),
+        placeholder: "@@TOKEN@@".into(),
+        env_name: None,
+    });
+    let spec = task_spec(&run, &request, "key").expect("a child spec");
+    let taking = |name: &str| -> Vec<&str> {
+        (spec.file_outputs.iter())
+            .map(|output| output.container_path.as_str())
+            .filter(|path| {
+                let matcher = OutputMatcher::new([*path]).expect("a pattern");
+                matcher.is_match(&format!("/uwe/control/{name}"))
+            })
+            .collect()
+    };
+    let usage = taking("usage");
+    assert!(usage.len() == 1 && has_wildcard(usage[0]), "{usage:?}");
+    // Kubernetes lists a pattern only when a declared one matches its text.
+    let itself = OutputMatcher::new(usage.iter().copied()).expect("a pattern");
+    assert!(itself.is_match(usage[0]), "{usage:?}");
+    for name in ["stdout", "stderr"] {
+        assert!(taking(name).is_empty(), "{name}");
+    }
+    let (_, folder) = attempt_folder(&run, &request.name).expect("an output bucket");
+    let output = (spec.file_outputs.iter())
+        .find(|output| output.container_path == usage[0])
+        .expect("the usage output");
+    assert_eq!(output.path_prefix.as_deref(), Some("/uwe/control"));
+    let key = format!("{folder}control");
+    let stored = matches!(&output.destination, OutputDestination::S3 { key: to, .. } if *to == key);
+    assert!(stored, "{:?}", output.destination);
+}
+
+// A staged file on another node is copied here before the child is submitted. A fault of the copy
+// lets the coordinator try again, a refusal ends the attempt for good.
+#[test]
+fn gathers_away_files() {
+    use aruna_workflow_contract::host::UploadReceipt;
+
+    let run = sample_run();
+    let version = Ulid::from_bytes([8; 16]);
+    let mut request = start_task();
+    let away = address_on("runs-area", "out.bam", Some(version), node(9));
+    request.staged_files[0].address = Some(away);
+    let copying = || {
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(request.clone()));
+        task.step = TaskStep::Queued;
+        let turn = task.next(IoResult::Woke);
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
+        assert_eq!(task.step, TaskStep::Gather(0));
+        task
+    };
+    let answer = |answer: HostRpcResult| child(Ok::<_, CatalogError>(answer));
+
+    let mut task = copying();
+    let here = "aruna://results/hello/out.bam".to_owned();
+    let receipt = UploadReceipt {
+        address: here.clone(),
+        size: 4,
+        version: None,
+        sha256: None,
+    };
+    let receipt = Some(receipt);
+    let _ = task
+        .next(answer(HostRpcResult::UploadAck { seq: 0, receipt }))
+        .expect("the child is prepared");
+    assert_eq!(task.request.staged_files[0].address, Some(here));
+    assert!(!matches!(task.step, TaskStep::Gather(_)), "{:?}", task.step);
+
+    let denied = ContractError::Denied {
+        message: "no".into(),
+    };
+    for (error, retryable) in [(denied, false), (ContractError::internal("down"), true)] {
+        let mut task = copying();
+        let _ = task
+            .next(answer(HostRpcResult::Failed(error)))
+            .expect("an answer");
+        let TaskStep::Finished(ref finished) = task.step else {
+            panic!("expected a refused task, got {:?}", task.step);
+        };
+        assert_eq!(finished.retryable, retryable);
+    }
+}
+
 // The run reads a list of results as long as the capture takes it, and of the logs only a tail.
 #[test]
 fn reads_long_list() {
@@ -457,13 +668,15 @@ fn reads_long_list() {
             panic!("a control file is read up to a limit: {effect:?}");
         };
         limits.push(limit);
-        let bytes = JobEvent::CollectedUpTo(Ok(Some(Vec::new())));
+        // A list above its limit is left out, and its size then fails the task.
+        let read_bytes = (limit != CONTROL_LIMIT).then(Vec::new);
+        let bytes = JobEvent::CollectedUpTo(Ok(read_bytes));
         next = read
             .next(IoResult::Event(Box::new(Event::Job(bytes))))
             .unwrap();
     }
-    // The order is exit, start, end, manifest, stdout and stderr.
-    let mut expected = [TAIL_BYTES; 6];
+    // The order is exit, start, end, manifest, usage, stdout and stderr.
+    let mut expected = [TAIL_BYTES; 7];
     expected[3] = CONTROL_LIMIT;
     assert_eq!(limits, expected);
 }

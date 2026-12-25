@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::auth::check_permissions::CheckPermissionsConfig;
+use crate::auth::checked_write::CheckedWrite;
 use crate::groups::backends::{RecordReadError, index_prefix};
 use crate::groups::fence::GroupWriteOperation;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -264,6 +266,8 @@ pub enum PutGroupError {
     /// The default bucket could not be found, created or written to.
     #[error(transparent)]
     Unusable(aruna_core::errors::BlobError),
+    #[error("caller may not manage the storages of this group")]
+    Unauthorized,
     #[error("unexpected event in state {0}")]
     Unexpected(&'static str),
     #[error("group routing write did not finish")]
@@ -293,6 +297,7 @@ type PutTurn = Result<Next<GroupStorageRouting>, PutGroupError>;
 /// `default_target = None`, so the record always records who decided last.
 #[derive(Debug, PartialEq)]
 pub struct PutGroupOperation {
+    check: Option<CheckPermissionsConfig>,
     record: GroupStorageRouting,
     stage: PutStage,
 }
@@ -305,6 +310,7 @@ impl PutGroupOperation {
         updated_at: SystemTime,
     ) -> Self {
         Self {
+            check: None,
             record: GroupStorageRouting {
                 group_id,
                 default_target,
@@ -313,6 +319,12 @@ impl PutGroupOperation {
             },
             stage: PutStage::LoadInputs,
         }
+    }
+
+    /// Writes only while `check` allows it in the transaction of the write.
+    pub fn with_check(mut self, check: CheckPermissionsConfig) -> Self {
+        self.check = Some(check);
+        self
     }
 
     /// The guarded write of the routing record.
@@ -331,7 +343,8 @@ impl PutGroupOperation {
             validate_tenant_target(target, owned).and_then(|()| refuse_folder(target, folders))?;
         }
         self.stage = PutStage::WriteRecord;
-        Ok(Next::Call(IoCall::child(self.record_write()?)))
+        let write = CheckedWrite::new(self.check.clone(), self.record_write()?);
+        Ok(Next::Call(IoCall::child(write)))
     }
 }
 
@@ -355,7 +368,8 @@ impl Operation for PutGroupOperation {
                 self.write_record(&inputs.backend_ids, &inputs.folder_ids)
             }
             PutStage::WriteRecord => {
-                result.child::<(), GroupWriteError>()??;
+                let written = result.child::<Option<()>, GroupWriteError>()??;
+                written.ok_or(PutGroupError::Unauthorized)?;
                 Ok(Next::Done(self.record.clone()))
             }
         }

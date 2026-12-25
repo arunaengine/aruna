@@ -184,6 +184,27 @@ async fn missing_output_permanent() {
 }
 
 #[tokio::test]
+async fn rejects_bind_separators() {
+    // Slurm writes `--bind` arguments into job.sh, so commas and colons in bound paths are refused.
+    let fixture = Fixture::new();
+    let context = context();
+    let cancel = CancellationToken::new();
+    let mut task = spec(&context);
+    task.inputs = vec![TaskInput::from_bytes("/in/a,b.txt", b"data".to_vec())];
+
+    let submitted = fixture.backend.submit(&context, &task, &cancel).await;
+
+    assert!(
+        matches!(
+            &submitted,
+            Err(BackendError::InvalidSpec(reason)) if reason.contains("must not contain")
+        ),
+        "{submitted:?}"
+    );
+    assert!(fixture.jobs().is_empty());
+}
+
+#[tokio::test]
 async fn interrupted_submit_adopts() {
     // A controller lost after `sbatch` finds the job by name and never submits twice.
     let fixture = Fixture::new();

@@ -318,6 +318,9 @@ impl RouteCreateOperation {
             MetadataTransportMessage::ForwardedValidation { violations } => Err(
                 CreateDocumentError::MetadataError(MetadataError::Validation(violations)).into(),
             ),
+            MetadataTransportMessage::ForwardedCreateBusy => {
+                Err(CreateDocumentError::MetadataError(MetadataError::NodeBusy).into())
+            }
             other => Err(unexpected_response(other)),
         }
     }

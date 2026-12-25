@@ -15,7 +15,12 @@ use aruna_clock::unix_timestamp_millis;
 use aruna_core::compute::Secret;
 use aruna_core::secret_registers::{SecretBody, SecretEntry, SecretOwner};
 use aruna_core::secrets::{SecretFields, SecretKind, SecretName, SecretRecord, UseRule};
-use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities};
+use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities, Permission};
+use aruna_core::structs::placement::policy::document::{group_admin_path, policy_admin_path};
+use aruna_ops_identity::auth::check_permissions::{
+    CheckPermissionsConfig, CheckPermissionsOperation,
+};
+use aruna_ops_identity::auth::checked_write::CheckedWrite;
 use aruna_ops_identity::secrets::owner::{
     OwnerChange, OwnerSecretError, OwnerSecretOperation, OwnerSecretsOperation,
 };
@@ -229,11 +234,18 @@ pub(crate) async fn manager(
     state: &Arc<ServerState>,
     auth: AuthContext,
 ) -> ServerResult<AuthContext> {
-    use aruna_core::structs::identity::auth::Permission;
-    use aruna_core::structs::placement::policy::document::policy_admin_path;
     let path = policy_admin_path(state.get_realm_id());
     crate::auth::ensure_permission(state, &auth, path, Permission::WRITE).await?;
     Ok(auth)
+}
+
+/// The right on `path` that the transaction of a change checks again.
+fn write_check(auth: &AuthContext, path: String) -> CheckPermissionsConfig {
+    CheckPermissionsConfig {
+        auth_context: auth.clone(),
+        path,
+        required_permission: Permission::WRITE,
+    }
 }
 
 /// The view of a changed secret, or not found when the change found none.
@@ -317,9 +329,20 @@ async fn owner_change(
         now_ms: unix_timestamp_millis(),
         write_ids: [Ulid::generate(), Ulid::generate(), Ulid::generate()],
     };
-    drive(OwnerSecretOperation::new(input), &state.get_ctx())
-        .await
-        .map_err(owner_error)
+    let check = match secret_owner {
+        SecretOwner::Group(group_id) => {
+            // The right of the realm is enough too, and the write checks the one the caller has.
+            let group = write_check(auth, group_admin_path(auth.realm_id, group_id));
+            let holds = CheckPermissionsOperation::new(group.clone());
+            let holds = drive(holds, &state.get_ctx()).await == Ok(true);
+            let realm = || write_check(auth, format!("/{}/admin/groups", auth.realm_id));
+            Some(if holds { group } else { realm() })
+        }
+        SecretOwner::User(_) => None,
+    };
+    let write = CheckedWrite::new(check, OwnerSecretOperation::new(input));
+    let stored = drive(write, &state.get_ctx()).await.map_err(owner_error)?;
+    stored.ok_or(ServerError::Forbidden)
 }
 
 fn owner_error(error: OwnerSecretError) -> ServerError {

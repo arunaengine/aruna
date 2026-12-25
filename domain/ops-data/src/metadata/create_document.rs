@@ -130,12 +130,14 @@ pub struct CreateDocumentOperation {
     /// Set when a non-holder forwarded this create; the id was already minted at
     /// the origin with the blind-hash bucket, so this node keeps it unchanged.
     pub forwarded: bool,
+    /// Set for a caller that asks again itself when a busy node refuses the create.
+    pub refusable: bool,
     /// Set on a rerun after a lost conflict: it goes straight to the commit, whose fence read
     /// finds a concurrent identical create.
     conflict_recheck: bool,
     stage: CreateStage,
     pub route_profile_status: Option<ProfileValidationStatus>,
-    /// The root of the crate; none for a scaffold and for a crate that cannot be read.
+    /// The root of the crate once it was read; none for a scaffold and an unreadable crate.
     root: Option<CrateRoot>,
     /// The author's commit message for the ARC snapshot of this create.
     message: Option<String>,
@@ -158,11 +160,12 @@ impl Operation for CreateDocumentOperation {
     type Error = CreateDocumentError;
 
     fn first(&mut self) -> CreateTurn {
+        self.read_content();
+        let is_profile = self.root.as_ref().is_some_and(|root| root.is_profile);
+        profile_path_rule(&self.config.document_path, || is_profile)?;
         if self.conflict_recheck {
             return self.commit();
         }
-        let is_profile = self.root.as_ref().is_some_and(|root| root.is_profile);
-        profile_path_rule(&self.config.document_path, || is_profile)?;
         let validation = self.graph_validation_effect();
         Ok(Next::Call(IoCall::Effect(Box::new(validation))))
     }
@@ -185,23 +188,20 @@ impl Operation for CreateDocumentOperation {
 
 impl CreateDocumentOperation {
     pub fn new(config: CreateDocumentConfig) -> Self {
-        let (root, tagged) = match &config.payload {
-            CreateDocumentPayload::Scaffold { .. } => (None, false),
-            CreateDocumentPayload::RoCrate { jsonld } => {
-                let root = CrateRoot::read(jsonld).ok();
-                let tagged = root.as_ref().is_none_or(|root| !root.tags.is_empty());
-                (root, tagged)
-            }
+        let route_profile_status = match &config.payload {
+            CreateDocumentPayload::Scaffold { .. } => Some(not_profiled_status(config.document_id)),
+            // Parsing the crate costs too much here, as the create may still be refused.
+            CreateDocumentPayload::RoCrate { .. } => None,
         };
-        let route_profile_status = (!tagged).then(|| not_profiled_status(config.document_id));
         Self {
             config,
             skip_existing_check: false,
             forwarded: false,
+            refusable: false,
             conflict_recheck: false,
             stage: CreateStage::Validate,
             route_profile_status,
-            root,
+            root: None,
             message: None,
         }
     }
@@ -225,6 +225,19 @@ impl CreateDocumentOperation {
         &self.config
     }
 
+    /// Reads the root of the crate once. A crate that names no Profile needs no verdict.
+    pub(super) fn read_content(&mut self) {
+        if let CreateDocumentPayload::RoCrate { jsonld } = &self.config.payload
+            && self.root.is_none()
+        {
+            self.root = CrateRoot::read(jsonld).ok();
+            let untagged = self.root.as_ref().is_some_and(|root| root.tags.is_empty());
+            if untagged && self.route_profile_status.is_none() {
+                self.route_profile_status = Some(not_profiled_status(self.config.document_id));
+            }
+        }
+    }
+
     pub(super) fn root(&self) -> Option<&CrateRoot> {
         self.root.as_ref()
     }
@@ -245,6 +258,7 @@ impl CreateDocumentOperation {
             config: self.config.clone(),
             skip_existing_check: self.skip_existing_check,
             forwarded: self.forwarded,
+            refusable: self.refusable,
             conflict_recheck: false,
             stage: CreateStage::Validate,
             route_profile_status: self.route_profile_status.clone(),
@@ -848,7 +862,7 @@ pub fn mint_document_for(
     mint_document_id(handle, &placement, ids, now_ms)
 }
 
-fn unexpected(expected: &'static str, event: &Event) -> CreateDocumentError {
+pub(super) fn unexpected(expected: &'static str, event: &Event) -> CreateDocumentError {
     CreateDocumentError::Io(IoError::Unexpected {
         expected,
         got: event.label(),

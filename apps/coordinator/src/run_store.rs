@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use aruna_workflow_contract::message::LiveWorkflowEvent;
@@ -26,6 +27,8 @@ pub struct CoordinatorRunStore {
     rpc: RpcClient,
     /// The number of the last change sent; held while a change is on its way, to keep order.
     sequence: Mutex<u64>,
+    /// Where a file came from, by the path that a task sees or, without a task, of a delivery.
+    places: Mutex<HashMap<(Option<u64>, String), String>>,
 }
 
 impl CoordinatorRunStore {
@@ -34,7 +37,29 @@ impl CoordinatorRunStore {
             inner: memory_store()?,
             rpc,
             sequence: Mutex::new(0),
+            places: Mutex::default(),
         })
+    }
+
+    /// The name of the attempt that made the file at a path; `None` when no task made it. uwe
+    /// keeps the files of an attempt in `runs/<run>/<task>/<attempt>/`.
+    pub fn maker(&self, run: &str, mut task: Option<u64>, path: &Path) -> Option<String> {
+        let places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        let (kept, mut path) = (format!("/runs/{run}/"), path.to_owned());
+        // A file goes through few deliveries, like from a rule to its folder to the results.
+        for _ in 0..8 {
+            if let Some((_, inside)) = path.to_str()?.split_once(&kept) {
+                let mut parts = inside.split('/');
+                return Some(format!("{run}-{}-{}", parts.next()?, parts.next()?));
+            }
+            let from = path.ancestors().find_map(|folder| {
+                let place = places.get(&(task, folder.to_str()?.to_owned()))?;
+                let inside = path.strip_prefix(folder).ok()?;
+                Some(Path::new(place).iter().chain(inside).collect())
+            });
+            (task, path) = (None, from?);
+        }
+        None
     }
 
     /// Loads the recorded runs of a lineage before the run that resumes them starts, with
@@ -97,6 +122,18 @@ impl RunStore for CoordinatorRunStore {
             is_event,
         })?;
         *sequence = seq;
+        let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        match &change {
+            Change::Requested { task, .. } => places.extend(task.inputs.iter().map(|input| {
+                let path = input.path.trim_end_matches('/').to_owned();
+                ((Some(task.id.0), path), input.source.clone())
+            })),
+            Change::Delivered { target, location } => {
+                places.insert((None, (*target).to_owned()), (*location).to_owned());
+            }
+            _ => {}
+        }
+        drop(places);
         if let LoggedChange::Marked { task, kind, reason } = logged {
             self.rpc.emit(LiveWorkflowEvent::TaskMarked {
                 task_id: task.0,

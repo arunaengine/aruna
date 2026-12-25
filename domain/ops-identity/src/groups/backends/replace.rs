@@ -5,6 +5,7 @@
 use super::create::{CreateBackendError, CreateBackendInput};
 use super::validation::{check_identity, check_import_root, validate_backend_input};
 use super::{backend_key, record_writes};
+use crate::auth::checked_write::CheckedWrite;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::compute::SecretBytes;
 use aruna_core::effects::{BlobEffect, Effect};
@@ -66,9 +67,9 @@ impl Operation for ReplaceBackendOperation {
             }
             ReplaceState::ReadSecret => self.handle_secret(event(result)?),
             ReplaceState::Probe => self.handle_probe(event(result)?),
-            ReplaceState::Write => result
-                .child::<GroupStorage, CreateBackendError>()?
-                .map(Next::Done),
+            ReplaceState::Write => (result.child::<Option<_>, CreateBackendError>()??)
+                .map(Next::Done)
+                .ok_or(CreateBackendError::Unauthorized),
         }
     }
 }
@@ -182,7 +183,8 @@ impl ReplaceBackendOperation {
             }
         }
         self.state = ReplaceState::Write;
-        Ok(Next::Call(IoCall::child(self.write()?)))
+        let write = CheckedWrite::new(self.input.check.clone(), self.write()?);
+        Ok(Next::Call(IoCall::child(write)))
     }
 
     /// The write transaction of the probed record, with the new keys unless they are kept.
@@ -294,15 +296,19 @@ fn record_row(backend_id: Ulid) -> (KeySpace, Key) {
 #[cfg(test)]
 mod pure_tests {
     use super::ReplaceBackendOperation;
+    use crate::auth::check_permissions::CheckPermissionsConfig;
     use crate::groups::backends::create::{CreateBackendError, CreateBackendInput};
     use crate::groups::backends::validation::GroupBackendError;
-    use aruna_core::calls::{IoCall, IoResult, Next};
+    use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
     use aruna_core::effects::{BlobEffect, Effect, StorageEffect};
     use aruna_core::events::{BlobEvent, Event, StorageEvent};
     use aruna_core::operation::{Operation, TransactionMode};
+    use aruna_core::structs::identity::auth::{AuthContext, Permission};
+    use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::storage::cleanup::CleanupStrategy;
     use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
     use aruna_core::types::{Key, Value};
+    use aruna_core::user::id::UserId;
     use std::collections::HashMap;
     use std::time::{Duration, SystemTime};
     use ulid::Ulid;
@@ -323,6 +329,7 @@ mod pure_tests {
             ]),
             cleanup: CleanupStrategy::Retain,
             import_roots: Default::default(),
+            check: None,
         }
     }
 
@@ -392,6 +399,30 @@ mod pure_tests {
             panic!("expected the stored record");
         };
         (writes, record)
+    }
+
+    // The right went away while the endpoint was probed. The write asks again and is refused.
+    #[test]
+    fn lost_right_refused() {
+        let realm_id = RealmId::from_bytes([7; 32]);
+        let mut input = input(Ulid::from_bytes([1; 16]));
+        input.check = Some(CheckPermissionsConfig {
+            auth_context: AuthContext::new(UserId::nil(realm_id), realm_id),
+            path: "/checked/path".to_string(),
+            required_permission: Permission::WRITE,
+        });
+        let (group_id, backend_id) = (input.group_id, Ulid::from_bytes([9; 16]));
+        let mut operation = ReplaceBackendOperation::new(backend_id, input);
+        operation.first().unwrap();
+        operation
+            .next(read(&existing(group_id, backend_id)))
+            .unwrap();
+        let probed = event(Event::blob(BlobEvent::GroupBackendChecked));
+        let write = operation.next(probed);
+        assert!(format!("{write:?}").contains("/checked/path"));
+        let refused = ChildOutcome::new(Ok::<Option<GroupStorage>, CreateBackendError>(None));
+        let refused = operation.next(IoResult::Child(refused));
+        assert_eq!(refused.err(), Some(CreateBackendError::Unauthorized));
     }
 
     #[test]

@@ -103,6 +103,8 @@ async fn prepare_and_run(
         workspace.scratch(),
         steps,
         placeholders.clone(),
+        payload.gathers_files,
+        store.clone(),
     );
     let fetched = backend.fetched_files();
     let mut settings = workspace.settings(payload.language, &SecretValues::default())?;
@@ -166,7 +168,7 @@ async fn prepare_and_run(
     }
     let nodes = &run.execution.graph.nodes;
     let failed = (nodes.iter())
-        .filter(|node| node.exit_code.is_some_and(|code| code != 0))
+        .filter(|node| node.accepted != Some(true) && node.exit_code.is_some_and(|code| code != 0))
         .count();
     Ok(Ran {
         error: run.execution.error.as_ref().map(ToString::to_string),
@@ -674,9 +676,11 @@ async fn deliver_outputs(
         if rpc.cancel_token().is_cancelled() {
             return Ok(());
         }
+        let maker = store.maker(run_id, None, &item.local);
         let source_ref = match item.remote_hint {
             Some(remote) => remote,
-            None => match match_fetched(&item.local, fetched) {
+            // An upload would count a second time against the storage of the group.
+            None => match match_fetched(&item.local, maker, fetched, 0) {
                 Some(remote) => remote,
                 None => {
                     let staging = format!("{STAGING_SCHEME}deliveries/{index}");
@@ -1122,11 +1126,36 @@ fn walk_output(
     Ok(())
 }
 
-/// Matches a local output file by `(size, sha256)` against downloaded task outputs.
-fn match_fetched(local: &Path, fetched: &FetchedFiles) -> Option<String> {
+/// The address of the downloaded task output that a local file is, if it is one. Up to `upload`
+/// bytes a file rather goes up again than gets the address of a wrong one.
+pub(crate) fn match_fetched(
+    local: &Path,
+    maker: Option<String>,
+    fetched: &FetchedFiles,
+    upload: usize,
+) -> Option<String> {
     let key = file_digest(local).ok()?;
     let guard = fetched.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.get(&key).cloned()
+    let made = guard.get(&key)?;
+    let known = pick_known(made, maker.as_deref(), key.0, upload as u64);
+    // An empty file holds nothing that a policy could protect.
+    if known.is_none() && key.0 > 0 {
+        tracing::warn!(file = %local.display(), "a file with the content of task outputs gets none of their placement policies");
+    }
+    known.cloned()
+}
+
+/// Picks among the outputs of one content the one of the `maker`. A file that none of their makers
+/// made counts as a copy of the only output with its content, if there is one.
+fn pick_known<'a>(
+    made: &'a HashMap<String, String>,
+    maker: Option<&str>,
+    size: u64,
+    upload: u64,
+) -> Option<&'a String> {
+    let own = maker.and_then(|maker| made.get(maker));
+    let any = size > 0 && made.len() == 1 || size > upload;
+    own.or_else(|| made.values().min().filter(|_| any))
 }
 
 fn file_digest(path: &Path) -> std::io::Result<(u64, [u8; 32])> {

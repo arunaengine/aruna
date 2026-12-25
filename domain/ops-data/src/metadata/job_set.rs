@@ -78,10 +78,21 @@ pub(super) struct JobSetOperation {
     /// Jobs whose graph is not staged; they change it on their own.
     alone: Vec<ScannedJobs>,
     checkpoints: VecDeque<CheckpointOperation>,
+    creates: BuiltCreates,
     now_ms: u64,
     commit_ms: u64,
     outcome: SetOutcome,
     stage: SetStage,
+}
+
+/// The creates of this node whose graphs the set stored. Each set tells them, as a run of many
+/// sets would leave new creates waiting for its end.
+#[derive(Debug, Default, PartialEq)]
+struct BuiltCreates {
+    count: u64,
+    newest_ms: u64,
+    /// How long the newest one had waited for its graph.
+    lag_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -146,6 +157,7 @@ impl JobSetOperation {
             committing: Arc::default(),
             alone: Vec::new(),
             checkpoints: VecDeque::new(),
+            creates: BuiltCreates::default(),
             now_ms: 0,
             commit_ms: 0,
             outcome: SetOutcome::default(),
@@ -245,6 +257,7 @@ impl JobSetOperation {
         match committed.and_then(|committed| committed) {
             Ok(CommitOutcome { opened, marked }) => {
                 self.outcome.marked |= marked;
+                self.count_creates(&part);
                 let rest = part
                     .documents()
                     .filter_map(|document| self.rest.remove(&document));
@@ -289,6 +302,21 @@ impl JobSetOperation {
         self.commit()
     }
 
+    fn count_creates(&mut self, part: &SetPart) {
+        let finished = part.finished.iter().filter_map(|job| match job {
+            FinishedMaterializationJob::Completed(job) => job.create_ms,
+            _ => None,
+        });
+        let staged = part.staged.iter().filter_map(|job| job.create_ms);
+        for create_ms in finished.chain(staged) {
+            self.creates.count += 1;
+            if create_ms >= self.creates.newest_ms {
+                self.creates.newest_ms = create_ms;
+                self.creates.lag_ms = self.now_ms.saturating_sub(create_ms);
+            }
+        }
+    }
+
     /// Splits a part whose graphs were all dropped, until the one to blame fails alone. A store
     /// that is not there fails every job at once.
     fn refused(&mut self, mut part: SetPart, graph_iri: Option<String>, error: MetadataError) {
@@ -318,7 +346,16 @@ impl JobSetOperation {
 
     fn checkpoint(&mut self) -> SetTurn {
         let Some(checkpoint) = self.checkpoints.pop_front() else {
-            return Ok(Next::Done(std::mem::take(&mut self.outcome)));
+            let output = std::mem::take(&mut self.outcome);
+            let BuiltCreates { count, lag_ms, .. } = self.creates;
+            let built = MetadataEffect::CreatesBuilt { count, lag_ms };
+            return Ok(match count {
+                0 => Next::Done(output),
+                _ => Next::Then {
+                    output,
+                    calls: vec![metadata_call(built)],
+                },
+            });
         };
         self.stage = SetStage::Checkpoint;
         Ok(Next::Call(IoCall::child(checkpoint)))

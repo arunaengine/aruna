@@ -2,7 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{UserDeviceResponse, evict_device, list_user_devices, revoke_user_device};
+use super::{
+    DeviceEvictionScope, UserDeviceResponse, evict_device, evict_node, list_user_devices,
+    revoke_user_device,
+};
 use crate::auth::UnrestrictedAuth;
 use crate::auth::extract;
 use crate::error::{JsonBody, ServerError};
@@ -474,6 +477,22 @@ async fn evicts_every_claim() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     for enrollment_id in owned.into_iter().chain(evicted) {
         assert!(!secret_stored(&fixture.state, enrollment_id).await);
+    }
+}
+
+// The right went away after the check of the route. The removal asks again, so the device stays.
+#[tokio::test]
+async fn lost_right_refused() {
+    let fixture = setup_devices().await;
+    let scope = DeviceEvictionScope::RealmAdmin;
+    for (user, is_refused) in [(fixture.other, true), (fixture.admin, false)] {
+        let answer = evict_node(&fixture.state, &auth(user), node(2), scope).await;
+        assert_eq!(
+            matches!(answer, Err(ServerError::Forbidden)),
+            is_refused,
+            "{answer:?}"
+        );
+        assert_eq!(enrolled(&fixture.state, fixture.owner).await, is_refused);
     }
 }
 

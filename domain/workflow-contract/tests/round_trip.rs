@@ -368,6 +368,7 @@ fn rpc_results() -> Vec<HostRpcResult> {
         },
         HostRpcResult::TaskFinished(Box::new(TaskFinished {
             exit_code: Some(0),
+            accepted_code: Some(1),
             error: None,
             retryable: false,
             cancelled: false,
@@ -468,6 +469,7 @@ fn host_messages_travel() {
             prior_log_pages: pages(),
             step_settings: BTreeMap::from([("upper".into(), settings())]),
             output_prefix: Some("aruna://results/run".into()),
+            gathers_files: true,
         }),
         HostToCoordinator::Cancel {
             reason: "the owner cancelled".into(),

@@ -376,6 +376,12 @@ pub(crate) fn has_version(address: &str) -> bool {
     })
 }
 
+/// Whether an address names the node that holds its object.
+pub(crate) fn names_node(address: &str) -> bool {
+    let (path, query) = address.split_once('?').unwrap_or((address, ""));
+    path.contains('@') || query.split('&').any(|pair| pair.starts_with("node="))
+}
+
 /// Pins an unversioned `aruna://` or `s3://` address to `version` for later chunks.
 pub(crate) fn pin_version(address: &str, version: &str) -> String {
     if !served(address) || version.is_empty() || version.contains(['&', '?', '#']) {
@@ -597,6 +603,14 @@ mod tests {
         CoordinatorToHost, HostToCoordinator, decode_frame_len, decode_message, encode_message,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // An address without a version names its node before the bucket, as the node writes it.
+    #[test]
+    fn finds_named_nodes() {
+        assert!(names_node("aruna://bucket/a.txt?version=v1&node=peer"));
+        assert!(names_node("aruna://peer@bucket/dir/a.txt?version=v1"));
+        assert!(!names_node("aruna://bucket/dir/a.txt?version=v1"));
+    }
 
     #[test]
     fn pins_unversioned_addresses() {

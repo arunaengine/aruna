@@ -182,3 +182,21 @@ fn forward_checks_record() {
         Err(MetadataWriteError::Undeliverable(_))
     ));
 }
+
+#[test]
+fn request_create_refusable() {
+    let mut create = create("datasets/new");
+    let config = CreateDocumentConfig {
+        actor: create.actor(),
+        group_id: Ulid::from_parts(2, 2),
+        document_id: Ulid::from_parts(3, 3),
+        document_path: "datasets/new".to_string(),
+        public: false,
+        payload: payload(),
+    };
+    create.config = Some(config.clone());
+    let mut expected = CreateDocumentOperation::new_generated_id(config);
+    expected.refusable = true;
+    let route = RouteCreateOperation::new(expected, Some(node(1)), None);
+    assert_eq!(create.route(), Ok(Next::Call(IoCall::child(route))));
+}

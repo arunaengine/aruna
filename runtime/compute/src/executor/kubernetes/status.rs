@@ -43,14 +43,20 @@ pub(super) fn job_status(job: &Job) -> AttemptStatus {
                 .find(|condition| condition.type_ == "Failed" && condition.status == "True")
         })
     {
-        // A Job-level failure with no terminated container carries no evidence
-        // about the payload itself; a terminated one overrides this phase.
-        AttemptPhase::SystemError {
-            reason: condition
-                .message
-                .clone()
-                .or_else(|| condition.reason.clone())
-                .unwrap_or_else(|| "Kubernetes Job failed".to_string()),
+        if condition.reason.as_deref() == Some("DeadlineExceeded") {
+            AttemptPhase::Failed {
+                reason: "walltime limit exceeded".to_string(),
+            }
+        } else {
+            // A Job-level failure with no terminated container carries no evidence
+            // about the payload itself; a terminated one overrides this phase.
+            AttemptPhase::SystemError {
+                reason: condition
+                    .message
+                    .clone()
+                    .or_else(|| condition.reason.clone())
+                    .unwrap_or_else(|| "Kubernetes Job failed".to_string()),
+            }
         }
     } else if job
         .status

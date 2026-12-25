@@ -46,6 +46,19 @@ impl GraphHandle {
         if let MetadataEffect::DeleteGraph { graph_iri } = &effect {
             self.inner.visibility.remove_graph(graph_iri);
         }
+        if let MetadataEffect::AwaitCreate {
+            forwarded,
+            refusable,
+        } = effect
+        {
+            return match self.inner.creates.enter(forwarded, refusable).await {
+                Ok(()) => MetadataEvent::CreateNoted,
+                Err(error) => MetadataEvent::Error {
+                    graph_iri: None,
+                    error,
+                },
+            };
+        }
         self.run_store(effect).await
     }
 
@@ -983,6 +996,9 @@ fn handle_effect(
         | MetadataEffect::QueryCacheGet { .. }
         | MetadataEffect::QueryCachePut { .. }
         | MetadataEffect::QueryCacheStamp
+        | MetadataEffect::AwaitCreate { .. }
+        | MetadataEffect::CreateFailed
+        | MetadataEffect::CreatesBuilt { .. }
         | MetadataEffect::DeletionMark { .. }
         | MetadataEffect::MarkDeletion { .. }
         | MetadataEffect::ForgetGraph { .. }

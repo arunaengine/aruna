@@ -22,9 +22,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
 
+use crate::auth::check_permissions::CheckPermissionsConfig;
+use crate::auth::checked_write::CheckedWrite;
 use crate::groups::fence::GroupWriteOperation;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct CreateBackendInput {
     pub group_id: GroupId,
     pub created_by: UserId,
@@ -35,6 +37,8 @@ pub struct CreateBackendInput {
     pub cleanup: CleanupStrategy,
     /// This node's import roots, which a local folder backend must name.
     pub import_roots: BTreeMap<String, ImportRoot>,
+    /// The right that has to last until the write.
+    pub check: Option<CheckPermissionsConfig>,
 }
 
 /// Shows only the secret keys; the values are live credentials.
@@ -76,6 +80,8 @@ pub enum CreateBackendError {
     Read(#[from] RecordReadError),
     #[error("storage backend not found")]
     NotFound,
+    #[error("caller may not manage the storages of this group")]
+    Unauthorized,
     #[error("backend is not usable: {0}")]
     Unreachable(#[from] BlobError),
     #[error("CreateGroupBackend failed")]
@@ -218,10 +224,12 @@ impl Operation for CreateBackendOperation {
                     }
                 }
                 self.state = CreateState::WriteRecords;
-                Ok(Next::Call(IoCall::child(self.group_write()?)))
+                let write = CheckedWrite::new(self.input.check.clone(), self.group_write()?);
+                Ok(Next::Call(IoCall::child(write)))
             }
             CreateState::WriteRecords => {
-                result.child::<(), GroupWriteError>()??;
+                let written = result.child::<Option<()>, GroupWriteError>()??;
+                written.ok_or(CreateBackendError::Unauthorized)?;
                 let record = self.record.clone().ok_or(CreateBackendError::Failed)?;
                 Ok(Next::Done(record))
             }
@@ -231,17 +239,23 @@ impl Operation for CreateBackendOperation {
 
 #[cfg(test)]
 mod pure_tests {
-    use super::{CreateBackendError, CreateBackendInput, CreateBackendOperation};
-    use aruna_core::calls::{IoCall, IoResult, Next};
+    use super::{
+        CheckPermissionsConfig, CreateBackendError, CreateBackendInput, CreateBackendOperation,
+        GroupWriteError,
+    };
+    use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
     use aruna_core::effects::{BlobEffect, Effect, StorageEffect};
     use aruna_core::errors::BlobError;
     use aruna_core::events::{BlobEvent, Event, StorageEvent};
     use aruna_core::keyspaces::{BACKEND_INDEX_KEYSPACE, STORAGE_BACKEND_KEYSPACE};
     use aruna_core::operation::Operation;
+    use aruna_core::structs::identity::auth::{AuthContext, Permission};
+    use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::storage::cleanup::CleanupStrategy;
     use aruna_core::structs::storage::group_backend::{
         GroupBackendKind, GroupStorage, GroupStorageSecret,
     };
+    use aruna_core::user::id::UserId;
     use std::collections::HashMap;
     use ulid::Ulid;
 
@@ -261,6 +275,7 @@ mod pure_tests {
             ]),
             cleanup: CleanupStrategy::Retain,
             import_roots: Default::default(),
+            check: None,
         }
     }
 
@@ -321,6 +336,26 @@ mod pure_tests {
         for text in formatted {
             assert!(!text.contains("canary"), "{text}");
         }
+    }
+
+    // The right went away while the endpoint was probed. The write asks again and is refused.
+    #[test]
+    fn lost_right_refused() {
+        let realm_id = RealmId::from_bytes([7; 32]);
+        let mut input = input();
+        input.check = Some(CheckPermissionsConfig {
+            auth_context: AuthContext::new(UserId::nil(realm_id), realm_id),
+            path: "/checked/path".to_string(),
+            required_permission: Permission::WRITE,
+        });
+        let mut operation = CreateBackendOperation::new(input);
+        operation.first().unwrap();
+        let probed = event(Event::blob(BlobEvent::GroupBackendChecked));
+        let write = operation.next(probed);
+        assert!(format!("{write:?}").contains("/checked/path"));
+        let refused = ChildOutcome::new(Ok::<Option<()>, GroupWriteError>(None));
+        let refused = operation.next(IoResult::Child(refused));
+        assert_eq!(refused.err(), Some(CreateBackendError::Unauthorized));
     }
 
     #[test]

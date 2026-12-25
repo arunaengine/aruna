@@ -1309,6 +1309,7 @@ impl MetadataEvent {
                 ProfileChecked,
                 CountsKept,
                 QueryCacheStored,
+                CreateNoted,
                 DeletionMark,
                 DeletionMarked,
                 Error,

@@ -153,6 +153,8 @@ pub(super) struct StagedJob {
     pub(super) row: Option<MetadataRegistryRecord>,
     pub(super) opens: bool,
     pub(super) captures: bool,
+    /// See [`CompletedMaterializationJob::create_ms`].
+    pub(super) create_ms: Option<u64>,
 }
 
 /// The raw state after an event, which for a merge only the merged graph tells.
@@ -280,7 +282,7 @@ impl StagedJob {
                 let Ok(Next::Done(plan)) = merged.first() else {
                     return None;
                 };
-                stamp_verdict(&mut status, event, &plan);
+                stamp_verdict(&mut status, &plan);
                 let validation = profile_validation_entry(&status).ok()?;
                 let newest = plan.state.last_event_id;
                 (plan.revision, plan.state_write, Some(validation), newest)
@@ -383,6 +385,7 @@ impl StagedGraph {
             merge: merges(&job.event),
             opens: job.opens,
             held: false,
+            create_ms: job.create_ms,
             capture: self.capture,
         };
         Ok(FinishedMaterializationJob::Completed(completed))
@@ -656,7 +659,16 @@ impl MaterializationJobOperation {
             row: self.row.clone().filter(was_revised),
             opens: self.opens(event),
             captures: self.mode.captures,
+            create_ms: self.create_ms(event),
         })))
+    }
+
+    /// When this node stored the create of this job, if it is the first try. Retried and parked
+    /// jobs and creates of other nodes say nothing about the pace.
+    fn create_ms(&self, event: &MetadataEventRecord) -> Option<u64> {
+        let own_create = event.is_create() && self.node.node() == Some(event.node_id);
+        let first_try = self.job.attempts == 0 && self.job.parks == 0;
+        (own_create && first_try).then_some(event.occurred_at_ms)
     }
 
     /// Changes the graph with `effect`, whose answer `stage` takes. Until then the cache may show
@@ -832,7 +844,7 @@ impl MaterializationJobOperation {
             JobStage::Merged(mut status) => {
                 let plan = result.child::<RawEventPlan, RawReadError>()??;
                 plan.cache(&mut self.cache);
-                stamp_verdict(&mut status, event, &plan);
+                stamp_verdict(&mut status, &plan);
                 let validation_write = profile_validation_entry(&status)?;
                 self.mark(
                     event,
@@ -985,6 +997,7 @@ impl MaterializationJobOperation {
             merge: merges(event),
             opens: self.opens(event),
             held: self.capture.is_some(),
+            create_ms: self.create_ms(event),
             capture: self.capture.take(),
         };
         // The next event of the document replaces rows that only the finish stores.
@@ -995,13 +1008,9 @@ impl MaterializationJobOperation {
     }
 }
 
-/// Ties the verdict on a merged graph to the event that made it.
-fn stamp_verdict(
-    status: &mut ProfileValidationStatus,
-    event: &MetadataEventRecord,
-    plan: &RawEventPlan,
-) {
-    status.dataset_revision = event.event_id;
+/// Ties the verdict on a merged graph to the newest event it holds, which a late merge is not.
+fn stamp_verdict(status: &mut ProfileValidationStatus, plan: &RawEventPlan) {
+    status.dataset_revision = plan.state.last_event_id;
     status.dataset_digest = (plan.revision.as_ref()).and_then(|revision| revision.dataset_digest);
 }
 

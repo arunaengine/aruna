@@ -229,3 +229,12 @@ fn foreign_record_refused() {
         Err(MetadataWriteError::Undeliverable(_))
     ));
 }
+
+#[test]
+fn busy_holder_final() {
+    // Another holder is not asked, so the document cannot be stored twice.
+    let mut route = forwarding(&[node(2), node(3)]);
+    let busy = reply(MetadataTransportMessage::ForwardedCreateBusy);
+    let refused = CreateDocumentError::MetadataError(MetadataError::NodeBusy);
+    assert_eq!(route.next(answered(node(2), busy)), Err(refused.into()));
+}

@@ -32,6 +32,8 @@ use crate::executor::staging::StagePlan;
 const MISSING_OUTPUT: &str = "3";
 /// Exit code of the helper's `list` for a folder over one of the limits of a listing.
 const LISTING_LIMIT: &str = "4";
+/// Exit code of the helper for a folder or file whose permissions forbid to read it.
+const UNREADABLE_OUTPUT: &str = "5";
 
 impl KubernetesBackend {
     pub(super) async fn stage_archive(
@@ -535,6 +537,9 @@ pub(super) fn exec_result(status: Status) -> Result<(), BackendError> {
             "the output folder holds more than {MAX_OUTPUT_MATCHES} files or {} MiB of file names",
             MAX_LISTING_BYTES >> 20
         )),
+        Some(UNREADABLE_OUTPUT) => BackendError::InvalidSpec(
+            "a result folder or file cannot be read, as its permissions forbid it".to_string(),
+        ),
         _ => BackendError::Api(message),
     })
 }

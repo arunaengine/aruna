@@ -213,6 +213,10 @@ pub enum HostRpcResult {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TaskFinished {
     pub exit_code: Option<i32>,
+    /// The code other than 0 that the tool ended with and its task accepts, for which the
+    /// wrapper reports 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_code: Option<i32>,
     /// Why the node could not run the attempt; another attempt may work when `retryable`.
     pub error: Option<String>,
     #[serde(default)]

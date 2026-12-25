@@ -13,7 +13,7 @@ use aruna_workflow_contract::{
 use serde_json::{Map, Value, json};
 
 use crate::host::{FakeHost, MockNode, TaskMode, drive_run};
-use crate::workflows::{COMPOSED, REVERSE_TOOL, SHOUT_TOOL, SNAKEMAKE, source};
+use crate::workflows::{COMPOSED, EQUAL_FILES, REVERSE_TOOL, SHOUT_TOOL, SNAKEMAKE, source};
 
 pub fn snakemake_start() -> RunStartPayload {
     RunStartPayload {
@@ -31,6 +31,7 @@ pub fn snakemake_start() -> RunStartPayload {
         prior_log_pages: Vec::new(),
         step_settings: BTreeMap::new(),
         output_prefix: Some("aruna://delivered".into()),
+        gathers_files: true,
     }
 }
 
@@ -87,18 +88,19 @@ async fn runs_mocked_tasks() {
         assert!(!task.task_key_seed.is_empty());
         assert!(task.spec_json["format"].is_u64(), "{}", task.spec_json);
     }
-    // The outputs of the greetings reach the collecting task through uploads.
+    // The outputs of the greetings reach the collecting task by their addresses on the node, as
+    // an upload could not carry a large one.
     let collect = (node.tasks.iter())
         .find(|task| task.step_id == "collect")
         .expect("collect");
-    let uploaded: Vec<_> = (collect.staged_files.iter())
+    let known: Vec<_> = (collect.staged_files.iter())
         .filter_map(|file| file.address.as_deref())
         .collect();
-    assert_eq!(uploaded.len(), 2, "{:?}", collect.staged_files);
+    assert_eq!(known.len(), 2, "{:?}", collect.staged_files);
     assert!(
-        uploaded
-            .iter()
-            .all(|address| address.starts_with("aruna-staging://"))
+        (known.iter()).all(|address| address.starts_with("aruna://object/run-life-")
+            && address.ends_with("?version=v1")),
+        "{known:?}"
     );
     assert!(
         node.pinned
@@ -203,6 +205,119 @@ async fn applies_step_settings() {
         .map(|file| file.path.as_str())
         .collect();
     assert_eq!(staged, ["/tmp/in/text.txt"]);
+}
+
+// Files of equal content can have different placement policies. So a task and a result get each
+// file from the task that made it, whichever of the files came last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn separates_equal_files() {
+    for content in ["", "done\n"] {
+        equal_files_run(content).await;
+    }
+    // A result of Snakemake goes through the folder of the workflow first.
+    let mut node = MockNode::new(TaskMode::Succeed);
+    node.content = Some("done\n");
+    let node = finished_run("run-folder", snakemake_start(), node).await;
+    let from = (node.delivered.iter()).map(|(from, _)| from.as_str());
+    let from: Vec<_> = from.collect();
+    assert!(
+        matches!(from[..], [from] if from.contains("-collect-")),
+        "{from:?}"
+    );
+}
+
+async fn equal_files_run(content: &'static str) {
+    let mut start = snakemake_start();
+    start.source = source(&[("main.nf", EQUAL_FILES)]);
+    start.entrypoint = "main.nf".into();
+    start.language = Some(WorkflowLanguage::Nextflow);
+    let mut node = MockNode::new(TaskMode::Succeed);
+    node.content = Some(content);
+    let node = finished_run("run-equal", start, node).await;
+    let read = (node.tasks.iter())
+        .find(|task| task.step_id == "READ")
+        .expect("READ");
+    let staged = (read.staged_files.iter())
+        .filter_map(|file| Some((file.path.as_str(), file.address.as_deref()?)));
+    let staged: BTreeMap<&str, &str> = staged.collect();
+    let sent = (node.delivered.iter()).map(|(from, to)| (to.as_str(), from.as_str()));
+    let sent: BTreeMap<&str, &str> = sent.collect();
+    let made = |maker: &str| format!("aruna://object/run-equal-{maker}-1-");
+    for (files, path, from) in [
+        (&staged, "early.txt", made("EARLY-1")),
+        (&staged, "late.txt", made("LATE-2")),
+        (&staged, "dir/in.txt", made("EARLY-1")),
+        // No task made this one, and its content does not tell which policies it needs.
+        (&staged, "merged.txt", "aruna-staging://".into()),
+        (&sent, "early/done.txt", made("EARLY-1")),
+        (&sent, "early/dir/in.txt", made("EARLY-1")),
+        (&sent, "late/done.txt", made("LATE-2")),
+    ] {
+        let known = files
+            .get(path)
+            .is_some_and(|address| address.starts_with(&from));
+        assert!(known, "{path} is not from {from}: {files:?}");
+    }
+}
+
+// A file that lies on another node keeps its placement policies only when the node copies it, so
+// it goes by its address, unless the node is too old for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stages_away_files() {
+    for gathers_files in [true, false] {
+        let mut start = snakemake_start();
+        start.gathers_files = gathers_files;
+        let mut node = MockNode::new(TaskMode::Succeed);
+        node.away = true;
+        let node = finished_run("run-away", start, node).await;
+        let collect = (node.tasks.iter())
+            .find(|task| task.step_id == "collect")
+            .expect("collect");
+        let known = (collect.staged_files.iter())
+            .filter_map(|file| file.address.as_deref())
+            .filter(|address| address.contains("node=peer"));
+        assert_eq!(known.count(), if gathers_files { 2 } else { 0 });
+    }
+}
+
+// A tool that ends with another code its task accepts keeps that code, which its outputs may read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_accepted_code() {
+    let tool = r#"cwlVersion: v1.2
+class: CommandLineTool
+baseCommand: [grep, nothing, /dev/null]
+successCodes: [0, 1]
+hints:
+  DockerRequirement:
+    dockerPull: debian:stable-slim
+inputs: []
+outputs:
+  code:
+    type: int
+    outputBinding:
+      outputEval: $(runtime.exitCode)
+"#;
+    let mut start = snakemake_start();
+    start.source = source(&[("tool.cwl", tool)]);
+    start.entrypoint = "tool.cwl".into();
+    start.language = Some(WorkflowLanguage::Cwl);
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Run, "run-code").await;
+    let mut node = MockNode::new(TaskMode::Succeed);
+    node.accepted_code = Some(1);
+    host.send(&HostToCoordinator::RunStart(start)).await;
+    let finished = drive_run(&mut host, &mut node, None).await;
+    assert!(finished.success, "the run failed: {:?}", finished.error);
+    assert_eq!(finished.final_summary_json["outputs"]["code"], 1);
+    assert_eq!(finished.final_summary_json["failed_tasks"], 0);
+    let codes = (node.events.iter()).filter_map(|event| match event {
+        LiveWorkflowEvent::TaskChanged(change) if change.state == TaskState::Finished => {
+            Some(change.exit_code)
+        }
+        _ => None,
+    });
+    assert_eq!(codes.collect::<Vec<_>>(), [Some(1)]);
+    assert!(host.receive().await.is_none());
+    host.finished().await.expect("a clean end");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

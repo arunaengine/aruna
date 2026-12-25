@@ -134,7 +134,7 @@ group's metadata path.
         (status = 403, description = "No WRITE on the owning group's admin or metadata path", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node", body = ErrorResponse),
         (status = 409, description = "The bucket already links a dataset, or its metadata changed meanwhile", body = ErrorResponse),
-        (status = 503, description = "The dataset was not accepted, or it was created and may not be linked; the message names it then", body = ErrorResponse)
+        (status = 503, description = "The dataset was not accepted, with the code `node_busy` if the node cannot keep up with new documents, or it was created and may not be linked; the message names it then. The response carries Retry-After", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

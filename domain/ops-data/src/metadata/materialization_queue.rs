@@ -644,6 +644,8 @@ struct CompletedMaterializationJob {
     held: bool,
     /// The capture mark the job wrote; the finish that stores the graph marks it ready.
     capture: Option<CaptureMark>,
+    /// When this node stored the create, if the job built one of its own at the first try.
+    create_ms: Option<u64>,
 }
 
 impl CompletedMaterializationJob {
@@ -661,6 +663,7 @@ impl CompletedMaterializationJob {
             opens: false,
             held: true,
             capture: None,
+            create_ms: None,
         }
     }
 }
@@ -817,6 +820,7 @@ fn plan_rows(
                         plan.writes.extend(job.iri_index_writes);
                         plan.deletes.extend(job.link_deletes);
                         plan.writes.extend(job.raw_state_write);
+                        plan.writes.extend(job.validation_write);
                         plan.writes.push(materialization_status_entry(&status)?);
                         planned.insert(status.document_id, status);
                     }

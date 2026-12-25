@@ -139,7 +139,7 @@ text of at most 4096 bytes after trimming; an empty message counts as none."#,
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the group's metadata path, the new document's path or the chosen storage location", body = ErrorResponse),
         (status = 404, description = "The chosen storage location names a bucket this node does not have", body = ErrorResponse),
         (status = 409, description = "Concurrent create conflict; the create was not accepted and may be retried. Or the group's default storage location is unusable on this node, which the message explains; choose a storage location or change the group default", body = ErrorResponse),
-        (status = 503, description = "Placement binding unavailable or conflicted, realm configuration unreadable, local clock unhealthy, or no holder accepted the forwarded write; the create was not accepted and may be retried", body = ErrorResponse)
+        (status = 503, description = "With the code `node_busy`: the node cannot keep up with new documents and stored nothing of this create, which is safe to send again. Otherwise: placement binding unavailable or conflicted, realm configuration unreadable, local clock unhealthy, or no holder confirmed the forwarded write; a holder may have stored it then, and a repeated create gets a new id. The response carries Retry-After", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

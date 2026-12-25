@@ -1120,6 +1120,7 @@ fn staged_jobs(count: u64) -> Vec<StagedJob> {
             row: None,
             opens: false,
             captures: false,
+            create_ms: None,
         }
     });
     staged.collect()
@@ -1196,6 +1197,41 @@ fn refused_set_splits() {
         panic!("the set ends");
     };
     assert_eq!((outcome.processed, outcome.error), (4, None));
+}
+
+// Each set tells the gate of the creates which of them it finished, once for each of them, also when
+// its commit had to be split. A create that failed and one of another node do not count.
+#[test]
+fn set_tells_creates() {
+    let mut jobs = staged_jobs(4);
+    for (create_ms, job) in [2, 1, 3].into_iter().zip(&mut jobs) {
+        job.create_ms = Some(create_ms);
+    }
+    let blamed = jobs[2].event.record.graph_iri.clone();
+    let refused = |graph_iri| Error::SetRefused {
+        graph_iri,
+        error: MetadataError::InvalidInput("broken".to_string()),
+    };
+    let mut set = committing_set(jobs);
+    let stored = || child(Ok::<_, Error>(CommitOutcome::default()));
+    set.next(failed_commit(refused(None))).unwrap();
+    assert_eq!(part_of(&set), (vec![1, 2], vec![]));
+    set.stamp(7);
+    set.next(stored()).unwrap();
+    assert_eq!(part_of(&set), (vec![3, 4], vec![]));
+    set.stamp(9);
+    set.next(failed_commit(refused(Some(blamed.clone()))))
+        .unwrap();
+    set.next(stored()).unwrap();
+    set.next(failed_commit(refused(Some(blamed)))).unwrap();
+    let Ok(Next::Then { calls, .. }) = set.next(stored()) else {
+        panic!("the set ends");
+    };
+    let built = MetadataEffect::CreatesBuilt {
+        count: 2,
+        lag_ms: 5,
+    };
+    assert_eq!(calls, [metadata_call(built)]);
 }
 
 // Without a graph store no document is to blame, so all of them wait and none is tried alone.

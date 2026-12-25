@@ -716,6 +716,7 @@ impl KubernetesBackend {
         if status.is_terminal() {
             let failed = matches!(status.phase, AttemptPhase::SystemError { .. });
             let completed = matches!(status.phase, AttemptPhase::Exited { .. });
+            let deadline = matches!(status.phase, AttemptPhase::Failed { .. });
             let pods = self.task_pods(context).await?;
             // The exit code and a disruption come from the same Pod, the one the Job ran last.
             let newest = newest_pod(&pods);
@@ -723,9 +724,11 @@ impl KubernetesBackend {
             // A completed Job stays a success, also when only a failed Pod is still listed.
             let terminated = terminated.filter(|ended| !completed || ended.exit_code == 0);
             if let Some(terminated) = terminated {
-                status.phase = AttemptPhase::Exited {
-                    code: terminated.exit_code,
-                };
+                if !deadline {
+                    status.phase = AttemptPhase::Exited {
+                        code: terminated.exit_code,
+                    };
+                }
                 status.detail = termination_detail(terminated);
                 // A failed Job carries no completionTime, so the container is the
                 // only terminal timing evidence.

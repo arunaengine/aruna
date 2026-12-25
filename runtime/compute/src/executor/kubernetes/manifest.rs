@@ -77,8 +77,17 @@ pub fn job_manifest(
             json!({"name":"marker","configMap":{"name":marker_name(&name)}}),
             json!({"name":"tools","emptyDir":{}}),
         ]);
-        // Copied inputs come from the workspace, also next to mounted ones.
-        for input in &layout.files {
+        // Copied inputs come from the workspace. An output folder shows its own without a mount, so
+        // that a task may replace them, unless the scratch or session folder hides them.
+        let scratch = layout.scratch_path(spec)?;
+        let data = session_mount(spec, config).map(|mount| Path::new(&mount.path));
+        let hidden = |path: &Path| {
+            (scratch.as_deref().into_iter().chain(data)).any(|over| path.starts_with(over))
+        };
+        let shown = |path: &Path| {
+            !hidden(path) && (layout.output_parents.iter()).any(|out| path.starts_with(out))
+        };
+        for input in layout.files.iter().filter(|input| !shown(&input.path)) {
             mounts.push(json!({
                 "name":"workspace",
                 "mountPath":input.path,
