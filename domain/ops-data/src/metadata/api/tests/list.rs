@@ -438,7 +438,7 @@ fn pending_holds_readers() {
     row.establishing_event_id = row.last_event_id;
     let mut update = row.clone();
     update.updated_at_ms += 1;
-    update.last_event_id = Ulid::generate();
+    update.last_event_id = row.last_event_id.increment().expect("a later id");
     for (before, after) in [(true, false), (false, true), (true, true)] {
         (row.public, update.public) = (before, after);
         let mut records = vec![row.clone()];

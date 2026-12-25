@@ -110,6 +110,7 @@ fn queued_apply_event() {
         topic_id: config_topic(),
         actor_id: actor(),
         realm_id: realm(),
+        node: Some(followups.node_id),
         identity: identity(),
         event,
     };
@@ -129,6 +130,7 @@ fn applies_document_event() {
         topic_id: config_topic(),
         actor_id: actor(),
         realm_id: realm(),
+        node: None,
         identity: identity(),
         event,
     };
@@ -179,6 +181,7 @@ fn applies(next: Answer, event: &BatchEvent) -> bool {
         topic_id,
         actor_id: event.actor,
         realm_id: realm(),
+        node: None,
         identity: SyncQuarantineIdentity {
             topic: topic_id,
             actor: event.actor,
@@ -431,6 +434,7 @@ fn routes_family_admin() {
         topic_id: topic,
         actor_id: actor(),
         realm_id: realm(),
+        node: None,
         identity: SyncQuarantineIdentity {
             topic,
             actor: actor(),
