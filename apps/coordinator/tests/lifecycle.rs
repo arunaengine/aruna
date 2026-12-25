@@ -84,8 +84,20 @@ async fn continues_interrupted_run() {
             .map(|task| (task.name.clone(), json!(task.task_key_seed)))
             .collect()
     };
+    // A normal run ending on its own asks for no orphan stop.
+    assert!(node.stopped_runs.is_empty());
     let second = next("run-broken", log_pages(&node)).await;
     assert_eq!(jobs(&second), jobs(&node));
+    // A continued run ending on its own asks to stop any leftover side jobs.
+    assert_eq!(second.stopped_runs, ["run-broken"]);
+    // A failed orphan stop on a continued run warns and does not change the run result.
+    let mut start = snakemake_start();
+    start.resume_lineage = Some("run-broken".into());
+    start.prior_log_pages = log_pages(&node);
+    let mut failing = MockNode::new(TaskMode::Succeed);
+    failing.fail_stop = true;
+    let failing = finished_run("run-broken", start, failing).await;
+    assert_eq!(failing.stopped_runs, ["run-broken"]);
     let sequence = |entry: &RunLogEntry| match entry {
         RunLogEntry::Change { seq, .. } => Some(*seq),
         RunLogEntry::Begin { .. } => None,
