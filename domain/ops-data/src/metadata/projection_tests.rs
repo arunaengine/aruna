@@ -879,6 +879,49 @@ async fn older_keeps_aside() {
     }
 }
 
+// A late old edit is queued once, wherever the node stops: its marker goes with the commit that
+// queues its job. A second time it would close a document that was opened since.
+#[tokio::test]
+async fn marker_goes_along() {
+    let mut edit = create_event();
+    let newest = edit.event_id;
+    edit.event_id = Ulid::from_parts(newest.timestamp_ms() - 1, 1);
+    edit.record.public = false;
+    edit.payload = MetadataEventPayload::Checkpoint {
+        snapshot: Some(Box::new(craqle::GraphReplicaSnapshot {
+            graph: craqle::GraphId::new(&edit.record.graph_iri),
+            clock: craqle::VectorClock::default(),
+            quads: Vec::new(),
+        })),
+    };
+    assert!(edit.restates());
+    let mut status = MaterializationStatusRecord::pending(&edit, 1);
+    status.event_id = newest;
+    let mut entry = edit.record.clone();
+    entry.public = true;
+    let count = async |storage: &StorageHandle, space| scan_prefix(storage, space, b"").await.len();
+    for at in 0.. {
+        let storage = MemoryStorage::open();
+        let mut rows = registry_write_entries(&entry).unwrap();
+        rows.push(materialization_status_entry(&status).unwrap());
+        rows.push(create_event_entry(&edit).unwrap());
+        rows.push(pending_projection_entry(&edit));
+        write_entries(&storage, rows).await;
+        let context = test_context(storage.clone());
+        let project = project_create_event(&context, edit.clone(), Some(node(2)));
+        let stop = async {
+            let jobs = count(&storage, DOCUMENT_JOB_KEYSPACE).await;
+            let markers = count(&storage, PENDING_PROJECTION_KEYSPACE).await;
+            assert_eq!(jobs + markers, 1, "before call {at}");
+        };
+        if run_between(&storage, at, project, stop).await.is_none() {
+            assert!(at > 3, "the projection makes too few calls");
+            break;
+        }
+        assert_eq!(count(&storage, DOCUMENT_JOB_KEYSPACE).await, 1);
+    }
+}
+
 // A document has one row in each index, whatever happened to it: an update takes the rows of the
 // entry before it away in the same commit, also when both come in one batch.
 #[tokio::test]
@@ -1645,8 +1688,8 @@ fn empty_projects_nothing() {
 
 #[test]
 fn received_create_projects() {
-    // A create received from another node is projected, committed, cached and its marker
-    // removed; it wakes the materialization drain.
+    // A create received from another node is projected, committed with its marker and cached; it
+    // wakes the materialization drain.
     let event = create_event();
     let mut project = ProjectEventsOperation::new(vec![event.clone()], None);
     project.stamp(event.occurred_at_ms);
@@ -1689,17 +1732,7 @@ fn received_create_projects() {
         after: Duration::ZERO,
         key: TaskKey::DrainMaterializationQueue,
     }));
-    let Ok(Next::Call(IoCall::Delete(markers))) = project.next(woken) else {
-        panic!("expected the marker delete");
-    };
-    assert_eq!(
-        markers,
-        vec![delete_projection_entry(
-            event.record.document_id,
-            event.event_id
-        )]
-    );
-    assert_eq!(project.next(IoResult::Done), Ok(Next::Done(1)));
+    assert_eq!(project.next(woken), Ok(Next::Done(1)));
 }
 
 #[test]
