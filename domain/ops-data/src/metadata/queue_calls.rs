@@ -285,7 +285,7 @@ fn older_event_blocks() {
     let reads = logged_event_reads(document_id, event_id).to_vec();
     assert_eq!(older.first(), Ok(Next::Call(IoCall::Read(reads))));
     let blocked = older.next(logged());
-    assert_eq!(blocked, Ok(Next::Done(true)));
+    assert_eq!(blocked, Ok(Next::Done(Some(job(1)))));
 }
 
 #[test]
@@ -294,7 +294,7 @@ fn older_orphan_pruned() {
     older.first().unwrap();
     assert!(is_child(&older.next(IoResult::Values(vec![None, None]))));
     let done = older.next(child(Ok::<(), Error>(())));
-    assert_eq!(done, Ok(Next::Done(false)));
+    assert_eq!(done, Ok(Next::Done(None)));
 }
 
 fn job_run(status: Option<MaterializationStatusRecord>) -> MaterializationJobOperation {
@@ -1041,6 +1041,21 @@ fn document_job(number: u64, due_at_ms: u64) -> (Vec<u8>, MetadataMaterializatio
         ..job(due_at_ms)
     };
     (materialization_job_key(&job).to_vec(), job)
+}
+
+// The first scan took the whole time of a run, which still starts its first set.
+#[test]
+fn slow_scan_progresses() {
+    let mut batch = MaterializationBatchOperation::new(GitNode::default(), 1, false);
+    batch.stamp(100);
+    batch.first().unwrap();
+    batch.stamp(100 + super::RUN_FOR_MS);
+    let due: DueJobs = (vec![document_job(1, 1)], false, None);
+    batch.next(child(Ok::<_, Error>(due))).unwrap();
+    let none = GitAnswer::Failed("no store".to_string());
+    let answer = IoResult::Event(Box::new(Event::Git(Box::new(none))));
+    let _ = added(batch.next(answer));
+    assert_eq!(open_documents(&batch).len(), 1);
 }
 
 /// A drain of `sets` places whose first scan found the due `jobs`, up to its first sets.
