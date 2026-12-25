@@ -10,7 +10,7 @@ use crate::shared;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aruna::tasks::runner::{reconcile_lost_attempt, run_execution_job};
+use aruna::tasks::runner::{recover_stale_jobs, run_execution_job};
 use aruna_clock::testing::poll_until;
 use aruna_clock::unix_timestamp_millis;
 use aruna_compute::executor::docker::DockerBackend;
@@ -29,7 +29,7 @@ use aruna_ops_data::s3::object::head::{HeadObjectInput, HeadObjectOperation};
 use aruna_ops_data::testing::fresh_job_id;
 use aruna_ops_work::jobs::JOB_LEASE_MS;
 use aruna_ops_work::jobs::store::job_calls;
-use aruna_ops_work::jobs::store::{JobMutation, row_calls};
+use aruna_ops_work::jobs::store::row_calls;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::jobs::runtime::JobsRuntime;
 use aws_sdk_s3::primitives::ByteStream;
@@ -620,25 +620,11 @@ async fn execution_restart_adopts() -> TestResult<()> {
         "exactly one container before adopt"
     );
 
-    // Reconciliation receives only jobs with leases expired by the sweep.
-    // Expire the crashed holder's lease to reproduce that admission condition.
-    let expire = job_calls::change_job(job_id, |record| {
-        if let Some(claim) = record.claim.as_mut() {
-            claim.lease_expires_ms = 1;
-        }
-        Ok(JobMutation::Persist)
-    });
-    drive(expire, &fixture.compute_ctx)
-        .await
-        .expect("expire crashed lease");
-
-    // The reconciler adopts the still-running container.
-    let lost = drive(row_calls::read_job_record(job_id), &fixture.compute_ctx)
-        .await
-        .unwrap()
-        .unwrap();
+    // Startup recovery expires this node's dead lease and adopts the still-running container.
     let runtime = JobsRuntime::new();
-    reconcile_lost_attempt(&runtime, &fixture.compute_ctx, lost).await;
+    recover_stale_jobs(&runtime, &fixture.compute_ctx)
+        .await
+        .expect("recover stale jobs");
 
     // Still exactly one container: no double-run.
     assert_eq!(

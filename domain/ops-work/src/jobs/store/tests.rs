@@ -260,6 +260,105 @@ async fn adopt_spares_live() {
     assert_eq!(claim.holder_node_id, node_id(4));
 }
 
+// Startup recovery expires only this node's own live external-attempt claim and leaves
+// another node's live lease untouched.
+#[tokio::test]
+async fn recover_local_lease() {
+    let (_dir, storage) = temp_storage();
+    let context = aruna_runner::testing::test_context(storage.clone());
+    let local = node_id(3);
+    let other = node_id(4);
+    let make_intent = |job_id| AttemptIntent {
+        attempt_no: 0,
+        external_name: aruna_core::structs::execution::job::local::attempt_external_name(job_id, 0),
+        executor_kind: "docker".to_string(),
+        pinned_image:
+            "alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .to_string(),
+        attempt_epoch: 0,
+        backend: "docker".to_string(),
+        config_generation: 0,
+        home_digest: aruna_core::compute::identity::home_digest("docker", None),
+    };
+    let seed = |job_id, holder| {
+        let tok = Ulid::generate();
+        let mut rec = queued_record(job_id);
+        rec.execution_class = JobExecutionClass::ExternalAttempt;
+        rec.state = JobState::Running;
+        rec.claim = Some(JobClaim {
+            holder_node_id: holder,
+            claim_token: tok,
+            lease_expires_ms: 60_000,
+        });
+        (rec, tok)
+    };
+
+    let local_id = JobId::from_bytes([0x78; 16]);
+    let other_id = JobId::from_bytes([0x79; 16]);
+    let (local_rec, local_tok) = seed(local_id, local);
+    let (other_rec, other_tok) = seed(other_id, other);
+    for (rec, tok) in [(&local_rec, local_tok), (&other_rec, other_tok)] {
+        insert_job(&context, rec).await.unwrap();
+        drive(
+            crate::jobs::store::job_calls::record_attempt_intent(
+                rec.job_id,
+                tok,
+                make_intent(rec.job_id),
+                None,
+                None,
+                1_000,
+            ),
+            &context,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Expiring for `local` leaves `other`'s live lease untouched and expires `local`'s.
+    let untouched = drive(
+        crate::jobs::store::job_calls::expire_local_claim(other_id, local, 5_000),
+        &context,
+    )
+    .await
+    .unwrap();
+    assert!(untouched.is_none());
+    let stored_other = read_job_record(&context, other_id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_other.claim.as_ref().unwrap().claim_token, other_tok);
+    assert_eq!(
+        stored_other.claim.as_ref().unwrap().lease_expires_ms,
+        60_000
+    );
+
+    let expired = drive(
+        crate::jobs::store::job_calls::expire_local_claim(local_id, local, 5_000),
+        &context,
+    )
+    .await
+    .unwrap()
+    .expect("local live lease must expire for reconcile");
+    assert_eq!(expired.claim.unwrap().lease_expires_ms, 5_000);
+
+    let AdoptOutcome::Adopted(adopted, _) = drive(
+        crate::jobs::store::job_calls::adopt_external_attempt(local_id, local, 5_000),
+        &context,
+    )
+    .await
+    .unwrap() else {
+        panic!("expired local lease must be adopted right away");
+    };
+    assert_ne!(adopted.claim.unwrap().claim_token, local_tok);
+    let second = drive(
+        crate::jobs::store::job_calls::adopt_external_attempt(local_id, local, 5_000),
+        &context,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(second, AdoptOutcome::Skipped));
+}
+
 #[test]
 fn prune_covers_controls() {
     // Every attempt epoch handed out must have its control row pruned.

@@ -25,7 +25,7 @@ use tracing::warn;
 use ulid::Ulid;
 
 use super::admit::{ReconcileRunOperation, ReconciledRun};
-use super::run::{FinalizeRunOperation, cancel_job_call, wake_call};
+use super::run::{FinalizeRunOperation, Stops, cancel_job_call, wake_call};
 use super::{
     RunAccessOperation, RunChange, RunTasksOperation, access_of, change_call, changed,
     creator_auth, tasks_answer,
@@ -50,6 +50,7 @@ enum CancelStep {
     Stopped,
     Finalize(Box<WorkflowRunRecord>),
     Tasks(Box<WorkflowRunRecord>),
+    Side(Box<WorkflowRunRecord>, Vec<JobId>),
     Child(Box<WorkflowRunRecord>, Vec<JobId>),
     LocalChild(Box<WorkflowRunRecord>, Vec<JobId>),
 }
@@ -247,7 +248,8 @@ impl Operation for CancelRunOperation {
                 let record = Box::new(changed(result)?);
                 // The coordinator that hands the end of a started run on is gone with its job.
                 if record.attempts > 0 {
-                    let finalize = FinalizeRunOperation::new(self.run_id, self.serving);
+                    let finalize =
+                        FinalizeRunOperation::new(self.run_id, self.serving).stops(Stops::None);
                     self.step = CancelStep::Finalize(record);
                     return Ok(Next::Call(IoCall::child(finalize)));
                 }
@@ -261,10 +263,28 @@ impl Operation for CancelRunOperation {
             }
             CancelStep::Tasks(record) => {
                 // A cancelled task keeps its child when the task's own stop did not reach it.
-                let jobs = (tasks_answer(result)?.into_iter())
+                let jobs: Vec<JobId> = (tasks_answer(result)?.into_iter())
                     .filter(|task| !task.state.is_terminal() || task.state == RunState::Cancelled)
                     .filter_map(|task: WorkflowTaskRecord| task.child_job_id)
                     .collect();
+                if record.attempts > 1 {
+                    self.step = CancelStep::Side(record, jobs);
+                    return Ok(Next::Call(IoCall::child(RunTasksOperation::side(
+                        self.run_id,
+                    ))));
+                }
+                self.next_child(record, jobs)
+            }
+            CancelStep::Side(record, mut jobs) => {
+                for task in tasks_answer(result)? {
+                    let active = !task.state.is_terminal() || task.state == RunState::Cancelled;
+                    if active
+                        && let Some(job_id) = task.child_job_id
+                        && !jobs.contains(&job_id)
+                    {
+                        jobs.push(job_id);
+                    }
+                }
                 self.next_child(record, jobs)
             }
             CancelStep::Child(record, jobs) => {

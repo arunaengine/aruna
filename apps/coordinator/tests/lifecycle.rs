@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use aruna_workflow_contract::message::{RunStartPayload, TaskState};
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage, WorkflowLanguage};
 use aruna_workflow_contract::{
-    ContractError, CoordinatorMode, HostToCoordinator, LiveWorkflowEvent,
+    ContractError, CoordinatorMode, HostToCoordinator, LiveWorkflowEvent, PreflightKind,
+    PreflightResult,
 };
 use serde_json::{Map, Value, json};
 
@@ -54,6 +55,132 @@ pub async fn finished_run(run_id: &str, start: RunStartPayload, node: MockNode) 
 /// The run log of a node as pages of three entries, as the node pages it.
 pub fn log_pages(node: &MockNode) -> Vec<RunLogPage> {
     node.pages(3)
+}
+
+// The node starts a run again under its own id when its coordinator broke off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continues_interrupted_run() {
+    let node = MockNode::new(TaskMode::Succeed);
+    let mut node = finished_run("run-broken", snakemake_start(), node).await;
+    // The coordinator broke off before the last task started.
+    let started = |entry: &RunLogEntry| match entry {
+        RunLogEntry::Change { change_json, .. } => change_json["change"] == "started",
+        RunLogEntry::Begin { .. } => false,
+    };
+    let last = node.log.iter().rposition(started).expect("a started task");
+    node.log.truncate(last);
+    let next = |run, pages| {
+        let mut start = snakemake_start();
+        start.resume_lineage = Some("run-broken".into());
+        start.prior_log_pages = pages;
+        finished_run(run, start, MockNode::new(TaskMode::Succeed))
+    };
+    // Another run may continue the broken one as well.
+    next("run-other", log_pages(&node)).await;
+    // A further start that was stopped at once, which the report below must not show instead.
+    let logged = node.log.len();
+    node.log.push(node.log[0].clone());
+    node.log.push(RunLogEntry::Change {
+        seq: 1000,
+        change_json: json!({ "change": "ended", "error": null, "stopped": true }),
+    });
+    let stopped = log_pages(&node);
+    next("run-other", stopped.clone()).await;
+    node.log.truncate(logged);
+
+    // The node knows the jobs of the first attempt by these, and does not run them again.
+    let jobs = |node: &MockNode| -> BTreeMap<String, Value> {
+        let tasks = node.tasks.iter();
+        tasks
+            .map(|task| (task.name.clone(), json!(task.task_key_seed)))
+            .collect()
+    };
+    // A normal run ending on its own asks for no orphan stop.
+    assert!(node.stopped_runs.is_empty());
+    let second = next("run-broken", log_pages(&node)).await;
+    assert_eq!(jobs(&second), jobs(&node));
+    // A continued run ending on its own asks to stop any leftover side jobs.
+    assert_eq!(second.stopped_runs, ["run-broken"]);
+    // A failed orphan stop on a continued run warns and does not change the run result.
+    let mut start = snakemake_start();
+    start.resume_lineage = Some("run-broken".into());
+    start.prior_log_pages = log_pages(&node);
+    let mut failing = MockNode::new(TaskMode::Succeed);
+    failing.fail_stop = true;
+    let failing = finished_run("run-broken", start, failing).await;
+    assert_eq!(failing.stopped_runs, ["run-broken"]);
+    let sequence = |entry: &RunLogEntry| match entry {
+        RunLogEntry::Change { seq, .. } => Some(*seq),
+        RunLogEntry::Begin { .. } => None,
+    };
+    let newest = node.log.iter().rev().find_map(sequence);
+    let first = second.log.iter().find_map(sequence);
+    assert_eq!(first, newest.map(|newest| newest + 1));
+
+    // The log with both attempts serves a further attempt, also when one broke off at once.
+    node.log.extend(second.log);
+    let begin = node.log[0].clone();
+    node.log.push(begin.clone());
+    next("run-broken", log_pages(&node)).await;
+    node.log.pop();
+    let start_only = vec![RunLogPage {
+        entries: vec![begin],
+    }];
+    next("run-broken", start_only).await;
+
+    // Reports show the last attempt; the time of a run with several comes from the node.
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Report, "run-broken").await;
+    let report = host.preflight(PreflightKind::BuildReport {
+        run_id: "run-broken".into(),
+        log_pages: stopped,
+    });
+    let Ok(PreflightResult::BuildReport { html }) = report.await else {
+        panic!("a report of the stopped run");
+    };
+    assert!(html.contains("greet"), "the tasks of the first start");
+    let kinds = [
+        PreflightKind::ComputeTime {
+            run_id: "run-broken".into(),
+            log_pages: log_pages(&node),
+        },
+        PreflightKind::ComputeWhy {
+            run_id: "run-broken".into(),
+            task_id: 1,
+            log_pages: log_pages(&node),
+        },
+    ];
+    for kind in kinds {
+        let report = host.preflight(kind).await;
+        let known = matches!(
+            &report,
+            Ok(PreflightResult::ComputeTime { time_json: None }
+                | PreflightResult::ComputeWhy { why_json: None })
+        );
+        assert!(known, "{report:?}");
+    }
+}
+
+// A run that resumes another one still does so when it starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continues_resumed_run() {
+    let node = MockNode::new(TaskMode::Succeed);
+    let first = finished_run("run-source", snakemake_start(), node).await;
+    let mut pages = log_pages(&first);
+    let resumed = |pages: &[RunLogPage]| {
+        let mut start = snakemake_start();
+        start.resume_lineage = Some("run-source".into());
+        start.prior_log_pages = pages.to_vec();
+        finished_run("run-next", start, MockNode::new(TaskMode::Succeed))
+    };
+    let mut broken = resumed(&pages).await;
+    broken.log.truncate(broken.log.len() / 2);
+    pages.extend(log_pages(&broken));
+    let again = resumed(&pages).await;
+    let begun = again.log.iter().find_map(|entry| match entry {
+        RunLogEntry::Begin { run_start_json } => Some(run_start_json["resumes"].clone()),
+        RunLogEntry::Change { .. } => None,
+    });
+    assert_eq!(begun, Some(json!("run-source")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -56,7 +56,7 @@ use super::reads::{ListTasksOperation, RunSnapshotOperation, TaskFilter, log_chu
 use super::recover::{InterruptRunOperation, Interrupted, UnattachedRunsOperation};
 use super::run::{
     AnswerCallOperation, ApplyEventOperation, CallNode, Chunk, FinishRunOperation, Inbound,
-    PrepareRunOperation, Prepared, SessionOperation, Uploads, inbound,
+    PrepareRunOperation, Prepared, SessionOperation, Uploads, inbound, session_name,
 };
 use super::tasks::{POLL_DELAY, RunTaskOperation, child_key, task_key_of, task_spec};
 use super::{ChangeRunOperation, RunChange};
@@ -74,7 +74,8 @@ const CWL: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n
 #[derive(Default)]
 pub(super) struct RunHost {
     frames: Mutex<VecDeque<CoordinatorToHost>>,
-    sent: Mutex<Vec<HostToCoordinator>>,
+    /// The messages with the sessions they went to.
+    sent: Mutex<Vec<(String, HostToCoordinator)>>,
     opened: Mutex<Vec<(String, aruna_workflow_contract::CoordinatorMode)>>,
     closed: Mutex<Vec<String>>,
 }
@@ -85,7 +86,8 @@ impl RunHost {
     }
 
     pub(super) fn sent(&self) -> Vec<HostToCoordinator> {
-        self.sent.lock().unwrap().clone()
+        let sent = self.sent.lock().unwrap();
+        sent.iter().map(|(_, message)| message.clone()).collect()
     }
 
     /// The sessions opened so far with their modes, and the sessions closed.
@@ -109,8 +111,8 @@ impl WorkflowHost for RunHost {
                 self.opened.lock().unwrap().push((session, mode));
                 WorkflowAnswer::Opened(Ok(()))
             }
-            WorkflowEffect::Send { message, .. } => {
-                self.sent.lock().unwrap().push(message);
+            WorkflowEffect::Send { session, message } => {
+                self.sent.lock().unwrap().push((session, message));
                 WorkflowAnswer::Sent(Ok(()))
             }
             WorkflowEffect::Receive { .. } => {
@@ -266,7 +268,7 @@ impl Runs {
         let context = &self.fixture.context;
         let run_id = record.run_id;
         loop {
-            let frame = drive(SessionOperation::receive(run_id), context)
+            let frame = drive(SessionOperation::receive(session_name(record)), context)
                 .await
                 .unwrap()?;
             match inbound(frame) {
@@ -285,7 +287,7 @@ impl Runs {
                         .unwrap();
                 }
                 Inbound::Finished(finished) => {
-                    let finish = FinishRunOperation::reported(run_id, &finished);
+                    let finish = FinishRunOperation::reported(record, &finished);
                     return Some(drive(finish, context).await.unwrap());
                 }
                 other => panic!("an unexpected frame {other:?}"),
@@ -917,15 +919,24 @@ async fn recovers_from_log() {
     assert_eq!(pages.len(), 1);
     assert_eq!(pages[0].entries.len(), 2);
     assert!(start.prior_log_pages.is_empty());
-    assert_eq!(start.resume_lineage, Some(record.run_id.to_string()));
+    assert_eq!(start.resume_lineage, None);
 
     // A new log line without a finished task is no progress, so this was the last attempt.
+    let begin = RunLogEntry::Begin {
+        run_start_json: json!({"run": "again"}),
+    };
     let line = RunLogEntry::Change {
         seq: 2,
         change_json: json!({"task": 1}),
     };
-    let append = AppendLogOperation::new(record.run_id, line);
-    drive(append, context).await.unwrap();
+    // The attempt begins the log again; the same start right after it is stored once.
+    for entry in [begin.clone(), begin.clone(), line.clone()] {
+        let append = AppendLogOperation::new(record.run_id, entry);
+        drive(append, context).await.unwrap();
+    }
+    let log = LoadLogOperation::new(record.run_id);
+    let log = drive(log, context).await.unwrap();
+    assert_eq!(log[0].entries[2..], [begin, line]);
     let last = InterruptRunOperation::new(record.run_id, true, "channel closed");
     let ended = drive(last.since(Some(&resumed)), context).await;
     assert_eq!(ended, Ok(Interrupted::Exhausted));
@@ -970,7 +981,7 @@ fn interrupt_checks_close() {
         output: Interrupted::Ended(RunState::Succeeded),
         calls: vec![super::run::wake_call(record.run_id)],
     });
-    let gone = WorkflowError::UnknownSession(super::run::session_name(record.run_id));
+    let gone = WorkflowError::UnknownSession(session_name(&record));
     for closed in [Ok(()), Err(gone), Err(WorkflowError::Unavailable)] {
         assert_eq!(reply(WorkflowAnswer::Closed(closed)), ended);
     }
@@ -1793,6 +1804,7 @@ fn adopts_stored_child() {
     let job_id = JobId::from_bytes([9; 16]);
     let mut stored = changed_task(&run, RunState::Running);
     stored.child_job_id = Some(job_id);
+    stored.task_key = task_key_of(&start_task().task_key_seed);
     let value = stored.to_bytes().unwrap();
     let poll = task
         .next(IoResult::Values(vec![Some(value.into())]))
@@ -1899,34 +1911,57 @@ fn waits_for_quota() {
     assert_eq!(poll, Next::Call(IoCall::child(read)));
 }
 
-// Upload chunks collect until the last one, and a chunk of no open upload is refused.
+// Upload chunks stream in seq order until EOF, enforcing the declared size and the order.
 #[test]
 fn collects_uploads() {
-    let run = sample_run();
-    let target = resolve(&run, "aruna-staging://run-7-1/0").unwrap();
     let mut uploads = Uploads::default();
-    uploads.open(4, target.clone());
+    uploads.open(4, 3);
     let id = super::run::upload_id(4);
-    let first = uploads.chunk(&id, 0, b"ab".to_vec(), false);
     assert_eq!(
-        first,
-        Chunk::Answer(HostRpcResult::UploadAck {
+        uploads.chunk(&id, 0, b"ab".to_vec(), false),
+        Chunk::Forward {
             seq: 0,
-            receipt: None
-        })
+            bytes: b"ab".to_vec(),
+        }
     );
-    let last = uploads.chunk(&id, 1, b"c".to_vec(), true);
     assert_eq!(
-        last,
-        Chunk::Store {
-            target,
-            bytes: b"abc".to_vec(),
-            seq: 1
+        uploads.chunk(&id, 1, b"c".to_vec(), true),
+        Chunk::Finish {
+            seq: 1,
+            bytes: b"c".to_vec(),
         }
     );
     assert!(matches!(
         uploads.chunk(&id, 2, Vec::new(), true),
         Chunk::Answer(HostRpcResult::Failed(_))
+    ));
+
+    // A repeated or skipped chunk sequence aborts the open upload.
+    uploads.open(5, 3);
+    let dup = super::run::upload_id(5);
+    assert!(matches!(
+        uploads.chunk(&dup, 0, b"a".to_vec(), false),
+        Chunk::Forward { seq: 0, .. }
+    ));
+    assert!(matches!(
+        uploads.chunk(&dup, 0, b"b".to_vec(), false),
+        Chunk::Abort(aruna_workflow_contract::ContractError::Invalid { .. })
+    ));
+    assert!(matches!(
+        uploads.chunk(&dup, 1, b"c".to_vec(), true),
+        Chunk::Answer(HostRpcResult::Failed(_))
+    ));
+
+    // More bytes than declared abort the upload.
+    uploads.open(6, 4);
+    let capped = super::run::upload_id(6);
+    assert!(matches!(
+        uploads.chunk(&capped, 0, b"123".to_vec(), false),
+        Chunk::Forward { seq: 0, .. }
+    ));
+    assert!(matches!(
+        uploads.chunk(&capped, 1, b"45".to_vec(), true),
+        Chunk::Abort(aruna_workflow_contract::ContractError::Invalid { .. })
     ));
 }
 
@@ -1934,14 +1969,14 @@ fn collects_uploads() {
 // coordinator error, and an answer of another kind is refused.
 #[test]
 fn session_checks_answer() {
-    let run_id = Ulid::from_bytes([7; 16]);
     let reply = |mut session: SessionOperation, answer: WorkflowAnswer| {
         assert!(matches!(session.first(), Ok(Next::Call(IoCall::Effect(_)))));
         session.next(IoResult::Event(Box::new(Event::Workflow(Box::new(answer)))))
     };
-    let receive = || SessionOperation::receive(run_id);
-    let send = || SessionOperation::send(run_id, HostToCoordinator::Shutdown);
-    let close = || SessionOperation::close(run_id);
+    let name = || session_name(&sample_run());
+    let receive = || SessionOperation::receive(name());
+    let send = || SessionOperation::send(name(), HostToCoordinator::Shutdown);
+    let close = || SessionOperation::close(name());
 
     let frame = event(1, task(TaskState::Started, None));
     let received = WorkflowAnswer::Received(Ok(Some(frame.clone())));
@@ -1952,7 +1987,7 @@ fn session_checks_answer() {
     assert_eq!(reply(send(), sent), Ok(Next::Done(None)));
     let closed = WorkflowAnswer::Closed(Ok(()));
     assert_eq!(reply(close(), closed), Ok(Next::Done(None)));
-    let gone = WorkflowError::UnknownSession(super::run::session_name(run_id));
+    let gone = WorkflowError::UnknownSession(name());
     let failed = WorkflowAnswer::Closed(Err(gone.clone()));
     assert_eq!(reply(close(), failed), Err(CatalogError::Coordinator(gone)));
     let crashed = WorkflowError::Crashed("channel broke".to_string());
@@ -4204,8 +4239,9 @@ fn preserves_task_command() {
     let queued = op.next(child(miss)).unwrap();
     assert_eq!(
         queued,
-        Next::Call(super::change_call(
+        Next::Call(super::start_call(
             run.run_id,
+            Some(run.attempts),
             vec![RunChange::Task(Box::new(stored.clone()))],
         ))
     );
@@ -4527,6 +4563,535 @@ fn stats_linked_size() {
         panic!("expected StorageStat entry, got {done:?}");
     };
     assert_eq!(entry.size, 10);
+}
+
+/// Stops a batched `SetAsideOperation` after its first batch, like a break mid-move.
+#[derive(Debug, PartialEq)]
+struct FirstAsideBatch {
+    aside: super::tasks::SetAsideOperation,
+    batches: usize,
+}
+
+impl Operation for FirstAsideBatch {
+    type Output = WorkflowRunRecord;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<WorkflowRunRecord>, CatalogError> {
+        self.batches = 1;
+        self.aside.first()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<WorkflowRunRecord>, CatalogError> {
+        let next = self.aside.next(result)?;
+        if matches!(next, Next::Call(IoCall::Child(_))) {
+            self.batches += 1;
+            if self.batches > 1 {
+                return Err(CatalogError::Storage("stopped".into()));
+            }
+        }
+        Ok(next)
+    }
+}
+
+// Moving tasks aside runs in bounded batches, survives a break in the middle without losing or
+// doubling rows, drops failed/cancelled/unknown rows, and keeps pre-change rows for cancel only.
+#[tokio::test]
+async fn sets_tasks_aside() {
+    use super::RunTasksOperation;
+    use super::tasks::{SetAsideOperation, TakeSideOperation};
+    use aruna_core::structs::execution::workflow_run::{side_prefix, work_key};
+    use aruna_runner::testing::read_value;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let record = runs.started().await;
+    let Prepared::Ready(record) = runs.prepare(&record).await else {
+        panic!("run prepared");
+    };
+    let run_id = record.run_id;
+
+    let make = |id: u64, state: RunState, key: &str, child_id: Option<u8>| {
+        let mut task = changed_task(&record, state);
+        task.task_id = id;
+        task.state = state;
+        task.task_key = key.into();
+        task.child_job_id = child_id.map(|seed| JobId::from_bytes([seed; 16]));
+        task
+    };
+    let tasks = vec![
+        make(1, RunState::Running, "k1/run-1-1", Some(1)),
+        make(2, RunState::Succeeded, "k2/run-2-1", Some(2)),
+        make(3, RunState::Queued, "k3/run-3-1", None),
+        make(4, RunState::Failed, "k4/run-4-1", Some(4)),
+        make(5, RunState::Cancelled, "k5/run-5-1", Some(5)),
+        make(6, RunState::Unknown, "k6/run-6-1", Some(6)),
+        make(7, RunState::Running, "legacy-key", Some(7)),
+        make(8, RunState::Queued, "", None),
+    ];
+    let changes: Vec<_> = tasks
+        .into_iter()
+        .map(|task| RunChange::Task(Box::new(task)))
+        .collect();
+    let changed = drive(ChangeRunOperation::new(run_id, changes), context)
+        .await
+        .unwrap();
+    assert!(!changed.steps.is_empty());
+
+    let broken = FirstAsideBatch {
+        aside: SetAsideOperation::new(run_id, 2).with_batch(2),
+        batches: 0,
+    };
+    assert!(drive(broken, context).await.is_err());
+    let left = rows(context, WORKFLOW_TASK_KEYSPACE, run_prefix(run_id).to_vec()).await;
+    assert_eq!(left, 6);
+    // The counts fit the rows that are left, of which an unknown one is never counted.
+    let run = read_value(
+        &context.storage_handle,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(run_id).to_vec(),
+    );
+    let run = WorkflowRunRecord::from_bytes(&run.await.expect("the run")).unwrap();
+    let counted: u64 = run.steps.iter().map(|step| step.total()).sum();
+    assert_eq!(counted, 5);
+
+    let finished = drive(SetAsideOperation::new(run_id, 3).with_batch(2), context)
+        .await
+        .unwrap();
+    assert!(finished.steps.is_empty());
+    assert_eq!(
+        rows(context, WORKFLOW_TASK_KEYSPACE, run_prefix(run_id).to_vec()).await,
+        0
+    );
+    assert_eq!(
+        rows(context, RUN_LOG_KEYSPACE, side_prefix(run_id).to_vec()).await,
+        6
+    );
+    let side = drive(RunTasksOperation::side(run_id), context)
+        .await
+        .unwrap();
+    let ids: Vec<u64> = side.iter().map(|task| task.task_id).collect();
+    assert_eq!(side.len(), 6);
+    for expected in [1, 2, 3, 5, 6, 7] {
+        assert!(ids.contains(&expected), "{ids:?}");
+    }
+    // A stopped job may still run, so it can be stopped again, but no task takes it over.
+    let probe = make(9, RunState::Queued, "k5/run-9-1", None);
+    let take = TakeSideOperation::new(run_id, "k5".into(), probe);
+    assert_eq!(drive(take, context).await.unwrap(), None);
+    // The pre-change row without a job name is never taken over by TakeSideOperation.
+    let probe = make(9, RunState::Queued, "legacy-key/run-9-1", None);
+    let take = TakeSideOperation::new(run_id, "legacy-key".into(), probe);
+    assert_eq!(drive(take, context).await.unwrap(), None);
+
+    // The new start took over nothing yet.
+    let raw = read_value(
+        &context.storage_handle,
+        RUN_LOG_KEYSPACE,
+        work_key(run_id).to_vec(),
+    )
+    .await
+    .expect("the count of the start");
+    assert_eq!(super::tasks::decode_work(&raw), Some(0));
+}
+
+/// Drives `TakeSideOperation` inside `IoCall::retry`, as `RunTaskOperation` does.
+#[derive(Debug, PartialEq)]
+struct RetryTake {
+    run_id: Ulid,
+    take: Option<super::tasks::TakeSideOperation>,
+}
+
+impl Operation for RetryTake {
+    type Output = Option<WorkflowTaskRecord>;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, CatalogError> {
+        let take = self.take.take().expect("one take");
+        Ok(Next::Call(IoCall::retry(take, &self.run_id.to_bytes())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CatalogError> {
+        Ok(Next::Done(result.child::<Self::Output, CatalogError>()??))
+    }
+}
+
+// Two identical tasks asking at the same time never take the same side row: one gets it and
+// writes its new task record, the other gets None.
+#[tokio::test]
+async fn claims_side_once() {
+    use super::tasks::{SetAsideOperation, TakeSideOperation};
+    use aruna_core::structs::execution::workflow_run::side_prefix;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let record = runs.started().await;
+    let Prepared::Ready(record) = runs.prepare(&record).await else {
+        panic!("run prepared");
+    };
+    let run_id = record.run_id;
+
+    let mut original = changed_task(&record, RunState::Running);
+    original.task_id = 7;
+    original.task_key = "same-key/run-7-1".into();
+    original.child_job_id = Some(JobId::from_bytes([9; 16]));
+    drive(
+        ChangeRunOperation::new(run_id, vec![RunChange::Task(Box::new(original))]),
+        context,
+    )
+    .await
+    .unwrap();
+    drive(SetAsideOperation::new(run_id, 2), context)
+        .await
+        .unwrap();
+
+    let req = |id: u64| {
+        let mut task = changed_task(&record, RunState::Queued);
+        task.task_id = id;
+        task.task_key = format!("same-key/run-{id}-1");
+        RetryTake {
+            run_id,
+            take: Some(TakeSideOperation::new(run_id, "same-key".into(), task)),
+        }
+    };
+    let (a, b) = tokio::join!(drive(req(1), context), drive(req(2), context));
+    let outcomes = [a.unwrap().is_some(), b.unwrap().is_some()];
+    assert_eq!(outcomes.into_iter().filter(|got| *got).count(), 1);
+    assert_eq!(
+        rows(context, RUN_LOG_KEYSPACE, side_prefix(run_id).to_vec()).await,
+        0
+    );
+    assert_eq!(
+        rows(context, WORKFLOW_TASK_KEYSPACE, run_prefix(run_id).to_vec()).await,
+        1
+    );
+}
+
+// PrepareRunOperation on a second start moves tasks aside and resets step counts to zero, while
+// InterruptRunOperation counts only what no earlier start finished as progress.
+#[tokio::test]
+async fn resets_steps_aside() {
+    use super::tasks::TakeSideOperation;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let record = runs.started().await;
+    let Prepared::Ready(first) = runs.prepare(&record).await else {
+        panic!("first attempt prepared");
+    };
+    let run_id = first.run_id;
+    let make = |id: u64, key: &str, seed: u8| {
+        let mut task = changed_task(&first, RunState::Succeeded);
+        task.task_id = id;
+        task.state = RunState::Succeeded;
+        task.task_key = format!("{key}/run-{id}-1");
+        task.child_job_id = Some(JobId::from_bytes([seed; 16]));
+        task
+    };
+    drive(
+        ChangeRunOperation::new(
+            run_id,
+            vec![
+                RunChange::Task(Box::new(make(1, "k1", 1))),
+                RunChange::Task(Box::new(make(2, "k2", 2))),
+            ],
+        ),
+        context,
+    )
+    .await
+    .unwrap();
+    let interrupted = drive(InterruptRunOperation::new(run_id, false, "lost"), context)
+        .await
+        .unwrap();
+    assert_eq!(interrupted, Interrupted::Retry);
+
+    let Prepared::Ready(second) = runs.prepare(&first).await else {
+        panic!("second attempt prepared");
+    };
+    assert_eq!(second.attempts, 2);
+    assert!(second.steps.is_empty());
+
+    // Taking over a finished task is no progress.
+    let mut req = make(10, "k1", 1);
+    req.state = RunState::Queued;
+    req.child_job_id = None;
+    let took = drive(TakeSideOperation::new(run_id, "k1".into(), req), context)
+        .await
+        .unwrap();
+    assert!(took.is_some());
+    let stored = stored_run(&runs, run_id).await;
+    assert_eq!(stored.steps.len(), 1);
+    assert_eq!(stored.steps[0].succeeded, 1);
+
+    let interrupt = InterruptRunOperation::new(run_id, false, "lost").since(Some(&second));
+    let verdict = drive(interrupt, context).await.unwrap();
+    assert_eq!(verdict, Interrupted::Retry);
+
+    // A new result is progress, also when the start broke off before it repeated the old ones.
+    let Prepared::Ready(third) = runs.prepare(&second).await else {
+        panic!("third attempt prepared");
+    };
+    let mut req = make(11, "k1", 1);
+    (req.state, req.child_job_id) = (RunState::Queued, None);
+    let take = TakeSideOperation::new(run_id, "k1".into(), req);
+    assert!(drive(take, context).await.unwrap().is_some());
+    // The second start is outdated, so its end changes nothing, not even as the last attempt.
+    let late = InterruptRunOperation::new(run_id, true, "late").since(Some(&second));
+    assert_eq!(drive(late, context).await.unwrap(), Interrupted::Retry);
+    let stored = stored_run(&runs, run_id).await;
+    assert_eq!((stored.state, stored.attempts), (third.state, 3));
+    let new = RunChange::Task(Box::new(make(12, "k3", 3)));
+    drive(ChangeRunOperation::new(run_id, vec![new]), context)
+        .await
+        .unwrap();
+    let interrupt = InterruptRunOperation::new(run_id, false, "lost").since(Some(&third));
+    let verdict = drive(interrupt, context).await.unwrap();
+    assert_eq!(verdict, Interrupted::Progressed);
+}
+
+// What a start of a run does after the next one began reaches neither the coordinator of that one
+// nor its tasks: every coordinator counts its calls from one, so a late answer could pass there
+// for the answer to another call.
+#[tokio::test]
+async fn late_start_ignored() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let record = runs.started().await;
+    let Prepared::Ready(first) = runs.prepare(&record).await else {
+        panic!("first start prepared");
+    };
+    let interrupt = InterruptRunOperation::new(record.run_id, false, "lost");
+    drive(interrupt, context).await.unwrap();
+    let Prepared::Ready(second) = runs.prepare(&first).await else {
+        panic!("second start prepared");
+    };
+    let names: Vec<_> = (runs.host.sessions().0.into_iter().map(|(name, _)| name)).collect();
+    let [old, new] = names.as_slice() else {
+        panic!("two sessions: {names:?}");
+    };
+    let sent_to = |name: &String| {
+        let sent = runs.host.sent.lock().unwrap();
+        sent.iter().filter(|(session, _)| session == name).count()
+    };
+    let (before, others) = (sent_to(old), sent_to(new));
+
+    let stat = HostRpcRequest::StorageStat {
+        address: "aruna://results/none.txt".into(),
+    };
+    let late = AnswerCallOperation::new((*first).clone(), runs.call_node(), 1, stat);
+    drive(late, context).await.unwrap();
+    assert_eq!((sent_to(old), sent_to(new)), (before + 1, others));
+
+    let event = task(TaskState::Started, None);
+    let told = |attempt| ApplyEventOperation::new(record.run_id, &event).of_start(attempt);
+    let refused = drive(told(first.attempts), context).await;
+    assert!(
+        matches!(refused, Err(CatalogError::Conflict(_))),
+        "{refused:?}"
+    );
+    assert!(stored_run(&runs, record.run_id).await.steps.is_empty());
+    drive(told(second.attempts), context).await.unwrap();
+    let end = |run| FinishRunOperation::new(run, RunState::Failed, None);
+    let refused = drive(end(&first), context).await;
+    assert!(
+        matches!(refused, Err(CatalogError::Conflict(_))),
+        "{refused:?}"
+    );
+    let stored = stored_run(&runs, record.run_id).await;
+    assert_eq!((stored.steps.len(), stored.state), (1, second.state));
+    drive(end(&second), context).await.unwrap();
+}
+
+// The end of a run stops the jobs that nobody stopped before: those of tasks that still run, and
+// those of cancelled tasks too when no coordinator reported the end.
+#[tokio::test]
+async fn end_stops_jobs() {
+    use super::run::{FinalizeRunOperation, Stops};
+    use super::tasks::SetAsideOperation;
+    use crate::jobs::store::row_calls::{insert_job, read_job_record};
+    use aruna_core::structs::execution::job::identity::JobState;
+    use aruna_core::structs::execution::job::input::JobPayload;
+    use aruna_core::structs::execution::job::local::JobRecord;
+
+    let kinds = [
+        (Stops::None, [false, false]),
+        (Stops::Running, [true, false]),
+        (Stops::All, [true, true]),
+    ];
+    // A first start has its tasks in the list, a further one has those of the first set aside.
+    for ((stops, stopped), attempts) in kinds.into_iter().flat_map(|kind| [(kind, 1), (kind, 2)]) {
+        let runs = runs().await;
+        let (context, node) = (&runs.fixture.context, runs.fixture.node);
+        let run_id = runs.started().await.run_id;
+        let store = async |record: &WorkflowRunRecord| {
+            let (key, row) = (run_key(run_id).to_vec(), record.to_bytes().unwrap());
+            write(context, WORKFLOW_RUN_KEYSPACE, key, row).await;
+        };
+        let mut record = stored_run(&runs, run_id).await;
+        (record.local_only, record.attempts, record.state) = (true, attempts, RunState::Running);
+        store(&record).await;
+
+        let jobs = [12, 13].map(|seed| JobId::from_bytes([seed; 16]));
+        let states = [RunState::Running, RunState::Cancelled];
+        let mut changes = Vec::new();
+        for (number, (job_id, state)) in jobs.into_iter().zip(states).enumerate() {
+            let probe = JobPayload::Probe {
+                steps: 1,
+                step_sleep_ms: 0,
+                fail_at: None,
+                panic_at: None,
+                cleanup_marker: None,
+            };
+            let alice = runs.fixture.alice.user_id;
+            let job = JobRecord::new(job_id, probe, alice, node, 1, 1, None);
+            drive(insert_job(&job), context).await.unwrap();
+            let mut task = changed_task(&record, state);
+            (task.task_id, task.state) = (number as u64 + 1, state);
+            task.task_key = format!("k{number}/run-{number}-1");
+            task.child_job_id = Some(job_id);
+            changes.push(RunChange::Task(Box::new(task)));
+        }
+        drive(ChangeRunOperation::new(run_id, changes), context)
+            .await
+            .unwrap();
+        let mut record = stored_run(&runs, run_id).await;
+        if attempts > 1 {
+            let aside = SetAsideOperation::new(run_id, attempts);
+            record = drive(aside, context).await.unwrap();
+        }
+        record.state = RunState::Failed;
+        store(&record).await;
+
+        let end = FinalizeRunOperation::new(run_id, (node, record.realm_id)).stops(stops);
+        drive(end, context).await.unwrap();
+        for (job_id, stopped) in jobs.into_iter().zip(stopped) {
+            let job = drive(read_job_record(job_id), context).await.unwrap();
+            let ended = job.expect("the job").state == JobState::Cancelled;
+            assert_eq!(ended, stopped, "{stops:?} {attempts} {job_id}");
+        }
+        let tasks = drive(super::RunTasksOperation::new(run_id), context);
+        let tasks = tasks.await.unwrap();
+        let ended = |task: &WorkflowTaskRecord| task.state == RunState::Cancelled;
+        assert!(tasks.len() == 2 && (attempts == 1 || tasks.iter().all(ended)));
+    }
+}
+
+// Cancelling a continued run stops both current tasks and leftover side tasks (including a
+// pre-change row with no job name).
+#[tokio::test]
+async fn cancels_continued_run() {
+    use super::tasks::SetAsideOperation;
+    use crate::jobs::store::row_calls::{insert_job, read_job_record};
+    use aruna_core::structs::execution::job::identity::JobState;
+    use aruna_core::structs::execution::job::input::JobPayload;
+    use aruna_core::structs::execution::job::local::JobRecord;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.user_id;
+    let mut record = runs.started().await;
+    record = stored_run(&runs, record.run_id).await;
+    record.local_only = true;
+    record.attempts = 2;
+    record.state = RunState::Running;
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(record.run_id).to_vec(),
+        record.to_bytes().unwrap(),
+    )
+    .await;
+
+    let probe = || JobPayload::Probe {
+        steps: 1,
+        step_sleep_ms: 0,
+        fail_at: None,
+        panic_at: None,
+        cleanup_marker: None,
+    };
+    let done_id = JobId::from_bytes([14; 16]);
+    let current_id = JobId::from_bytes([11; 16]);
+    let side_id = JobId::from_bytes([12; 16]);
+    let legacy_id = JobId::from_bytes([13; 16]);
+    for id in [current_id, side_id, legacy_id] {
+        let job = JobRecord::new(id, probe(), alice, runs.fixture.node, 1, 1, None);
+        drive(insert_job(&job), context).await.unwrap();
+    }
+
+    let make = |id: u64, key: &str, job_id: JobId| {
+        let mut task = changed_task(&record, RunState::Running);
+        task.task_id = id;
+        task.task_key = key.into();
+        task.child_job_id = Some(job_id);
+        task
+    };
+    drive(
+        ChangeRunOperation::new(
+            record.run_id,
+            vec![
+                RunChange::Task(Box::new(make(1, "k1/run-1-1", side_id))),
+                RunChange::Task(Box::new(make(2, "legacy-key", legacy_id))),
+                RunChange::Task(Box::new({
+                    let mut done = make(3, "k4/run-3-1", done_id);
+                    done.state = RunState::Succeeded;
+                    done
+                })),
+            ],
+        ),
+        context,
+    )
+    .await
+    .unwrap();
+    drive(SetAsideOperation::new(record.run_id, 2), context)
+        .await
+        .unwrap();
+    drive(
+        ChangeRunOperation::new(
+            record.run_id,
+            vec![RunChange::Task(Box::new(make(
+                3,
+                "k3/run-3-1.restart1",
+                current_id,
+            )))],
+        ),
+        context,
+    )
+    .await
+    .unwrap();
+
+    let cancel = CancelRunOperation::new(&runs.fixture.alice, record.run_id, runs.serving());
+    let ended = drive(cancel, context).await.unwrap();
+    assert_eq!(ended.state, RunState::Cancelled);
+    for id in [current_id, side_id, legacy_id] {
+        let job = drive(read_job_record(id), context).await.unwrap().unwrap();
+        assert_eq!(job.state, JobState::Cancelled, "job {id} was not stopped");
+    }
+
+    // What the last start did not repeat is back in the list, under a free number if needed.
+    let tasks = drive(super::RunTasksOperation::new(record.run_id), context)
+        .await
+        .unwrap();
+    let shown: Vec<_> = tasks
+        .iter()
+        .map(|task| (task.task_id, task.state, task.child_job_id))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (1, RunState::Cancelled, Some(side_id)),
+            (2, RunState::Cancelled, Some(legacy_id)),
+            (3, RunState::Running, Some(current_id)),
+            (4, RunState::Succeeded, Some(done_id)),
+        ]
+    );
+    let ended = stored_run(&runs, record.run_id).await;
+    let succeeded: u64 = ended.steps.iter().map(|step| step.succeeded).sum();
+    assert_eq!(
+        (
+            ended.steps.iter().map(|step| step.total()).sum::<u64>(),
+            succeeded
+        ),
+        (4, 1)
+    );
 }
 
 fn mcp_deny(expression: &str) -> aruna_core::request_policy::RequestPolicy {
