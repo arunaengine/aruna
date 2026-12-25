@@ -21,6 +21,7 @@ use aruna_core::keyspaces::{
     DOCUMENT_STATE_KEYSPACE, GIT_PACK_KEYSPACE, GIT_RECORD_KEYSPACE, ID_MAPPING_KEYSPACE,
     KEYSPACE_CATALOG, PLACEMENT_POLICY_KEYSPACE, VAULT_REVISION_KEYSPACE,
 };
+use aruna_core::metadata::MetadataEventPayload;
 use aruna_core::placement::cover::ShardSet;
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::storage_entries::reducer_state_key;
@@ -645,13 +646,15 @@ fn one_holder_restates() {
                 .collect();
             if let Some(at) = told.iter().position(MetadataEventRecord::restates) {
                 assert!(at == 1 && told[0].is_create());
-                nodes.push(announced.node);
+                nodes.push((folder, told));
             }
         }
         nodes
     };
-    let agreed = tellers(Some(ShardSet::default()));
+    let mut agreed = tellers(Some(ShardSet::default()));
     assert_eq!(agreed.len(), 1);
+    let (teller, told) = agreed.remove(0);
+    sole_holder_refused(teller, told);
     // Nothing is told where nobody compared the holders, or while the graph lacks a change.
     let refused = |folder: &OldFolder, open: Option<ShardSet>, reason: &str| {
         let problems = Announced::of(folder, open).problems;
@@ -667,6 +670,42 @@ fn one_holder_restates() {
         drop(database);
         refused(folder, Some(ShardSet::default()), "lacks a later one");
     }
+}
+
+/// A node that counts itself as the only holder tells the `events` with an old edit only if the
+/// nodes were compared and agree, and if the edit fits into one frame.
+fn sole_holder_refused(folder: &OldFolder, mut events: Vec<MetadataEventRecord>) {
+    let old = folder.open();
+    let placement = events[1].record.placement;
+    let problems = |open: Option<ShardSet>, events: &[MetadataEventRecord]| {
+        let open = open.map(|shards| OpenShards {
+            realm: String::new(),
+            nodes: Vec::new(),
+            shards,
+        });
+        let mut run = Run::new(&old, NewRows::counted());
+        run.open_shards = open.as_ref();
+        let mut announcer = Announcer::new(&run).unwrap().unwrap();
+        let shard = (placement.strategy_id, placement.shard);
+        announcer.holders.insert(shard, vec![announcer.node]);
+        let events = events.to_vec();
+        announcer.announce_document(&mut run.new, events).unwrap();
+        announcer.refused.join(" ")
+    };
+    let agreed = || Some(ShardSet::default());
+    let disputed = Some([placement].into_iter().collect());
+    assert_eq!(problems(agreed(), &events), "");
+    assert!(problems(None, &events).contains("were not compared"));
+    assert!(problems(disputed, &events).contains("disagree"));
+    let size = |event: &MetadataEventRecord| postcard::experimental::serialized_size(event);
+    let padding = RAW_BYTES_LIMIT as usize - size(&events[1]).unwrap() - 16;
+    let MetadataEventPayload::Checkpoint { snapshot } = &mut events[1].payload else {
+        panic!("an old edit becomes a checkpoint");
+    };
+    let quads = &mut snapshot.as_mut().unwrap().quads;
+    quads[0].object.0.insert_str(1, &"x".repeat(padding));
+    assert!(size(&events[1]).unwrap() <= RAW_BYTES_LIMIT as usize);
+    assert!(problems(agreed(), &events).contains("too large"));
 }
 
 // A document from before the shard manifest is entered there, with its newest change.

@@ -365,8 +365,9 @@ impl<'a> Announcer<'a> {
         restated: &MetadataEventRecord,
         events: &[MetadataEventRecord],
     ) -> Result<(), RowError> {
-        let is_open = self.is_open(&restated.record.placement);
-        if is_open && self.holders(&restated.record.placement)?.len() > 1 {
+        // Two nodes may each count themselves as the only holder, so this asks for the realm.
+        let is_alone = self.open.is_none() && self.config.sync_eligible_nodes()?.len() <= 1;
+        if self.is_open(&restated.record.placement) && !is_alone {
             return Err(RowError::unreadable(
                 "it has an edit from before release 3.0.0-alpha.134, and its holders were not \
                  compared or disagree. Compare the files of all nodes first",
@@ -388,7 +389,9 @@ impl<'a> Announcer<'a> {
                 }
             }
         }
-        if postcard::experimental::serialized_size(restated)? as u64 > RAW_BYTES_LIMIT {
+        // The signed event around it, with a commit message, has to fit into the same frame.
+        let room = RAW_BYTES_LIMIT - 64 * 1024;
+        if postcard::experimental::serialized_size(restated)? as u64 > room {
             return Err(RowError::unreadable(
                 "it has an edit from before release 3.0.0-alpha.134, and its graph is too large \
                  to be sent to the other nodes",
