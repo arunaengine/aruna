@@ -1273,6 +1273,7 @@ fn test_user_access(group_id: Ulid, realm_id: RealmId) -> UserAccess {
         path_restrictions: None,
         issued_by: [0u8; 32],
         revoked_at: None,
+        session: None,
     }
 }
 

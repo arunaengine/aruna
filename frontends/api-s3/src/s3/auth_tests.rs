@@ -166,6 +166,7 @@ fn issued_access(provider: &AuthProvider, issued_by: [u8; 32]) -> UserAccess {
         path_restrictions: None,
         issued_by,
         revoked_at: None,
+        session: None,
     };
     access
         .encrypt_secret(
@@ -190,6 +191,7 @@ fn issued_session(provider: &AuthProvider, issued_by: [u8; 32], expiry: SystemTi
         issued_by,
         last_used_at: None,
         previous: None,
+        session: None,
     };
     session
         .encrypt_secret(

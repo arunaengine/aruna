@@ -334,6 +334,7 @@ fn credential_rows() -> Vec<Sample> {
         path_restrictions: Some(vec![restriction()]),
         issued_by,
         revoked_at: Some(at(1_790_000_000)),
+        session: None,
     };
     let mut session = S3Session {
         access_key: S3Session::build_access_key(&SESSION.to_string()).expect("session key"),
@@ -350,6 +351,7 @@ fn credential_rows() -> Vec<Sample> {
             token_hash: "sample previous token hash".to_string(),
             expiry: at(1_790_000_200),
         }),
+        session: None,
     };
     session
         .encrypt_secret(&secret_key, "sample session secret", [0x66; 24])

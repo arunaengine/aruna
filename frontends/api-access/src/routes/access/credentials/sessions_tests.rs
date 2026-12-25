@@ -68,6 +68,7 @@ async fn issue_session(
                 expiry: now + Duration::from_secs(600),
                 path_restrictions: None,
                 issued_by,
+                session: None,
             },
             state.credential_encryption_key().clone(),
         ),

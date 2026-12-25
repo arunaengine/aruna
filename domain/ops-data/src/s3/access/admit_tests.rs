@@ -46,6 +46,7 @@ fn local_access() -> UserAccess {
         path_restrictions: None,
         issued_by: *node(1).as_bytes(),
         revoked_at: None,
+        session: None,
     };
     let key = CredentialEncryptionKey::derive(&[7; 32]);
     access.encrypt_secret(&key, "secret", [3; 24]).unwrap();

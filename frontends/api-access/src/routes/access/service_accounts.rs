@@ -412,6 +412,7 @@ async fn create_credential(
             expiry,
             path_restrictions,
             issued_by: *state.get_node_id().as_bytes(),
+            session: auth.session.as_ref().map(SessionRef::id_and_kind),
         },
         state.credential_encryption_key().clone(),
     )

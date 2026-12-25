@@ -866,6 +866,7 @@ impl AuthProvider {
             path_restrictions: delegation.restrictions.clone(),
             issued_by: *delegation.issuer.as_bytes(),
             revoked_at: None,
+            session: None,
         };
         let authorized = drive(
             AuthorizeOperation::new(
@@ -954,6 +955,7 @@ impl AuthProvider {
             path_restrictions: None,
             issued_by: *self.node_id.as_bytes(),
             revoked_at: None,
+            session: None,
         });
         Ok(())
     }
@@ -1103,6 +1105,7 @@ impl AuthProvider {
             path_restrictions: grant.auth.path_restrictions.clone(),
             issued_by: *self.node_id.as_bytes(),
             revoked_at: None,
+            session: None,
         };
         Ok((user_access, permit, grant))
     }

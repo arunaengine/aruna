@@ -10,7 +10,7 @@ use crate::routes::inventory::InventoryQuery;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::errors::AuthorizationError;
-use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
+use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission, SessionRef};
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::storage::blob::{UserAccess, group_permission_path, never_expiry};
 use aruna_ops_data::s3::access::create::{CreateUserConfig, CreateUserError, CreateUserOperation};
@@ -497,6 +497,7 @@ pub async fn create_s3_credentials(
             expiry,
             path_restrictions,
             issued_by: *node_id.as_bytes(),
+            session: auth.session.as_ref().map(SessionRef::id_and_kind),
         },
         state.credential_encryption_key().clone(),
     );

@@ -50,6 +50,7 @@ pub(crate) fn share_access(
         path_restrictions: auth.path_restrictions.clone(),
         issued_by: *state.get_node_id().as_bytes(),
         revoked_at: None,
+        session: None,
     }
 }
 
