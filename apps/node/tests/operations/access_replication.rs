@@ -32,6 +32,7 @@ async fn credential_stays_local() -> Result<(), Box<dyn std::error::Error>> {
         expiry: SystemTime::now() + Duration::from_secs(3600),
         path_restrictions: Some(restrictions.clone()),
         issued_by: *nodes[0].net.node_id().as_bytes(),
+        session: None,
     };
     let encryption_key = aruna_core::credential_encryption::CredentialEncryptionKey::random();
     let (access_key, _, _) = drive(

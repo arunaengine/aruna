@@ -153,6 +153,7 @@ async fn seed_credential(context: &DriverContext, owner: UserId, group_id: Group
         path_restrictions: None,
         issued_by: [0u8; 32],
         revoked_at: None,
+        session: None,
     };
     put(
         context,
@@ -399,6 +400,7 @@ fn budget_returns_cursor() {
             path_restrictions: None,
             issued_by: [0u8; 32],
             revoked_at: None,
+            session: None,
         };
         let key = access.access_key.as_bytes().to_vec();
         (key.into(), access.to_bytes().unwrap().into())
