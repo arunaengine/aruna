@@ -26,12 +26,16 @@ use aruna_ops_identity::shard::records::ShardRecordsOperation;
 /// Registry rows read per page, and so records moved in one transaction at most.
 const SWEEP_PAGE: usize = 256;
 const CACHE_LIMIT: usize = 8;
+/// After this time the registry is read again although the shards are the same: one may have come
+/// and left between two runs, or a late document may have been entered behind a sweep.
+const RECHECK_MS: u64 = 60 * 60 * 1_000;
 
 /// What the sweeps of this process know: the shards the registry was last brought in line with,
 /// those the previous run saw, and the served ones whose entries are all back.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShardSweep {
     applied: Option<ShardSet>,
+    applied_ms: u64,
     seen: Option<ShardSet>,
     entered: ShardSet,
 }
@@ -155,7 +159,8 @@ impl ShardSweepOperation {
         self.is_settled = self.sweep.seen == kept;
         self.sweep.seen = kept.clone();
         // A shard may leave again while its entries return, so the registry is read once more.
-        if !self.entering.is_empty() || self.sweep.applied != kept {
+        let is_old = self.now_ms >= self.sweep.applied_ms.saturating_add(RECHECK_MS);
+        if is_old || !self.entering.is_empty() || self.sweep.applied != kept {
             self.sweep.applied = None;
         }
         self.sweep.entered = served;
@@ -236,6 +241,7 @@ impl ShardSweepOperation {
         }
         if !self.is_waiting {
             self.sweep.applied = Some(std::mem::take(&mut self.kept));
+            self.sweep.applied_ms = self.now_ms;
         }
         Ok(Next::Done(std::mem::take(&mut self.sweep)))
     }
@@ -489,5 +495,27 @@ mod tests {
         sweep(&context, state).await;
         assert_eq!(rows(&context, METADATA_INDEX_KEYSPACE).await, 0);
         assert_eq!(rows(&context, LEFT_RECORD_KEYSPACE).await, 1);
+    }
+
+    // A move to this node that is given up within a minute leaves entries that no run saw come. The
+    // registry is read again after an hour, though the shards are the same.
+    #[tokio::test]
+    async fn unseen_entries_leave() {
+        let context = memory_context();
+        let realm = config(6);
+        store_config(&context, &realm).await;
+        let state = sweep(&context, ShardSweep::default()).await;
+        let state = sweep(&context, state).await;
+        assert!(state.applied.is_some());
+        let left = document_shard(&realm, left_document(&realm)).expect("the id names its shard");
+        let entries = registry_write_entries(&record(left)).unwrap();
+        write_entries(&context.storage_handle, entries).await;
+
+        let mut state = sweep(&context, state).await;
+        assert_eq!(rows(&context, LEFT_RECORD_KEYSPACE).await, 0);
+        state.applied_ms -= RECHECK_MS;
+        sweep(&context, state).await;
+        assert_eq!(rows(&context, LEFT_RECORD_KEYSPACE).await, 1);
+        assert_eq!(rows(&context, METADATA_INDEX_KEYSPACE).await, 0);
     }
 }
