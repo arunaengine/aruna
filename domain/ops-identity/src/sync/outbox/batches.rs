@@ -130,11 +130,9 @@ impl DrainSubBatch {
     }
 }
 
-/// Groups records by peers into sub-batches and answers how many groups formed. No record joins a
-/// sub-batch before one that holds an earlier record of its topic or admin origin, so each of them
-/// keeps the scan order. A record this process published already only syncs, or, behind a new one of
-/// its topic or origin, goes out with it again, which finds its event: both kinds alternate in the
-/// scan, and each change between sub-batches would wait for an absent peer.
+/// Groups records by peers into sub-batches and answers how many groups formed. Records of one topic
+/// or admin origin keep the scan order. A record that is published already only syncs, but behind a
+/// new one of its topic or origin it is published again, so that both go out in one sub-batch.
 pub fn build_drain_batches(
     records: Vec<DrainRecord>,
     published: &BTreeSet<Vec<u8>>,
