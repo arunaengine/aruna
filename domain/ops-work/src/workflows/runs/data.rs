@@ -237,6 +237,7 @@ pub struct ObjectAccessOperation {
     key: String,
     permission: Permission,
     check: bool,
+    tool: Option<String>,
     info: Option<BucketInfo>,
 }
 
@@ -273,7 +274,8 @@ impl Operation for ObjectAccessOperation {
                 &path,
                 &self.permission,
                 PolicyRequestExtras::rest(),
-            );
+            )
+            .for_tool(self.tool.clone());
             return Ok(Next::Call(IoCall::child(check)));
         };
         // Policy state that could not be read is a fault to retry, not a refusal.
@@ -306,6 +308,7 @@ impl ObjectAccessOperation {
             key: key.to_owned(),
             permission,
             check: true,
+            tool: None,
             info: None,
         }
     }
@@ -313,6 +316,12 @@ impl ObjectAccessOperation {
     /// Skips the permission check for objects the run wrote itself.
     pub fn owned(mut self, owned: bool) -> Self {
         self.check = !owned;
+        self
+    }
+
+    /// Judges the bucket's policies for `tool` in addition to `rest`.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
         self
     }
 }

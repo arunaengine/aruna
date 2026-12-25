@@ -171,6 +171,7 @@ pub struct AdmittedRun {
 pub struct StartRunOperation {
     auth: AuthContext,
     token: Option<AuthToken>,
+    tool: Option<String>,
     node: (NodeId, RealmId),
     disabled_features: BTreeSet<Feature>,
     request: RunRequest,
@@ -227,6 +228,7 @@ impl StartRunOperation {
         Self {
             auth: auth.clone(),
             token: None,
+            tool: None,
             node,
             disabled_features: BTreeSet::new(),
             pending,
@@ -256,6 +258,12 @@ impl StartRunOperation {
     /// Supplies the caller's bearer token for resolving remote pinned inputs at admission.
     pub fn with_token(mut self, token: Option<AuthToken>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// Judges input, folder and output bucket policies for `tool` in addition to `rest`.
+    pub fn for_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
         self
     }
 
@@ -648,7 +656,8 @@ impl StartRunOperation {
                 local,
                 (&input.bucket, &input.key),
                 Permission::READ,
-            );
+            )
+            .for_tool(self.tool.clone());
             self.step = AdmitStep::Inputs(Box::new(view));
             return Ok(Next::Call(IoCall::child(access)));
         }
@@ -774,7 +783,8 @@ impl StartRunOperation {
                 self.node.0,
                 (&bucket, key.trim_end_matches('/')),
                 Permission::READ,
-            );
+            )
+            .for_tool(self.tool.clone());
             self.step = AdmitStep::DirBucket {
                 view: Box::new(view),
                 bucket,
@@ -795,7 +805,8 @@ impl StartRunOperation {
             self.node.0,
             (&output.bucket, output.prefix.trim_end_matches('/')),
             Permission::WRITE,
-        );
+        )
+        .for_tool(self.tool.clone());
         self.step = AdmitStep::Output(Box::new(view));
         Ok(Next::Call(IoCall::child(access)))
     }
@@ -904,7 +915,8 @@ impl StartRunOperation {
                 &path,
                 &Permission::READ,
                 PolicyRequestExtras::rest(),
-            );
+            )
+            .for_tool(self.tool.clone());
             scan.checking = Some((key, version_id));
             self.step = AdmitStep::DirAuth {
                 view: Box::new(view),

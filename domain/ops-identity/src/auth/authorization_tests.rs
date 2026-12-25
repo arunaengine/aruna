@@ -303,3 +303,82 @@ fn failed_group_hidden() {
     };
     assert_eq!(operation.groups.len(), 0);
 }
+
+/// Drives `AuthorizeOperation` through RBAC and its policy child against realm `policies`.
+fn decide_with(
+    policies: Vec<aruna_core::request_policy::RequestPolicy>,
+    tool: Option<&str>,
+) -> Result<Next<()>, AuthorizeError> {
+    use aruna_core::events::{Event, StorageEvent};
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::realm::RealmConfigDocument;
+    let realm_id = auth().realm_id;
+    let actor = Actor {
+        node_id: iroh::SecretKey::from_bytes(&[1; 32]).public(),
+        user_id: auth().user_id,
+        realm_id,
+    };
+    let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 3);
+    config.request_policies = policies;
+    let bytes = config.to_bytes(&actor).unwrap();
+    let mut operation = authorize().for_tool(tool.map(str::to_owned));
+    assert!(is_child(&operation.first()));
+    let Ok(Next::Call(IoCall::Child(mut child))) = operation.next(checked(true)) else {
+        panic!("expected policy child");
+    };
+    assert_eq!(child.start().len(), 1);
+    let rows = vec![(Key::from(Vec::new()), Some(bytes.into()))];
+    let compile = child.step(Event::Storage(StorageEvent::BatchReadResult {
+        values: rows,
+    }));
+    assert_eq!(compile.len(), 1);
+    let effect = compile.into_iter().next().unwrap();
+    let IoResult::Event(event) = crate::tests::calls::compiled(IoCall::Effect(Box::new(effect)))
+    else {
+        panic!("expected compiled event");
+    };
+    assert!(child.step(*event).is_empty());
+    assert!(child.is_complete());
+    let Event::Child(outcome) = child.finalize() else {
+        panic!("expected child outcome");
+    };
+    operation.next(IoResult::Child(outcome))
+}
+
+#[test]
+fn for_tool_enforced() {
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+    let deny = |expression: &str| RequestPolicy {
+        policy_id: Ulid::from_bytes([7; 16]),
+        name: "rule".to_string(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: expression.to_string(),
+        enabled: true,
+    };
+    let mcp = vec![deny("operation.startsWith('mcp:')")];
+    let tool = Some("mcp:start_workflow_run");
+    assert!(matches!(
+        decide_with(mcp.clone(), tool),
+        Err(AuthorizeError::Policy(
+            PolicyEnforcementError::Denied { .. }
+        ))
+    ));
+    assert_eq!(decide_with(mcp, None), Ok(Next::Done(())));
+
+    let rest = vec![deny("operation == 'rest'")];
+    assert!(matches!(
+        decide_with(rest.clone(), tool),
+        Err(AuthorizeError::Policy(
+            PolicyEnforcementError::Denied { .. }
+        ))
+    ));
+    assert!(matches!(
+        decide_with(rest, None),
+        Err(AuthorizeError::Policy(
+            PolicyEnforcementError::Denied { .. }
+        ))
+    ));
+
+    assert_eq!(decide_with(Vec::new(), tool), Ok(Next::Done(())));
+}

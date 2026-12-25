@@ -138,15 +138,26 @@ pub async fn create_version(
     Path(workflow_id): Path<String>,
     JsonBody(request): JsonBody<CreateVersionRequest>,
 ) -> ServerResult<(StatusCode, Json<WorkflowCreated>)> {
-    let workflow_id = ulid(&workflow_id, "workflow_id")?;
+    create_for(&state, &auth, &workflow_id, request, None).await
+}
+
+pub async fn create_for(
+    state: &ServerState,
+    auth: &aruna_core::structs::identity::auth::AuthContext,
+    workflow_id: &str,
+    request: CreateVersionRequest,
+    tool: Option<String>,
+) -> ServerResult<(StatusCode, Json<WorkflowCreated>)> {
+    let workflow_id = ulid(workflow_id, "workflow_id")?;
     let source = source_input(request.source)?;
     let add = AddVersionOperation::new(
-        (&auth, state.get_node_id()),
+        (auth, state.get_node_id()),
         workflow_id,
         source,
         request.message,
     )
-    .with_disabled_features(state.disabled_features());
+    .with_disabled_features(state.disabled_features())
+    .for_tool(tool);
     let created = drive(add, &state.get_ctx()).await.map_err(catalog_error)?;
     Ok((StatusCode::CREATED, Json(created_body(created))))
 }
