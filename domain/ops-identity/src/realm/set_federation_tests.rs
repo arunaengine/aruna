@@ -17,11 +17,11 @@ use aruna_runner::testing::memory_context;
 use ed25519_dalek::SigningKey;
 use ulid::Ulid;
 
-fn realm_key() -> SigningKey {
+pub(crate) fn realm_key() -> SigningKey {
     SigningKey::from_bytes(&[9u8; 32])
 }
 
-fn actor() -> Actor {
+pub(crate) fn actor() -> Actor {
     let realm_id = RealmId::from_bytes(realm_key().verifying_key().to_bytes());
     Actor {
         node_id: iroh::SecretKey::from_bytes(&[1u8; 32]).public(),
@@ -43,7 +43,7 @@ fn request(actor: &Actor, api_url: &str) -> SetFederationConfig {
         name: "Realm".to_string(),
         description: None,
         contact: None,
-        login_providers: Vec::new(),
+        login_providers: None,
         api_url: Url::parse(api_url).unwrap(),
         portal_url: Url::parse("https://portal.example.org").unwrap(),
         registry_url: None,
@@ -146,8 +146,8 @@ async fn renames_resign_descriptor() {
 
     let mut config = request(&actor, "https://api.example.org");
     config.description = Some("About the realm".to_string());
-    config.contact = Some("data@example.org".to_string());
-    config.login_providers = vec!["default".to_string()];
+    config.contact = Some(Some("data@example.org".to_string()));
+    config.login_providers = Some(vec!["default".to_string()]);
     drive(SetFederationOperation::new(config.clone()), &ctx)
         .await
         .expect("settings store");
@@ -171,7 +171,7 @@ async fn renames_resign_descriptor() {
     assert!(payload.issued_at > first.descriptor.payload.issued_at);
 
     config.expected = Some(renamed.digest().unwrap());
-    config.login_providers = vec!["unknown".to_string()];
+    config.login_providers = Some(vec!["unknown".to_string()]);
     let error = drive(SetFederationOperation::new(config), &ctx)
         .await
         .expect_err("an unknown provider is refused");
@@ -273,7 +273,7 @@ fn registry_publishes_soon() {
     assert_eq!(calls.len(), 1);
     let settings = output.federation.as_mut().expect("settings written");
     settings.registry_url = Some(Url::parse("https://registry.example.org").unwrap());
-    assert!(FederationWrite::publication(&output).is_some());
+    assert!(publication(&output).is_some());
 }
 
 #[test]
@@ -418,4 +418,363 @@ async fn refuses_plain_http() {
     .expect_err("plain http is refused");
     assert!(matches!(error, SetFederationError::InvalidSettings { .. }));
     assert_eq!(stored(&ctx, &actor).await, None);
+}
+
+fn provider(id: &str, issuer: &str) -> OidcProviderConfig {
+    OidcProviderConfig {
+        id: id.to_string(),
+        issuer: issuer.to_string(),
+        audience: "aruna".to_string(),
+        discovery_url: format!("{issuer}/.well-known/openid-configuration"),
+    }
+}
+
+async fn seed_federation(
+    ctx: &DriverContext,
+    actor: &Actor,
+    providers: &[(&str, &str)],
+    listed: &[&str],
+) -> FederationSettings {
+    seed(ctx, actor, RealmNodeKind::Management, true).await;
+    let mut document = RealmConfigDocument::new(actor.realm_id, Vec::new(), 3);
+    document.ensure_node(actor.node_id, RealmNodeKind::Management);
+    for (id, issuer) in providers {
+        document.oidc_providers.push(provider(id, issuer));
+    }
+    let target = DocumentTarget::RealmConfig {
+        realm_id: actor.realm_id,
+    };
+    let value = document.to_bytes(actor).unwrap();
+    write(
+        ctx,
+        target.storage_keyspace(),
+        target.storage_key().to_vec(),
+        value,
+    )
+    .await;
+    let mut config = request(actor, "https://api.example.org");
+    config.login_providers = Some(listed.iter().map(|id| (*id).to_string()).collect());
+    drive(SetFederationOperation::new(config), ctx)
+        .await
+        .expect("federation settings store");
+    stored(ctx, actor).await.expect("federation stored")
+}
+
+fn provider_config(
+    actor: &Actor,
+    change: crate::realm::set_provider::ProviderChange,
+) -> crate::realm::set_provider::SetProviderConfig {
+    crate::realm::set_provider::SetProviderConfig {
+        actor: actor.clone(),
+        auth_context: AuthContext {
+            user_id: actor.user_id,
+            realm_id: actor.realm_id,
+            path_restrictions: None,
+            session: None,
+        },
+        node_capabilities: NodeCapabilities::management_node(realm_key()).unwrap(),
+        change,
+        now: 100,
+    }
+}
+
+#[tokio::test]
+async fn removed_provider_updates() {
+    use crate::realm::set_provider::{ProviderChange, SetProviderOperation};
+
+    let ctx = memory_context();
+    let actor = actor();
+    let before = seed_federation(
+        &ctx,
+        &actor,
+        &[
+            ("first", "https://first.example.org"),
+            ("extra", "https://extra.example.org"),
+            ("last", "https://last.example.org"),
+        ],
+        &["first", "extra", "last"],
+    )
+    .await;
+
+    let remove = provider_config(&actor, ProviderChange::Remove("extra".to_string()));
+    drive(SetProviderOperation::new(remove), &ctx)
+        .await
+        .expect("provider removal stores");
+
+    let after = stored(&ctx, &actor).await.expect("federation stays stored");
+    assert_eq!(after.login_providers, ["first", "last"]);
+    let listed: Vec<&str> = after
+        .descriptor
+        .payload
+        .login_providers
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
+    assert_eq!(listed, ["first", "last"]);
+    assert!(after.descriptor.payload.issued_at > before.descriptor.payload.issued_at);
+    assert_eq!(after.descriptor.verify(&actor.realm_id), Ok(()));
+}
+
+#[tokio::test]
+async fn changed_issuer_resigns() {
+    use crate::realm::set_provider::{ProviderChange, SetProviderOperation};
+
+    let ctx = memory_context();
+    let actor = actor();
+    let before = seed_federation(
+        &ctx,
+        &actor,
+        &[
+            ("main", "https://main.example.org"),
+            ("extra", "https://extra.example.org"),
+        ],
+        &["main", "extra"],
+    )
+    .await;
+
+    let moved = provider("extra", "https://moved.example.org");
+    let update = provider_config(&actor, ProviderChange::Upsert(moved.clone()));
+    drive(SetProviderOperation::new(update), &ctx)
+        .await
+        .expect("issuer update stores");
+
+    let after = stored(&ctx, &actor).await.expect("federation stays stored");
+    assert_eq!(after.descriptor.verify(&actor.realm_id), Ok(()));
+    assert!(after.descriptor.payload.issued_at > before.descriptor.payload.issued_at);
+    assert_eq!(
+        after.descriptor.payload.login_providers,
+        vec![
+            LoginProvider {
+                id: "main".to_string(),
+                issuer: "https://main.example.org".to_string(),
+            },
+            LoginProvider {
+                id: "extra".to_string(),
+                issuer: "https://moved.example.org".to_string(),
+            },
+        ]
+    );
+
+    // Changing another field while leaving `issuer` as it is does not re-sign.
+    let mut same = moved;
+    same.audience = "other-client".to_string();
+    let keep = provider_config(&actor, ProviderChange::Upsert(same));
+    drive(SetProviderOperation::new(keep), &ctx)
+        .await
+        .expect("audience update stores");
+    assert_eq!(stored(&ctx, &actor).await, Some(after));
+}
+
+#[tokio::test]
+async fn removed_provider_saves() {
+    use crate::realm::set_provider::{ProviderChange, SetProviderOperation};
+
+    let ctx = memory_context();
+    let actor = actor();
+    seed_federation(
+        &ctx,
+        &actor,
+        &[
+            ("main", "https://main.example.org"),
+            ("extra", "https://extra.example.org"),
+        ],
+        &["main", "extra"],
+    )
+    .await;
+
+    let remove = provider_config(&actor, ProviderChange::Remove("extra".to_string()));
+    drive(SetProviderOperation::new(remove), &ctx)
+        .await
+        .expect("provider removal stores");
+
+    let after = stored(&ctx, &actor).await.expect("federation stays stored");
+    let save = SetFederationConfig {
+        name: after.name.clone(),
+        description: Some(after.description.clone()),
+        contact: Some(Some("ops@example.org".to_string())),
+        login_providers: Some(after.login_providers.clone()),
+        api_url: after.api_url.clone(),
+        portal_url: after.portal_url.clone(),
+        registry_url: after.registry_url.clone(),
+        registration: after.registration,
+        accepted_realms: after.accepted_realms.clone(),
+        expected: Some(after.digest().unwrap()),
+        ..request(&actor, "https://api.example.org")
+    };
+    drive(SetFederationOperation::new(save), &ctx)
+        .await
+        .expect("settings save with another contact");
+
+    let saved = stored(&ctx, &actor).await.expect("federation stays stored");
+    assert_eq!(saved.contact.as_deref(), Some("ops@example.org"));
+    assert_eq!(saved.login_providers, ["main"]);
+    assert_eq!(saved.descriptor.verify(&actor.realm_id), Ok(()));
+}
+
+#[tokio::test]
+async fn unlisted_provider_untouched() {
+    use crate::realm::set_provider::{ProviderChange, SetProviderOperation};
+
+    let ctx = memory_context();
+    let actor = actor();
+    let before = seed_federation(
+        &ctx,
+        &actor,
+        &[
+            ("main", "https://main.example.org"),
+            ("other", "https://other.example.org"),
+        ],
+        &["main"],
+    )
+    .await;
+
+    let moved = provider("other", "https://changed.example.org");
+    let update = provider_config(&actor, ProviderChange::Upsert(moved));
+    drive(SetProviderOperation::new(update), &ctx)
+        .await
+        .expect("unlisted issuer update stores");
+    assert_eq!(stored(&ctx, &actor).await, Some(before.clone()));
+
+    let remove = provider_config(&actor, ProviderChange::Remove("other".to_string()));
+    drive(SetProviderOperation::new(remove), &ctx)
+        .await
+        .expect("unlisted removal stores");
+    assert_eq!(stored(&ctx, &actor).await, Some(before));
+}
+
+// Two saved settings that conflict wait for a person, so a provider change writes none of them.
+#[tokio::test]
+async fn conflicting_settings_wait() {
+    use crate::realm::set_provider::{ProviderChange, SetProviderOperation};
+
+    let ctx = memory_context();
+    let actor = actor();
+    let providers = [
+        ("main", "https://main.example.org"),
+        ("extra", "https://extra.example.org"),
+    ];
+    let before = seed_federation(&ctx, &actor, &providers, &["main", "extra"]).await;
+    let target = AdminDocumentTarget::RealmConfig {
+        realm_id: actor.realm_id,
+    };
+    let mut state = AdminDocumentState::new(target);
+    let path = CONFIG_FEDERATION_PATH.to_string();
+    let values = Vec::new();
+    (state.conflicts).insert(path.clone(), AdminConflict { path, values });
+    let (space, key, value) = reducer_state_entry(&state).unwrap();
+    write(&ctx, space, key.to_vec(), value.to_vec()).await;
+
+    let remove = provider_config(&actor, ProviderChange::Remove("extra".to_string()));
+    drive(SetProviderOperation::new(remove), &ctx)
+        .await
+        .expect("provider removal stores");
+    assert_eq!(stored(&ctx, &actor).await, Some(before));
+}
+
+#[tokio::test]
+async fn signing_failure_aborts() {
+    use crate::realm::set_provider::{ProviderChange, SetProviderError, SetProviderOperation};
+
+    let ctx = memory_context();
+    let actor = actor();
+    let before = seed_federation(
+        &ctx,
+        &actor,
+        &[
+            ("main", "https://main.example.org"),
+            ("extra", "https://extra.example.org"),
+        ],
+        &["main", "extra"],
+    )
+    .await;
+
+    let mut remove = provider_config(&actor, ProviderChange::Remove("extra".to_string()));
+    remove.node_capabilities = NodeCapabilities::user_node(actor.realm_id).unwrap();
+    let error = drive(SetProviderOperation::new(remove), &ctx)
+        .await
+        .expect_err("missing signing key refuses removal");
+    assert!(matches!(error, SetProviderError::FederationFailed { .. }));
+
+    let config = drive(GetConfigOperation::new(actor.realm_id), &ctx)
+        .await
+        .expect("config reads");
+    assert_eq!(config.oidc_providers.len(), 2);
+    assert_eq!(config.federation, Some(before.clone()));
+
+    let mut update = provider_config(
+        &actor,
+        ProviderChange::Upsert(provider("extra", "https://moved.example.org")),
+    );
+    let wrong = SigningKey::from_bytes(&[7u8; 32]);
+    update.node_capabilities = NodeCapabilities::management_node(wrong).unwrap();
+    let error = drive(SetProviderOperation::new(update), &ctx)
+        .await
+        .expect_err("wrong signing key refuses issuer change");
+    assert!(matches!(error, SetProviderError::FederationFailed { .. }));
+
+    let config = drive(GetConfigOperation::new(actor.realm_id), &ctx)
+        .await
+        .expect("config reads");
+    assert_eq!(config.oidc_providers[1].issuer, "https://extra.example.org");
+    assert_eq!(config.federation, Some(before));
+}
+
+// A provider that an earlier version removed without the settings leaves the list with the next
+// change, and does not refuse it.
+#[tokio::test]
+async fn gone_provider_leaves() {
+    use crate::realm::set_provider::{ProviderChange, SetProviderOperation};
+
+    let ctx = memory_context();
+    let actor = actor();
+    let providers = [
+        ("main", "https://main.example.org"),
+        ("gone", "https://gone.example.org"),
+        ("extra", "https://extra.example.org"),
+    ];
+    seed_federation(&ctx, &actor, &providers, &["main", "gone", "extra"]).await;
+    let config = drive(GetConfigOperation::new(actor.realm_id), &ctx).await;
+    let mut config = config.expect("config reads");
+    config.oidc_providers.retain(|item| item.id != "gone");
+    let target = DocumentTarget::RealmConfig {
+        realm_id: actor.realm_id,
+    };
+    let key = target.storage_key().to_vec();
+    let value = config.to_bytes(&actor).unwrap();
+    write(&ctx, target.storage_keyspace(), key, value).await;
+
+    let remove = provider_config(&actor, ProviderChange::Remove("extra".to_string()));
+    drive(SetProviderOperation::new(remove), &ctx)
+        .await
+        .expect("provider removal stores");
+    let after = stored(&ctx, &actor).await.expect("federation stays stored");
+    assert_eq!(after.login_providers, ["main"]);
+}
+
+// A save that names neither contact nor login providers keeps both; a given empty one clears it.
+#[tokio::test]
+async fn omitted_fields_stay() {
+    let ctx = memory_context();
+    let actor = actor();
+    let providers = [("main", "https://main.example.org")];
+    seed_federation(&ctx, &actor, &providers, &["main"]).await;
+    let save = async |contact: Option<Option<String>>, login_providers: Option<Vec<String>>| {
+        let before = stored(&ctx, &actor).await.expect("federation stored");
+        let save = SetFederationConfig {
+            contact,
+            login_providers,
+            expected: Some(before.digest().unwrap()),
+            ..request(&actor, "https://api.example.org")
+        };
+        let saved = drive(SetFederationOperation::new(save), &ctx).await;
+        saved.expect("settings save");
+        let after = stored(&ctx, &actor).await.expect("federation stored");
+        (after.contact, after.login_providers)
+    };
+    let contact = Some("ops@example.org".to_string());
+    let main = vec!["main".to_string()];
+    let kept = (contact.clone(), main);
+    assert_eq!(save(Some(contact), None).await, kept);
+    assert_eq!(save(None, None).await, kept);
+    assert_eq!(save(Some(None), Some(Vec::new())).await, (None, Vec::new()));
 }

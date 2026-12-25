@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::Context;
+use super::meta::report;
 use crate::args::JobsCommand;
 use crate::client::{Api, read_json};
 use crate::error::CliError;
@@ -63,7 +64,8 @@ pub async fn jobs(context: &mut Context<'_>, command: JobsCommand) -> Result<(),
                     &Value::Object(Default::default()),
                 )
                 .await?;
-            context.out.line(format!("Asked to cancel task {id}."))
+            let line = format!("Asked to cancel task {id}.");
+            report(context, &serde_json::json!({ "id": id }), &line)
         }
         JobsCommand::Watch { id, interval } => {
             let mut last = String::new();

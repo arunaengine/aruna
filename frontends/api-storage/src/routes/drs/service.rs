@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    DrsAuthorizationsResponse, DrsOrganization, DrsServiceResponse, DrsServiceType,
+    DrsAuthorizationsResponse, DrsOrganization, DrsServiceResponse, DrsServiceType, MAX_OBJECT_IDS,
     drs_json_response,
 };
 use crate::forwarded::{DirectOrigin, external_base_url};
@@ -46,7 +46,10 @@ use tracing::warn;
                 "url": "https://node.example.test"
             },
             "environment": "dev",
-            "documentation_url": "https://docs.aruna-engine.org"
+            "documentation_url": "https://docs.aruna-engine.org",
+            "documentationUrl": "https://docs.aruna-engine.org",
+            "version": "3.0.0-alpha.41",
+            "maxBulkRequestLength": 100
         })
     ))
 )]
@@ -78,6 +81,9 @@ pub async fn get_service_info(
             },
             environment: "dev".to_string(),
             documentation_url: Some("https://docs.aruna-engine.org".to_string()),
+            docs_url: Some("https://docs.aruna-engine.org".to_string()),
+            version: env!("CARGO_PKG_VERSION"),
+            bulk_limit: MAX_OBJECT_IDS,
         }),
     )
 }
