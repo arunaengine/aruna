@@ -512,6 +512,32 @@ fn merges_same_context() {
     assert_eq!(rows.count(), 2);
 }
 
+// A raise cannot store another grant for a full recipient, but leaves an open request.
+#[test]
+fn full_recipient_waits() {
+    let (operation, request) = merge_fixture("**");
+    let mut other = request.clone();
+    other.scope = KeyScope::Subtree("bar/".into());
+    let mut values = vec![held(&request, 1, &[1])];
+    values.extend((2..=65).map(|id| held(&other, id, &[1])));
+    let grants = IoResult::Page {
+        rows: values,
+        next: None,
+    };
+    let grant = || IoResult::Event(Box::new(issued(&request, &[1, 2, 3])));
+    let mut operation = operation.quiet();
+    operation.state = State::Issue;
+    operation.next(grant()).expect("the grants are counted");
+    let Ok(Next::Call(IoCall::Write(writes))) = operation.next(grants) else {
+        panic!("the request is written and no grant is deleted");
+    };
+    let mut requests = writes
+        .iter()
+        .filter(|(space, ..)| *space == ABE_REQUEST_KEYSPACE);
+    let (.., stored) = requests.next().expect("an open request");
+    assert_eq!(KeyRequest::from_bytes(stored).unwrap().epochs, [1, 2, 3]);
+}
+
 #[test]
 fn refused_merge_keeps() {
     // READ moved off foo/ before publication: the merge is refused and no grant is deleted.

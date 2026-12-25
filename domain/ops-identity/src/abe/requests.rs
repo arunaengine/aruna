@@ -431,6 +431,7 @@ impl KeyOperation {
         };
         // Same-context grants whose epochs the new key covers are merged into it: deleted here.
         let request = &grant.context.request;
+        let deletes = self.deletes.len();
         let mut merged = 0;
         for (key, value) in &values {
             let Ok(held) = KeyGrant::from_bytes(value).map(|g| g.context.request) else {
@@ -447,7 +448,15 @@ impl KeyOperation {
         }
         // Other stored grants are only counted: this request's restrictions cannot judge them.
         if values.len() - merged >= MAX_REQUESTS {
-            return self.fail(AbeError::Limit);
+            if !self.quiet || self.queue_full {
+                return self.fail(AbeError::Limit);
+            }
+            // The next raise finds the recipient again by an open request of this epoch.
+            let request = grant.context.request;
+            self.deletes.truncate(deletes);
+            self.more = false;
+            self.result = Some(KeyResult::Request(request.clone()));
+            return self.write_request(request);
         }
         let key: Key = grant.context.request.key().into();
         let bytes = match grant.to_bytes() {
