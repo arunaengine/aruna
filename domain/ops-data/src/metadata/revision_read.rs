@@ -12,7 +12,7 @@ use aruna_core::keyspaces::{
 use aruna_core::metadata::api::MetadataRawView;
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataError,
-    MetadataEventRecord, MetadataLifecycleRecord, MetadataRawRevision, raw_base_jsonld,
+    MetadataEventRecord, MetadataLifecycleRecord, MetadataRawRevision, raw_holds_private,
     resolve_raw_revision,
 };
 use aruna_core::operation::Operation;
@@ -184,7 +184,7 @@ impl RawViewOperation {
                 self.events = None;
                 self.log_empty = events.is_empty();
                 named_last(&events, self.until)?;
-                if self.open && holds_private(&events) {
+                if self.open && raw_holds_private(&events) {
                     let message = "a change of the document is not taken in yet";
                     return Err(MetadataError::LocalUnavailable(message.to_string()).into());
                 }
@@ -246,16 +246,6 @@ fn named_last(events: &[MetadataEventRecord], until: Option<Ulid>) -> Result<(),
         }
         _ => Ok(()),
     }
-}
-
-/// Whether the text of `events` holds a private change: one after the newest public save. It can be
-/// here before it closes the document, while an earlier one is not in the text any more.
-fn holds_private(events: &[MetadataEventRecord]) -> bool {
-    let mut newest = events
-        .iter()
-        .rev()
-        .take_while(|event| !event.record.public || raw_base_jsonld(&event.payload).is_none());
-    newest.any(|event| !event.record.public)
 }
 
 /// A live document's displayed revision with how far its projection caught up; `None` once the
