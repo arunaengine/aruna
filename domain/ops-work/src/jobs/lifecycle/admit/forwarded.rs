@@ -18,6 +18,7 @@ use aruna_core::structs::execution::job::input::{Tagged, plugin_tag, tagged};
 use aruna_core::structs::execution::job::pages::{InputPage, PageManifest, spec_entries};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::features::{Feature, resolve};
+use aruna_core::structs::identity::group_delete::GroupWriteError;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::blob::{BucketInfo, group_permission_path};
 use aruna_core::types::GroupId;
@@ -575,6 +576,8 @@ fn admission_refusal(error: SubmitJobError, plugin_task: bool) -> SubmissionRefu
         SubmitJobError::JobPlanConflict { existing_job_id } => {
             SubmissionRefusal::Conflict { existing_job_id }
         }
+        SubmitJobError::GroupWrite(GroupWriteError::Frozen) => SubmissionRefusal::GroupFrozen,
+        SubmitJobError::GroupWrite(GroupWriteError::Deleted) => SubmissionRefusal::GroupDeleted,
         // A plugin task's sender must tell a refusal that committed nothing from a lost answer.
         error @ (SubmitJobError::QuotaDenied(_) | SubmitJobError::InvalidWorkspace(_))
             if plugin_task =>
@@ -1094,6 +1097,19 @@ mod tests {
             admit.check_request(config, node(2)),
             Err(SubmissionRefusal::Invalid { reason })
         );
+    }
+
+    // Through the asking node, a group that is being deleted reads as it does on a holder, so no
+    // client repeats the request.
+    #[test]
+    fn deleted_group_refused() {
+        for (deleted, local) in [
+            (GroupWriteError::Frozen, GroupWriteError::Frozen),
+            (GroupWriteError::Deleted, GroupWriteError::Deleted),
+        ] {
+            let refusal = admission_refusal(SubmitJobError::GroupWrite(deleted), false);
+            assert_eq!(asked_answer(refusal), SubmitJobError::GroupWrite(local));
+        }
     }
 
     /// The holder's refusal of a run that writes the table bucket `lake` of its group.

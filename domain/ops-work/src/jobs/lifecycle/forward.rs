@@ -14,6 +14,7 @@ use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::SubmissionId;
 use aruna_core::structs::execution::job::input::plugin_tag;
+use aruna_core::structs::identity::group_delete::GroupWriteError;
 use tracing::{debug, warn};
 
 use super::admit::here::AcceptedSubmission;
@@ -154,6 +155,8 @@ impl Operation for ForwardSubmissionOperation {
             Err(SubmissionRefusal::Unauthorized) => SubmitJobError::AuthorityDenied,
             Err(SubmissionRefusal::Invalid { reason }) => SubmitJobError::InvalidWorkspace(reason),
             Err(SubmissionRefusal::TableBucket { bucket }) => SubmitJobError::TableBucket(bucket),
+            Err(SubmissionRefusal::GroupFrozen) => GroupWriteError::Frozen.into(),
+            Err(SubmissionRefusal::GroupDeleted) => GroupWriteError::Deleted.into(),
             Err(reason) => {
                 // Only these two prove that the holder committed nothing.
                 self.lost |= !matches!(
