@@ -1324,6 +1324,22 @@ async fn aside_opening_forgets() {
     }
 }
 
+// A build that stopped left its hold on the Git view of the document. The next one takes it away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn left_hold_goes() {
+    let (node, _) = revised_node(&revisions(&[true, true])).await;
+    let hold = document_job_key(document(1), Ulid::from_parts(1_002, 1));
+    let space = MATERIALIZATION_CAPTURE_KEYSPACE;
+    write_entries(
+        &node.storage,
+        vec![(space, hold.clone(), Vec::new().into())],
+    )
+    .await;
+    node.materialize(true).await;
+    assert_eq!(status_event(&node, document(1)), Ulid::from_parts(1_002, 1));
+    assert!(!MemoryStorage::rows(&node.storage).contains_key(&(space, hold)));
+}
+
 // A change that a device made and a checkpoint come after the last event too, also with a clock
 // behind it, so that the next change can name them as its base.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

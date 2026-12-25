@@ -858,11 +858,11 @@ fn plan_rows(
                 let old_index_delete = (MATERIALIZATION_JOB_KEYSPACE, ByteView::from(job_key));
                 let current = guard_status(snapshot, &planned, job.document_id);
                 if current.is_some_and(|current| job_superseded(current, &job, merge)) {
+                    let key = document_job_key(job.document_id, job.event_id);
                     plan.deletes.push(old_index_delete);
-                    plan.deletes.push((
-                        DOCUMENT_JOB_KEYSPACE,
-                        document_job_key(job.document_id, job.event_id),
-                    ));
+                    plan.deletes
+                        .push((MATERIALIZATION_CAPTURE_KEYSPACE, key.clone()));
+                    plan.deletes.push((DOCUMENT_JOB_KEYSPACE, key));
                     continue;
                 }
                 let attempts = job.attempts.saturating_add(1);

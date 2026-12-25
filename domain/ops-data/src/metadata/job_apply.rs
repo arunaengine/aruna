@@ -385,7 +385,8 @@ impl StagedGraph {
             validation_write: self.validation_write,
             merge: merges(&job.event),
             opens: job.opens,
-            held: false,
+            // Only a merge may have been built alone before, by a run that stopped.
+            held: merges(&job.event),
             create_ms: job.create_ms,
             capture: self.capture,
         };
