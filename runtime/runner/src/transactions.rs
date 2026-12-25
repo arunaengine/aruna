@@ -116,7 +116,8 @@ impl TransactionTracker {
             (
                 Some(TransactionEffect::Commit(txn_id)),
                 Event::Storage(StorageEvent::Error {
-                    error: StorageError::QueueFull | StorageError::CleanupCapacity,
+                    error:
+                        StorageError::QueueFull | StorageError::CleanupCapacity | StorageError::Closed,
                 }),
             ) => {
                 if self.states.contains_key(&txn_id) {
