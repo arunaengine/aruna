@@ -4,7 +4,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::crate_ids::encode_document;
 use aruna_core::id::NodeId;
+use aruna_core::metadata::api::CreateDocumentPayload;
 use aruna_core::metadata::{MetadataEffect, MetadataError};
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
@@ -268,10 +270,14 @@ impl WriteServeOperation {
                 document_id,
                 document_path,
                 public,
-                payload,
+                mut payload,
                 commit_message,
                 ..
             }) => {
+                // A repeated create of an older node must match the text that was stored.
+                if let CreateDocumentPayload::RoCrate { jsonld } = &mut payload {
+                    encode_document(jsonld);
+                }
                 let normalized = MetadataRegistryRecord::normalize_document_path(&document_path);
                 if normalized.is_empty() {
                     return done(reject(

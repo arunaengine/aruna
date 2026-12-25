@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::crate_ids::encode_document;
 use aruna_core::id_mint::IdMint;
 use aruna_core::metadata::api::CreateDocumentPayload;
 
@@ -184,7 +185,10 @@ impl Operation for CreateDocumentOperation {
 }
 
 impl CreateDocumentOperation {
-    pub fn new(config: CreateDocumentConfig) -> Self {
+    pub fn new(mut config: CreateDocumentConfig) -> Self {
+        if let CreateDocumentPayload::RoCrate { jsonld } = &mut config.payload {
+            encode_document(jsonld);
+        }
         let route_profile_status = match &config.payload {
             CreateDocumentPayload::Scaffold { .. } => Some(not_profiled_status(config.document_id)),
             CreateDocumentPayload::RoCrate { jsonld } if !submission_profile_tag(jsonld) => {

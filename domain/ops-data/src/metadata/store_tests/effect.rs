@@ -8,6 +8,7 @@ use aruna_core::metadata::MetadataBatch;
 use aruna_core::metadata::MetadataBatchSource;
 use aruna_core::metadata::MetadataCrateRequest;
 use aruna_core::metadata::MetadataGraphPolicy;
+use aruna_core::metadata::MetadataQuadOp;
 use aruna_core::metadata::MetadataRequestDurability;
 use aruna_core::metadata::protocol::{MetadataReadError, metadata_read_error};
 pub(super) fn memory_handle(storage: StorageHandle) -> (TempDir, DriverContext) {
@@ -266,6 +267,70 @@ async fn patch_reads_words() {
         let state = graph_state(&handle, &graph_iri).await;
         assert!(state.iter().all(|(held, ..)| !held.contains("flow")));
     }
+}
+
+#[tokio::test]
+async fn old_spelling_found() {
+    // An entry that was stored before ids were encoded is changed and removed under the id it has.
+    let graph_iri = "urn:fixture:aruna:rocrate:1.2";
+    let (_storage_dir, storage) = auth_storage();
+    let (_metadata_dir, handle) = memory_handle(storage);
+    let request = ApplyRoCrateRequest {
+        graph_iri: graph_iri.to_string(),
+        jsonld: ROCRATE_12.to_string(),
+        policy: MetadataGraphPolicy {
+            public: true,
+            permission_paths: Vec::new(),
+        },
+        durability: MetadataRequestDurability::Durable,
+        deterministic_actor: None,
+    };
+    send_metadata_effect(&handle, MetadataEffect::ApplyRoCrate { request }).await;
+    let plan = async |counter, source| {
+        let plan = MetadataEffect::PlanBatch {
+            graph_iri: graph_iri.to_string(),
+            actor: [2u8; 32],
+            counter,
+            source,
+        };
+        match send_metadata_effect(&handle, plan).await {
+            Event::Metadata(MetadataEvent::BatchPlanned { batch, .. }) => batch,
+            event => panic!("expected a planned batch, got {event:?}"),
+        }
+    };
+    let jsonld = r#"{"@id":"./scan[1].png","@type":"File","name":"scan"}"#.to_string();
+    let mut added = plan(1, MetadataBatchSource::UpsertDataEntity { jsonld }).await;
+    let old = |term: &mut String| *term = term.replace("%5B1%5D", "[1]");
+    for op in &mut added.ops {
+        if let MetadataQuadOp::Add {
+            subject, object, ..
+        } = op
+        {
+            old(subject);
+            old(object);
+        }
+    }
+    assert!(merge_into(&handle, graph_iri, &added).await);
+    let stored = async || -> Vec<String> {
+        let state = graph_state(&handle, graph_iri).await.into_iter();
+        let names = state.filter(|(subject, predicate, _)| {
+            subject.contains("scan") && predicate.ends_with("/name>")
+        });
+        names.map(|(_, _, name)| name).collect()
+    };
+    assert_eq!(stored().await, ["\"scan\""]);
+
+    let jsonld = r#"{"@id":"./scan[1].png","@type":"File","name":"new"}"#.to_string();
+    let changed = plan(2, MetadataBatchSource::UpsertDataEntity { jsonld }).await;
+    assert!(merge_into(&handle, graph_iri, &changed).await);
+    assert_eq!(stored().await, ["\"new\""]);
+
+    let id = "./scan[1].png".to_string();
+    let removal = plan(3, MetadataBatchSource::RemoveDataEntity { id }).await;
+    assert!(merge_into(&handle, graph_iri, &removal).await);
+    assert!(stored().await.is_empty());
+    let state = graph_state(&handle, graph_iri).await;
+    assert!(state.iter().all(|(subject, ..)| !subject.contains("scan")));
 }
 
 #[tokio::test]
