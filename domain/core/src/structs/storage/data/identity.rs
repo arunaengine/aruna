@@ -50,9 +50,15 @@ pub struct DataIdentity {
 
 impl DataIdentity {
     /// Reads every supported form: versioned ARN or its W3ID, content hash W3ID or ARN, global
-    /// id URLs and `s3://` URLs. The first location found wins.
+    /// id URLs and `s3://` URLs. The first location of the content URLs wins over that of the id,
+    /// which is an address and may hold `%20` where the key has a space.
     pub fn read(entity_id: &str, content_urls: &[String]) -> Self {
-        let mut identity = Self::default();
+        let mut identity = Self {
+            location: content_urls
+                .iter()
+                .find_map(|url| ObjectLocation::parse(url)),
+            ..Self::default()
+        };
         for value in std::iter::once(entity_id).chain(content_urls.iter().map(String::as_str)) {
             if let Ok(identifier) = W3idIdentifier::parse(value) {
                 match identifier {
@@ -238,6 +244,8 @@ mod tests {
         );
         let url = DataIdentity::read("s3://b/k/a.csv", &[]);
         assert_eq!((url.location, url.hash), (Some(location), None));
+        let spaced = DataIdentity::read("s3://b/a%20b", &["s3://b/a b".to_string()]);
+        assert_eq!(spaced.location.unwrap().key, "a b");
         let arn = format!(
             "arn:aruna:{}:{}:ch/blake3/{}",
             realm(),
