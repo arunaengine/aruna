@@ -19,7 +19,8 @@ use aruna_core::keyspaces::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::storage::backend_import::{
-    BackendImport, ExternalObject, ImportedObject, claim_key, object_key, version_key,
+    BackendImport, ExternalObject, ImportedObject, claim_key, names_version, object_key,
+    version_key,
 };
 use aruna_core::structs::storage::blob::{
     BackendLocation, BlobCleanupWork, BlobVersion, BlobVersionState, ManagedCopyKey,
@@ -33,7 +34,7 @@ use ulid::Ulid;
 
 use super::import_rows::{BackendRulesOperation, ImportRowsError};
 use super::migration::shared::MigrationError;
-use super::unify::{Duplicate, id_named};
+use super::unify::Duplicate;
 use crate::s3::usage::{StoredDelta, UsageCounterUpdate};
 use aruna_core::structs::storage::cleanup::schedule_cleanup_effect;
 
@@ -619,15 +620,11 @@ impl UnifyStageOperation {
 
     fn release_copy(&mut self, work: CopyWork) -> Turn<Unified> {
         let copy = &self.found.copies[work.at];
-        // A file named by its version's id was written by Aruna, so it goes without a backend
-        // version too.
-        let named = work.owner.is_some_and(|(import, version)| {
-            let rules: Vec<_> = (self.rules.iter())
-                .filter(|rule| rule.import_id == import)
-                .cloned()
-                .collect();
-            id_named(&rules, &copy.backend_path, version)
-        });
+        // Only a name `ReleaseRenamedOperation` accepts goes without a backend version; any
+        // other unversioned file stays and frees only its rows through reclaim.
+        let named = work
+            .owner
+            .is_some_and(|(_, version)| names_version(&copy.backend_path, version));
         let key = self.ids.mint(self.now_ms);
         let row = release(copy, work.provider, (work.owner, named), (self.now_ms, key))?;
         self.writes.push(row);
@@ -898,5 +895,118 @@ mod tests {
         ));
         let lost: Result<Unified, MigrationError> = Err(MigrationError::Io(IoError::Conflict));
         assert_eq!(unify.next(child(lost)), Ok(Next::Done(Unified::Changed)));
+    }
+
+    fn release_row(custom: &BackendImport, path: &str, version: Ulid) -> Row {
+        let mut copy = location(2);
+        copy.backend_path = path.to_string();
+        let found = Duplicate {
+            copies: vec![copy],
+            ..duplicate()
+        };
+        let mut stage = UnifyStageOperation::new("bucket", vec![custom.clone()], found, None, None);
+        stage.next_copy = 1;
+        let work = CopyWork {
+            at: 0,
+            provider: None,
+            owner: Some((custom.import_id, version)),
+            mine: VecDeque::new(),
+        };
+        let Ok(Next::Call(IoCall::Write(mut writes))) = stage.release_copy(work) else {
+            panic!("expected a release write");
+        };
+        assert_eq!(writes.len(), 1);
+        writes.remove(0)
+    }
+
+    #[test]
+    fn custom_pattern_releases() {
+        // A duplicate under a custom `{id}` pattern must actually release.
+        use crate::blob::release::{ReleaseFile, ReleaseRenamedOperation};
+        let version = Ulid::from_parts(2, 2);
+        let mut custom = rule();
+        custom.write_pattern = "{dir}{id}/{name}".to_string();
+        let path = format!("{version}/a.csv");
+        let (space, _, value) = release_row(&custom, &path, version);
+        if space == BLOB_CLEANUP_KEYSPACE {
+            let BlobCleanupWork::ReleaseRenamed {
+                location,
+                import_id,
+                version_id,
+                version,
+            } = BlobCleanupWork::from_bytes(&value).unwrap()
+            else {
+                panic!("expected a release work row");
+            };
+            let file = ReleaseFile {
+                location,
+                import_id,
+                version_id,
+                version,
+                has_blob: true,
+                purged: false,
+            };
+            let mut step = ReleaseRenamedOperation::new(file);
+            assert!(matches!(step.first(), Ok(Next::Call(_))));
+        } else {
+            assert_eq!(space, BLOB_RECLAIM_KEYSPACE);
+        }
+    }
+
+    #[test]
+    fn other_id_kept() {
+        // An unversioned file carrying another version's id is never scheduled for deletion.
+        use crate::blob::release::{ReleaseFile, ReleaseRenamedOperation};
+        let version = Ulid::from_parts(2, 2);
+        let other = Ulid::from_parts(9, 9);
+        let mut custom = rule();
+        custom.write_pattern = "{dir}{id}/{name}".to_string();
+        for path in [
+            format!("raw/{other}_a.csv"),
+            format!("raw/a.csv~{other}"),
+            format!("{other}/a.csv"),
+        ] {
+            let (space, _, _) = release_row(&custom, &path, version);
+            assert_eq!(space, BLOB_RECLAIM_KEYSPACE, "{path}");
+            let mut copy = location(2);
+            copy.backend_path = path;
+            let file = ReleaseFile {
+                location: copy,
+                import_id: custom.import_id,
+                version_id: version,
+                version: String::new(),
+                has_blob: true,
+                purged: false,
+            };
+            let mut step = ReleaseRenamedOperation::new(file);
+            assert_eq!(step.first(), Ok(Next::Done(true)));
+        }
+        // A file carrying the released version's own id in Aruna's slot still deletes.
+        for path in [
+            format!("raw/{version}_a.csv"),
+            format!("raw/a.csv~{version}"),
+        ] {
+            let (space, _, value) = release_row(&custom, &path, version);
+            assert_eq!(space, BLOB_CLEANUP_KEYSPACE, "{path}");
+            let BlobCleanupWork::ReleaseRenamed {
+                location,
+                import_id,
+                version_id,
+                version,
+            } = BlobCleanupWork::from_bytes(&value).unwrap()
+            else {
+                panic!("expected a release work row");
+            };
+            let file = ReleaseFile {
+                location,
+                import_id,
+                version_id,
+                version,
+                has_blob: true,
+                purged: false,
+            };
+            let mut step = ReleaseRenamedOperation::new(file);
+            assert!(matches!(step.first(), Ok(Next::Call(_))));
+        }
     }
 }
