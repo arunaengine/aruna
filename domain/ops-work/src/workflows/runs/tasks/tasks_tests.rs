@@ -1777,6 +1777,27 @@ fn keeps_normal_run() {
     );
 }
 
+// Stopping a run passes over any number of tasks without a job on a small stack.
+#[test]
+fn stops_large_scatter() {
+    let run = sample_run();
+    let key = task_key_of(&start_task().task_key_seed);
+    let mut waiting = task_record(&run, &start_task(), &key, RunState::Cancelled);
+    waiting.task_key = key;
+    let mut stop = StopTasksOperation::new(run.clone(), (run.node_id, run.realm_id), None);
+    let thread = std::thread::Builder::new().stack_size(256 * 1024);
+    let stopped = thread.spawn(move || {
+        stop.first().expect("the tasks are read");
+        stop.next(child(Ok::<_, CatalogError>(vec![waiting; 20_000])))
+    });
+    let stopped = stopped.expect("a thread").join().expect("no overflow");
+    let none = Vec::new();
+    assert_eq!(
+        stopped,
+        Ok(Next::Done(HostRpcResult::StopOrphans { stopped: none }))
+    );
+}
+
 // When task numbers swap places after a break, each task takes its own side row by content key,
 // keeps the old job's folder, and preserves start and end times.
 #[test]
@@ -2259,7 +2280,7 @@ fn recovers_pruned_job() {
         let submitted = miss_op
             .next(child(Ok::<_, CatalogError>(run.clone())))
             .expect("submits fresh");
-        let fresh_key = format!("{}/1", child_key(run.run_id, &key, 1, 1));
+        let fresh_key = format!("{}/restart/1", child_key(run.run_id, &key, 1, 1));
         assert!(
             format!("{submitted:?}").contains(&fresh_key),
             "{submitted:?}"
@@ -2289,9 +2310,10 @@ fn keeps_three_starts() {
     start.staged_files.clear();
     let key = task_key_of(&start.task_key_seed);
 
-    for (attempts, expected_name, suffix) in
-        [(2, "run-1-1.restart1", "/1"), (3, "run-1-1.restart2", "/2")]
-    {
+    for (attempts, expected_name, suffix) in [
+        (2, "run-1-1.restart1", "/restart/1"),
+        (3, "run-1-1.restart2", "/restart/2"),
+    ] {
         let mut run = sample_run();
         run.attempts = attempts;
         let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));

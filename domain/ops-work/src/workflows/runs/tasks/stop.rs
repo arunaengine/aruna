@@ -184,6 +184,8 @@ impl Operation for StopTasksOperation {
                         name.as_ref()
                             .is_none_or(|name| named_match(self.run.run_id, name, task))
                     })
+                    // A large scatter has many thousands of tasks that never got a job.
+                    .filter(|task| task.child_job_id.is_some() || stored_key(task).is_some())
                     .collect();
                 if name.is_none() && self.run.attempts > 1 {
                     self.step = StopStep::Side(tasks);

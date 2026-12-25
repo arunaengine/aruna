@@ -48,7 +48,8 @@ pub(super) fn job_key(
     let key = child_key(run_id, task_key, occurrence, attempt);
     match split_restarts(name).1 {
         0 => key,
-        restarts => format!("{key}/{restarts}"),
+        // A number alone is what a submission adds to reach a family that its node holds.
+        restarts => format!("{key}/restart/{restarts}"),
     }
 }
 
