@@ -1,0 +1,340 @@
+//! Applies the days of an applet's guest policy: keeps the note since when they are shown and
+//! deletes the files of guests with their receipts once those days are over.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use aruna_core::applet::expiry::{GuestNote, note_key};
+use aruna_core::applet::record::{
+    Applet, Lifecycle, SubmissionReceipt, applet_key, submission_prefix,
+};
+use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
+use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::id_mint::IdMint;
+use aruna_core::keyspaces::{APPLETS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
+use aruna_core::operation::Operation;
+use aruna_core::rows::{PrefixPages, decode, decoded, encoded_row, read_row, values};
+use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
+use aruna_core::structs::identity::admin_audit::{AdminAuditAction, AdminAuditRecord};
+use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::blob::{BlobVersion, BucketInfo, VersionKey};
+use aruna_core::structs::storage::release::MembershipQuery;
+use aruna_core::types::{Key, KeySpace, Value};
+use aruna_core::user::id::UserId;
+use aruna_ops_data::transfer::unpinned::{
+    PurgeOutcome, PurgeVersionsError, PurgeVersionsInput, PurgeVersionsOperation,
+};
+use ulid::Ulid;
+
+use super::AppletError;
+use super::identity::identity_ids;
+
+/// Rows one page reads.
+const PAGE: usize = 256;
+/// A pass reads no further page once it deleted this many files.
+const PASS_FILES: usize = 1000;
+
+/// Keeps the note of one hosted applet and deletes what is due, as a person's permanent delete
+/// does; answers the number of files. What a guard keeps is silently tried again by later passes.
+#[derive(Debug, PartialEq)]
+pub struct ExpireGuestsOperation {
+    applet: Applet,
+    account: UserId,
+    now_ms: u64,
+    ids: IdMint,
+    note: GuestNote,
+    /// The record and note rows each delete must still find, so a raised number stops the pass.
+    fences: Vec<(KeySpace, Key, Option<Value>)>,
+    receipts: PrefixPages,
+    due: Vec<(Key, SubmissionReceipt)>,
+    /// The due receipts of the bucket at hand.
+    batch: Vec<(Key, SubmissionReceipt)>,
+    runs: PrefixPages,
+    /// The rows of the unfinished runs as text.
+    working: Vec<String>,
+    last_page: bool,
+    deleted: usize,
+    step: Step,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Record,
+    Receipts,
+    Runs,
+    Bucket(String),
+    Versions(String, BucketInfo, Vec<MembershipQuery>),
+    Purge,
+    Receipted,
+    /// The write of the changed note or of the audit row, after which the pass ends.
+    Written,
+}
+
+type Turn = Result<Next<usize>, AppletError>;
+type PurgeOutcomes = Vec<(MembershipQuery, PurgeOutcome)>;
+
+impl Operation for ExpireGuestsOperation {
+    type Output = usize;
+    type Error = AppletError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Turn {
+        let id = self.applet.applet_id;
+        let rows = [applet_key(id), note_key(id)].map(|key| (APPLETS_KEYSPACE, key));
+        Ok(Next::Call(IoCall::Read(rows.into())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, Step::Written) {
+            Step::Record => self.record_read(values(result)?),
+            Step::Receipts => self.receipts_read(result),
+            Step::Runs => self.runs_read(result),
+            Step::Bucket(bucket) => self.bucket_read(bucket, result.child()?),
+            Step::Versions(bucket, info, files) => {
+                self.purge((bucket, info), files, result.values()?)
+            }
+            Step::Purge => self.purged(result.child()?),
+            Step::Receipted => {
+                result.done()?;
+                self.next_bucket()
+            }
+            Step::Written => {
+                result.done()?;
+                Ok(Next::Done(self.deleted))
+            }
+        }
+    }
+}
+
+impl ExpireGuestsOperation {
+    pub fn new(applet: &Applet, realm_id: RealmId, now_ms: u64) -> Self {
+        let prefix = submission_prefix(applet.applet_id);
+        Self {
+            applet: applet.clone(),
+            account: identity_ids(applet, realm_id).0,
+            now_ms,
+            ids: IdMint::new(0),
+            note: GuestNote::default(),
+            fences: Vec::new(),
+            receipts: PrefixPages::new(APPLETS_KEYSPACE, prefix, PAGE),
+            due: Vec::new(),
+            batch: Vec::new(),
+            runs: PrefixPages::new(WORKFLOW_RUN_KEYSPACE, Vec::new(), PAGE),
+            working: Vec::new(),
+            last_page: false,
+            deleted: 0,
+            step: Step::Record,
+        }
+    }
+
+    /// Without guests, and with 0 days, the last number goes on. A pass that changes the note
+    /// deletes nothing.
+    fn record_read(&mut self, [record, note]: [Option<Value>; 2]) -> Turn {
+        let id = self.applet.applet_id;
+        let applet = record.as_deref().map(Applet::from_bytes).transpose()?;
+        let Some(applet) = applet.filter(|applet| applet.lifecycle != Lifecycle::TakenDown) else {
+            return Ok(Next::Done(0));
+        };
+        self.note = (note.as_deref().map(decode).transpose()?).unwrap_or_default();
+        let days = applet.guests.map_or(0, |policy| policy.expiry_days);
+        if days > 0 && self.note.show(days, self.now_ms) {
+            let row = encoded_row(APPLETS_KEYSPACE, note_key(id), &self.note)?;
+            return Ok(Next::Call(IoCall::Write(vec![row])));
+        }
+        self.fences = vec![
+            (APPLETS_KEYSPACE, applet_key(id), record),
+            (APPLETS_KEYSPACE, note_key(id), note),
+        ];
+        self.last_page = !self.is_due(0);
+        self.next_bucket()
+    }
+
+    fn is_due(&self, at_ms: u64) -> bool {
+        (self.note.due_at(at_ms)).is_some_and(|due_ms| due_ms <= self.now_ms)
+    }
+
+    /// Takes the due receipts of the next bucket, else reads the next page, else ends.
+    fn next_bucket(&mut self) -> Turn {
+        if let Some((_, receipt)) = self.due.first() {
+            let bucket = receipt.bucket.clone();
+            (self.batch, self.due) = (std::mem::take(&mut self.due).into_iter())
+                .partition(|(_, receipt)| receipt.bucket == bucket);
+            self.step = Step::Bucket(bucket.clone());
+            return Ok(Next::Call(IoCall::child(GetBucketOperation::new(bucket))));
+        }
+        if self.last_page || self.deleted >= PASS_FILES {
+            return self.audit();
+        }
+        self.step = Step::Receipts;
+        Ok(Next::Call(self.receipts.call()))
+    }
+
+    /// Receipts lie in the order of their versions, so a page with one that is not due is the
+    /// last one.
+    fn receipts_read(&mut self, result: IoResult) -> Turn {
+        let rows = self.receipts.take(result)?;
+        self.last_page = self.receipts.done();
+        for (key, value) in rows {
+            let receipt = SubmissionReceipt::from_bytes(&value)?;
+            match self.is_due(receipt.created_at_ms) {
+                true if receipt.guest => self.due.push((key, receipt)),
+                due => self.last_page |= !due,
+            }
+        }
+        match self.due.is_empty() || self.runs.done() {
+            true => self.skip_running(),
+            false => {
+                self.step = Step::Runs;
+                Ok(Next::Call(self.runs.call()))
+            }
+        }
+    }
+
+    fn runs_read(&mut self, result: IoResult) -> Turn {
+        for (_, value) in self.runs.take(result)? {
+            if !WorkflowRunRecord::from_bytes(&value)?.state.is_terminal() {
+                (self.working).push(String::from_utf8_lossy(&value).into_owned());
+            }
+        }
+        if self.runs.done() {
+            return self.skip_running();
+        }
+        self.step = Step::Runs;
+        Ok(Next::Call(self.runs.call()))
+    }
+
+    /// A run names its files in its inputs, values, output or pins, so a row that holds the
+    /// folder name of a guest anywhere keeps all files of that guest.
+    fn skip_running(&mut self) -> Turn {
+        let working = &self.working;
+        (self.due)
+            .retain(|(_, receipt)| !working.iter().any(|run| run.contains(&receipt.pseudonym)));
+        self.next_bucket()
+    }
+
+    fn bucket_read(&mut self, bucket: String, info: Result<BucketInfo, GetBucketError>) -> Turn {
+        let info = match info {
+            Ok(info) if info.group_id == self.applet.group_id && info.distribution.is_none() => {
+                info
+            }
+            // The files went with their bucket.
+            Err(GetBucketError::NotFound) => return self.drop_receipts(&[]),
+            // A distributed bucket refuses each delete of a single version.
+            _ => return self.next_bucket(),
+        };
+        let receipts = self.batch.iter().map(|(_, receipt)| receipt);
+        let mut files: Vec<_> = receipts.flat_map(handed_in).collect();
+        files.sort_by_key(|file| file.version_id);
+        files.dedup();
+        let mut reads = Vec::with_capacity(files.len());
+        for file in &files {
+            let key = VersionKey::new(&bucket, &file.key, file.version_id).to_bytes()?;
+            reads.push((BLOB_VERSIONS_KEYSPACE, key.into()));
+        }
+        self.step = Step::Versions(bucket, info, files);
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    /// Only versions that the applet's own account wrote come from a guest; the others stay.
+    fn purge(
+        &mut self,
+        (bucket, info): (String, BucketInfo),
+        files: Vec<MembershipQuery>,
+        rows: Vec<Option<Value>>,
+    ) -> Turn {
+        let mut candidates = Vec::new();
+        for (file, row) in files.into_iter().zip(rows) {
+            let version = row.as_deref().map(BlobVersion::from_bytes).transpose()?;
+            if version.is_some_and(|version| version.created_by == self.account) {
+                candidates.push(file);
+            }
+        }
+        let realm_id = self.account.realm_id;
+        self.step = Step::Purge;
+        Ok(Next::Call(IoCall::child(PurgeVersionsOperation::new(
+            PurgeVersionsInput {
+                realm_id,
+                node_id: self.applet.host_node,
+                bucket,
+                info,
+                // The nil user only names the deleter; it is never authorized for anything.
+                auth: AuthContext::new(UserId::nil(realm_id), realm_id),
+                candidates,
+                fences: self.fences.clone(),
+                table: None,
+            },
+        ))))
+    }
+
+    fn purged(&mut self, outcomes: Result<PurgeOutcomes, PurgeVersionsError>) -> Turn {
+        let Ok(outcomes) = outcomes else {
+            return self.next_bucket();
+        };
+        let (gone, kept): (Vec<_>, Vec<_>) =
+            (outcomes.into_iter()).partition(|(_, outcome)| *outcome == PurgeOutcome::Purged);
+        self.deleted += gone.len();
+        let kept: Vec<_> = kept.into_iter().map(|(file, _)| file).collect();
+        self.drop_receipts(&kept)
+    }
+
+    /// Drops each receipt of the batch that has no file among `kept`.
+    fn drop_receipts(&mut self, kept: &[MembershipQuery]) -> Turn {
+        let gone = (self.batch.drain(..))
+            .filter(|(_, receipt)| !handed_in(receipt).any(|file| kept.contains(&file)))
+            .map(|(key, _)| (APPLETS_KEYSPACE, key));
+        self.step = Step::Receipted;
+        Ok(Next::Call(IoCall::Delete(gone.collect())))
+    }
+
+    /// One row of the group's audit trail for a pass that deleted something, without file names.
+    fn audit(&mut self) -> Turn {
+        if self.deleted == 0 {
+            return Ok(Next::Done(0));
+        }
+        let action = AdminAuditAction::GuestFilesDeleted {
+            applet_id: self.applet.applet_id,
+            files: self.deleted as u64,
+        };
+        let audit_id = self.ids.mint(self.now_ms);
+        let mut row = AdminAuditRecord::new(audit_id, action, self.account, self.account);
+        row.group_id = Some(self.applet.group_id);
+        Ok(Next::Call(IoCall::Write(row.entries()?)))
+    }
+}
+
+/// Reads the first moment at which this node may delete files of an applet's guests; `None` when
+/// guests were never on, or when another node hosts the applet.
+#[derive(Debug, PartialEq)]
+pub struct FirstDeletionOperation(pub Ulid);
+
+impl Operation for FirstDeletionOperation {
+    type Output = Option<u64>;
+    type Error = AppletError;
+
+    fn first(&mut self) -> Result<Next<Option<u64>>, AppletError> {
+        Ok(Next::Call(read_row(APPLETS_KEYSPACE, note_key(self.0))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<u64>>, AppletError> {
+        let note = decoded::<GuestNote>(result)?;
+        Ok(Next::Done(note.and_then(|note| note.due_at(0))))
+    }
+}
+
+/// The hand-in itself and the uploads its form names. A guest wrote those names, so only files
+/// directly beside the form count, which leaves out the results of runs.
+fn handed_in(receipt: &SubmissionReceipt) -> impl Iterator<Item = MembershipQuery> + '_ {
+    let folder = |key: &str| key.rsplit_once('/').map(|(folder, _)| folder.to_string());
+    let own = folder(&receipt.key);
+    let named = (receipt.files.iter())
+        .filter(move |file| file.bucket == receipt.bucket && folder(&file.key) == own)
+        .map(|file| (&file.key, file.version_id));
+    let files = std::iter::once((&receipt.key, receipt.version_id)).chain(named);
+    files.map(|(key, version_id)| MembershipQuery {
+        key: key.clone(),
+        version_id,
+    })
+}
