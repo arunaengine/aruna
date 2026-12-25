@@ -237,7 +237,8 @@ impl GrantValidOperation {
         }
     }
 
-    /// Checks revocation, cutoffs and the linked login: a job outlives its token by at most
+    /// Checks revocation, the cutoff of all access and the linked login. The cutoff that a sign-out
+    /// moves when the revocation list is full ends no job. A job outlives its token by at most
     /// [`LASTING_GRANT_SECS`], the time its revocation and cutoff entries stay live.
     pub fn lasting(mut self) -> Self {
         self.lasting = true;
@@ -271,7 +272,13 @@ impl Operation for GrantValidOperation {
         };
         let now = now_secs(self.now_ms);
         let issued = self.grant.issued_at_secs;
-        let cut = |user: &UserId| (config.session_cutoff(user, now)).is_some_and(|at| issued < at);
+        let cut = |user: &UserId| {
+            let cutoff = match self.lasting {
+                true => config.user_cutoff(user, now),
+                false => config.session_cutoff(user, now),
+            };
+            cutoff.is_some_and(|at| issued < at)
+        };
         if config.token_revoked(&self.grant.token_hash, now) || cut(&self.user_id) {
             return Ok(Next::Done(false));
         }

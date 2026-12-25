@@ -432,11 +432,13 @@ pub async fn get_run(
     path = "/compute/workflow-runs/{run_id}",
     tag = "compute/workflow-runs",
     summary = "Delete a workflow run",
-    description = r#"Deletes an ended run with its tasks, events and run log.
+    description = r#"Deletes an ended run with its tasks, events and run log on this node.
 
 **Authentication**: realm bearer token with WRITE on the group's workflows.
 
 **Behavior**
+- Only this node's rows are removed, copies on other nodes stay. They go with the retention of the
+  run, except for a run whose end is `unknown`.
 - The files the run wrote stay in their buckets.
 
 **Errors**

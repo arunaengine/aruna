@@ -737,6 +737,8 @@ fn pins_transport_docs() {
                     | "/shares/visit/uploads"
                     | "/edge/v1/applets/{applet_id}/uploads"
                     | "/data/vfs/smb/tunnel"
+                    | "/federation/imports"
+                    | "/federation/exports/{job_id}/push"
                     | "/data/buckets/{bucket}/tables/import/preview"
                     | "/data/buckets/{bucket}/tables/{namespace}/{table}/import"
                     | "/data/buckets/{bucket}/tables/{namespace}/{table}/collect"
@@ -1291,5 +1293,41 @@ fn tes_refusal_examples() {
         let media = &responses[status.to_string()]["content"]["application/json"];
         assert_eq!(media["example"]["status_code"], json!(status), "{status}");
         assert_eq!(media["example"]["msg"], json!(message), "{status}");
+    }
+}
+
+#[test]
+fn documents_query_refusals() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    for (path, method, statuses) in [
+        (
+            "/data/buckets/{bucket}/objects/inspect",
+            "get",
+            &["504"][..],
+        ),
+        ("/data/buckets/{bucket}/sql", "post", &["409", "504"][..]),
+        (
+            "/data/buckets/{bucket}/tables/import/preview",
+            "post",
+            &["422", "504"][..],
+        ),
+        (
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/inspect",
+            "get",
+            &["422", "504"][..],
+        ),
+        (
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/export",
+            "get",
+            &["422", "504"][..],
+        ),
+    ] {
+        let responses = &doc["paths"][path][method]["responses"];
+        for status in statuses {
+            assert!(
+                responses.get(status).is_some(),
+                "{method} {path} missing {status}"
+            );
+        }
     }
 }

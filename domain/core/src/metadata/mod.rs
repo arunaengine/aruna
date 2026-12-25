@@ -269,6 +269,19 @@ impl MetadataEventRecord {
             MetadataEventPayload::Scaffold { .. } | MetadataEventPayload::RoCrate { .. }
         )
     }
+
+    /// Whether the event closes its document: a create or a save of the whole crate that is private.
+    /// A private change of a part only repeats what its author knew.
+    pub fn closes(&self) -> bool {
+        let saved = matches!(
+            &self.payload,
+            MetadataEventPayload::ApplyBatch {
+                authored: MetadataBatchSource::ReplaceRoCrate { .. },
+                ..
+            }
+        );
+        !self.record.public && (saved || self.is_create())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

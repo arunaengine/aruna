@@ -11,7 +11,7 @@ use std::{io::ErrorKind, path::Path};
 use aruna_blob::git::GitStore;
 use aruna_storage::snapshot::{
     BACKUP_SOCKET, GIT_KEYSPACE, PREFIXES, SnapshotError, SnapshotStats, SnapshotWriter,
-    consistent_snapshots,
+    consistent_snapshots, skips_git,
 };
 #[cfg(unix)]
 use {
@@ -58,7 +58,7 @@ pub fn write_backup(
         let id = name.strip_suffix(".git")?.parse::<ulid::Ulid>().ok()?;
         Some(sources.git.as_deref()?.hold_repository(id))
     };
-    writer.tree(&sources.git_root, |name| name.ends_with(".lock"), hold)?;
+    writer.tree(&sources.git_root, skips_git, hold)?;
     writer.end_keyspace()?;
     let (_, stats) = writer.finish()?;
     Ok(stats)
@@ -258,6 +258,42 @@ mod tests {
             matches!(written, Ok(Ok(Err(_)))),
             "a stalled write did not fail"
         );
+    }
+
+    // Each repository links its receive hook to the program of the node. A branch may have the name
+    // of that link.
+    #[cfg(unix)]
+    #[test]
+    fn backup_skips_hook() {
+        use aruna_core::git::GitEffect;
+        use aruna_core::structs::identity::realm::RealmId;
+        use aruna_core::user::id::UserId;
+
+        let root = tempfile::tempdir().unwrap();
+        let sources = open_sources(root.path());
+        let id = ulid::Ulid::from(7_u128);
+        let user = UserId::nil(RealmId::from_bytes([1; 32]));
+        let store = sources.git.clone().unwrap();
+        // The backup blocks its thread, so only this step runs on a runtime.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let made = store.execute(GitEffect::Initialize(id), user);
+        runtime.block_on(made).unwrap();
+        let repository = root.path().join(format!("git/{id}.git"));
+        assert!(repository.join("hooks/pre-receive").is_symlink());
+        let branch = "refs/heads/hooks/pre-receive";
+        std::fs::create_dir_all(repository.join("refs/heads/hooks")).unwrap();
+        std::fs::write(repository.join(branch), "branch\n").unwrap();
+
+        let mut bytes = Vec::new();
+        write_backup(&mut bytes, &sources, 1).unwrap();
+        let entries = git_entries(&bytes);
+        let holds = |path: &str| {
+            entries
+                .iter()
+                .any(|(key, _)| *key == format!("{id}.git/{path}"))
+        };
+        assert!(holds("HEAD") && holds(branch));
+        assert!(!holds("hooks/pre-receive"));
     }
 
     #[test]

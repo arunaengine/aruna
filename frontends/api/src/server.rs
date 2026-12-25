@@ -39,6 +39,8 @@ const TIMEOUT_EXEMPT_ROUTES: &[&str] = &[
     "/shares/visit/uploads",
     "/edge/v1/applets/{applet_id}/uploads",
     "/data/vfs/smb/tunnel",
+    "/federation/imports",
+    "/federation/exports/{job_id}/push",
     // Table work runs several workers in a row, each with its own deadline of up to 300 s;
     // a cut between two of them leaves a table created, collected or committed in part.
     "/data/buckets/{bucket}/tables/import/preview",
@@ -403,6 +405,10 @@ mod tests {
         assert!(is_exempt(Some(
             "/api/v1/edge/v1/applets/{applet_id}/uploads"
         )));
+        // Both move a whole crate between two realms, with a limit of their own.
+        assert!(is_exempt(Some("/api/v1/federation/imports")));
+        assert!(is_exempt(Some("/api/v1/federation/exports/{job_id}/push")));
+        assert!(!is_exempt(Some("/api/v1/federation/exports")));
         assert!(!is_exempt(Some("/api/v1/metadata/rocrate/imports")));
         assert!(!is_exempt(None));
     }
@@ -517,6 +523,65 @@ mod tests {
         let duration = "aruna_http_request_duration_seconds_count\
                         {interface=\"rest\",op=\"/api/v1/access/onboarding/bootstrap\"} 1";
         assert!(body.contains(duration), "{body}");
+    }
+
+    /// A text of the documented size passes the transport and reaches its route.
+    #[tokio::test]
+    async fn takes_full_text() {
+        use crate::rate_limit::ApiRateLimits;
+        use aruna_core::structs::identity::auth::{Actor, SessionKind};
+        use aruna_core::user::id::UserId;
+        use aruna_ops_identity::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
+        use aruna_ops_identity::session::create::{CreateSessionConfig, CreateSessionOperation};
+        use aruna_runner::driver::drive;
+        let (state, router) = node_router(true, ApiRateLimits::default()).await;
+        let realm_id = state.get_realm_id();
+        let realm = CreateRealmConfig {
+            actor: Actor {
+                node_id: state.get_node_id(),
+                user_id: UserId::nil(realm_id),
+                realm_id,
+            },
+            realm_description: "Realm".to_string(),
+            oidc_providers: Vec::new(),
+            node_location: None,
+            node_weight: None,
+            node_labels: Default::default(),
+        };
+        drive(CreateRealmOperation::new(realm), &state.get_ctx())
+            .await
+            .unwrap();
+        let now = aruna_core::time::unix_timestamp_secs();
+        let session = CreateSessionOperation::new(CreateSessionConfig {
+            time: now,
+            expiry: now + 600,
+            user_id: UserId::local(ulid::Ulid::from_bytes([9u8; 16]), realm_id),
+            realm_id,
+            node_capabilities: state.node_capabilities().clone(),
+            kind: SessionKind::Portal,
+            label: None,
+            name: None,
+            restrictions: None,
+            via: None,
+            auth_time: None,
+            cutoff: None,
+        });
+        let created = drive(session, &state.get_ctx()).await.unwrap();
+        let bearer = format!("Bearer {}", created.token.expose());
+        let text_body = serde_json::json!({
+            "key": "a.txt",
+            "text": "a".repeat(1024 * 1024),
+        })
+        .to_string();
+        let text_request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/data/buckets/missing/objects/text")
+            .header(header::AUTHORIZATION, &bearer)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(text_body))
+            .unwrap();
+        let text_response = router.oneshot(text_request).await.unwrap();
+        assert_eq!(text_response.status(), StatusCode::NOT_FOUND);
     }
 
     /// The composed router of a fresh in-memory node, a management node when `management` is set.

@@ -83,6 +83,9 @@ fn stopped_node(root: &Path) -> BundleSources {
     std::fs::create_dir_all(repo.join("refs/heads")).unwrap();
     std::fs::write(repo.join("refs/heads/main"), "abc\n").unwrap();
     std::fs::write(repo.join("index.lock"), "partial").unwrap();
+    std::fs::create_dir(repo.join("hooks")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/run/aruna", repo.join("hooks/pre-receive")).unwrap();
     let blobs = data.join("blobstore/aruna-1/objects");
     std::fs::create_dir_all(&blobs).unwrap();
     std::fs::write(blobs.join("blob.lock"), BLOB).unwrap();
@@ -144,6 +147,7 @@ fn restores_whole_node() {
         b"abc\n"
     );
     assert!(!repo.join("index.lock").exists(), "Git locks stay behind");
+    assert!(repo.join("hooks").is_dir() && !repo.join("hooks/pre-receive").is_symlink());
     let blob = target.join("blobstore/aruna-1/objects/blob.lock");
     assert_eq!(
         std::fs::read(blob).unwrap(),

@@ -274,13 +274,17 @@ pub async fn patch_workflow(
 **Authentication**: realm bearer token with WRITE on the group's workflows.
 
 **Behavior**
-- A second delete answers 404."#,
+- A second delete answers 404.
+- A workflow stays while a run of it on this node has not ended, or while an automation that is
+  active, paused or waits for approval runs it. For a public workflow the automations of other
+  groups count too; they cannot use it any more once its visibility is `group`."#,
     params(("workflow_id" = String, Path, description = "Workflow id, as a 26-character ULID")),
     responses(
         (status = 204, description = "The workflow is deleted"),
         (status = 400, description = "The id is not a ULID", body = ErrorResponse),
         (status = 403, description = "The caller sees the workflow but may not delete it", body = ErrorResponse),
-        (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse)
+        (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
+        (status = 409, description = "A run or an automation still needs the workflow", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -291,7 +295,7 @@ pub async fn delete_workflow(
 ) -> ServerResult<StatusCode> {
     let workflow_id = ulid(&workflow_id, "workflow_id")?;
     drive(
-        DeleteWorkflowOperation::new(&auth, workflow_id),
+        DeleteWorkflowOperation::new((&auth, state.get_node_id()), workflow_id),
         &state.get_ctx(),
     )
     .await

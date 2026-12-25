@@ -886,6 +886,37 @@ async fn removal_reports_success() {
     assert_eq!(std::fs::read(trashed).unwrap(), b"local");
 }
 
+// A removal the device refuses leaves the entry alone and answers an error, never 200.
+#[tokio::test]
+async fn refused_remove_errors() {
+    let (fixture, _fired) = local_setup().await;
+    let root = tempfile::tempdir().unwrap();
+    let id = Ulid::from_bytes([33u8; 16]);
+    let path = root.path().to_str().unwrap();
+    let folder = sample_folder(id, &fixture, path, FolderState::Active);
+    seed_row(&fixture.state, folder_entry(&folder).unwrap()).await;
+    let base = base_entry(id, "missing.txt", &sample_base()).unwrap();
+    seed_row(&fixture.state, base).await;
+    let expected = ExpectedBytes {
+        fingerprint: "fp".to_string(),
+        blake3: hex_hash(&[1u8; 32]),
+        remote_version: None,
+    };
+    let error = act_on_entry(
+        State(fixture.state.clone()),
+        OwnerAuth(owner_auth(&fixture)),
+        Path((id.to_string(), "missing.txt".to_string())),
+        JsonBody(EntryActionRequest {
+            action: EntryAction::RemoveLocal,
+            expected: Some(expected),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::CONFLICT);
+    assert!(error.to_string().contains("Missing"), "{error}");
+}
+
 #[tokio::test]
 async fn folder_action_guard() {
     let fixture = setup().await;
@@ -1047,4 +1078,42 @@ async fn owner_keeps_faults() {
     let auth = Some(owner_auth(&mgmt));
     let status = send_json(route, mgmt.state.clone(), auth, post(valid)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// A container job goes on through the stop of a wipe, so nothing is erased. The answer names
+// that job instead of promising an erased device.
+#[tokio::test]
+async fn wipe_names_jobs() {
+    use crate::routes::device::wipe::{WipeDeviceRequest, wipe_device};
+    use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobId};
+    let fixture = setup().await;
+    let auth = owner_auth(&fixture);
+    let state = Arc::into_inner(fixture.state).expect("the only holder of the state");
+    let wipe = Arc::new(aruna_core::device_wipe::DeviceWipe::new(
+        Vec::new(),
+        Vec::new(),
+    ));
+    let state = Arc::new(state.with_device_wipe(wipe.clone()));
+    let ask = async || {
+        let request = WipeDeviceRequest {
+            confirm_node_id: state.get_node_id().to_string(),
+        };
+        let (auth, body) = (OwnerAuth(auth.clone()), JsonBody(request));
+        let answer = wipe_device(State(state.clone()), auth, body).await;
+        answer.unwrap().1.0
+    };
+    let runtime = state.jobs_runtime();
+    let [import, container] = [[1; 16], [2; 16]].map(JobId::from_bytes);
+
+    runtime.register_test_execution(import, JobExecutionClass::InProcess);
+    let answer = ask().await;
+    assert_eq!((answer.exit_code, answer.incomplete_reason), (79, None));
+    assert!(!wipe.keeps_roots());
+    runtime.register_test_execution(container, JobExecutionClass::ExternalAttempt);
+    let answer = ask().await;
+    assert_eq!(answer.exit_code, 80);
+    assert!(wipe.keeps_roots());
+    let reason = answer.incomplete_reason.expect("the reason");
+    assert!(reason.contains(&container.to_string()), "{reason}");
+    assert!(!reason.contains(&import.to_string()), "{reason}");
 }

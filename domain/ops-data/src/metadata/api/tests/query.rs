@@ -398,6 +398,22 @@ fn query_validation_enforces() {
 }
 
 #[test]
+fn invalid_query_explains() {
+    let parsed = ensure_query_form("SELECT ?s WHERE {").unwrap_err();
+    assert!(
+        matches!(parsed, MetadataApiError::InvalidQuery(ref message) if !message.is_empty()),
+        "{parsed:?}"
+    );
+    let mapped = super::super::map_query_error(MetadataError::InvalidInput(
+        "prefix schema is not declared".to_string(),
+    ));
+    assert_eq!(
+        mapped,
+        MetadataApiError::InvalidQuery("prefix schema is not declared".to_string())
+    );
+}
+
+#[test]
 fn partition_query_widest() {
     // Tie fetches raise LIMIT up to the row limit, so the widest partition text must still fit.
     let query = |fill: usize| {

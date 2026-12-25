@@ -635,3 +635,22 @@ fn reference_reads_mapped() {
         Some(http::StatusCode::SERVICE_UNAVAILABLE)
     );
 }
+
+#[test]
+fn hides_internal_error() {
+    let error = ListBucketError::StorageError(StorageError::ReadError("secret path".to_string()))
+        .into_s3_error();
+    assert_eq!(*error.code(), S3ErrorCode::InternalError);
+    assert!(!error.message().unwrap_or_default().contains("secret path"));
+}
+
+#[test]
+fn names_disabled_backends() {
+    for error in [
+        PutObjectError::RoutingFailed(RoutingError::GroupEgressDisabled).into_s3_error(),
+        CreateMultipartError::RoutingFailed(RoutingError::GroupEgressDisabled).into_s3_error(),
+    ] {
+        assert_eq!(*error.code(), S3ErrorCode::InvalidRequest);
+        assert!(error.message().unwrap_or_default().contains("disabled"));
+    }
+}

@@ -206,6 +206,7 @@ fn registry_event() -> ApplyEventPlan {
         topic_id: config_topic(),
         actor_id: actor(),
         realm_id: realm(),
+        node: None,
         identity,
         event: wrapped(run_event(1)),
     }

@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use aruna_core::member_read::MemberBody;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use aruna_core::structs::storage::distribution::DistributionBinding;
+use aruna_core::structs::storage::distribution::delegation::credential_id;
 use aruna_ops_data::s3::object::member::read::{
     MemberCallOperation, MemberFailure, MemberKey, MemberRead, MemberReadOperation, MemberRefusal,
     MemberTextOperation,
@@ -26,7 +27,7 @@ use ulid::Ulid;
 
 use super::{passed_headers, passed_query, refused_error, unix_secs};
 use crate::s3::auth::DelegatedRequest;
-use crate::s3::error::guard_error;
+use crate::s3::error::{guard_error, internal_error};
 use crate::s3::service::ArunaS3Service;
 use aruna_ops_data::s3::object::member::read::{
     MemberRequest as ForwardRequest, MemberTarget as Forward,
@@ -90,7 +91,7 @@ pub fn delegated_caller(user: &UserAccess) -> DelegatedCaller {
     DelegatedCaller {
         user_id: user.user_identity,
         group_id: user.group_id,
-        credential_id: user.access_key.clone(),
+        credential_id: credential_id(user),
         restrictions: user.path_restrictions.clone(),
         credential_expiry: unix_secs(user.expiry),
     }
@@ -248,7 +249,7 @@ impl ArunaS3Service {
             MemberRefusal::Broken(reason) => s3_error!(ServiceUnavailable, "{reason}"),
             MemberRefusal::Route(error) => guard_error(&error),
             MemberRefusal::Failed(reason) => {
-                s3_error!(InternalError, "Could not delegate the request: {reason}")
+                internal_error(format!("Could not delegate the request: {reason}"))
             }
         };
         match failure.stale {

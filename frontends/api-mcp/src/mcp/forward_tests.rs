@@ -5,7 +5,8 @@
 use super::*;
 use crate::mcp::data::{ListObjectsInput, ObjectsOutput};
 use crate::tests::distributed::{
-    BUCKET, CLOSED_API, LOCAL, PEER, distribute, mock_peer, node_id, node_state, publish_api,
+    BUCKET, CLOSED_API, LOCAL, PEER, distribute, distribute_swapped, mock_peer, node_id,
+    node_state, publish_api,
 };
 use aruna_ops_data::distribution::resolve::key_holders;
 use aruna_ops_work::relay::tool::route::HolderSearchOperation;
@@ -135,6 +136,53 @@ async fn tool_follows_node() {
     let listed = server.list_objects(Extension(caller(&fixture, true)), Parameters(input));
     assert_eq!(listed.await.unwrap().0.node_id, peer.to_string());
     assert_eq!(mock.paths.lock().unwrap().len(), 1);
+}
+
+// A script runs as the caller on the node that holds its folder in the bucket, as the tools for
+// files do; a run on the caller's own device stays there.
+#[tokio::test]
+async fn script_follows_bucket() {
+    use rmcp::handler::server::tool::Extension;
+    use rmcp::handler::server::wrapper::Parameters;
+    let fixture = node_state().await;
+    let server = McpServer::new(fixture.state.clone());
+    distribute_swapped(&fixture.state, fixture.group_id, BUCKET).await;
+    let reply = json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [],
+        "structuredContent": {"job_id": "j1"}}});
+    let mock = mock_peer(StatusCode::OK, &reply.to_string()).await;
+    publish_api(&fixture.state, node_id(PEER), &mock.url).await;
+    let mut input = json!({"group_id": fixture.group_id.to_string(), "bucket": BUCKET,
+        "runtime": "bash", "script": "echo hi"});
+    let script = serde_json::from_value(input.clone()).unwrap();
+    let ran = server.run_script(Extension(caller(&fixture, true)), Parameters(script));
+    assert_eq!(ran.await.unwrap().0.0["job_id"], "j1");
+    assert_eq!(*mock.paths.lock().unwrap(), ["/mcp"]);
+
+    input["target"] = json!("local");
+    let script = serde_json::from_value(input).unwrap();
+    let ran = server.run_script(Extension(caller(&fixture, true)), Parameters(script));
+    assert!(ran.await.is_err());
+    let asked = mock.paths.lock().unwrap();
+    assert_eq!(asked.iter().filter(|path| *path == "/mcp").count(), 1);
+}
+
+// A bucket of the same name in another group never gets the script, also when the caller may write
+// there: it answers as a missing bucket.
+#[tokio::test]
+async fn script_checks_group() {
+    use rmcp::handler::server::tool::Extension;
+    use rmcp::handler::server::wrapper::Parameters;
+    let fixture = node_state().await;
+    let server = McpServer::new(fixture.state.clone());
+    let run = async |group_id: String| {
+        let input = json!({"group_id": group_id, "bucket": BUCKET, "runtime": "bash",
+            "script": "echo hi", "target": "local"});
+        let input = Parameters(serde_json::from_value(input).unwrap());
+        let ran = server.run_script(Extension(caller(&fixture, true)), input);
+        body(ran.await.err().expect("nothing runs a job here"))["code"].clone()
+    };
+    assert_eq!(run(ulid::Ulid::generate().to_string()).await, "Not found");
+    assert_ne!(run(fixture.group_id.to_string()).await, "Not found");
 }
 
 fn auth_parts(auth: &AuthContext, directed: Option<NodeId>) -> http::request::Parts {

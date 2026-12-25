@@ -180,7 +180,9 @@ fn map_event_error(error: MetadataError) -> MetadataApiError {
 
 fn map_query_error(error: MetadataError) -> MetadataApiError {
     match error {
-        MetadataError::InvalidInput(_) | MetadataError::TimedOut(_) => MetadataApiError::BadRequest,
+        MetadataError::InvalidInput(reason) | MetadataError::TimedOut(reason) => {
+            MetadataApiError::InvalidQuery(reason)
+        }
         other => map_event_error(other),
     }
 }

@@ -529,6 +529,9 @@ pub async fn set_group_policies(
         SetGroupError::StaleHash => {
             ServerError::Conflict("stored group policy set changed".to_string())
         }
+        SetGroupError::PlacementFenced => {
+            ServerError::Conflict("the group moved to a new holder set; retry".to_string())
+        }
         SetGroupError::StorageError(error) => error.into(),
         other => ServerError::InternalError(other.into()),
     })?;
@@ -705,7 +708,9 @@ as if it were read directly.
 - An expression that errors or does not return a boolean also denies, so a broken policy fails
   closed.
 - Session-aware policies use `request.session.sid`, `request.session.kind` and
-  `request.session.label`; an absent session exposes empty values."#,
+  `request.session.label`; an absent session exposes empty values.
+- An S3 key or S3 session is checked with the session it was made in and also without one, so its
+  session can only refuse more. One stored without a session is checked without one."#,
     request_body(
         content = DryRunRequest,
         description = "The request attributes to evaluate, plus either candidate policies to try or the stored scope to evaluate.",
@@ -784,6 +789,7 @@ pub async fn dry_run_policy(
             kind: session.kind.clone(),
             label: session.label.clone(),
         }),
+        session_narrows: false,
     };
 
     let scopes = dry_run_scopes(&state, &auth, &request).await?;

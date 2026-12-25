@@ -323,6 +323,7 @@ pub struct QuerySqlInput {
     /// One read-only SELECT, WITH or EXPLAIN statement.
     pub sql: String,
     /// Each table name with its source: {"key": "..."} or {"prefix": "...", "format": "csv"}.
+    /// A distributed bucket takes keys only.
     pub tables: BTreeMap<String, TableSource>,
     /// Encoded inline bytes at most; 4 MiB by default.
     pub inline_max_bytes: Option<u64>,
@@ -740,7 +741,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Search across documents, buckets, groups, and users in one call and return the matching sections, each with its hits and paging state. Use it to find something by name when no id is known; use search_datasets for a metadata search that also filters by Profile conformance and group. Document hits carry document_id for get_dataset, bucket hits carry the bucket name for list_objects, and group hits carry group_id. A section the caller may not read is omitted rather than refused.",
+        description = "Search across documents, buckets, groups, and users in one call and return the matching sections, each with at most ten hits. Use it to find something by name when no id is known; use search_datasets for a metadata search that also filters by Profile conformance and group. Document hits carry document_id for get_dataset, bucket hits carry the bucket name for list_objects, and group hits carry group_id. A section the caller may not read is omitted rather than refused.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -784,7 +785,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Inspect one tabular file without downloading it: its columns and types, Parquet row count and row group statistics, and sample rows as JSON objects from an offset. Supports Parquet, Arrow IPC, CSV, TSV and JSON Lines, text also gzip or zstd compressed, chosen by the key's extension. Call list_objects for a valid key; use query_sql to filter or aggregate the rows.",
+        description = "Inspect one tabular file without downloading it: its columns and types, Parquet row count and row group statistics, and sample rows as JSON objects from an offset. Supports Parquet, Arrow IPC, CSV, TSV, JSON Lines and XLSX, text also gzip or zstd compressed, chosen by the key's extension. Call list_objects for a valid key; use query_sql to filter or aggregate the rows.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -822,7 +823,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Run one read-only SQL statement (SELECT, WITH or EXPLAIN) over the files of one bucket, each table named by a key or by a prefix and format. Every input is checked against the caller's access first; one unreadable file fails the whole query. Without output the rows come back as JSON objects, cut at inline_max_bytes (4 MiB by default) and marked truncated. With output the whole result is stored as a new Parquet, CSV or Arrow IPC object in an ordinary bucket the caller may write to, by default under _query_results/ for one day.",
+        description = "Run one read-only SQL statement (SELECT, WITH or EXPLAIN) over the files or Iceberg tables of one bucket, each table named by a key, by a prefix and format, or by {\"table\": \"<namespace>.<table>\"} for an Iceberg table. Every input is checked against the caller's access first; one unreadable file fails the whole query. Without output the rows come back as JSON objects, cut at inline_max_bytes (4 MiB by default) and marked truncated. With output the whole result is stored as a new Parquet, CSV, TSV, Arrow IPC or XLSX object in an ordinary bucket the caller may write to, by default under _query_results/ for one day.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

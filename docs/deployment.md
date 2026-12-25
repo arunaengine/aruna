@@ -531,6 +531,9 @@ OIDC_CAMPUS_AUDIENCE=aruna-portal
 OIDC_CAMPUS_DISCOVERY_URL=https://sso.campus.example.org/oidc/.well-known/openid-configuration
 ```
 
+These settings count only when the realm is created. A node whose settings name a provider that the
+realm does not use as given warns at each start.
+
 If you want custom sign-in buttons or Keycloak `kc_idp_hint` links on the portal chooser, configure
 `PORTAL_LOGIN` as a single line of JSON (see [`.env.example`](../.env.example)).
 
@@ -572,11 +575,8 @@ When the web portal or Aruna Desktop is available, you do not need `aruna-doctor
 Direct Access Grants, or raw `curl` calls. Sign in using a local OIDC provider configured on this
 node rather than federated login from another Aruna realm.
 
-In the web portal, open the sign-in screen, expand **Claim initial administrator**, paste the secret
-into **Onboarding secret**, sign in, and complete login at your OIDC provider.
-
-In Aruna Desktop, open the welcome sign-in screen, expand **First user on a fresh realm?**, paste
-the secret into **Onboarding secret**, and click **Sign in**.
+In the web portal or Aruna Desktop, open the sign-in screen, expand **Claim initial administrator**,
+paste the secret into **Onboarding secret**, sign in, and complete login at your OIDC provider.
 
 Your normal browser OIDC sign-in creates or updates your account, consumes the secret, and grants
 realm administrator privileges. This also works if you already signed in once as a plain user before
@@ -1369,8 +1369,8 @@ with several nodes, add a rule for `aruna_peer_inbound_connected{kind="infrastru
 no metric. Watch them through your container platform or a host exporter.
 
 Set `LOG_FORMAT=json`
-and `RUST_LOG` (`info` by default) for log shippers, and `OTEL_EXPORTER_OTLP_ENDPOINT` for
-OpenTelemetry traces. Run `/run/aruna-doctor info` (pass `--token` or `ARUNA_TOKEN` to inspect realm
+and `RUST_LOG` (`error` by default, with Aruna crates at `debug` or `info`) for log shippers, and
+`OTEL_EXPORTER_OTLP_ENDPOINT` for OpenTelemetry traces. Run `/run/aruna-doctor info` (pass `--token` or `ARUNA_TOKEN` to inspect realm
 topology) on a live node, or `/run/aruna-doctor report --database-path /data` when stopped.
 
 ## Compute, workflows, and multi-node realms
@@ -1410,7 +1410,7 @@ require workflows). Node operators can hard-disable features per node with `ARUN
 ## Applet hosting
 
 Applet hosting is disabled when `APPLETS_DOMAIN` is unset. When enabled, each applet loads from its
-own origin (`https://<slug>.<APPLETS_DOMAIN>`) served by the stateless `aruna-gateway` binary, which
+own origin (`https://<slug>.<APPLETS_DOMAIN>`) served by `aruna applet-gateway`, which
 calls the node's `/api/v1/edge/v1/*` routes using a shared edge secret.
 
 ### Use a separate registered domain
@@ -1440,7 +1440,7 @@ APPLETS_EMBEDDING=false
 APPLETS_MAX_ORIGINS=8
 ```
 
-Gateway (`aruna-gateway`):
+Gateway (`aruna applet-gateway`):
 
 ```dotenv
 APPLETS_EDGE_KEY=<random-shared-secret>
@@ -1454,8 +1454,9 @@ Each comma-separated entry in `ARUNA_GATEWAY_UPSTREAMS` accepts either a bare no
 `http://aruna:3000` (which appends `/api/v1` automatically) or an explicit path used as written;
 entries containing queries or fragments fail startup.
 
-Terminate TLS for `*.<APPLETS_DOMAIN>` at your reverse proxy and forward requests to `aruna-gateway`
-with the original `Host` header. For Caddy `on_demand_tls` with custom domains, point the ask check
+Terminate TLS for `*.<APPLETS_DOMAIN>` at your reverse proxy and forward requests to
+`aruna applet-gateway` with the original `Host` header. For Caddy `on_demand_tls` with custom
+domains, point the ask check
 at `http://<gateway>:8090/_edge/tls-check`. Block `/_edge/*` from external traffic on your public
 ingress so `/_edge/health` and `/_edge/tls-check` stay internal. When `APPLETS_DOMAIN` is set, the
 node automatically extends the portal's `frame-src` CSP to allow `blob: https://*.<APPLETS_DOMAIN>`

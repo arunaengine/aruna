@@ -88,9 +88,10 @@ impl MetadataRegistryRecord {
                 )
     }
 
-    /// The order of record versions: a later update, then a later event id, is newer.
-    pub fn freshness(&self) -> (u64, Ulid) {
-        (self.updated_at_ms, self.last_event_id)
+    /// The order of record versions, which is that of the graph: a later event id, then a later
+    /// time for the same event, is newer.
+    pub fn freshness(&self) -> (Ulid, u64) {
+        (self.last_event_id, self.updated_at_ms)
     }
 }
 

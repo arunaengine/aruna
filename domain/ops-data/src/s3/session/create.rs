@@ -12,7 +12,7 @@ use aruna_core::credential_encryption::CredentialEncryptionKey;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{S3_SESSION_KEYSPACE, SESSION_EXPIRY_KEYSPACE, SESSION_OWNER_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::structs::identity::auth::PathRestriction;
+use aruna_core::structs::identity::auth::{PathRestriction, SessionRef};
 use aruna_core::structs::identity::group_delete::{GroupWriteError, check_group_write};
 use aruna_core::structs::identity::s3_session::{S3Session, SESSION_MAX_TTL};
 use aruna_core::types::{GroupId, Key, Value};
@@ -30,6 +30,8 @@ pub struct CreateS3Config {
     pub expiry: SystemTime,
     pub path_restrictions: Option<Vec<PathRestriction>>,
     pub issued_by: [u8; 32],
+    /// The session of the caller.
+    pub session: Option<SessionRef>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -147,6 +149,7 @@ impl CreateS3Operation {
             expiry: self.config.expiry,
             path_restrictions: self.config.path_restrictions.clone(),
             issued_by: self.config.issued_by,
+            session: self.config.session.clone(),
         };
         let nonce = aruna_core::id_mint::id_nonce(self.ids.mint(self.now_ms));
         self.pending = Some(build_session(session, &self.encryption_key, drawn, nonce)?);
@@ -280,6 +283,7 @@ mod tests {
             expiry: now + Duration::from_secs(60),
             path_restrictions: None,
             issued_by: [1; 32],
+            session: None,
         };
         let key_id = Ulid::from_parts(4, 4).to_string();
         CreateS3Operation::with_key(config, key_id, CredentialEncryptionKey::derive(&[7; 32]))

@@ -55,8 +55,8 @@ pub struct SyncStatusSnapshot {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-/// Target conflicts follow the replication manifest timeline: the greatest
-/// `(generation, version_id)` pair is the current version.
+/// Target conflicts follow the head order: only a strictly greater
+/// `(epoch, generation)` replaces the current version; ties keep the existing head.
 pub struct SyncRelationship {
     pub id: Ulid,
     pub source: ArunaArn,
@@ -117,6 +117,13 @@ impl SyncRelationship {
         relationship.validate()?;
         Ok(relationship)
     }
+}
+
+/// What `key` has beyond the source `prefix` of a sync, or `None` when it is no part of it. A source
+/// without a slash at its end is one object or one folder: `reads.bam` takes no `reads.bam.bai`.
+pub fn source_suffix<'a>(prefix: &str, key: &'a str) -> Option<&'a str> {
+    key.strip_prefix(prefix)
+        .filter(|rest| prefix.ends_with('/') || rest.is_empty() || rest.starts_with('/'))
 }
 
 pub fn sync_relationship_prefix(bucket: &str) -> Vec<u8> {

@@ -775,8 +775,8 @@ because the body carries credentials the node then opens a connection with.
 - The probe outcome is reported inside a 200 response: `{"ok": true, "latency_ms": ...}` when the
   source answered, `{"ok": false, "error": ...}` when it did not. A failed check is never an HTTP
   error status.
-- An `http` source counts as reachable as soon as the endpoint answers, including with a 404 for the
-  probe path.
+- An `http` source counts as reachable when the endpoint answers the probe path with success or
+  404; a 401 or 403 refusal is reported as `connector is unreachable`.
 - Nothing is stored: the credentials in the body serve this request only.
 
 **Errors**: a failure `error` comes from a fixed set.
@@ -975,8 +975,9 @@ path.
 - `truncated` says more entries may follow; `next_cursor` is then set and passed back as `cursor`
   with the same `path` to read the next page. A page can be short or even empty while more follow.
 - S3 sources read a level as the keys below it and continue after the last key read, so a page
-  passing through a large subdirectory can hold few entries. Sources without a provider cursor (`http`,
-  `webdav`) re-list from the start and skip, and refuse to continue past 100000 entries with 400."#,
+  passing through a large subdirectory can hold few entries. Sources without a provider cursor
+  (`http`, `webdav`) re-list from the start and skip. `webdav` reads the whole folder for each
+  page, so a folder with more than 250000 entries is refused with 400, also on the first page."#,
     params(
         ("group_id" = String, Path, description = "Group that owns the connector, as a 26-character ULID"),
         ("connector_id" = String, Path, description = "Connector to browse, as a 26-character ULID"),
@@ -1005,7 +1006,7 @@ path.
                 "entries": [
                     {
                         "name": "run-1",
-                        "path": "datasets/run-1/",
+                        "path": "datasets/run-1",
                         "kind": "dir"
                     },
                     {

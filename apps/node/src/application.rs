@@ -206,6 +206,8 @@ async fn run_node_owned(
     signals: &mut SignalTasks,
 ) -> Result<ProcessOutcome, Box<dyn std::error::Error>> {
     let stop_token = signals.stop();
+    // A second signal ends the process at once, also while the node still starts.
+    signals.arm_escalation();
 
     // One acquired owner stays whole through realm preparation, listener
     // binding, and background startup. Every failure and accepted cancellation
@@ -384,6 +386,12 @@ async fn run_node_owned(
     // the owner's wipe erases the roots here, and only a completed sequence may
     // reach the destructive purge.
     if let Some(wipe) = device_wipe.filter(|wipe| wipe.is_armed()) {
+        if !shutdown_outcome.running_jobs.is_empty() {
+            tracing::error!(
+                jobs = ?shutdown_outcome.running_jobs,
+                "Container jobs still run on this device, so its wipe erases nothing"
+            );
+        }
         return Ok(decide_wipe(
             &wipe,
             shutdown_complete,
@@ -468,18 +476,19 @@ fn exit_effect(service: Service, message: &str) -> Option<&str> {
     }
 }
 
-/// Decides the armed wipe: an unfinished shutdown declines the destructive
-/// purge and leaves the armed intent in place, so no unfinished owner is erased
-/// behind. A completed sequence purges exactly once and classifies the result.
+/// Decides the armed wipe: an unfinished shutdown, or container jobs that ran at
+/// the request, declines the destructive purge and leaves the armed intent in
+/// place, so no unfinished owner is erased behind. A completed sequence purges exactly once and classifies the result.
 fn decide_wipe(
     wipe: &device_wipe::DeviceWipe,
     shutdown_complete: bool,
     purge: impl FnOnce(&[std::path::PathBuf]) -> Vec<std::path::PathBuf>,
 ) -> ProcessOutcome {
-    if !shutdown_complete {
+    if !shutdown_complete || wipe.keeps_roots() {
         tracing::error!(
             backends = wipe.unsupported().join(","),
-            "The device wipe was declined because the shutdown sequence did not complete"
+            shutdown_complete,
+            "The device wipe was declined: the shutdown did not complete or container jobs ran"
         );
         return ProcessOutcome::WipeIncomplete;
     }

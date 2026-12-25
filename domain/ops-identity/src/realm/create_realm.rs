@@ -15,7 +15,8 @@ use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::storage_entries::reducer_state_entry;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{
-    OidcProviderConfig, RealmAuthorizationDocument, RealmConfigDocument, RealmNodeKind,
+    METADATA_REPLICATION_FACTOR, OidcProviderConfig, RealmAuthorizationDocument,
+    RealmConfigDocument, RealmNodeKind,
 };
 use aruna_core::structs::placement::record::{
     BandPool, DocumentClass, FIRST_GRANTABLE_HANDLE, HANDLE_BANDS, HANDLE_RANGE_SIZE, HandleRange,
@@ -97,6 +98,7 @@ impl From<IoError> for CreateRealmError {
 #[derive(Debug, PartialEq)]
 pub struct CreateRealmOperation {
     config: CreateRealmConfig,
+    replication_factor: u32,
     auth_doc: Option<RealmAuthorizationDocument>,
     config_doc: Option<RealmConfigDocument>,
     now_ms: u64,
@@ -143,11 +145,18 @@ impl CreateRealmOperation {
     pub fn new(config: CreateRealmConfig) -> Self {
         CreateRealmOperation {
             config,
+            replication_factor: METADATA_REPLICATION_FACTOR,
             auth_doc: None,
             config_doc: None,
             now_ms: 0,
             ids: IdMint::default(),
         }
+    }
+
+    /// The number of metadata copies the realm starts with, also for its default strategies.
+    pub fn with_replication_factor(mut self, factor: u32) -> Self {
+        self.replication_factor = factor;
+        self
     }
 
     /// The default authorization document of the realm.
@@ -163,8 +172,8 @@ impl CreateRealmOperation {
     /// state and events.
     fn config_writes(&mut self) -> Result<Vec<(&'static str, Key, Value)>, CreateRealmError> {
         let realm_id = self.config.actor.realm_id;
-        let mut config_doc =
-            RealmConfigDocument::default_for_realm(realm_id, self.config.oidc_providers.clone());
+        let providers = self.config.oidc_providers.clone();
+        let mut config_doc = RealmConfigDocument::new(realm_id, providers, self.replication_factor);
         config_doc.description = self.config.realm_description.clone();
         config_doc.ensure_node(self.config.actor.node_id, RealmNodeKind::Management);
         // The creator owns the root pool and consumes its first band before onboarding peers.

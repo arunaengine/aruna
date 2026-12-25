@@ -6,6 +6,8 @@ use super::*;
 use crate::jobs::staging::pure_tests::{child_answer, test_bucket, test_run};
 use aruna_core::bucket_read::GetBucketError;
 use aruna_core::errors::{StagingSourceError, StorageError};
+use aruna_core::events::Event;
+use aruna_core::jobs::{JobEvent, JobStops};
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef, ensure_confined_path};
 use aruna_core::structs::storage::distribution::route::RouteError;
 use aruna_core::structs::storage::format::StoredFormat;
@@ -134,12 +136,42 @@ fn item_failures_map() {
     );
 }
 
-fn written(strategy: StagingStrategy, answer: IoResult) -> ItemFailure {
+fn written(strategy: StagingStrategy, answer: IoResult, stopped: bool) -> ItemFailure {
     let mut run = test_run();
     std::sync::Arc::make_mut(&mut run.spec).strategy = strategy;
     let mut stage = StageItemOperation::new(run, paths(), Vec::new(), 0);
     stage.step = StageStep::Write;
-    stage.next(answer).expect_err("the write failed")
+    let asked = match stage.next(answer) {
+        Ok(asked) => asked,
+        Err(failure) => return failure,
+    };
+    let stops = Effect::Job(JobEffect::Stops);
+    assert_eq!(asked, Next::Call(IoCall::Effect(Box::new(stops))));
+    let stops = JobStops {
+        cancelled: stopped,
+        shutdown: false,
+    };
+    let stops = Event::Job(JobEvent::Stops(stops));
+    let failed = stage.next(IoResult::Event(Box::new(stops)));
+    failed.expect_err("the write failed")
+}
+
+// A copy the job's stop ended is no failure of its file: the item stays open for a later run.
+#[test]
+fn stopped_copy_open() {
+    let ended = || {
+        let ended = PutObjectError::WriteFailed("the job was cancelled".to_string());
+        let ended = MaterializeSnapshotError::Write(ended);
+        child_answer(Err::<MaterializeSnapshotResult, _>(ended))
+    };
+    let stopped = written(StagingStrategy::Snapshot, ended(), true);
+    assert!(matches!(stopped, ItemFailure::Stopped(_)));
+
+    let mut run = item_run();
+    run.step = RunStep::Stage;
+    let open = run.checkpoint.clone();
+    let answer = child_answer(Err::<u64, _>(stopped));
+    assert_eq!(run.next(answer), Ok(Next::Done(open)));
 }
 
 // An outage of the source or the storage replays the page; what stays wrong with the file
@@ -150,7 +182,7 @@ fn copy_failures_map() {
     let retried = |error: Copy| {
         let answer = child_answer(Err::<MaterializeSnapshotResult, _>(error));
         matches!(
-            written(StagingStrategy::Snapshot, answer),
+            written(StagingStrategy::Snapshot, answer, false),
             ItemFailure::System(_)
         )
     };
@@ -213,7 +245,7 @@ fn link_failures_map() {
     let retried = |error: Link| {
         let answer = child_answer(Err::<MaterializeReferenceResult, _>(error));
         matches!(
-            written(StagingStrategy::Reference, answer),
+            written(StagingStrategy::Reference, answer, false),
             ItemFailure::System(_)
         )
     };

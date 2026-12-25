@@ -1062,6 +1062,30 @@ fn lists_matched_directory() {
 }
 
 #[test]
+fn lists_hard_links() {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, kind) in [
+        ("out/a.txt", tar::EntryType::Regular),
+        ("out/hard.txt", tar::EntryType::Link),
+        ("out/soft.txt", tar::EntryType::Symlink),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(0);
+        if kind != tar::EntryType::Regular {
+            header.set_link_name("out/a.txt").unwrap();
+        }
+        builder.append_data(&mut header, path, io::empty()).unwrap();
+    }
+    let archive = io::Cursor::new(builder.into_inner().unwrap());
+    let glob = OutputMatcher::new(["/out/**"]).unwrap();
+
+    let matched = list_archive(archive, Path::new("/"), &glob).unwrap();
+
+    assert_eq!(matched, vec!["/out/a.txt", "/out/hard.txt"]);
+}
+
+#[test]
 fn skips_invalid_listing() {
     // A file whose name is not UTF-8 cannot be addressed as an output, but
     // it must not fail the capture of the files that can be.
@@ -1172,7 +1196,7 @@ fn dead_without_code() {
     assert_eq!(status.phase, AttemptPhase::Exited { code: 0 });
 }
 
-// An OOM kill is a backend failure, not the exit code the kernel left behind.
+// An OOM kill never counts as a success, also when the container ended with zero.
 #[test]
 fn oom_is_failed() {
     let status = inspect_to_status(inspect_with(bollard::models::ContainerState {
@@ -1186,6 +1210,19 @@ fn oom_is_failed() {
         "oom-killed must be Failed, got {:?}",
         status.phase
     );
+}
+
+// A non-zero exit code on OOM, such as 137, stays visible for TES clients.
+#[test]
+fn oom_keeps_code() {
+    let status = inspect_to_status(inspect_with(bollard::models::ContainerState {
+        status: Some(ContainerStateStatusEnum::EXITED),
+        exit_code: Some(137),
+        oom_killed: Some(true),
+        ..Default::default()
+    }));
+    assert_eq!(status.phase, AttemptPhase::Exited { code: 137 });
+    assert_eq!(status.detail.as_deref(), Some("OOMKilled"));
 }
 
 #[test]

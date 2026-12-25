@@ -64,7 +64,7 @@ impl ReconcileFoldersOperation {
     }
 
     fn advance(&mut self) -> Result<Next<DrainOutcome>, IoError> {
-        let Some((node_id, _)) = self.serving else {
+        let Some(serving) = self.serving else {
             return Ok(Next::Done(DrainOutcome::Deferred));
         };
         while let Some(folder) = self.folders.pop_front() {
@@ -73,13 +73,14 @@ impl ReconcileFoldersOperation {
                 // An unbind finishes here, also after a cancelled call or a restart.
                 FolderState::Deleting => {
                     self.step = FolderStep::Unbind(folder_id);
-                    let unbind = finish_unbind(self.serving, folder_id, node_id);
+                    let unbind = finish_unbind(self.serving, folder_id, serving.0);
                     return Ok(Next::Call(IoCall::child(unbind)));
                 }
                 // A bind cut short by a lost reply, a failed write or a restart finishes here.
                 FolderState::Binding { .. } => {
                     self.step = FolderStep::Bind(folder_id);
-                    return Ok(Next::Call(IoCall::child(finish_binding(folder_id))));
+                    let bind = finish_binding(folder_id).for_device(serving);
+                    return Ok(Next::Call(IoCall::child(bind)));
                 }
                 FolderState::Active => {
                     self.step = FolderStep::Reconcile(folder_id);

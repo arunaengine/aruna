@@ -17,9 +17,9 @@ use aruna_core::keyspaces::{
     MATERIALIZATION_STATUS_KEYSPACE, NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MaterializationStatusRecord, MetadataEffect, MetadataError,
-    MetadataEvent, MetadataEventPayload, MetadataEventRecord, MetadataLifecycleRecord,
-    MetadataMaterializationRecord,
+    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataEffect,
+    MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
+    MetadataLifecycleRecord, MetadataMaterializationRecord,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::fence::WriteFence;
@@ -47,7 +47,7 @@ use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
 use crate::metadata::owned_events::{Owned, OwnedEventsOperation};
 use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::repository::{
-    create_materialization_entries, create_outbox_entries, create_outbox_record, held_record,
+    create_materialization_entries, create_outbox_entries, create_outbox_record, event_record,
     registry_outbox_record, schedule_materialization, schedule_projection,
 };
 use aruna_core::errors::StorageReadError;
@@ -228,6 +228,8 @@ struct Current {
     mint_pending: bool,
     source: Option<SourceEvent>,
     outbox_message: Option<String>,
+    /// A closing that arrives late, or an opening that failed: the closed entry goes to every node.
+    closes: bool,
 }
 
 /// A drain the projection wakes after its writes.
@@ -460,6 +462,7 @@ impl ProjectEventsOperation {
             mint_pending: false,
             source: None,
             outbox_message: None,
+            closes: false,
         })
     }
 
@@ -545,14 +548,18 @@ impl ProjectEventsOperation {
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
         let realm_id = current.event.record.realm_id;
-        if self.authored_here(&current.event) && !self.realm_configs.contains_key(&realm_id) {
+        let sends = self.authored_here(&current.event) || current.closes;
+        if sends && !self.realm_configs.contains_key(&realm_id) {
             let Some(result) = answer else {
                 return Ok(Flow::Call(IoCall::child(GetConfigOperation::new(realm_id))));
             };
             let config = optional_config(result.child::<RealmConfigDocument, GetConfigError>()?)?;
             self.realm_configs.insert(realm_id, config);
         }
-        current.step = Step::Registry;
+        current.step = match current.closes {
+            true => Step::OutboxMessage,
+            false => Step::Registry,
+        };
         Ok(Flow::Continue)
     }
 
@@ -708,12 +715,23 @@ impl ProjectEventsOperation {
                 self.late_graphs
                     .insert(current.event.record.graph_iri.clone());
                 self.needs_materialization_drain = true;
-                return Ok(Flow::EventDone);
+                // Nobody who knew this closing can be built yet, so it always counts.
+                let open = (current.registry.as_ref()).is_some_and(|record| record.public);
+                if !open || !current.event.closes() {
+                    return Ok(Flow::EventDone);
+                }
+                current.closes = true;
+                current.step = Step::Config;
+                return Ok(Flow::Continue);
             }
         }
+        if self.opened_nothing(current) {
+            current.closes = true;
+            current.step = Step::Config;
+            return Ok(Flow::Continue);
+        }
         let event_is_newer = current.registry.as_ref().is_none_or(|record| {
-            (current.event.record.updated_at_ms, current.event.event_id)
-                > (record.updated_at_ms, record.last_event_id)
+            (current.event.event_id, current.event.record.updated_at_ms) > record.freshness()
         });
         let holders_changed = holders_changed(current);
         current.needs_projection = current.registry.is_none()
@@ -722,6 +740,20 @@ impl ProjectEventsOperation {
             || current.needs_materialization;
         current.step = Step::Marker;
         Ok(Flow::Continue)
+    }
+
+    /// Whether this public event is built and the document stayed closed, while nodes that only list it
+    /// may have its entry as open. The closed entry that goes out is newer, so this holds only once.
+    fn opened_nothing(&self, current: &Current) -> bool {
+        let record = &current.event.record;
+        let status = self.status_cache.get(&record.document_id);
+        let built = status.and_then(Option::as_ref).is_some_and(|status| {
+            status.event_id == current.event.event_id
+                && status.state == MaterializationState::Materialized
+        });
+        let closed = (current.registry.as_ref())
+            .is_some_and(|row| !row.public && row.freshness() == record.freshness());
+        built && closed && record.public
     }
 
     /// A surviving marker on a locally authored event means its one-shot lifecycle mint was
@@ -829,7 +861,8 @@ impl ProjectEventsOperation {
         let realm_id = event.record.realm_id;
         let authored_here = self.authored_change(current);
         let has_live_holders = self.live_holders(current);
-        if authored_here && let Some(config) = self.config_for(&realm_id).cloned() {
+        let sends = authored_here || current.closes;
+        if sends && let Some(config) = self.config_for(&realm_id).cloned() {
             self.fence.add(
                 realm_id,
                 &config,
@@ -859,26 +892,42 @@ impl ProjectEventsOperation {
             }
             None
         };
+        let audit = audit_record(&event, message.as_deref());
+        let record = match &current.registry {
+            // Fresher than the open entry that other nodes have of the newest event.
+            Some(newer) if current.closes => MetadataRegistryRecord {
+                public: false,
+                updated_at_ms: newer.updated_at_ms.saturating_add(1),
+                ..newer.clone()
+            },
+            // A newer entry can arrive before its event, and it stays. An older event that closes
+            // the document lets nobody new in either while its graph is built.
+            Some(newer) if newer.freshness() > event.record.freshness() => MetadataRegistryRecord {
+                public: newer.public && !(event.closes() && current.needs_materialization),
+                ..newer.clone()
+            },
+            stored => event_record(stored.as_ref(), &event),
+        };
         // The registry row rides its own everywhere-bound topic, so it goes out even when the
         // document's own bucket has no holders to publish to.
-        let registry_outbox = authored_here
+        let mut sent = event.clone();
+        if current.closes {
+            sent.node_id = self.local_node.unwrap_or(event.node_id);
+            sent.record = record.clone();
+        }
+        let registry_outbox = sends
             .then(|| {
-                registry_outbox_record(&event, realm_config.as_ref(), true).map(|record| {
+                registry_outbox_record(&sent, realm_config.as_ref(), true).map(|mut record| {
+                    if current.closes {
+                        // The author sent the open entry under the event's id, which goes out once.
+                        let (time, random) = (sent.record.updated_at_ms, event.event_id.random());
+                        record.outbox_id = Ulid::from_parts(time, random);
+                    }
                     let generation = self.fence.generation(&realm_id, &record.placement);
                     record.fenced_at(generation)
                 })
             })
             .flatten();
-        let audit = audit_record(&event, message.as_deref());
-        // A newer entry can arrive before its event, and it stays. While the graph of an older
-        // private change is built, it lets nobody new in either.
-        let record = match &current.registry {
-            Some(newer) if newer.freshness() > event.record.freshness() => MetadataRegistryRecord {
-                public: newer.public && (event.record.public || !current.needs_materialization),
-                ..newer.clone()
-            },
-            stored => held_record(stored.as_ref(), &event.record),
-        };
         if current.needs_materialization {
             let status = MaterializationStatusRecord::pending(&event, self.now_ms);
             let job = MetadataMaterializationRecord::new(&event, self.now_ms);
@@ -1615,7 +1664,7 @@ impl ProjectionRunOperation {
 fn holders_changed(current: &Current) -> bool {
     let event = &current.event;
     (current.registry.as_ref()).is_some_and(|stored| {
-        (stored.updated_at_ms, stored.last_event_id) <= (event.record.updated_at_ms, event.event_id)
+        stored.freshness() <= (event.event_id, event.record.updated_at_ms)
             && stored.holder_node_ids != event.record.holder_node_ids
     })
 }

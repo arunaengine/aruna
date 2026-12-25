@@ -128,6 +128,7 @@ mod pure_tests {
             path_restrictions: None,
             issued_by: [0; 32],
             revoked_at: None,
+            session: None,
         }
     }
 

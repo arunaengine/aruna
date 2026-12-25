@@ -375,6 +375,42 @@ async fn put_if_absent() {
     put_new(&members, 0, "k/forwarded").await.unwrap();
 }
 
+// The session a key was made in goes with a forwarded write, so the coordinator's rules see it
+// there; a key without one, as every earlier key, is still served.
+#[tokio::test]
+async fn forwards_key_session() {
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+    let members = members(3, &["h", "p"], 0).await;
+    let rule = "permission == 'write' && request.session.kind == 'assistant'";
+    members.deny_on(1, rule).await;
+    let node = &members.nodes[0];
+    for (kind, refused) in [
+        (None, false),
+        (Some(SessionKind::Portal), false),
+        (Some(SessionKind::Assistant), true),
+    ] {
+        let mut user = members.user_on(0);
+        user.session = kind.map(|kind| SessionRef {
+            sid: "01J00000000000000000000000".to_string(),
+            kind,
+            name: None,
+            via: None,
+        });
+        let input = PutObjectInput {
+            bucket: BUCKET.to_string(),
+            key: "k/forwarded".to_string(),
+            content_length: Some(3),
+            body: Some(StreamingBlob::from(bytes::Bytes::from_static(b"new"))),
+            ..Default::default()
+        };
+        let put = request(input, Method::PUT, user, node.bucket().await);
+        let answer = node.service.put_object(put).await.map(drop);
+        let code = answer.err().map(|error| error.code().clone());
+        let expected = refused.then_some(s3s::S3ErrorCode::AccessDenied);
+        assert_eq!(code, expected, "a key made in {kind:?}");
+    }
+}
+
 // Every member checks the caller on its own node path: a grant for this node only is
 // refused by the coordinator, and the answer says that node globs fix it.
 #[tokio::test]
@@ -1371,6 +1407,37 @@ async fn listing_groups_prefixes() {
     };
     let error = page(&members, 0, other).await.unwrap_err();
     assert_eq!(*error.code(), s3s::S3ErrorCode::InvalidArgument);
+}
+
+// A limit of zero finishes immediately with no continuation token or markers.
+#[tokio::test]
+async fn zero_limit_completes() {
+    use s3s::dto::ListObjectVersionsInput;
+    let members = members(3, &["h", "p"], 0).await;
+    put(&members, 0, "a/1", b"one").await;
+    let (keys, prefixes, token) = page(&members, 0, list_input(0)).await.unwrap();
+    assert!(keys.is_empty());
+    assert!(prefixes.is_empty());
+    assert_eq!(token, None);
+
+    let node = &members.nodes[0];
+    let input = ListObjectVersionsInput {
+        bucket: BUCKET.to_string(),
+        max_keys: Some(0),
+        ..Default::default()
+    };
+    let list = request(input, Method::GET, members.user_on(0), node.bucket().await);
+    let output = node
+        .service
+        .list_object_versions(list)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(output.is_truncated, Some(false));
+    assert!(output.versions.unwrap_or_default().is_empty());
+    assert!(output.delete_markers.unwrap_or_default().is_empty());
+    assert_eq!(output.next_key_marker, None);
+    assert_eq!(output.next_version_id_marker, None);
 }
 
 // A range no holder answers ends the listing as incomplete instead of a short page.

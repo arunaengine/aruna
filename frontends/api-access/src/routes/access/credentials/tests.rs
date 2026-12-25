@@ -86,6 +86,7 @@ async fn revoke_state() -> (TempDir, Arc<ServerState>, AuthContext, String) {
                 expiry: SystemTime::now() + Duration::from_secs(3600),
                 path_restrictions: None,
                 issued_by: *node_id.as_bytes(),
+                session: None,
             },
             state.credential_encryption_key().clone(),
         ),
@@ -784,4 +785,32 @@ fn requested_denies_preserved() {
         merge_effective_restrictions(Some(&auth), Some(&requested)),
         Some(vec![auth[0].clone(), requested[0].clone(),])
     );
+}
+
+#[tokio::test]
+async fn deny_only_rejected() {
+    let realm_id = RealmId::from_bytes([1u8; 32]);
+    let group_id = Ulid::from_bytes([7u8; 16]);
+    let data = format!("/{realm_id}/g/{group_id}/data/**");
+    let (_dir, state, auth, group_id) = scoped_state(vec![(data, Permission::WRITE)]).await;
+    for scopes in [
+        vec![],
+        vec![CreatePathRestriction {
+            pattern: "secret/**".to_string(),
+            permission: "DENY".to_string(),
+        }],
+    ] {
+        let error = create_credential(&state, &auth, group_id, Some(scopes))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ServerError::BadRequestReason(reason)
+                    if reason == "path restrictions need at least one read or write scope"
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
+    assert!(access_rows(&state).await.is_empty());
 }

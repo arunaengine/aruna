@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::data::write_text;
+use super::data::{map_bucket_error, write_text};
 use super::{
     JsonPayload, McpServer, bad_request, empty_extras, explained, internal_error, parse_ulid,
     request_auth, server_error, tool_extras,
@@ -10,6 +10,7 @@ use super::{
 use crate::job_service::{cancel_job_routed, list_owned_jobs, read_job_routed};
 use crate::jobs::family_report;
 use crate::routes::storage::writes::WriteObjectInput;
+use aruna_core::bucket_read::GetBucketError;
 use aruna_core::compute::runtimes::{
     QUICK_RUNTIMES, QuickRuntime, SCRIPTS_FOLDER, SESSION_RUNTIMES, SESSION_TAG,
     SESSION_TAG_NOTEBOOK, SessionRuntime, quick_runtime,
@@ -421,7 +422,7 @@ impl McpServer {
             extras,
         )
         .await
-        .map_err(|error| job_error(error.into()))?;
+        .map_err(|error| submit_error(error.into()))?;
         accepted_payload(&self.state, response).await
     }
 
@@ -568,7 +569,20 @@ impl McpServer {
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<RunScriptInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
         let auth = request_auth(&parts)?;
+        // A run on the caller's own device never leaves it.
+        if input.target != Some(ExecutionTarget::Local) {
+            let node = self.bucket_node((&parts, &auth), &input.bucket, None, SCRIPTS_FOLDER);
+            if let Some(node_id) = node.await? {
+                let started = self.forward(&parts, node_id, "run_script", &input).await?;
+                return Ok(Json(started));
+            }
+        }
         let extras = tool_extras("run_script", &input)?;
+        // A bucket of that name in another group is refused as a missing one before the write.
+        let owner = self.bucket_info(&input.bucket).await?.group_id;
+        if Ulid::from_string(&input.group_id).is_ok_and(|group_id| group_id != owner) {
+            return Err(map_bucket_error(GetBucketError::NotFound));
+        }
         let plan = plan_script(input)?;
         let bearer = request_bearer(&parts);
         let relay = (&parts.headers, bearer.as_ref());
@@ -1034,7 +1048,8 @@ fn submit_error(error: crate::error::ServerError) -> CallToolResult {
         ),
         crate::error::ServerError::Forbidden => explained(
             error,
-            "the caller needs write permission on the group and on the workspace bucket",
+            "the caller needs write permission on the group, on the workspace bucket and on each \
+             mounted folder",
         ),
         error => server_error(error),
     }

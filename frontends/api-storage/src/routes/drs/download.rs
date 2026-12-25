@@ -56,9 +56,8 @@ redirected here stands in for the caller's bearer token.
   refuses the download rather than queueing it. Heartbeats report the slot use.
 
 **Limits**
-- A transfer that stalls for 20 seconds, or that is still running after 30 minutes, is cut mid-body:
-  the 200 has already been sent, so a client must treat a body shorter than `Content-Length` as a
-  failed download and retry."#,
+- A transfer that stalls for 20 seconds is cut mid-body: the 200 has already been sent, so a client
+  must treat a body shorter than `Content-Length` as a failed download and retry."#,
     params(
         ("object_id" = String, Query, description = "Aruna data W3ID (content hash, versioned `s3` ARN or global id), short global id `/{realm-id}/{version-id}`, content-hash `ch` ARN, or versioned `s3` ARN locator, URL-encoded because these identifiers contain `:` and `/`"),
         ("here" = Option<bool>, Query, description = "Pinned URL: serve on this node and never redirect"),

@@ -67,7 +67,8 @@ pub struct SqlJobRequest {
     pub bucket: String,
     /// One read-only `SELECT`, `WITH` or `EXPLAIN` statement.
     pub sql: String,
-    /// The table names the statement may use: Parquet files, or Iceberg tables.
+    /// The table names the statement may use: tabular files (key or prefix and format), or Iceberg
+    /// tables.
     pub tables: BTreeMap<String, TableSource>,
     /// An ordinary bucket on this node the caller may write; the job's group is its group.
     pub output_bucket: String,
@@ -399,7 +400,7 @@ WRITE on its group.
         (status = 400, description = "The request or a table is not valid, or a placement rule refuses the job's query file (`placement_policy_denied`)", body = ErrorResponse),
         (status = 403, description = "A permission is missing or a bucket is vault locked", body = ErrorResponse),
         (status = 404, description = "The output bucket is missing or the caller has neither WRITE nor READ on its group", body = ErrorResponse),
-        (status = 409, description = "The output bucket is a table bucket, its storage or the group's quota is full, or the group is being deleted", body = ErrorResponse),
+        (status = 409, description = "The output bucket is a table bucket, its storage or the group's quota is full, the group is being deleted, or a prefix of a distributed bucket is named as a table", body = ErrorResponse),
         (status = 503, description = "This node runs no query workers or has no job image, or the output bucket takes no writes right now", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))

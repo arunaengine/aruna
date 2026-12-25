@@ -6,6 +6,8 @@
 use std::time::{Duration, SystemTime};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::effects::Effect;
+use aruna_core::jobs::JobEffect;
 use aruna_core::operation::Operation;
 use aruna_core::rows::values;
 use aruna_core::structs::checksum::ExpectedChecksum;
@@ -16,6 +18,7 @@ use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::blob::BucketInfo;
 use tracing::warn;
 
+use super::job::stops_of;
 use super::manifest::{lasting_head, lasting_read};
 use super::mirrors::ItemMirrorsOperation;
 use super::table::lasting_put;
@@ -60,6 +63,8 @@ enum StageStep {
     Mirrors,
     Quota,
     Write,
+    /// The copy failed with this message; a stop of the job may be the cause.
+    Failed(String),
     Replicate(u64),
 }
 
@@ -77,7 +82,7 @@ impl Operation for StageItemOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<u64>, ItemFailure> {
         let spec = self.run.spec.clone();
-        match self.step {
+        match std::mem::replace(&mut self.step, StageStep::Write) {
             StageStep::Bucket => {
                 self.bucket = Some(pinned(&spec, result)?);
                 self.step = StageStep::Rules;
@@ -105,15 +110,25 @@ impl Operation for StageItemOperation {
                             .map_err(link_failure)?;
                         (written.source_metadata.content_length, written.version_id)
                     }
-                    _ => {
-                        let written = result
-                            .child::<MaterializeSnapshotResult, MaterializeSnapshotError>()?
-                            .map_err(copy_failure)?;
-                        (written.location.blob_size, written.version_id)
-                    }
+                    _ => match result
+                        .child::<MaterializeSnapshotResult, MaterializeSnapshotError>()?
+                        .map_err(copy_failure)
+                    {
+                        Ok(written) => (written.location.blob_size, written.version_id),
+                        Err(ItemFailure::System(message)) => {
+                            self.step = StageStep::Failed(message);
+                            let stops = Effect::Job(JobEffect::Stops);
+                            return Ok(Next::Call(IoCall::Effect(Box::new(stops))));
+                        }
+                        Err(failure) => return Err(failure),
+                    },
                 };
                 Ok(self.replicate(size, version_id))
             }
+            StageStep::Failed(message) => Err(match stops_of(result)?.any() {
+                true => ItemFailure::Stopped(message),
+                false => ItemFailure::System(message),
+            }),
             StageStep::Replicate(size) => {
                 if let Err(error) = result.child::<bool, IoError>()? {
                     warn!(
@@ -356,6 +371,7 @@ impl Operation for RunItemOperation {
                 }
                 Err(ItemFailure::System(message)) => Err(PageFailure::Retry(message)),
                 Err(ItemFailure::Lasting(message)) => Err(PageFailure::Permanent(message)),
+                Err(ItemFailure::Stopped(_)) => Ok(Next::Done(self.checkpoint.clone())),
             },
             RunStep::Moved(message) => {
                 if !matches!(result.child::<bool, ItemFailure>()?, Ok(true)) {
