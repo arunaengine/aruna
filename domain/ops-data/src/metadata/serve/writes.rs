@@ -5,7 +5,7 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::metadata::{MetadataEffect, MetadataError};
+use aruna_core::metadata::{AuthToken, MetadataEffect, MetadataError};
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
@@ -46,6 +46,8 @@ pub struct WriteServeOperation {
     request: Option<Message>,
     auth: Option<AuthContext>,
     create: Option<(CreateDocumentConfig, Option<String>)>,
+    /// Whether a job of the peer sent the create, which a busy holder does not refuse.
+    job: bool,
     stage: WriteStage,
 }
 
@@ -130,6 +132,9 @@ impl Operation for WriteServeOperation {
                     Err(CreateDocumentError::MetadataError(MetadataError::Validation(
                         violations,
                     ))) => done(Message::ForwardedValidation { violations }),
+                    Err(CreateDocumentError::MetadataError(MetadataError::NodeBusy)) => {
+                        done(Message::ForwardedCreateBusy)
+                    }
                     Err(error) => {
                         done(reject(format!("forwarded metadata create failed: {error}")))
                     }
@@ -220,6 +225,13 @@ impl WriteServeOperation {
             peer,
             node,
             digest,
+            job: matches!(
+                &request,
+                Message::ForwardCreateDocument {
+                    auth_token: Some(AuthToken::Internal(_)),
+                    ..
+                }
+            ),
             request: Some(request),
             auth: None,
             create: None,
@@ -346,8 +358,9 @@ impl WriteServeOperation {
         let Some((config, message)) = self.create.as_ref() else {
             return self.unavailable();
         };
-        let operation =
+        let mut operation =
             CreateDocumentOperation::new_forwarded(config.clone()).with_message(message.clone());
+        operation.refusable = !self.job;
         let entry = CreateEntryOperation::new(operation, Some(local_node));
         self.call(WriteStage::Create, IoCall::child(entry))
     }

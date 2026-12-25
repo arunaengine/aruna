@@ -348,6 +348,7 @@ impl From<CreateBackendError> for ServerError {
     fn from(error: CreateBackendError) -> Self {
         match error {
             CreateBackendError::NotFound => ServerError::NotFound,
+            CreateBackendError::Unauthorized => ServerError::Forbidden,
             CreateBackendError::Invalid(error) => ServerError::BadRequestMessage(error.to_string()),
             CreateBackendError::Unreachable(error) => {
                 ServerError::BadRequestMessage(error.reason())
@@ -406,6 +407,7 @@ impl From<PutGroupError> for ServerError {
             PutGroupError::Invalid(message) => ServerError::BadRequestMessage(message),
             PutGroupError::Unusable(error) => ServerError::BadRequestMessage(error.reason()),
             PutGroupError::Conflict(message) => ServerError::Conflict(message),
+            PutGroupError::Unauthorized => ServerError::Forbidden,
             PutGroupError::GroupWrite(error) => ServerError::Conflict(error.to_string()),
             other => ServerError::InternalError(other.into()),
         }

@@ -1448,6 +1448,21 @@ pub enum MetadataEffect {
     },
     /// The query cache's current stamp, taken before a read whose result it may keep.
     QueryCacheStamp,
+    /// Waits up to 5 seconds while this node builds graphs slower than new documents arrive, then
+    /// answers `CreateNoted`, or [`MetadataError::NodeBusy`] if the create is `refusable`.
+    AwaitCreate {
+        /// Whether another node forwarded the create.
+        forwarded: bool,
+        refusable: bool,
+    },
+    /// A create ended after its wait without a stored document; answers `CreateNoted`.
+    CreateFailed,
+    /// A batch built the graphs of `count` creates this node stored, each at its first try. The
+    /// newest of them had waited `lag_ms`; answers `CreateNoted`.
+    CreatesBuilt {
+        count: u64,
+        lag_ms: u64,
+    },
     /// Whether the deletion cache marks `graph_iri` deleted, an expired mark included.
     DeletionMark {
         graph_iri: String,
@@ -1530,6 +1545,9 @@ impl MetadataEffect {
             MetadataEffect::StoreRegistry { .. } => "store_registry",
             MetadataEffect::RefreshLifecycle { .. } => "refresh_lifecycle",
             MetadataEffect::QueryCacheStamp => "query_cache_stamp",
+            MetadataEffect::AwaitCreate { .. } => "await_create",
+            MetadataEffect::CreateFailed => "create_failed",
+            MetadataEffect::CreatesBuilt { .. } => "creates_built",
             MetadataEffect::DeletionMark { .. } => "deletion_mark",
             MetadataEffect::MarkDeletion { .. } => "mark_deletion",
             MetadataEffect::ForgetGraph { .. } => "forget_graph",
@@ -1587,6 +1605,9 @@ impl MetadataEffect {
             | MetadataEffect::StoreRegistry { .. }
             | MetadataEffect::RefreshLifecycle { .. }
             | MetadataEffect::QueryCacheStamp
+            | MetadataEffect::AwaitCreate { .. }
+            | MetadataEffect::CreateFailed
+            | MetadataEffect::CreatesBuilt { .. }
             | MetadataEffect::DeletionMark { .. }
             | MetadataEffect::MarkDeletion { .. }
             | MetadataEffect::ForgetGraph { .. }
@@ -1736,6 +1757,7 @@ pub enum MetadataEvent {
     QueryCacheStored {
         accepted: bool,
     },
+    CreateNoted,
     RegistryStored {
         accepted: bool,
     },
@@ -1800,6 +1822,9 @@ pub enum MetadataError {
     /// A batch depends on events this replica has not merged yet; it applies once they arrive.
     #[error("metadata causal dependencies missing: {0}")]
     MissingDependencies(String),
+    /// Documents arrive faster than their graphs are built. Nothing of the create was stored.
+    #[error("this node cannot keep up with new documents; nothing was stored")]
+    NodeBusy,
 }
 
 impl MetadataError {
@@ -1883,7 +1908,7 @@ pub enum ProfileValidationState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileValidationStatus {
     pub document_id: Ulid,
-    /// The last event merged into the validated render; display only.
+    /// The newest event of the validated render, if a build wrote the status.
     pub dataset_revision: Ulid,
     pub state: ProfileValidationState,
     /// Absent for a built-in Profile, which no registry row defines.
