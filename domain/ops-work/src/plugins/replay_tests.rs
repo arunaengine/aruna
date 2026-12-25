@@ -318,7 +318,10 @@ type ReplayAnswer = (Option<CoverageRow>, Option<ReplayRow>);
 #[test]
 fn first_coverage_starts() {
     let install = crate::plugins::work::tests::sample_install(Ulid::from_parts(1, 1));
-    let mut plan = PlanReplay::new(install.clone(), replay_target(&install));
+    let mut target = replay_target(&install);
+    let all = BTreeSet::from(["/**".to_string()]);
+    target.coverage = Coverage::from([(TriggerKind::DatasetCreated, all)]);
+    let mut plan = PlanReplay::new(install.clone(), target);
     assert!(matches!(plan.first(), Ok(Next::Call(IoCall::Child(_)))));
     let rows: ReplayAnswer = (None, None);
     let answer = plan.next(child_result(Ok::<_, StoreError>(rows))).unwrap();
@@ -347,6 +350,41 @@ fn moved_record_updates() {
         plan.next(IoResult::Done),
         Ok(Next::Done(ReplayPlan::Nothing))
     );
+}
+
+// An install without an event trigger starts no replay, but ends the one of its last trigger.
+#[test]
+fn empty_coverage_ends() {
+    let mut install = crate::plugins::work::tests::sample_install(Ulid::from_parts(1, 1));
+    install.revision = 3;
+    let mut plan = PlanReplay::new(install.clone(), replay_target(&install));
+    let rows: ReplayAnswer = (None, None);
+    let answer = plan.next(child_result(Ok::<_, StoreError>(rows)));
+    assert_eq!(answer, Ok(Next::Done(ReplayPlan::Nothing)));
+
+    let row = |revision| CoverageRow {
+        revision,
+        active_since_ms: install.active_since_ms,
+        coverage: BTreeMap::new(),
+        note: None,
+    };
+    let task = ReplayRow {
+        group_id: install.group_id,
+        account: install.account,
+        next: row(2),
+        old: Coverage::new(),
+        after: Vec::new(),
+        until: Vec::new(),
+    };
+    let mut plan = PlanReplay::new(install.clone(), replay_target(&install));
+    let rows: ReplayAnswer = (Some(row(1)), Some(task));
+    let answer = plan.next(child_result(Ok::<_, StoreError>(rows)));
+    assert!(matches!(answer, Ok(Next::Call(IoCall::Delete(_)))));
+    let Ok(Next::Call(IoCall::Write(rows))) = plan.next(IoResult::Done) else {
+        panic!("the empty coverage is stored");
+    };
+    let stored: CoverageRow = decode(&rows[0].2).unwrap();
+    assert_eq!((stored.revision, stored.coverage.len()), (3, 0));
 }
 
 fn key_page(keys: &[&[u8]]) -> IoResult {
@@ -472,7 +510,10 @@ mod replay_pass {
 
     fn plans() -> PlanReplays {
         let config = Arc::new(fixtures::config(&fixtures::install(), json!({})));
-        PlanReplays::new(config, node(3), 50)
+        let mut plans = PlanReplays::new(config, node(3), 50);
+        // The answers under test are those of the last install.
+        plans.targets.clear();
+        plans
     }
 
     fn start_plan(by: Option<NodeId>) -> ReplayPlan {
@@ -543,7 +584,6 @@ mod replay_pass {
     #[test]
     fn nothing_planned() {
         let mut plans = plans();
-        plans.targets.clear();
         let answer = child_result(Ok::<_, StoreError>(ReplayPlan::Nothing));
         assert_eq!(plans.next(answer), Ok(Next::Done(0)));
     }

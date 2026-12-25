@@ -493,9 +493,9 @@ impl Operation for PlanReplay {
         if task.is_some_and(|task| task.next.revision == next.revision) {
             return Ok(Next::Done(ReplayPlan::Nothing));
         }
-        let Some((old, boundary, by)) = growth(&self.install, row.as_ref(), &target.coverage)
-        else {
-            if !row.is_some_and(|row| row.revision != next.revision) {
+        let grown = growth(&self.install, row.as_ref(), &target.coverage);
+        let Some((old, boundary, by)) = grown.filter(|_| !target.coverage.is_empty()) else {
+            if !queued && !row.is_some_and(|row| row.revision != next.revision) {
                 return Ok(Next::Done(ReplayPlan::Nothing));
             }
             if !queued {

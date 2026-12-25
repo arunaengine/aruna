@@ -761,7 +761,7 @@ impl CommitChange {
         action: AdminAuditAction,
     ) -> IoCall {
         let mut dropped = current.clone();
-        (dropped.secrets).retain(|slot, binding| next.secrets.get(slot) != Some(binding));
+        (dropped.secrets).retain(|_, binding| !next.secrets.values().any(|kept| kept == binding));
         IoCall::child(Self {
             caller: caller.clone(),
             expected: current.revision,
@@ -824,10 +824,11 @@ pub fn match_targets(config: &RealmConfigDocument, local: NodeId) -> (Vec<Target
         true => targets(config),
         false => Vec::new(),
     };
-    (targets, keep)
+    let matching = |target: &Target| !target.coverage.is_empty();
+    (targets.into_iter().filter(matching).collect(), keep)
 }
 
-/// The active installs whose manifest declares event triggers, with their coverage.
+/// The active installs with their event coverage, which is empty without an event trigger.
 pub fn targets(config: &RealmConfigDocument) -> Vec<Target> {
     (config.installs.iter())
         .filter(|install| install.state == InstallState::Active)
@@ -835,7 +836,7 @@ pub fn targets(config: &RealmConfigDocument) -> Vec<Target> {
             let plugin = pick_version(config, &install.plugin, Some(&install.digest)).ok()?;
             let manifest = read_manifest(&plugin).ok()?;
             let coverage = coverage(&manifest, &parse_grants(&install.grants));
-            (!coverage.is_empty()).then_some(Target {
+            Some(Target {
                 install_id: install.install_id,
                 group_id: install.group_id,
                 revision: install.revision,
