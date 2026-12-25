@@ -15,11 +15,15 @@ use aruna_clock::testing::poll_until;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
-use aruna_core::keyspaces::REPLICATION_OBLIGATION_KEYSPACE;
+use aruna_core::keyspaces::{
+    AUTH_KEYSPACE, REALM_CONFIG_KEYSPACE, REPLICATION_OBLIGATION_KEYSPACE,
+};
 use aruna_core::metadata::AuthToken;
 use aruna_core::metadata::protocol::MetadataTransportMessage;
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::origin::{UploadClient, VersionOrigin};
 use aruna_core::structs::storage::replication::VersionedObjectArn;
@@ -59,7 +63,7 @@ use aruna_ops_data::staging::offered_directory::{OfferDirectoryInput, OfferedDir
 use aruna_ops_data::transfer::origin::ReadOriginOperation;
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use futures_util::StreamExt;
-use topology::{TestResult, Topology, wait_until};
+use topology::{TestResult, Topology, read_group_auth, read_realm_config, wait_until, write};
 use ulid::Ulid;
 
 const MANAGEMENT_NODES: usize = 2;
@@ -367,6 +371,57 @@ async fn syncs_both_directions() -> TestResult<()> {
             .entry,
         EntryState::RemoteDeleted { .. }
     ));
+    Ok(())
+}
+
+/// Gives the device and the group roles of the realm's user to `owner`, as an account merge does.
+async fn merge_owner(realm: &Topology, group_id: GroupId, owner: UserId) -> TestResult<()> {
+    let device = realm.user_node().node_id();
+    for node in &realm.nodes {
+        let actor = realm.actor(node);
+        let mut config = read_realm_config(node, realm.realm_id).await?;
+        config.ensure_node(device, RealmNodeKind::User { owner });
+        let key = realm.realm_id.as_bytes().to_vec();
+        write(node, REALM_CONFIG_KEYSPACE, key, config.to_bytes(&actor)?).await?;
+        node.net.refresh_document_peers(&config).await?;
+        let Some(bytes) = read_group_auth(node, group_id).await? else {
+            continue;
+        };
+        let mut rules = GroupAuthorizationDocument::from_bytes(&bytes)?;
+        for role in rules.roles.values_mut() {
+            if role.assigned_users.remove(&realm.user_id) {
+                role.assigned_users.insert(owner);
+            }
+        }
+        let key = group_id.to_bytes().to_vec();
+        write(node, AUTH_KEYSPACE, key, rules.to_bytes(&actor)?).await?;
+    }
+    Ok(())
+}
+
+/// A merge gives the device to another account; its folder keeps syncing in that name.
+#[tokio::test]
+async fn follows_merged_owner() -> TestResult<()> {
+    let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
+    let group_id = realm.seed_group().await?;
+    let device = realm.user_node();
+    let server = realm.node(0);
+    create_bucket(&server.context, group_id, realm.user_id).await?;
+    let root = tempfile::tempdir()?;
+    let folder = bind(&realm, root.path(), group_id).await?;
+    let remaining = UserId::local(Ulid::generate(), realm.realm_id);
+    merge_owner(&realm, group_id, remaining).await?;
+
+    std::fs::write(root.path().join("note.txt"), b"after the merge")?;
+    let plan = reconcile_folder(&device.context, &folder).await?;
+    assert_eq!(plan.uploads, 1);
+    await_uploads(&realm).await?;
+    assert_eq!(
+        read_object(&realm, &server.context, group_id, "note.txt").await?,
+        b"after the merge"
+    );
+    let stored = drive(read_bound(folder.folder_id), &device.context).await?;
+    assert_eq!(stored.created_by, remaining);
     Ok(())
 }
 
