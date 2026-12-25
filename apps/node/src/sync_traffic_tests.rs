@@ -834,3 +834,20 @@ async fn cancel_drops_handler() {
     boundary.net_a.shutdown().await;
     boundary.net_b.shutdown().await;
 }
+
+// A stop does not wait for the next try of a topic, which can be half a minute away.
+#[tokio::test(start_paused = true)]
+async fn stop_wakes_retry() {
+    let shutdown = Shutdown::new();
+    let worker = Arc::new(DocumentReconcileCoalescer::new(shutdown.clone()));
+    let topic = irokle::TopicId::from_bytes([1; 32]);
+    for _ in 0..8 {
+        (worker.queue()).finished(vec![topic], PassEnd::Broken, Instant::now());
+    }
+    let (storage, _receivers) = aruna_storage::storage::handle::StorageHandle::new();
+    worker.trigger(Arc::new(DriverContext::storage_only(storage)), vec![topic]);
+    let budget = Duration::from_secs(8);
+    tokio::time::sleep(budget).await;
+    assert_eq!(shutdown.tracked_children(), 1);
+    assert!(shutdown.drain(budget).await);
+}
