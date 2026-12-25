@@ -18,11 +18,11 @@ use crate::bao_tree::{
 use crate::error::BlobLibError;
 use crate::messages::{MessageType, ReplicationMessage};
 use aruna_clock::unix_timestamp_millis;
-use aruna_core::effects::StorageEffect;
+use aruna_core::effects::{IterStart, StorageEffect};
 use aruna_core::errors::BlobError;
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::handle::StoragePort;
-use aruna_core::keyspaces::BLOB_QUARANTINE_KEYSPACE;
+use aruna_core::keyspaces::{BLOB_OUTBOARD_KEYSPACE, BLOB_QUARANTINE_KEYSPACE};
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::execution::source_access::ResolvedSourceAccess;
 use aruna_core::structs::storage::blob::{
@@ -30,6 +30,10 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::encryption::{ReadLease, SealPlan};
 use aruna_core::structs::storage::format::{Compression, StoredFormat, StoredLayout};
+use aruna_core::structs::storage::outboard::{
+    OUTBOARD_CHUNK_LOG, OUTBOARD_MIN_SIZE, OUTBOARD_PAGE_BYTES, decode_outboard, outboard_pages,
+    outboard_prefix, stores_outboard,
+};
 use bao_tree::io::fsm::{CreateOutboard, decode_ranges, encode_ranges_validated};
 use bao_tree::io::outboard::{EmptyOutboard, PreOrderOutboard};
 use bao_tree::io::round_up_to_chunks;
@@ -39,8 +43,9 @@ use lru::LruCache;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::{LazyLock, Mutex as StdMutex};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError, Weak};
 use tokio::io::AsyncBufReadExt;
+use tokio::sync::Mutex;
 use tracing::{debug, warn};
 use ulid::Ulid;
 
@@ -51,8 +56,13 @@ pub(super) type ServeTarget = (BackendLocation, [u8; 32], Option<Range<u64>>);
 const OUTBOARD_ENTRIES: usize = 256;
 /// Memory all kept outboards take at most, those of about 1 TiB of objects.
 const OUTBOARD_BYTES: usize = 64 << 20;
+const OUTBOARD_WRITE_BATCH: usize = 16;
+const OUTBOARD_READ_BATCH: usize = 64;
+
+const _: () = assert!(BAO_BLOCK_SIZE.chunk_log() == OUTBOARD_CHUNK_LOG);
 
 type OutboardCache = LruCache<([u8; 32], u64), Bytes>;
+type ComputeLocks = HashMap<([u8; 32], u64), Weak<Mutex<()>>>;
 
 /// Outboards of served objects by BLAKE3 and size, so the reads of one object hash all of its
 /// bytes once instead of per ranged read. Stored objects never change, so entries stay valid.
@@ -60,6 +70,21 @@ static OUTBOARDS: LazyLock<StdMutex<OutboardCache>> = LazyLock::new(|| {
     let entries = NonZeroUsize::new(OUTBOARD_ENTRIES).unwrap_or(NonZeroUsize::MIN);
     StdMutex::new(LruCache::new(entries))
 });
+
+/// In-flight outboard builds by BLAKE3 and size, so concurrent readers hash the file once.
+static COMPUTING: LazyLock<StdMutex<ComputeLocks>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+pub(super) fn compute_lock(blake3: [u8; 32], size: u64) -> Arc<Mutex<()>> {
+    let mut locks = COMPUTING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(lock) = locks.get(&(blake3, size)).and_then(Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::default();
+    locks.insert((blake3, size), Arc::downgrade(&lock));
+    lock
+}
 
 fn kept_outboard(blake3: [u8; 32], size: u64) -> Option<PreOrderOutboard<Bytes>> {
     let mut outboards = OUTBOARDS
@@ -73,7 +98,7 @@ fn kept_outboard(blake3: [u8; 32], size: u64) -> Option<PreOrderOutboard<Bytes>>
     })
 }
 
-fn keep_outboard(blake3: [u8; 32], size: u64, data: &BytesMut) {
+fn keep_outboard(blake3: [u8; 32], size: u64, data: &[u8]) {
     if data.len() <= OUTBOARD_BYTES {
         let mut outboards = OUTBOARDS
             .lock()
@@ -140,8 +165,9 @@ impl BlobHandler {
             Ok(reader) => reader,
             Err(error) => return BlobEvent::Error(error),
         };
-        self.serve_from(stream_id, (location, expected_blake3, range), reader)
-            .await
+        let target = (location, expected_blake3, range);
+        let opts = (true, OUTBOARD_MIN_SIZE, OUTBOARD_PAGE_BYTES);
+        self.serve_with(stream_id, target, reader, opts).await
     }
 
     /// Serves the plaintext of a copy of an encrypting bucket to an authorized reader. The lease
@@ -168,15 +194,18 @@ impl BlobHandler {
                 Err(error) => return BlobEvent::Error(error),
             },
         };
-        self.serve_from(stream_id, (location, expected_blake3, range), reader)
-            .await
+        let target = (location, expected_blake3, range);
+        let opts = (false, OUTBOARD_MIN_SIZE, OUTBOARD_PAGE_BYTES);
+        self.serve_with(stream_id, target, reader, opts).await
     }
 
-    async fn serve_from(
+    /// Serves `range` from `reader`, reusing or storing the bao outboard when `persist` holds.
+    pub(super) async fn serve_with<R: iroh_io::AsyncSliceReader>(
         &self,
         stream_id: Ulid,
         (location, expected_blake3, range): ServeTarget,
-        mut reader: SliceReader,
+        mut reader: R,
+        (persist, min_size, page_bytes): (bool, u64, usize),
     ) -> BlobEvent {
         let size = location.blob_size;
         let range = range.unwrap_or(0..size);
@@ -185,37 +214,138 @@ impl BlobHandler {
                 "bao read range is outside the object".to_string(),
             ));
         }
-        // The encoder still checks every served chunk against a reused outboard.
-        if let Some(mut outboard) = kept_outboard(expected_blake3, size) {
-            return self
-                .stream_encoding(stream_id, reader, &mut outboard, range)
-                .await;
-        }
-        // Handed over, so its last step is freed before the bytes are sent.
-        let hashing = StepReader::new(&mut reader, size, STORAGE_STEP);
-        let mut outboard = match PreOrderOutboard::<BytesMut>::create(hashing, BAO_BLOCK_SIZE).await
-        {
-            Ok(outboard) if outboard.root.as_bytes() == &expected_blake3 => {
-                keep_outboard(expected_blake3, size, &outboard.data);
-                outboard
-            }
-            Ok(_) => {
-                self.quarantine_corrupt_blob(
-                    expected_blake3,
-                    &location.backend,
-                    "bao read source hash mismatch",
-                )
-                .await;
-                return BlobEvent::Error(BlobError::IntegrityCheckFailed(
-                    "bao read source hash mismatch".to_string(),
-                ));
-            }
-            Err(error) => {
-                return BlobEvent::Error(BlobError::OutboardCreationFailed(error.to_string()));
+        let persist = persist && stores_outboard(&location, min_size);
+        let key = (expected_blake3, size);
+        let mut outboard = if let Some(ob) = self.cached_outboard(key, persist).await {
+            ob
+        } else {
+            let lock = compute_lock(expected_blake3, size);
+            let _guard = lock.lock().await;
+            if let Some(ob) = self.cached_outboard(key, persist).await {
+                ob
+            } else {
+                // Handed over, so its last step is freed before the bytes are sent.
+                let hashing = StepReader::new(&mut reader, size, STORAGE_STEP);
+                let built =
+                    match PreOrderOutboard::<BytesMut>::create(hashing, BAO_BLOCK_SIZE).await {
+                        Ok(outboard) if outboard.root.as_bytes() == &expected_blake3 => outboard,
+                        Ok(_) => {
+                            self.quarantine_corrupt_blob(
+                                expected_blake3,
+                                &location.backend,
+                                "bao read source hash mismatch",
+                            )
+                            .await;
+                            return BlobEvent::Error(BlobError::IntegrityCheckFailed(
+                                "bao read source hash mismatch".to_string(),
+                            ));
+                        }
+                        Err(error) => {
+                            return BlobEvent::Error(BlobError::OutboardCreationFailed(
+                                error.to_string(),
+                            ));
+                        }
+                    };
+                let data = built.data.freeze();
+                keep_outboard(expected_blake3, size, &data);
+                if persist {
+                    self.store_outboard(key, &data, page_bytes).await;
+                }
+                PreOrderOutboard {
+                    tree: built.tree,
+                    root: built.root,
+                    data,
+                }
             }
         };
         self.stream_encoding(stream_id, reader, &mut outboard, range)
             .await
+    }
+
+    async fn cached_outboard(
+        &self,
+        (blake3, size): ([u8; 32], u64),
+        persist: bool,
+    ) -> Option<PreOrderOutboard<Bytes>> {
+        if let Some(ob) = kept_outboard(blake3, size) {
+            return Some(ob);
+        }
+        let ob = persist.then(|| self.load_outboard(blake3, size))?.await?;
+        keep_outboard(blake3, size, &ob.data);
+        Some(ob)
+    }
+
+    async fn load_outboard(&self, blake3: [u8; 32], size: u64) -> Option<PreOrderOutboard<Bytes>> {
+        let tree = BaoTree::new(size, BAO_BLOCK_SIZE);
+        let expected = usize::try_from(tree.outboard_size())
+            .ok()
+            .filter(|&n| n > 0)?;
+        let prefix = outboard_prefix(blake3, size, BAO_BLOCK_SIZE.chunk_log());
+        let (mut rows, mut seen, mut after) = (Vec::new(), 0usize, None);
+        loop {
+            let iter = StorageEffect::Iter {
+                key_space: BLOB_OUTBOARD_KEYSPACE,
+                prefix: Some(prefix.clone().into()),
+                start: after.map(IterStart::After),
+                limit: OUTBOARD_READ_BATCH,
+                txn_id: None,
+            };
+            let Event::Storage(StorageEvent::IterResult {
+                values,
+                next_start_after,
+            }) = self.storage.send_storage_effect(iter).await
+            else {
+                warn!("failed to read stored bao outboard");
+                return None;
+            };
+            seen = seen.saturating_add(values.iter().map(|(_, v)| v.len()).sum::<usize>());
+            if seen > expected.saturating_add(32) {
+                return None;
+            }
+            rows.extend(values);
+            let Some(next) = next_start_after else { break };
+            after = Some(next);
+        }
+        let data = decode_outboard(&rows, expected)?;
+        Some(PreOrderOutboard {
+            tree,
+            root: blake3.into(),
+            data,
+        })
+    }
+
+    async fn store_outboard(
+        &self,
+        (blake3, size): ([u8; 32], u64),
+        data: &[u8],
+        page_bytes: usize,
+    ) {
+        let log = BAO_BLOCK_SIZE.chunk_log();
+        let rows = outboard_pages((blake3, size, log), data, page_bytes);
+        let Some((head, tail)) = rows.split_last() else {
+            return;
+        };
+        // Page 0 carries the checksum and commits last, so a broken-off write is not accepted.
+        for batch in tail
+            .chunks(OUTBOARD_WRITE_BATCH)
+            .chain([std::slice::from_ref(head)])
+        {
+            let writes = batch
+                .iter()
+                .map(|(k, v)| (BLOB_OUTBOARD_KEYSPACE, k.clone(), v.clone()))
+                .collect();
+            let effect = StorageEffect::BatchWrite {
+                writes,
+                txn_id: None,
+            };
+            if !matches!(
+                self.storage.send_storage_effect(effect).await,
+                Event::Storage(StorageEvent::BatchWriteResult { .. })
+            ) {
+                warn!("failed to persist bao outboard");
+                return;
+            }
+        }
     }
     /// Streams one bao encoding to the peer and tears the connection down,
     /// whatever the encoder answered.
@@ -506,8 +636,21 @@ impl BlobHandler {
         &self,
         replication_id: Option<Ulid>,
         stream_id: Ulid,
+        target: (ResolvedBackend, Option<[u8; 32]>),
+        keep_alive: bool,
+    ) -> BlobEvent {
+        let limits = (OUTBOARD_MIN_SIZE, OUTBOARD_PAGE_BYTES);
+        self.receive_replica(replication_id, stream_id, target, keep_alive, limits)
+            .await
+    }
+
+    pub(super) async fn receive_replica(
+        &self,
+        replication_id: Option<Ulid>,
+        stream_id: Ulid,
         (resolved, object): (ResolvedBackend, Option<[u8; 32]>),
         keep_alive: bool,
+        (min_size, page_bytes): (u64, usize),
     ) -> BlobEvent {
         let (_replication_id, root, mut location) = {
             let stream = match self.connection_handle(stream_id).await {
@@ -652,15 +795,30 @@ impl BlobHandler {
                 return BlobEvent::Error(BlobError::OperatorCreationFailed(err.to_string()));
             }
         };
-        let mut ob = EmptyOutboard {
-            tree: BaoTree::new(size, BAO_BLOCK_SIZE),
-            root,
-        };
-        let byte_ranges = ByteRanges::from(0..size);
-        let chunk_ranges = round_up_to_chunks(&byte_ranges);
+        let tree = BaoTree::new(size, BAO_BLOCK_SIZE);
+        let chunk_ranges = round_up_to_chunks(&ByteRanges::from(0..size));
+        let keep_len = stores_outboard(&location, min_size)
+            .then(|| usize::try_from(tree.outboard_size()).ok())
+            .flatten()
+            .filter(|&len| len > 0 && len <= OUTBOARD_BYTES);
 
         debug!("Try to decode chunks received from bidi stream");
-        let decode_result = decode_ranges(rx_wrapper, chunk_ranges, &mut writer, &mut ob).await;
+        let (decode_result, saved) = match keep_len {
+            Some(len) => {
+                let mut ob = PreOrderOutboard {
+                    tree,
+                    root,
+                    data: BytesMut::zeroed(len),
+                };
+                let result = decode_ranges(rx_wrapper, chunk_ranges, &mut writer, &mut ob).await;
+                (result, Some(ob.data))
+            }
+            None => {
+                let mut ob = EmptyOutboard { tree, root };
+                let result = decode_ranges(rx_wrapper, chunk_ranges, &mut writer, &mut ob).await;
+                (result, None)
+            }
+        };
         drop(stream);
 
         let event = match decode_result {
@@ -716,7 +874,15 @@ impl BlobHandler {
                             location.hashes = if sealed { HashMap::new() } else { hashes };
                             reservation.retain();
                             match self.finalize_reservation(&location).await {
-                                Ok(()) => BlobEvent::ReplicationFinished { location },
+                                Ok(()) => {
+                                    if let Some(data) = saved {
+                                        let blake3 = *root.as_bytes();
+                                        keep_outboard(blake3, size, &data);
+                                        self.store_outboard((blake3, size), &data, page_bytes)
+                                            .await;
+                                    }
+                                    BlobEvent::ReplicationFinished { location }
+                                }
                                 Err(error) => BlobEvent::Error(BlobError::WriteCleanup {
                                     location,
                                     message: error.to_string(),
@@ -866,6 +1032,14 @@ async fn verified_source(
         }
     };
     Ok((reader, outboard, observed, current))
+}
+
+#[cfg(test)]
+pub(super) fn evict_outboard(blake3: [u8; 32], size: u64) {
+    let mut outboards = OUTBOARDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    outboards.pop(&(blake3, size));
 }
 
 #[cfg(test)]
