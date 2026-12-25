@@ -130,11 +130,11 @@ impl DrainSubBatch {
     }
 }
 
-/// Groups records by peers into sub-batches and answers how many groups formed; a record this
-/// process published already only syncs. No record joins a sub-batch before one that holds an
-/// earlier record of its topic, so each topic keeps the scan order. The records of an admin origin
-/// keep it too, but apart for new ones and those that only sync: these alternate in the scan, whose
-/// keys count within a document, and each change between them would wait for an absent peer.
+/// Groups records by peers into sub-batches and answers how many groups formed. No record joins a
+/// sub-batch before one that holds an earlier record of its topic or a new one of its admin origin,
+/// so these keep the scan order. A record this process published already only syncs, or, behind a
+/// new one of its topic, goes out with it again, which finds its event: both kinds alternate in the
+/// scan, and each change between sub-batches would wait for an absent peer.
 pub fn build_drain_batches(
     records: Vec<DrainRecord>,
     published: &BTreeSet<Vec<u8>>,
@@ -143,10 +143,15 @@ pub fn build_drain_batches(
     // The open sub-batch of each group, keyed by whether it only syncs and by its sorted peers.
     let mut open: BTreeMap<(bool, Vec<NodeId>), usize> = BTreeMap::new();
     let mut last_topic: BTreeMap<TopicId, usize> = BTreeMap::new();
-    let mut last_origin: BTreeMap<(NodeId, bool), usize> = BTreeMap::new();
+    let mut last_origin: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut renewed: BTreeSet<TopicId> = BTreeSet::new();
     for (record_key, record, topic) in records {
         let origin = admin_origin(&record);
-        let sync_only = published.contains(&record_key);
+        let is_new = !published.contains(&record_key);
+        if is_new {
+            renewed.insert(topic);
+        }
+        let sync_only = !renewed.contains(&topic);
         let document = (!sync_only).then(|| {
             publish_from_outbox(
                 record.outbox_id,
@@ -158,8 +163,8 @@ pub fn build_drain_batches(
         });
         let mut peer_key = record.peers.clone();
         sort_node_ids(&mut peer_key);
-        let lane = origin.map(|origin| (origin, sync_only));
-        let origin_floor = lane.and_then(|lane| last_origin.get(&lane).copied());
+        let orders = origin.filter(|_| is_new);
+        let origin_floor = orders.and_then(|origin| last_origin.get(&origin).copied());
         let floor = last_topic.get(&topic).copied().max(origin_floor);
         let group = (sync_only, peer_key);
         let joins = open.get(&group).copied().filter(|&index| {
@@ -190,8 +195,8 @@ pub fn build_drain_batches(
         subbatch.targets.push(record.target);
         subbatch.record_keys.push(record_key);
         last_topic.insert(topic, index);
-        if let Some(lane) = lane {
-            last_origin.insert(lane, index);
+        if let Some(origin) = orders {
+            last_origin.insert(origin, index);
         }
     }
     (open.len(), subbatches)
@@ -520,15 +525,17 @@ mod tests {
     }
 
     // The admin records of two documents alternate in the scan, since their keys count within the
-    // document. They still form one batch for what only syncs and one for what is new.
+    // document. They still form two batches, also if both documents share a topic.
     #[test]
-    fn alternating_topics_join() {
-        let topic = |seq: u8| if seq % 2 == 0 { b"old" } else { b"new" };
-        let records = (0..6).map(|seq| admin(seq, vec![node(1)], topic(seq)));
-        assert_eq!(
-            batch_keys(records.collect(), &[0, 2, 4]),
-            [[0, 2, 4], [1, 3, 5]]
-        );
+    fn alternating_records_join() {
+        for (new, expected) in [
+            (b"new", [vec![0, 2, 4], vec![1, 3, 5]]),
+            (b"old", [vec![0], vec![1, 2, 3, 4, 5]]),
+        ] {
+            let topic = |seq: u8| if seq % 2 == 0 { b"old" } else { new };
+            let records = (0..6).map(|seq| admin(seq, vec![node(1)], topic(seq)));
+            assert_eq!(batch_keys(records.collect(), &[0, 2, 4]), expected);
+        }
     }
 
     // New records of one admin origin keep their order over topics and peers, since the last one may
