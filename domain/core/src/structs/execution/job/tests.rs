@@ -21,10 +21,11 @@ use super::identity::{
     RETENTION_MS,
 };
 use super::input::{
-    CollisionPolicy, CompositionError, ExecutionSpec, ImportMetadataTarget, ImportRoCrateSource,
-    ImportRoCrateSpec, ImportRoCrateTarget, InputMode, InputSelection, InputSource, JobPayload,
-    OutputDestination, OutputSelection, PLUGIN_INSTALL_TAG, PLUGIN_WORK_TAG, RoCrateLimits,
-    TagError, Tagged, WorkspaceOutput, named_install, plan_composition, run_area_bucket, tagged,
+    CollisionPolicy, CompositionError, ExecutionSpec, ExportRoCrateSpec, ImportMetadataTarget,
+    ImportRoCrateSource, ImportRoCrateSpec, ImportRoCrateTarget, InputMode, InputSelection,
+    InputSource, JobPayload, OutputDestination, OutputSelection, PLUGIN_INSTALL_TAG,
+    PLUGIN_WORK_TAG, RoCrateLimits, TagError, Tagged, WorkspaceOutput, named_install,
+    plan_composition, run_area_bucket, tagged,
 };
 use super::local::{
     AttemptControl, JobRecord, JobResultPayload, JobTransitionError, OutputCommitIntent,
@@ -46,7 +47,7 @@ use ulid::Ulid;
 
 use crate::compute::ExecutionTargetId;
 use crate::id::NodeId;
-use crate::structs::identity::auth::AuthContext;
+use crate::structs::identity::auth::{AuthContext, SessionKind, SessionRef};
 use crate::structs::identity::realm::RealmId;
 use crate::structs::persistent_id::MintPersistentSpec;
 use crate::structs::placement::record::PlacementRef;
@@ -79,6 +80,61 @@ fn digest_ignores_minter() {
         minted_by: user(3, 4),
     });
     assert_eq!(first.plan_digest(), second.plan_digest());
+}
+
+#[test]
+fn digest_ignores_session() {
+    let realm_id = RealmId([1; 32]);
+    let auth = |sid: Option<&str>| AuthContext {
+        user_id: user(1, 2),
+        realm_id,
+        path_restrictions: None,
+        session: sid.map(|sid| SessionRef {
+            sid: sid.to_string(),
+            kind: SessionKind::Api,
+            name: None,
+            via: None,
+        }),
+    };
+    let import = |sid| {
+        JobPayload::ImportRoCrate(ImportRoCrateSpec {
+            auth_context: auth(sid),
+            source: ImportRoCrateSource::Upload {
+                upload_id: Ulid::from_bytes([2; 16]),
+            },
+            target: ImportRoCrateTarget {
+                bucket: "lab".to_string(),
+                prefix: "raw/".to_string(),
+            },
+            metadata: ImportMetadataTarget {
+                group_id: Ulid::from_bytes([3; 16]),
+                path: "meta/crate".to_string(),
+                public: false,
+            },
+            limits: RoCrateLimits::default(),
+            document_id: Ulid::from_bytes([4; 16]),
+        })
+    };
+    assert_eq!(
+        import(Some("s1")).plan_digest(),
+        import(Some("s2")).plan_digest()
+    );
+    assert_eq!(import(Some("s1")).plan_digest(), import(None).plan_digest());
+
+    let export = |sid| {
+        JobPayload::ExportRoCrate(ExportRoCrateSpec {
+            destination: None,
+            auth_context: auth(sid),
+            document_id: Ulid::from_bytes([5; 16]),
+            limits: RoCrateLimits::default(),
+            selection: None,
+        })
+    };
+    assert_eq!(
+        export(Some("s1")).plan_digest(),
+        export(Some("s2")).plan_digest()
+    );
+    assert_eq!(export(Some("s1")).plan_digest(), export(None).plan_digest());
 }
 
 // A settled delivery keeps its dedup row, so a returning notification is not sent again.
