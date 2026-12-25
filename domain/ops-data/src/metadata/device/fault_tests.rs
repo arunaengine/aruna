@@ -340,8 +340,13 @@ async fn offline_edit_returns() {
             state = publish(pass).await;
         }
         assert_eq!(matches!(state, PublishState::Failed { .. }), parks);
+        // One refusal right after the realm is back does not park it either.
+        if !parks {
+            *peer.0.lock().unwrap() = answer(Err(SyncRefusal::Unavailable));
+            assert!(!matches!(publish(11).await, PublishState::Failed { .. }));
+        }
         *peer.0.lock().unwrap() = answer(Ok(Box::new(record())));
-        let published = matches!(publish(11).await, PublishState::Published { .. });
+        let published = matches!(publish(12).await, PublishState::Published { .. });
         assert_eq!(published, !parks);
     }
 }

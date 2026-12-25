@@ -329,9 +329,12 @@ impl ForwardUploadOperation {
     /// Spends one attempt and backs off, parking the row once the attempts are spent.
     fn retry(&mut self, reason: String) -> Forwarding {
         // Without an answer of the realm the file is not at fault: it waits longer each time, but
-        // is never parked.
+        // is never parked, and half of its attempts stay for the first answers after that.
         let unanswered = self.walk.as_ref().is_some_and(PullWalk::unanswered);
-        let limit = MAX_UPLOAD_ATTEMPTS - u32::from(unanswered);
+        let limit = match unanswered {
+            true => MAX_UPLOAD_ATTEMPTS / 2,
+            false => MAX_UPLOAD_ATTEMPTS,
+        };
         let attempts = self.upload.attempts().saturating_add(1).min(limit);
         let next = match exhausted(attempts, MAX_UPLOAD_ATTEMPTS) {
             true => UploadState::Failed {
@@ -973,13 +976,21 @@ mod tests {
             }
             let state = stored(&context, &entry).await.state;
             assert_eq!(matches!(state, UploadState::Failed { .. }), parks);
+            // One refusal right after the realm is back does not park it either.
+            if !parks {
+                *peer.0.lock().unwrap() = answer(SyncPullStatus::Refused(SyncRefusal::Unavailable));
+                let drain = drain_sync_outbox(context.node_and_realm());
+                drive(Later(drain, 11 * DAY_MS), &context).await.unwrap();
+                let state = stored(&context, &entry).await.state;
+                assert!(matches!(state, UploadState::Pending { .. }));
+            }
 
             *peer.0.lock().unwrap() = answer(SyncPullStatus::Done(SyncPullAck {
                 version_id: Ulid::generate(),
                 already_applied: false,
             }));
             let drain = drain_sync_outbox(context.node_and_realm());
-            drive(Later(drain, 11 * DAY_MS), &context).await.unwrap();
+            drive(Later(drain, 12 * DAY_MS), &context).await.unwrap();
             let key = base_key(entry.folder_id, &entry.relative);
             let row = read_value(&context, SYNC_UPLOAD_KEYSPACE, key, None).await;
             assert_eq!(row.is_some(), parks, "a published upload leaves the queue");

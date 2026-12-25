@@ -389,7 +389,8 @@ impl ForwardEntryOperation {
     }
 
     /// Waits for another try. Without an answer of the realm, or with a busy holder, the entry is
-    /// not at fault: it then waits longer each time, but is never parked.
+    /// not at fault: it then waits longer each time, but is never parked, and half of its attempts
+    /// stay for the first answers after that.
     fn failed(&mut self, error: MetadataWriteError) -> ForwardTurn {
         let blameless = matches!(
             error,
@@ -398,7 +399,10 @@ impl ForwardEntryOperation {
                     MetadataError::NodeBusy
                 ))
         );
-        let limit = MAX_PUBLISH_ATTEMPTS - u32::from(blameless);
+        let limit = match blameless {
+            true => MAX_PUBLISH_ATTEMPTS / 2,
+            false => MAX_PUBLISH_ATTEMPTS,
+        };
         self.attempts = self.attempts.min(limit);
         let state = self.retry(error.to_string());
         self.store(state)
@@ -774,7 +778,8 @@ mod tests {
 
     #[test]
     fn busy_uses_nothing() {
-        // However often the holder is busy, the device keeps the document and asks again.
+        // However often the holder is busy, the device keeps the document and asks again, with half
+        // of the attempts left for its answers.
         let mut entry = entry();
         let document_id = Ulid::from_bytes([4; 16]);
         entry.state = PublishState::Publishing {
@@ -794,7 +799,7 @@ mod tests {
         assert!(matches!(
             next,
             PublishState::Publishing { document_id: kept, attempts, .. }
-                if kept == document_id && attempts == MAX_PUBLISH_ATTEMPTS - 1
+                if kept == document_id && attempts == MAX_PUBLISH_ATTEMPTS / 2
         ));
     }
 
