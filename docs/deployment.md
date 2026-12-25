@@ -114,7 +114,8 @@ The database also holds the document sync rows and the metadata graphs. Earlier 
 in databases of their own: the sync rows in `<DATABASE_DIR>/document-sync` or where
 `DOCUMENT_SYNC_STORAGE_PATH` named it, the graphs in `store` below `CRAQLE_STORAGE_PATH`. A node that
 finds such a database does not serve: it stays up, `/healthz` answers 503, and the log names the
-folder. Only data of release 3.0.0-alpha.159 can be brought to this release, with
+folder. If its own database holds rows of an earlier release too, it ends with status 81 before that,
+and the log tells why. Only data of release 3.0.0-alpha.159 can be brought to this release, with
 `aruna-doctor migrate`. For any other, start the release that wrote the data.
 Without a sync database, remove `DOCUMENT_SYNC_STORAGE_PATH`; the node refuses to start while it is
 set. `CRAQLE_STORAGE_PATH` still names the folder of the full text index.
