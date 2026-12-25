@@ -801,20 +801,24 @@ impl BlobHandler {
                 .map_err(|_| BlobError::DeleteError("timed out aborting the upload".into()))??;
             // A tenant path keeps what it holds but this upload's own reservation where the storage
             // keeps versions; only Aruna's own target is deleted.
-            let cleaned = match upload.location.is_external() {
-                true => (native.unreserve(&path, &upload.location.ulid.to_string())).await,
-                false => {
-                    let operator = self.operator_from_location(&upload.location)?;
-                    self.delete_path(&operator, &path).await
+            let cleaned = async {
+                match upload.location.is_external() {
+                    true => (native.unreserve(&path, &upload.location.ulid.to_string())).await?,
+                    false => {
+                        let operator = self.operator_from_location(&upload.location)?;
+                        self.delete_path(&operator, &path).await?;
+                    }
                 }
+                self.release_reservation(&upload.location).await
             };
-            // The provider ended the upload, so it never opens again; the queue repeats the rest.
-            match cleaned {
-                Ok(()) => self.release_reservation(&upload.location).await?,
-                Err(error) => tracing::warn!(%error, "The target of an aborted upload stays"),
+            // The provider ended the upload, so it never opens again. What fails here stays in the
+            // queue: the row of the target until its release, then the work queued behind it.
+            for left in [cleaned.await, self.queue_discard(&upload).await] {
+                if let Err(error) = left {
+                    tracing::warn!(%error, "The target of an aborted upload is cleaned up later");
+                }
             }
-            // After the release, which removes the reservation row, so this work stays queued.
-            self.queue_discard(&upload).await
+            Ok::<(), BlobError>(())
         }
         .await;
         let mut uploads = self.chains();
