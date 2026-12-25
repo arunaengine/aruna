@@ -565,11 +565,15 @@ fn named_secrets(
     secrets: &[SecretPlaceholder],
     clean: &mut task_model::TaskSpec,
 ) -> Result<Vec<SecretPlaceholder>, ExecutorError> {
-    let Some(EnvironmentValue::Literal(names)) = clean.environment.remove(SECRET_NAMES) else {
+    let names = match clean.environment.get(SECRET_NAMES) {
+        Some(EnvironmentValue::Literal(text)) => serde_json::from_str::<Vec<String>>(text).ok(),
+        _ => None,
+    };
+    // Any other text is a variable that a workflow sets for itself.
+    let Some(names) = names else {
         return Ok(Vec::new());
     };
-    let names: Vec<String> = serde_json::from_str(&names)
-        .map_err(|error| ExecutorError::Unsupported(format!("the secret names: {error}")))?;
+    clean.environment.remove(SECRET_NAMES);
     let known = |name: String| {
         // The wrapper would set a variable of the same name again, over the secret.
         clean.environment.remove(&name);
@@ -1127,6 +1131,23 @@ mod tests {
         let control = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
         assert_eq!(control("exit").expect("a code"), "0\n");
         assert_eq!(control("stderr").expect("a text"), "");
+    }
+
+    // Only the list that uwe writes names secrets.
+    #[test]
+    fn keeps_own_variable() {
+        let mut spec = plain_spec();
+        let own = EnvironmentValue::Literal("ordinary".into());
+        spec.environment.insert(SECRET_NAMES.into(), own.clone());
+        let (clean, found) = extract_secrets(&[], &spec).expect("an ordinary variable");
+        assert!(found.is_empty());
+        assert_eq!(clean.environment.get(SECRET_NAMES), Some(&own));
+    }
+
+    // The node knows the line by which the log of a container ends.
+    #[test]
+    fn names_wrapper_line() {
+        assert_eq!(aruna_workflow_contract::host::WRAPPER_ENDED, wrapper::ENDED);
     }
 
     // The node answers only the end of what a task prints, so a long text also becomes a file, up
