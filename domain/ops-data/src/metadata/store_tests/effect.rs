@@ -270,8 +270,8 @@ async fn patch_reads_words() {
 }
 
 #[tokio::test]
-async fn old_spelling_removed() {
-    // An entry that was stored before ids were encoded is still removed by the id it has.
+async fn old_spelling_found() {
+    // An entry that was stored before ids were encoded is changed and removed under the id it has.
     let graph_iri = "urn:fixture:aruna:rocrate:1.2";
     let (_storage_dir, storage) = auth_storage();
     let (_metadata_dir, handle) = memory_handle(storage);
@@ -311,18 +311,26 @@ async fn old_spelling_removed() {
         }
     }
     assert!(merge_into(&handle, graph_iri, &added).await);
-    let stored = async || {
-        let state = graph_state(&handle, graph_iri).await;
-        state
-            .iter()
-            .any(|(subject, ..)| subject == "<./scan[1].png>")
+    let stored = async || -> Vec<String> {
+        let state = graph_state(&handle, graph_iri).await.into_iter();
+        let names = state.filter(|(subject, predicate, _)| {
+            subject.contains("scan") && predicate.ends_with("/name>")
+        });
+        names.map(|(_, _, name)| name).collect()
     };
-    assert!(stored().await);
+    assert_eq!(stored().await, ["\"scan\""]);
+
+    let jsonld = r#"{"@id":"./scan[1].png","@type":"File","name":"new"}"#.to_string();
+    let changed = plan(2, MetadataBatchSource::UpsertDataEntity { jsonld }).await;
+    assert!(merge_into(&handle, graph_iri, &changed).await);
+    assert_eq!(stored().await, ["\"new\""]);
 
     let id = "./scan[1].png".to_string();
-    let removal = plan(2, MetadataBatchSource::RemoveDataEntity { id }).await;
+    let removal = plan(3, MetadataBatchSource::RemoveDataEntity { id }).await;
     assert!(merge_into(&handle, graph_iri, &removal).await);
-    assert!(!stored().await);
+    assert!(stored().await.is_empty());
+    let state = graph_state(&handle, graph_iri).await;
+    assert!(state.iter().all(|(subject, ..)| !subject.contains("scan")));
 }
 
 #[tokio::test]
