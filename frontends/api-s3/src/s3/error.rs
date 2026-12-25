@@ -946,7 +946,11 @@ fn part_store_error(error: &dyn Display) -> S3Error {
 }
 
 fn internal_error<E: Display>(err: E) -> S3Error {
-    s3_error!(InternalError, "{}", err)
+    tracing::error!(error = %err, "S3 internal error");
+    s3_error!(
+        InternalError,
+        "We encountered an internal error. Please try again."
+    )
 }
 
 #[cfg(test)]

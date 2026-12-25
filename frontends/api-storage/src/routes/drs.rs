@@ -313,7 +313,13 @@ impl DrsError {
 
 impl IntoResponse for DrsError {
     fn into_response(self) -> Response {
-        drs_error(self.status, self.message)
+        let message = if self.status == StatusCode::INTERNAL_SERVER_ERROR {
+            tracing::error!(detail = %self.message, "DRS internal error");
+            "internal server error".to_string()
+        } else {
+            self.message
+        };
+        drs_error(self.status, message)
     }
 }
 

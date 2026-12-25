@@ -822,6 +822,17 @@ fn keeps_encoded_keys() {
     ));
 }
 
+#[tokio::test]
+async fn hides_internal_error() {
+    use axum::response::IntoResponse;
+    let response = super::DrsError::internal("secret path").into_response();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["msg"], "internal server error");
+    assert!(!body["msg"].as_str().unwrap().contains("secret path"));
+}
+
 mod global {
     use super::super::holders::issue_ticket;
     use super::super::*;
