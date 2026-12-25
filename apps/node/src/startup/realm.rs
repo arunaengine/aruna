@@ -12,6 +12,7 @@ use aruna_core::structs::storage::node_info::NodeUrls;
 use aruna_core::user::id::UserId;
 use aruna_ops_data::metadata::projection::{MetadataProjectionError, ReplayPageOperation};
 use aruna_ops_identity::device_node::realm_documents::fetch_realm_documents;
+use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
 use aruna_ops_identity::realm::ensure_config::{EnsureConfigOperation, EnsureConfigParams};
 use aruna_ops_identity::shard::restore::PreparePolicyOperation;
@@ -293,6 +294,7 @@ async fn provision_realm(
         .await?;
         register_default(config, driver_ctx.as_ref()).await;
     }
+    warn_ignored_providers(config, driver_ctx.as_ref()).await;
 
     sync_placement_subject(driver_ctx.as_ref(), config).await?;
     seed_node_info(driver_ctx.as_ref(), config).await?;
@@ -317,6 +319,29 @@ async fn provision_realm(
         documents,
         allow_genesis,
     }))
+}
+
+/// Warns of login providers in the settings that the realm holds differently or not at all, by
+/// their ids alone: an address could carry a secret.
+async fn warn_ignored_providers(config: &Config, ctx: &DriverContext) {
+    if config.oidc_providers.is_empty() {
+        return;
+    }
+    let Ok(realm) = drive(GetConfigOperation::new(config.realm_id), ctx).await else {
+        return;
+    };
+    let ignored: Vec<_> = (config.oidc_providers.iter())
+        .filter(|provider| !realm.oidc_providers.contains(provider))
+        .map(|provider| provider.id.as_str())
+        .collect();
+    if !ignored.is_empty() {
+        warn!(
+            providers = %ignored.join(", "),
+            "The realm holds other login providers than the settings, which count only when the \
+             realm is created; change the realm with PUT or DELETE \
+             /system/realm/oidc-providers/{{id}} or correct the settings"
+        );
+    }
 }
 
 /// Reconciles this node's advertised placement subject with the realm's
@@ -434,5 +459,35 @@ mod tests {
 
         assert!(matches!(result, Ok(None)));
         net.shutdown().await;
+    }
+
+    // Login providers of the settings count only when the realm is created. A later start that
+    // finds others in the realm says so, by their ids alone.
+    #[tokio::test]
+    async fn ignored_provider_warns() {
+        let (_dir, config, ctx) = crate::startup::federation::tests::node(&[
+            ("OIDC_PROVIDER_IDS", "main"),
+            ("OIDC_MAIN_ISSUER", "https://id.example.org"),
+            ("OIDC_MAIN_AUDIENCE", "portal-client"),
+            ("OIDC_MAIN_DISCOVERY_URL", "https://id.example.org/openid"),
+        ])
+        .await;
+        let log = tempfile::NamedTempFile::new().expect("log file");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.reopen().expect("log writer"))
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        // Without a network the start ends later on, after the settings were compared.
+        let stop = tokio_util::sync::CancellationToken::new();
+        let _ = provision_realm(&config, &Arc::new(ctx), &stop).await;
+
+        drop(guard);
+        let written = std::fs::read_to_string(log.path()).expect("log text");
+        let warning = (written.lines()).find(|line| line.contains("login providers"));
+        let warning = warning.expect("the start names the provider");
+        assert!(warning.contains("WARN") && warning.contains("main"));
+        assert!(!warning.contains("id.example.org") && !warning.contains("portal-client"));
     }
 }

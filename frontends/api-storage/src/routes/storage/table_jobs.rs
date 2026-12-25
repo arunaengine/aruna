@@ -399,7 +399,7 @@ WRITE on its group.
         (status = 400, description = "The request or a table is not valid", body = ErrorResponse),
         (status = 403, description = "A permission is missing or a bucket is vault locked", body = ErrorResponse),
         (status = 404, description = "The output bucket is missing or the caller has neither WRITE nor READ on its group", body = ErrorResponse),
-        (status = 409, description = "The output bucket is a table bucket", body = ErrorResponse),
+        (status = 409, description = "The output bucket is a table bucket, or a prefix of a distributed bucket is named as a table", body = ErrorResponse),
         (status = 503, description = "This node runs no query workers or has no job image", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))

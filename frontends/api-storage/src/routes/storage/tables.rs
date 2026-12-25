@@ -570,7 +570,7 @@ bucket and the table's group.
         (status = 400, description = "The request, a column or the source is not valid", body = ErrorResponse),
         (status = 403, description = "A permission is missing or a bucket is vault locked", body = ErrorResponse),
         (status = 404, description = "No such table, or no such workspace in the table's group", body = ErrorResponse),
-        (status = 409, description = "The table's node has no executor, or the workspace is a table bucket", body = ErrorResponse)
+        (status = 409, description = "The table's node has no executor, the workspace is a table bucket, or the source is a prefix of a distributed bucket", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

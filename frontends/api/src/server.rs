@@ -39,6 +39,8 @@ const TIMEOUT_EXEMPT_ROUTES: &[&str] = &[
     "/shares/visit/uploads",
     "/edge/v1/applets/{applet_id}/uploads",
     "/data/vfs/smb/tunnel",
+    "/federation/imports",
+    "/federation/exports/{job_id}/push",
     // Table work runs several workers in a row, each with its own deadline of up to 300 s;
     // a cut between two of them leaves a table created, collected or committed in part.
     "/data/buckets/{bucket}/tables/import/preview",
@@ -403,6 +405,10 @@ mod tests {
         assert!(is_exempt(Some(
             "/api/v1/edge/v1/applets/{applet_id}/uploads"
         )));
+        // Both move a whole crate between two realms, with a limit of their own.
+        assert!(is_exempt(Some("/api/v1/federation/imports")));
+        assert!(is_exempt(Some("/api/v1/federation/exports/{job_id}/push")));
+        assert!(!is_exempt(Some("/api/v1/federation/exports")));
         assert!(!is_exempt(Some("/api/v1/metadata/rocrate/imports")));
         assert!(!is_exempt(None));
     }

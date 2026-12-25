@@ -531,6 +531,10 @@ OIDC_CAMPUS_AUDIENCE=aruna-portal
 OIDC_CAMPUS_DISCOVERY_URL=https://sso.campus.example.org/oidc/.well-known/openid-configuration
 ```
 
+These settings count only when the realm is created. To correct or add a provider later, a realm
+administrator calls `PUT /system/realm/oidc-providers/{id}`, or `DELETE` to remove one. A node whose
+settings name a provider that the realm does not use as given warns at each start.
+
 If you want custom sign-in buttons or Keycloak `kc_idp_hint` links on the portal chooser, configure
 `PORTAL_LOGIN` as a single line of JSON (see [`.env.example`](../.env.example)).
 
