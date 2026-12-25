@@ -193,6 +193,9 @@ impl Operation for ConvergeOperation {
     }
 
     fn next(&mut self, result: IoResult) -> ConvergeTurn {
+        if self.stop.requested() {
+            return Ok(Next::Done(None));
+        }
         let holder = self.holder()?;
         match std::mem::replace(&mut self.stage, ConvergeStage::Pull) {
             ConvergeStage::Fetch => match result.child::<ManifestHeader, ManifestError>()? {

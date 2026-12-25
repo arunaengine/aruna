@@ -248,6 +248,8 @@ fn stop_ends_comparison() {
     asked.store(true, Ordering::Relaxed);
     let absent = child(Err::<ManifestHeader, _>(ManifestError("absent".into())));
     assert_eq!(running.next(absent), Ok(Next::Done(None)));
+    let mut answered = converging(None).stopped_by(stop.clone());
+    assert_eq!(answered.next(fetched(1)), Ok(Next::Done(None)));
 
     let compare = || {
         let compare = ConvergeOperation::new(realm(), placement(), &[node(2)], None);
