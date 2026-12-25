@@ -1119,6 +1119,7 @@ async fn scoped_bucket_mounts() {
         }]),
         issued_by: *backend.node_id.as_bytes(),
         revoked_at: None,
+        session: None,
     };
     let seal_key = CredentialEncryptionKey::random();
     access
