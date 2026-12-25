@@ -943,6 +943,11 @@ impl RunTaskOperation {
     }
 
     fn polled(&mut self, job_id: JobId, result: IoResult) -> TaskNext {
+            // Of a job that ended long ago not even the note of its removal is left.
+            Ok(None) if !self.pruned && self.ended_long_ago() => {
+                self.pruned = true;
+                return self.lookup();
+            }
         if self.run.local_only {
             return self.polled_local(job_id, result);
         }
@@ -997,6 +1002,12 @@ impl RunTaskOperation {
             }
             LogicalJobState::Succeeded | LogicalJobState::Failed => {
                 self.read_control(ChildSummary::from_projection(&projection))
+    /// Whether the job taken over from an earlier start ended before the realm's records of it go.
+    fn ended_long_ago(&self) -> bool {
+        let ended = self.prior_times.and_then(|(_, ended)| ended);
+        ended.is_some_and(|ended| self.now_ms.saturating_sub(ended) > RETENTION_MS)
+    }
+
             }
         }
     }

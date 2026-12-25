@@ -2168,14 +2168,15 @@ fn adopts_uncached_finished() {
     );
 }
 
-// A pruned child job (realm Pruned or local Ok(None) on a continued run) checks the cache once:
+// A pruned child job (realm Pruned, realm Ok(None) long after its end, or local Ok(None) on a
+// continued run) checks the cache once:
 // a hit replaces the pruned row; a miss replaces it with a fresh restart name and records the
 // new child job id so it can be stopped.
 #[test]
 fn recovers_pruned_job() {
     use aruna_core::structs::execution::workflow_run::WorkflowCacheRecord;
 
-    for local_only in [false, true] {
+    for (local_only, gone) in [(false, false), (true, false), (false, true)] {
         let mut run = sample_run();
         run.attempts = 2;
         run.local_only = local_only;
@@ -2190,14 +2191,18 @@ fn recovers_pruned_job() {
         side.task_id = 7;
         side.task_key = format!("{key}/run-7-1");
         side.child_job_id = Some(old_job);
+        side.finished_at_ms = Some(5);
 
-        let pruned_result = || match local_only {
-            false => child(Err::<Option<FamilyView>, _>(JobRouteError::Pruned)),
-            true => child(Ok::<Option<JobRecord>, JobMutationError>(None)),
+        let pruned_result = || match (local_only, gone) {
+            (false, false) => child(Err::<Option<FamilyView>, _>(JobRouteError::Pruned)),
+            (false, true) => child(Ok::<Option<FamilyView>, JobRouteError>(None)),
+            (true, _) => child(Ok::<Option<JobRecord>, JobMutationError>(None)),
         };
+        let now_ms = 6 + RETENTION_MS;
 
         // Path A: cache hit replaces the pruned task row and finishes.
         let mut hit_op = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+        hit_op.stamp(now_ms);
         hit_op.first().expect("reads stored");
         hit_op
             .next(IoResult::Values(vec![None]))
@@ -2234,6 +2239,7 @@ fn recovers_pruned_job() {
 
         // Path B: cache miss replaces the pruned row with a fresh restart job and records its id.
         let mut miss_op = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+        miss_op.stamp(now_ms);
         miss_op.first().expect("reads stored");
         miss_op
             .next(IoResult::Values(vec![None]))
@@ -2260,6 +2266,9 @@ fn recovers_pruned_job() {
         );
 
         // Path C: a second removal refuses retryably instead of looping.
+        if gone {
+            continue;
+        }
         miss_op.step = TaskStep::Poll(old_job);
         miss_op.next(pruned_result()).expect("ends retryably");
         let TaskStep::Finished(finished) = &miss_op.step else {
