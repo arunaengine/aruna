@@ -413,8 +413,8 @@ pub(super) struct MaterializationJobOperation {
     pub(super) capture: Option<CaptureMark>,
     /// Whether an earlier change of the document still waits to be built.
     pub(super) earlier: bool,
-    /// Whether the event names everybody as readers of a closed document, so that it waits for all
-    /// earlier changes.
+    /// Whether the event names everybody as readers of a document that is closed or whose entry is
+    /// aside, so that it waits for all earlier changes.
     pub(super) waits: bool,
     pub(super) stage: JobStage,
 }
@@ -642,7 +642,7 @@ impl MaterializationJobOperation {
             snapshot.take_if(|_| !public && !restates);
         }
         let open = self.row.as_ref().is_some_and(|row| row.public);
-        self.waits = public && self.row.as_ref().is_some_and(|row| !row.public);
+        self.waits = public && !open;
         event.record.public &= open || event.is_create() || may_open(&event);
         self.event = Some(event);
         if !deleted {
@@ -714,9 +714,10 @@ impl MaterializationJobOperation {
             })
     }
 
-    /// Whether everybody may be let in once this event's graph is there. The finish decides it.
+    /// Whether everybody may be let in once this event's graph is there. The finish decides it, or
+    /// the return of an entry that is aside.
     pub(super) fn opens(&self, event: &MetadataEventRecord) -> bool {
-        may_open(event) && self.row.as_ref().is_some_and(|row| !row.public)
+        may_open(event) && self.row.as_ref().is_none_or(|row| !row.public)
     }
 
     pub(super) fn apply(&mut self) -> MaterializationTurn<ProcessedMaterializationJob> {
