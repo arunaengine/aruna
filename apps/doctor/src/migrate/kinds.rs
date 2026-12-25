@@ -76,6 +76,8 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         }
         names::SOURCE_ROOT_KEYSPACE => Kind::Step(earlier_rows::renew_roots),
         names::SCHEDULE_INDEX_KEYSPACE => Kind::Step(earlier_rows::split_queue),
+        names::SHARE_LINK_KEYSPACE => Kind::Step(earlier_rows::renew_links),
+        names::NODE_INFO_KEYSPACE => Kind::Step(earlier_rows::renew_facts),
         // The rest of both is left to the decision over the rights of the realm.
         names::REALM_CONFIG_KEYSPACE => Kind::Step(earlier_rows::renew_config),
         names::DOCUMENT_STATE_KEYSPACE => Kind::Step(earlier_rows::renew_state),
@@ -244,7 +246,6 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         | names::REFRESH_DUE_KEYSPACE
         | names::USAGE_STATS_KEYSPACE
         | names::NODE_STATS_KEYSPACE
-        | names::NODE_INFO_KEYSPACE
         | names::NODE_SUBJECT_KEYSPACE
         | names::PRUNE_INDEX_KEYSPACE
         | names::WATCH_SUBSCRIPTIONS_KEYSPACE
@@ -325,7 +326,6 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         | names::SEARCH_INDEX_KEYSPACE
         | names::USAGE_PREIMAGE_KEYSPACE
         | names::CAPACITY_RESERVATION_KEYSPACE
-        | names::SHARE_LINK_KEYSPACE
         | names::SHARE_OWNER_KEYSPACE
         | names::SHARE_EVENT_KEYSPACE
         | names::SHARE_USE_KEYSPACE

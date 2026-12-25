@@ -5,6 +5,7 @@
 
 use super::super::compare::Comparison;
 use super::super::decide::tests::decided;
+use super::super::export::tests::states_of;
 use super::super::take::{TakeRequest, take_decision};
 use super::super::tests::OldFolder;
 use super::super::{MigrateRequest, migrate};
@@ -12,9 +13,17 @@ use super::*;
 use crate::bundle::tests::insert;
 use crate::copy::tests::{NodeRows, database_rows, node_rows};
 use crate::tests::fixtures::{built_kinds, named_kind, open_database};
+use aruna_core::compute::ExecutorCapability;
+use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes, seal_bytes};
+use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
 use aruna_core::metadata::MetadataMergedRevision;
 use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
+use aruna_core::structs::placement::policy::PlacementSubject;
 use aruna_core::structs::placement::transition::TransitionStatus;
+use aruna_core::structs::storage::node_info::NodeInfoDocument;
+use aruna_core::structs::storage::share::{ShareLink, ShareTarget};
+use aruna_ops_data::shares::rules::opens_place;
+use aruna_storage::storage::sealing::row_aad;
 use commonstorage::{DatabaseKind, KeyspaceOptions};
 
 /// The groups that node 1 and node 2 of the old realm lost. Node 3 made all of them.
@@ -774,6 +783,155 @@ async fn expects_the_decision() {
     assert_eq!(odd, Vec::<&String>::new());
 }
 
+/// The whole way of one node: its new rows, what the migration told, and the comparison of the node
+/// before and after it. The realm can decide with the node afterwards.
+fn whole_way(node: Checked) -> (NodeRows, Vec<String>, Comparison) {
+    let before = node.check(&node.old.from, "before.json");
+    let output = node.old.run(false).unwrap();
+    assert_eq!(output.problems, Vec::<String>::new());
+    let after = node.check(&node.old.to, "after.json");
+    let found = Comparison::read(&[before, after]).unwrap();
+    assert!(found.to_string().contains("\nYES: "), "{found}");
+    let (folder, _) = states_of(node.old);
+    (node_rows(&folder.to), output.notes, found)
+}
+
+/// Opens and seals the links of the old node.
+fn link_key(node: &Checked) -> CredentialEncryptionKey {
+    let rows = node_rows(&node.old.from);
+    let state = (
+        names::NODE_STATE_KEYSPACE.to_string(),
+        names::NODE_STATE_KEY.to_vec(),
+    );
+    let state: PersistedNodeState = decode(&rows[&state]).unwrap();
+    CredentialEncryptionKey::derive(&state.net_secret_key)
+}
+
+// The old release stored of a dataset only its id. Nobody knows where its parts lay in buckets of
+// other groups when the link was made, so the link opens none there.
+#[test]
+fn narrows_dataset_links() {
+    let node = Checked::new(named_kind(), 1);
+    node.settle();
+    let space = names::SHARE_LINK_KEYSPACE;
+    let secret = link_key(&node);
+    let open = |key: &[u8], value: &[u8]| -> ShareLink {
+        decode(&open_bytes(&secret, value, &row_aad(space, key)).unwrap()).unwrap()
+    };
+    let rows = node_rows(&node.old.from);
+    let mut links = rows.iter().filter(|((name, _), _)| name == space);
+    let ((_, key), value) = links.next().unwrap();
+    let kept = open(key, value);
+    let [id, document_id, other] = [7, 8, 9].map(|byte| Ulid::from_bytes([byte; 16]));
+    for (id, revoked_at) in [(id, None), (other, Some(5_u64))] {
+        let target = (3_u8, document_id);
+        let secrets = (kept.secret, kept.signing_key, revoked_at);
+        let made = (kept.created_by, 4_u64, "parts", None::<u64>);
+        let link = (id, kept.group_id, target, kept.mode, made, &kept.password);
+        let link = encoded(&(link, secrets)).unwrap();
+        let key = id.to_bytes();
+        let link = seal_bytes(&secret, &link, &row_aad(space, &key), [1; 24]).unwrap();
+        insert(&open_database(&node.old.from), space, &key, &link);
+    }
+
+    let (rows, notes, found) = whole_way(node);
+
+    let row = |id: Ulid| (space.to_string(), id.to_bytes().to_vec());
+    let link = open(&id.to_bytes(), &rows[&row(id)]);
+    let opens = |group| opens_place(&link, group, ("data", "a.txt"), None, false);
+    assert!(opens(link.group_id) && !opens(other));
+    let expected = ShareLink {
+        id,
+        target: ShareTarget::Dataset {
+            document_id,
+            places: Some(Vec::new()),
+            contents: Vec::new(),
+        },
+        created_at: 4,
+        label: "parts".to_string(),
+        expires_at: None,
+        revoked_at: None,
+        ..kept.clone()
+    };
+    assert_eq!(link, expected);
+    assert_eq!(rows[&(space.to_string(), key.clone())], *value);
+    // Nobody needs a new link for a revoked one.
+    let told = "links to datasets that open only the buckets of their own group now: 1";
+    assert!(notes.iter().any(|note| note.starts_with(told)), "{notes:?}");
+    let told = format!("after, this node, {told}, the first is {id}");
+    assert!(found.notes.contains(&told), "{found}");
+}
+
+// The old release stored the open jobs of a group in another form. A node counts them anew at its
+// start, but needs what else its row tells, and the rows of others stay until those publish again.
+#[test]
+fn drops_old_demand() {
+    let node = Checked::new(named_kind(), 1);
+    node.settle();
+    let space = names::NODE_INFO_KEYSPACE;
+    let rows = node_rows(&node.old.from);
+    let own = node.old.open().node;
+    let row = |node: NodeId| (space.to_string(), node.as_bytes().to_vec());
+    let mut stored = rows.iter().filter(|((name, _), _)| name == space);
+    let mut facts: NodeInfoDocument = decode(stored.next().unwrap().1).unwrap();
+    let mut expected = BTreeMap::new();
+    let other = iroh::SecretKey::from_bytes(&[9; 32]).public();
+    for node_id in [own, other] {
+        facts.node_id = node_id;
+        let subject = PlacementSubject {
+            node_id,
+            generation: 3,
+            location: "here".to_string(),
+            labels: BTreeMap::new(),
+            executor_kind: None,
+            local_to_controller: true,
+        };
+        let docker = || "docker".to_string();
+        facts.executors = vec![ExecutorCapability::new(docker(), docker(), subject).unwrap()];
+        facts.leaving = true;
+        facts.demand.epoch = facts.epoch;
+        let family = (
+            [1_u8; 32],
+            [2_u8; 32],
+            (4_u32, 5_u64, 6_u64, 7_u64, true, 0_u32),
+        );
+        let group = (Ulid::from_bytes([3; 16]), vec![family], true);
+        let head = (
+            facts.node_id,
+            &facts.executors,
+            &facts.labels,
+            &facts.urls,
+            &facts.utilization,
+            facts.updated_at_ms,
+            facts.epoch,
+            (facts.compute_draining, facts.leaving),
+        );
+        let demand = (facts.epoch, vec![group], false);
+        let old = encoded(&(head, demand, facts.reservation)).unwrap();
+        insert(&open_database(&node.old.from), space, &row(node_id).1, &old);
+        // The view of others has to know that something is missing.
+        facts.demand.groups = Vec::new();
+        facts.demand.truncated = true;
+        expected.insert(row(node_id), facts.to_bytes().unwrap());
+    }
+
+    let (rows, _, _) = whole_way(node);
+
+    for (row, facts) in &expected {
+        assert_eq!(rows[row], *facts);
+    }
+    let announced = rows.iter().filter_map(|((name, _), value)| {
+        let is_outbox = name == names::SYNC_OUTBOX_KEYSPACE;
+        is_outbox.then(|| decode::<DocumentOutboxRecord>(value).unwrap())
+    });
+    let own = expected[&row(own)].clone();
+    let told = announced.filter_map(|record| match (record.target, record.event) {
+        (DocumentTarget::NodeInfo { .. }, DocumentOutboxEvent::Upsert { bytes, .. }) => Some(bytes),
+        _ => None,
+    });
+    assert_eq!(told.collect::<Vec<_>>(), [own]);
+}
+
 #[test]
 fn enters_unlisted_documents() {
     let node = Checked::new(named_kind(), 1);
@@ -1014,6 +1172,8 @@ fn names_older_rows() {
     let main = open_database(&node.old.from);
     drop(main.keyspace("former", KeyspaceOptions::default()).unwrap());
     insert(&main, names::USER_KEYSPACE, b"odd", b"");
+    // The first step still brings the facts of a node to the form that this command reads.
+    insert(&main, names::NODE_INFO_KEYSPACE, &[1; 32], b"older");
     drop(main);
     let mut found = Check::read(node.request(&node.old.from))
         .unwrap()

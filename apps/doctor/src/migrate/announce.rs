@@ -5,6 +5,7 @@
 
 use super::admin_events::{OldOutboxEvent, OldOutboxRecord, OpenCause};
 use super::compare::OpenShards;
+use super::earlier_rows::read_facts;
 use super::events::EventReader;
 use super::rows::{Fate, NewRows, OldNode, RowError, Run, decode};
 use aruna_core::admin_documents::AdminDocumentTarget;
@@ -503,6 +504,11 @@ impl<'a> Announcer<'a> {
         value: &[u8],
     ) -> Result<(), RowError> {
         let (realm_id, node_id) = (self.realm, self.node);
+        let facts = self.old.get(NODE_INFO_KEYSPACE, node_id.as_bytes())?;
+        let facts = facts.map(|facts| read_facts(&facts)).transpose()?;
+        let own = facts.as_ref().map(NodeInfoDocument::to_bytes).transpose()?;
+        let is_own = name == NODE_INFO_KEYSPACE && key == node_id.as_bytes();
+        let value = own.as_deref().filter(|_| is_own).unwrap_or(value);
         let (target, checked) = match name {
             NODE_STATS_KEYSPACE if usage_node_id(key) == Some(node_id) => {
                 let group_id = usage_group_id(key);
@@ -514,7 +520,7 @@ impl<'a> Announcer<'a> {
                 let checked = validate_usage_upsert(&target, value);
                 (target, checked)
             }
-            NODE_INFO_KEYSPACE if key == node_id.as_bytes() => {
+            NODE_INFO_KEYSPACE if is_own => {
                 let target = DocumentTarget::NodeInfo { realm_id, node_id };
                 let checked = validate_node_upsert(&target, value).map(|_| ());
                 (target, checked)
@@ -531,10 +537,7 @@ impl<'a> Announcer<'a> {
             return Err(RowError::unreadable("its key names another realm"));
         }
         // As old as the last word of this node, so that all it publishes later comes after it.
-        let made_ms = match self.old.get(NODE_INFO_KEYSPACE, node_id.as_bytes())? {
-            Some(info) => NodeInfoDocument::from_bytes(&info)?.updated_at_ms,
-            None => 0,
-        };
+        let made_ms = facts.map_or(0, |facts| facts.updated_at_ms);
         let hash = blake3::hash(&[name.as_bytes(), key, value].concat());
         let hash = (hash.as_bytes().first_chunk()).map_or(0, |hash| u128::from_be_bytes(*hash));
         let event_id = Ulid::from_parts(made_ms, hash);
