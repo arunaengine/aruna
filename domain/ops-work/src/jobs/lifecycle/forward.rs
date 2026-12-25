@@ -155,6 +155,7 @@ impl Operation for ForwardSubmissionOperation {
             Err(SubmissionRefusal::Unauthorized) => SubmitJobError::AuthorityDenied,
             Err(SubmissionRefusal::Invalid { reason }) => SubmitJobError::InvalidWorkspace(reason),
             Err(SubmissionRefusal::TableBucket { bucket }) => SubmitJobError::TableBucket(bucket),
+            Err(SubmissionRefusal::RunsOff) => SubmitJobError::RunsOff,
             Err(SubmissionRefusal::GroupFrozen) => GroupWriteError::Frozen.into(),
             Err(SubmissionRefusal::GroupDeleted) => GroupWriteError::Deleted.into(),
             Err(reason) => {

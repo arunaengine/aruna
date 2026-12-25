@@ -510,6 +510,8 @@ pub enum SubmissionRefusal {
     /// The deletion of the run's group is pending or complete, as the holder's own refusal says.
     GroupFrozen,
     GroupDeleted,
+    /// Runs are turned off for the run's group, as the holder sees it.
+    RunsOff,
 }
 
 /// What a node a plugin task's submission was sent to answers after its admission deadline.

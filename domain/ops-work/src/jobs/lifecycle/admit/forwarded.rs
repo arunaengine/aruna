@@ -384,7 +384,7 @@ impl AdmitForwardedOperation {
         // An output or a workspace of another ingress node is that node's bucket, not the holder's.
         let spec = &self.request.spec;
         if !resolve(&config, &self.disabled, Feature::Runs, Some(&spec.group_id)).on {
-            return Err(refused(SubmitJobError::RunsOff));
+            return Err(SubmissionRefusal::RunsOff);
         }
         let (_, workspace) = aruna_core::job_request::workspace_of(spec);
         let local = self.node()?.local;
@@ -1085,18 +1085,17 @@ mod tests {
         assert_eq!(refused.writer, None);
     }
 
-    // A holder whose operator turned runs off refuses the run once it decides it.
+    // A holder whose operator turned runs off refuses the run once it decides it, and the asking
+    // node's caller reads the refusal its own node would give.
     #[test]
     fn runs_off_refused() {
         let mut config = Family::new([4; 32]).config;
         config.seed_job_control(node(1), 0);
         let mut admit = operation(Some(local_ingress()));
         admit.disabled = BTreeSet::from([Feature::Runs]);
-        let reason = SubmitJobError::RunsOff.to_string();
-        assert_eq!(
-            admit.check_request(config, node(2)),
-            Err(SubmissionRefusal::Invalid { reason })
-        );
+        let refusal = admit.check_request(config, node(2));
+        let refusal = refusal.expect_err("the holder refuses");
+        assert_eq!(asked_answer(refusal), SubmitJobError::RunsOff);
     }
 
     // Through the asking node, a group that is being deleted reads as it does on a holder, so no
