@@ -399,7 +399,7 @@ fn apply(built: &mut ProvenanceCrate, answer: ExportAnswer) -> (Vec<CrateFile>, 
             let read = match answer {
                 ExportAnswer::Read(read) => read,
                 ExportAnswer::Revoked | ExportAnswer::Begin => {
-                    built.run(&hop, None);
+                    built.missing_run(&hop, "The token ended before the run record was read");
                     built.stop(REVOKED);
                     return (files, Some(ExportAsk::Root));
                 }
@@ -462,14 +462,19 @@ fn record_hop(
         (Target::Run(_), Read::Hidden) => {
             built.run(&hop, None);
         }
+        (Target::Run(_), Read::Silent) => {
+            built.missing_run(&hop, "The node holding the run record did not answer");
+            built.incomplete("a run record did not answer");
+        }
         (Target::Release(_), Read::Answer(release)) => {
             files.extend(built.release(&hop, Some(&release)));
         }
-        (Target::Release(_), read) => {
+        (Target::Release(_), Read::Hidden) => {
             built.release(&hop, None);
-            if read == Read::Silent {
-                built.incomplete("a release crate did not answer");
-            }
+        }
+        (Target::Release(_), Read::Silent) => {
+            built.missing_release(&hop, "The node holding the release crate did not answer");
+            built.incomplete("a release crate did not answer");
         }
         (_, Read::Hidden) => built.hidden(&hop),
         (_, Read::Silent) => built.unreachable(&hop),
@@ -494,12 +499,12 @@ fn record_run(
             (Vec::new(), None, true)
         }
         Some(Read::Silent) => {
-            built.run(hop, None);
+            built.missing_run(hop, "The node holding the run record did not answer");
             built.incomplete("a run record did not answer");
             (Vec::new(), None, true)
         }
         None => {
-            built.run(hop, None);
+            built.missing_run(hop, "The run record was not read before the export stopped");
             built.stop(ENDED);
             (Vec::new(), None, false)
         }

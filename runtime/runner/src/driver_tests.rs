@@ -304,17 +304,17 @@ fn commit_queue_kept() {
 }
 
 #[test]
-fn commit_capacity_kept() {
-    // Cleanup capacity proves no commit, so the transaction stays open, not uncertain.
-    let id = ulid::Ulid::generate();
-    let mut tracker = TransactionTracker::default();
-    let started = Event::Storage(StorageEvent::TransactionStarted { txn_id: id });
-    let exhausted = Event::Storage(StorageEvent::Error {
-        error: StorageError::CleanupCapacity,
-    });
-    tracker.observe(Some(TransactionEffect::Start), &started);
-    tracker.observe(Some(TransactionEffect::Commit(id)), &exhausted);
-    assert_eq!(tracker.states.get(&id), Some(&TransactionState::Open));
+fn refused_commit_kept() {
+    // Neither error lets a commit begin, so the transaction stays open, not uncertain.
+    for error in [StorageError::CleanupCapacity, StorageError::Closed] {
+        let id = ulid::Ulid::generate();
+        let mut tracker = TransactionTracker::default();
+        let started = Event::Storage(StorageEvent::TransactionStarted { txn_id: id });
+        let refused = Event::Storage(StorageEvent::Error { error });
+        tracker.observe(Some(TransactionEffect::Start), &started);
+        tracker.observe(Some(TransactionEffect::Commit(id)), &refused);
+        assert_eq!(tracker.states.get(&id), Some(&TransactionState::Open));
+    }
 }
 
 #[test]

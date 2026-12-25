@@ -17,7 +17,7 @@ use aruna_core::keyspaces::{
     COMPRESSION_MIGRATION_KEYSPACE, IMPORTED_OBJECT_KEYSPACE, JOB_KEYSPACE, LINKED_JOB_KEYSPACE,
     MANAGED_COPY_KEYSPACE, OBJECT_METADATA_KEYSPACE, PATHS_INDEX_KEYSPACE, PURGE_FENCE_KEYSPACE,
     RELATIONSHIP_IN_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE, RENAMED_ROW_KEYSPACE, S3_BUCKET_KEYSPACE,
-    UPLOAD_KEYSPACE,
+    TRANSITION_KEYSPACE, UPLOAD_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
@@ -29,10 +29,12 @@ use aruna_core::structs::storage::blob::{
     CurrentVersionPointer, HashIndex, ManagedCopyRecord, VersionKey, ensure_confined_path,
 };
 use aruna_core::structs::storage::bucket_metadata::release_marker;
+use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::format::{CompressionMigration, EncodingClass};
 use aruna_core::structs::storage::group_backend::MAX_KEY_LEN;
 use aruna_core::structs::storage::multipart::{MultipartObjectKey, MultipartUpload};
 use aruna_core::structs::storage::replication_queue::queued_prefixes;
+use aruna_core::structs::storage::transition::EncryptionTransition;
 use aruna_core::structs::sync_relationship::sync_relationship_prefix;
 use aruna_core::types::{GroupId, Key, Value};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -196,7 +198,7 @@ impl Operation for RenameKeysOperation {
                 Err(BucketGuardError::Storage(error)) => Err(RenameError::Storage(error)),
                 Err(BucketGuardError::Conversion(error)) => Err(RenameError::Conversion(error)),
             },
-            RenameState::Bucket => self.bucket_read(values::<5>(result)?),
+            RenameState::Bucket => self.bucket_read(values::<6>(result)?),
             RenameState::Scan => {
                 let (rows, next) = result.page()?;
                 self.scanned(rows, next)
@@ -366,6 +368,7 @@ impl RenameKeysOperation {
         let reads = vec![
             (S3_BUCKET_KEYSPACE, name.clone()),
             (BUCKET_ENCRYPTION_KEYSPACE, name.clone()),
+            (TRANSITION_KEYSPACE, name.clone()),
             (COMPRESSION_MIGRATION_KEYSPACE, name.clone()),
             (PURGE_FENCE_KEYSPACE, fence_key(&self.input.bucket)),
             (LINKED_JOB_KEYSPACE, name),
@@ -377,7 +380,7 @@ impl RenameKeysOperation {
     /// compression or storage move is renamed; a move would miss the moved versions.
     fn bucket_read(
         &mut self,
-        [bucket, encryption, migration, fence, job]: [Option<Value>; 5],
+        [bucket, encryption, transition, migration, fence, job]: [Option<Value>; 6],
     ) -> RenameTurn {
         if let Some((expected, _)) = &self.input.job
             && job.as_ref() != Some(expected)
@@ -393,7 +396,12 @@ impl RenameKeysOperation {
         if info.distribution.is_some() {
             return self.conflict("keys of a distributed bucket cannot be renamed in place");
         }
-        if encryption.is_some() {
+        let encrypted = BucketEncryption::from_row(encryption.as_deref())?.is_encrypted();
+        let transition = transition
+            .as_deref()
+            .map(EncryptionTransition::from_bytes)
+            .transpose()?;
+        if encrypted || transition.is_some_and(|run| run.finished_at_ms.is_none()) {
             return self.conflict("an encrypted bucket cannot be renamed");
         }
         if fence.is_some() {

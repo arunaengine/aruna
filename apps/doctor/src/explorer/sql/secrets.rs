@@ -6,7 +6,7 @@ use aruna_core::keyspaces as names;
 use serde_json::Value as Json;
 
 /// What stands in the place of a hidden value.
-pub(super) const HIDDEN: &str = "[hidden]";
+pub(in crate::explorer) const HIDDEN: &str = "[hidden]";
 
 /// Keyspaces checked to hold no secret: ids, counters, times, digests, names, rules and the text of
 /// metadata documents. Any other keyspace keeps its bytes hidden, so a new one starts hidden.
@@ -143,7 +143,7 @@ pub(super) fn hidden_reason(keyspace: &str) -> Option<&'static str> {
 }
 
 /// Hides every secret inside a decoded value. Answers whether it hid one.
-pub(super) fn hide_secrets(value: &mut Json) -> bool {
+pub(in crate::explorer) fn hide_secrets(value: &mut Json) -> bool {
     let mut hid = false;
     match value {
         Json::Object(fields) => {

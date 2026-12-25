@@ -990,6 +990,11 @@ fn change_refusal(error: ChangeError) -> ServerError {
         ),
         ChangeError::TransitionRunning => transition_running(),
         ChangeError::PlainStages => plain_stages(),
+        ChangeError::TableBucket => refused(
+            StatusCode::CONFLICT,
+            "table_bucket",
+            "a table bucket cannot be vault locked",
+        ),
         other => ServerError::InternalError(other.into()),
     }
 }
@@ -1429,5 +1434,117 @@ mod tests {
             "session_mismatch".to_string()
         );
         assert_eq!(code(BucketKeyError::Capacity).1, "unlock_capacity");
+    }
+
+    #[tokio::test]
+    async fn table_refuses_change() {
+        use crate::tests::distributed::{BUCKET, node_state, write};
+        use aruna_core::compute::SecretBytes;
+        use aruna_core::keyspaces::{TABLE_BUCKET_KEYSPACE, TRANSITION_KEYSPACE};
+        use aruna_core::structs::identity::user::vault::UserKeyRecord;
+        use aruna_core::structs::placement::record::PlacementRef;
+        use aruna_core::structs::storage::encryption::public_key_of;
+        use aruna_core::structs::storage::format::Compression;
+        use aruna_core::structs::storage::holders::KeyLookup;
+        use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+        use aruna_core::structs::storage::transition::{TransitionKind, TransitionTarget};
+        use std::collections::BTreeMap;
+
+        let node = node_state().await;
+        let row = TableBucket {
+            incarnation: 1,
+            created_at_ms: 1,
+            created_by: node.owner.user_id,
+        };
+        let (key, value) = (bucket_key(BUCKET), row.to_bytes().unwrap());
+        write(&node.state, TABLE_BUCKET_KEYSPACE, key, value).await;
+        let ctx = node.state.get_ctx();
+        let enable = EnableInput {
+            bucket: BUCKET.to_string(),
+            group_id: node.group_id,
+            realm_id: node.owner.realm_id,
+            node_id: node.state.get_node_id(),
+            caller: node.owner.user_id,
+            mode: EncryptionMode::NodeManaged,
+            cipher: BlockCipher::default(),
+            block_keys: BlockKeys::default(),
+            max_unlock_ms: None,
+            expected_generation: 0,
+            lookups: BTreeMap::new(),
+            now_ms: 10,
+        };
+        let enabled = drive(EnableEncryptionOperation::new(enable), ctx.as_ref())
+            .await
+            .unwrap();
+        // Settle the empty bucket's encrypt transition so only the table rule blocks the change.
+        let target = TransitionTarget {
+            compression: Compression::Off,
+            plan: None,
+        };
+        let mut finished = EncryptionTransition::new(
+            TransitionKind::Encrypt,
+            None,
+            target,
+            enabled.settings.storage_generation,
+            10,
+        );
+        finished.finished_at_ms = Some(15);
+        let transition_key = BUCKET.as_bytes().to_vec();
+        write(
+            &node.state,
+            TRANSITION_KEYSPACE,
+            transition_key,
+            finished.to_bytes().unwrap(),
+        )
+        .await;
+        let install = InstallInput {
+            key: enabled.key.key,
+            public_key: enabled.key.public_key,
+            private_key: enabled.private_key,
+            duration: None,
+            max: None,
+        };
+        drive(InstallKeyOperation::new(install), ctx.as_ref())
+            .await
+            .unwrap();
+        let public_key = public_key_of(&SecretBytes::new(vec![7; 32])).unwrap();
+        let holder = UserKeyRecord {
+            realm_id: node.owner.realm_id,
+            user_id: node.owner.user_id,
+            record_id: Ulid::from_bytes([8; 16]),
+            key_id: "slot".to_string(),
+            public_key,
+            fingerprint: aruna_core::vault_format::key_fingerprint(&public_key),
+            has_recovery: true,
+            node_id: node.state.get_node_id(),
+            placement: PlacementRef::NIL,
+            created_at_ms: 1,
+            signature: None,
+        };
+        let change = ChangeInput {
+            bucket: BUCKET.to_string(),
+            group_id: node.group_id,
+            realm_id: node.owner.realm_id,
+            node_id: node.state.get_node_id(),
+            caller: node.owner.user_id,
+            change: KeyChange::Settings {
+                mode: EncryptionMode::VaultLocked,
+                cipher: BlockCipher::default(),
+                block_keys: BlockKeys::default(),
+            },
+            max_unlock_ms: None,
+            expected_generation: enabled.settings.storage_generation,
+            lookups: BTreeMap::from([(node.owner.user_id, KeyLookup::Keys(vec![holder]))]),
+            now_ms: 20,
+        };
+        let locked = drive(ChangeEncryptionOperation::new(change), ctx.as_ref()).await;
+        let Err(error) = locked else {
+            panic!("a table bucket must not switch to vault_locked, got {locked:?}");
+        };
+        let refusal = change_refusal(error);
+        let direct = enable_refusal(EnableError::TableBucket);
+        assert_eq!(refusal.status_code(), direct.status_code());
+        assert_eq!(refusal.response_body().code, direct.response_body().code);
+        assert_eq!(refusal.response_body().error, direct.response_body().error);
     }
 }

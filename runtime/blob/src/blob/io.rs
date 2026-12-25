@@ -658,6 +658,7 @@ impl BlobHandler {
                 let storage_path = self.object_path(&location)?;
                 let _claim = self.claim_archive(&location)?;
                 self.delete_path(&operator, &storage_path).await?;
+                Box::pin(self.abort_uploads(&location, &storage_path)).await?;
                 self.release_reservation(&location).await?;
                 return Ok(true);
             }

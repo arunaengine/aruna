@@ -519,3 +519,66 @@ fn forget_deletes_pages() {
     };
     assert_eq!(forget.next(empty), Ok(Next::Done(())));
 }
+
+#[test]
+fn hidden_release_unlinked() {
+    // Two versions pinned by one unreadable release must not link a missing folder.
+    let (first, second) = (arn(1, "db/a.fasta"), arn(2, "db/b.fasta"));
+    let release = arn(3, "db/release.json");
+    let pinned = json!({ "releases": [{ "crate_version": release, "label": "6.0" }] });
+    let mut first_origin = pinned.clone();
+    first_origin["origin"] = json!({ "kind": "copy", "from": second });
+    let answers = BTreeMap::from([(first.clone(), first_origin), (second, pinned)]);
+    let (document, files, reads) = walk(&first, &answers);
+    assert!(files.is_empty());
+    assert_eq!(reads, 3, "the hidden release is read once");
+    assert!(node(&document, &release).get("subjectOf").is_none());
+}
+
+#[test]
+fn silent_not_hidden() {
+    // Unreachable, timed-out or revoked run and release crates must not say "not visible".
+    let run_hop = Hop {
+        target: Target::Run("r1".to_string()),
+        from: "file".to_string(),
+        property: "result",
+        digest: None,
+    };
+    for answer in [
+        ExportAnswer::Read(Some(Read::Silent)),
+        ExportAnswer::Read(None),
+        ExportAnswer::Revoked,
+    ] {
+        let mut export = built("file", "2026-10-28T00:00:00Z");
+        export.state().awaiting = Some(Awaiting::RunCrate(run_hop.clone()));
+        export::step(&mut export, answer);
+        let text = node(&root(export), "#run-r1")["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            !text.is_empty() && !text.contains("not visible"),
+            "silent run marked hidden: {text}"
+        );
+    }
+    let mut export = built("file", "2026-10-28T00:00:00Z");
+    export.state().awaiting = Some(Awaiting::Hop(run_hop));
+    export::step(&mut export, ExportAnswer::Read(Some(Read::Silent)));
+    assert_eq!(node(&root(export), "#run-r1")["@type"], "CreateAction");
+    let release = arn(3, "db/release.json");
+    let mut export = built("file", "2026-10-28T00:00:00Z");
+    let pinned = json!({ "releases": [{ "crate_version": release, "label": "6.0" }] });
+    let hops = export.version(&export.version_start(), &pinned);
+    export.state().awaiting = Some(Awaiting::Hop(hops[0].clone()));
+    export::step(&mut export, ExportAnswer::Read(Some(Read::Silent)));
+    // The next file of the same release does not wait for its node again.
+    assert!(export.known(&hops[0]));
+    let text = node(&root(export), &release)["description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !text.is_empty() && !text.contains("not visible"),
+        "silent release marked hidden: {text}"
+    );
+}

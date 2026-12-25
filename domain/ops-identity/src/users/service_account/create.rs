@@ -17,7 +17,7 @@ use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::types::GroupId;
+use aruna_core::types::{GroupId, Value};
 use aruna_core::user::id::UserId;
 use aruna_core::user::validation::{INSTALL_ATTRIBUTE, SERVICE_GROUP_ATTRIBUTE};
 use byteview::ByteView;
@@ -187,14 +187,16 @@ impl Operation for ServiceWrite {
 
     fn first(&mut self) -> ServiceTurn {
         let key = ByteView::from(*self.config.actor.realm_id.as_bytes());
-        Ok(Next::Call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE, key)])))
+        let user = ByteView::from(self.config.user_id.to_bytes());
+        let reads = vec![(REALM_CONFIG_KEYSPACE, key), (USER_KEYSPACE, user)];
+        Ok(Next::Call(IoCall::Read(reads)))
     }
 
     fn next(&mut self, result: IoResult) -> ServiceTurn {
         match self.stage {
             Stage::Config => {
-                let [value] = values::<1>(result)?;
-                self.handle_config(value)
+                let [value, user] = values::<2>(result)?;
+                self.handle_config(value, user)
             }
             Stage::Write => {
                 result.done()?;
@@ -235,13 +237,22 @@ impl ServiceWrite {
         }
     }
 
-    fn handle_config(&mut self, value: Option<aruna_core::types::Value>) -> ServiceTurn {
+    fn handle_config(&mut self, value: Option<Value>, user: Option<Value>) -> ServiceTurn {
         let config = value
             .as_deref()
             .map(RealmConfigDocument::from_bytes)
             .transpose()?;
         if (self.guard).is_some_and(|guard| !guard.admits(config.as_ref())) {
             return Err(CreateServiceError::Superseded);
+        }
+        // The account can have arrived from another node meanwhile, and its state must stay.
+        if let Some(user) = user.map(|bytes| User::from_bytes(&bytes)).transpose()? {
+            let ours = (Some(self.config.group_id), self.config.install);
+            let is_ready = (user.service_group(), user.install()) == ours && !user.is_deactivated();
+            return match is_ready {
+                true => Ok(Next::Done(user)),
+                false => Err(CreateServiceError::Superseded),
+            };
         }
         self.write_user(config.as_ref())
     }

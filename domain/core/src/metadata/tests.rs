@@ -6,7 +6,7 @@ use super::{
     EVENT_LIMIT, GraphLifecycleRecord, MetadataBatchSource, MetadataBearerToken,
     MetadataClockRelation, MetadataDeleteRecord, MetadataEventPayload, MetadataEventRecord,
     MetadataLifecycleRecord, MetadataQueryResults, RAW_BYTES_LIMIT, apply_raw_remove,
-    apply_raw_upsert, compare_metadata_clocks, raw_quotas, resolve_raw_revision,
+    apply_raw_upsert, compare_metadata_clocks, raw_holds_private, raw_quotas, resolve_raw_revision,
 };
 use crate::id::NodeId;
 use crate::structs::identity::realm::RealmId;
@@ -310,6 +310,17 @@ fn raw_uses_lww() {
     let raw: serde_json::Value = serde_json::from_str(&revision.jsonld).unwrap();
     assert_eq!(raw["@graph"][0]["name"], "winner");
     assert_eq!(revision.winning_event_id, newer_id);
+
+    // Whether the text is private follows the event that it comes from and the changes after it.
+    for (first, second, private) in [
+        (true, true, false),
+        (false, true, true),
+        (true, false, true),
+    ] {
+        let mut events = events.clone();
+        (events[0].record.public, events[1].record.public) = (first, second);
+        assert_eq!(raw_holds_private(&events), private, "{first} {second}");
+    }
 }
 
 #[test]
