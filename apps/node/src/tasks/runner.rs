@@ -289,12 +289,17 @@ pub async fn recover_until_stopped(
         }
     }
 
+    let holder = context.net_handle.as_ref().map(|net| net.node_id());
     let mut recovered = 0;
     for job_id in job_ids {
         if stopped() {
             break;
         }
-        let recovery = drive(RecoverJobOperation::new(job_id, now_ms), context)
+        let mut recover = RecoverJobOperation::new(job_id, now_ms);
+        if let Some(holder) = holder {
+            recover = recover.for_holder(holder);
+        }
+        let recovery = drive(recover, context)
             .await
             .map_err(|error| error.to_string())?;
         match recovery {
