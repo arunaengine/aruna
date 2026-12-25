@@ -419,6 +419,30 @@ async fn earliest_from_index() {
     assert_eq!(earliest_visible(&context).await.unwrap(), Some(400));
 }
 
+// An old document that opens late shows the time of its opening, which can be behind that of others.
+#[tokio::test]
+async fn earliest_after_opening() {
+    let (context, _dir) = context();
+    let group = Ulid::from_bytes([61; 16]);
+    seed_realm(&context, Vec::new()).await;
+    seed_group(&context, group, Vec::new()).await;
+    let old = record(group, Ulid::from_bytes([62; 16]), 10_000, true);
+    let later = record(group, Ulid::from_bytes([63; 16]), 20_000, true);
+    seed_record(&context, &later).await;
+    rebuild_index(&context).await.unwrap();
+    seed_record(&context, &old).await;
+    rebuild_index(&context).await.unwrap();
+
+    assert_eq!(earliest_visible(&context).await.unwrap(), Some(20_000));
+}
+
+// The state and all rows of a page are read in one snapshot, so a rebuild meanwhile ends no list.
+#[test]
+fn page_keeps_snapshot() {
+    let page = VisiblePageOperation::new((0, u64::MAX), None, 1);
+    assert_eq!(page.transaction(), TransactionMode::ReadSnapshot);
+}
+
 // A rebuild republishes into a new generation and drops the previous one, so
 // a cursor minted before the flip still resumes in the right place.
 #[tokio::test]

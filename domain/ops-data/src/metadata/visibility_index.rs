@@ -9,7 +9,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, IterStart, StorageEffect};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::{VISIBILITY_INDEX_KEYSPACE, VISIBILITY_STATE_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -219,6 +219,11 @@ impl Operation for VisiblePageOperation {
     type Output = VisiblePage;
     type Error = VisibilityError;
 
+    /// A rebuild that replaces the index meanwhile would look like the end of the list.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+
     fn first(&mut self) -> PageTurn {
         Ok(Next::Call(state_read()))
     }
@@ -418,10 +423,11 @@ impl VisiblePageOperation {
 
 /// The datestamp of the oldest anonymously visible record, for `earliestDatestamp`. Follows
 /// continuations so denied leading candidates do not report an empty repository, and fails
-/// closed once the walk budget is spent.
+/// closed once the walk budget is spent without a record.
 #[derive(Debug, PartialEq, Default)]
 pub struct EarliestVisibleOperation {
     pages: usize,
+    earliest: Option<u64>,
 }
 
 impl Operation for EarliestVisibleOperation {
@@ -435,11 +441,13 @@ impl Operation for EarliestVisibleOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<Option<u64>>, VisibilityError> {
         let page = result.child::<VisiblePage, VisibilityError>()??;
         if let Some((_, record)) = page.entries.first() {
-            return Ok(Next::Done(Some(record.updated_at_ms)));
+            // The index follows the last change. One that opened late shows its opening, which can
+            // lie behind the date of a later row, so the rows before that date are read as well.
+            self.earliest = Some(record.updated_at_ms);
         }
         match page.next_after.filter(|_| page.more) {
             Some(after) => self.page(Some(after)),
-            None => Ok(Next::Done(None)),
+            None => Ok(Next::Done(self.earliest)),
         }
     }
 }
@@ -451,10 +459,12 @@ impl EarliestVisibleOperation {
 
     fn page(&mut self, after: Option<Key>) -> Result<Next<Option<u64>>, VisibilityError> {
         if self.pages == EARLIEST_PAGES {
-            return Err(VisibilityError::Unavailable);
+            let earliest = self.earliest.ok_or(VisibilityError::Unavailable)?;
+            return Ok(Next::Done(Some(earliest)));
         }
         self.pages += 1;
-        let page = VisiblePageOperation::new((0, u64::MAX), after, 1);
+        let until = (self.earliest).map_or(u64::MAX, |earliest| earliest.saturating_sub(1));
+        let page = VisiblePageOperation::new((0, until), after, 1);
         Ok(Next::Call(IoCall::child(page)))
     }
 }
