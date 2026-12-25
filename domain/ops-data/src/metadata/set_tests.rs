@@ -1453,3 +1453,74 @@ async fn broken_event_waits() {
     assert_eq!(jobs(MATERIALIZATION_JOB_KEYSPACE), 1);
     assert_eq!(jobs(DOCUMENT_JOB_KEYSPACE), 1);
 }
+
+// The try of a create that failed comes behind more edits than one scan reads, and still builds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retried_create_progresses() {
+    let node = Node::new();
+    let changes = revisions(&[true; MATERIALIZATION_BATCH_SIZE + 1]);
+    node.receive(&changes).await;
+    assert!(node.follow_up(&changes).await);
+    let mut rows = Vec::new();
+    for change in &changes {
+        let Change::Event(event) = change else {
+            unreachable!()
+        };
+        let due_at_ms = if event.is_create() { 2 } else { 1 };
+        let mut job = MetadataMaterializationRecord::new(event, due_at_ms);
+        job.attempts = u32::from(event.is_create());
+        rows.push(materialization_job_entry(&job).unwrap());
+        rows.push(document_job_entry(&job).unwrap());
+    }
+    write_entries(&node.storage, rows).await;
+    drive(Pass::new(true), &node.context).await.unwrap();
+    assert!(node.graph(document(1)).await.is_some());
+}
+
+// A create whose lone build stopped is built with others later, and its Git view goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_releases_hold() {
+    let node = Node::new();
+    let changes = revisions(&[true]);
+    node.receive(&changes).await;
+    assert!(node.follow_up(&changes).await);
+    let Change::Event(create) = &changes[0] else {
+        unreachable!()
+    };
+    let effect = graph_materialization_effect(create);
+    let _ = send_metadata_effect(&node.context, effect).await;
+    let hold = document_job_key(document(1), create.event_id);
+    let space = MATERIALIZATION_CAPTURE_KEYSPACE;
+    write_entries(
+        &node.storage,
+        vec![(space, hold.clone(), Vec::new().into())],
+    )
+    .await;
+    node.materialize(true).await;
+    assert!(node.graph(document(1)).await.is_some());
+    assert!(!MemoryStorage::rows(&node.storage).contains_key(&(space, hold)));
+}
+
+// A save opens the document and an edit follows, while the shard is away. The document is open when
+// it comes back, as if the shard had stayed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_survives_move() {
+    let mut changes = revisions(&[false, true, true]);
+    let Change::Event(edit) = &mut changes[2] else {
+        unreachable!()
+    };
+    edit.payload = mention(document(1), 3);
+    let placement = edit.record.placement;
+    for away in [false, true] {
+        let (holder, _) = revised_node(&changes).await;
+        if away {
+            move_aside(&holder, document(1)).await;
+        }
+        holder.materialize(true).await;
+        if away {
+            let enter = ShardRecordsOperation::new(REALM, placement);
+            drive(enter, &holder.context).await.unwrap();
+        }
+        assert!(is_open(&holder), "away: {away}");
+    }
+}

@@ -14,8 +14,8 @@ use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
     DOCUMENT_IRI_KEYSPACE, DOCUMENT_JOB_KEYSPACE, DOCUMENT_LINK_KEYSPACE, EVENT_LOG_KEYSPACE,
-    GRAPH_LIFECYCLE_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE, REPOSITORY_LINK_KEYSPACE,
+    GRAPH_LIFECYCLE_KEYSPACE, LEFT_RECORD_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, REPOSITORY_LINK_KEYSPACE,
 };
 use aruna_core::metadata::{
     DeadLetterRecord, GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord,
@@ -24,12 +24,14 @@ use aruna_core::metadata::{
 };
 use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
 use aruna_core::repository::link::{link_change_entry, schedule_drain};
+use aruna_core::shard_records::left_record_key;
 use aruna_core::storage_entries::{
     capture_key, dead_letter_entry, dead_letter_key, document_job_entry, document_job_key,
     document_job_prefix, event_log_prefix, graph_lifecycle_key, materialization_job_entry,
-    materialization_status_entry, materialization_status_key, metadata_document_key,
-    registry_write_entries,
+    materialization_job_key, materialization_status_entry, materialization_status_key,
+    metadata_document_key, registry_write_entries,
 };
+use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::task::TaskEvent;
 use aruna_core::telemetry::duration_ms;
@@ -525,7 +527,9 @@ impl MaterializationBatchOperation {
             matches!(member, Member::Set { started_ms, .. }
                 if self.now_ms.saturating_sub(*started_ms) >= SLOW_SET_MS)
         });
-        !slow && self.now_ms.saturating_sub(self.started_ms) >= RUN_FOR_MS
+        // A first scan that took all the time must not keep every run from its first set.
+        let started = self.timings.sets > 0;
+        started && !slow && self.now_ms.saturating_sub(self.started_ms) >= RUN_FOR_MS
     }
 
     /// A set of the documents that wait longest, sized so that the free places share them.
@@ -956,6 +960,8 @@ enum CommitStage {
     Read,
     /// Whether a finished event knew every one that closed its document.
     Opening(Opening),
+    /// The entry of an opened document whose shard is away.
+    Aside(Key),
     /// The first repository link of the node, for the documents whose status changed.
     Links(Vec<Ulid>),
     Written,
@@ -965,7 +971,10 @@ enum CommitStage {
 /// A closed document whose public saves are finished: what they knew, and what closed it.
 #[derive(Debug, PartialEq)]
 struct Opening {
-    record: MetadataRegistryRecord,
+    document_id: Ulid,
+    /// The entry; none while the shard of the document is away.
+    record: Option<MetadataRegistryRecord>,
+    placement: Option<PlacementRef>,
     events: BTreeSet<Ulid>,
     rule: OpeningRule,
 }
@@ -992,6 +1001,8 @@ struct CommitFinishOperation {
     values: Vec<Option<Value>>,
     openings: Vec<Opening>,
     opened: Vec<MetadataRegistryRecord>,
+    /// The entries that lie aside, with the readers they come back with.
+    aside: Vec<(&'static str, Key, Value)>,
     plan: FinishPlan,
     stage: CommitStage,
 }
@@ -1051,6 +1062,7 @@ impl Operation for CommitFinishOperation {
             }
             CommitStage::Read => self.rows_read(result.values()?),
             CommitStage::Opening(opening) => self.closings_read(opening, result),
+            CommitStage::Aside(key) => self.aside_read(key, result.value()?),
             CommitStage::Links(changed) => {
                 let (links, _) = result.page()?;
                 if !links.is_empty() {
@@ -1095,6 +1107,7 @@ impl CommitFinishOperation {
             values: Vec::new(),
             openings: Vec::new(),
             opened: Vec::new(),
+            aside: Vec::new(),
             plan: FinishPlan::default(),
             stage: CommitStage::Read,
         }
@@ -1223,15 +1236,19 @@ impl CommitFinishOperation {
     fn rows_read(&mut self, mut values: Vec<Option<Value>>) -> MaterializationTurn<CommitOutcome> {
         let first = self.created.len() + self.documents.len();
         let rows = values.drain(first..first + self.public.len());
-        for (events, row) in std::mem::take(&mut self.public).into_values().zip(rows) {
+        for ((document_id, events), row) in std::mem::take(&mut self.public).into_iter().zip(rows) {
             let row = row.map(|row| postcard::from_bytes(&row)).transpose();
-            let row: Option<MetadataRegistryRecord> = row.map_err(ConversionError::from)?;
-            let closed = row.filter(|row| !row.public);
-            self.openings.extend(closed.map(|record| Opening {
+            let record: Option<MetadataRegistryRecord> = row.map_err(ConversionError::from)?;
+            if record.as_ref().is_some_and(|record| record.public) {
+                continue;
+            }
+            self.openings.push(Opening {
+                document_id,
                 record,
+                placement: None,
                 events,
                 rule: OpeningRule::default(),
-            }));
+            });
         }
         self.values = values;
         self.next_opening()
@@ -1248,7 +1265,7 @@ impl CommitFinishOperation {
     }
 
     fn log_page(&mut self, opening: Opening, after: Option<Key>) -> Next<CommitOutcome> {
-        let prefix = event_log_prefix(opening.record.document_id);
+        let prefix = event_log_prefix(opening.document_id);
         self.stage = CommitStage::Opening(opening);
         Next::Call(IoCall::Page {
             space: EVENT_LOG_KEYSPACE,
@@ -1265,15 +1282,40 @@ impl CommitFinishOperation {
     ) -> MaterializationTurn<CommitOutcome> {
         let (rows, next) = result.page()?;
         for (_, value) in rows {
-            let event = postcard::from_bytes(&value).map_err(ConversionError::from)?;
+            let event: MetadataEventRecord =
+                postcard::from_bytes(&value).map_err(ConversionError::from)?;
+            opening.placement = Some(event.record.placement);
             opening.rule.take(event, |id| opening.events.contains(&id));
         }
         if next.is_some() {
             return Ok(self.log_page(opening, next));
         }
-        if opening.rule.opens() {
-            opening.record.public = true;
-            self.opened.push(opening.record);
+        if !opening.rule.opens() {
+            return self.next_opening();
+        }
+        match (opening.record, opening.placement) {
+            (Some(mut record), _) => {
+                record.public = true;
+                self.opened.push(record);
+                self.next_opening()
+            }
+            // No later commit of the graph lets readers in, so the entry has to come back open.
+            (None, Some(placement)) => {
+                let key = left_record_key(&placement, opening.document_id);
+                self.stage = CommitStage::Aside(key.clone());
+                Ok(Next::Call(IoCall::Read(vec![(LEFT_RECORD_KEYSPACE, key)])))
+            }
+            (None, None) => self.next_opening(),
+        }
+    }
+
+    fn aside_read(&mut self, key: Key, value: Option<Value>) -> MaterializationTurn<CommitOutcome> {
+        let left = value.map(|value| postcard::from_bytes(&value)).transpose();
+        let left: Option<MetadataRegistryRecord> = left.map_err(ConversionError::from)?;
+        if let Some(mut record) = left.filter(|record| !record.public) {
+            record.public = true;
+            let bytes = postcard::to_allocvec(&record).map_err(ConversionError::from)?;
+            self.aside.push((LEFT_RECORD_KEYSPACE, key, bytes.into()));
         }
         self.next_opening()
     }
@@ -1310,6 +1352,7 @@ impl CommitFinishOperation {
         let opened = std::mem::take(&mut self.opened);
         let (plan, changed) = plan_rows(finished, &snapshot, opened, &parked, counted)?;
         self.plan = plan;
+        self.plan.writes.append(&mut self.aside);
         if changed.is_empty() {
             return self.write();
         }
@@ -1543,11 +1586,16 @@ struct JobGroupOperation {
     cache: RawStateCache,
     outcome: MaterializationGroupOutcome,
     stage: GroupStage,
+    now_ms: u64,
 }
 
 impl Operation for JobGroupOperation {
     type Output = MaterializationGroupOutcome;
     type Error = MetadataMaterializationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 
     fn first(&mut self) -> MaterializationTurn<MaterializationGroupOutcome> {
         let Some(document_id) = self.jobs.front().map(|(_, job)| job.document_id) else {
@@ -1580,6 +1628,7 @@ impl JobGroupOperation {
             cache: RawStateCache::default(),
             outcome: MaterializationGroupOutcome::default(),
             stage: GroupStage::Load,
+            now_ms: 0,
         }
     }
 
@@ -1627,10 +1676,18 @@ impl JobGroupOperation {
                 self.job()
             }
             GroupStage::Older(job_key, job) => {
-                if result.child::<bool, MetadataMaterializationError>()?? {
-                    return self.done();
+                let older = result
+                    .child::<Option<MetadataMaterializationRecord>, MetadataMaterializationError>(
+                    )??;
+                match older {
+                    None => self.run(job_key, job),
+                    // A new try may lie behind more jobs of its document than one scan reads.
+                    Some(older) if older.due_at_ms <= self.now_ms => {
+                        self.jobs.push_front((job_key, job));
+                        self.run(materialization_job_key(&older).to_vec(), older)
+                    }
+                    Some(_) => self.done(),
                 }
-                self.run(job_key, job)
             }
             GroupStage::Job(event_id) => {
                 let processed = result

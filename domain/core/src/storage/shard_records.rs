@@ -93,6 +93,8 @@ impl RowPlan for EnterRecordsPlan {
         let mut deletes = Vec::new();
         let mut writes = Vec::new();
         for record in &self.records {
+            let left = left_record_key(&record.placement, record.document_id);
+            rows.want(LEFT_RECORD_KEYSPACE, left);
             rows.want(
                 DOCUMENT_INDEX_KEYSPACE,
                 metadata_document_key(record.document_id),
@@ -100,12 +102,17 @@ impl RowPlan for EnterRecordsPlan {
         }
         for record in &self.records {
             let left = left_record_key(&record.placement, record.document_id);
+            // The finish of a save may have opened the entry since the scan read it.
+            let Some(record) = rows.read(LEFT_RECORD_KEYSPACE, left.clone())? else {
+                continue;
+            };
+            let record: MetadataRegistryRecord = decoded(&record)?;
             deletes.push((LEFT_RECORD_KEYSPACE, left));
             let row = metadata_document_key(record.document_id);
-            if rows.read(DOCUMENT_INDEX_KEYSPACE, row)?.is_some() || record_fenced(rows, record)? {
+            if rows.read(DOCUMENT_INDEX_KEYSPACE, row)?.is_some() || record_fenced(rows, &record)? {
                 continue;
             }
-            let record = opened_record(rows, record)?;
+            let record = opened_record(rows, &record)?;
             writes.extend(registry_write_entries(&record).map_err(invalid)?);
             entered.push(record);
         }
@@ -283,7 +290,9 @@ mod tests {
         let graph = crate::storage_entries::graph_lifecycle_key(&open.graph_iri);
         let encoded = |bytes: Vec<u8>| Some(Value::from(bytes));
         let (_, logged, value) = create_event_entry(&event).unwrap();
+        let left = left_record_key(&aside.placement, aside.document_id);
         let mut rows = vec![
+            ((LEFT_RECORD_KEYSPACE, left), Some(bytes(&aside))),
             (
                 (
                     DOCUMENT_INDEX_KEYSPACE,
@@ -384,8 +393,13 @@ mod tests {
         .unwrap();
         assert_eq!(space, GRAPH_LIFECYCLE_KEYSPACE);
         let lifecycle = crate::storage_entries::document_lifecycle_key(record(7).document_id);
+        let left = left_record_key(&record(7).placement, record(7).document_id);
         let absent = |index: Option<Value>, tombstone: Option<Value>| {
             vec![
+                (
+                    (LEFT_RECORD_KEYSPACE, left.clone()),
+                    Some(bytes(&record(7))),
+                ),
                 ((DOCUMENT_INDEX_KEYSPACE, row.clone()), index),
                 ((DOCUMENT_LIFECYCLE_KEYSPACE, lifecycle.clone()), None),
                 ((GRAPH_LIFECYCLE_KEYSPACE, graph.clone()), tombstone),

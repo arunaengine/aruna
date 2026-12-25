@@ -373,7 +373,8 @@ async fn older_exists(
         parks: 0,
     };
     let pending = older_candidates(&group, &job, advanced);
-    drive(OlderJobOperation::new(pending), &context).await
+    let older = drive(OlderJobOperation::new(pending), &context).await?;
+    Ok(older.is_some())
 }
 
 async fn index_job_keys(storage: &StorageHandle) -> Vec<(u64, Ulid, Ulid)> {

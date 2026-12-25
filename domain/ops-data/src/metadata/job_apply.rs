@@ -70,8 +70,8 @@ pub(super) fn older_candidates(
         .collect()
 }
 
-// An unadvanced, live job for an earlier event of the same document must run
-// first, so this one waits for the next batch. Orphan jobs met on the way are deleted.
+// An unadvanced, live job for an earlier event of the same document must run first; the answer
+// is that job. Orphan jobs met on the way are deleted.
 #[derive(Debug, PartialEq)]
 pub(super) struct OlderJobOperation {
     pub(super) pending: VecDeque<MetadataMaterializationRecord>,
@@ -85,14 +85,17 @@ pub(super) enum OlderStage {
 }
 
 impl Operation for OlderJobOperation {
-    type Output = bool;
+    type Output = Option<MetadataMaterializationRecord>;
     type Error = MetadataMaterializationError;
 
-    fn first(&mut self) -> MaterializationTurn<bool> {
+    fn first(&mut self) -> MaterializationTurn<Option<MetadataMaterializationRecord>> {
         self.check()
     }
 
-    fn next(&mut self, result: IoResult) -> MaterializationTurn<bool> {
+    fn next(
+        &mut self,
+        result: IoResult,
+    ) -> MaterializationTurn<Option<MetadataMaterializationRecord>> {
         let pending = match std::mem::replace(&mut self.stage, OlderStage::Prune) {
             OlderStage::Event(pending) => pending,
             OlderStage::Prune => {
@@ -105,7 +108,7 @@ impl Operation for OlderJobOperation {
             // Merges commute and wait for their own dependencies, so an earlier merge never
             // holds back later work; blocking on it could wait for a dot a later event carries.
             Ok(event) if merges(&event) => self.check(),
-            Ok(_) => Ok(Next::Done(true)),
+            Ok(_) => Ok(Next::Done(Some(pending))),
             Err(MetadataMaterializationError::CreateEventMissing { .. }) => {
                 warn!(document_id = %pending.document_id, event_id = %pending.event_id, "Deleting orphan metadata materialization job");
                 let stale = StaleJob {
@@ -130,9 +133,9 @@ impl OlderJobOperation {
         }
     }
 
-    pub(super) fn check(&mut self) -> MaterializationTurn<bool> {
+    pub(super) fn check(&mut self) -> MaterializationTurn<Option<MetadataMaterializationRecord>> {
         let Some(pending) = self.pending.pop_front() else {
-            return Ok(Next::Done(false));
+            return Ok(Next::Done(None));
         };
         let reads = logged_event_reads(pending.document_id, pending.event_id);
         self.stage = OlderStage::Event(pending);
@@ -385,8 +388,8 @@ impl StagedGraph {
             validation_write: self.validation_write,
             merge: merges(&job.event),
             opens: job.opens,
-            // Only a merge may have been built alone before, by a run that stopped.
-            held: merges(&job.event),
+            // Any job may have been built alone before, by a run that stopped.
+            held: true,
             create_ms: job.create_ms,
             capture: self.capture,
         };
