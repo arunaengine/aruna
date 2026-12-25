@@ -26,7 +26,10 @@ async fn exits_on_sigterm() {
     let addr = listener.local_addr().unwrap();
     drop(listener);
     let dir = tempfile::tempdir().unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_aruna-registry"))
+    // Read at run time: a shell around the compiler drops a variable with a hyphen in its name.
+    let names = ["NEXTEST_BIN_EXE", "CARGO_BIN_EXE"].map(|kind| format!("{kind}_aruna-registry"));
+    let registry = names.iter().find_map(std::env::var_os);
+    let child = Command::new(registry.expect("the path of the registry"))
         .env("ARUNA_REGISTRY_LISTEN", addr.to_string())
         .env("ARUNA_REGISTRY_DATA", dir.path())
         .env_remove("RUST_LOG")
