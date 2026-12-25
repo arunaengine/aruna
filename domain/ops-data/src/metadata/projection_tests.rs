@@ -209,7 +209,7 @@ fn private_change(created: &MetadataEventRecord) -> MetadataEventRecord {
             last_event_id: event_id,
             ..created.record.clone()
         },
-        payload: batch_payload(MetadataBatchSource::UpsertDataEntity {
+        payload: batch_payload(MetadataBatchSource::ReplaceRoCrate {
             jsonld: "{}".to_string(),
         }),
         occurred_at_ms: 2_000,

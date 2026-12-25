@@ -9,8 +9,8 @@ use aruna_core::metadata::{MetadataEffect, MetadataError, MetadataEvent};
 use aruna_core::profile_shapes::ProfileShaclReport;
 use aruna_core::telemetry::{duration_ms, record_duration_ms, record_elapsed_ms, record_error};
 use craqle::{
-    ActorId, AllowAllAuthorizer, CraqleError, CraqleNode, CraqleRequestDurability, GraphId,
-    PolicyWrite, RoCrateError,
+    ActorId, AllowAllAuthorizer, CraqleError, CraqleErrorKind, CraqleNode, CraqleRequestDurability,
+    GraphId, PolicyWrite, RoCrateError,
 };
 use tracing::{Span, debug_span, field, warn};
 
@@ -62,7 +62,11 @@ impl GraphHandle {
             };
         }
         let mutates_graph = effect.mutates_graph();
+        let changed = mutates_graph.then(|| effect.graph_iri()).flatten();
         let event = self.run_store(effect).await;
+        if let Some(graph_iri) = changed {
+            self.inner.summaries.remove(&graph_iri);
+        }
         if mutates_graph && !matches!(event, MetadataEvent::Error { .. }) {
             self.inner.queries.bump_apply();
         }
@@ -192,12 +196,14 @@ impl GraphHandle {
                         jsonld: jsonld.to_string(),
                     };
                 }
+                let read = self.inner.summaries.begin(&graph_iri);
                 let event = Box::pin(self.run(MetadataEffect::ExportRoCrateSummary {
                     graph_iri: graph_iri.clone(),
                 }))
                 .await;
                 if let MetadataEvent::RoCrateSummaryResult { jsonld, .. } = &event {
-                    (self.inner.summaries).insert(&graph_iri, cursor, jsonld, Instant::now());
+                    let summary = (cursor, jsonld.as_str());
+                    (self.inner.summaries).keep(&graph_iri, read, summary, Instant::now());
                 }
                 return event;
             }
@@ -344,13 +350,23 @@ fn validate_effect(
             let started = Instant::now();
             let result = call_span
                 .in_scope(|| {
-                    node.validate_rocrate_document_checked_with_policy(
-                        auth,
-                        GraphId::new(&graph_iri),
-                        &jsonld,
-                        craqle_graph_policy(policy),
-                    )
-                    .map_err(Box::new)
+                    let mut attempt = 0;
+                    loop {
+                        attempt += 1;
+                        let checked = node.validate_rocrate_document_checked_with_policy(
+                            auth,
+                            GraphId::new(&graph_iri),
+                            &jsonld,
+                            craqle_graph_policy(policy.clone()),
+                        );
+                        match checked {
+                            // An earlier write of the document may be built during the check.
+                            Err(error)
+                                if attempt < 8
+                                    && error.kind() == CraqleErrorKind::StalePreparedState => {}
+                            checked => break checked.map_err(Box::new),
+                        }
+                    }
                 })
                 .map(|_| MetadataEvent::ValidationResult {
                     graph_iri: graph_iri.clone(),

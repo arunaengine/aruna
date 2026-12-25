@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::crate_ids::encode_document;
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
@@ -516,7 +517,8 @@ fn warn_unflushed(event: &MetadataEvent) {
 /// originates.
 fn authored_source(mutation: UpdateDocumentMutation) -> Option<MetadataBatchSource> {
     match mutation {
-        UpdateDocumentMutation::ReplaceRoCrate { jsonld } => {
+        UpdateDocumentMutation::ReplaceRoCrate { mut jsonld } => {
+            encode_document(&mut jsonld);
             Some(MetadataBatchSource::ReplaceRoCrate { jsonld })
         }
         UpdateDocumentMutation::UpsertDataEntity { jsonld } => {
