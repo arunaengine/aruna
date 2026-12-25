@@ -4632,6 +4632,15 @@ async fn sets_tasks_aside() {
     assert!(drive(broken, context).await.is_err());
     let left = rows(context, WORKFLOW_TASK_KEYSPACE, run_prefix(run_id).to_vec()).await;
     assert_eq!(left, 6);
+    // The counts fit the rows that are left, of which an unknown one is never counted.
+    let run = read_value(
+        &context.storage_handle,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(run_id).to_vec(),
+    );
+    let run = WorkflowRunRecord::from_bytes(&run.await.expect("the run")).unwrap();
+    let counted: u64 = run.steps.iter().map(|step| step.total()).sum();
+    assert_eq!(counted, 5);
 
     let finished = drive(SetAsideOperation::new(run_id, 3).with_batch(2), context)
         .await

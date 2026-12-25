@@ -18,6 +18,7 @@ use super::job_identity;
 use crate::workflows::CatalogError;
 use crate::workflows::runs::{
     RunTasksOperation, Writes, change_task, events, read_run, run_answer, run_row, tasks_answer,
+    uncount_task,
 };
 
 /// Task rows moved per write transaction when a run starts again.
@@ -364,10 +365,19 @@ struct AsideBatchOperation {
     step: BatchStep,
 }
 
+/// One page of tasks that leave the current start, and whether no other follows.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct AsidePage {
+    tasks: Vec<WorkflowTaskRecord>,
+    writes: Writes,
+    deletes: Vec<(KeySpace, Key)>,
+    last: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum BatchStep {
     Page,
-    Run(Writes, Vec<(KeySpace, Key)>),
+    Run(Box<AsidePage>),
     Write(Vec<(KeySpace, Key)>, Option<Box<WorkflowRunRecord>>),
     Delete(Option<Box<WorkflowRunRecord>>),
 }
@@ -394,25 +404,37 @@ impl Operation for AsideBatchOperation {
         match std::mem::replace(&mut self.step, BatchStep::Page) {
             BatchStep::Page => {
                 let (rows, next) = result.page()?;
-                let mut writes = Vec::new();
-                let mut deletes = Vec::with_capacity(rows.len());
+                let mut page = AsidePage {
+                    last: next.is_none(),
+                    ..AsidePage::default()
+                };
                 for (key, value) in rows {
-                    deletes.push((WORKFLOW_TASK_KEYSPACE, key));
+                    page.deletes.push((WORKFLOW_TASK_KEYSPACE, key));
                     let task = WorkflowTaskRecord::from_bytes(&value)?;
                     if let Some(side) = side_key_for(self.run_id, self.round, &task) {
-                        writes.push((RUN_LOG_KEYSPACE, side, value));
+                        page.writes.push((RUN_LOG_KEYSPACE, side, value));
                     }
+                    page.tasks.push(task);
                 }
-                if next.is_none() {
-                    self.step = BatchStep::Run(writes, deletes);
-                    let run = (WORKFLOW_RUN_KEYSPACE, run_key(self.run_id));
-                    return Ok(Next::Call(IoCall::Read(vec![run])));
-                }
-                self.emit(writes, deletes, None)
+                self.step = BatchStep::Run(Box::new(page));
+                Ok(Next::Call(read_run(self.run_id)))
             }
-            BatchStep::Run(mut writes, deletes) => {
-                let run = result.value()?.ok_or(CatalogError::NotFound)?;
-                let mut record = WorkflowRunRecord::from_bytes(&run)?;
+            BatchStep::Run(page) => {
+                let mut record = run_answer(result)?.ok_or(CatalogError::NotFound)?;
+                let AsidePage {
+                    tasks,
+                    mut writes,
+                    deletes,
+                    last,
+                } = *page;
+                if !last {
+                    // A break before the last page leaves counts that fit the rows still there.
+                    for task in &tasks {
+                        uncount_task(&mut record, task);
+                    }
+                    writes.push(run_row(&record)?);
+                    return self.emit(writes, deletes, None);
+                }
                 writes.push(taken_row(self.run_id, 0));
                 if !record.steps.is_empty() {
                     for step in std::mem::take(&mut record.steps) {

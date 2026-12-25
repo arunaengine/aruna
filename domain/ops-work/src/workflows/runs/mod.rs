@@ -223,12 +223,8 @@ impl ChangeRunOperation {
                     change_task(&mut record, old, *task, &mut writes)?;
                 }
                 RunChange::ReplaceTask(task) => {
-                    if let Some(old) = stored.next().flatten()
-                        && let Some(step) =
-                            record.steps.iter_mut().find(|step| step.step == old.step)
-                    {
-                        step.count(Some(old.state), None);
-                        step.cached = step.cached.saturating_sub(u64::from(old.cached));
+                    if let Some(old) = stored.next().flatten() {
+                        uncount_task(&mut record, &old);
                     }
                     change_task(&mut record, None, *task, &mut writes)?;
                 }
@@ -403,6 +399,14 @@ pub(crate) fn change_task(
     events::push(record, "task", task_payload, writes)?;
     let step_payload = events::step_json(record.run_id, &step);
     events::push(record, "step", step_payload, writes)
+}
+
+/// Takes a task whose row goes away out of the counts of its step.
+pub(crate) fn uncount_task(record: &mut WorkflowRunRecord, task: &WorkflowTaskRecord) {
+    if let Some(step) = (record.steps.iter_mut()).find(|step| step.step == task.step) {
+        step.count(Some(task.state), None);
+        step.cached = step.cached.saturating_sub(u64::from(task.cached));
+    }
 }
 
 /// Fills what a newer report of a task leaves out from what is stored: the coordinator and the
