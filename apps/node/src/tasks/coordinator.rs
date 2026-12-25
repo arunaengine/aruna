@@ -57,13 +57,17 @@ pub(crate) async fn run_workflow(ctx: &JobContext, spec: &WorkflowRunSpec) -> Jo
         prepared = drive(prepare, &ctx.driver) => prepared,
     };
     let gate = Arc::new(Mutex::new(()));
-    let outcome = match prepared {
+    let (outcome, reported) = match prepared {
         Ok(prepared) => match prepared_outcome(spec.run_id, prepared) {
             Ok(record) => Session::new(ctx, spec, record, gate.clone()).run().await,
-            Err(outcome) => outcome,
+            Err(outcome) => (outcome, false),
         },
         // The run waits for the next attempt, or becomes unknown on the last one.
-        Err(error) => Session::interrupt(ctx, spec.run_id, None, error.to_string()).await,
+        Err(error) => {
+            let reason = error.to_string();
+            let outcome = Session::interrupt(ctx, spec.run_id, None, reason).await;
+            (outcome, false)
+        }
     };
     if !matches!(
         outcome,
@@ -72,7 +76,10 @@ pub(crate) async fn run_workflow(ctx: &JobContext, spec: &WorkflowRunSpec) -> Jo
         let _guard = gate.lock().await;
         let local = (ctx.owner_node_id, spec.realm_id);
         // The job settles only once every holder has the final copy or the run's delivery row.
-        let finalize = FinalizeRunOperation::new(spec.run_id, local);
+        let mut finalize = FinalizeRunOperation::new(spec.run_id, local);
+        if !reported {
+            finalize = finalize.stopping();
+        }
         if let Err(error) = drive(finalize, &ctx.driver).await {
             return JobRunOutcome::Failed(JobError::retryable(error.to_string()));
         }
@@ -216,6 +223,8 @@ struct Session<'a> {
     sent: Arc<AtomicU32>,
     /// Serializes periodic and terminal log replication passes so older snapshots cannot overtake.
     replicate_gate: Arc<Mutex<()>>,
+    /// The coordinator reported the end of the run.
+    reported: bool,
 }
 
 impl<'a> Session<'a> {
@@ -234,10 +243,12 @@ impl<'a> Session<'a> {
             calls: JoinSet::new(),
             sent: Arc::default(),
             replicate_gate,
+            reported: false,
         }
     }
 
-    async fn run(mut self) -> JobRunOutcome {
+    /// The outcome, and whether the coordinator reported it, which stops the jobs before.
+    async fn run(mut self) -> (JobRunOutcome, bool) {
         let (sender, mut frames) = mpsc::channel(FRAME_QUEUE);
         let driver = self.ctx.driver.clone();
         let reader = tokio::spawn(read_frames(driver, self.run.run_id, sender));
@@ -294,7 +305,7 @@ impl<'a> Session<'a> {
         };
         reader.abort();
         self.calls.abort_all();
-        outcome
+        (outcome, self.reported)
     }
 
     /// This node as a call sees it now: its routing and its fresh heartbeats.
@@ -489,6 +500,7 @@ impl<'a> Session<'a> {
     }
 
     async fn finished(&mut self, finished: RunFinishedPayload) -> JobRunOutcome {
+        self.reported = true;
         let finish = FinishRunOperation::reported(self.run.run_id, &finished);
         self.record_end(finish, finished.error).await
     }

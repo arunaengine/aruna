@@ -4875,7 +4875,7 @@ async fn failed_start_stops() {
     store(&record).await;
 
     let end = FinalizeRunOperation::new(run_id, (node, record.realm_id));
-    drive(end, context).await.unwrap();
+    drive(end.stopping(), context).await.unwrap();
     let job = drive(read_job_record(job_id), context).await.unwrap();
     assert_eq!(job.expect("the job").state, JobState::Cancelled);
     let tasks = drive(super::RunTasksOperation::new(run_id), context)

@@ -640,7 +640,10 @@ async fn end_run(context: &DriverContext, record: &JobRecord) {
         Err(error) if CancelRunOperation::expected_error(&error) => {
             let interrupt = InterruptRunOperation::new(run_id, true, PROCESS_ENDED);
             match drive(interrupt, context).await {
-                Ok(_) => drive(FinalizeRunOperation::new(run_id, local), context).await,
+                Ok(_) => {
+                    let finalize = FinalizeRunOperation::new(run_id, local).stopping();
+                    drive(finalize, context).await
+                }
                 Err(error) => Err(error),
             }
         }

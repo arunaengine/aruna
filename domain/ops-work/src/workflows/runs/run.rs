@@ -1294,13 +1294,15 @@ enum FinalizeStep {
     Owe,
 }
 
-/// Stops the jobs that a run without success still has, restores the tasks that it did not repeat,
-/// writes its provenance crate (if terminal) and replicates its final run log to holders.
+/// Restores the tasks that a continued run did not repeat, writes its provenance crate (if
+/// terminal) and replicates its final run log to holders.
 /// The holders that missed it go into the run's delivery row, which the prune pass works off.
 #[derive(Debug, PartialEq)]
 pub struct FinalizeRunOperation {
     run_id: Ulid,
     local: (NodeId, RealmId),
+    /// First stops the jobs that a run without success still has.
+    stops: bool,
     step: FinalizeStep,
 }
 
@@ -1309,8 +1311,15 @@ impl FinalizeRunOperation {
         Self {
             run_id,
             local,
+            stops: false,
             step: FinalizeStep::Run,
         }
+    }
+
+    /// For a run that ended before or without a coordinator, which stops the jobs otherwise.
+    pub fn stopping(mut self) -> Self {
+        self.stops = true;
+        self
     }
 
     fn restore(&mut self) -> Result<Next<()>, CatalogError> {
@@ -1325,6 +1334,9 @@ impl Operation for FinalizeRunOperation {
     type Error = CatalogError;
 
     fn first(&mut self) -> Result<Next<()>, CatalogError> {
+        if !self.stops {
+            return self.restore();
+        }
         self.step = FinalizeStep::Run;
         Ok(Next::Call(super::read_run(self.run_id)))
     }
@@ -1332,7 +1344,6 @@ impl Operation for FinalizeRunOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<()>, CatalogError> {
         match std::mem::replace(&mut self.step, FinalizeStep::Replicate) {
             FinalizeStep::Run => {
-                // No coordinator stopped the jobs when the run ended before or without one.
                 let lost = |run: &WorkflowRunRecord| match run.state {
                     RunState::Cancelled => true,
                     RunState::Failed => run.attempts > 1,
