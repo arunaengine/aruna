@@ -267,3 +267,409 @@ impl ExecutorBackend for NamespaceBackend {
         }
     }
 }
+
+struct CaseHost {
+    node: ChildNode,
+    group: String,
+    run: String,
+    pool: Vec<u32>,
+    pre_first: StrMap,
+    pre_times: SpanMap,
+    pre_follow: StrMap,
+    pre_event: u64,
+}
+
+impl CaseHost {
+    async fn start(hold: &[&str]) -> TestResult<Self> {
+        let node = ChildNode::spawn(CHILD_TEST).await?;
+        for s in ["exec/attempts", "gate"] {
+            fs::create_dir_all(node.dir.path().join(s))?;
+        }
+        for h in hold {
+            fs::write(node.dir.path().join(format!("gate/hold_{h}")), b"1")?;
+        }
+        let grp = create_group_http(node.base_url(), node.bearer(), "wf-group").await?;
+        wait_group_http(node.base_url(), node.bearer(), &grp.group_id).await?;
+        let s3 = node.s3(&grp.group_id).await?;
+        s3.create_bucket().bucket("results").send().await?;
+        let up = json!({"entrypoint": "Snakefile", "files": [{"path": "Snakefile", "content": SNAKEFILE}]});
+        let wf_q = json!({"group_id": grp.group_id, "name": "chain", "upload": up});
+        let wf = node.api("/compute/workflows", Some(wf_q)).await?;
+        let pool = child_coord_pids(node.pid()?);
+        let rq = json!({"group_id": grp.group_id, "workflow_id": wf["workflow_id"], "version": "1", "values": {}, "output": {"bucket": "results", "prefix": "run/"}});
+        let rv = node.api("/compute/workflow-runs", Some(rq)).await?;
+        let run = rv["run_id"].as_str().ok_or("run_id")?.into();
+        Ok(Self {
+            node,
+            group: grp.group_id,
+            run,
+            pool,
+            pre_first: StrMap::new(),
+            pre_times: SpanMap::new(),
+            pre_follow: StrMap::new(),
+            pre_event: 0,
+        })
+    }
+
+    fn p(&self, rel: &str) -> PathBuf {
+        self.node.dir.path().join(rel)
+    }
+
+    async fn restart(&mut self, clean: bool, min_live: usize) -> TestResult<()> {
+        if clean {
+            self.node.stop().await?;
+        } else {
+            self.node.kill();
+        }
+        assert!(live_pids(&self.p("exec")).len() >= min_live);
+        self.node.open(true).await
+    }
+
+    async fn wait_follow(&mut self) -> TestResult<()> {
+        let p = format!("/compute/workflow-runs/{}/tasks", self.run);
+        wait_until("follow running", WAIT_LIMIT, || async {
+            let g = SAMPLES
+                .iter()
+                .all(|s| self.p(&format!("gate/ready_{s}")).exists());
+            g && self.node.api(&p, None).await.ok().is_some_and(|t| {
+                let c = |step, st| {
+                    items(&t)
+                        .iter()
+                        .filter(|x| x["step"] == step && x["state"] == st)
+                        .count()
+                };
+                c("first", "succeeded") == 3 && c("follow", "running") == 3
+            })
+        })
+        .await?;
+        let (tasks, s3) = (
+            self.node.api(&p, None).await?,
+            self.node.s3(&self.group).await?,
+        );
+        for x in items(&tasks).iter().filter(|x| x["step"] == "first") {
+            let (b, k) = (
+                x["outputs"][0]["bucket"].as_str(),
+                x["outputs"][0]["key"].as_str(),
+            );
+            if let (Some(b), Some(k)) = (b, k) {
+                let txt = read_s3_text(&s3, b, k).await?;
+                for s in SAMPLES {
+                    if txt.starts_with(&format!("first:{s}:")) {
+                        self.pre_first.insert(s.into(), txt.clone());
+                    }
+                }
+            }
+        }
+        self.pre_times = first_times(&tasks);
+        assert_eq!(self.pre_times.len(), 3, "first times before stop");
+        self.pre_follow = follow_ids(&tasks);
+        let r = self
+            .node
+            .api(&format!("/compute/workflow-runs/{}", self.run), None)
+            .await?;
+        self.pre_event = r["last_event_id"].as_u64().unwrap_or(0);
+        Ok(())
+    }
+
+    async fn wait_end(&self, tag: &str) -> TestResult<(Value, Value, Value, Value)> {
+        let base = format!("/compute/workflow-runs/{}", self.run);
+        wait_until("run end", WAIT_LIMIT, || async {
+            self.node.api(&base, None).await.ok().is_some_and(|r| {
+                matches!(
+                    r["state"].as_str(),
+                    Some("succeeded" | "failed" | "cancelled" | "unknown")
+                )
+            })
+        })
+        .await?;
+        let run = self.node.api(&base, None).await?;
+        let tasks = self.node.api(&format!("{base}/tasks"), None).await?;
+        let time = self.node.api(&format!("{base}/time"), None).await?;
+        println!("{tag} run: {run}\n{tag} tasks: {tasks}\n{tag} time: {time}");
+        let tid = tasks["items"][0]["task_id"].as_str().ok_or("tid")?;
+        let why = self
+            .node
+            .api(&format!("{base}/tasks/{tid}/why"), None)
+            .await?;
+        println!("{tag} why({tid}): {why}");
+        Ok((run, tasks, time, why))
+    }
+
+    async fn finish(&mut self, tag: &str) -> TestResult<(StrMap, BTreeMap<String, usize>)> {
+        for s in SAMPLES {
+            fs::write(self.p(&format!("gate/go_{s}")), b"go")?;
+        }
+        let (run, tasks, time, why) = self.wait_end(tag).await?;
+        let (starts, raw) = read_starts(&self.p("exec"))?;
+        let post = follow_ids(&tasks);
+        println!(
+            "{tag} starts: {starts:?} pre={:?} post={post:?}\n{tag} raw:\n{raw}",
+            self.pre_follow
+        );
+        assert_eq!(run["state"], "succeeded", "{run}");
+        check_steps(&run, &tasks);
+        assert_eq!(first_times(&tasks), self.pre_times, "first times drifted");
+        assert!(live_pids(&self.p("exec")).is_empty(), "jobs still running");
+        assert!(time["source"].is_string() && why["source"].is_string());
+        assert_eq!(starts.get("join"), Some(&1), "{starts:?}");
+        let (s3, mut fl) = (self.node.s3(&self.group).await?, StrMap::new());
+        for s in SAMPLES {
+            assert_eq!(starts.get(&format!("first_{s}")), Some(&1), "{starts:?}");
+            assert_eq!(starts.get(&format!("follow_{s}")), Some(&1), "{starts:?}");
+            let f1 = read_s3_text(&s3, "results", &format!("run/first_{s}.txt")).await?;
+            let f2 = read_s3_text(&s3, "results", &format!("run/follow_{s}.txt")).await?;
+            println!("{tag} first_{s}={f1} follow_{s}={f2}");
+            assert_eq!(self.pre_first.get(s).map(String::as_str), Some(f1.as_str()));
+            assert!(f2.starts_with(&format!("follow:{s}:")) && f2.ends_with(&format!(":{f1}")));
+            fl.insert(s.into(), f2);
+        }
+        let joined = read_s3_text(&s3, "results", "run/joined.txt").await?;
+        println!("{tag} joined:\n{joined}");
+        assert!(joined.starts_with("join:") && SAMPLES.iter().all(|s| joined.contains(&fl[*s])));
+        self.node.stop().await?;
+        Ok((post, starts))
+    }
+}
+
+impl Drop for CaseHost {
+    fn drop(&mut self) {
+        self.node.kill();
+        for pid in live_pids(&self.p("exec")) {
+            signal(&format!("-{pid}"), "KILL");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the aruna-coordinator binary"]
+async fn hard_kill_continues() -> TestResult<()> {
+    let mut h = CaseHost::start(&[]).await?;
+    h.wait_follow().await?;
+    h.restart(false, 3).await?;
+    h.finish("CASE1").await.map(|_| ())
+}
+
+#[tokio::test]
+#[ignore = "needs the aruna-coordinator binary"]
+async fn clean_stop_continues() -> TestResult<()> {
+    let mut h = CaseHost::start(&[]).await?;
+    h.wait_follow().await?;
+    h.restart(true, 3).await?;
+    h.finish("CASE2").await.map(|_| ())
+}
+
+#[tokio::test]
+#[ignore = "needs the aruna-coordinator binary"]
+async fn coord_kill_continues() -> TestResult<()> {
+    let mut h = CaseHost::start(&[]).await?;
+    h.wait_follow().await?;
+    let all = child_coord_pids(h.node.pid()?);
+    let tgts: Vec<u32> = all.into_iter().filter(|p| !h.pool.contains(p)).collect();
+    assert!(!tgts.is_empty(), "must find run coordinator pid");
+    println!("CASE3 killing coordinator: {tgts:?} (pool={:?})", h.pool);
+    for pid in tgts {
+        signal(&pid.to_string(), "KILL");
+    }
+    assert!(live_pids(&h.p("exec")).len() >= 3);
+    h.finish("CASE3").await.map(|_| ())
+}
+
+#[tokio::test]
+#[ignore = "needs the aruna-coordinator binary"]
+async fn two_stops_continue() -> TestResult<()> {
+    let mut h = CaseHost::start(&[]).await?;
+    h.wait_follow().await?;
+    h.restart(false, 3).await?;
+    fs::write(h.p("gate/go_a"), b"go")?;
+    let p = format!("/compute/workflow-runs/{}/tasks", h.run);
+    wait_until("follow_a", WAIT_LIMIT, || async {
+        h.node.api(&p, None).await.ok().is_some_and(|t| {
+            items(&t).iter().any(|x| {
+                x["state"] == "succeeded" && x["command"].to_string().contains("follow:a:")
+            })
+        })
+    })
+    .await?;
+    h.restart(false, 2).await?;
+    h.finish("CASE4").await.map(|_| ())
+}
+
+#[tokio::test]
+#[ignore = "needs the aruna-coordinator binary"]
+async fn reordered_follow_continues() -> TestResult<()> {
+    let mut h = CaseHost::start(&["first_a", "first_b"]).await?;
+    for (r, hold) in [("ready_c", "hold_first_b"), ("ready_b", "hold_first_a")] {
+        wait_until(r, WAIT_LIMIT, || async {
+            h.p(&format!("gate/{r}")).exists()
+        })
+        .await?;
+        fs::remove_file(h.p(&format!("gate/{hold}")))?;
+    }
+    h.wait_follow().await?;
+    h.restart(false, 3).await?;
+    let (post, _) = h.finish("CASE5").await?;
+    assert_ne!(post, h.pre_follow, "follow task numbers must change order");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs the aruna-coordinator binary"]
+async fn cancel_after_restart() -> TestResult<()> {
+    let mut h = CaseHost::start(&[]).await?;
+    h.wait_follow().await?;
+    h.restart(false, 3).await?;
+    let base = format!("/compute/workflow-runs/{}", h.run);
+    let p = format!("{base}/tasks");
+    wait_until("follow back", WAIT_LIMIT, || async {
+        let ok_ev = h.node.api(&base, None).await.ok().is_some_and(|r| {
+            r["last_event_id"]
+                .as_u64()
+                .is_some_and(|n| n >= h.pre_event + 5)
+        });
+        ok_ev
+            && h.node
+                .api(&p, None)
+                .await
+                .ok()
+                .is_some_and(|t| follow_ids(&t).len() == 3)
+    })
+    .await?;
+    let t0 = Instant::now();
+    let ack = h
+        .node
+        .api(
+            &format!("/compute/workflow-runs/{}/cancel", h.run),
+            Some(json!({})),
+        )
+        .await?;
+    println!("CASE6 cancel: {ack}");
+    let (run, tasks, time, why) = h.wait_end("CASE6").await?;
+    let (starts, raw) = read_starts(&h.p("exec"))?;
+    println!("CASE6 starts: {starts:?}\nCASE6 raw:\n{raw}");
+    assert_eq!(run["state"], "cancelled", "{run}");
+    wait_until("jobs gone", WAIT_LIMIT, || async {
+        live_pids(&h.p("exec")).is_empty()
+    })
+    .await?;
+    println!("CASE6 jobs_gone_ms={}", t0.elapsed().as_millis());
+    assert_eq!(first_times(&tasks), h.pre_times, "first times drifted");
+    assert!(time["source"].is_string() && why["source"].is_string());
+    for s in SAMPLES {
+        assert_eq!(starts.get(&format!("first_{s}")), Some(&1), "{starts:?}");
+        assert_eq!(starts.get(&format!("follow_{s}")), Some(&1), "{starts:?}");
+    }
+    assert_eq!(starts.get("join").copied().unwrap_or(0), 0, "{starts:?}");
+    h.node.stop().await
+}
+
+#[tokio::test]
+#[ignore = "spawned by interrupted_run tests"]
+async fn node_process() -> TestResult<()> {
+    serve_child_node(|dir| {
+        Ok(Arc::new(NamespaceBackend {
+            root: dir.join("exec"),
+            gate: dir.join("gate"),
+        }))
+    })
+    .await
+}
+
+fn items(v: &Value) -> &[Value] {
+    v["items"].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn check_steps(run: &Value, tasks: &Value) {
+    let rows = items(tasks);
+    assert_eq!(rows.len(), 8, "{tasks}");
+    let ids: BTreeSet<_> = rows.iter().filter_map(|x| x["task_id"].as_str()).collect();
+    assert_eq!(ids.len(), 8, "duplicate task rows: {tasks}");
+    let steps = run["steps"].as_array().map_or(&[][..], Vec::as_slice);
+    let tot: u64 = steps.iter().filter_map(|s| s["total"].as_u64()).sum();
+    let ok: u64 = steps
+        .iter()
+        .filter_map(|s| s["counts"]["succeeded"].as_u64())
+        .sum();
+    assert_eq!((tot, ok), (8, 8), "step counts: {run}");
+}
+
+fn first_times(tasks: &Value) -> SpanMap {
+    let mut m = SpanMap::new();
+    for x in items(tasks).iter().filter(|x| x["step"] == "first") {
+        let cmd = x["command"].to_string();
+        if let (Some(a), Some(b)) = (x["started_at"].as_str(), x["finished_at"].as_str()) {
+            for s in SAMPLES {
+                if cmd.contains(&format!("first:{s}:")) {
+                    m.insert(s.into(), (a.into(), b.into()));
+                }
+            }
+        }
+    }
+    m
+}
+
+fn follow_ids(tasks: &Value) -> StrMap {
+    let mut m = StrMap::new();
+    for x in items(tasks) {
+        if let Some(id) = x["task_id"].as_str()
+            && x["step"] == "follow"
+        {
+            let cmd = x["command"].to_string();
+            for s in SAMPLES {
+                if cmd.contains(&format!("follow:{s}:")) {
+                    m.insert(s.into(), id.into());
+                }
+            }
+        }
+    }
+    m
+}
+
+fn read_starts(root: &Path) -> TestResult<(BTreeMap<String, usize>, String)> {
+    let raw = fs::read_to_string(root.join("starts.log"))?;
+    let mut map = BTreeMap::new();
+    for l in raw.lines() {
+        if let Some((_, k)) = l.split_once('\t') {
+            *map.entry(k.into()).or_insert(0) += 1;
+        }
+    }
+    Ok((map, raw))
+}
+
+fn live_pids(exec: &Path) -> Vec<u32> {
+    fs::read_dir(exec.join("attempts"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let v = nums(&e.path().join("pid"))?;
+            pid_live(v[0] as u32, v[1] as u64).then_some(v[0] as u32)
+        })
+        .collect()
+}
+
+fn nums(p: &Path) -> Option<Vec<i64>> {
+    fs::read_to_string(p)
+        .ok()?
+        .split_whitespace()
+        .map(|s| s.parse().ok())
+        .collect()
+}
+
+fn pid_live(pid: u32, ticks: u64) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .is_some_and(|s| {
+            let mut f = s.rsplit_once(')').map_or("", |(_, r)| r).split_whitespace();
+            !matches!(f.next(), Some("Z" | "X")) && f.nth(18) == Some(&ticks.to_string())
+        })
+}
+
+fn signal(target: &str, sig: &str) {
+    let _ = Command::new("kill")
+        .args([&format!("-{sig}"), "--", target])
+        .status();
+}
+
+fn err(e: impl std::fmt::Display) -> E {
+    E::Api(e.to_string())
+}
