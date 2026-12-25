@@ -305,7 +305,7 @@ async fn edit(
     }
     let after = std::fs::read_to_string(file.path())?;
     if after == before {
-        return context.out.line("No change.");
+        return report(context, &summary, "No change.");
     }
     let edited: Value = serde_json::from_str(&after)
         .map_err(|error| CliError::usage(format!("the edited crate is not JSON: {error}")))?;
@@ -426,7 +426,12 @@ fn document_row(document: &Value) -> Vec<String> {
     ]
 }
 
-fn report(context: &mut Context<'_>, answer: &Value, line: &str) -> Result<(), CliError> {
+/// One JSON document for a script, or a line for a person.
+pub(super) fn report(
+    context: &mut Context<'_>,
+    answer: &Value,
+    line: &str,
+) -> Result<(), CliError> {
     match context.out.json {
         true => context.out.json(answer),
         false => context.out.line(line),
