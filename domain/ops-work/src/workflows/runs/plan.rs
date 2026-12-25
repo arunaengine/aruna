@@ -372,7 +372,8 @@ impl PlanRunOperation {
                 (&input.bucket, &input.key),
                 Permission::READ,
             )
-            .for_tool(self.tool.clone());
+            .for_tool(self.tool.clone())
+            .at_version(input.version_id);
             self.step = PlanStep::Inputs;
             return Ok(Next::Call(IoCall::child(access)));
         }
@@ -609,7 +610,8 @@ impl PlanRunOperation {
             return self.next_seed();
         };
         let preview = PreviewPlanOperation::new(self.node.clone(), spec, self.auth.clone())
-            .with_token(self.token.clone());
+            .with_token(self.token.clone())
+            .for_tool(self.tool.clone());
         self.step = PlanStep::Preview(key);
         Ok(Next::Call(IoCall::child(preview)))
     }

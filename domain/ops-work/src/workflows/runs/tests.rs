@@ -2487,6 +2487,15 @@ fn merges_pointer_lists() {
 }
 
 async fn seed_object(runs: &Runs, bucket: &str, key: &str, version_id: Ulid) {
+    seed_version(runs, (bucket, key, version_id), None).await;
+}
+
+/// One readable object; `link` makes its version a link.
+async fn seed_version(
+    runs: &Runs,
+    (bucket, key, version_id): (&str, &str, Ulid),
+    link: Option<aruna_core::structs::execution::staging::VersionSourceBinding>,
+) {
     use aruna_core::keyspaces::{
         BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
     };
@@ -2534,7 +2543,7 @@ async fn seed_object(runs: &Runs, bucket: &str, key: &str, version_id: Ulid) {
             EncodingClass::Raw,
             location.created_at,
             location.created_by,
-            None,
+            link,
         )
         .to_bytes()
         .unwrap(),
@@ -4651,6 +4660,95 @@ async fn tool_policy_start() {
     assert_eq!(mcp_keys, ["dir/a.txt"]);
     let rest_run = start(dir_req(), None).await.unwrap().record;
     assert_eq!(rest_run.directory_pins.len(), 2);
+}
+
+// A link in a bucket that allows assistants does not lead one into a group that forbids them, as a
+// pinned input, a value, an entry of a folder or in a plan. A person follows it as before.
+#[tokio::test]
+async fn tool_policy_links() {
+    use super::plan::PlanRunOperation;
+    use aruna_core::structs::storage::link::LinkTarget;
+    use aruna_core::structs::storage::replication::VersionedObjectArn;
+    let runs = runs().await;
+    let (context, alice) = (&runs.fixture.context, &runs.fixture.alice);
+    for (bucket, group, owner) in [
+        ("shared", runs.fixture.group_b, runs.fixture.bob.user_id),
+        ("open", runs.fixture.group_a, alice.user_id),
+    ] {
+        aruna_runner::testing::seed_bucket(context, bucket, group, owner, Vec::new()).await;
+    }
+    let version = |seed: u8| Ulid::from_bytes([seed; 16]);
+    let link = |bucket: &str, key: &str, version, group_id| {
+        let target = LinkTarget {
+            arn: VersionedObjectArn {
+                realm_id: alice.realm_id,
+                node_id: runs.fixture.node,
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                version,
+            },
+            group_id,
+        };
+        Some(target.binding())
+    };
+    let (group_a, group_b) = (runs.fixture.group_a, runs.fixture.group_b);
+    seed_object(&runs, "shared", "secret.txt", version(91)).await;
+    let secret = link("shared", "secret.txt", version(91), group_b);
+    seed_version(&runs, ("open", "alias.txt", version(92)), secret.clone()).await;
+    seed_version(&runs, ("open", "dir/alias.txt", version(93)), secret).await;
+    seed_object(&runs, "open", "dir/plain.txt", version(94)).await;
+    let alias = link("open", "alias.txt", version(92), group_a);
+    seed_version(&runs, ("open", "twice.txt", version(95)), alias).await;
+    let circle = link("open", "circle.txt", version(96), group_a);
+    seed_version(&runs, ("open", "circle.txt", version(96)), circle).await;
+    seed_shared_policy(&runs, vec![mcp_deny("operation.startsWith('mcp:')")]).await;
+
+    let start = |req: RunRequest, tool: Option<&str>| {
+        let start = StartRunOperation::new(alice, runs.serving(), req);
+        drive(start.for_tool(tool.map(str::to_string)), context)
+    };
+    let pinned = |key: &str, version_id| {
+        let mut req = runs.request(None, json!({"message": "Hola"}));
+        req.inputs.push(PinnedInput {
+            name: "reads".into(),
+            bucket: "open".into(),
+            key: key.into(),
+            version_id,
+            source_node_id: None,
+        });
+        req
+    };
+    let value = runs.request(None, json!({"file": "s3://open/alias.txt"}));
+    let tool = Some("mcp:start_workflow_run");
+    for req in [
+        pinned("alias.txt", version(92)),
+        pinned("twice.txt", version(95)),
+        value,
+    ] {
+        assert_eq!(start(req.clone(), tool).await, Err(CatalogError::Forbidden));
+        assert!(start(req, None).await.is_ok());
+    }
+    assert!(start(pinned("circle.txt", version(96)), tool).await.is_ok());
+
+    for (tool, keys) in [
+        (tool, vec!["dir/plain.txt"]),
+        (None, vec!["dir/alias.txt", "dir/plain.txt"]),
+    ] {
+        let folder = runs.request(None, json!({"dir": "s3://open/dir/"}));
+        let pins = start(folder, tool).await.unwrap().record.directory_pins;
+        let mut found: Vec<_> = pins.iter().map(|pin| pin.key.as_str()).collect();
+        found.sort();
+        assert_eq!(found, keys);
+    }
+
+    let plan = |tool: Option<&str>| {
+        let request = pinned("alias.txt", version(92));
+        let plan = PlanRunOperation::new(alice, runs.call_node().ingress, request);
+        drive(plan.for_tool(tool.map(str::to_string)), context)
+    };
+    let refused = plan(Some("mcp:plan_workflow_run")).await;
+    assert_eq!(refused, Err(CatalogError::Forbidden));
+    assert!(plan(None).await.is_ok());
 }
 
 // Repeat and resume refuse a run that read a bucket whose group forbids mcp: when called from

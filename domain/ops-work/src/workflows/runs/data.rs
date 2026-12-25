@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -24,6 +24,7 @@ use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::{
     BackendLocation, BucketInfo, bucket_permission_path, object_permission_path,
 };
+use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
@@ -238,7 +239,13 @@ pub struct ObjectAccessOperation {
     permission: Permission,
     check: bool,
     tool: Option<String>,
+    /// The version that is read, or its newest one; a link leads from there.
+    version: Option<Ulid>,
     info: Option<BucketInfo>,
+    /// The bucket of the object asked for, once an assistant follows the links that start there.
+    answer: Option<BucketInfo>,
+    linked: BTreeSet<Ulid>,
+    heading: bool,
 }
 
 impl Operation for ObjectAccessOperation {
@@ -251,6 +258,9 @@ impl Operation for ObjectAccessOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<BucketInfo>, CatalogError> {
+        if std::mem::replace(&mut self.heading, false) {
+            return self.follow(result);
+        }
         let Some(info) = self.info.take() else {
             let info = match result.child::<BucketInfo, GetBucketError>()? {
                 Ok(info) => info,
@@ -280,7 +290,7 @@ impl Operation for ObjectAccessOperation {
         };
         // Policy state that could not be read is a fault to retry, not a refusal.
         match result.child::<(), AuthorizeError>()? {
-            Ok(()) => Ok(Next::Done(info)),
+            Ok(()) => self.allowed(info),
             Err(
                 AuthorizeError::PermissionDenied
                 | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }),
@@ -309,7 +319,11 @@ impl ObjectAccessOperation {
             permission,
             check: true,
             tool: None,
+            version: None,
             info: None,
+            answer: None,
+            linked: BTreeSet::new(),
+            heading: false,
         }
     }
 
@@ -319,10 +333,53 @@ impl ObjectAccessOperation {
         self
     }
 
-    /// Judges the bucket's policies for `tool` in addition to `rest`.
+    /// Judges the bucket's policies for `tool` in addition to `rest`, also those of a file on this
+    /// node that a link to be read leads to: the later read of it knows no tool any more.
     pub fn for_tool(mut self, tool: Option<String>) -> Self {
         self.tool = tool;
         self
+    }
+
+    /// Names the version that is read; a nil one stands for the newest.
+    pub fn at_version(mut self, version: Ulid) -> Self {
+        self.version = (!version.is_nil()).then_some(version);
+        self
+    }
+
+    fn allowed(&mut self, info: BucketInfo) -> Result<Next<BucketInfo>, CatalogError> {
+        let answer = self.answer.take().unwrap_or(info);
+        if self.tool.is_none() || self.key.is_empty() || self.permission != Permission::READ {
+            return Ok(Next::Done(answer));
+        }
+        self.answer = Some(answer);
+        self.heading = true;
+        let head = HeadObjectOperation::new(HeadObjectInput {
+            bucket: self.bucket.clone(),
+            key: self.key.clone(),
+            version_id: self.version,
+        });
+        Ok(Next::Call(IoCall::child(head)))
+    }
+
+    fn follow(&mut self, result: IoResult) -> Result<Next<BucketInfo>, CatalogError> {
+        let binding = match result.child::<HeadObjectResult, HeadObjectError>()? {
+            Ok(head) => head.source_binding,
+            Err(
+                HeadObjectError::NoSuchKey
+                | HeadObjectError::NoSuchVersion
+                | HeadObjectError::DeleteMarker,
+            ) => None,
+            Err(error) => return Err(CatalogError::Storage(error.to_string())),
+        };
+        let target = binding.and_then(|binding| LinkTarget::of(&binding, self.auth.realm_id));
+        match target.map(|target| target.arn) {
+            Some(arn) if arn.node_id == self.node_id && self.linked.insert(arn.version) => {
+                (self.bucket, self.key) = (arn.bucket, arn.key);
+                self.version = Some(arn.version);
+                self.first()
+            }
+            _ => Ok(Next::Done((self.answer.take()).ok_or(IoError::Unfinished)?)),
+        }
     }
 }
 
