@@ -101,7 +101,7 @@ anonymous caller resolves only publicly readable objects.
                 }
             ]
         })),
-        (status = 400, description = "More than 100 identifiers were named; a body that is not valid JSON for a list of identifiers is rejected by the extractor as plain text instead of this payload", body = DrsErrorPayload)
+        (status = 400, description = "More than 100 identifiers were named, or the body is not valid JSON for a list of identifiers", body = DrsErrorPayload)
     ),
     security((), ("bearer_auth" = []))
 )]

@@ -525,6 +525,41 @@ mod tests {
         assert!(body.contains(duration), "{body}");
     }
 
+    #[tokio::test]
+    async fn rejections_answer_json() {
+        use crate::rate_limit::ApiRateLimits;
+        let (_, router) = node_router(false, ApiRateLimits::default()).await;
+        let answer = async |method: Method, uri: &str, content_type: &str, body: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let body: serde_json::Value = serde_json::from_str(&text).expect(&text);
+            (status, body)
+        };
+        let json = "application/json";
+
+        let (status, body) = answer(Method::GET, "/api/v1/metadata?limit=abc", json, "").await;
+        assert_eq!((status, body["code"].as_str()), (400, Some("Bad request")));
+        assert!(body["error"].as_str().unwrap().contains("limit"), "{body}");
+
+        let tasks = "/api/v1/ga4gh/tes/v1/tasks";
+        for (content_type, expected) in [(json, 400), ("text/plain", 415)] {
+            let (status, body) =
+                answer(Method::POST, tasks, content_type, r#"{"executors":1}"#).await;
+            assert_eq!((status, &body["status_code"]), (expected, &expected.into()));
+            assert!(body["msg"].is_string(), "{body}");
+        }
+    }
+
     /// A text of the documented size passes the transport and reaches its route.
     #[tokio::test]
     async fn takes_full_text() {

@@ -9,9 +9,10 @@ use aruna_core::metadata::{MetadataValidationViolation, ProfileValidationFinding
 use aruna_core::structs::identity::features::{Feature, Resolved, Scope};
 use aruna_ops_identity::auth::error::ArunaBearerError;
 use axum::Json;
+use axum::body::{HttpBody, to_bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -639,6 +640,28 @@ where
             .map_err(rejected)?;
         Ok(Self(value))
     }
+}
+
+/// Gives the text with which axum refused a query, path or body to `shape`; other answers pass.
+/// A text sent on from elsewhere, such as from an assistant provider, is a stream without a size.
+pub async fn shape_rejection(
+    response: Response,
+    shape: impl FnOnce(StatusCode, String) -> Response,
+) -> Response {
+    let status = match response.status() {
+        // No route documents 422 for a body that misses a field.
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        _ => return response,
+    };
+    let plain = (response.headers().get(header::CONTENT_TYPE))
+        .is_some_and(|value| value == "text/plain; charset=utf-8");
+    if !plain || response.body().size_hint().exact().is_none() {
+        return response;
+    }
+    let text = to_bytes(response.into_body(), usize::MAX).await;
+    let text = String::from_utf8_lossy(&text.unwrap_or_default()).into_owned();
+    shape(status, text)
 }
 
 #[cfg(test)]
