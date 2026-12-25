@@ -345,10 +345,14 @@ fn change_run(
 }
 
 /// Whether two records of one number are of different tasks: a run that started again after its
-/// coordinator broke off may number its tasks in another order.
+/// coordinator broke off may number its tasks in another order. Each task begins with attempt 1,
+/// and only the node knows the keys: a finished record without one is a result of the engine.
 fn other_task(task: &WorkflowTaskRecord, old: &WorkflowTaskRecord) -> bool {
-    let keys = [&task.task_key, &old.task_key];
-    keys.iter().all(|key| !key.is_empty()) && keys[0] != keys[1]
+    let same = match old.task_key.is_empty() {
+        true => !old.state.is_terminal(),
+        false => task.task_key == old.task_key && tasks::same_task(&task.name, &old.name),
+    };
+    task.attempt == 1 && !task.task_key.is_empty() && !same
 }
 
 /// Stores the newest attempt of a task: an older attempt, or a running answer after the attempt
@@ -420,12 +424,16 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
     if !old.step.is_empty() {
         task.step.clone_from(&old.step);
     }
+    // The coordinator reports a task without the mark of a changed number, and maybe before the
+    // node knows that the number changed: the name stays that of the job.
+    if task.task_key.is_empty() && !old.task_key.is_empty() {
+        task.name = match task.attempt == old.attempt {
+            true => old.name.clone(),
+            false => tasks::restarted_name(&task.name, tasks::split_restarts(&old.name).1),
+        };
+    }
     take(&mut task.task_key, &old.task_key);
     take(&mut task.name, &old.name);
-    let ending = tasks::replacing_ending(&task.task_key);
-    if old.name.ends_with(&ending) && !task.name.ends_with(&ending) {
-        task.name.push_str(&ending);
-    }
     task.node_id = task.node_id.or(old.node_id);
     task.index = task.index.or(old.index);
     task.mode = task.mode.take().or_else(|| old.mode.clone());

@@ -11,7 +11,9 @@ mod stop;
 pub use control::{ControlFilesOperation, TAIL_BYTES};
 pub use pages::DirPageOperation;
 pub use spec::{child_key, task_key_of, task_number, task_spec};
-pub(crate) use spec::{image_digest, replacing_ending, site_tags, task_record};
+pub(crate) use spec::{
+    image_digest, restarted_name, same_task, site_tags, split_restarts, task_record,
+};
 pub use stop::StopTasksOperation;
 
 use super::cache::{
@@ -21,7 +23,7 @@ use super::data::{
     ObjectAccessOperation, STAGING_SCHEME, Target, WriteBody, WriteObjectOperation, address_of,
     address_on, area_of, bucket_answer, file_address, resolve,
 };
-use super::{RunChange, change_call, changed, creator_auth};
+use super::{RunChange, change_call, changed, creator_auth, other_task};
 use crate::jobs::lifecycle::admit::here::AcceptedSubmission;
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
 use crate::jobs::lifecycle::fetch::PullFamilyOperation;
@@ -166,13 +168,11 @@ impl Operation for RunTaskOperation {
                 let Some(task) = stored else {
                     return self.lookup();
                 };
-                let known = task.task_key.is_empty() || task.task_key == self.task_key;
-                let ending = replacing_ending(&self.task_key);
-                if !known || task.name.ends_with(&ending) {
-                    self.request.task_id = Some(task_number(&self.request));
-                    self.request.name.push_str(&ending);
-                }
-                if !known {
+                let other = other_task(&self.record(RunState::Queued), &task);
+                let restarts = split_restarts(&task.name).1 + u32::from(other);
+                self.request.task_id = Some(task_number(&self.request));
+                self.request.name = restarted_name(&self.request.name, restarts);
+                if other {
                     let serving = (self.node.local, self.node.realm_id);
                     let stop = StopTasksOperation::new(self.run.clone(), serving, Some(task.name));
                     self.step = TaskStep::Replaced;
@@ -688,6 +688,10 @@ impl RunTaskOperation {
             occurrence,
             self.request.attempt,
         );
+        let key = match split_restarts(&self.request.name).1 {
+            0 => key,
+            restarts => format!("{key}/{restarts}"),
+        };
         if self.run.local_only {
             let local = LocalRunOperation::new(
                 LocalExecutionConfig {

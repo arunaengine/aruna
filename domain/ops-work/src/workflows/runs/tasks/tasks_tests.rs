@@ -1698,7 +1698,7 @@ fn child_keeps_session() {
 }
 
 // A run that started again may give the number of a task to another one. That one stops the job
-// of the first, replaces its record and keeps its files apart, also when the run starts again.
+// of the first, replaces its record and has a job and files of its own, also after more starts.
 #[test]
 fn replaces_other_task() {
     let mut run = sample_run();
@@ -1709,9 +1709,7 @@ fn replaces_other_task() {
     }];
     let start = start_task();
     let key = task_key_of(&start.task_key_seed);
-    let mut other = task_record(&run, &start, "other-key", RunState::Succeeded);
-    other.step = "other".into();
-    other.child_job_id = Some(JobId::from_bytes([9; 16]));
+    let job = JobId::from_bytes([9; 16]);
     let merge = |old: &WorkflowTaskRecord, new: WorkflowTaskRecord| {
         let change = vec![RunChange::Task(Box::new(new))];
         let mut merge = super::super::ChangeRunOperation::new(run.run_id, change);
@@ -1729,49 +1727,86 @@ fn replaces_other_task() {
             WorkflowRunRecord::from_bytes(run).unwrap(),
         )
     };
-    let resumed = |stored: &WorkflowTaskRecord| {
+    let asked = |stored: &WorkflowTaskRecord| {
         let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
         task.first().expect("reads the record");
         let stored = Some(stored.to_bytes().unwrap().into());
         let next = task.next(IoResult::Values(vec![stored]));
         (task, next)
     };
+    let mut other = task_record(&run, &start, "other-key", RunState::Succeeded);
+    other.step = "other".into();
+    other.child_job_id = Some(job);
+    // Another step may run the very same command, and a number may change hands again.
+    let mut same_command = task_record(&run, &start, &key, RunState::Running);
+    same_command.name = "run-twin-7-1".into();
+    same_command.child_job_id = Some(job);
+    let mut again = other.clone();
+    again.name = format!("{}.restart1", other.name);
 
-    let (mut task, next) = resumed(&other);
-    let serving = (ingress().local, ingress().realm_id);
-    let stop = StopTasksOperation::new(run.clone(), serving, Some(other.name.clone()));
-    assert_eq!(next, Ok(Next::Call(IoCall::child(stop))));
-    let stopped = HostRpcResult::TaskCancelled {
-        name: other.name.clone(),
-    };
-    let lookup = task.next(child(Ok::<_, CatalogError>(stopped)));
-    assert!(matches!(lookup, Ok(Next::Call(IoCall::Child(_)))));
-    assert_eq!(task.step, TaskStep::Lookup);
+    for (old, name) in [
+        (&other, format!("{}.restart1", start.name)),
+        (&same_command, format!("{}.restart1", start.name)),
+        (&again, format!("{}.restart2", start.name)),
+    ] {
+        let (mut task, next) = asked(old);
+        let serving = (ingress().local, ingress().realm_id);
+        let stop = StopTasksOperation::new(run.clone(), serving, Some(old.name.clone()));
+        assert_eq!(next, Ok(Next::Call(IoCall::child(stop))));
+        let stopped = HostRpcResult::TaskCancelled {
+            name: old.name.clone(),
+        };
+        task.next(child(Ok::<_, CatalogError>(stopped)))
+            .expect("looks for a finished result");
+        assert_eq!(task.step, TaskStep::Lookup);
+        let (mut stored, _) = merge(old, task.record(RunState::Queued));
+        assert_eq!((&stored.name, &stored.task_key), (&name, &key));
+        assert_eq!(
+            (stored.state, stored.child_job_id),
+            (RunState::Queued, None)
+        );
 
-    let name = format!("{}{}", start.name, replacing_ending(&key));
-    let (mut stored, changed) = merge(&other, task.record(RunState::Queued));
-    assert_eq!((&stored.name, &stored.task_key), (&name, &key));
-    assert_eq!(
-        (stored.state, stored.child_job_id),
-        (RunState::Queued, None)
-    );
+        // The coordinator reports the task by its own name, and the next start finds the job.
+        stored.child_job_id = Some(JobId::from_bytes([8; 16]));
+        let mut report = stored.clone();
+        report.name = start.name.clone();
+        report.task_key = String::new();
+        let (stored, _) = merge(&stored, report);
+        assert_eq!(stored.name, name);
+        let (task, next) = asked(&stored);
+        let poll = FamilyProjectionOperation::new(JobId::from_bytes([8; 16]), 0);
+        let poll = poll.for_reader(run.created_by);
+        assert_eq!(next, Ok(Next::Call(IoCall::child(poll))));
+        assert_eq!(task.request.name, name);
+    }
+
+    let (queued, changed) = merge(&other, task_record(&run, &start, &key, RunState::Queued));
     let counts = |step: &str| {
         let step = changed.steps.iter().find(|known| known.step == step);
         step.map(|step| (step.queued, step.succeeded))
     };
     assert_eq!(counts("other"), Some((0, 0)));
-    assert_eq!(counts(&stored.step), Some((1, 0)));
-
-    // The coordinator reports the task by its own name.
-    stored.child_job_id = Some(JobId::from_bytes([8; 16]));
-    let mut report = stored.clone();
-    report.name = start.name.clone();
-    report.task_key = String::new();
-    let (stored, _) = merge(&stored, report);
-    assert_eq!(stored.name, name);
-    let (task, next) = resumed(&stored);
-    let poll = FamilyProjectionOperation::new(JobId::from_bytes([8; 16]), 0);
-    let poll = poll.for_reader(run.created_by);
-    assert_eq!(next, Ok(Next::Call(IoCall::child(poll))));
-    assert_eq!(task.request.name, name);
+    assert_eq!(counts(&queued.step), Some((1, 0)));
+    // A retry may have another command, and stays the same task.
+    let mut failed = task_record(&run, &start, "first-key", RunState::Failed);
+    failed.child_job_id = Some(job);
+    let mut retry = start.clone();
+    (retry.attempt, retry.name) = (2, "run-7-2".into());
+    let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(retry));
+    task.first().expect("reads the record");
+    let failed = Some(failed.to_bytes().unwrap().into());
+    task.next(IoResult::Values(vec![failed]))
+        .expect("looks for a finished result");
+    assert_eq!(
+        (&task.step, task.request.name.as_str()),
+        (&TaskStep::Lookup, "run-7-2")
+    );
+    // A result that the engine took over by itself says nothing about the task that runs now.
+    let mut taken = other.clone();
+    taken.task_key = String::new();
+    let (queued, _) = merge(&taken, task_record(&run, &start, &key, RunState::Queued));
+    assert_eq!(
+        (queued.state, queued.child_job_id),
+        (RunState::Queued, None)
+    );
 }

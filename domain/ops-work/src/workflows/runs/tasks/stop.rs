@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::{RunTasksOperation, creator_auth, tasks_answer};
+use super::split_restarts;
 use crate::jobs::job::cancel::{CancelJobOutcome, CancelOwnedOperation, CancelReport};
 use crate::jobs::job::reads::JobReadError;
 use crate::jobs::lifecycle::cancel::CancelFamilyOperation;
@@ -17,12 +18,6 @@ use aruna_core::structs::execution::workflow_run::RunState;
 use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowTaskRecord};
 use aruna_workflow_contract::{ContractError, HostRpcResult};
 use tracing::warn;
-
-/// Whether `stored` is the job of the attempt that the coordinator calls `name`.
-fn names_job(stored: &str, name: &str) -> bool {
-    let rest = stored.strip_prefix(name);
-    rest.is_some_and(|rest| rest.is_empty() || (rest.len() == 9 && rest.starts_with('.')))
-}
 
 #[derive(Debug, PartialEq)]
 enum StopStep {
@@ -135,7 +130,12 @@ impl Operation for StopTasksOperation {
                         !task.state.is_terminal()
                             || (name.is_none() && task.state == RunState::Cancelled)
                     })
-                    .filter(|task| (name.as_ref()).is_none_or(|name| names_job(&task.name, name)))
+                    // The coordinator names a job without the mark of a changed number.
+                    .filter(|task| {
+                        name.as_ref().is_none_or(|name| {
+                            *name == task.name || *name == split_restarts(&task.name).0
+                        })
+                    })
                     .collect();
                 self.cancel_next(tasks)
             }

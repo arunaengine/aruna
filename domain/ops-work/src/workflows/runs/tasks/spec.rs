@@ -42,10 +42,31 @@ pub fn task_number(request: &StartTask) -> u64 {
     request.task_id.unwrap_or_else(|| named_task(&request.name))
 }
 
-/// The ending of the job names of a task whose number belonged to another task before its run
-/// started again, so that the files of both stay apart.
-pub fn replacing_ending(task_key: &str) -> String {
-    format!(".{}", task_key.get(..8).unwrap_or(task_key))
+/// What marks the job name of a task whose number belonged to another task before its run
+/// started again, with how often that happened: the jobs and files of both stay apart.
+const RESTART_MARK: &str = ".restart";
+
+/// A job name without its mark, and how often its number changed to another task.
+pub fn split_restarts(name: &str) -> (&str, u32) {
+    let split = name.rsplit_once(RESTART_MARK);
+    let split = split.and_then(|(name, count)| Some((name, count.parse().ok()?)));
+    split.unwrap_or((name, 0))
+}
+
+pub fn restarted_name(name: &str, restarts: u32) -> String {
+    match restarts {
+        0 => name.to_owned(),
+        _ => format!("{name}{RESTART_MARK}{restarts}"),
+    }
+}
+
+/// Whether two job names are of attempts of one task, `<run>-<step>-<task>-<attempt>`.
+pub fn same_task(one: &str, other: &str) -> bool {
+    let task = |name| {
+        let (name, _) = split_restarts(name);
+        name.rsplit_once('-').map_or(name, |(task, _)| task)
+    };
+    task(one) == task(other)
 }
 
 /// The folder of one attempt's files in the run's area.
