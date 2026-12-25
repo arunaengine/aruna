@@ -4,19 +4,29 @@
 
 use std::time::SystemTime;
 
+use aruna_core::admin_documents::AdminDocumentTarget;
+use aruna_core::applet::record::{Applet, Lifecycle, record_prefix};
+use aruna_core::automation::keys::group_prefix;
 use aruna_core::calls::{IoCall, IoResult};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::*;
 use aruna_core::metadata::MetadataEventRecord;
 use aruna_core::rows::PrefixPages;
+use aruna_core::secret_registers::{SecretDocument, SecretOwner, current_entry, owner_prefix};
+use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::execution::job::family::{JobFamilyRecord, JobRecordEnvelope};
 use aruna_core::structs::execution::job::local::JobRecord;
+use aruna_core::structs::execution::workflow::{ToolRecord, WorkflowRecord};
 use aruna_core::structs::identity::group_delete::GroupDeletionError;
+use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::document::PlacementPolicyDocument;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use aruna_core::structs::storage::cleanup::CleanupStrategy;
 use aruna_core::structs::storage::group_backend::GroupStorage;
 use aruna_core::structs::storage::routing::GroupStorageRouting;
 use aruna_core::types::{GroupId, Key, Value};
+
+use crate::secrets::owner::WriterView;
 
 const MAX_NAMED: usize = 5;
 const PAGE_ROWS: usize = 128;
@@ -40,17 +50,26 @@ const TABLES: &[(&str, &str, bool)] = &[
         "pending metadata creation",
         false,
     ),
+    (WORKFLOW_KEYSPACE, "workflows", false),
+    (WORKFLOW_TOOL_KEYSPACE, "workflow tools", false),
+    (AUTOMATIONS_KEYSPACE, "automations", true),
+    (APPLETS_KEYSPACE, "applets", false),
+    (OWNER_SECRETS_KEYSPACE, "group secrets", true),
 ];
 
 /// Pages through every resource table and names what still belongs to the group.
 #[derive(Debug, PartialEq)]
 pub(super) struct EmptyCheck {
     group_id: GroupId,
+    realm_id: RealmId,
+    node: NodeId,
     now: SystemTime,
     table: usize,
     pages: PrefixPages,
-    /// Set while the event log rows of a pending projection page are read.
+    /// Set while the rows are read that decide about the rows of the last page.
     pending: bool,
+    /// Every secret write of the group; the current ones are known once all are read.
+    secrets: Vec<SecretDocument>,
     /// Every kind of resource found so far; the check names them all.
     found: Vec<&'static str>,
     /// Names of the first blocking buckets, and whether more exist.
@@ -61,21 +80,28 @@ pub(super) struct EmptyCheck {
 /// The pages of one table: the group's own rows, or the whole table where rows name the group.
 fn table_pages(table: usize, group_id: GroupId) -> PrefixPages {
     let (space, _, scoped) = TABLES[table];
-    let prefix = match scoped {
-        true => group_id.to_bytes().to_vec(),
-        false => Vec::new(),
+    let prefix = match (space, scoped) {
+        (AUTOMATIONS_KEYSPACE, _) => group_prefix(group_id).to_vec(),
+        (APPLETS_KEYSPACE, _) => record_prefix().to_vec(),
+        (OWNER_SECRETS_KEYSPACE, _) => owner_prefix(&SecretOwner::Group(group_id)),
+        (_, true) => group_id.to_bytes().to_vec(),
+        (_, false) => Vec::new(),
     };
     PrefixPages::new(space, prefix, PAGE_ROWS)
 }
 
 impl EmptyCheck {
-    pub fn new(group_id: GroupId, now: SystemTime) -> Self {
+    /// The check of `node` in `realm_id`, which decides about the applets it hosts.
+    pub fn new(group_id: GroupId, realm_id: RealmId, node: NodeId, now: SystemTime) -> Self {
         Self {
             group_id,
+            realm_id,
+            node,
             now,
             table: 0,
             pages: table_pages(0, group_id),
             pending: false,
+            secrets: Vec::new(),
             found: Vec::new(),
             buckets: Vec::new(),
             more: false,
@@ -93,7 +119,10 @@ impl EmptyCheck {
         let (space, reason, scoped) = TABLES[self.table];
         let stop = if self.pending {
             self.pending = false;
-            self.pending_owned(result, reason)?
+            match space {
+                OWNER_SECRETS_KEYSPACE => self.secrets_owned(result, reason)?,
+                _ => self.pending_owned(result, reason)?,
+            }
         } else {
             let rows = (self.pages.take(result))
                 .map_err(|_| GroupDeletionError::Unavailable("invalid resource scan".into()))?;
@@ -104,7 +133,20 @@ impl EmptyCheck {
                     .collect();
                 return Ok(Some(IoCall::Read(reads)));
             }
-            self.scan(space, reason, scoped, rows)?
+            if space == OWNER_SECRETS_KEYSPACE {
+                for (_, value) in rows {
+                    self.secrets.push(SecretDocument::from_bytes(&value)?);
+                }
+                if self.pages.done() && !self.secrets.is_empty() {
+                    self.pending = true;
+                    let realm_id = self.realm_id;
+                    let key = reducer_state_key(&AdminDocumentTarget::RealmConfig { realm_id });
+                    return Ok(Some(IoCall::Read(vec![(DOCUMENT_STATE_KEYSPACE, key)])));
+                }
+                false
+            } else {
+                self.scan(space, reason, scoped, rows)?
+            }
         };
         if stop || self.pages.done() {
             self.table += 1;
@@ -139,6 +181,26 @@ impl EmptyCheck {
             }
         }
         Ok(false)
+    }
+
+    /// Whether a secret of the group still stands; the writes of deleted ones stay stored.
+    fn secrets_owned(
+        &mut self,
+        result: IoResult,
+        reason: &'static str,
+    ) -> Result<bool, GroupDeletionError> {
+        let unavailable = |error: String| GroupDeletionError::Unavailable(error);
+        let state = result
+            .value()
+            .map_err(|error| unavailable(error.to_string()))?;
+        let view =
+            WriterView::read(state.as_deref()).map_err(|error| unavailable(error.to_string()))?;
+        let mut names = self.secrets.chunk_by(|one, next| one.name == next.name);
+        let owned = names.any(|writes| current_entry(writes, |write| view.counts(write)).is_some());
+        if owned {
+            self.found.push(reason);
+        }
+        Ok(owned)
     }
 
     /// Records the group's resources in one page; true once the table needs no further page.
@@ -189,6 +251,15 @@ impl EmptyCheck {
                 STORAGE_ROUTING_KEYSPACE => GroupStorageRouting::from_bytes(&value)?
                     .default_target
                     .is_some(),
+                WORKFLOW_KEYSPACE => WorkflowRecord::from_bytes(&value)?.group_id == self.group_id,
+                WORKFLOW_TOOL_KEYSPACE => ToolRecord::from_bytes(&value)?.group_id == self.group_id,
+                // Only its host node changes an applet, and a taken down one never serves again.
+                APPLETS_KEYSPACE => {
+                    let applet = Applet::from_bytes(&value)?;
+                    applet.group_id == self.group_id
+                        && applet.host_node == self.node
+                        && applet.lifecycle != Lifecycle::TakenDown
+                }
                 _ => scoped,
             };
             if owned && space == S3_BUCKET_KEYSPACE {
@@ -247,11 +318,16 @@ pub(super) fn render(kinds: &[String], names: &[String], hidden: u64, more: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::node;
+
+    fn realm() -> RealmId {
+        RealmId::from_bytes([1; 32])
+    }
 
     #[test]
     fn names_every_kind() {
         let group_id = ulid::Ulid::from_bytes([1u8; 16]);
-        let mut check = EmptyCheck::new(group_id, SystemTime::UNIX_EPOCH);
+        let mut check = EmptyCheck::new(group_id, realm(), node(1), SystemTime::UNIX_EPOCH);
         let mut result = Ok(None);
         for table in 0..TABLES.len() {
             // The first two tables are scoped by group, so any row there is owned.
@@ -303,7 +379,7 @@ mod tests {
         paged: bool,
     ) -> (Vec<String>, bool) {
         let group_id = ulid::Ulid::from_bytes([1u8; 16]);
-        let mut check = EmptyCheck::new(group_id, SystemTime::UNIX_EPOCH);
+        let mut check = EmptyCheck::new(group_id, realm(), node(1), SystemTime::UNIX_EPOCH);
         let empty = || page(&[], None);
         let mut events = vec![empty(), empty(), empty(), empty()];
         events.push(page(first, paged.then_some("p1")));
