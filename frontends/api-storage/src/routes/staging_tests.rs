@@ -987,23 +987,36 @@ mod distributed {
     }
 
     /// A coordinator that registers a shared connector and accepts the job, recording each
-    /// request path and body.
+    /// request path and body. When `known` is false, the job first answers `connector_not_found`.
     async fn coordinator(
         node: &Node,
+        known: bool,
     ) -> (
         Arc<std::sync::Mutex<Vec<(String, String)>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let record = seen.clone();
+        let ready = Arc::new(AtomicBool::new(known));
         let group = node.group_id;
         let answer = move |uri: axum::http::Uri, body: String| {
             record.lock().unwrap().push((uri.path().to_string(), body));
+            let ready = ready.clone();
             async move {
                 let json = [("content-type", "application/json")];
                 if !uri.path().ends_with("/connectors") {
+                    if !ready.load(Ordering::SeqCst) {
+                        let missing = serde_json::json!({
+                            "error": "connector is not registered on this node",
+                            "code": "connector_not_found"
+                        });
+                        return (StatusCode::NOT_FOUND, json, missing.to_string());
+                    }
                     return (StatusCode::ACCEPTED, json, r#"{"job_id":"j1"}"#.to_string());
                 }
+                ready.store(true, Ordering::SeqCst);
                 let created = serde_json::json!({
                     "connector_id": connector(), "group_id": group.to_string(),
                     "name": "bakrep", "kind": "s3", "public_config": {},
@@ -1019,8 +1032,8 @@ mod distributed {
         (seen, task)
     }
 
-    // A connector without credentials is registered on the other coordinator under its id
-    // before the job; credentials never leave the node, and an unknown connector is refused.
+    // A connector without credentials is registered on another coordinator only when it answers
+    // `connector_not_found`; credentials never leave the node, and unknown local ones are refused.
     #[tokio::test]
     async fn submit_shares_connector() {
         let node = node_state().await;
@@ -1036,7 +1049,7 @@ mod distributed {
         );
 
         store_connector(&node, false).await;
-        let (seen, task) = coordinator(&node).await;
+        let (seen, task) = coordinator(&node, false).await;
         let (_, Json(submitted)) = submit(&node, batch(&node, &["data/a.bin"], &[]))
             .await
             .unwrap();
@@ -1045,8 +1058,15 @@ mod distributed {
         let seen = seen.lock().unwrap().clone();
         let paths: Vec<_> = seen.iter().map(|(path, _)| path.as_str()).collect();
         let shared = format!("/api/v1/data/groups/{}/connectors", node.group_id);
-        assert_eq!(paths, [shared.as_str(), "/api/v1/data/staging/jobs"]);
-        let body: serde_json::Value = serde_json::from_str(&seen[0].1).unwrap();
+        assert_eq!(
+            paths,
+            [
+                "/api/v1/data/staging/jobs",
+                shared.as_str(),
+                "/api/v1/data/staging/jobs",
+            ]
+        );
+        let body: serde_json::Value = serde_json::from_str(&seen[1].1).unwrap();
         assert_eq!(body["connector_id"], connector());
         assert_eq!(body["public_config"]["skip_signature"], "true");
     }
@@ -1056,7 +1076,7 @@ mod distributed {
         let node = node_state().await;
         replicate(&node.state, node.group_id, BUCKET).await;
         store_connector(&node, true).await;
-        let (seen, task) = coordinator(&node).await;
+        let (seen, task) = coordinator(&node, true).await;
         let _ = submit(&node, batch(&node, &["data/a.bin"], &[]))
             .await
             .unwrap();
@@ -1065,6 +1085,98 @@ mod distributed {
         assert_eq!(seen.len(), 1, "only the job is relayed");
         assert_eq!(seen[0].0, "/api/v1/data/staging/jobs");
         assert!(!seen[0].1.contains("secret-canary"));
+    }
+
+    #[tokio::test]
+    async fn scoped_caller_submits() {
+        use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
+
+        let node = node_state().await;
+        replicate(&node.state, node.group_id, BUCKET).await;
+        store_connector(&node, false).await;
+        // The peer already holds the connector and refuses connector creation without group WRITE.
+        let answer = |uri: axum::http::Uri| async move {
+            let json = [("content-type", "application/json")];
+            if uri.path().ends_with("/connectors") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    json,
+                    r#"{"error":"Forbidden"}"#.to_string(),
+                );
+            }
+            (StatusCode::ACCEPTED, json, r#"{"job_id":"j1"}"#.to_string())
+        };
+        let router = axum::Router::new().fallback(answer);
+        let (url, task) = crate::tests::assistant::spawn_mock(router).await;
+        publish_api(&node.state, node_id(PEER), &url).await;
+        let source_id = ulid::Ulid::from_string(&connector()).unwrap();
+        let source_path =
+            connector_permission_path(node.state.as_ref(), node.group_id, source_id, "data/a.bin");
+        let target_path = crate::auth::blob_permission_path(
+            node.state.as_ref(),
+            node.group_id,
+            BUCKET,
+            "data/a.bin",
+        );
+        let scoped = AuthContext {
+            user_id: node.owner.user_id,
+            realm_id: node.owner.realm_id,
+            path_restrictions: Some(vec![
+                PathRestriction {
+                    pattern: source_path,
+                    permission: Permission::READ,
+                },
+                PathRestriction {
+                    pattern: target_path,
+                    permission: Permission::WRITE,
+                },
+            ]),
+            session: None,
+        };
+        let answer = submit_staging(
+            State(node.state.clone()),
+            RealmAuth(scoped.clone()),
+            bearer(),
+            axum::http::HeaderMap::new(),
+            JsonBody(batch(&node, &["data/a.bin"], &[])),
+        )
+        .await;
+        task.abort();
+        let (status, Json(submitted)) = answer.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(submitted.job_id, "j1");
+
+        // A plain 404 on the job does not trigger connector sharing.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let missing = move |uri: axum::http::Uri| {
+            record.lock().unwrap().push(uri.path().to_string());
+            async move {
+                let json = [("content-type", "application/json")];
+                (
+                    StatusCode::NOT_FOUND,
+                    json,
+                    r#"{"error":"Not found","code":"Not found"}"#.to_string(),
+                )
+            }
+        };
+        let (url, task) =
+            crate::tests::assistant::spawn_mock(axum::Router::new().fallback(missing)).await;
+        publish_api(&node.state, node_id(PEER), &url).await;
+        let refused = submit_staging(
+            State(node.state.clone()),
+            RealmAuth(scoped),
+            bearer(),
+            axum::http::HeaderMap::new(),
+            JsonBody(batch(&node, &["data/a.bin"], &[])),
+        )
+        .await;
+        task.abort();
+        assert!(refused.is_err());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/api/v1/data/staging/jobs".to_string()]
+        );
     }
 
     async fn submit(

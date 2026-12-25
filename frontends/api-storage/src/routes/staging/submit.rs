@@ -121,9 +121,9 @@ Nothing is authorized later while the job runs.
   this node relays the job to the other coordinators with the caller's bearer token and lists their
   jobs in `coordinator_jobs`; it starts no job of its own when it coordinates no range.
 - Every coordinator imports with its own copy of the connector under the same id. A connector
-  without credentials is registered on the other coordinators first; credentials never leave this
-  node, so a connector holding some must be registered on each coordinator by its owner with the
-  same `connector_id`, else that coordinator's entry names the missing connector.
+  without credentials is registered on another coordinator when missing; credentials never leave
+  this node, so a connector holding some must be registered on each coordinator by its owner with
+  the same `connector_id`, else that coordinator's entry names the missing connector.
 
 **Limits**
 - At least one item or prefix is required, or a `table`.
@@ -491,11 +491,26 @@ async fn coordinator_jobs(
     let mut jobs = Vec::with_capacity(nodes.len());
     for forward in nodes {
         let path = "/data/staging/jobs";
-        let answer = async {
-            share_connector(state, &forward, bearer, source).await?;
-            relay_json::<SubmitStagingResponse>(state, &forward, path, bearer, request).await
-        };
-        let (job_id, error) = match answer.await {
+        // Relay the job first; share a public connector only when the peer lacks it.
+        let answer =
+            match relay_json::<SubmitStagingResponse>(state, &forward, path, bearer, request).await
+            {
+                Err(ServerError::Refused(StatusCode::NOT_FOUND, "connector_not_found", _))
+                    if !source.has_secret_config =>
+                {
+                    match share_connector(state, &forward, bearer, source).await {
+                        Ok(()) => {
+                            relay_json::<SubmitStagingResponse>(
+                                state, &forward, path, bearer, request,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                answer => answer,
+            };
+        let (job_id, error) = match answer {
             Ok((_, answer)) => (Some(answer.job_id), None),
             Err(error) => (None, Some(error.to_string())),
         };
