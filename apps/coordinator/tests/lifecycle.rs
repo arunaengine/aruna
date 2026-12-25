@@ -296,7 +296,7 @@ fn composed_start(composed: &str) -> RunStartPayload {
 
 const INPUT: &str = "aruna://object/input-text";
 
-fn input_node() -> MockNode {
+pub fn input_node() -> MockNode {
     let mut node = MockNode::new(TaskMode::Succeed);
     node.files
         .insert(INPUT.into(), b"first line\nsecond line\n".to_vec());
@@ -856,7 +856,7 @@ outputs:
 }
 
 /// The start of a composed workflow in the form that a node stores it in.
-async fn lowered_start(uwe_yaml: &str, tool_files: &[(&str, &str)]) -> RunStartPayload {
+pub async fn lowered_start(uwe_yaml: &str, tool_files: &[(&str, &str)]) -> RunStartPayload {
     use aruna_workflow_contract::{PreflightKind, PreflightResult};
 
     let (mut host, _) = FakeHost::greeted(CoordinatorMode::Preflight, "pre-lower-run").await;

@@ -122,7 +122,7 @@ async fn prepare_and_run(
         }
     }
     settings.run_id = Some(run_id);
-    settings.host_executor = Some(HostExecutor::new(Arc::new(backend)));
+    settings.host_executor = Some(HostExecutor::new(Arc::new(backend)).with_secrets());
     settings.host_storage.insert(
         0,
         HostStorage::new(Arc::new(CoordinatorStorage::new(rpc.clone()))),

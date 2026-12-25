@@ -20,6 +20,7 @@ use executor::{
     Staged, Usage, WORK,
 };
 use task_model::EnvironmentValue;
+use uwe::run::SECRET_NAMES;
 
 use crate::composed::{StepMatch, settings_for};
 use crate::protocol::RpcClient;
@@ -539,6 +540,30 @@ fn task_key_seed(
         .map_err(|_| ExecutorError::Unsupported("the task specification is no text".into()))
 }
 
+/// Takes the names of the secrets that a Nextflow process asks for out of the task environment.
+fn named_secrets(
+    secrets: &[SecretPlaceholder],
+    clean: &mut task_model::TaskSpec,
+) -> Result<Vec<SecretPlaceholder>, ExecutorError> {
+    let Some(EnvironmentValue::Literal(names)) = clean.environment.remove(SECRET_NAMES) else {
+        return Ok(Vec::new());
+    };
+    let names: Vec<String> = serde_json::from_str(&names)
+        .map_err(|error| ExecutorError::Unsupported(format!("the secret names: {error}")))?;
+    let known = |name: String| {
+        // The wrapper would set a variable of the same name again, over the secret.
+        clean.environment.remove(&name);
+        let secret = secrets.iter().find(|secret| secret.name == name);
+        secret.cloned().ok_or_else(|| {
+            ExecutorError::Unsupported(format!(
+                "the task asks for the secret {name}, which the run was not given; choose one for \
+                 it when you start the run"
+            ))
+        })
+    };
+    names.into_iter().map(known).collect()
+}
+
 /// Moves secret placeholders out of the task environment so the wrapper never overwrites
 /// container `vault_env`, and refuses placeholders pasted into commands or partial strings.
 fn extract_secrets(
@@ -546,8 +571,9 @@ fn extract_secrets(
     spec: &task_model::TaskSpec,
 ) -> Result<(task_model::TaskSpec, Vec<SecretPlaceholder>), ExecutorError> {
     let mut clean = spec.clone();
+    let mut found = named_secrets(secrets, &mut clean)?;
     if secrets.is_empty() {
-        return Ok((clean, Vec::new()));
+        return Ok((clean, found));
     }
     for argument in &spec.arguments {
         if let Some(secret) = (secrets.iter()).find(|secret| argument.contains(&secret.placeholder))
@@ -558,7 +584,6 @@ fn extract_secrets(
             )));
         }
     }
-    let mut found = Vec::new();
     for (env_name, value) in &spec.environment {
         let EnvironmentValue::Literal(text) = value else {
             continue;
