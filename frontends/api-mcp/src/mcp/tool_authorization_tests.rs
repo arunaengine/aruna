@@ -598,3 +598,89 @@ async fn profile_group_scope() {
     let unscoped = unscoped.expect("one group holds the slug").0.0;
     assert_eq!(unscoped["document_id"], ids[2]);
 }
+
+// The policies of a group reach the tools that name a job of the caller in it.
+#[tokio::test]
+async fn job_policy_stops() {
+    use aruna_core::keyspaces::AUTH_KEYSPACE;
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+    use aruna_core::structs::execution::job::identity::JobId;
+    use aruna_core::structs::execution::job::input::{ExecutionSpec, JobPayload};
+    use aruna_core::structs::execution::job::local::JobRecord;
+    use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+    let fixture = fixture().await;
+    let (state, group_id) = (fixture.server.state.clone(), fixture.group_id);
+    let (context, node_id) = (state.get_ctx(), state.get_node_id());
+    let config =
+        aruna_ops_identity::document_repository::GetConfigOperation::new(fixture.auth.realm_id);
+    let config = drive(config, &context).await.unwrap();
+    let binding = config.placement_bindings.iter();
+    let handle = binding
+        .filter(|binding| binding.allocated_by == Some(node_id))
+        .map(|binding| binding.handle)
+        .next();
+    let bucket = aruna_core::structured_id::BucketId::new(0).unwrap();
+    let job_id = JobId::from_parts(1, handle.unwrap(), bucket, 1).unwrap();
+    let spec = ExecutionSpec {
+        group_id,
+        name: None,
+        description: None,
+        tags: Default::default(),
+        image: "image".to_string(),
+        entrypoint: None,
+        command: Vec::new(),
+        workdir: None,
+        env: Default::default(),
+        resources: Default::default(),
+        executor_constraint: None,
+        inputs: Vec::new(),
+        file_outputs: Vec::new(),
+        workspace_outputs: Vec::new(),
+        output_prefixes: Vec::new(),
+        collision_policy: Default::default(),
+        backend: None,
+        target_node_id: None,
+        table_job: None,
+    };
+    let (user_id, payload) = (fixture.auth.user_id, JobPayload::Execution(spec));
+    let record = JobRecord::new(job_id, payload, user_id, node_id, 1, 1, None);
+    aruna_runner::testing::insert_job(&context.storage_handle, &record).await;
+    let answers = async || {
+        let input = || crate::mcp::compute::GetJobInput {
+            id: job_id.to_string(),
+        };
+        let parts = || Extension(parts_with(Some(fixture.auth.clone())));
+        let read = fixture.server.get_job(parts(), Parameters(input())).await;
+        let outputs = fixture
+            .server
+            .list_job_outputs(parts(), Parameters(input()));
+        let code = |refused: CallToolResult| error_body(refused)["code"].clone();
+        [read.err().map(code), outputs.await.err().map(code)]
+    };
+    assert_eq!(answers().await, [None, None]);
+    let realm_id = fixture.auth.realm_id;
+    let mut group = GroupAuthorizationDocument::default_group_doc(user_id, realm_id, group_id);
+    group.policies = vec![RequestPolicy {
+        policy_id: Ulid::from_bytes([40; 16]),
+        name: "deny-tools".to_string(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: "operation.startsWith(\"mcp:\")".to_string(),
+        enabled: true,
+    }];
+    let actor = Actor {
+        node_id,
+        user_id,
+        realm_id,
+    };
+    let row = group.to_bytes(&actor).unwrap();
+    write_doc(
+        &context,
+        AUTH_KEYSPACE,
+        group_id.to_bytes().into(),
+        row.into(),
+    )
+    .await;
+    let refused = Some(json!("Forbidden"));
+    assert_eq!(answers().await, [refused.clone(), refused]);
+}
