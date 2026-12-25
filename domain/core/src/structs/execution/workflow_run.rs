@@ -516,7 +516,8 @@ impl From<&WorkflowRunRecord> for FinishedRun {
 pub struct WorkflowTaskRecord {
     pub run_id: Ulid,
     pub task_id: u64,
-    /// The key of uwe's canonical task specification; another key means another task.
+    /// The key of uwe's canonical task specification and the name of the job, `<key>/<job>`; empty
+    /// until the node was asked for the task. Rows of earlier versions have the key only.
     pub task_key: String,
     pub step: String,
     /// The unique name of the newest attempt, like `<run>-<task>-<attempt>`.

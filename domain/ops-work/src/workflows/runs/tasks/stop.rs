@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::{RunTasksOperation, creator_auth, tasks_answer};
-use super::split_restarts;
+use super::{job_identity, split_restarts};
 use crate::jobs::job::cancel::{CancelJobOutcome, CancelOwnedOperation, CancelReport};
 use crate::jobs::job::reads::JobReadError;
 use crate::jobs::lifecycle::cancel::CancelFamilyOperation;
@@ -26,13 +26,14 @@ enum StopStep {
     LocalCancel(String, Vec<WorkflowTaskRecord>),
 }
 
-/// Cancels child jobs of a run that have not ended: one named attempt for `CancelTask`, or all
-/// of them for `StopOrphans`. Local device runs cancel owned jobs; realm runs cancel families.
+/// Cancels child jobs of a run that have not ended: one named attempt for `CancelTask`, one that
+/// lost its number to another task, or all of them for `StopOrphans`. Local device runs cancel owned jobs; realm runs cancel families.
 #[derive(Debug, PartialEq)]
 pub struct StopTasksOperation {
     run: WorkflowRunRecord,
     serving: (NodeId, aruna_core::structs::identity::realm::RealmId),
     name: Option<String>,
+    replaced: Option<Box<WorkflowTaskRecord>>,
     stopped: Vec<String>,
     running: Vec<JobId>,
     failed: bool,
@@ -53,12 +54,20 @@ impl StopTasksOperation {
             run,
             serving,
             name,
+            replaced: None,
             stopped: Vec::new(),
             running: Vec::new(),
             failed: false,
             now_ms: 0,
             step: StopStep::Tasks,
         }
+    }
+
+    /// Stops exactly the job of this record.
+    pub fn replaced(mut self, task: WorkflowTaskRecord) -> Self {
+        self.name = Some(task.name.clone());
+        self.replaced = Some(Box::new(task));
+        self
     }
 
     fn cancel_next(&mut self, mut tasks: Vec<WorkflowTaskRecord>) -> StopNext {
@@ -115,6 +124,10 @@ impl Operation for StopTasksOperation {
     }
 
     fn first(&mut self) -> StopNext {
+        if let Some(task) = self.replaced.take() {
+            let running = !task.state.is_terminal();
+            return self.cancel_next(running.then_some(*task).into_iter().collect());
+        }
         Ok(Next::Call(IoCall::child(RunTasksOperation::new(
             self.run.run_id,
         ))))
@@ -130,11 +143,10 @@ impl Operation for StopTasksOperation {
                         !task.state.is_terminal()
                             || (name.is_none() && task.state == RunState::Cancelled)
                     })
-                    // The coordinator names a job without the mark of a changed number.
+                    // The coordinator names the job, without the mark of a changed number.
                     .filter(|task| {
-                        name.as_ref().is_none_or(|name| {
-                            *name == task.name || *name == split_restarts(&task.name).0
-                        })
+                        let job = job_identity(&task.task_key).1.unwrap_or(&task.name);
+                        (name.as_ref()).is_none_or(|name| *name == split_restarts(job).0)
                     })
                     .collect();
                 self.cancel_next(tasks)

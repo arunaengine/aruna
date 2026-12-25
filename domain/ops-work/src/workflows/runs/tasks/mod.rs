@@ -12,7 +12,7 @@ pub use control::{ControlFilesOperation, TAIL_BYTES};
 pub use pages::DirPageOperation;
 pub use spec::{child_key, task_key_of, task_number, task_spec};
 pub(crate) use spec::{
-    image_digest, restarted_name, same_task, site_tags, split_restarts, task_record,
+    image_digest, job_identity, restarted_name, same_task, site_tags, split_restarts, task_record,
 };
 pub use stop::StopTasksOperation;
 
@@ -102,6 +102,8 @@ pub struct RunTaskOperation {
     waits: u32,
     pulls: usize,
     started: bool,
+    /// The realm removed the child that was adopted.
+    pruned: bool,
     now_ms: u64,
     step: TaskStep,
 }
@@ -169,12 +171,14 @@ impl Operation for RunTaskOperation {
                     return self.lookup();
                 };
                 let other = other_task(&self.record(RunState::Queued), &task);
-                let restarts = split_restarts(&task.name).1 + u32::from(other);
+                let job = job_identity(&task.task_key).1.unwrap_or_default();
+                let restarts = split_restarts(job).1 + u32::from(other);
                 self.request.task_id = Some(task_number(&self.request));
                 self.request.name = restarted_name(&self.request.name, restarts);
                 if other {
                     let serving = (self.node.local, self.node.realm_id);
-                    let stop = StopTasksOperation::new(self.run.clone(), serving, Some(task.name));
+                    let stop = StopTasksOperation::new(self.run.clone(), serving, None);
+                    let stop = stop.replaced(task);
                     self.step = TaskStep::Replaced;
                     return Ok(Next::Call(IoCall::child(stop)));
                 }
@@ -300,6 +304,7 @@ impl RunTaskOperation {
             waits: 0,
             pulls: 0,
             started: false,
+            pruned: false,
             now_ms: 0,
             step: TaskStep::Stored,
         }
@@ -854,6 +859,14 @@ impl RunTaskOperation {
         }
         let view = match result.child::<Option<FamilyView>, JobRouteError>()? {
             Ok(view) => view,
+            // The run went on for longer than the realm keeps ended jobs.
+            Err(JobRouteError::Pruned) if self.pruned => {
+                return self.refuse("the record of the task's job was removed".into(), true);
+            }
+            Err(JobRouteError::Pruned) => {
+                self.pruned = true;
+                return self.lookup();
+            }
             Err(error) => {
                 warn!(%error, run = %self.run.run_id, "a child job could not be read; waiting");
                 None

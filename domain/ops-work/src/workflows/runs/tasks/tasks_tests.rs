@@ -1737,21 +1737,27 @@ fn replaces_other_task() {
     let mut other = task_record(&run, &start, "other-key", RunState::Succeeded);
     other.step = "other".into();
     other.child_job_id = Some(job);
-    // Another step may run the very same command, and a number may change hands again.
-    let mut same_command = task_record(&run, &start, &key, RunState::Running);
-    same_command.name = "run-twin-7-1".into();
-    same_command.child_job_id = Some(job);
+    // Another step may run the very same command, a number may change hands again, a row of an
+    // earlier version has no job name, and the first request may be a retry.
+    let mut same_command = other.clone();
+    same_command.task_key = format!("{key}/run-twin-7-1");
     let mut again = other.clone();
-    again.name = format!("{}.restart1", other.name);
+    again.task_key = "other-key/run-7-1.restart1".into();
+    let mut earlier = other.clone();
+    earlier.task_key = "other-key".into();
+    let mut running = other.clone();
+    (running.state, running.name) = (RunState::Running, "greet (1)".into());
 
     for (old, name) in [
-        (&other, format!("{}.restart1", start.name)),
-        (&same_command, format!("{}.restart1", start.name)),
-        (&again, format!("{}.restart2", start.name)),
+        (&other, "run-7-1.restart1"),
+        (&same_command, "run-7-1.restart1"),
+        (&again, "run-7-1.restart2"),
+        (&earlier, "run-7-1.restart1"),
+        (&running, "run-7-1.restart1"),
     ] {
         let (mut task, next) = asked(old);
         let serving = (ingress().local, ingress().realm_id);
-        let stop = StopTasksOperation::new(run.clone(), serving, Some(old.name.clone()));
+        let stop = StopTasksOperation::new(run.clone(), serving, None).replaced(old.clone());
         assert_eq!(next, Ok(Next::Call(IoCall::child(stop))));
         let stopped = HostRpcResult::TaskCancelled {
             name: old.name.clone(),
@@ -1760,24 +1766,36 @@ fn replaces_other_task() {
             .expect("looks for a finished result");
         assert_eq!(task.step, TaskStep::Lookup);
         let (mut stored, _) = merge(old, task.record(RunState::Queued));
-        assert_eq!((&stored.name, &stored.task_key), (&name, &key));
+        assert_eq!(stored.task_key, format!("{key}/{name}"));
         assert_eq!(
             (stored.state, stored.child_job_id),
             (RunState::Queued, None)
         );
 
-        // The coordinator reports the task by its own name, and the next start finds the job.
+        // The coordinator reports the task by the name that people see, and the next start of
+        // the run still finds the job and its files.
         stored.child_job_id = Some(JobId::from_bytes([8; 16]));
         let mut report = stored.clone();
-        report.name = start.name.clone();
+        report.name = "greet (2)".into();
         report.task_key = String::new();
         let (stored, _) = merge(&stored, report);
-        assert_eq!(stored.name, name);
-        let (task, next) = asked(&stored);
+        assert_eq!(stored.name, "greet (2)");
+        let (mut task, next) = asked(&stored);
         let poll = FamilyProjectionOperation::new(JobId::from_bytes([8; 16]), 0);
         let poll = poll.for_reader(run.created_by);
         assert_eq!(next, Ok(Next::Call(IoCall::child(poll))));
         assert_eq!(task.request.name, name);
+
+        // A job that the realm removed since is looked for once in the cache.
+        let gone = || child(Err::<Option<FamilyView>, _>(JobRouteError::Pruned));
+        task.next(gone()).expect("looks for a finished result");
+        assert_eq!(task.step, TaskStep::Lookup);
+        task.step = TaskStep::Poll(job);
+        task.next(gone()).expect("ends the attempt");
+        let TaskStep::Finished(finished) = &task.step else {
+            panic!("the engine tries again: {:?}", task.step);
+        };
+        assert!(finished.retryable);
     }
 
     let (queued, changed) = merge(&other, task_record(&run, &start, &key, RunState::Queued));
@@ -1787,20 +1805,6 @@ fn replaces_other_task() {
     };
     assert_eq!(counts("other"), Some((0, 0)));
     assert_eq!(counts(&queued.step), Some((1, 0)));
-    // A retry may have another command, and stays the same task.
-    let mut failed = task_record(&run, &start, "first-key", RunState::Failed);
-    failed.child_job_id = Some(job);
-    let mut retry = start.clone();
-    (retry.attempt, retry.name) = (2, "run-7-2".into());
-    let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(retry));
-    task.first().expect("reads the record");
-    let failed = Some(failed.to_bytes().unwrap().into());
-    task.next(IoResult::Values(vec![failed]))
-        .expect("looks for a finished result");
-    assert_eq!(
-        (&task.step, task.request.name.as_str()),
-        (&TaskStep::Lookup, "run-7-2")
-    );
     // A result that the engine took over by itself says nothing about the task that runs now.
     let mut taken = other.clone();
     taken.task_key = String::new();
@@ -1808,5 +1812,39 @@ fn replaces_other_task() {
     assert_eq!(
         (queued.state, queued.child_job_id),
         (RunState::Queued, None)
+    );
+
+    // A retry may have another command and stays the same task, unless the job of its number
+    // is of the same attempt.
+    let mut retry = start.clone();
+    (retry.attempt, retry.name) = (2, "run-7-2".into());
+    let retried = |old: &WorkflowTaskRecord| {
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(retry.clone()));
+        task.first().expect("reads the record");
+        let old = Some(old.to_bytes().unwrap().into());
+        task.next(IoResult::Values(vec![old]))
+            .expect("goes on with the task");
+        (task.step, task.request.name)
+    };
+    assert_eq!(retried(&other), (TaskStep::Lookup, "run-7-2".into()));
+    let mut second = other.clone();
+    second.attempt = 2;
+    let replaced = (TaskStep::Replaced, "run-7-2.restart1".into());
+    assert_eq!(retried(&second), replaced);
+    assert_eq!(retried(&running), replaced);
+
+    // The coordinator stops a job by its name, whatever name people see.
+    let mut stop = StopTasksOperation::new(
+        run.clone(),
+        (ingress().local, ingress().realm_id),
+        Some("run-7-1".into()),
+    );
+    stop.first().expect("reads the tasks");
+    running.task_key = format!("{key}/run-7-1.restart1");
+    let tasks = child(Ok::<_, CatalogError>(vec![running]));
+    let cancel = stop.next(tasks);
+    assert!(
+        matches!(cancel, Ok(Next::Call(IoCall::Child(_)))),
+        "{cancel:?}"
     );
 }

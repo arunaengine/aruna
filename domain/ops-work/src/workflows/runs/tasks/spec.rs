@@ -60,6 +60,14 @@ pub fn restarted_name(name: &str, restarts: u32) -> String {
     }
 }
 
+/// The task key and the job name that a record holds as its `task_key`.
+pub fn job_identity(task_key: &str) -> (&str, Option<&str>) {
+    match task_key.split_once('/') {
+        Some((key, job)) => (key, Some(job)),
+        None => (task_key, None),
+    }
+}
+
 /// Whether two job names are of attempts of one task, `<run>-<step>-<task>-<attempt>`.
 pub fn same_task(one: &str, other: &str) -> bool {
     let task = |name| {
@@ -391,7 +399,7 @@ pub(crate) fn task_record(
     WorkflowTaskRecord {
         run_id: record.run_id,
         task_id: task_number(request),
-        task_key: task_key.to_owned(),
+        task_key: format!("{task_key}/{}", request.name),
         step: request.step_id.clone(),
         name: request.name.clone(),
         state,

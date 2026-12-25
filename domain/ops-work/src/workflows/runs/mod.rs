@@ -344,15 +344,25 @@ fn change_run(
     }
 }
 
-/// Whether two records of one number are of different tasks: a run that started again after its
-/// coordinator broke off may number its tasks in another order. Each task begins with attempt 1,
-/// and only the node knows the keys: a finished record without one is a result of the engine.
+/// Whether the node's record of a task finds one of another task under its number: a run that
+/// started again after its coordinator broke off may number its tasks in another order.
 fn other_task(task: &WorkflowTaskRecord, old: &WorkflowTaskRecord) -> bool {
-    let same = match old.task_key.is_empty() {
-        true => !old.state.is_terminal(),
-        false => task.task_key == old.task_key && tasks::same_task(&task.name, &old.name),
+    let (key, Some(job)) = tasks::job_identity(&task.task_key) else {
+        return false;
     };
-    task.attempt == 1 && !task.task_key.is_empty() && !same
+    let ended = old.state.is_terminal();
+    if old.task_key.is_empty() {
+        // The engine ended this one by itself.
+        return ended && task.attempt <= old.attempt;
+    }
+    let (old_key, old_job) = tasks::job_identity(&old.task_key);
+    // A retry may have another command. Its first report leaves the job of the attempt before.
+    let retry = match old.child_job_id {
+        Some(_) => ended && task.attempt > old.attempt,
+        None => task.attempt > 1 && task.attempt >= old.attempt,
+    };
+    let same_name = old_job.is_none_or(|old_job| tasks::same_task(job, old_job));
+    !same_name || (key != old_key && !retry)
 }
 
 /// Stores the newest attempt of a task: an older attempt, or a running answer after the attempt
@@ -423,14 +433,6 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
     // The engine and the child job may spell a step differently; the first name stays.
     if !old.step.is_empty() {
         task.step.clone_from(&old.step);
-    }
-    // The coordinator reports a task without the mark of a changed number, and maybe before the
-    // node knows that the number changed: the name stays that of the job.
-    if task.task_key.is_empty() && !old.task_key.is_empty() {
-        task.name = match task.attempt == old.attempt {
-            true => old.name.clone(),
-            false => tasks::restarted_name(&task.name, tasks::split_restarts(&old.name).1),
-        };
     }
     take(&mut task.task_key, &old.task_key);
     take(&mut task.name, &old.name);
