@@ -197,28 +197,32 @@ async fn join_realm(
         .first()
         .map(|endpoint| endpoint.id)
         .or_else(|| config.peer_nodes.first().copied());
-    if matches!(phase, OnboardingPhase::Bootstrapped) {
-        fetch_core_documents(
+    let placed = async {
+        if matches!(phase, OnboardingPhase::Bootstrapped) {
+            fetch_core_documents(
+                driver_ctx,
+                &config.node_state,
+                &config.realm_id,
+                bootstrap_peer,
+                config.onboarding_sync_timeout(),
+            )
+            .await?;
+        }
+        wait_for_placement(
             driver_ctx,
-            &config.node_state,
-            &config.realm_id,
+            config.realm_id,
+            config.node_id,
+            config.device_owner(),
             bootstrap_peer,
             config.onboarding_sync_timeout(),
         )
-        .await?;
+        .await
+    };
+    // A peer that is away is tried again without end, so only the stop ends the wait for it.
+    match stop.run_until_cancelled(placed).await {
+        Some(placed) => placed?,
+        None => return Ok(None),
     }
-    if stop.is_cancelled() {
-        return Ok(None);
-    }
-    wait_for_placement(
-        driver_ctx,
-        config.realm_id,
-        config.node_id,
-        config.device_owner(),
-        bootstrap_peer,
-        config.onboarding_sync_timeout(),
-    )
-    .await?;
     if stop.is_cancelled() {
         return Ok(None);
     }
@@ -402,8 +406,11 @@ async fn replay_until_stopped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+    use aruna_core::structs::identity::realm::RealmConfigDocument;
     use aruna_ops_identity::document_repository::GetConfigOperation;
     use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
+    use aruna_runner::testing::write_entries;
 
     /// The settings of a first start with `extra` ones, and a context without discovery.
     async fn first_start(
@@ -489,6 +496,37 @@ mod tests {
         let result = prepare(&config, &driver_ctx, &net, &stop).await;
 
         assert!(matches!(result, Ok(None)));
+        net.shutdown().await;
+    }
+
+    // The peer that a joining node needs is away. The node tries again without end, until a stop.
+    #[tokio::test]
+    async fn stop_ends_join() {
+        let (_temp, mut config, net, driver_ctx) = first_start(&[]).await;
+        config.peer_nodes = vec![iroh::SecretKey::from_bytes(&[8u8; 32]).public()];
+        config.sync_timeout_secs = 3600;
+        let realm_id = config.realm_id;
+        let actor = Actor {
+            node_id: config.node_id,
+            user_id: UserId::nil(realm_id),
+            realm_id,
+        };
+        let realm = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+        let row = realm.to_bytes(&actor).expect("the realm config encodes");
+        let row = (
+            REALM_CONFIG_KEYSPACE,
+            realm_id.as_bytes().to_vec().into(),
+            row.into(),
+        );
+        write_entries(&driver_ctx.storage_handle, vec![row]).await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let phase = OnboardingPhase::CoreDocumentsFetched;
+
+        let join = join_realm(&config, &driver_ctx, &net, &phase, &stop);
+        let join = tokio::time::timeout(std::time::Duration::from_secs(60), join);
+        let (joined, ()) = tokio::join!(join, async { stop.cancel() });
+
+        assert!(matches!(joined, Ok(Ok(None))));
         net.shutdown().await;
     }
 
