@@ -14,17 +14,27 @@ pub(super) fn ensure_query_mode(mode: &Option<ApiQueryMode>) {
 
 pub(super) fn ensure_query_form(query: &str) -> Result<(), MetadataApiError> {
     if query.len() > QUERY_MAX_BYTES {
-        return Err(MetadataApiError::BadRequest);
+        return Err(MetadataApiError::InvalidQuery(format!(
+            "query exceeds the {QUERY_MAX_BYTES}-byte limit"
+        )));
     }
     let parsed = spargebra::SparqlParser::new()
         .parse_query(query)
-        .map_err(|_| MetadataApiError::BadRequest)?;
+        .map_err(|error| {
+            MetadataApiError::InvalidQuery(format!("invalid SPARQL query: {error}"))
+        })?;
     let pattern = match &parsed {
         spargebra::Query::Select { pattern, .. } | spargebra::Query::Ask { pattern, .. } => pattern,
-        _ => return Err(MetadataApiError::BadRequest),
+        _ => {
+            return Err(MetadataApiError::InvalidQuery(
+                "only SELECT and ASK queries are supported".to_string(),
+            ));
+        }
     };
     if pattern_contains_service(pattern) {
-        return Err(MetadataApiError::BadRequest);
+        return Err(MetadataApiError::InvalidQuery(
+            "SERVICE clauses are not supported".to_string(),
+        ));
     }
     if matches!(
         pattern,
@@ -33,7 +43,9 @@ pub(super) fn ensure_query_form(query: &str) -> Result<(), MetadataApiError> {
             ..
         } if *length > QUERY_MAX_ROWS
     ) {
-        return Err(MetadataApiError::BadRequest);
+        return Err(MetadataApiError::InvalidQuery(format!(
+            "LIMIT exceeds the {QUERY_MAX_ROWS}-row limit"
+        )));
     }
     Ok(())
 }
