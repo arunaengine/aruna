@@ -150,6 +150,8 @@ pub(super) struct MaterializationJobOperation {
     pub(super) capture: Option<CaptureMark>,
     /// Whether an earlier change of the document still waits to be built.
     pub(super) earlier: bool,
+    /// Whether the change may open the closed document.
+    pub(super) opening: bool,
     pub(super) stage: JobStage,
 }
 
@@ -295,6 +297,7 @@ impl MaterializationJobOperation {
             craqle_elapsed: Duration::ZERO,
             capture: None,
             earlier: false,
+            opening: false,
             stage: JobStage::Event,
         }
     }
@@ -457,6 +460,7 @@ impl MaterializationJobOperation {
                 if row.is_none_or(|row| row.public) {
                     return self.export(graph_iri);
                 }
+                self.opening = may_open(event);
                 self.stage = JobStage::Parked;
                 Ok(Next::Call(IoCall::Page {
                     space: DEAD_LETTER_KEYSPACE,
@@ -495,7 +499,8 @@ impl MaterializationJobOperation {
                 let findings = violation_count(&status);
                 let event = event.clone();
                 let prepare =
-                    PrepareMergedOperation::new(event, (render, findings), self.cache.clone());
+                    PrepareMergedOperation::new(event, (render, findings), self.cache.clone())
+                        .opening(self.opening);
                 self.stage = JobStage::Merged(Box::new(status));
                 Ok(Next::Call(IoCall::child(prepare)))
             }

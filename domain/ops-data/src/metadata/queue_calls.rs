@@ -47,6 +47,7 @@ use aruna_core::storage_entries::{
 };
 use aruna_core::task::{TaskEvent, TaskKey};
 use aruna_core::types::{Key, Value};
+use aruna_core::testing::batch_payload;
 use std::time::Duration;
 use ulid::Ulid;
 
@@ -632,6 +633,31 @@ fn applied_scaffold_marked() {
 }
 
 /// One page of the log with these events.
+// Only a public save can open a closed document, so only its build forgets the texts from before.
+#[test]
+fn held_marks_opening() {
+    let entry = MetadataBatchSource::RemoveDataEntity {
+        id: "./a".to_string(),
+    };
+    let mut changed = save(ids(), (1, true), &[]);
+    changed.payload = batch_payload(entry);
+    let saved = save(ids(), (1, true), &[]);
+    for (open, event, opening) in [
+        (false, &saved, true),
+        (true, &saved, false),
+        (false, &changed, false),
+    ] {
+        let mut row = event.record.clone();
+        row.public = open;
+        let mut operation = marking();
+        operation.event = Some(event.clone());
+        operation.stage = JobStage::Held;
+        let row = postcard::to_allocvec(&row).unwrap().into();
+        operation.next(IoResult::Values(vec![Some(row)])).unwrap();
+        assert_eq!(operation.opening, opening);
+    }
+}
+
 fn log_page(events: &[&MetadataEventRecord], next: Option<Key>) -> IoResult {
     let rows = events.iter().map(|event| {
         let (_, key, value) = create_event_entry(event).unwrap();
