@@ -6,7 +6,7 @@
 use super::ArunaS3Service;
 use crate::routes::storage::encryption::{EncryptionRequest, enable_bucket, too_large};
 use crate::s3::auth::map_authorize_error;
-use crate::s3::error::IntoS3Error;
+use crate::s3::error::{IntoS3Error, internal_error};
 use aruna_core::bucket_read::GetBucketOperation;
 use aruna_core::errors::BlobError;
 use aruna_core::request_policy::PolicyRequestExtras;
@@ -29,7 +29,7 @@ impl ArunaS3Service {
     pub(super) async fn bucket_encrypted(&self, bucket: &str) -> S3Result<bool> {
         drive(EncryptionCheckOperation::new(bucket, false), &self.state)
             .await
-            .map_err(|error| s3_error!(InternalError, "{}", error))
+            .map_err(internal_error)
     }
 
     pub(super) async fn encryption_config(
@@ -73,7 +73,7 @@ impl ArunaS3Service {
         let operation = KeyStatusOperation::new(bucket.to_string(), self.realm_id, info.group_id);
         let snapshot = drive(operation, &self.state)
             .await
-            .map_err(|error| s3_error!(InternalError, "{}", error))?;
+            .map_err(internal_error)?;
         if snapshot.settings.is_encrypted() {
             return Ok(());
         }
@@ -180,7 +180,7 @@ fn enable_error(error: EnableError) -> S3Error {
         EnableError::Blob(BlobError::SizeLimitExceeded { limit }) => {
             s3_error!(InvalidRequest, "{}", too_large(limit))
         }
-        other => s3_error!(InternalError, "{}", other),
+        other => internal_error(other),
     }
 }
 

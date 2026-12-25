@@ -26,7 +26,7 @@ use ulid::Ulid;
 
 use super::{passed_headers, passed_query, refused_error, unix_secs};
 use crate::s3::auth::DelegatedRequest;
-use crate::s3::error::guard_error;
+use crate::s3::error::{guard_error, internal_error};
 use crate::s3::service::ArunaS3Service;
 use aruna_ops_data::s3::object::member::read::{
     MemberRequest as ForwardRequest, MemberTarget as Forward,
@@ -248,7 +248,7 @@ impl ArunaS3Service {
             MemberRefusal::Broken(reason) => s3_error!(ServiceUnavailable, "{reason}"),
             MemberRefusal::Route(error) => guard_error(&error),
             MemberRefusal::Failed(reason) => {
-                s3_error!(InternalError, "Could not delegate the request: {reason}")
+                internal_error(format!("Could not delegate the request: {reason}"))
             }
         };
         match failure.stale {

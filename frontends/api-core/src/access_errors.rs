@@ -127,6 +127,9 @@ impl From<AddUserError> for ServerError {
             AddUserError::Unauthorized => ServerError::Forbidden,
             AddUserError::InvalidUserId => ServerError::BadRequest,
             AddUserError::RoleNotFound | AddUserError::DocNotFound => ServerError::NotFound,
+            AddUserError::PlacementFenced => {
+                ServerError::Conflict("the group moved to a new holder set; retry".to_string())
+            }
             other => ServerError::InternalError(other.into()),
         }
     }
@@ -144,6 +147,9 @@ impl From<AddRoleError> for ServerError {
             AddRoleError::CheckPermissionsError(
                 AuthorizationError::GroupNotFound | AuthorizationError::DocNotFound,
             ) => ServerError::NotFound,
+            AddRoleError::PlacementFenced => {
+                ServerError::Conflict("the group moved to a new holder set; retry".to_string())
+            }
             other => ServerError::InternalError(other.into()),
         }
     }
@@ -157,6 +163,9 @@ impl From<RemoveFromError> for ServerError {
             RemoveFromError::RoleNotFound | RemoveFromError::DocNotFound => ServerError::NotFound,
             RemoveFromError::LastAdmin => {
                 ServerError::Conflict("the last admin of a group cannot be removed".to_string())
+            }
+            RemoveFromError::PlacementFenced => {
+                ServerError::Conflict("the group moved to a new holder set; retry".to_string())
             }
             other => ServerError::InternalError(other.into()),
         }
@@ -812,4 +821,22 @@ pub fn not_coordinator(message: String) -> ServerError {
 
 pub fn refused(message: String) -> ServerError {
     ServerError::Refused(StatusCode::FORBIDDEN, "merge_refused", message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_fenced_group() {
+        let expected = ServerError::from(UpdateGroupError::PlacementFenced).status_code();
+        assert_eq!(expected, StatusCode::CONFLICT);
+        for error in [
+            ServerError::from(AddUserError::PlacementFenced),
+            ServerError::from(AddRoleError::PlacementFenced),
+            ServerError::from(RemoveFromError::PlacementFenced),
+        ] {
+            assert_eq!(error.status_code(), expected);
+        }
+    }
 }

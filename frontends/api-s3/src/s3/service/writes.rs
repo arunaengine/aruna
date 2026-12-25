@@ -11,7 +11,7 @@ use crate::s3::checksum::{
     parse_upload_checksum, validate_delete_checksum, validate_trailing_checksum,
     verify_trailer_stream,
 };
-use crate::s3::error::{IntoS3Error, gate_context_error, routing_inputs_error};
+use crate::s3::error::{IntoS3Error, gate_context_error, internal_error, routing_inputs_error};
 use crate::s3::server::body::DeleteObjectsBody;
 use crate::s3::util::{
     check_sse, convert_input, declared_trailer_algorithm, parse_copy_source, parse_version_id,
@@ -849,7 +849,7 @@ pub(super) async fn delete_objects(
             &adapter.state,
         )
         .await
-        .map_err(|err| s3_error!(InternalError, "{}", err.to_string()))?;
+        .map_err(internal_error)?;
         let policy_request = aruna_core::request_policy::policy_request_with(
             &object_path,
             &Permission::WRITE,

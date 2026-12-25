@@ -8,6 +8,7 @@ use super::service::forward::forwarded_digest;
 use super::util::{anonymous_read_allowed, operation_permission};
 use crate::object_key::ObjectKey;
 use crate::rate_limit::{LocalKey, LocalLease, LocalPermit};
+use crate::s3::error::internal_error;
 use crate::s3::query_keys::QueryKeys;
 use crate::s3::service::view::InputView;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
@@ -716,7 +717,7 @@ fn map_offered_error(error: OfferedDirectoryError) -> s3s::S3Error {
             AccessDenied,
             "Bucket {bucket} is an offered directory and is read-only"
         ),
-        error => s3_error!(InternalError, "{}", error),
+        error => internal_error(error),
     }
 }
 
@@ -724,7 +725,7 @@ impl AuthProvider {
     /// The class an admitted write on a table bucket takes, bound to the bucket incarnation.
     async fn table_write(&self, bucket: &str, operation: &str) -> S3Result<Option<TableWrite>> {
         let row = drive(ReadTableOperation::new(bucket), self.driver_ctx.as_ref()).await;
-        let row = row.map_err(|error| s3_error!(InternalError, "{error}"))?;
+        let row = row.map_err(internal_error)?;
         let class = match S3Write::parse(operation) {
             Some(S3Write::DeleteObject) => TableClass::ReleaseDelete,
             Some(S3Write::DeleteBucket) => TableClass::Teardown,

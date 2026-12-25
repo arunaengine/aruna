@@ -822,6 +822,13 @@ fn keeps_encoded_keys() {
     ));
 }
 
+#[test]
+fn hides_internal_error() {
+    let error = super::DrsError::internal("secret path");
+    assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(error.message, "internal server error");
+}
+
 mod global {
     use super::super::holders::issue_ticket;
     use super::super::*;

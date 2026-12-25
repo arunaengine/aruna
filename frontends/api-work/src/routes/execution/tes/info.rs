@@ -54,7 +54,8 @@ pub struct TesServiceInfo {
 **Behavior**
 - Names the TES version spoken, the realm this endpoint serves, the running server version, and the
   deviations from full TES conformance a client must plan for: exactly one executor per task, and
-  `PAUSED` is never entered.
+  `PAUSED` is never entered; `ignore_error`, `streamable` and non-strict `backend_parameters` are
+  ignored, while `backend_parameters_strict` with parameters is rejected.
 - The organization url is the externally visible base url of the node that answered, taken from the
   forwarded headers only behind a trusted proxy and from the `Host` header otherwise."#,
     responses((
@@ -104,7 +105,8 @@ pub async fn service_info(
         // Deviations from full TES conformance surface here so a client can discover them.
         description: "Aruna TES facade over the internal execution job model. Deviations: \
              exactly one executor per task (multi-executor arrays are rejected); PAUSE is not \
-             supported and never emitted."
+             supported and never emitted; ignore_error, streamable and non-strict \
+             backend_parameters are ignored, while backend_parameters_strict is rejected."
             .to_string(),
         organization: TesServiceOrganization {
             name: "Aruna".to_string(),

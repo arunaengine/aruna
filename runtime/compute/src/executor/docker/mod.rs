@@ -1503,7 +1503,7 @@ fn inspect_to_status(inspect: ContainerInspectResponse) -> AttemptStatus {
         ContainerStateStatusEnum::EXITED
         | ContainerStateStatusEnum::STOPPED
         | ContainerStateStatusEnum::DEAD
-            if state.oom_killed == Some(true) =>
+            if state.oom_killed == Some(true) && matches!(exit_code, None | Some(0)) =>
         {
             AttemptPhase::Failed {
                 reason: "oom-killed".to_string(),

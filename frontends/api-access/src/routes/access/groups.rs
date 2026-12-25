@@ -1791,6 +1791,9 @@ pub async fn delete_group_role(
         RemoveGroupError::AdminRoleUndeletable => {
             ServerError::Conflict("the admin role cannot be deleted".to_string())
         }
+        RemoveGroupError::PlacementFenced => {
+            ServerError::Conflict("the group moved to a new holder set; retry".to_string())
+        }
         other => ServerError::InternalError(other.into()),
     })?;
     crate::routes::storage::abe::records::epoch_due(&state, &auth, Some(group_id)).await;

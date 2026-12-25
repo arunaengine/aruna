@@ -320,6 +320,7 @@ pub struct ListMetadataQuery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 #[schema(as = ReplaceMetadataRoCrateRequest)]
 pub struct ReplaceRoCrateRequest {
     #[schema(value_type = Object)]

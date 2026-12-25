@@ -14,7 +14,7 @@ use crate::s3::checksum::{
     ApplyChecksums, ChecksumSelection, encode_checksums, parse_completion_checksum,
     parse_upload_checksum, validate_part_count, validate_trailing_checksum, verify_trailer_stream,
 };
-use crate::s3::error::{IntoS3Error, gate_context_error, routing_inputs_error};
+use crate::s3::error::{IntoS3Error, gate_context_error, internal_error, routing_inputs_error};
 use crate::s3::multipart_join::{
     CompletionFailure, CompletionRequest, DeclaredChecksum, await_completion,
     conflicting_completion,
@@ -798,7 +798,7 @@ pub(super) async fn abort_multipart_upload(
     let state = adapter.state.clone();
     tokio::spawn(async move { drive(operation, &state).await }.in_current_span())
         .await
-        .map_err(|error| s3_error!(InternalError, "{}", error))?
+        .map_err(internal_error)?
         .map_err(IntoS3Error::into_s3_error)?;
 
     Ok(S3Response::new(AbortMultipartUploadOutput::default()))

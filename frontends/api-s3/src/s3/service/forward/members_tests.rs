@@ -1373,6 +1373,37 @@ async fn listing_groups_prefixes() {
     assert_eq!(*error.code(), s3s::S3ErrorCode::InvalidArgument);
 }
 
+// A limit of zero finishes immediately with no continuation token or markers.
+#[tokio::test]
+async fn zero_limit_completes() {
+    use s3s::dto::ListObjectVersionsInput;
+    let members = members(3, &["h", "p"], 0).await;
+    put(&members, 0, "a/1", b"one").await;
+    let (keys, prefixes, token) = page(&members, 0, list_input(0)).await.unwrap();
+    assert!(keys.is_empty());
+    assert!(prefixes.is_empty());
+    assert_eq!(token, None);
+
+    let node = &members.nodes[0];
+    let input = ListObjectVersionsInput {
+        bucket: BUCKET.to_string(),
+        max_keys: Some(0),
+        ..Default::default()
+    };
+    let list = request(input, Method::GET, members.user_on(0), node.bucket().await);
+    let output = node
+        .service
+        .list_object_versions(list)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(output.is_truncated, Some(false));
+    assert!(output.versions.unwrap_or_default().is_empty());
+    assert!(output.delete_markers.unwrap_or_default().is_empty());
+    assert_eq!(output.next_key_marker, None);
+    assert_eq!(output.next_version_id_marker, None);
+}
+
 // A range no holder answers ends the listing as incomplete instead of a short page.
 #[tokio::test]
 async fn listing_incomplete_holder() {

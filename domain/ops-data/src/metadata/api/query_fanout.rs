@@ -227,7 +227,12 @@ impl DistributedQueryOperation {
     fn planned(&mut self, result: IoResult) -> Result<Next<QueryAnswer>, MetadataApiError> {
         let sides = match merged(result).map_err(merge_error)? {
             MergeOutput::Sides(Some(sides)) => sides,
-            MergeOutput::Sides(None) => return Err(MetadataApiError::BadRequest),
+            MergeOutput::Sides(None) => {
+                return Err(MetadataApiError::InvalidQuery(
+                    "this query cannot run across the realm; run it locally or narrow its joins"
+                        .to_string(),
+                ));
+            }
             _ => return Err(MetadataApiError::ServiceUnavailable),
         };
         let members = (sides.iter())

@@ -104,7 +104,9 @@ belong to that group. Basic authentication takes the group from the credential a
 - An `aruna-engine.org/idempotency-key` tag value that starts with `workflow-task/`, which only a
   workflow run's tasks use.
 - Unsupported: inline input content, wildcards in an input path, volumes,
-  executor stdin/stdout/stderr redirection and resource zones."#,
+  executor stdin/stdout/stderr redirection, resource zones and `backend_parameters` together with
+  `backend_parameters_strict`. Without it, `backend_parameters` are ignored, and so are
+  `ignore_error` and `streamable`."#,
     request_body(
         content = TesTask,
         description = "Task definition: one executor, s3:// inputs and outputs, and optional resources and tags",

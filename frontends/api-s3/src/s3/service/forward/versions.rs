@@ -10,14 +10,15 @@ use aruna_ops_data::s3::object::member::merge::{
     MarkerQuery, MergedMarkersOperation, RemoteVersion, VersionSource, VersionsPart,
 };
 use aruna_runner::driver::drive;
+use s3s::S3Result;
 use s3s::dto::{
     CommonPrefix, DeleteMarkerEntry, ListObjectVersionsInput, ListObjectVersionsOutput,
     ObjectVersion, ObjectVersionStorageClass, Owner,
 };
-use s3s::{S3Result, s3_error};
 use ulid::Ulid;
 
 use super::list::{e_tag, timestamp};
+use crate::s3::error::internal_error;
 use crate::s3::service::ArunaS3Service;
 
 impl ArunaS3Service {
@@ -42,7 +43,7 @@ impl ArunaS3Service {
         });
         let result = drive(operation, &self.state)
             .await
-            .map_err(|error| s3_error!(InternalError, "The version listing failed: {error}"))?;
+            .map_err(|error| internal_error(format!("The version listing failed: {error}")))?;
         Ok(self
             .list_versions_output(input, group_id, max_keys, result)
             .output)
