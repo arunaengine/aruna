@@ -422,7 +422,7 @@ impl McpServer {
             extras,
         )
         .await
-        .map_err(|error| job_error(error.into()))?;
+        .map_err(|error| submit_error(error.into()))?;
         accepted_payload(&self.state, response).await
     }
 
