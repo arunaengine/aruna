@@ -131,7 +131,10 @@ async fn prepare_and_run(
     settings.journal_store = Some(Arc::new(MemoryJournal::new()));
     settings.pinned_images = payload.pinned_images.into_iter().collect();
     settings.cache_namespace = payload.cache_namespace;
-    settings.resume = resumed.map(uwe::Resume::Run);
+    // uwe resumes no run of another cache namespace, as a repeated run has one of its own.
+    settings.resume = resumed
+        .filter(|run| store.cache_namespace(run).ok() == Some(settings.cache_namespace.clone()))
+        .map(uwe::Resume::Run);
     settings.max_pending = payload.max_pending.map(|pending| pending as usize);
     if payload.network_isolated {
         settings.network = Some(NetworkRule {

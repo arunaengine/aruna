@@ -77,6 +77,12 @@ async fn continues_interrupted_run() {
     };
     // Another run may continue the broken one as well.
     next("run-other", log_pages(&node)).await;
+    // One with saved results of its own, as a repeated run has them, starts from the beginning.
+    let mut start = snakemake_start();
+    start.resume_lineage = Some("run-broken".into());
+    start.prior_log_pages = log_pages(&node);
+    start.cache_namespace = Some("run:run-other".into());
+    finished_run("run-other", start, MockNode::new(TaskMode::Succeed)).await;
     // A further start that was stopped at once, which the report below must not show instead.
     let logged = node.log.len();
     node.log.push(node.log[0].clone());
