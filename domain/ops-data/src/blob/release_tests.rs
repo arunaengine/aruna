@@ -222,7 +222,7 @@ fn purged_row_waits() {
         IoCall::from(Effect::blob(BlobEffect::DropReservation {
             backend: old().backend,
             path: old().backend_path,
-            version_id: VERSION,
+            version_id: VERSION.max(old().ulid),
             older: true,
         }))
     };

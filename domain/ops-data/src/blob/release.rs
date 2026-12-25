@@ -1062,7 +1062,8 @@ impl SettleRowOperation {
             reservation: versioned.then(|| BlobEffect::DropReservation {
                 backend: file.location.backend.clone(),
                 path: file.location.backend_path.clone(),
-                version_id: file.version_id,
+                // The newest of the two: an upload that was opened first may be completed last.
+                version_id: file.version_id.max(file.location.ulid),
                 older: true,
             }),
             purged: file.purged,
