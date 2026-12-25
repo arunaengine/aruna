@@ -15,7 +15,7 @@ use aruna_core::structs::execution::job::family::{
     PhysicalExecutionState, SubmissionId,
 };
 use aruna_core::structs::execution::job::membership::{Membership, membership};
-use aruna_core::structs::execution::job::record_keys::{id_key, record_key};
+use aruna_core::structs::execution::job::record_keys::{cursor_of, id_key, record_key};
 use aruna_core::structs::execution::job::record_rows::{PendingNeed, from_bytes};
 use aruna_core::structs::identity::group_delete::GroupWriteError;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -641,21 +641,27 @@ fn page_answer(result: Result<JobPageReply, ServeError>) -> MetadataTransportMes
     }
 }
 
-/// The page a peer gets from one audit read.
+/// The page a peer gets from one audit read. It ends before a record that no longer fits, and its
+/// cursor goes on from there.
 fn audit_reply(audit: AuditPage) -> Result<JobPageReply, ServeError> {
     let frames: Vec<JobRecordFrame> = audit
         .records
         .into_iter()
         .filter_map(|envelope| JobRecordFrame::new(envelope).ok())
         .collect();
-    let page = JobRecordPage::new(frames).map_err(|error| {
+    let read = frames.len();
+    let refused = |error| {
         warn!(error = %error, "Job record page exceeds its bound");
         ServeError::Unavailable
-    })?;
-    Ok(JobPageReply {
-        page,
-        next: audit.next,
-    })
+    };
+    let page = JobRecordPage::leading(frames).map_err(refused)?;
+    let next = match page.records().last() {
+        Some(last) if page.records().len() < read => {
+            Some(cursor_of(&last.envelope().key()).map_err(refused)?)
+        }
+        _ => audit.next,
+    };
+    Ok(JobPageReply { page, next })
 }
 
 fn append_failure(error: RecordStoreError) -> ServeError {

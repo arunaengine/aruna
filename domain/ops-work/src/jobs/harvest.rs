@@ -278,6 +278,12 @@ impl HarvestJobOperation {
             .ok_or_else(|| permanent("harvest source not found"))
     }
 
+    /// The stored position; one past the present would hide every new record and is dropped.
+    fn cursor(&self) -> Option<&HarvestCursor> {
+        let cursor = self.source.as_ref()?.cursor.as_ref()?;
+        (cursor.last_datestamp_ms <= self.now_ms).then_some(cursor)
+    }
+
     fn checkpoint(&self) -> IoCall {
         remote_call(RemoteCall::Checkpoint, Some(self.job.stop.clone()))
     }
@@ -305,10 +311,7 @@ impl HarvestJobOperation {
             user_id: source.created_by,
             realm_id,
         };
-        let original_last = source
-            .cursor
-            .as_ref()
-            .map_or(0, |cursor| cursor.last_datestamp_ms);
+        let original_last = self.cursor().map_or(0, |cursor| cursor.last_datestamp_ms);
         let needs_granularity = source.granularity.is_none();
         self.actor = Some(actor);
         self.original_last = original_last;
@@ -327,9 +330,8 @@ impl HarvestJobOperation {
     fn begin_listing(&mut self) -> Turn<HarvestCounts> {
         let source = self.source()?;
         let from = format_window(self.original_last, source.granularity.unwrap_or_default());
-        let token = source
-            .cursor
-            .as_ref()
+        let token = self
+            .cursor()
             .and_then(|cursor| cursor.resumption_token.clone());
         self.from = from;
         self.token = token;
@@ -435,7 +437,10 @@ impl HarvestJobOperation {
             }
             0
         });
-        self.overall_max = self.overall_max.max(datestamp_ms);
+        // A date past the start of this run would skip what the source adds until then.
+        if datestamp_ms <= self.started_ms.unwrap_or(self.now_ms) {
+            self.overall_max = self.overall_max.max(datestamp_ms);
+        }
         let actor = self
             .actor
             .clone()

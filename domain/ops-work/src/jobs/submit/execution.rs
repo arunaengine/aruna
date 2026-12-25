@@ -9,7 +9,7 @@ use aruna_core::compute::valid_vault_env;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::operation::Operation;
-use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
+use aruna_core::structs::execution::job::family::MAX_DECLARED_OUTPUTS;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{
     ExecutionSpec, InputSource, JobPayload, MAX_INLINE_BYTES, OutputDestination, WORKFLOW_RUN_TAG,
@@ -91,11 +91,10 @@ pub(crate) fn validate_execution(
             }
         }
     }
-    // One bound governs declaration, expansion, the local result, and the
-    // immutable output record, so a valid success is always publishable.
-    if spec.file_outputs.len() + spec.workspace_outputs.len() > MAX_EXECUTION_OUTPUTS {
+    // The declared outputs stand in the spec record, which holds fewer than an output record.
+    if spec.file_outputs.len() + spec.workspace_outputs.len() > MAX_DECLARED_OUTPUTS {
         return Err(SubmitJobError::TooManyOutputs {
-            limit: MAX_EXECUTION_OUTPUTS,
+            limit: MAX_DECLARED_OUTPUTS,
         });
     }
     if spec.file_outputs.is_empty() && !spec.output_prefixes.is_empty() {

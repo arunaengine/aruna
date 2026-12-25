@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{
-    Effect, EffectGroup, GroupForm, JobRecordFrame, MAX_RECORD_HOLDERS, NetEffect,
+    Effect, EffectGroup, GroupForm, JobRecordFrame, MAX_RECORD_BYTES, MAX_RECORD_HOLDERS, NetEffect,
 };
 use aruna_core::events::{
     Event, GroupEvent, GroupResult, JobRecordRejection, MetadataAnswer, NetEvent,
@@ -49,6 +49,15 @@ pub const OUTBOX_RETRY_AFTER: Duration = Duration::from_secs(5);
 /// Definitive refusals one record is offered through before it is dropped.
 /// Unreachable holders never count: only a holder's own refusal does.
 const MAX_PUBLISH_REJECTIONS: u32 = 16;
+
+/// How many of `holders` get a record of `bytes` at the same time. A large record goes to one after
+/// the other, so that each send has the whole line.
+fn publish_lanes(bytes: usize, holders: usize) -> usize {
+    match bytes > MAX_RECORD_BYTES {
+        true => 1,
+        false => holders,
+    }
+}
 
 /// Kicks the outbox drain without persisting a timer of its own.
 pub fn schedule_outbox_drain(after: Duration) -> Effect {
@@ -303,6 +312,8 @@ impl PublishRecordOperation {
                 return self.store();
             }
         };
+        let lanes = publish_lanes(frame.len(), pending.len());
+        let turns = u32::try_from(pending.len() / lanes).unwrap_or(1);
         let members = pending
             .iter()
             .map(|holder| {
@@ -315,10 +326,10 @@ impl PublishRecordOperation {
             .collect();
         self.asked = pending;
         Ok(Next::Call(IoCall::Group(EffectGroup {
-            limit: self.asked.len(),
+            limit: lanes,
             members,
             form: GroupForm::All {
-                deadline: Some(PUBLISH_DEADLINE),
+                deadline: Some(PUBLISH_DEADLINE * turns),
             },
         })))
     }
@@ -593,6 +604,12 @@ mod tests {
                 result: Ok(encode_message(reply).expect("reply encodes")),
             },
         )))))
+    }
+
+    #[test]
+    fn large_record_alone() {
+        assert_eq!(publish_lanes(4096, 3), 3);
+        assert_eq!(publish_lanes(MAX_RECORD_BYTES + 1, 3), 1);
     }
 
     #[test]

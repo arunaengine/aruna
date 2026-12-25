@@ -2,23 +2,31 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::compute::ResourceEnvelope;
+use std::sync::Arc;
+
+use aruna_core::bucket_read::GetBucketError;
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::compute::effect::ComputeAnswer;
+use aruna_core::compute::{AttemptRef, FenceContext, ResourceEnvelope};
 use aruna_core::effects::JobRecordFrame;
 use aruna_core::keyspaces::JOB_RESERVATION_KEYSPACE;
+use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::{
     ExecutionReceipt, JobFamilyRecord, LogicalJobState, PhysicalExecutionState,
 };
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
-use aruna_core::structs::execution::job::input::JobPayload;
+use aruna_core::structs::execution::job::input::{JobPayload, OutputDestination, OutputSelection};
 use aruna_core::structs::execution::job::local::{
-    AttemptIntent, JobClaim, JobRecord, JobResultPayload, OutputObject,
+    AttemptControl, AttemptIntent, JobClaim, JobError, JobRecord, JobResultPayload, OutputObject,
 };
+use aruna_core::structs::storage::blob::BucketInfo;
+use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use tempfile::TempDir;
 use ulid::Ulid;
 
-use super::resources;
+use super::{family_report, resources};
 use crate::jobs::lifecycle::chain::ExecutionChainOperation;
 use crate::jobs::lifecycle::reservation::{ReserveExecutionConfig, ReserveExecutionOperation};
 use crate::jobs::lifecycle::updates::{PublishStateOperation, PublishTerminalOperation};
@@ -26,7 +34,12 @@ use crate::jobs::output_record::StoreOutputsOperation;
 use crate::jobs::records::append::{AppendRecordConfig, AppendRecordOperation, RecordOrigin};
 use crate::jobs::records::family::LoadFamilyOperation;
 use crate::jobs::records::reduce::reduce_family;
-use crate::tests::records::{Family, REALM, context};
+use crate::jobs::store::attempt_intent::AttemptCommit;
+use crate::jobs::store::mutation_error::JobMutationError;
+use crate::jobs::workflow::credential::RunIdentity;
+use crate::jobs::workflow::fixtures::{child, compute};
+use crate::jobs::workflow::outputs::{CaptureOutputsOperation, CaptureScope};
+use crate::tests::records::{Family, REALM, context, user_auth};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::scan::iter_prefix_page;
 
@@ -152,14 +165,8 @@ pub(super) async fn reserve_execution(
     record
 }
 
-#[tokio::test]
-async fn publishes_terminal_success() {
-    // The whole terminal path of one receipted execution: the local physical
-    // job id must never be read as the logical alias the family is keyed by.
-    let family = Family::new([21u8; 32]);
-    let (_dir, ctx) = node_context(&family, &family.target).await;
-    let receipt = seed_family(&ctx, &family).await;
-    let record = reserve_execution(&ctx, &family, &receipt).await;
+/// Commits the attempt of the reserved execution, as its submit does.
+async fn commit_attempt(ctx: &DriverContext, receipt: &ExecutionReceipt) -> AttemptCommit {
     let intent = AttemptIntent {
         attempt_no: 1,
         external_name: "aruna-terminal-1".to_string(),
@@ -170,19 +177,55 @@ async fn publishes_terminal_success() {
         config_generation: 0,
         home_digest: aruna_core::compute::identity::home_digest("docker", None),
     };
-    let commit = aruna_runner::driver::drive(
-        crate::jobs::store::job_calls::record_attempt_intent(
-            physical(),
-            TOKEN,
-            intent,
-            Some(receipt.execution_id),
-            None,
-            4_100,
-        ),
-        &ctx,
-    )
-    .await
-    .expect("attempt intent commits");
+    let commit = crate::jobs::store::job_calls::record_attempt_intent(
+        physical(),
+        TOKEN,
+        intent,
+        Some(receipt.execution_id),
+        None,
+        4_100,
+    );
+    drive(commit, ctx).await.expect("attempt intent commits")
+}
+
+/// Stores `outputs` under their record and publishes the success of `record` that names it.
+async fn publish_success(
+    ctx: &DriverContext,
+    record: JobRecord,
+    (attempt, control): (&JobRecord, &AttemptControl),
+    outputs: Vec<OutputObject>,
+) {
+    let store = StoreOutputsOperation::new(
+        attempt,
+        control,
+        &outputs,
+        ctx.node_and_realm(),
+        aruna_core::time::unix_timestamp_millis(),
+    );
+    let output_digest = drive(store, ctx).await.expect("outputs stored");
+    let mut terminal = record;
+    terminal.state = JobState::Succeeded;
+    terminal.finished_at_ms = Some(5_000);
+    terminal.result = Some(JobResultPayload::Execution {
+        exit_code: Some(0),
+        workspace_bucket: None,
+        outputs,
+        stdout: String::new(),
+        stderr: String::new(),
+        output_digest: Some(output_digest),
+    });
+    assert!(publish_terminal(ctx, &terminal).await);
+}
+
+#[tokio::test]
+async fn publishes_terminal_success() {
+    // The whole terminal path of one receipted execution: the local physical
+    // job id must never be read as the logical alias the family is keyed by.
+    let family = Family::new([21u8; 32]);
+    let (_dir, ctx) = node_context(&family, &family.target).await;
+    let receipt = seed_family(&ctx, &family).await;
+    let record = reserve_execution(&ctx, &family, &receipt).await;
+    let commit = commit_attempt(&ctx, &receipt).await;
     let executor = family.target.public();
     let destinations = [(executor, "ws".to_string(), "out.txt".to_string())];
     let control = aruna_runner::driver::drive(
@@ -206,29 +249,7 @@ async fn publishes_terminal_success() {
         size: 3,
         digest: None,
     }];
-
-    let store = StoreOutputsOperation::new(
-        &commit.record,
-        &control,
-        &outputs,
-        ctx.node_and_realm(),
-        aruna_core::time::unix_timestamp_millis(),
-    );
-    let output_digest = aruna_runner::driver::drive(store, &ctx)
-        .await
-        .expect("outputs stored");
-    let mut terminal = record;
-    terminal.state = JobState::Succeeded;
-    terminal.finished_at_ms = Some(5_000);
-    terminal.result = Some(JobResultPayload::Execution {
-        exit_code: Some(0),
-        workspace_bucket: None,
-        outputs,
-        stdout: String::new(),
-        stderr: String::new(),
-        output_digest: Some(output_digest),
-    });
-    assert!(publish_terminal(&ctx, &terminal).await);
+    publish_success(&ctx, record, (&commit.record, &control), outputs).await;
 
     let records = drive(LoadFamilyOperation::family(family.family()), &ctx)
         .await
@@ -259,6 +280,106 @@ async fn publishes_terminal_success() {
     .await
     .expect("reservation scan");
     assert!(held.is_empty());
+}
+
+/// Runs the reservation a capture asks for, as the runner does.
+#[derive(Debug, PartialEq)]
+struct ReserveCall(Option<IoCall>);
+
+impl Operation for ReserveCall {
+    type Output = AttemptControl;
+    type Error = JobMutationError;
+
+    fn first(&mut self) -> Result<Next<AttemptControl>, JobMutationError> {
+        Ok(Next::Call(self.0.take().ok_or(IoError::Unfinished)?))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<AttemptControl>, JobMutationError> {
+        let reserved = result.child::<AttemptControl, JobMutationError>()??;
+        Ok(Next::Done(reserved))
+    }
+}
+
+// A job that left thousands of files keeps every one of them from the listing of its folder over
+// the signed record to the report. Only the writes of the files are answered here.
+#[tokio::test]
+async fn keeps_many_results() {
+    let family = Family::new([23u8; 32]);
+    let (_dir, ctx) = node_context(&family, &family.target).await;
+    let receipt = seed_family(&ctx, &family).await;
+    let record = reserve_execution(&ctx, &family, &receipt).await;
+    let commit = commit_attempt(&ctx, &receipt).await;
+    let executor = family.target.public();
+    let files: Vec<String> = (0..5_000)
+        .map(|index| format!("/out/sample-{index:05}/quality-report.html"))
+        .collect();
+    let mut spec = family.spec().payload;
+    spec.file_outputs.push(OutputSelection {
+        container_path: "/out/**".to_string(),
+        path_prefix: Some("/out".to_string()),
+        destination_node_id: Some(executor),
+        destination: OutputDestination::S3 {
+            bucket: "ws".to_string(),
+            key: "results".to_string(),
+        },
+        name: None,
+        description: None,
+    });
+    let mut capture = CaptureOutputsOperation::new(CaptureScope {
+        backend: "docker".to_string(),
+        fence: FenceContext {
+            attempt: AttemptRef::new(physical().to_string().to_lowercase(), 1),
+            attempt_epoch: commit.control.attempt_epoch,
+            controller_generation: commit.control.controller_generation,
+        },
+        run: RunIdentity::new(&spec, &record, REALM, executor),
+        spec: Arc::new(spec),
+        record: Arc::new(record.clone()),
+        routing: NodeRouting::default(),
+        until_stop: false,
+        restrictions: None,
+    });
+    capture.first().expect("the folder is listed");
+    let listed = compute(ComputeAnswer::Outputs(Ok(files.clone())));
+    capture.next(listed).expect("the bucket is read");
+    let no_bucket = child(Err::<BucketInfo, _>(GetBucketError::NotFound));
+    let Ok(Next::Call(reserve)) = capture.next(no_bucket) else {
+        panic!("the capture reserves its versions");
+    };
+    let control = drive(ReserveCall(Some(reserve)), &ctx)
+        .await
+        .expect("the versions are reserved");
+    let mut next = capture.next(child(Ok::<_, JobMutationError>(control.clone())));
+    for (commit, path) in control.output_commits.iter().zip(&files) {
+        assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))));
+        let written = OutputObject {
+            node_id: commit.node_id,
+            bucket: commit.bucket.clone(),
+            key: commit.key.clone(),
+            version_id: commit.version_id,
+            execution_id: control.execution_id,
+            container_path: path.clone(),
+            size: 3,
+            digest: Some("0".repeat(64)),
+        };
+        next = capture.next(child(Ok::<_, JobError>(written)));
+    }
+    let Ok(Next::Done(captured)) = next else {
+        panic!("the capture ends with its last file");
+    };
+    assert_eq!(captured.excess, None);
+    assert_eq!(captured.outputs.len(), files.len());
+
+    let outputs = captured.outputs.clone();
+    publish_success(&ctx, record, (&commit.record, &control), outputs).await;
+    let report = family_report(&ctx, &user_auth(), family.job_id)
+        .await
+        .expect("alias names a family")
+        .expect("report is readable");
+    assert_eq!(report.state, LogicalJobState::Succeeded);
+    assert_eq!(report.outputs, captured.outputs);
+    let shown = report.job.result.expect("the job has a result");
+    assert_eq!(shown["outputs"].as_array().map(Vec::len), Some(files.len()));
 }
 
 #[tokio::test]

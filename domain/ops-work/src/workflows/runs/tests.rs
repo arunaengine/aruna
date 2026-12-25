@@ -899,8 +899,15 @@ async fn recovers_from_log() {
     assert!(start.prior_log_pages.is_empty());
     assert_eq!(start.resume_lineage, Some(record.run_id.to_string()));
 
+    // A new log line without a finished task is no progress, so this was the last attempt.
+    let line = RunLogEntry::Change {
+        seq: 2,
+        change_json: json!({"task": 1}),
+    };
+    let append = AppendLogOperation::new(record.run_id, line);
+    drive(append, context).await.unwrap();
     let last = InterruptRunOperation::new(record.run_id, true, "channel closed");
-    let ended = drive(last, context).await;
+    let ended = drive(last.since(Some(&resumed)), context).await;
     assert_eq!(ended, Ok(Interrupted::Exhausted));
     let after = drive(
         RunSnapshotOperation::new(&runs.fixture.alice, record.run_id),
@@ -1973,6 +1980,16 @@ async fn keeps_newest_attempt() {
         (changed.steps[0].succeeded, changed.steps[0].running),
         (1, 0)
     );
+    // The engine may spell the step in another way than the child job; the task counts once.
+    let mut respelled = changed_task(&record, RunState::Running);
+    respelled.state = RunState::Succeeded;
+    respelled.step = "echo:other".into();
+    let changes = vec![RunChange::Task(Box::new(respelled))];
+    let changed = drive(ChangeRunOperation::new(record.run_id, changes), context)
+        .await
+        .unwrap();
+    let counts: Vec<_> = changed.steps.iter().map(|step| step.succeeded).collect();
+    assert_eq!(counts, [1]);
     let read = super::reads::GetTaskOperation::new(&runs.fixture.alice, record.run_id, 7);
     let stored = drive(read, context).await.unwrap();
     assert_eq!(stored.state, RunState::Succeeded);
@@ -4214,16 +4231,29 @@ fn preserves_task_command() {
     );
     assert_eq!(updated.image_digest, None);
 
-    // A retry (newer attempt) must not inherit the previous attempt's command, image, or digest.
+    // A retry (newer attempt) must not inherit the prior attempt's outcome, logs, or image.
+    let mut failed = stored.clone();
+    failed.state = RunState::Failed;
+    failed.started_at_ms = Some(10);
+    failed.finished_at_ms = Some(20);
+    failed.exit_code = Some(1);
+    failed.error = Some("exit status 1".into());
+    let output = aruna_core::structs::execution::workflow_run::RunFile {
+        name: "partial.txt".into(),
+        ..Default::default()
+    };
+    failed.outputs.push(output);
+    failed.stdout_tail = b"old out".to_vec();
+    failed.stderr_tail = b"old err".to_vec();
     let mut retry = changed_task(&run, RunState::Queued);
-    retry.task_id = stored.task_id;
-    retry.attempt = stored.attempt + 1;
+    retry.task_id = failed.task_id;
+    retry.attempt = failed.attempt + 1;
     let mut merge = ChangeRunOperation::new(run.run_id, vec![RunChange::Task(Box::new(retry))]);
     assert!(matches!(merge.first(), Ok(Next::Call(IoCall::Read(_)))));
     let Next::Call(IoCall::Write(retry_writes)) = merge
         .next(IoResult::Values(vec![
             Some(run.to_bytes().unwrap().into()),
-            Some(stored.to_bytes().unwrap().into()),
+            Some(failed.to_bytes().unwrap().into()),
         ]))
         .unwrap()
     else {
@@ -4237,6 +4267,13 @@ fn preserves_task_command() {
     assert!(retried.command.is_empty());
     assert_eq!(retried.image, None);
     assert_eq!(retried.image_digest, None);
+    assert_eq!(retried.started_at_ms, None);
+    assert_eq!(retried.finished_at_ms, None);
+    assert_eq!(retried.exit_code, None);
+    assert_eq!(retried.error, None);
+    assert!(retried.outputs.is_empty());
+    assert!(retried.stdout_tail.is_empty());
+    assert!(retried.stderr_tail.is_empty());
 }
 
 // A run keeps only the id and kind of its starter's session; a start without one keeps none.
@@ -4401,4 +4438,64 @@ fn policy_fault_retried() {
     };
     let refused = checked(AuthorizeError::Policy(denied));
     assert_eq!(refused, Err(CatalogError::Forbidden));
+}
+
+#[test]
+fn stats_linked_size() {
+    use super::data::{DataCall, ReadDataOperation};
+    use aruna_core::structs::execution::source_access::SourceMetadata;
+    use aruna_core::structs::storage::blob::BucketInfo;
+    use aruna_core::structs::storage::format::Compression;
+    use aruna_core::structs::storage::multipart::MultipartChecksumType;
+    use aruna_ops_data::s3::object::head::{HeadObjectError, HeadObjectResult};
+    use std::collections::HashMap;
+
+    let run = sample_run();
+    let info = BucketInfo {
+        group_id: run.group_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: run.created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Compression::Off,
+        distribution: None,
+    };
+    let ver = Ulid::from_bytes([12; 16]);
+    let head = HeadObjectResult {
+        location: None,
+        metadata: HashMap::new(),
+        source_metadata: Some(SourceMetadata {
+            content_length: 10,
+            content_type: None,
+            etag: None,
+            last_modified: None,
+            source_version: None,
+            digests: BTreeMap::new(),
+        }),
+        last_refresh: None,
+        version_created_at: None,
+        version_id: Some(ver),
+        resolved_version_id: Some(ver),
+        checksum_type: MultipartChecksumType::FullObject,
+        composite_hashes: HashMap::new(),
+        part_count: None,
+        source_policies: Vec::new(),
+        source_binding: None,
+    };
+    let call = DataCall::Stat {
+        address: "s3://results/in/linked.dat".into(),
+    };
+    let mut op = ReadDataOperation::new(run.clone(), run.node_id, call);
+    assert!(matches!(op.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let enc = op.next(child(Ok::<_, CatalogError>(info)));
+    assert!(matches!(enc, Ok(Next::Call(IoCall::Read(_)))));
+    let stat = op.next(IoResult::Values(vec![None]));
+    assert!(matches!(stat, Ok(Next::Call(IoCall::Child(_)))));
+    let done = op.next(child(Ok::<_, HeadObjectError>(head))).unwrap();
+    let Next::Done(HostRpcResult::StorageStat { entry: Some(entry) }) = done else {
+        panic!("expected StorageStat entry, got {done:?}");
+    };
+    assert_eq!(entry.size, 10);
 }

@@ -1670,7 +1670,8 @@ jobs:
             local listeners base port busy
             listeners="$(ss -ltnH | awk '{ n = split($4, parts, ":"); print parts[n] }')"
             for _ in $(seq 1 40); do
-              base=$(( (RANDOM % 200) * 100 + 30000 ))
+              # Linux gives outgoing connections the ports from 32768 on.
+              base=$(( (RANDOM % 120) * 100 + 20000 ))
               busy=0
               for port in $(seq "$base" $((base + 49))); do
                 if printf '%s\n' "$listeners" | grep -qx "$port"; then busy=1; break; fi
@@ -1960,7 +1961,8 @@ jobs:
             local listeners base port busy
             listeners="$(ss -ltnH | awk '{ n = split($4, parts, ":"); print parts[n] }')"
             for _ in $(seq 1 40); do
-              base=$(( (RANDOM % 200) * 100 + 30000 ))
+              # Linux gives outgoing connections the ports from 32768 on.
+              base=$(( (RANDOM % 120) * 100 + 20000 ))
               busy=0
               for port in $(seq "$base" $((base + 9))); do
                 if printf '%s\n' "$listeners" | grep -qx "$port"; then busy=1; break; fi

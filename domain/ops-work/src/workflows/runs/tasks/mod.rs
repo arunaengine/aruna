@@ -1152,6 +1152,15 @@ impl RunTaskOperation {
                 "the list of the step's results is longer than {CONTROL_LIMIT} bytes"
             ));
         }
+        // A file that the child stored and that is gone leaves open what the task made.
+        let gone = ["exit", "manifest", "usage"].into_iter().find(|name| {
+            let path = format!("{control}/{name}");
+            let mut stored = summary.outputs.iter().map(|file| &file.container_path);
+            !files.contains_key(*name) && stored.any(|stored| *stored == path)
+        });
+        if let Some(name) = gone.filter(|_| !summary.failed) {
+            return self.refuse(format!("the {name} file is gone"), true);
+        }
         let text = |name: &str| {
             files
                 .get(name)
