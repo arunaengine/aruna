@@ -1118,13 +1118,13 @@ fn decodes_log_batch() {
 }
 
 #[test]
-fn invalid_node_raw() {
+fn invalid_node_hidden() {
     let decoded = decode_entry(NODE_STATE_KEYSPACE, b"node_state", b"broken");
     match decoded.value {
         DecodedValue::Raw {
+            hex,
             decode_error: Some(_),
-            ..
-        } => {}
+        } => assert_eq!(hex, "[hidden]"),
         other => panic!("expected raw decode fallback, got {other:?}"),
     }
 }

@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::sql::secrets::{HIDDEN, hide_secrets};
 use aruna_core::compute::quota::{ComputeDepartureReport, JobReservationRecord};
 use aruna_core::dht_protocol::StoredEntry;
 use aruna_core::document::{PendingShardPlacement, shard_topic_id};
@@ -29,7 +30,7 @@ use aruna_ops_identity::placement::policy::cache::PolicyCacheEntry;
 use aruna_ops_work::jobs::lifecycle::witness::arm::WitnessDeadline;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use serde::ser::{SerializeStruct, Serializer};
+use serde::ser::{Error as _, SerializeStruct, Serializer};
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub(super) struct LocationScanOutput {
@@ -615,6 +616,7 @@ impl Serialize for JsonCacheEntry {
     }
 }
 
+/// The identity record of the node, whose private keys, signature and ticket stay hidden.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct JsonPersistedState(pub(super) PersistedNodeState);
 
@@ -623,14 +625,17 @@ impl Serialize for JsonPersistedState {
     where
         S: Serializer,
     {
-        let mut state = serializer.serialize_struct("PersistedNodeState", 6)?;
+        let ticket = self.0.onboarding_sync_ticket.as_ref().map(|_| HIDDEN);
+        let mut identity = serde_json::to_value(&self.0.identity).map_err(S::Error::custom)?;
+        hide_secrets(&mut identity);
+        let mut state = serializer.serialize_struct("PersistedNodeState", 7)?;
         state.serialize_field("boot_origin", &self.0.boot_origin)?;
         state.serialize_field("status", &self.0.status)?;
         state.serialize_field("realm_id", &self.0.realm_id.to_string())?;
-        state.serialize_field("net_secret_key", &hex::encode(self.0.net_secret_key))?;
+        state.serialize_field("net_secret_key", HIDDEN)?;
         state.serialize_field("onboarding_phase", &self.0.onboarding_phase)?;
-        state.serialize_field("onboarding_sync_ticket", &self.0.onboarding_sync_ticket)?;
-        state.serialize_field("identity", &self.0.identity)?;
+        state.serialize_field("onboarding_sync_ticket", &ticket)?;
+        state.serialize_field("identity", &identity)?;
         state.end()
     }
 }
@@ -730,26 +735,28 @@ mod tests {
         );
     }
 
-    // The local operator output intentionally includes the persisted network
-    // secret; a redaction change would be a CLI contract decision.
+    // The output lands in terminals, logs and support requests, so it names no key of the node or
+    // of its realm.
     #[test]
-    fn network_secret_persisted() {
+    fn node_keys_hidden() {
         let state = PersistedNodeState {
             boot_origin: aruna_core::structs::identity::node_state::BootOrigin::InitializedRealm,
             status: aruna_core::structs::identity::node_state::PersistedNodeStatus::Complete,
             realm_id: aruna_core::structs::identity::realm::RealmId([3u8; 32]),
             net_secret_key: [7u8; 32],
             onboarding_phase: None,
-            onboarding_sync_ticket: None,
+            onboarding_sync_ticket: Some("synthetic-ticket".to_string()),
             identity:
                 aruna_core::structs::identity::node_state::PersistedNodeIdentity::Management {
                     realm_private_pem: "synthetic-pem".to_string(),
                 },
         };
         let json = serde_json::to_value(JsonPersistedState(state)).unwrap();
-        assert_eq!(
-            json["net_secret_key"].as_str(),
-            Some("0707070707070707070707070707070707070707070707070707070707070707")
-        );
+        let shown = json.to_string();
+        for secret in ["07070707", "synthetic-pem", "synthetic-ticket"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        assert_eq!(json["status"], "Complete");
+        assert_eq!(json["net_secret_key"], "[hidden]");
     }
 }

@@ -66,6 +66,7 @@ use super::present::{
     JsonPersistedState, JsonPlacementDocument, JsonQuadKey, JsonRecordEnvelope, JsonRecordKey,
     JsonStored, JsonStoredEntry, JsonStoredOp, JsonUserAccess, JsonVectorClock, family_id_string,
 };
+use super::sql::secrets::HIDDEN;
 
 const DOT_ENCODING_TAG: u8 = b'D';
 const BATCH_ENCODING_TAG: u8 = b'B';
@@ -405,13 +406,16 @@ fn decode_value(keyspace_name: &str, key: &[u8], value: &[u8]) -> DecodedValue {
                 data,
             })
         }
-        NODE_STATE_KEYSPACE => decode_value_with(
-            value,
-            |bytes| postcard::from_bytes::<PersistedNodeState>(bytes),
-            |data| DecodedValue::NodeState {
+        NODE_STATE_KEYSPACE => match postcard::from_bytes::<PersistedNodeState>(value) {
+            Ok(data) => DecodedValue::NodeState {
                 data: JsonPersistedState(data),
             },
-        ),
+            // The bytes hold the keys of the node, also where this release cannot read them.
+            Err(error) => DecodedValue::Raw {
+                hex: HIDDEN.to_string(),
+                decode_error: Some(error.to_string()),
+            },
+        },
         SYNC_PLACEMENT_KEYSPACE => decode_value_with(
             value,
             aruna_ops_identity::sync::shard_placement::decode_placement,
