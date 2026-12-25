@@ -19,8 +19,8 @@ pub(crate) const SUMMARY_CACHE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const SUMMARY_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// RO-Crate summary cache keyed by `(graph_iri, cursor)`, where the cursor is
-/// the document's `last_event_id`. A replicated cursor can lead the local graph
-/// content, so document sync invalidates and the TTL bounds what it misses.
+/// the document's `last_event_id`. A write may change the content under one
+/// cursor, so it removes the summary and what readers of the old content render.
 pub(crate) struct MetadataSummaryCache {
     state: Mutex<SummaryCacheState>,
     ttl: Duration,
@@ -29,6 +29,9 @@ pub(crate) struct MetadataSummaryCache {
 
 struct SummaryCacheState {
     entries: LruCache<String, SummaryEntry>,
+    /// The newest read of each graph since a write changed it, and how many reads there were.
+    reads: LruCache<String, u64>,
+    begun: u64,
     bytes: usize,
 }
 
@@ -44,6 +47,8 @@ impl MetadataSummaryCache {
         Self {
             state: Mutex::new(SummaryCacheState {
                 entries: LruCache::new(capacity),
+                reads: LruCache::new(capacity),
+                begun: 0,
                 bytes: 0,
             }),
             ttl,
@@ -65,12 +70,32 @@ impl MetadataSummaryCache {
         (entry.cursor == cursor).then(|| entry.summary.clone())
     }
 
-    pub(crate) fn insert(&self, graph_iri: &str, cursor: Ulid, summary: &str, now: Instant) {
+    /// Notes that a summary is about to be read, and answers the number of that read.
+    pub(crate) fn begin(&self, graph_iri: &str) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
+        state.begun += 1;
+        let read = state.begun;
+        state.reads.put(graph_iri.to_string(), read);
+        read
+    }
+
+    /// Caches what `read` answered, unless a write changed the graph since or a later read began.
+    pub(crate) fn keep(
+        &self,
+        graph_iri: &str,
+        read: u64,
+        (cursor, summary): (Ulid, &str),
+        now: Instant,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
+        if state.reads.peek(graph_iri) != Some(&read) {
+            return;
+        }
+        state.reads.pop(graph_iri);
         let size = entry_size(graph_iri, summary);
         if size > self.max_bytes {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
         let entry = SummaryEntry {
             cursor,
             summary: Arc::from(summary),
@@ -92,13 +117,22 @@ impl MetadataSummaryCache {
         }
     }
 
+    /// Forgets the summary of a graph that a write changed, and any read of it that still runs.
     pub(crate) fn remove(&self, graph_iri: &str) {
         let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
+        state.reads.pop(graph_iri);
         if let Some(removed) = state.entries.pop(graph_iri) {
             state.bytes = state
                 .bytes
                 .saturating_sub(entry_size(graph_iri, &removed.summary));
         }
+    }
+
+    /// Caches a summary as a read of the graph does.
+    #[cfg(test)]
+    pub(crate) fn insert(&self, graph_iri: &str, cursor: Ulid, summary: &str, now: Instant) {
+        let read = self.begin(graph_iri);
+        self.keep(graph_iri, read, (cursor, summary), now);
     }
 
     #[cfg(test)]
@@ -221,6 +255,24 @@ mod pure_tests {
         cache.insert("c", cursor, &"z".repeat(20), now);
         assert!(cache.get("c", cursor, now).is_some());
         assert!(cache.get("b", cursor, now).is_some());
+    }
+
+    #[test]
+    fn late_reads_dropped() {
+        // A reader that began before a write, or before another reader, keeps nothing.
+        let cache = cache(4, 1024);
+        let cursor = Ulid::from_parts(9, 9);
+        let now = Instant::now();
+        let old = cache.begin("a");
+        cache.remove("a");
+        cache.keep("a", old, (cursor, "old"), now);
+        assert!(cache.get("a", cursor, now).is_none());
+
+        let (old, new) = (cache.begin("a"), cache.begin("a"));
+        cache.keep("a", old, (cursor, "old"), now);
+        assert!(cache.get("a", cursor, now).is_none());
+        cache.keep("a", new, (cursor, "new"), now);
+        assert_eq!(cache.get("a", cursor, now).as_deref(), Some("new"));
     }
 
     #[test]
