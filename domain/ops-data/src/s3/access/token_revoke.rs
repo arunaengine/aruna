@@ -24,11 +24,13 @@ use super::{config_read, parse_config};
 use crate::s3::access::revoke::{RevokeUserError, RevokeUserOperation};
 use crate::s3::session::S3SessionError;
 use crate::s3::session::revoke::{RevokeS3Config, RevokeS3Operation};
+use aruna_ops_identity::auth::bearer_token::UserCutoffOperation;
 use aruna_ops_identity::auth::check_permissions::{
     CheckPermissionsConfig, CheckPermissionsOperation,
 };
+use aruna_ops_identity::auth::error::ArunaBearerError;
 use aruna_ops_identity::auth::revoke_token::{
-    RevokeTokenError, RevokeTokenOperation, owner_cutoff,
+    RevokeTokenError, RevokeTokenOperation, later_cutoff,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +85,8 @@ enum RevokeTokensState {
     UserAdmin,
     /// A revocation of a token of this kind runs as a child.
     Revoke(TokenKind),
+    /// Reads the cutoff that stands already.
+    Ahead,
     Cutoff,
 }
 
@@ -127,6 +131,10 @@ impl Operation for RevokeTokensOperation {
             RevokeTokensState::Revoke(_) => {
                 revoked(result.child::<(), S3SessionError>())?;
                 self.next_token()
+            }
+            RevokeTokensState::Ahead => {
+                let ahead = result.child::<Option<u64>, ArunaBearerError>()?;
+                self.cutoff(ahead.map_err(|error| GroupTokensError::Revocation(error.to_string()))?)
             }
             RevokeTokensState::Cutoff => {
                 revoked(result.child::<RealmConfigDocument, RevokeTokenError>())?;
@@ -307,11 +315,13 @@ impl RevokeTokensOperation {
         Ok(Next::Call(IoCall::child(check)))
     }
 
-    fn cutoff(&mut self, member: UserId) -> Next<Revocation> {
+    fn cutoff(&mut self, ahead: Option<u64>) -> RevokeStep {
+        let RevokeTarget::Member { user, .. } = self.config.target else {
+            return Err(GroupTokensError::NotFinished);
+        };
         self.state = RevokeTokensState::Cutoff;
-        let now = self.config.now;
-        let config = owner_cutoff(self.config.actor.clone(), member, now, now);
-        Next::Call(IoCall::child(RevokeTokenOperation::new(config)))
+        let config = later_cutoff(self.config.actor.clone(), user, ahead, self.config.now);
+        Ok(Next::Call(IoCall::child(RevokeTokenOperation::new(config))))
     }
 
     fn next_token(&mut self) -> RevokeStep {
@@ -340,7 +350,12 @@ impl RevokeTokensOperation {
             return Err(GroupTokensError::NotFinished);
         };
         match result.child::<bool, AuthorizationError>()? {
-            Ok(true) => Ok(self.cutoff(user)),
+            Ok(true) => {
+                self.state = RevokeTokensState::Ahead;
+                let realm_id = self.config.auth_context.realm_id;
+                let read = UserCutoffOperation::new(realm_id, &user).sessions();
+                Ok(Next::Call(IoCall::child(read)))
+            }
             Ok(false) => Err(GroupTokensError::NotConfined),
             Err(error) => Err(error.into()),
         }
