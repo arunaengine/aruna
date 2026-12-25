@@ -12,7 +12,8 @@ use aruna::bootstrap::{
 };
 use aruna::inbound::{IncomingFixture, initialize_incoming_fixture};
 use aruna::startup::resources::{resolve_settings, sync_runtime};
-use aruna::tasks::incoming::restore::start_task_queues;
+use aruna::tasks::incoming::restore::{install_task_queues, start_task_queues};
+use aruna::tasks::runner::{recover_stale_jobs, shutdown_jobs};
 use aruna_api::cors::CorsConfig;
 use aruna_api::monitoring::{MonitoringState, Readiness, serve_ops};
 use aruna_api::routes::access::credentials::{
@@ -32,6 +33,7 @@ use aruna_config::Config;
 use aruna_config::identity::{mark_onboarding_phase, mark_state_complete};
 use aruna_config::settings::read_settings_from;
 use aruna_core::egress::EgressPolicy;
+use aruna_core::handle::Handle;
 use aruna_core::keys::generate_signing_key;
 use aruna_core::listener::S3ServerTimeouts;
 use aruna_core::metrics::NodeMetrics;
@@ -192,6 +194,9 @@ pub(crate) struct SeedNode {
     _incoming: Option<IncomingFixture>,
     /// The loopback listener and credentials of this node's query workers.
     query: Option<QueryWorkers>,
+    pub(crate) jobs_runtime: Arc<aruna_runner::jobs::runtime::JobsRuntime>,
+    workflow: Option<Arc<aruna_workflow::WorkflowRuntime>>,
+    shutdown: aruna_scheduler::shutdown::Shutdown,
 }
 
 /// The query workers of a test node: the real `aruna` binary re-executed as `query-worker`.
@@ -285,6 +290,60 @@ impl SeedNode {
             query.handle.wait().await;
         }
         hang_cap("seed net shutdown", self.net.shutdown()).await;
+    }
+
+    /// Runs the node's ordered shutdown: ingress, tasks, jobs, workflow coordinators, net, stores.
+    #[allow(dead_code)]
+    pub(crate) async fn clean_shutdown(self) {
+        self.shutdown.trigger();
+        self.server_task.abort();
+        self.ops_task.abort();
+        if let Some(s3_task) = &self.s3_task {
+            s3_task.abort();
+        }
+        let _ = self.server_task.await;
+        let _ = self.ops_task.await;
+        if let Some(s3_task) = self.s3_task {
+            s3_task.wait().await;
+        }
+        if let Some(query) = self.query {
+            query.handle.abort();
+            query.handle.wait().await;
+        }
+        if let Some(task_handle) = self.context.task_handle.as_ref() {
+            task_handle.close_admission();
+            hang_cap("task drain", task_handle.shutdown(Duration::from_secs(5))).await;
+        }
+        self.jobs_runtime.close_admission();
+        self.shutdown.close_admission();
+        hang_cap(
+            "jobs drain",
+            shutdown_jobs(
+                &self.jobs_runtime,
+                self.context.as_ref(),
+                Duration::from_secs(5),
+            ),
+        )
+        .await;
+        if let Some(workflow) = self.workflow {
+            hang_cap("workflow shutdown", workflow.shutdown()).await;
+        }
+        let _ = self.shutdown.drain(Duration::from_secs(5)).await;
+        hang_cap("seed net shutdown", self.net.shutdown()).await;
+        if let Some(graph) = self.context.graph_handle.as_ref() {
+            let _ = graph.flush_persistence().await;
+        }
+        if let Some(blob) = self.context.blob_handle.as_ref() {
+            blob.close_writes();
+            let _ = blob.drain_writes(Duration::from_secs(5)).await;
+        }
+        self.context.storage_handle.close_writes();
+        let _ = self
+            .context
+            .storage_handle
+            .drain_accepted(Duration::from_secs(5))
+            .await;
+        let _ = self.context.storage_handle.sync_all().await;
     }
 }
 
@@ -783,6 +842,26 @@ pub(crate) async fn spawn_fixed_seed(root: &Path, reopen: bool) -> TestResult<Se
     spawn_seed_at(
         NodeServiceMode::Full,
         None,
+        None,
+        Some((root, reopen)),
+        None,
+        false,
+    )
+    .await
+}
+
+/// A full fixed-key compute seed in `root`; `reopen` recovers stale jobs before admitting work.
+#[allow(dead_code)]
+pub(crate) async fn spawn_fixed_compute(
+    root: &Path,
+    reopen: bool,
+    compute: Arc<ExecutorRegistry>,
+    workflow: Option<Arc<aruna_workflow::WorkflowRuntime>>,
+) -> TestResult<SeedNode> {
+    spawn_seed_at(
+        NodeServiceMode::Full,
+        Some(compute),
+        workflow,
         Some((root, reopen)),
         None,
         false,
@@ -803,13 +882,21 @@ const LOW_SEED_KEY: [u8; 32] = {
 /// A full seed whose node id sorts below a joiner's, so it keeps the database requests.
 #[allow(dead_code)]
 pub(crate) async fn spawn_low_seed() -> TestResult<SeedNode> {
-    spawn_seed_at(NodeServiceMode::Full, None, None, Some(LOW_SEED_KEY), false).await
+    spawn_seed_at(
+        NodeServiceMode::Full,
+        None,
+        None,
+        None,
+        Some(LOW_SEED_KEY),
+        false,
+    )
+    .await
 }
 
 /// A full seed with file server state: a stage folder, its head observer and a cold start.
 #[allow(dead_code)]
 pub(crate) async fn spawn_vfs_seed() -> TestResult<SeedNode> {
-    spawn_seed_at(NodeServiceMode::Full, None, None, None, true).await
+    spawn_seed_at(NodeServiceMode::Full, None, None, None, None, true).await
 }
 
 pub(crate) async fn create_onboarding_secret(
@@ -929,12 +1016,13 @@ async fn spawn_seed_mode(
     mode: NodeServiceMode,
     compute: Option<Arc<ExecutorRegistry>>,
 ) -> TestResult<SeedNode> {
-    spawn_seed_at(mode, compute, None, None, false).await
+    spawn_seed_at(mode, compute, None, None, None, false).await
 }
 
 async fn spawn_seed_at(
     mode: NodeServiceMode,
     compute: Option<Arc<ExecutorRegistry>>,
+    workflow: Option<Arc<aruna_workflow::WorkflowRuntime>>,
     fixed: Option<(&Path, bool)>,
     net_key: Option<[u8; 32]>,
     vfs: bool,
@@ -981,13 +1069,15 @@ async fn spawn_seed_at(
         None => NodeVaultKey::random(),
     };
     let vfs_stage = vfs.then(|| root.join("vfs-stage"));
-    let (context, incoming) = initialize_context(
+    let defer_start = reopen && compute_enabled;
+    let (context, incoming, jobs_runtime, shutdown, deferred_queues) = initialize_context(
         storage,
         net.clone(),
         full_storage_config.as_ref(),
         compute,
         vault,
         vfs_stage.clone(),
+        defer_start,
     )
     .await?;
 
@@ -1066,6 +1156,9 @@ async fn spawn_seed_at(
         .await?;
     }
     announce_realm_presence(context.as_ref(), &realm_id, net.node_id()).await?;
+    if let Some(queues) = deferred_queues {
+        start_recovered(&jobs_runtime, &context, queues, &shutdown).await?;
+    }
 
     let capabilities = NodeCapabilities::management_node(realm_signing_key)?;
     // The REST state and every later run reach the workers through the driver context.
@@ -1080,11 +1173,12 @@ async fn spawn_seed_at(
     };
     #[cfg(not(feature = "query"))]
     let query = None;
-    let (base_url, state, server_task) = spawn_rest_server(
+    let (base_url, state, server_task) = rest_server(
         context.clone(),
         realm_id,
         net.node_id(),
         capabilities.clone(),
+        jobs_runtime.clone(),
     )
     .await?;
     let metrics = state.metrics();
@@ -1116,6 +1210,9 @@ async fn spawn_seed_at(
         _incoming: incoming,
         query,
         api: state,
+        jobs_runtime,
+        workflow,
+        shutdown,
     })
 }
 
@@ -1153,13 +1250,14 @@ async fn spawn_joiner_mode(
     .await?;
     let full_storage_config =
         (mode == NodeServiceMode::Full).then(|| FullStorageConfig::from_config(&config));
-    let (joiner_context, joiner_incoming) = initialize_context(
+    let (joiner_context, joiner_incoming, ..) = initialize_context(
         storage_handle,
         joiner_net.clone(),
         full_storage_config.as_ref(),
         None,
         NodeVaultKey::random(),
         None,
+        false,
     )
     .await?;
     seed.net.add_peer_addr(joiner_net.endpoint_addr()).await;
@@ -1280,10 +1378,22 @@ async fn initialize_context(
     compute: Option<Arc<ExecutorRegistry>>,
     vault: NodeVaultKey,
     vfs_stage: Option<PathBuf>,
-) -> TestResult<(Arc<DriverContext>, Option<IncomingFixture>)> {
+    defer_start: bool,
+) -> TestResult<(
+    Arc<DriverContext>,
+    Option<IncomingFixture>,
+    Arc<aruna_runner::jobs::runtime::JobsRuntime>,
+    aruna_scheduler::shutdown::Shutdown,
+    Option<aruna::tasks::incoming::TaskQueues>,
+)> {
     storage_handle.open_vault(vault);
     let vfs_handle = vfs_stage.map(open_vfs).transpose()?;
     let task_handle = TaskHandle::new();
+    let jobs_runtime = if defer_start {
+        aruna_runner::jobs::runtime::JobsRuntime::new_paused()
+    } else {
+        aruna_runner::jobs::runtime::JobsRuntime::new()
+    };
     let graph_handle = if let Some(config) = full_storage_config {
         config.ensure_directories()?;
         let graph = aruna_rdf_graph::GraphHandle::open(
@@ -1321,7 +1431,7 @@ async fn initialize_context(
         compute_handle: compute,
         outbound_handle: None,
         vfs_handle,
-        jobs_runtime: None,
+        jobs_runtime: Some(jobs_runtime.clone()),
         query_handle: None,
     });
     // As at startup, the file servers recover their durable state before any task runs.
@@ -1333,14 +1443,56 @@ async fn initialize_context(
     }
     let incoming = initialize_incoming_fixture(context.clone());
     let shutdown = aruna_scheduler::shutdown::Shutdown::new();
-    start_task_queues(
-        context.clone(),
-        task_handle,
-        aruna_runner::jobs::runtime::JobsRuntime::new(),
-        &shutdown,
+    let deferred = if defer_start {
+        Some(
+            install_task_queues(
+                context.clone(),
+                task_handle,
+                jobs_runtime.clone(),
+                Default::default(),
+            )
+            .await,
+        )
+    } else {
+        start_task_queues(
+            context.clone(),
+            task_handle,
+            jobs_runtime.clone(),
+            &shutdown,
+        )
+        .await;
+        None
+    };
+    Ok((context, incoming, jobs_runtime, shutdown, deferred))
+}
+
+/// Runs startup stale-job recovery before opening job admission, matching production boot.
+async fn start_recovered(
+    jobs_runtime: &Arc<aruna_runner::jobs::runtime::JobsRuntime>,
+    context: &Arc<DriverContext>,
+    queues: aruna::tasks::incoming::TaskQueues,
+    shutdown: &aruna_scheduler::shutdown::Shutdown,
+) -> TestResult<()> {
+    recover_stale_jobs(jobs_runtime, context.as_ref())
+        .await
+        .map_err(std::io::Error::other)?;
+    jobs_runtime.start();
+    queues.restore_and_start(shutdown).await;
+    let drain =
+        aruna_ops_work::jobs::drain::DrainTimerOperation::new(aruna_clock::unix_timestamp_millis());
+    let _ = drive(drain, context.as_ref()).await;
+    if let Ok(timers) = drive(
+        aruna_ops_work::jobs::lifecycle::outbox::timers::LifecycleTimersOperation,
+        context.as_ref(),
     )
-    .await;
-    Ok((context, incoming))
+    .await
+        && let Some(task_handle) = context.task_handle.as_ref()
+    {
+        for timer in timers {
+            let _ = task_handle.send_effect(timer).await;
+        }
+    }
+    Ok(())
 }
 
 /// Opens the file server state in `stage_dir`.
@@ -1382,6 +1534,23 @@ pub(crate) async fn spawn_rest_server(
     node_id: iroh::PublicKey,
     capabilities: NodeCapabilities,
 ) -> TestResult<(String, Arc<ServerState>, JoinHandle<()>)> {
+    rest_server(
+        context,
+        realm_id,
+        node_id,
+        capabilities,
+        aruna_runner::jobs::runtime::JobsRuntime::new(),
+    )
+    .await
+}
+
+async fn rest_server(
+    context: Arc<DriverContext>,
+    realm_id: RealmId,
+    node_id: iroh::PublicKey,
+    capabilities: NodeCapabilities,
+    jobs_runtime: Arc<aruna_runner::jobs::runtime::JobsRuntime>,
+) -> TestResult<(String, Arc<ServerState>, JoinHandle<()>)> {
     let state = ServerState::new(
         context,
         realm_id,
@@ -1389,7 +1558,7 @@ pub(crate) async fn spawn_rest_server(
         capabilities,
         false,
         None,
-        aruna_runner::jobs::runtime::JobsRuntime::new(),
+        jobs_runtime,
     )
     .await;
     let state = Arc::new(state);
@@ -1570,6 +1739,228 @@ pub(crate) async fn run_step(
 ) -> TestResult<()> {
     step.await
         .map_err(|error| format!("step {name} failed: {error}").into())
+}
+
+/// Sends an authenticated GET or POST to `/api/v1{path}` and parses the JSON body.
+pub(crate) async fn api_json(
+    http: &reqwest::Client,
+    base: &str,
+    bearer: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> TestResult<serde_json::Value> {
+    let url = format!("{base}/api/v1{path}");
+    let req = match body {
+        Some(value) => http.post(url).json(&value),
+        None => http.get(url),
+    };
+    let response = req.bearer_auth(bearer).send().await?;
+    let (status, text) = (response.status(), response.text().await?);
+    if !status.is_success() {
+        return Err(format!("{path} -> {status}: {text}").into());
+    }
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// Reads one S3 object as trimmed UTF-8 text.
+pub(crate) async fn read_s3_text(s3: &S3Client, bucket: &str, key: &str) -> TestResult<String> {
+    let output = s3.get_object().bucket(bucket).key(key).send().await?;
+    let bytes = output.body.collect().await?.into_bytes().to_vec();
+    Ok(String::from_utf8(bytes)?.trim().to_owned())
+}
+
+/// Starts or reopens a fixed-key compute seed wired to the real `aruna-coordinator` binary.
+pub(crate) async fn spawn_workflow_node(
+    root: &Path,
+    reopen: bool,
+    backend: Arc<dyn aruna_compute::executor::ExecutorBackend>,
+) -> TestResult<(SeedNode, String)> {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let built = manifest.join("../coordinator/target/debug/aruna-coordinator");
+    let staged = manifest.join("../coordinator/aruna-coordinator");
+    let binary = std::env::var_os("ARUNA_WORKFLOW_COORDINATOR_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| if built.exists() { built } else { staged });
+    let settings = aruna_workflow::WorkflowSettings {
+        binary: Some(binary),
+        ..Default::default()
+    };
+    let workflow = Arc::new(
+        aruna_workflow::WorkflowRuntime::configured(&settings, None)
+            .ok_or("aruna-coordinator runtime unavailable")?,
+    );
+    let registry = Arc::new(
+        ExecutorRegistry::new()
+            .with_backend("default", backend)
+            .with_workflow(workflow.clone()),
+    );
+    let seed = spawn_fixed_compute(root, reopen, registry, Some(workflow)).await?;
+    let bearer = create_bearer_token(
+        &seed.context,
+        seed.user_id,
+        seed.realm_id,
+        seed.capabilities.clone(),
+    )
+    .await?;
+    Ok((seed, bearer))
+}
+
+/// Manages one test node running inside a child test process so tests can kill or stop it.
+pub(crate) struct ChildNode {
+    pub(crate) dir: TempDir,
+    child: Option<std::process::Child>,
+    http: reqwest::Client,
+    info: [String; 5],
+    test_name: &'static str,
+}
+
+impl ChildNode {
+    pub(crate) async fn spawn(test_name: &'static str) -> TestResult<Self> {
+        let dir = TempDir::new()?;
+        let mut node = Self {
+            dir,
+            child: None,
+            http: reqwest::Client::new(),
+            info: Default::default(),
+            test_name,
+        };
+        node.open(false).await?;
+        Ok(node)
+    }
+
+    pub(crate) async fn open(&mut self, reopen: bool) -> TestResult<()> {
+        let (ip, sp) = (self.dir.path().join("info"), self.dir.path().join("stop"));
+        let _ = (std::fs::remove_file(&ip), std::fs::remove_file(&sp));
+        let cfg = format!("{}|{}", self.dir.path().display(), usize::from(reopen));
+        let args = ["--ignored", "--exact", self.test_name, "--nocapture"];
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args(args)
+            .env("ARUNA_CHILD_NODE", cfg)
+            .spawn()?;
+        let started = poll_until(WAIT_CAP, || {
+            let state = match child.try_wait() {
+                Ok(None) => ip.exists().then_some(Ok(())),
+                Ok(Some(status)) => Some(Err(format!("child node exited early: {status}"))),
+                Err(error) => Some(Err(error.to_string())),
+            };
+            async move { state }
+        })
+        .await;
+        if started.is_none() {
+            let _ = (child.kill(), child.wait());
+        }
+        started.ok_or("timed out waiting for child node")??;
+        self.info = serde_json::from_str(&std::fs::read_to_string(&ip)?)?;
+        self.child = Some(child);
+        Ok(())
+    }
+
+    pub(crate) fn base_url(&self) -> &str {
+        &self.info[0]
+    }
+
+    pub(crate) fn bearer(&self) -> &str {
+        &self.info[3]
+    }
+
+    pub(crate) fn pid(&self) -> TestResult<u32> {
+        Ok(self.info[4].parse()?)
+    }
+
+    pub(crate) async fn api(
+        &self,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> TestResult<serde_json::Value> {
+        api_json(&self.http, &self.info[0], &self.info[3], path, body).await
+    }
+
+    pub(crate) async fn s3(&self, group_id: &str) -> TestResult<S3Client> {
+        let creds = create_s3_credentials(&self.info[0], &self.info[3], group_id).await?;
+        let ep = S3Endpoint {
+            endpoint_url: self.info[1].clone(),
+            host: self.info[2].clone(),
+        };
+        Ok(s3_client(&ep, &creds))
+    }
+
+    pub(crate) fn kill(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let kids = child_coord_pids(child.id());
+            let _ = (child.kill(), child.wait());
+            for kid in kids {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &kid.to_string()])
+                    .status();
+            }
+        }
+    }
+
+    pub(crate) async fn stop(&mut self) -> TestResult<()> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        std::fs::write(self.dir.path().join("stop"), b"stop")?;
+        let ended = poll_until(Duration::from_secs(45), || {
+            let ended = child.try_wait().transpose();
+            async move { ended }
+        })
+        .await;
+        let Some(status) = ended.transpose()? else {
+            let _ = (child.kill(), child.wait());
+            return Err("child node clean stop timed out".into());
+        };
+        assert!(status.success(), "child node clean stop failed: {status}");
+        Ok(())
+    }
+}
+
+impl Drop for ChildNode {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Runs the child side of [`ChildNode`]: starts a workflow seed, writes `info`, waits for `stop`.
+pub(crate) async fn serve_child_node(
+    build: impl FnOnce(&Path) -> TestResult<Arc<dyn aruna_compute::executor::ExecutorBackend>>,
+) -> TestResult<()> {
+    let Ok(cfg) = std::env::var("ARUNA_CHILD_NODE") else {
+        return Ok(());
+    };
+    let (dir_str, reopen) = cfg.split_once('|').ok_or("ARUNA_CHILD_NODE")?;
+    let dir = PathBuf::from(dir_str);
+    let backend = build(&dir)?;
+    let (seed, bearer) = spawn_workflow_node(&dir.join("node"), reopen == "1", backend).await?;
+    let s3 = seed.s3.clone().ok_or("s3 endpoint missing")?;
+    let info = [
+        seed.base_url.clone(),
+        s3.endpoint_url,
+        s3.host,
+        bearer,
+        std::process::id().to_string(),
+    ];
+    let ip = dir.join("info");
+    std::fs::write(ip.with_extension("t"), serde_json::to_string(&info)?)?;
+    std::fs::rename(ip.with_extension("t"), ip)?;
+    // The test that started this process ends it long before.
+    let stop = dir.join("stop");
+    let asked = || async { stop.exists().then_some(()) };
+    poll_until(Duration::from_secs(3600), asked).await;
+    seed.clean_shutdown().await;
+    Ok(())
+}
+
+/// Lists direct `aruna-coordinator` child PIDs of `parent`.
+pub(crate) fn child_coord_pids(parent: u32) -> Vec<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["--ppid", &parent.to_string(), "-o", "pid=,args="])
+        .output();
+    String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default())
+        .lines()
+        .filter(|line| line.contains("aruna-coordinator"))
+        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+        .collect()
 }
 
 /// A healthy Docker daemon with its own state root, so tests that run at once never contend for
