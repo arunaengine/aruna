@@ -419,6 +419,7 @@ impl DocumentReconcileCoalescer {
                     NextPass::Wait(pause) => tokio::select! {
                         _ = sleep(pause) => {}
                         _ = coalescer.triggered.notified() => {}
+                        _ = coalescer.shutdown.cancelled() => {}
                     },
                     NextPass::Idle => return,
                 }
