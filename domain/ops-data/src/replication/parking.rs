@@ -27,6 +27,7 @@ use aruna_core::structs::storage::encryption::{
     BucketEncryption, BucketKeyRecord, BucketKeyRef, KeyState,
 };
 use aruna_core::structs::storage::replication_queue::ReplicateScopeTarget;
+use aruna_core::structs::sync_relationship::source_suffix;
 use aruna_core::types::{Key, Value};
 use std::collections::BTreeSet;
 use ulid::Ulid;
@@ -521,6 +522,8 @@ struct WaitCheck {
     keys: Vec<BucketKeyRef>,
     bucket: String,
     target: ReplicateScopeTarget,
+    /// Whether a sync queued the job, whose prefix is one object or folder.
+    synced: bool,
     phase: CheckPhase,
     settings: Option<BucketEncryption>,
     prefix: Vec<u8>,
@@ -548,6 +551,7 @@ impl WaitCheck {
             keys: keys.to_vec(),
             bucket: job.input.bucket.clone(),
             target: job.input.target.clone(),
+            synced: job.relationship_id.is_some(),
             phase: CheckPhase::Records,
             settings: None,
             prefix: Vec::new(),
@@ -629,7 +633,9 @@ impl WaitCheck {
         let mut reads = Vec::new();
         for (row, value) in values {
             let version_key = VersionKey::from_bytes(&row)?;
-            if matches!(&self.target, ReplicateScopeTarget::Prefix(prefix) if !version_key.key.starts_with(prefix))
+            if let ReplicateScopeTarget::Prefix(prefix) = &self.target
+                && (!version_key.key.starts_with(prefix)
+                    || (self.synced && source_suffix(prefix, &version_key.key).is_none()))
             {
                 continue;
             }

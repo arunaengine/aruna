@@ -9,9 +9,12 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::events::PeerRequestError;
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::GROUP_DELETE_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::request_policy::PolicyRequestExtras;
+use aruna_core::rows::read_row;
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
+use aruna_core::structs::identity::group_delete::MembershipFence;
 use aruna_core::structs::identity::realm::{
     METADATA_REPLICATION_FACTOR, RealmConfigDocument, RealmNodeKind,
 };
@@ -90,6 +93,7 @@ impl From<IoError> for PromoteNodeError {
 #[derive(Debug, PartialEq)]
 enum Stage {
     Config,
+    Fence,
     Authorize,
     Handoff,
     List { attempts: usize },
@@ -228,7 +232,20 @@ impl Operation for PromoteNodeOperation {
                     .child::<RealmConfigDocument, GetConfigError>()?
                     .map_err(|_| PromoteNodeError::ConfigMissing)?;
                 check_target(&document, self.config.actor.node_id, self.config.node_id)?;
-                self.authorize()
+                if is_management(&document, self.config.node_id) {
+                    return self.authorize();
+                }
+                // A group deletion refuses the listing, so the key must not leave before it ended.
+                self.stage = Stage::Fence;
+                let key = MembershipFence::key(self.config.actor.realm_id);
+                Ok(Next::Call(read_row(GROUP_DELETE_KEYSPACE, key)))
+            }
+            Stage::Fence => {
+                let fence = MembershipFence::from_value(result.value()?.as_deref());
+                match fence.map_err(EnsureConfigError::from)?.pending.is_empty() {
+                    true => self.authorize(),
+                    false => Err(EnsureConfigError::DeletionPending.into()),
+                }
             }
             Stage::Authorize => {
                 result.child::<(), AuthorizeError>()??;
@@ -488,7 +505,9 @@ mod tests {
     fn listed_operation() -> (PromoteNodeOperation, RealmConfigDocument) {
         let (mut operation, document) = operation();
         operation.first().unwrap();
-        let check = operation.next(config_answer(document.clone()));
+        let fence = operation.next(config_answer(document.clone()));
+        assert!(matches!(fence, Ok(Next::Call(IoCall::Read(_)))));
+        let check = operation.next(IoResult::Values(vec![None]));
         assert!(matches!(check, Ok(Next::Call(IoCall::Child(_)))));
         let handed = sent(operation.next(authorized(Ok(()))));
         assert!(matches!(
@@ -506,7 +525,9 @@ mod tests {
     fn denied_sends_nothing() {
         let (mut operation, document) = operation();
         operation.first().unwrap();
-        let check = operation.next(config_answer(document));
+        let fence = operation.next(config_answer(document));
+        assert!(matches!(fence, Ok(Next::Call(IoCall::Read(_)))));
+        let check = operation.next(IoResult::Values(vec![None]));
         assert!(matches!(check, Ok(Next::Call(IoCall::Child(_)))));
         let denied = AuthorizeError::PermissionDenied;
         assert_eq!(
@@ -687,5 +708,106 @@ mod tests {
         let (key, _, _) = realm();
         let message = MetadataTransportMessage::HandRealmKey { key: pem(&key) };
         assert!(!format!("{message:?}").contains("PRIVATE KEY"));
+    }
+
+    #[tokio::test]
+    async fn fence_blocks_handoff() {
+        use aruna_core::structs::identity::group_delete::MembershipFence;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug)]
+        struct WatchHandoff {
+            inner: Answered,
+            sent_key: Arc<AtomicBool>,
+        }
+
+        impl PartialEq for WatchHandoff {
+            fn eq(&self, other: &Self) -> bool {
+                self.inner == other.inner && Arc::ptr_eq(&self.sent_key, &other.sent_key)
+            }
+        }
+
+        impl Operation for WatchHandoff {
+            type Output = bool;
+            type Error = PromoteNodeError;
+
+            fn stamp(&mut self, now_ms: u64) {
+                self.inner.stamp(now_ms);
+            }
+
+            fn first(&mut self) -> PromoteTurn {
+                let turn = self.inner.first();
+                if self.inner.handed {
+                    self.sent_key.store(true, Ordering::Relaxed);
+                }
+                turn
+            }
+
+            fn next(&mut self, result: IoResult) -> PromoteTurn {
+                let turn = self.inner.next(result);
+                if self.inner.handed {
+                    self.sent_key.store(true, Ordering::Relaxed);
+                }
+                turn
+            }
+        }
+
+        let context = memory_context();
+        let config = promotion(aruna_core::keys::generate_signing_key());
+        let (actor, node_id) = (config.actor.clone(), config.node_id);
+        let realm = CreateRealmOperation::new(CreateRealmConfig {
+            actor: actor.clone(),
+            realm_description: String::new(),
+            oidc_providers: Vec::new(),
+            node_location: None,
+            node_weight: None,
+            node_labels: Default::default(),
+        });
+        drive(realm, &context).await.unwrap();
+        let claim = ClaimInitialInput {
+            actor: actor.clone(),
+        };
+        drive(ClaimInitialOperation::new(claim), &context)
+            .await
+            .unwrap();
+        let server = EnsureConfigOperation::new(EnsureConfigParams {
+            actor: actor.clone(),
+            target_node_id: node_id,
+            target_node_kind: RealmNodeKind::Server,
+            metadata_replication_factor: METADATA_REPLICATION_FACTOR,
+            realm_description: String::new(),
+            create_if_missing: false,
+            reject_kind_mismatch: false,
+        });
+        drive(server, &context).await.unwrap();
+
+        let mut fence = MembershipFence::default();
+        fence.pending.insert(ulid::Ulid::from_bytes([9; 16]));
+        let (space, key, value) = fence.entry(actor.realm_id).unwrap();
+        aruna_runner::testing::write_value(
+            &context.storage_handle,
+            space,
+            key.as_ref().to_vec(),
+            value.as_ref().to_vec(),
+        )
+        .await;
+
+        let sent_key = Arc::new(AtomicBool::new(false));
+        let watch = WatchHandoff {
+            inner: Answered {
+                operation: PromoteNodeOperation::new(config),
+                rows: Vec::new(),
+                handed: false,
+            },
+            sent_key: Arc::clone(&sent_key),
+        };
+        let result = drive(watch, &context).await;
+        let pending = PromoteNodeError::Ensure(EnsureConfigError::DeletionPending);
+        assert_eq!(result, Err(pending));
+        assert!(
+            !sent_key.load(Ordering::Relaxed),
+            "realm private key was sent while group deletion is pending"
+        );
     }
 }

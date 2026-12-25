@@ -27,7 +27,7 @@ use aruna_core::user::id::UserId;
 use aruna_plugin_contract::permission::Permission;
 use ulid::Ulid;
 
-use aruna_ops_identity::auth::error::AuthorizeError;
+use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::install_access::{Authorize, granted};
 use aruna_ops_identity::users::install_account::{owns_install, read_user_call, read_user_result};
 
@@ -131,6 +131,9 @@ fn refused(error: AuthorizeError) -> ScreenError {
     match error {
         AuthorizeError::Storage(error) => ScreenError::Unavailable(error.to_string()),
         AuthorizeError::CheckFailed(error) => ScreenError::Unavailable(error),
+        AuthorizeError::Policy(PolicyEnforcementError::Unavailable(error)) => {
+            ScreenError::Unavailable(error)
+        }
         error => ScreenError::Refused(error.to_string()),
     }
 }

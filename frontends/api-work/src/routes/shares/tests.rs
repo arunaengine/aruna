@@ -16,6 +16,7 @@ use aruna_core::structs::identity::auth::{PathRestriction, Permission, SessionRe
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::IntoResponse;
 use std::net::SocketAddr;
 
 fn peer() -> ConnectInfo<SocketAddr> {
@@ -946,4 +947,22 @@ async fn ticket_survives_busy() {
     );
     drop(permits);
     assert_eq!(fetch(&node, &ticket).await.unwrap(), b"hello");
+}
+
+#[tokio::test]
+async fn refused_opens_wait() {
+    // The limiter knows when the next try can pass, and the visitor is told.
+    let node = node_state().await;
+    let request = folder_request("shared/", ShareModeBody::Read);
+    let link = create(&node, &node.owner, request).await.unwrap();
+    let mut refused = None;
+    for _ in 0..100 {
+        refused = open(&node, &link.token, None).await.err();
+        if refused.is_some() {
+            break;
+        }
+    }
+    let response = refused.unwrap().into_response();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(response.headers().contains_key(header::RETRY_AFTER));
 }

@@ -348,7 +348,7 @@ impl<T: ChangeAnswer> ChangeOperation<T> {
     /// A member change goes on with the member's admission; the others are done.
     fn sent(&mut self, revision: DistributionRevision) -> Changing<T> {
         let admission = match &self.change {
-            Change::Join(input) => Some(((self.set_id, None), input.sizes.clone())),
+            Change::Join(input) => Some(((self.set_id, Some(revision)), input.sizes.clone())),
             Change::AddCopy(_, _, sizes) => Some(((self.set_id, Some(revision)), sizes.clone())),
             _ => None,
         };

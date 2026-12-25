@@ -1385,7 +1385,10 @@ Leave `ARUNA_COMPUTE_EXECUTOR=none` until compute infrastructure is ready, then 
 `apptainer`, `kubernetes`, or `slurm` (which requires a binary built with the `slurm` feature). Under
 `docker`, mount the host Docker socket, confirm `ARUNA_COMPUTE_DOCKER_SESSION_SUBNET`
 (`172.30.255.0/24`) does not overlap local networks, and set `ARUNA_COMPUTE_S3_URL` if job
-containers reach S3 on an internal address.
+containers reach S3 on an internal address. Under `apptainer`, a job keeps the newest 64 MiB of
+its output and the newest 64 MiB of its error output; older text is dropped while the job goes on.
+On a file system that cannot free the beginning of a file, such a job is stopped with
+`log limit exceeded`.
 
 Workflow execution requires both an active compute executor and `ARUNA_WORKFLOW_COORDINATOR_IMAGE`
 pointing to the matching `ghcr.io/arunaengine/aruna-coordinator:v<version>` image (or

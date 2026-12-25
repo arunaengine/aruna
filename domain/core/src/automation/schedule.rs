@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::LazyLock;
 
 use jiff::civil::{Date, DateTime, Weekday as JiffDay};
-use jiff::tz::{TimeZone, TimeZoneDatabase};
+use jiff::tz::{AmbiguousOffset, TimeZone, TimeZoneDatabase};
 use jiff::{Span, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -182,7 +182,8 @@ pub struct ScheduleSpec {
     pub at: ClockTime,
     /// Selected weekdays when `every` is `Week`.
     pub days: Vec<Weekday>,
-    /// Hour interval (`1..=24`) when `every` is `Hours`.
+    /// Hour interval (`1..=24`) when `every` is `Hours`. Every hour runs in both hours when the
+    /// clock goes back; a larger step runs once for each time on the clock.
     pub hours: Option<u8>,
     /// Required IANA time zone identifier, such as `"Europe/Berlin"` or `"UTC"`.
     pub zone: String,
@@ -846,6 +847,7 @@ fn collect_day_range(
             let Some(step_minutes) = hourly_step_minutes(schedule) else {
                 return;
             };
+            let repeat_fold = schedule.hours == Some(1);
             let anchor = i64::from(schedule.at.minutes_since_midnight());
             let low_minute = first_day.saturating_mul(1440);
             let high_minute = last_day.saturating_add(1).saturating_mul(1440) - 1;
@@ -863,12 +865,15 @@ fn collect_day_range(
                 else {
                     continue;
                 };
-                if let Some(date) = date_for_day(day)
-                    && let Some(ms) = local_slot_ms(date, clock, zone)
-                    && ms > after_ms
-                    && ms <= now_ms
-                {
-                    out.insert(ms);
+                if let Some(date) = date_for_day(day) {
+                    for ms in slot_instants(date, clock, zone, repeat_fold)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if ms > after_ms && ms <= now_ms {
+                            out.insert(ms);
+                        }
+                    }
                 }
             }
         }
@@ -881,7 +886,17 @@ fn hourly_step_minutes(schedule: &ScheduleSpec) -> Option<i64> {
 }
 
 fn local_slot_ms(date: Date, time: ClockTime, zone: &TimeZone) -> Option<u64> {
-    let datetime = DateTime::new(
+    slot_instants(date, time, zone, false)[0]
+}
+
+/// The instants of a time on the clock: two when it comes twice and `repeat_fold` asks for both.
+fn slot_instants(
+    date: Date,
+    time: ClockTime,
+    zone: &TimeZone,
+    repeat_fold: bool,
+) -> [Option<u64>; 2] {
+    let Ok(datetime) = DateTime::new(
         date.year(),
         date.month(),
         date.day(),
@@ -889,10 +904,18 @@ fn local_slot_ms(date: Date, time: ClockTime, zone: &TimeZone) -> Option<u64> {
         time.minute() as i8,
         0,
         0,
-    )
-    .ok()?;
-    let timestamp = zone.to_ambiguous_timestamp(datetime).compatible().ok()?;
-    u64::try_from(timestamp.as_millisecond()).ok()
+    ) else {
+        return [None, None];
+    };
+    let ambiguous = zone.to_ambiguous_timestamp(datetime);
+    let millis = |found: Result<Timestamp, jiff::Error>| {
+        let ms = found.ok()?.as_millisecond();
+        u64::try_from(ms).ok()
+    };
+    if repeat_fold && let AmbiguousOffset::Fold { before, after } = ambiguous.offset() {
+        return [before, after].map(|offset| millis(offset.to_timestamp(datetime)));
+    }
+    [millis(ambiguous.compatible()), None]
 }
 
 fn date_for_day(day: i64) -> Option<Date> {

@@ -469,6 +469,8 @@ async fn late_setting_refused() {
             audience: "client".to_string(),
             discovery_url: format!("{issuer}/.well-known/openid-configuration"),
         }),
+        node_capabilities: NodeCapabilities::management_node(realm_key.clone()).unwrap(),
+        now: 100,
     });
     let email = SetEmailOperation::new(SetEmailConfig {
         actor: actor.clone(),
@@ -483,7 +485,7 @@ async fn late_setting_refused() {
         name: "another".to_string(),
         description: None,
         contact: None,
-        login_providers: Vec::new(),
+        login_providers: None,
         api_url: Url::parse("https://api.example.org").unwrap(),
         portal_url: Url::parse("https://portal.example.org").unwrap(),
         registry_url: None,

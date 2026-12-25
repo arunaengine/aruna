@@ -236,7 +236,26 @@ async fn data_round_trip() -> TestResult<()> {
         assert_eq!(std::fs::read(copy.join("a.txt"))?, b"FIRST");
         assert_eq!(std::fs::read(copy.join("nested/b.txt"))?, b"second");
 
-        cli(&config, &["logout"]).await?;
+        std::fs::write(tree.join("a.csv"), "id\n1\n2\n")?;
+        cli_json(&config, &sync_up).await?;
+        let down = dir.path().join("down.csv").to_string_lossy().to_string();
+        let count = "SELECT count(*) AS n FROM t";
+        let query = ["query", "cli-data", count, "--table", "t=tree/a.csv"];
+        let output = ["--output", "cli-data/n.csv", "--output-format", "csv"];
+        let endpoint = ["--s3-endpoint", &s3];
+        let args = [&endpoint[..], &query, &output, &["--download", &down]].concat();
+        let answer = cli_json(&config, &args).await?;
+        assert_eq!(answer["key"], "n.csv", "{answer}");
+        assert_eq!(answer["download"]["local"], down.as_str(), "{answer}");
+        assert!(std::fs::read_to_string(&down)?.contains('2'));
+
+        let out = cli_json(&config, &["logout"]).await?;
+        assert_eq!(
+            out,
+            serde_json::json!({ "signed_out": true, "revoked": true })
+        );
+        let out = cli_json(&config, &["logout"]).await?;
+        assert_eq!(out["signed_out"], false);
         assert!(
             cli(&config, &["whoami"]).await.is_err(),
             "whoami works after logout"
@@ -303,12 +322,19 @@ async fn share_names_portal() -> TestResult<()> {
     result
 }
 
-/// An API where every task has ended, in the state its id names.
+/// An API where every task has ended, in the state its id names, and plugins can be removed.
 async fn ended_tasks() -> TestResult<String> {
-    use axum::{Json, Router, extract::Path, routing::get};
+    use axum::{Json, Router, extract::Path, http::StatusCode, routing};
     let task =
         |Path(id): Path<String>| async move { Json(serde_json::json!({ "id": id, "state": id })) };
-    let app = Router::new().route("/api/v1/ga4gh/tes/v1/tasks/{id}", get(task));
+    let cancel = async || Json(serde_json::json!({}));
+    let remove = async || StatusCode::NO_CONTENT;
+    let app = Router::new()
+        .route(
+            "/api/v1/ga4gh/tes/v1/tasks/{id}",
+            routing::get(task).post(cancel),
+        )
+        .route("/api/v1/plugin-installs/{id}", routing::delete(remove));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -334,6 +360,14 @@ async fn watch_fails_unfinished() -> TestResult<()> {
                 assert!(error.to_string().contains(state), "{error}");
             }
         }
+        // Each command answers a script with one JSON document.
+        let cancelled = cli_json(&config, &["--api", &api, "jobs", "cancel", "T1"]).await?;
+        assert_eq!(cancelled["id"], "T1");
+        let removed = cli_json(&config, &["--api", &api, "plugin", "remove", "P1"]).await?;
+        assert_eq!(removed["id"], "P1");
+        let folder = dir.path().join("demo").to_string_lossy().to_string();
+        let created = cli_json(&config, &["plugin", "new", "demo", "--path", &folder]).await?;
+        assert_eq!(created["path"], folder.as_str());
         Ok(())
     }
     .await;

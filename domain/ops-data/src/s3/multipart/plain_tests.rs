@@ -9,7 +9,7 @@ use aruna_core::keyspaces::{
     BACKEND_VERSION_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, IMPORT_COUNT_KEYSPACE,
 };
 use aruna_core::operation::Operation;
-use aruna_core::structs::checksum::HASH_BLAKE3;
+use aruna_core::structs::checksum::{HASH_BLAKE3, HASH_MD5};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::backend_import::{
     BackendImport, DEFAULT_PATTERN, ImportedObject, ObjectIfMatch,
@@ -1138,4 +1138,265 @@ fn ends_where_opened() {
     assert_eq!(opened(OPEN), (counts.clone(), false));
     // While it is still the open one, the upload that fills it asks for the next.
     assert_eq!(opened(OLDER), (counts, true));
+}
+
+/// Attaches a provider upload at `path` as version `id` without starting completion.
+fn attach_plain(operation: &mut CompleteUploadOperation, path: &str, id: Ulid) {
+    let location = BackendLocation {
+        backend: BackendRef::Group(backend_id()),
+        storage_class: None,
+        root: String::new(),
+        storage_bucket: String::new(),
+        backend_path: path.to_string(),
+        ulid: id,
+        format: Default::default(),
+        created_by: UserId::default(),
+        created_at: SystemTime::UNIX_EPOCH,
+        staging: false,
+        partial: false,
+        blob_size: 0,
+        hashes: HashMap::new(),
+    };
+    if let Some(upload) = operation.upload_record.as_mut() {
+        upload.backend_upload = Some(BackendUpload {
+            location,
+            upload_id: "provider".to_string(),
+            record_id: Ulid::from_parts(1, 1),
+        });
+    }
+}
+
+fn head_pointer(id: Ulid) -> Vec<u8> {
+    CurrentVersionPointer::new(id).to_bytes().unwrap()
+}
+
+fn live_version() -> Vec<u8> {
+    BlobVersion::materialized(
+        [7u8; 32],
+        BackendRef::Group(backend_id()),
+        EncodingClass::Raw,
+        SystemTime::UNIX_EPOCH,
+        UserId::default(),
+        None,
+    )
+    .to_bytes()
+    .unwrap()
+}
+
+fn etag_location(id: Ulid, md5: &[u8]) -> Vec<u8> {
+    BackendLocation {
+        backend: BackendRef::Group(backend_id()),
+        storage_class: None,
+        root: String::new(),
+        storage_bucket: String::new(),
+        backend_path: "raw/object".to_string(),
+        ulid: id,
+        format: StoredFormat::default(),
+        created_by: UserId::default(),
+        created_at: SystemTime::UNIX_EPOCH,
+        staging: false,
+        partial: false,
+        blob_size: 3,
+        hashes: HashMap::from([
+            (HASH_BLAKE3.to_string(), vec![7u8; 32]),
+            (HASH_MD5.to_string(), md5.to_vec()),
+        ]),
+    }
+    .to_bytes()
+    .unwrap()
+}
+
+#[test]
+fn create_keeps_existing() {
+    // A create-only completion must not overwrite an existing linked file.
+    let mut upload = in_place(Ulid::from_parts(6, 6)).create_only();
+    let turn = upload.next(stat(true, Some("v0")));
+    let turn = past_intent(&mut upload, turn);
+    // The provider completes only over what this upload itself left there.
+    assert!(
+        provider_condition(&turn),
+        "existing file would be overwritten: {turn:?}"
+    );
+    let turn = upload.next(taken());
+    let (_, turn) = past_drop(&mut upload, turn);
+    assert_eq!(turn.err(), Some(CompleteUploadError::ObjectExists));
+
+    // A live Aruna head refuses before any owner lookup or backend call, and abort reopens.
+    let mut live = operation("{dir}{name}").create_only();
+    attach_plain(&mut live, "raw/object", Ulid::from_parts(6, 6));
+    live.marked = true;
+    let turn = live.compose_blob();
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Read(ref reads))) if reads[0].0 == BLOB_HEAD_KEYSPACE
+    ));
+    let turn = live.next(row(Some(head_pointer(Ulid::from_parts(5, 5)))));
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Read(ref reads))) if reads[0].0 == BLOB_VERSIONS_KEYSPACE
+    ));
+    assert_eq!(
+        live.next(row(Some(live_version()))).err(),
+        Some(CompleteUploadError::ObjectExists)
+    );
+    let calls = live.abort();
+    assert_eq!(calls.len(), 1);
+    assert!(matches!(calls[0], IoCall::Child(_)));
+    assert!(live.reset_done && live.written_intent.is_empty());
+
+    // Without an Aruna head, an existing file in tenant storage still refuses create-only.
+    for version in [Some("v0"), None] {
+        let mut composed = operation("{dir}{name}").create_only();
+        composed.marked = true;
+        let turn = composed.compose_blob();
+        assert!(matches!(
+            turn,
+            Ok(Next::Call(IoCall::Read(ref reads))) if reads[0].0 == BLOB_HEAD_KEYSPACE
+        ));
+        let turn = composed.next(row(None));
+        assert!(matches!(
+            turn,
+            Ok(Next::Call(IoCall::Read(ref reads))) if reads[0].0 == IMPORTED_OBJECT_KEYSPACE
+        ));
+        let turn = owner_answer(&mut composed, Some("in/object".to_string()));
+        assert!(matches!(
+            asked(&turn).as_blob(),
+            Some(BlobEffect::StatPlain { path, .. }) if path == "raw/object"
+        ));
+        assert_eq!(
+            composed.next(stat(true, version)).err(),
+            Some(CompleteUploadError::ObjectExists)
+        );
+        let calls = composed.abort();
+        assert_eq!(calls.len(), 1);
+        assert!(matches!(calls[0], IoCall::Child(_)));
+    }
+}
+
+#[test]
+fn mismatched_match_refused() {
+    // Missing head refuses If-Match before touching tenant storage and leaves the upload open.
+    let mut missing =
+        operation("{dir}{name}").with_if_match(ObjectIfMatch::Strong("112233".to_string()));
+    attach_plain(&mut missing, "raw/object", Ulid::from_parts(6, 6));
+    missing.marked = true;
+    let turn = missing.compose_blob();
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Read(ref reads))) if reads[0].0 == BLOB_HEAD_KEYSPACE
+    ));
+    assert_eq!(
+        missing.next(row(None)).err(),
+        Some(CompleteUploadError::PreconditionFailed)
+    );
+    let calls = missing.abort();
+    assert_eq!(calls.len(), 1);
+    assert!(matches!(calls[0], IoCall::Child(_)));
+
+    // A delete marker refuses `If-Match: *` before touching tenant storage.
+    let mut deleted = operation("{dir}{name}").with_if_match(ObjectIfMatch::Any);
+    deleted.compose_blob().unwrap();
+    deleted
+        .next(row(Some(head_pointer(Ulid::from_parts(5, 5)))))
+        .unwrap();
+    let tomb = BlobVersion::deleted(SystemTime::UNIX_EPOCH, UserId::default())
+        .to_bytes()
+        .unwrap();
+    assert_eq!(
+        deleted.next(row(Some(tomb))).err(),
+        Some(CompleteUploadError::PreconditionFailed)
+    );
+
+    // A mismatched strong ETag refuses before any owner lookup or backend write.
+    let mut bad =
+        operation("{dir}{name}").with_if_match(ObjectIfMatch::Strong("112233".to_string()));
+    attach_plain(&mut bad, "raw/object", Ulid::from_parts(6, 6));
+    bad.marked = true;
+    bad.compose_blob().unwrap();
+    bad.next(row(Some(head_pointer(Ulid::from_parts(5, 5)))))
+        .unwrap();
+    let turn = bad.next(row(Some(live_version())));
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Read(ref reads))) if reads[0].0 == BLOB_LOCATIONS_KEYSPACE
+    ));
+    let stored = etag_location(Ulid::from_parts(5, 5), &[0xaa, 0xbb, 0xcc]);
+    assert_eq!(
+        bad.next(row(Some(stored))).err(),
+        Some(CompleteUploadError::PreconditionFailed)
+    );
+    let calls = bad.abort();
+    assert_eq!(calls.len(), 1);
+    assert!(matches!(calls[0], IoCall::Child(_)));
+}
+
+#[test]
+fn unconditional_still_replaces() {
+    // An unconditional in-place upload skips head checks and replaces a versioned file.
+    let id = Ulid::from_parts(6, 6);
+    let mut upload = operation("{dir}{name}");
+    attach_plain(&mut upload, "raw/object", id);
+    let turn = upload.compose_blob();
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Read(ref reads))) if reads[0].0 == IMPORTED_OBJECT_KEYSPACE
+    ));
+    owner_answer(&mut upload, Some("in/object".to_string())).unwrap();
+    let turn = upload.next(stat(true, Some("v0")));
+    let turn = past_intent(&mut upload, turn);
+    assert!(!provider_condition(&turn));
+
+    // An unconditional composed upload also replaces its owned versioned path directly.
+    let mut composed = operation("{dir}{name}");
+    let turn = composed.compose_blob();
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Read(ref reads))) if reads[0].0 == IMPORTED_OBJECT_KEYSPACE
+    ));
+    owner_answer(&mut composed, Some("in/object".to_string())).unwrap();
+    let turn = composed.next(stat(true, Some("v0")));
+    let plain = plain_compose(&past_intent(&mut composed, turn));
+    assert_eq!(plain.path, "raw/object");
+    assert!(!plain.if_not_exists && !plain.exact);
+}
+
+#[test]
+fn satisfied_condition_continues() {
+    // A matching `If-Match` continues past the head check and replaces the versioned file.
+    let id = Ulid::from_parts(6, 6);
+    let mut upload =
+        operation("{dir}{name}").with_if_match(ObjectIfMatch::Strong("aabbcc".to_string()));
+    attach_plain(&mut upload, "raw/object", id);
+    let turn = upload.compose_blob();
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Read(ref reads))) if reads[0].0 == BLOB_HEAD_KEYSPACE
+    ));
+    upload
+        .next(row(Some(head_pointer(Ulid::from_parts(5, 5)))))
+        .unwrap();
+    upload.next(row(Some(live_version()))).unwrap();
+    let stored = etag_location(Ulid::from_parts(5, 5), &[0xaa, 0xbb, 0xcc]);
+    let turn = upload.next(row(Some(stored)));
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Read(ref reads))) if reads[0].0 == IMPORTED_OBJECT_KEYSPACE
+    ));
+    owner_answer(&mut upload, Some("in/object".to_string())).unwrap();
+    let turn = upload.next(stat(true, Some("v0")));
+    let turn = past_intent(&mut upload, turn);
+    assert!(!provider_condition(&turn));
+
+    // A create-only upload on a free path composes exclusively and refuses a path race.
+    let mut free = operation("{dir}{name}").create_only();
+    free.compose_blob().unwrap();
+    free.next(row(None)).unwrap();
+    owner_answer(&mut free, None).unwrap();
+    let turn = free.next(stat(false, None));
+    let plain = plain_compose(&past_intent(&mut free, turn));
+    assert_eq!(plain.path, "raw/object");
+    assert!(plain.if_not_exists && plain.exact);
+    let turn = free.next(taken());
+    let (_, turn) = past_drop(&mut free, turn);
+    assert_eq!(turn.err(), Some(CompleteUploadError::ObjectExists));
 }
