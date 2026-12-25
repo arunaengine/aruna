@@ -471,6 +471,8 @@ pub struct InstanceSummary {
     pub sealed_edit: Option<u64>,
     /// The in-progress checkpoint `(stage_id, generation)` this instance claims, if any.
     pub draft: Option<(Ulid, u64)>,
+    /// Whether an unfinished save holds the file; only a lookup by name tells it.
+    pub saving: bool,
 }
 
 /// One directory witness update applied to open directory instances after a mutation.

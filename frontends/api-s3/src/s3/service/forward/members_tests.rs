@@ -5,6 +5,8 @@
 
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
+use aruna_core::structs::storage::distribution::DataStrategy;
+use aruna_core::structs::storage::distribution::delegation::Payload;
 use http::{Extensions, HeaderMap, Method, Uri};
 use s3s::dto::{ETag, ETagCondition, GetObjectInput, PutObjectInput, StreamingBlob};
 use s3s::{S3, S3Request};
@@ -12,6 +14,7 @@ use s3s::{S3, S3Request};
 use aruna_ops_data::s3::object::delete::bulk::BulkDeleteEntry;
 
 use super::reads::STALE_HEADER;
+use crate::s3::auth::DelegatedRequest;
 use crate::s3::server::body::DeleteObjectsBody;
 use crate::tests::members::{BUCKET, Members, members};
 
@@ -1749,6 +1752,209 @@ async fn relay_replaces_metadata() {
     let (_, read) = read(&members, 1, "k/dst").await;
     let metadata = read.metadata.unwrap_or_default();
     assert_eq!(metadata.get("lab").map(String::as_str), Some("relay"));
+}
+
+/// Members whose node 2 holds a version of `q/src`, of which node 3 has only the record.
+async fn record_member(strategy: DataStrategy) -> (Members, String) {
+    let members = members(4, &["h", "p", "t"], 1).await;
+    put(&members, 2, "q/first", b"held").await;
+    let source = copy(&members, 2, ("q/first", "q/src"), Some(("lab", "spire")))
+        .await
+        .unwrap();
+    let version = source.version_id.unwrap();
+    members
+        .keep_record((2, 3, strategy), ("q/src", &version), b"held")
+        .await;
+    (members, version)
+}
+
+/// The HEAD of one version of `q/src` as node `on` gets it.
+async fn version_head(
+    members: &Members,
+    on: usize,
+    version: &str,
+) -> S3Request<s3s::dto::HeadObjectInput> {
+    let node = &members.nodes[on];
+    let input = s3s::dto::HeadObjectInput {
+        bucket: BUCKET.to_string(),
+        key: "q/src".to_string(),
+        version_id: Some(version.to_string()),
+        ..Default::default()
+    };
+    let user = members.user_on(on);
+    let head = request(input, Method::HEAD, user, node.bucket().await);
+    at(head, "q/src", &format!("versionId={version}"))
+}
+
+async fn head_version(members: &Members, on: usize, version: &str) -> s3s::dto::HeadObjectOutput {
+    let head = version_head(members, on, version).await;
+    let answer = members.nodes[on].service.head_object(head).await;
+    answer.unwrap().output
+}
+
+// A member with only the record of a version answers its HEAD as the holder does, and from the
+// record alone while the holder's S3 endpoint is away.
+#[tokio::test]
+async fn record_answers_head() {
+    let (mut members, version) = record_member(DataStrategy::Stream).await;
+    put(&members, 2, "q/src", b"newer bytes").await;
+    let held = head_version(&members, 2, &version).await;
+    assert!(held.e_tag.is_some() && held.metadata.is_some());
+    let here = head_version(&members, 3, &version).await;
+    assert_eq!(here.e_tag, held.e_tag);
+    assert_eq!(here.content_length, Some(4));
+    assert_eq!(here.metadata, held.metadata);
+    assert_eq!(here.version_id, held.version_id);
+    assert!(here.last_modified.is_some());
+
+    members.nodes[2].stop().await;
+    let alone = head_version(&members, 3, &version).await;
+    assert_eq!(alone.content_length, Some(4));
+    assert_eq!(alone.version_id, held.version_id);
+}
+
+// Another member that asks this one gets a miss, so that it asks the coordinator for the ETag.
+#[tokio::test]
+async fn record_misses_delegated() {
+    let (members, version) = record_member(DataStrategy::Stream).await;
+    // The coordinator is asked first, so a read of just this copy gets what the record says.
+    for copy_read in [false, true] {
+        let mut head = version_head(&members, 3, &version).await;
+        head.extensions.insert(DelegatedRequest {
+            issuer: members.nodes[0].node_id(),
+            nonce: [6; 16],
+            payload: Payload::Framed { checksum: None },
+            copy_read,
+            share: None,
+        });
+        let answer = members.nodes[3].service.head_object(head).await;
+        let missed = answer.map_err(|error| error.code().clone()).err();
+        let expected = (!copy_read).then_some(s3s::S3ErrorCode::NoSuchVersion);
+        assert_eq!(missed, expected, "copy read {copy_read}");
+    }
+}
+
+/// Copies one version of `q/src` on node 3 to `key`.
+async fn copy_version(
+    members: &Members,
+    version: &str,
+    key: &str,
+    (matching, changed): (Option<&ETag>, Option<&ETag>),
+) -> Result<s3s::dto::CopyObjectOutput, s3s::S3ErrorCode> {
+    let node = &members.nodes[3];
+    let input = s3s::dto::CopyObjectInput::builder()
+        .bucket(BUCKET.to_string())
+        .key(key.to_string())
+        .copy_source(source_version(version))
+        .copy_source_if_match(matching.cloned().map(ETagCondition::ETag))
+        .copy_source_if_none_match(changed.cloned().map(ETagCondition::ETag))
+        .build()
+        .unwrap();
+    let copy = request(input, Method::PUT, members.user_on(3), node.bucket().await);
+    let copied = node.service.copy_object(copy).await;
+    copied
+        .map(|response| response.output)
+        .map_err(|error| error.code().clone())
+}
+
+fn source_version(version: &str) -> s3s::dto::CopySource {
+    s3s::dto::CopySource::Bucket {
+        bucket: BUCKET.into(),
+        key: "q/src".into(),
+        version_id: Some(version.into()),
+    }
+}
+
+/// The refusal of a part copied from one version of `q/src` on node 3, if any.
+async fn part_refusal(
+    members: &Members,
+    version: &str,
+    (matching, changed): (Option<&ETag>, Option<&ETag>),
+) -> Option<s3s::S3ErrorCode> {
+    let (node, key) = (&members.nodes[3], "t/parts");
+    let part = s3s::dto::UploadPartCopyInput::builder()
+        .bucket(BUCKET.to_string())
+        .key(key.to_string())
+        .copy_source(source_version(version))
+        .copy_source_if_match(matching.cloned().map(ETagCondition::ETag))
+        .copy_source_if_none_match(changed.cloned().map(ETagCondition::ETag))
+        .part_number(1)
+        .upload_id(create_upload(members, 3, key).await)
+        .build()
+        .unwrap();
+    let part = request(part, Method::PUT, members.user_on(3), node.bucket().await);
+    let copied = node.service.upload_part_copy(part).await;
+    copied.err().map(|error| error.code().clone())
+}
+
+// The same member copies that version to a key it coordinates or another node does, whole or as a
+// part, under the conditions a holder checks, also when it keeps the bytes it reads.
+#[tokio::test]
+async fn record_copies_here() {
+    for (strategy, key, home) in [
+        (DataStrategy::Stream, "t/dst", 3),
+        (DataStrategy::CopyOnUse, "t/dst", 3),
+        (DataStrategy::Stream, "a/dst", 0),
+    ] {
+        let (members, version) = record_member(strategy).await;
+        let tag = head_version(&members, 2, &version).await.e_tag.unwrap();
+        let other = ETag::Strong("other".into());
+        let (mut refusals, mut parts) = (Vec::new(), Vec::new());
+        for conditions in [
+            (Some(&tag), None),
+            (Some(&other), None),
+            (None, Some(&tag)),
+            (None, Some(&other)),
+            (None, None),
+        ] {
+            let copied = copy_version(&members, &version, key, conditions).await;
+            refusals.push(copied.err());
+            parts.push(part_refusal(&members, &version, conditions).await);
+        }
+        let refused = Some(s3s::S3ErrorCode::PreconditionFailed);
+        assert_eq!(
+            refusals,
+            [None, refused.clone(), refused, None, None],
+            "{strategy:?} to {key}"
+        );
+        assert_eq!(parts, refusals, "{strategy:?} as a part");
+        let (body, copied) = read(&members, 3, key).await;
+        assert_eq!(body, b"held");
+        assert_eq!(copied.e_tag, Some(tag));
+        assert_eq!(
+            origin_of(&members, home, key).await,
+            global_copy(&members, &version)
+        );
+    }
+}
+
+// A copy from bytes the member kept on an earlier read gets a file of its own: the kept one is
+// deleted when the member drops it.
+#[tokio::test]
+async fn copy_owns_bytes() {
+    use aruna_core::structs::storage::distribution::on_use::kept_copy;
+    use aruna_ops_data::s3::object::head::{HeadObjectInput, HeadObjectOperation};
+    let (members, version) = record_member(DataStrategy::CopyOnUse).await;
+    let node = &members.nodes[3];
+    let input = GetObjectInput {
+        version_id: Some(version.clone()),
+        ..get_input("q/src")
+    };
+    let get = request(input, Method::GET, members.user_on(3), node.bucket().await);
+    let output = node.service.get_object(get).await.unwrap().output;
+    assert!(output.e_tag.is_some());
+    assert_eq!(body_of(output.body).await, b"held");
+    copy_version(&members, &version, "t/dst", (None, None))
+        .await
+        .unwrap();
+    let head = HeadObjectOperation::new(HeadObjectInput {
+        bucket: BUCKET.to_string(),
+        key: "t/dst".to_string(),
+        version_id: None,
+    });
+    let head = aruna_runner::driver::drive(head, &node.context).await;
+    let location = head.unwrap().location.unwrap();
+    assert!(!kept_copy(&location), "{}", location.backend_path);
 }
 
 // A HEAD of a missing key the member keeps records of is a plain miss.

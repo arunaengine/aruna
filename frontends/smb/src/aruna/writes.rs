@@ -166,7 +166,7 @@ impl ArunaSmbBackend {
             (self.node_id, self.realm_id),
             node_routing(&self.driver),
         );
-        match drive(drain, &self.driver).await {
+        match drive_owned(drain, &self.driver).await {
             Ok(outcome) => outcome.ended,
             Err(error) => {
                 warn!(error = %error, "Failed to drain durable pending SMB closes");
@@ -700,7 +700,9 @@ impl ArunaSmbBackend {
         {
             rename = rename.with_parent_marker(put);
         }
-        drive(rename, &self.driver).await.map_err(vfs_failure)?;
+        drive_owned(rename, &self.driver)
+            .await
+            .map_err(vfs_failure)?;
         // The file instance at the destination tells its live identity and base version.
         let found = match open.kind {
             HandleKind::File => self.summary(open).await.ok().flatten(),

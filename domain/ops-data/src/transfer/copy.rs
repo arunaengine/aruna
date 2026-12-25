@@ -38,6 +38,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::backend_import::WritePrecondition;
 use aruna_core::structs::storage::blob::{BackendLocation, BucketInfo};
 use aruna_core::structs::storage::bucket_metadata::strip_release_keys;
+use aruna_core::structs::storage::distribution::on_use::kept_copy;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::format::EncodingClass;
 use aruna_core::structs::storage::global_id::GlobalId;
@@ -213,7 +214,8 @@ impl Operation for CopyObjectOperation {
                     bucket: input.source_bucket.clone(),
                     key: input.source_key.clone(),
                     version_id: input.source_version_id,
-                });
+                })
+                .with_records();
                 self.step = CopyStep::Head;
                 Ok(Next::Call(IoCall::child(head)))
             }
@@ -327,11 +329,14 @@ impl CopyObjectOperation {
         let (location, metadata) = (head.location.as_ref(), head.source_metadata.as_ref());
         let modified = source_modified(head.version_created_at, location, metadata);
         let etag = source_etag(location, metadata);
-        evaluate_source_conditions(&input.conditions, etag.as_deref(), modified, true)?;
+        // A record-only version of a distributed bucket is read through a holder, never kept. Its
+        // record names no ETag, so the conditions wait for the holder's answer.
+        let record_only = (head.source_binding.as_ref()).is_some_and(record_only);
+        if !record_only {
+            evaluate_source_conditions(&input.conditions, etag.as_deref(), modified, true)?;
+        }
         let stamp = self.stamp;
         self.step = CopyStep::Finish;
-        // A record-only version of a distributed bucket is read through a holder, never kept.
-        let record_only = (head.source_binding.as_ref()).is_some_and(record_only);
         if head.location.is_none() && input.references == CopyReferences::Preserve && !record_only {
             let keep = KeepReferenceOperation::new(
                 input,
@@ -426,7 +431,7 @@ impl Operation for ReadCopyOperation {
         let source = result.child::<GetObjectResult, GetObjectError>()??;
         let (location, metadata) = (source.location.as_ref(), source.source_metadata.as_ref());
         let modified = source_modified(source.info.version_created_at, location, metadata);
-        let etag = source_etag(location, metadata);
+        let etag = source_etag(location, metadata).or_else(|| source.info.etag.clone());
         evaluate_source_conditions(&self.conditions, etag.as_deref(), modified, true)?;
         Ok(Next::Done(source))
     }
@@ -442,7 +447,7 @@ impl ReadCopyOperation {
     ) -> Self {
         Self {
             buckets: [input.bucket.clone(), dest_bucket.to_string()],
-            read: Some(ReadSourceOperation::new(input, restrictions, token)),
+            read: Some(ReadSourceOperation::new(input, restrictions, token).under(conditions)),
             conditions: conditions.clone(),
         }
     }
@@ -528,7 +533,8 @@ impl Operation for CopyBytesOperation {
                     node_id: input.node_id,
                 };
                 let restrictions = input.source_auth_context.path_restrictions.clone();
-                let read = ReadSourceOperation::new(source, restrictions, self.token.take());
+                let read = ReadSourceOperation::new(source, restrictions, self.token.take())
+                    .under(&self.input.conditions);
                 self.step = BytesStep::Source;
                 Ok(Next::Call(IoCall::child(read)))
             }
@@ -629,12 +635,13 @@ impl CopyBytesOperation {
         // A copy is never a release, even of a release crate.
         strip_release_keys(&mut metadata);
         // Bytes the destination's backend already holds in the destination's encoding are
-        // adopted; another encoding gets its own copy. A key under a backend import folder
-        // streams, so its file appears at the folder's path.
+        // adopted, except a kept copy, which the member may delete. A key under a backend import
+        // folder streams, so its file appears at the folder's path.
         let (bucket, key) = (&input.dest_bucket, &input.dest_key);
         let plain = routing.plain_target(bucket, key, Ulid::nil()).is_some();
         let adopt = source.location.clone().filter(|location| {
             !plain
+                && !kept_copy(location)
                 && !self.dest_encrypted
                 && location.format.bucket_key().is_none()
                 && resolve_backend(&routing, bucket, key).is_ok_and(|resolved| {

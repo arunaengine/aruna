@@ -202,6 +202,7 @@ fn renamed_instance(base: Option<Ulid>, life_id: Ulid) -> InstanceSummary {
         allows_delete: true,
         sealed_edit: None,
         draft: None,
+        saving: false,
     }
 }
 

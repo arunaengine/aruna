@@ -199,6 +199,32 @@ async fn pending_mutation_handoff() {
 }
 
 #[tokio::test]
+async fn lookup_shows_save() {
+    let (_folder, handle) = booted().await;
+    let instance_id = opened(&handle, request("a.txt", committed(), reader())).await;
+    let saving = || async {
+        let (scope, key) = (scope(), "a.txt".to_string());
+        let lookup = VfsEffect::LookupInstance { scope, key };
+        match handle.execute(lookup).await {
+            VfsEvent::Instance(Some(summary)) => summary.saving,
+            answer => panic!("unexpected answer {answer:?}"),
+        }
+    };
+    assert!(!saving().await);
+    let attempt_id = Ulid::generate();
+    let begin = VfsEffect::BeginAttempt {
+        scope: scope(),
+        attempt_id,
+        instances: vec![instance_id],
+    };
+    handle.execute(begin).await;
+    assert!(saving().await);
+    let finish = VfsEffect::FinishAttempt { attempt_id };
+    handle.execute(finish).await;
+    assert!(!saving().await);
+}
+
+#[tokio::test]
 async fn share_conflict_symmetric() {
     let (_folder, handle) = booted().await;
     let writer = ShareMode {

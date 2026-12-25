@@ -8,6 +8,7 @@ use super::*;
 use crate::s3::object::delete::DeleteIfMatch;
 use crate::s3::object::put::test::{asked, event, read_spaces, values, written};
 use aruna_core::calls::ChildOutcome;
+use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, DELETE_TRAIL_KEYSPACE,
 };
@@ -891,6 +892,37 @@ fn records_written_hash() {
     let turn = operation.next(fenced(Ok(Fenced::Written)));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
     assert_eq!(operation.state, PutObjectState::Publish);
+}
+
+#[test]
+fn ahead_intent_refused() {
+    // Bytes written ahead may still lose their version, so no import takes their file over.
+    for ahead in [false, true] {
+        let mut operation = operation(DEFAULT_PATTERN);
+        begin(&mut operation).unwrap();
+        past_intent(&mut operation).unwrap();
+        let id = operation.version_id.unwrap();
+        let path = format!("raw/x/one.csv~{id}");
+        let written = event(Event::blob(BlobEvent::PlainWritten {
+            location: written_at(path.clone(), id),
+            version: None,
+            etag: None,
+        }));
+        let mut ids = IdMint::new(1);
+        let turn = match ahead {
+            true => operation.write_ahead(Some(written), (1, &mut ids)),
+            false => match operation.next(written) {
+                Ok(Next::Call(call)) => Ok(Some(call)),
+                other => panic!("expected the stored hash, got {other:?}"),
+            },
+        };
+        let mut intent = operation.plain_intent().unwrap();
+        (intent.written, intent.refused) = (Some([7; 32]), ahead);
+        let key = intent_key(Ulid::from_bytes([4u8; 16]), &path, id);
+        let rows = intent_rows(&[key], &intent).unwrap();
+        let fence = FencedWrite::new(operation.rule_fence().unwrap(), rows);
+        assert_eq!(turn, Ok(Some(IoCall::child(fence))), "ahead {ahead}");
+    }
 }
 
 #[test]

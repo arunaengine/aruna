@@ -387,7 +387,7 @@ async fn cold_start_recovery() -> TestResult<()> {
 }
 
 /// The checkpoint files `chk-<stage>-<generation>.bin` in `stage_dir` and their stage ids.
-fn checkpoints(stage_dir: &Path) -> TestResult<Vec<(PathBuf, Ulid)>> {
+pub(super) fn checkpoints(stage_dir: &Path) -> TestResult<Vec<(PathBuf, Ulid)>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(stage_dir)? {
         let path = entry?.path();
@@ -408,7 +408,10 @@ fn checkpoints(stage_dir: &Path) -> TestResult<Vec<(PathBuf, Ulid)>> {
 
 /// Opens a fresh file server state on the seed's stage folder, as a restarted node does, and
 /// runs the startup recovery against the seed's storage.
-async fn cold_start(mounts: &Mounts, stage_dir: &Path) -> TestResult<(DriverContext, ColdStart)> {
+pub(super) async fn cold_start(
+    mounts: &Mounts,
+    stage_dir: &Path,
+) -> TestResult<(DriverContext, ColdStart)> {
     let vfs = VfsHandle::open(VfsConfig {
         stage_dir: stage_dir.to_path_buf(),
         node_stage_bytes: 1 << 30,
@@ -563,7 +566,7 @@ async fn replaced_base_frees() -> TestResult<()> {
 }
 
 /// The name and reason of every stage recovery keeps for the test bucket.
-async fn kept_stages(mounts: &Mounts) -> TestResult<Vec<String>> {
+pub(super) async fn kept_stages(mounts: &Mounts) -> TestResult<Vec<String>> {
     kept_for(mounts, &mounts.keys).await
 }
 
@@ -588,6 +591,65 @@ async fn smb_shows(client: &mut SmbClient, name: &str, data: &[u8]) -> bool {
     };
     let read = client.read_all(file, data.len()).await;
     client.close(file).await.is_ok() && read.is_ok_and(|read| read == data)
+}
+
+/// Creates `name` over SMB, writes `data` unless it is empty, and moves it to `target` if named.
+async fn smb_creates(
+    client: &mut SmbClient,
+    (name, target): (&str, Option<&str>),
+    data: &[u8],
+) -> TestResult<()> {
+    let file = (client.open(name, WRITER, FILE_CREATE, NOT_DIRECTORY)).await?;
+    if !data.is_empty() {
+        client.write(file, 0, data).await?;
+    }
+    if let Some(target) = target {
+        client.rename(file, target, false).await?;
+    }
+    client.close(file).await
+}
+
+// The share shows an upload over S3 also for a file that was saved over the share before.
+#[tokio::test]
+async fn upload_after_save() -> TestResult<()> {
+    let mounts = Mounts::start(true, None).await?;
+    let result = upload_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn upload_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.smb.ok_or("no SMB listener")?;
+    let mut client = SmbClient::login(address, &mounts.keys, BUCKET).await?;
+    for (name, data) in [("saved.txt", b"saved".as_slice()), ("empty.txt", b"")] {
+        smb_creates(&mut client, (name, None), data).await?;
+        assert_eq!(mounts.get(name).await?, data);
+        mounts.put(name, b"uploaded over S3").await?;
+        let shown = smb_shows(&mut client, name, b"uploaded over S3").await;
+        assert!(shown, "{name} still shows the save");
+    }
+    Ok(())
+}
+
+// A new file may take the name of a deleted one before it is saved.
+#[tokio::test]
+async fn rename_onto_deleted() -> TestResult<()> {
+    let mounts = Mounts::start(true, None).await?;
+    let result = onto_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn onto_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.smb.ok_or("no SMB listener")?;
+    let mut client = SmbClient::login(address, &mounts.keys, BUCKET).await?;
+    for (name, data) in [("saved.txt", b"saved".as_slice()), ("empty.txt", b"")] {
+        mounts.put(name, b"old").await?;
+        mounts.delete(name).await?;
+        smb_creates(&mut client, ("new.txt", Some(name)), data).await?;
+        assert_eq!(mounts.get(name).await?, data, "{name}");
+    }
+    Ok(())
 }
 
 /// An SMB edit whose file S3 replaced meanwhile is refused and kept for recovery; the share then
@@ -660,7 +722,7 @@ async fn stopped_steps(mounts: &Mounts) -> TestResult<()> {
 }
 
 /// Opens `name` over SMB, writes `data` at its offset and leaves the file open.
-async fn smb_edit(
+pub(super) async fn smb_edit(
     smb: &ArunaSmbBackend,
     scope: &Scope,
     name: &str,
@@ -959,7 +1021,7 @@ async fn saved_steps(mounts: &Mounts) -> TestResult<()> {
 }
 
 /// The NFS backend, its caller and the open `shared.txt` of a writer, which saves `data`.
-async fn nfs_writer(
+pub(super) async fn nfs_writer(
     mounts: &Mounts,
     context: Arc<DriverContext>,
     mount: &MountView,

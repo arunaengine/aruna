@@ -111,6 +111,7 @@ fn instance() -> InstanceSummary {
         allows_delete: true,
         sealed_edit: Some(3),
         draft: None,
+        saving: false,
     }
 }
 

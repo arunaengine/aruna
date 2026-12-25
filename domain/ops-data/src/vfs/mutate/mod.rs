@@ -31,7 +31,7 @@ use aruna_core::structs::storage::vfs::{
     decode_handle_id, encode_handle_id,
 };
 use aruna_core::types::{Key, Value};
-use aruna_core::vfs_effects::{VfsEvent, WitnessUpdate};
+use aruna_core::vfs_effects::{InstanceSummary, VfsEvent, WitnessUpdate};
 use ulid::Ulid;
 
 fn bucket_of(context: &VfsAccessContext) -> Result<String, VfsError> {
@@ -87,15 +87,21 @@ fn head_page(bucket: &str, below: &str, after: Option<Key>) -> Result<IoCall, Vf
 }
 
 /// An open whose holders do not all share delete access refuses a removal or a move; an SMB
-/// handle that is the sole open on the file may still rename itself.
-fn share_checked(result: IoResult, own_smb: bool) -> Result<(), VfsError> {
+/// handle that is the sole open on the file may still rename itself. A file that is being saved
+/// answers `saving`, since the save commits under the name it started with.
+fn share_checked(
+    result: IoResult,
+    own_smb: bool,
+    saving: VfsError,
+) -> Result<Option<InstanceSummary>, VfsError> {
     match vfs_event(result)? {
         VfsEvent::Instance(Some(summary))
             if !summary.allows_delete && !(own_smb && summary.open_count <= 1) =>
         {
             Err(VfsError::ShareViolation)
         }
-        VfsEvent::Instance(_) => Ok(()),
+        VfsEvent::Instance(Some(summary)) if summary.saving => Err(saving),
+        VfsEvent::Instance(found) => Ok(found),
         other => Err(unexpected(&other)),
     }
 }
@@ -359,6 +365,10 @@ fn moved_handle(
     if let Some(handle_id) = input.handle_id {
         let row = at(8);
         plan.guard(&VfsKey::Handle(scope.clone(), handle_id), row.clone())?;
+        // A checkpoint stored since the caller looked has to move too, so the caller comes back.
+        if input.stage.is_none() {
+            plan.guard(&VfsKey::LiveStage(scope.clone(), handle_id), None)?;
+        }
         if let Some(VfsHandleRow::Live(mut live)) = record_of::<VfsHandleRow>(row.as_ref())? {
             let position = aruna_core::structs::storage::vfs::CookiePosition {
                 directory_key: split_parent(&from).unwrap_or_default().0.to_string(),

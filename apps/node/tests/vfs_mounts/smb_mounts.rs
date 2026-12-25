@@ -50,6 +50,13 @@ async fn roundtrip_steps(mounts: &Mounts) -> TestResult<()> {
         "FLUSH published to S3"
     );
 
+    // A new file is stored also when nothing was written to it.
+    let empty = client
+        .open("empty.txt", WRITER, FILE_CREATE, NOT_DIRECTORY)
+        .await?;
+    client.close(empty).await?;
+    assert!(mounts.exists("empty.txt").await, "the new file is stored");
+
     // An unpublished file renamed over a committed name replaces it atomically.
     mounts.put("target.bin", b"live target").await?;
     let staged = b"fresh staged bytes".to_vec();
@@ -152,7 +159,12 @@ async fn dropped_steps(mounts: &Mounts, close: bool) -> TestResult<()> {
         drop_publishing(context, backend.flush(&scope, handle)).await?;
         tokio::time::timeout(WAIT_CAP, backend.flush(&scope, handle)).await??;
     }
-    assert_eq!(mounts.get("saved.txt").await?, b"first");
+    // The open does not wait for the bytes of the dropped close, so they may still be on the way.
+    wait_until("the dropped save ends", WAIT_CAP, || async {
+        let saved = mounts.get("saved.txt").await;
+        saved.is_ok_and(|saved| saved == b"first")
+    })
+    .await?;
     backend.write(&scope, handle, write(b"later")).await?;
     tokio::time::timeout(WAIT_CAP, backend.close(&scope, handle)).await??;
     assert_eq!(mounts.get("saved.txt").await?, b"later");

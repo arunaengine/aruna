@@ -133,7 +133,9 @@ impl Operation for VfsRemoveOperation {
                 self.call(RemoveStep::Share, vfs_call(lookup))
             }
             RemoveStep::Share => {
-                share_checked(result, false)?;
+                // A final delete of a close keeps its obligation on this error and comes back.
+                let saving = VfsError::Unavailable("the file is being saved".to_string());
+                share_checked(result, false, saving)?;
                 if self.input.kind == HandleKind::File {
                     return self.read_rows();
                 }
