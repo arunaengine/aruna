@@ -190,6 +190,32 @@ fn changed_row_kept() {
 }
 
 #[test]
+fn replaced_version_goes() {
+    // A new file took the path before the release ran. The purged backend version still goes,
+    // without the row of the new one; without versions the file there is the new one and stays.
+    let row = ImportedObject::written(Ulid::from_parts(9, 9), "in/a.csv".to_string(), 3, None);
+    let row: Value = row.to_bytes().unwrap().into();
+    let read = |file: ReleaseFile| {
+        let mut release = ReleaseClaimedOperation::new(file.clone(), file.claim().unwrap());
+        let turn = release.row_read(Some(row.clone()));
+        (release.observed, turn)
+    };
+    let purged = ReleaseFile {
+        purged: true,
+        ..file()
+    };
+    let (observed, turn) = read(purged.clone());
+    assert!(observed.is_none() && matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let unversioned = ReleaseFile {
+        version: String::new(),
+        ..purged
+    };
+    for kept in [unversioned, file()] {
+        assert_eq!(read(kept).1, Ok(Next::Done(Released::Kept)));
+    }
+}
+
+#[test]
 fn purged_row_waits() {
     // The row of a purged file waits for what the provider shows at its path.
     let purged = ReleaseFile {

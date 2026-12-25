@@ -676,14 +676,13 @@ impl ReleaseClaimedOperation {
 
     fn row_read(&mut self, observed: Option<Value>) -> Turn<Released> {
         let row = imported_row(&observed)?;
-        self.observed = observed;
+        let other = (row.as_ref()).is_some_and(|row| row.version_id != self.file.version_id);
         // Another write took the path, so the file there is not the renamed one.
-        if row
-            .as_ref()
-            .is_some_and(|row| row.version_id != self.file.version_id)
-        {
+        if other && (self.file.version.is_empty() || !self.file.purged) {
             return Ok(Next::Done(Released::Kept));
         }
+        // A purged one still goes by its exact version, and the row of the other write stays.
+        self.observed = observed.filter(|_| !other);
         self.etag = row.and_then(|row| row.etag);
         let referenced = ReferencedOperation::new(&self.file);
         self.call(ClaimedStep::Referenced, IoCall::child(referenced))
