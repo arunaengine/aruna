@@ -586,13 +586,13 @@ enum PrepareStep {
     Failed(String),
 }
 
-/// Restricts catalog tools to the versions resolved by the source run when resuming a composed
-/// workflow so newly imported tool versions cannot invalidate cached step digests.
+/// Restricts catalog tools to the versions that an earlier attempt of the run or the run it
+/// resumes used, so newly imported tool versions cannot invalidate cached step digests.
 pub(super) fn filter_tools(
     record: &WorkflowRunRecord,
     mut tools: Vec<ToolRecord>,
 ) -> Vec<ToolRecord> {
-    if record.resumes_run_id.is_some() && !record.used_tools.is_empty() {
+    if !record.used_tools.is_empty() {
         let pinned: std::collections::BTreeSet<&(String, String)> =
             record.used_tools.iter().collect();
         tools.retain(|tool| pinned.contains(&(tool.tool_id.clone(), tool.version.clone())));

@@ -386,6 +386,11 @@ async fn follows_lineage() {
     let pinned = super::super::run::filter_tools(&resumed, vec![tool("1"), tool("2")]);
     assert_eq!(pinned.len(), 1);
     assert_eq!(pinned[0].version, "1");
+    // A further attempt of the same run keeps its versions too.
+    let mut again = resumed.clone();
+    again.resumes_run_id = None;
+    let pinned = super::super::run::filter_tools(&again, vec![tool("1"), tool("2")]);
+    assert_eq!(pinned.len(), 1);
     let unpinned = super::super::run::filter_tools(&repeated, vec![tool("1"), tool("2")]);
     assert_eq!(unpinned.len(), 2);
 
