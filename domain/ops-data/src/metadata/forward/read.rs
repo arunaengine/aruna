@@ -36,7 +36,10 @@ pub(super) fn keep_status(
     let current_exact = current
         .as_ref()
         .is_some_and(|status| status.dataset_revision == expected_revision);
-    if current.is_none() || incoming_exact && !current_exact {
+    let newer = current
+        .as_ref()
+        .is_none_or(|status| !current_exact && incoming.dataset_revision > status.dataset_revision);
+    if incoming_exact && !current_exact || newer {
         *current = Some(incoming);
     }
 }
