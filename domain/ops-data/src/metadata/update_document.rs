@@ -586,8 +586,8 @@ impl Operation for UpdateCommitOperation {
 
 impl UpdateCommitOperation {
     fn updated_record(&self, mut record: MetadataRegistryRecord) -> MetadataRegistryRecord {
-        // Readers take the newest record by time and the newest graph by event id, so the time is
-        // that of the event and never below the time of the record before.
+        // The event id decides which record and graph are the newest. The time is that of the event
+        // and never below the time of the record before.
         record.updated_at_ms = (record.updated_at_ms).max(self.event_id.timestamp_ms());
         record
     }
