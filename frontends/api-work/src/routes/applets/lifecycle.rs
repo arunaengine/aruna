@@ -423,8 +423,8 @@ pub async fn set_embedding(
 **Behavior**
 - `expiry_days` is how long the files of guests are kept. They are deleted for good at the
   earliest that many days after the upload, and never before the days were shown for as long.
-- `guest_deletion_at` in the answer for an applet is the first moment of a deletion. The host node
-  sets it within minutes after guests are switched on.
+- `guest_deletion_at` in the answer for an applet is the first moment of a deletion. It is
+  set as soon as guests are switched on.
 - A lower number counts from the moment it is shown; until then the earlier number holds. A higher
   number holds at once. With guests switched off, the last number goes on. 0 days are refused.
 - Files stay while a release pins them, an unfinished run names files of the guest, or the
