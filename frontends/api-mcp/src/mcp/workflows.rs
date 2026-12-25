@@ -490,7 +490,8 @@ impl McpServer {
         State(self.state.clone())
     }
 
-    /// The caller, once the realm deny policies allow the tool; the handler checks the rest.
+    /// The caller, once the policies of the realm and the named groups allow the tool; the handler
+    /// checks the rest.
     pub(super) async fn checked<T: Serialize>(
         &self,
         parts: &http::request::Parts,

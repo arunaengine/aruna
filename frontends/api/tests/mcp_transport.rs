@@ -1462,3 +1462,223 @@ async fn group_policy_stops() {
     task.await.unwrap().unwrap();
     fixture.net.shutdown().await;
 }
+
+/// Writes `rules` as the policies of `group_id`, which `owner` administers.
+async fn write_rules(
+    fixture: &Fixture,
+    (group_id, owner): (Ulid, UserId),
+    rules: Vec<RequestPolicy>,
+) {
+    let realm_id = fixture.actor.realm_id;
+    let mut auth = GroupAuthorizationDocument::default_group_doc(owner, realm_id, group_id);
+    auth.policies = rules;
+    let group = Group {
+        display_name: "Owners".to_string(),
+        group_id,
+        realm_id,
+        roles: auth.roles.keys().copied().collect(),
+        owner,
+    };
+    let key = group_id.to_bytes().to_vec();
+    let auth = auth.to_bytes(&fixture.actor).unwrap();
+    write_value(&fixture.state, AUTH_KEYSPACE, key.clone(), auth).await;
+    let group = group.to_bytes(&fixture.actor).unwrap();
+    write_value(&fixture.state, GROUP_KEYSPACE, key, group).await;
+}
+
+/// Stores a workflow, a run, an automation, its firing and an applet of `group_id`, all under
+/// `id`.
+async fn write_owned(fixture: &Fixture, (group_id, created_by): (Ulid, UserId), id: Ulid) {
+    use aruna_core::applet::record as applet;
+    use aruna_core::automation::keys::{firing_key, index_key, record_key};
+    use aruna_core::automation::{firing, record as automation};
+    use aruna_core::keyspaces::{
+        APPLETS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, AUTOMATIONS_KEYSPACE, WORKFLOW_KEYSPACE,
+        WORKFLOW_RUN_KEYSPACE,
+    };
+    use aruna_core::structs::execution::workflow::{
+        StoredWorkflowLanguage, WorkflowRecord, WorkflowVisibility, workflow_key,
+    };
+    use aruna_core::structs::execution::workflow_run::{
+        CacheScope, RunState, WorkflowRunRecord, run_key,
+    };
+    let (node_id, realm_id) = (fixture.actor.node_id, fixture.actor.realm_id);
+    let workflow = WorkflowRecord {
+        workflow_id: id,
+        group_id,
+        name: "workflow".to_string(),
+        description: None,
+        language: StoredWorkflowLanguage::Cwl,
+        visibility: WorkflowVisibility::Group,
+        version_count: 1,
+        edam_formats: Vec::new(),
+        created_by,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        automation_id: None,
+    };
+    let run = WorkflowRunRecord {
+        run_id: id,
+        realm_id,
+        group_id,
+        workflow_id: id,
+        workflow_name: "workflow".to_string(),
+        version: 1,
+        lineage: id,
+        state: RunState::Succeeded,
+        node_id,
+        created_by,
+        created_at_ms: 1,
+        finished_at_ms: Some(2),
+        error: None,
+        values_json: "{}".to_string(),
+        inputs_json: None,
+        output: None,
+        outputs: Vec::new(),
+        provenance_crate: false,
+        provenance_document_id: None,
+        provenance_status: None,
+        last_event_seq: 0,
+        local_only: false,
+        origin: None,
+        parent_job_id: None,
+        claim_token_digest: None,
+        attempts: 1,
+        steps: Vec::new(),
+        resumes_run_id: None,
+        repeats_run_id: None,
+        cache_scope: CacheScope::Run,
+        placement_site: None,
+        protected: false,
+        started_at_ms: None,
+        secrets: Default::default(),
+        path_restrictions: None,
+        captured_remote: Vec::new(),
+        directory_pins: Vec::new(),
+        directory_roots: Vec::new(),
+        used_tools: Vec::new(),
+        limits: None,
+        automation: None,
+        applet: None,
+        session: None,
+    };
+    let automation = automation::Automation {
+        automation_id: id,
+        group_id,
+        name: "automation".to_string(),
+        description: String::new(),
+        host_node: node_id,
+        lifecycle: automation::Lifecycle::Draft,
+        pause_reason: None,
+        spec: automation::Spec::default(),
+        pending: None,
+        account: None,
+        role_id: None,
+        approved_by: None,
+        approved_at_ms: None,
+        created_by,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        revision: 1,
+        identity_synced_revision: 0,
+        workflow_id: None,
+    };
+    let trigger = firing::TriggerPayload::Manual {
+        values_json: "{}".to_string(),
+        actor: created_by,
+    };
+    let firing = firing::Firing::new(id, id, group_id, 1, &automation.spec, trigger, 1);
+    let applet = applet::Applet {
+        applet_id: id,
+        group_id,
+        name: "applet".to_string(),
+        slug: "applet".to_string(),
+        host: "applet.example.org".to_string(),
+        repository: None,
+        host_node: node_id,
+        lifecycle: applet::Lifecycle::Private,
+        access: applet::Access::Private,
+        live: None,
+        versions: Vec::new(),
+        drafts: Vec::new(),
+        grants: Default::default(),
+        embedding: Default::default(),
+        guests: None,
+        domains: Vec::new(),
+        pending: None,
+        account: None,
+        role_id: None,
+        visitor_salt: [1; 32],
+        created_by,
+        created_at_ms: 1,
+        revision: 1,
+        automations: Vec::new(),
+    };
+    let runs = AUTOMATION_RUNS_KEYSPACE;
+    for (key_space, key, value) in [
+        (WORKFLOW_KEYSPACE, workflow_key(id), workflow.to_bytes()),
+        (WORKFLOW_RUN_KEYSPACE, run_key(id), run.to_bytes()),
+        (AUTOMATIONS_KEYSPACE, record_key(id), automation.to_bytes()),
+        (runs, firing_key(id, id), firing.to_bytes()),
+        (runs, index_key(id), Ok(id.to_bytes().to_vec())),
+        (APPLETS_KEYSPACE, applet::applet_key(id), applet.to_bytes()),
+    ] {
+        write_value(&fixture.state, key_space, key.to_vec(), value.unwrap()).await;
+    }
+}
+
+// The policies of a group reach each tool that names the group or something it owns. What the
+// caller cannot see is not found, whatever its group's policies say.
+#[tokio::test]
+async fn owner_policy_stops() {
+    let fixture = setup_fixture().await;
+    let (url, shutdown, task) = start_server(fixture.state.clone()).await;
+    let client = connect(&url, &fixture.token).await;
+    let stranger = UserId::local(Ulid::from_bytes([51u8; 16]), fixture.actor.realm_id);
+    let own = (fixture.group_id, fixture.actor.user_id);
+    let other = (Ulid::from_bytes([52u8; 16]), stranger);
+    let owned = |id: u8| {
+        let id = Ulid::from_bytes([id; 16]);
+        [
+            (
+                "inspect_workflow",
+                json!({ "workflow_id": id, "version": "1" }),
+            ),
+            ("get_workflow_run", json!({ "run_id": id })),
+            ("automation_get", json!({ "automation_id": id })),
+            ("automation_get_firing", json!({ "firing_id": id })),
+            ("applet_get", json!({ "applet_id": id })),
+        ]
+    };
+    write_owned(&fixture, own, Ulid::from_bytes([53u8; 16])).await;
+    write_owned(&fixture, other, Ulid::from_bytes([54u8; 16])).await;
+    write_rules(&fixture, other, Vec::new()).await;
+    let mut calls = owned(53).to_vec();
+    calls.extend([
+        ("get_group", json!({ "group_id": own.0 })),
+        ("list_workflows", json!({ "group_id": own.0 })),
+        (
+            "create_workflow",
+            json!({ "body": { "group_id": own.0, "name": "a" } }),
+        ),
+        ("get_bucket_usage", json!({ "bucket": "mcp-data" })),
+    ]);
+    let names: Vec<&str> = calls.iter().map(|(tool, _)| *tool).collect();
+    let tools = || deny("operation.startsWith(\"mcp:\")");
+    // Policies of a group the calls do not name stop none of them.
+    for rules in [Vec::new(), tools()] {
+        write_rules(&fixture, other, rules).await;
+        assert!(forbidden(&client, &calls).await.is_empty());
+        for (tool, args) in owned(54) {
+            let hidden = code(&call(&client, tool, args).await);
+            assert_eq!(hidden, "Not found", "{tool}");
+        }
+    }
+    write_rules(&fixture, own, tools()).await;
+    assert_eq!(forbidden(&client, &calls).await, names);
+
+    client.cancel().await.unwrap();
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+    fixture.net.shutdown().await;
+}
