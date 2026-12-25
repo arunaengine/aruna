@@ -50,6 +50,13 @@ async fn roundtrip_steps(mounts: &Mounts) -> TestResult<()> {
         "FLUSH published to S3"
     );
 
+    // A new file is stored also when nothing was written to it.
+    let empty = client
+        .open("empty.txt", WRITER, FILE_CREATE, NOT_DIRECTORY)
+        .await?;
+    client.close(empty).await?;
+    assert!(mounts.exists("empty.txt").await, "the new file is stored");
+
     // An unpublished file renamed over a committed name replaces it atomically.
     mounts.put("target.bin", b"live target").await?;
     let staged = b"fresh staged bytes".to_vec();
