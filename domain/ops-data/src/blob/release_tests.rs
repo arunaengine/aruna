@@ -681,3 +681,38 @@ async fn counted(context: &DriverContext) -> Option<(u64, u64)> {
     let counts = BucketCounters::from_bytes(&row.unwrap()?).unwrap();
     Some((counts.objects, counts.logical_bytes))
 }
+
+// The last step removes a claim only as it left it, for a kept file and for a forgotten one.
+#[test]
+fn changed_claim_stays() {
+    let mut release = ReleaseRenamedOperation::new(file());
+    release.first().unwrap();
+    release.next(IoResult::Values(vec![None])).unwrap();
+    release
+        .next(IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true))))
+        .unwrap();
+    release.next(IoResult::Done).unwrap();
+    let Ok(Next::Call(clear)) =
+        release.next(IoResult::Child(ChildOutcome::new(Ok::<_, MigrationError>(
+            Released::Kept,
+        ))))
+    else {
+        panic!("expected the held claim delete");
+    };
+    assert_eq!(
+        child_changes(clear, |_| Some(Value::from(DELETING.to_vec()))),
+        RowChanges::default()
+    );
+
+    let mut unversioned = file();
+    unversioned.version.clear();
+    let claim = unversioned.claim().unwrap();
+    let mut forget = ForgetDeletedOperation::new(unversioned, claim);
+    let Ok(Next::Call(clear)) = forget.after_row() else {
+        panic!("expected the held tombstone delete");
+    };
+    assert_eq!(
+        child_changes(clear, |_| Some(Value::from(PENDING.to_vec()))),
+        RowChanges::default()
+    );
+}

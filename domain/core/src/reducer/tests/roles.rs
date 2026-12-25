@@ -389,3 +389,23 @@ fn known_removal_loses() {
         BTreeMap::from([(role_id, BTreeSet::from([users[2]]))])
     );
 }
+
+// The same holds for a realm, also when an event only adds the role.
+#[test]
+fn realm_administrator_stays() {
+    let document =
+        crate::structs::identity::realm::RealmAuthorizationDocument::default_realm_doc(realm_id());
+    let role = AdminRoleDefinition::from(document.roles.into_values().next().unwrap());
+    let role_id = role.role_id;
+    let mut state = realm_state();
+    state.apply(&create_realm_role(1, 1, role.clone())).unwrap();
+    state.apply(&add_realm_role(2, 2, role_id)).unwrap();
+    let mut changed = role;
+    changed.permissions.clear();
+    assert_eq!(
+        state.apply(&create_realm_role(3, 3, changed)),
+        Err(AdminDocumentError::AdministratorRole)
+    );
+    assert!(state.conflicts.is_empty());
+    assert_eq!(state.materialized_realm_roles(), BTreeSet::from([role_id]));
+}

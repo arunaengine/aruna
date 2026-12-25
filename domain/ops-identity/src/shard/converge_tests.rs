@@ -485,3 +485,13 @@ fn forgetting_names_marker() {
 fn config(nodes: &[NodeId]) -> RealmConfigDocument {
     bucket_realm(realm(), strategy_id(), nodes)
 }
+
+// A node that lost the shard meanwhile does not call it verified.
+#[test]
+fn departed_holder_open() {
+    let mut operation = with_holder();
+    let converged = Some((node(2), [1u8; 32]));
+    operation.next(child(Ok::<_, IoError>(converged))).unwrap();
+    let left = child(Ok::<bool, IoError>(false));
+    assert_eq!(operation.next(left), Ok(Next::Done(ShardVerdict::Open)));
+}

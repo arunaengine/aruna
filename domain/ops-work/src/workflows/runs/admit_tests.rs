@@ -265,3 +265,25 @@ fn queued_run_stays() {
     let kept = child_changes(drop(), |_| Some(queued.clone()));
     assert_eq!(kept, RowChanges::default());
 }
+
+// A run that was queued meanwhile stays when its first try finds no place.
+#[test]
+fn full_queue_keeps() {
+    let record = super::super::tests::sample_run();
+    let mut queued = record.clone();
+    queued.parent_job_id = Some(JobId::from_bytes([8; 16]));
+    let queued = ByteView::from(queued.to_bytes().unwrap());
+    let limit = Err::<SubmitJobResult, _>(SubmitJobError::ActiveJobLimit { limit: 1 });
+    let answer = IoResult::Child(aruna_core::calls::ChildOutcome::new(limit));
+
+    let mut reconcile =
+        ReconcileRunOperation::new(record.run_id, (holders().0, RealmId([1; 32])), false, None);
+    reconcile.step = ReconcileStep::SubmitJob(Box::new(record.clone()));
+    let Ok(Next::Call(drop)) = reconcile.next(answer) else {
+        panic!("expected the held rollback");
+    };
+    assert_eq!(
+        child_changes(drop, |_| Some(queued.clone())),
+        RowChanges::default()
+    );
+}
