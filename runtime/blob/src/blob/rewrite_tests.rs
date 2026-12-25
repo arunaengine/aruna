@@ -796,18 +796,24 @@ async fn replacement_keeps_cleanup() {
     };
     let target =
         ResolvedBackend::new(BackendRef::Group(backend_id), None).with_encryption(Some(plan));
+    let source = plain(&handler, b"plain bytes for a new encryption").await;
     let before = keyspace_count(&storage, BLOB_CLEANUP_KEYSPACE).await;
 
-    let event = rewritten(&handler, sealed, Some(lease), target, true).await;
+    let replaced = rewritten(&handler, sealed, Some(lease), target.clone(), true).await;
+    let encrypted = rewritten(&handler, source, None, target, false).await;
     server.abort();
     net.shutdown().await;
 
-    let BlobEvent::Error(BlobError::WriteCleanup { location, .. }) = event else {
-        panic!("uncertain replacement cleanup must keep its reservation, got {event:?}");
-    };
-    assert!(!handler.reservation_active(location.ulid));
+    for event in [replaced, encrypted] {
+        let BlobEvent::Error(BlobError::WriteCleanup { location, .. }) = event else {
+            panic!("uncertain replacement cleanup must keep its reservation, got {event:?}");
+        };
+        // The cleanup may take it, and does not count it as written.
+        assert!(!handler.reservation_active(location.ulid));
+        assert!(location.hashes.is_empty());
+    }
     assert_eq!(
         keyspace_count(&storage, BLOB_CLEANUP_KEYSPACE).await,
-        before + 1
+        before + 2
     );
 }

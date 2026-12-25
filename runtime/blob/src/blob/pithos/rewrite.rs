@@ -21,6 +21,7 @@ use opendal::{Operator, Writer};
 use pithos_lib::archive::{AccessKeys, AsyncArchive, GrantReplacement, OpenOptions};
 use pithos_lib::crypto::{PrivateKey, PublicKey};
 use pithos_lib::error::PithosError;
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
@@ -129,6 +130,11 @@ impl BlobHandler {
         drop(permit);
         Ok(match event {
             BlobEvent::WriteFinished { location } => BlobEvent::CopyRewritten { location },
+            BlobEvent::Error(BlobError::WriteCleanup { location, message }) => {
+                // Nobody else releases this copy, so the cleanup may take it at once.
+                self.clear_active(location.ulid);
+                BlobEvent::Error(BlobError::WriteCleanup { location, message })
+            }
             other => other,
         })
     }
@@ -249,24 +255,28 @@ impl BlobHandler {
             staging: false,
             partial: false,
             blob_size: source.blob_size,
-            hashes: source.hashes.clone(),
+            // A reservation with a hash counts as written, and its missing object as gone.
+            hashes: HashMap::new(),
         };
         let Some(mut reservation) = self.hold_reservation(ulid) else {
             let message = "too many active blob reservations";
             return Err(BlobError::WriteError(message.to_string()));
         };
-        let location = self.reserve_bucket(&target.backend, &template).await?;
+        let mut location = self.reserve_bucket(&target.backend, &template).await?;
         match self.copy_archive(&location, copy).await {
-            Ok(()) => match self.finalize_reservation(&location).await {
-                Ok(()) => {
-                    reservation.retain();
-                    Ok(BlobEvent::CopyRewritten { location })
+            Ok(()) => {
+                location.hashes = source.hashes.clone();
+                match self.finalize_reservation(&location).await {
+                    Ok(()) => {
+                        reservation.retain();
+                        Ok(BlobEvent::CopyRewritten { location })
+                    }
+                    Err(error) => Ok(BlobEvent::Error(BlobError::WriteCleanup {
+                        location,
+                        message: error.to_string(),
+                    })),
                 }
-                Err(error) => Ok(BlobEvent::Error(BlobError::WriteCleanup {
-                    location,
-                    message: error.to_string(),
-                })),
-            },
+            }
             // The durable reservation stays until cleanup; dropping the guard lets it run.
             Err(error @ BlobError::WriteCleanup { .. }) => Err(error),
             Err(error) => match self.release_reservation(&location).await {
