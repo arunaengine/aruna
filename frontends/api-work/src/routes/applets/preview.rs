@@ -86,7 +86,7 @@ applet's creator or an approver in `X-Aruna-Visitor`.
         (status = 304, description = "The edge holds this source map already"),
         (status = 401, description = "No valid edge key", body = ErrorResponse),
         (status = 404, description = "No such applet, version or source map, or no preview right", body = ErrorResponse),
-        (status = 503, description = "The applet is paused or this node hosts no applets", body = ErrorResponse)
+        (status = 503, description = "Applets are switched off, or this node hosts none", body = ErrorResponse)
     )
 )]
 pub async fn version_map(
@@ -127,7 +127,7 @@ applet's creator or an approver in `X-Aruna-Visitor`.
         (status = 304, description = "The edge holds this file already"),
         (status = 401, description = "No valid edge key", body = ErrorResponse),
         (status = 404, description = "No such applet, draft or file, or no preview right", body = ErrorResponse),
-        (status = 503, description = "The applet is paused or this node hosts no applets", body = ErrorResponse)
+        (status = 503, description = "Applets are switched off, or this node hosts none", body = ErrorResponse)
     )
 )]
 pub async fn draft_file(
@@ -166,7 +166,7 @@ applet's creator or an approver in `X-Aruna-Visitor`.
         (status = 304, description = "The edge holds this source map already"),
         (status = 401, description = "No valid edge key", body = ErrorResponse),
         (status = 404, description = "No such applet, draft or source map, or no preview right", body = ErrorResponse),
-        (status = 503, description = "The applet is paused or this node hosts no applets", body = ErrorResponse)
+        (status = 503, description = "Applets are switched off, or this node hosts none", body = ErrorResponse)
     )
 )]
 pub async fn draft_map(
@@ -194,7 +194,8 @@ mod tests {
     use aruna_core::structs::identity::features::{Feature, FeatureMode};
     use aruna_runner::testing::write_value;
 
-    // An unpublished private applet still previews while alive, not once paused or taken down.
+    // A private or paused applet still previews, not once applets are switched off or it is
+    // taken down.
     #[tokio::test]
     async fn previews_private_applet() {
         let (_dir, base, admin) = admin_state().await;
@@ -312,6 +313,23 @@ mod tests {
         )
         .await;
         assert!(previewed(&state, &headers, &id).await.is_ok());
+
+        let off = FeatureMode::Scoped {
+            default: false,
+            groups: Default::default(),
+        };
+        config.features.insert(Feature::Applets, off);
+        write_value(
+            &state.get_ctx().storage_handle,
+            REALM_CONFIG_KEYSPACE,
+            state.get_realm_id().as_bytes().to_vec(),
+            config.to_bytes(&actor).unwrap(),
+        )
+        .await;
+        assert!(matches!(
+            previewed(&state, &headers, &id).await,
+            Err(ServerError::ServiceUnavailableReason(_))
+        ));
 
         applet.take_down(None).unwrap();
         write_value(

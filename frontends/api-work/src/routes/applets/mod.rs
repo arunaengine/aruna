@@ -208,13 +208,17 @@ pub(crate) async fn readable(state: &ServerState, applet: &Applet) -> ServerResu
         applet.lifecycle,
         Lifecycle::Private | Lifecycle::WaitingForApproval
     );
-    match serving(state, applet).await? {
-        Serving::Gone if !unpublished => Err(ServerError::NotFound),
-        Serving::FeaturePaused => Err(ServerError::ServiceUnavailableReason(
-            "applets are switched off".to_string(),
-        )),
-        serving => Ok(serving),
+    let serving = serving(state, applet).await?;
+    if serving == Serving::Gone && !unpublished {
+        return Err(ServerError::NotFound);
     }
+    // The state of a paused applet does not tell that applets are switched off.
+    if !realm_feature(state, applet.group_id).await? {
+        return Err(ServerError::ServiceUnavailableReason(
+            "applets are switched off".to_string(),
+        ));
+    }
+    Ok(serving)
 }
 
 /// The state shown for an applet: a copy says what its host serves, as far as the record tells.
