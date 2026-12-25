@@ -1236,15 +1236,18 @@ async fn both_openings_finish() {
     }
 }
 
-/// A holder's change that adds one word, made after `counter - 1` others of the same holder.
-fn worded_change(
+/// A holder's save of the whole document that adds one word, made after `counter - 1` changes of the
+/// same holder.
+fn worded_save(
     record: &MetadataRegistryRecord,
     (seed, counter, at_ms): (u8, u64, u64),
     (subject, word): (&str, &str),
+    public: bool,
 ) -> MetadataEventRecord {
     use aruna_core::metadata::{MetadataDot, MetadataQuadOp};
 
     let mut change = holder_change(record, seed, [at_ms, at_ms]);
+    change.record.public = public;
     let MetadataEventPayload::ApplyBatch { batch, .. } = &mut change.payload else {
         panic!("a holder's change is a batch");
     };
@@ -1264,6 +1267,19 @@ fn worded_change(
         object,
         dot: MetadataDot { actor, counter },
     });
+    change
+}
+
+/// A holder's public change of a single entry that adds one word, see [`worded_save`].
+fn worded_change(
+    record: &MetadataRegistryRecord,
+    stamp: (u8, u64, u64),
+    words: (&str, &str),
+) -> MetadataEventRecord {
+    let mut change = worded_save(record, stamp, words, true);
+    if let MetadataEventPayload::ApplyBatch { authored, .. } = &mut change.payload {
+        *authored = batch_source(&upsert()).expect("a batch source");
+    }
     change
 }
 
@@ -1446,8 +1462,7 @@ async fn closed_since_heals() {
     let shared = shared_record(true);
     let create = create_event(&shared);
     let broken = worded_change(&shared, (7, 1, 2), ("./my file.txt", "never"));
-    let mut closing = worded_change(&shared, (8, 1, 3), (&shared.graph_iri, "closing"));
-    closing.record.public = false;
+    let closing = worded_save(&shared, (8, 1, 3), (&shared.graph_iri, "closing"), false);
     let mut graphs = Vec::new();
     for steps in [
         [&[&broken, &closing][..], &[]],
@@ -1464,6 +1479,61 @@ async fn closed_since_heals() {
     assert!(graphs.iter().all(|graph| *graph == graphs[0]));
 }
 
+// A holder that does not know yet that the document was closed changes an entry, and no node can
+// build that. In either order the private content stays private, also behind this newer change.
+#[tokio::test]
+async fn entry_stays_private() {
+    use aruna_core::metadata::MaterializationState;
+
+    let shared = shared_record(true);
+    let create = create_event(&shared);
+    let closing = worded_save(&shared, (8, 1, 2), (&shared.graph_iri, "private"), false);
+    let broken = worded_change(&shared, (7, 1, 3), ("./my file.txt", "never"));
+    let mut graphs = Vec::new();
+    for steps in [[&[&closing][..], &[&broken]], [&[&broken], &[&closing]]] {
+        let (waiting, row, status, graph) = built_node(&create, &steps, None).await;
+        assert!(!waiting && !row.public);
+        assert_eq!(row.last_event_id, broken.event_id);
+        assert_eq!(status.event_id, broken.event_id);
+        assert_eq!(status.state, MaterializationState::Materialized);
+        let mut quads = graph.0.quads.iter();
+        assert!(quads.any(|quad| quad.object.0 == "\"private\""));
+        graphs.push(graph);
+    }
+    assert_eq!(graphs[0], graphs[1]);
+}
+
+// A save that closes the document is set aside on a node, and a later change is built there. Once
+// the save comes back it counts as on every other node: only who knew it can open the document.
+#[tokio::test]
+async fn returned_closing_counts() {
+    let shared = shared_record(false);
+    let root = shared.graph_iri.as_str();
+    let create = create_event(&shared);
+    let closing = worded_save(&shared, (7, 1, 2), (root, "closing"), false);
+    let mut later = worded_change(&shared, (8, 1, 3), (root, "later"));
+    later.record.public = false;
+    for knew in [true, false] {
+        let mut opening = worded_save(&shared, (8, 2, 4), (root, "opening"), true);
+        if let MetadataEventPayload::ApplyBatch { batch, .. } = &mut opening.payload
+            && knew
+        {
+            let closer = craqle::ActorId::from_bytes([7; 32]);
+            batch.base_clock.advance(closer, 1);
+        }
+        let mut graphs = Vec::new();
+        for set_aside in [None, Some(&closing)] {
+            let steps: [&[_]; 2] = [&[&closing, &later], &[&opening]];
+            let (waiting, row, status, graph) = built_node(&create, &steps, set_aside).await;
+            assert!(!waiting);
+            assert_eq!(row.public, knew);
+            assert_eq!(status.event_id, opening.event_id);
+            graphs.push(graph);
+        }
+        assert_eq!(graphs[0], graphs[1]);
+    }
+}
+
 // The save of a whole document that opens it may also take words back. Without its content they
 // would be public, so nothing opens the document, also no change behind that save.
 #[tokio::test]
@@ -1472,13 +1542,7 @@ async fn rejected_opening_stays() {
 
     let shared = shared_record(false);
     let create = create_event(&shared);
-    let mut opening = worded_change(&shared, (7, 1, 2), ("./my file.txt", "never"));
-    let MetadataEventPayload::ApplyBatch { authored, .. } = &mut opening.payload else {
-        panic!("a holder's change is a batch");
-    };
-    *authored = MetadataBatchSource::ReplaceRoCrate {
-        jsonld: "{}".to_string(),
-    };
+    let opening = worded_save(&shared, (7, 1, 2), ("./my file.txt", "never"), true);
     let behind = worded_change(&shared, (7, 2, 3), (&shared.graph_iri, "behind"));
     for steps in [
         [&[&opening, &behind][..], &[]],
