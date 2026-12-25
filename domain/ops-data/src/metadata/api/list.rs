@@ -97,17 +97,6 @@ impl Operation for ListVisibleOperation {
     }
 }
 
-/// A place right behind `end` for a cursor that must not name a hidden document. Only an id of the
-/// same millisecond, the same shard and the same first half of its random part could be passed over.
-fn behind(order: MetadataListOrder, (updated_at_ms, id): ListPosition) -> ListPosition {
-    let low = 0xff_ffff;
-    let id = match order {
-        MetadataListOrder::Created => id.0 | low,
-        MetadataListOrder::Recent => id.0 & !low,
-    };
-    (updated_at_ms, ulid::Ulid(id))
-}
-
 impl ListVisibleOperation {
     pub fn new(
         (realm_id, local_node): (RealmId, Option<NodeId>),
@@ -211,7 +200,7 @@ impl ListVisibleOperation {
         }
         self.after = end;
         if self.rounds_left == 0 {
-            self.next = end.map(|end| behind(order, end));
+            self.next = end;
             return self.summaries();
         }
         self.rounds_left -= 1;
@@ -688,34 +677,5 @@ mod call_tests {
         let moved = child(Ok::<_, StorageReadError>(false));
         let unavailable = Err(MetadataApiError::ServiceUnavailable);
         assert_eq!(rendered().next(moved), unavailable);
-    }
-
-    // A listing that ends behind hidden documents hands out a place behind them and no id of one.
-    #[test]
-    fn cursor_names_none() {
-        let hidden = (7, Ulid::from_parts(5, 0b11 << 23));
-        for order in [MetadataListOrder::Created, MetadataListOrder::Recent] {
-            let asked = ListVisibleRequest {
-                order,
-                ..request(None)
-            };
-            let mut list = ListVisibleOperation::new((realm(), None), asked);
-            let mut turn = list.first();
-            let listed = loop {
-                match turn.expect("the listing goes on") {
-                    Next::Done(listed) => break listed,
-                    _ => {
-                        let page = DocumentNodePage {
-                            end: Some(hidden),
-                            ..DocumentNodePage::default()
-                        };
-                        turn = list.next(child(Ok::<_, MetadataApiError>(page)));
-                    }
-                }
-            };
-            let next = listed.next.expect("more may follow");
-            assert!(list_order(order, next, hidden).is_gt(), "{next:?}");
-            assert_eq!((next.0, next.1.timestamp_ms()), (7, 5));
-        }
     }
 }
