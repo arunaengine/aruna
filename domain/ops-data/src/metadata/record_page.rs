@@ -26,7 +26,7 @@ use aruna_core::types::{GroupId, Key, KeySpace, Value};
 use ulid::Ulid;
 
 use crate::metadata::live_records::{LiveRecordsError, LiveRecordsOperation};
-use crate::metadata::repository::held_record;
+use crate::metadata::repository::event_record;
 
 /// Waiting changes one page looks at. Later ones appear once they are projected.
 const PENDING_BUDGET: usize = 512;
@@ -304,12 +304,11 @@ fn changed(
     stored: Option<MetadataRegistryRecord>,
     event: &MetadataEventRecord,
 ) -> Option<MetadataRegistryRecord> {
-    let place = |record: &MetadataRegistryRecord| (record.updated_at_ms, record.last_event_id);
     let Some(stored) = stored else {
         return event.is_create().then(|| event.record.clone());
     };
-    Some(match place(&event.record) > place(&stored) {
-        true => held_record(Some(&stored), &event.record),
+    Some(match event.record.freshness() > stored.freshness() {
+        true => event_record(Some(&stored), event),
         false => stored,
     })
 }

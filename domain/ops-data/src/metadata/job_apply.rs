@@ -33,9 +33,10 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::{
     ApplyRoCrateRequest, IriIndexRecord, MaterializationState, MaterializationStatusRecord,
-    MetadataCrateRequest, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
-    MetadataEventRecord, MetadataMaterializationRecord, MetadataRawRevision,
-    MetadataRequestDurability, ProfileValidationStatus, deterministic_materialization_actor,
+    MetadataBatch, MetadataBatchSource, MetadataCrateRequest, MetadataEffect, MetadataError,
+    MetadataEvent, MetadataEventPayload, MetadataEventRecord, MetadataMaterializationRecord,
+    MetadataRawRevision, MetadataRequestDurability, ProfileValidationStatus,
+    deterministic_materialization_actor,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
@@ -412,6 +413,9 @@ pub(super) struct MaterializationJobOperation {
     pub(super) capture: Option<CaptureMark>,
     /// Whether an earlier change of the document still waits to be built.
     pub(super) earlier: bool,
+    /// Whether the event names everybody as readers of a closed document, so that it waits for all
+    /// earlier changes.
+    pub(super) waits: bool,
     pub(super) stage: JobStage,
 }
 
@@ -424,7 +428,8 @@ pub(super) enum JobStage {
     Policy,
     /// The raw state a staged merge starts from.
     State,
-    Change,
+    /// Merging the change, or only its place in the order with the reason its content is left out.
+    Change(Option<String>),
     /// Looking for an earlier change that is set aside until its next try.
     Parked,
     Export,
@@ -552,6 +557,7 @@ impl MaterializationJobOperation {
             craqle_elapsed: Duration::ZERO,
             capture: None,
             earlier: false,
+            waits: false,
             stage: JobStage::Event,
         }
     }
@@ -628,6 +634,16 @@ impl MaterializationJobOperation {
         let row = row.map(|row| postcard::from_bytes(&row)).transpose();
         self.row = row.map_err(ConversionError::from)?;
         let deleted = is_deleted(lifecycle)?;
+        let mut event = event;
+        // A private checkpoint joins without its graph, since it may arrive before the change that
+        // closed the document. A closed one gets new readers only from a save that may open it.
+        let public = event.record.public;
+        if let MetadataEventPayload::Checkpoint { snapshot } = &mut event.payload {
+            snapshot.take_if(|_| !public);
+        }
+        let open = self.row.as_ref().is_some_and(|row| row.public);
+        self.waits = public && self.row.as_ref().is_some_and(|row| !row.public);
+        event.record.public &= open || event.is_create() || may_open(&event);
         self.event = Some(event);
         if !deleted {
             return self.apply();
@@ -657,7 +673,7 @@ impl MaterializationJobOperation {
             raw,
             first,
             row: self.row.clone().filter(was_revised),
-            opens: self.opens(event),
+            opens: may_open(event),
             captures: self.mode.captures,
             create_ms: self.create_ms(event),
         })))
@@ -698,15 +714,9 @@ impl MaterializationJobOperation {
             })
     }
 
-    /// Whether everybody may read the document once this event's graph is there, but not yet.
+    /// Whether everybody may be let in once this event's graph is there. The finish decides it.
     pub(super) fn opens(&self, event: &MetadataEventRecord) -> bool {
-        event.record.public && self.row.as_ref().is_some_and(|row| !row.public)
-    }
-
-    /// Whether the finish of this event will open the row, which names it as the newest one.
-    fn opens_row(&self, event: &MetadataEventRecord) -> bool {
-        let names = |row: &MetadataRegistryRecord| row.last_event_id == event.event_id;
-        self.opens(event) && self.row.as_ref().is_some_and(names)
+        may_open(event) && self.row.as_ref().is_some_and(|row| !row.public)
     }
 
     pub(super) fn apply(&mut self) -> MaterializationTurn<ProcessedMaterializationJob> {
@@ -717,9 +727,9 @@ impl MaterializationJobOperation {
             self.stage = JobStage::Raw;
             return Ok(Next::Call(IoCall::child(prepare)));
         }
-        // A merge that opens the document may have to wait for an earlier change, while that one may
+        // A merge into a closed document may have to wait for an earlier change, while that one may
         // wait for the graph of this merge. So the graph changes at once.
-        if self.mode.stages && !self.opens_row(event) {
+        if self.mode.stages && !self.waits {
             let read = RawStateOperation::new(self.job.document_id);
             self.stage = JobStage::State;
             return Ok(Next::Call(IoCall::child(read)));
@@ -732,7 +742,7 @@ impl MaterializationJobOperation {
     /// only. Further readers come second, so that no graph names them beside its old content.
     fn first_change(&self, event: &MetadataEventRecord) -> (JobStage, MetadataEffect) {
         match self.opens(event) {
-            true => (JobStage::Change, graph_materialization_effect(event)),
+            true => (JobStage::Change(None), graph_materialization_effect(event)),
             false => (JobStage::Policy, policy_effect(event)),
         }
     }
@@ -766,7 +776,7 @@ impl MaterializationJobOperation {
             JobStage::Policy => match graph_event(result)? {
                 MetadataEvent::GraphPolicySet { .. } if self.opens(event) => self.export(graph_iri),
                 MetadataEvent::GraphPolicySet { .. } => {
-                    self.stage = JobStage::Change;
+                    self.stage = JobStage::Change(None);
                     Ok(graph_call(graph_materialization_effect(event)))
                 }
                 other => Err(unexpected(other)),
@@ -783,36 +793,51 @@ impl MaterializationJobOperation {
                 // The create may have left rows, which only its status told until this event came.
                 self.stage_job(event, StagedRaw::Merge(RawStateCache::of(state)), false)
             }
-            JobStage::Change => match graph_event(result)? {
-                MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. }
-                    if self.opens_row(event) =>
-                {
-                    self.stage = JobStage::Parked;
-                    Ok(Next::Call(IoCall::Page {
-                        space: DEAD_LETTER_KEYSPACE,
-                        prefix: document_job_prefix(event.record.document_id),
-                        after: None,
-                        limit: 1,
-                    }))
-                }
-                MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. }
-                    if self.opens(event) =>
-                {
-                    self.stage = JobStage::Policy;
-                    Ok(graph_call(policy_effect(event)))
-                }
-                MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. } => {
+            JobStage::Change(left_out) => match graph_event(result) {
+                Ok(MetadataEvent::BatchMerged { .. } | MetadataEvent::SnapshotInstalled { .. }) => {
+                    if let Some(reason) = left_out {
+                        warn!(
+                            event = "materialization.change.left_out",
+                            document_id = %event.record.document_id,
+                            event_id = %event.event_id,
+                            %reason,
+                            "Left out the content of a metadata change that no node can build"
+                        );
+                    }
+                    if self.waits {
+                        self.stage = JobStage::Parked;
+                        return Ok(Next::Call(IoCall::Page {
+                            space: DEAD_LETTER_KEYSPACE,
+                            prefix: document_job_prefix(event.record.document_id),
+                            after: None,
+                            limit: 1,
+                        }));
+                    }
                     self.export(graph_iri)
                 }
-                other => Err(unexpected(other)),
+                // Every node rejects this content for good, but later changes build on its place.
+                Err(MetadataMaterializationError::Metadata(MetadataError::InvalidInput(
+                    reason,
+                ))) if left_out.is_none() => {
+                    let Some(batch) = without_content(event) else {
+                        return Err(MetadataError::Backend(reason).into());
+                    };
+                    self.stage = JobStage::Change(Some(reason));
+                    Ok(graph_call(MetadataEffect::MergeBatch { graph_iri, batch }))
+                }
+                Ok(other) => Err(unexpected(other)),
+                Err(error) => Err(error),
             },
-            // The earlier change may wait for this merge, so only the opening waits for that one.
+            // The earlier change may wait for this merge, so the finish waits for that one.
             JobStage::Parked => {
                 let (rows, _) = result.page()?;
                 let own = dead_letter_key(event.record.document_id, event.event_id);
                 if self.earlier || rows.first().is_some_and(|(key, _)| *key < own) {
                     let reason = "an earlier change of the closed document is not built yet";
                     return Err(MetadataError::MissingDependencies(reason.to_string()).into());
+                }
+                if !self.opens(event) {
+                    return self.export(graph_iri);
                 }
                 self.stage = JobStage::Policy;
                 Ok(graph_call(policy_effect(event)))
@@ -835,9 +860,11 @@ impl MaterializationJobOperation {
                 let assessed = result.child::<MetadataProfilePreview, MetadataError>()?;
                 let status = render_verdict(assessed, event.record.document_id);
                 let findings = violation_count(&status);
+                let opens = self.opens(event);
                 let event = event.clone();
                 let prepare =
-                    PrepareMergedOperation::new(event, (render, findings), self.cache.clone());
+                    PrepareMergedOperation::new(event, (render, findings), self.cache.clone())
+                        .opening(opens);
                 self.stage = JobStage::Merged(Box::new(status));
                 Ok(Next::Call(IoCall::child(prepare)))
             }
@@ -995,7 +1022,7 @@ impl MaterializationJobOperation {
             raw_state_write: materialized.raw_state_write,
             validation_write: materialized.validation_write,
             merge: merges(event),
-            opens: self.opens(event),
+            opens: may_open(event),
             held: self.capture.is_some(),
             create_ms: self.create_ms(event),
             capture: self.capture.take(),
@@ -1024,6 +1051,27 @@ fn policy_effect(event: &MetadataEventRecord) -> MetadataEffect {
         graph_iri: event.record.graph_iri.clone(),
         policy: event_policy(event),
     }
+}
+
+/// The place of a change in the order without its content. A change that may open the document has
+/// none, since what it takes back must not show.
+fn without_content(event: &MetadataEventRecord) -> Option<MetadataBatch> {
+    match &event.payload {
+        MetadataEventPayload::ApplyBatch { batch, .. } if !may_open(event) => Some(MetadataBatch {
+            ops: Vec::new(),
+            ..batch.clone()
+        }),
+        _ => None,
+    }
+}
+
+/// Whether the change is a public save of the whole document, as only such a save can open it. If
+/// the graph store rejects its content, it is never built.
+pub(super) fn may_open(event: &MetadataEventRecord) -> bool {
+    let MetadataEventPayload::ApplyBatch { authored, .. } = &event.payload else {
+        return false;
+    };
+    event.record.public && matches!(authored, MetadataBatchSource::ReplaceRoCrate { .. })
 }
 
 pub(super) fn graph_materialization_effect(event: &MetadataEventRecord) -> MetadataEffect {

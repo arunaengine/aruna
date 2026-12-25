@@ -10,16 +10,18 @@ use crate::document_apply::registry::record_fenced;
 use crate::errors::ConversionError;
 use crate::id::NodeId;
 use crate::keyspaces::{
-    DOCUMENT_INDEX_KEYSPACE, LEFT_RECORD_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    METADATA_INDEX_KEYSPACE,
+    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, LEFT_RECORD_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, METADATA_INDEX_KEYSPACE,
 };
-use crate::metadata::{MaterializationState, MaterializationStatusRecord, MetadataEventRecord};
+use crate::metadata::{
+    MaterializationState, MaterializationStatusRecord, MetadataEventRecord, OpeningRule,
+};
 use crate::placement::{bucket_membership, is_draining_holder, shard_subject_bytes};
 use crate::row_plan::{PlanRows, PlanStop, Planned, RowPlan};
 use crate::rows::HeldChange;
 use crate::storage_entries::{
-    logged_event_reads, logged_event_value, materialization_status_key, metadata_document_key,
-    metadata_registry_key, registry_delete_entries, registry_write_entries,
+    event_log_prefix, logged_event_reads, logged_event_value, materialization_status_key,
+    metadata_document_key, metadata_registry_key, registry_delete_entries, registry_write_entries,
 };
 use crate::structs::identity::realm::RealmConfigDocument;
 use crate::structs::placement::record::PlacementRef;
@@ -141,9 +143,26 @@ fn opened_record(
         let values = [rows.read(space, later)?, rows.read(space, create)?];
         let event = logged_event_value(record.last_event_id, &mut values.into_iter());
         let event = event.map(|bytes| decoded::<MetadataEventRecord>(&bytes));
-        record.public = event.transpose()?.is_some_and(|event| event.record.public);
+        let event = (event.transpose()?).filter(|event| event.record.public);
+        record.public = match event {
+            Some(event) => event.is_create() || opens(rows, &record)?,
+            None => false,
+        };
     }
     Ok(record)
+}
+
+/// Whether the newest event of a closed document, which is built, opens it as its commit would have.
+fn opens(
+    rows: &mut PlanRows,
+    record: &MetadataRegistryRecord,
+) -> Result<bool, PlanStop<ApplyError>> {
+    let log = event_log_prefix(record.document_id);
+    let mut rule = OpeningRule::default();
+    for (_, event) in rows.scan(EVENT_LOG_KEYSPACE, Some(log))? {
+        rule.take(decoded(&event)?, |id| id == record.last_event_id);
+    }
+    Ok(rule.opens())
 }
 
 fn decoded<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApplyError> {
@@ -157,8 +176,12 @@ fn invalid(error: ConversionError) -> ApplyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calls::{IoCall, IoResult, Next};
+    use crate::events::{Event, StorageEvent};
     use crate::keyspaces::{DOCUMENT_LIFECYCLE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE};
     use crate::metadata::{GraphLifecycleRecord, MetadataBatchSource, MetadataEventPayload};
+    use crate::operation::Operation;
+    use crate::row_plan::PlanOperation;
     use crate::storage_entries::{create_event_entry, graph_lifecycle_entry};
     use crate::structs::identity::realm::RealmId;
     use crate::testing::batch_payload;
@@ -226,15 +249,17 @@ mod tests {
             jsonld: "{}".to_string(),
         });
         let [create, change] =
-            [create, change].map(|payload| returned_after(payload, graph_event, state));
+            [create, change].map(|payload| returned_after(payload, graph_event, state, None));
         assert_eq!(create, change);
         create
     }
 
+    /// The same with a `closing` in the log that the newest event did not know.
     fn returned_after(
         payload: MetadataEventPayload,
         graph_event: Ulid,
         state: MaterializationState,
+        closing: Option<MetadataEventRecord>,
     ) -> MetadataRegistryRecord {
         let open = record(7);
         let aside = MetadataRegistryRecord {
@@ -280,11 +305,59 @@ mod tests {
             let value = (key == logged).then(|| value.clone());
             rows.push(((space, key), value));
         }
-        let plan = EnterRecordsPlan {
+        let mut log = vec![(logged, value)];
+        log.extend(closing.map(|closing| {
+            let (_, key, value) = create_event_entry(&closing).unwrap();
+            (key, value)
+        }));
+        let mut enter = PlanOperation::new(EnterRecordsPlan {
             records: vec![aside],
+        });
+        let mut next = enter.first().unwrap();
+        loop {
+            let result = match next {
+                Next::Call(IoCall::Read(asked)) => {
+                    let value = |row| rows.iter().find(|(known, _)| *known == row).unwrap();
+                    IoResult::Values(asked.into_iter().map(|row| value(row).1.clone()).collect())
+                }
+                Next::Call(IoCall::Effect(_)) => {
+                    let log = StorageEvent::IterResult {
+                        values: log.clone(),
+                        next_start_after: None,
+                    };
+                    IoResult::Event(Box::new(Event::Storage(log)))
+                }
+                Next::Call(_) => IoResult::Done,
+                Next::Done(mut records) => return records.remove(0),
+                other => panic!("the plan ends: {other:?}"),
+            };
+            next = enter.next(result).unwrap();
+        }
+    }
+
+    // A save whose author did not know what closed the document opens it neither here nor in the
+    // commit of its graph.
+    #[test]
+    fn refused_opening_stays() {
+        let save = || {
+            batch_payload(MetadataBatchSource::ReplaceRoCrate {
+                jsonld: "{}".to_string(),
+            })
         };
-        let mut rows = PlanRows::with_rows(rows, 0);
-        plan.plan(&mut rows).unwrap().output.remove(0)
+        let mut closed = record(6);
+        (closed.public, closed.last_event_id) = (false, Ulid::from_parts(4, 9));
+        let closing = MetadataEventRecord {
+            event_id: closed.last_event_id,
+            user_id: crate::user::id::UserId::nil(closed.realm_id),
+            node_id: iroh::SecretKey::from_bytes(&[8; 32]).public(),
+            payload: save(),
+            occurred_at_ms: 1,
+            record: closed,
+        };
+        let newest = record(7).last_event_id;
+        let built = MaterializationState::Materialized;
+        assert!(!returned_after(save(), newest, built, Some(closing)).public);
+        assert!(returned_after(save(), newest, built, None).public);
     }
 
     // A record that waited for its graph returns open only if that graph is there; otherwise the

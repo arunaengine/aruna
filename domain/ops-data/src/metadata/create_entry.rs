@@ -444,6 +444,26 @@ mod tests {
     }
 
     #[test]
+    fn encodes_after_wait() {
+        // A busy node may still refuse the create, so its crate is read only after the wait.
+        let payload = |id: &str| CreateDocumentPayload::RoCrate {
+            jsonld: format!(r#"{{"@graph":[{{"@id":"{id}"}}]}}"#),
+        };
+        let sent = config(Ulid::from_parts(9, 9), payload("./my file.txt"));
+        let mut entry = CreateEntryOperation::new(CreateDocumentOperation::new(sent), None);
+        entry.first().unwrap();
+        assert_eq!(
+            entry.template().unwrap().config.payload,
+            payload("./my file.txt")
+        );
+        entry.next(noted()).unwrap();
+        assert_eq!(
+            entry.template().unwrap().config.payload,
+            payload("./my%20file.txt")
+        );
+    }
+
+    #[test]
     fn profile_verdict_refuses() {
         let document_id = Ulid::from_parts(9, 9);
         let payload = CreateDocumentPayload::RoCrate {

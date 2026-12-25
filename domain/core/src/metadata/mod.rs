@@ -273,6 +273,56 @@ impl MetadataEventRecord {
             MetadataEventPayload::Scaffold { .. } | MetadataEventPayload::RoCrate { .. }
         )
     }
+
+    /// Whether the event closes its document: a create or a save of the whole crate that is private.
+    /// A private change of a part only repeats what its author knew.
+    pub fn closes(&self) -> bool {
+        let saved = matches!(
+            &self.payload,
+            MetadataEventPayload::ApplyBatch {
+                authored: MetadataBatchSource::ReplaceRoCrate { .. },
+                ..
+            }
+        );
+        !self.record.public && (saved || self.is_create())
+    }
+}
+
+/// Decides whether a closed document opens: once a public save is built whose author knew every
+/// private one, in whichever order they came.
+#[derive(Debug, Default, PartialEq)]
+pub struct OpeningRule {
+    known: Vec<craqle::VectorClock>,
+    closings: Vec<craqle::Dot>,
+}
+
+impl OpeningRule {
+    /// Takes one event of the log of the document. Everybody knew the create, and all but whole
+    /// saves only repeat what their author knew.
+    pub fn take(&mut self, event: MetadataEventRecord, is_built: impl Fn(Ulid) -> bool) {
+        let MetadataEventPayload::ApplyBatch {
+            batch,
+            authored: MetadataBatchSource::ReplaceRoCrate { .. },
+        } = event.payload
+        else {
+            return;
+        };
+        if !event.record.public {
+            self.closings.push(craqle::Dot {
+                actor: craqle::ActorId::from_bytes(batch.actor),
+                counter: batch.counter,
+            });
+        } else if is_built(event.event_id) {
+            self.known.push(batch.base_clock);
+        }
+    }
+
+    pub fn opens(&self) -> bool {
+        let knows = |known: &craqle::VectorClock| {
+            (self.closings.iter()).all(|closing| known.contains(closing))
+        };
+        self.known.iter().any(knows)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,7 +576,7 @@ pub fn resolve_raw_revision(
     let Some(base) = events
         .iter()
         .filter(|event| raw_base_jsonld(&event.payload).is_some())
-        .max_by_key(|event| (event.record.updated_at_ms, event.event_id))
+        .max_by_key(|event| event.event_id)
     else {
         return Ok(None);
     };

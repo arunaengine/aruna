@@ -769,7 +769,9 @@ fn revisions(readers: &[bool]) -> Vec<Change> {
         {
             let (old_id, old_name) = named(turn - 1);
             let (old, new) = ((old_id, old_name.as_str()), (event_id, name.as_str()));
-            event.payload = rename_payload(&event.record.graph_iri, old, new, jsonld.clone());
+            let known: Vec<_> = (1..turn).map(|before| named(before).0).collect();
+            let crate_of = (jsonld.clone(), &known[..]);
+            event.payload = rename_payload(&event.record.graph_iri, old, new, crate_of);
         }
         event.record.public = *public;
         event.record.establishing_event_id = Ulid::from_parts(1_001, 1);
@@ -831,8 +833,8 @@ async fn readers_follow_graph() {
     }
 }
 
-// The newest row by time may belong to an event with a lower id, as when the clocks of two holders
-// differ. The graph of the higher id must not open the document that this row closed.
+// The change that closes a document may have a lower id than the save it closes, as when the clocks
+// of two holders differ. The graph of the higher id must not open the document.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn newest_row_decides() {
     let mut changes = revisions(&[false, true, false]);
@@ -840,13 +842,9 @@ async fn newest_row_decides() {
         event.event_id = Ulid::from_parts(2_000, 1);
         event.record.last_event_id = event.event_id;
     }
-    // A merge with a lower id leaves the row alone, but a checkpoint takes it.
-    if let Change::Event(event) = &mut changes[2] {
-        event.payload = MetadataEventPayload::Checkpoint { snapshot: None };
-    }
     let (node, realm_id) = revised_node(&changes).await;
     node.materialize(true).await;
-    assert!(!is_open(&node), "the newest row is private");
+    assert!(!is_open(&node), "the save did not know the closing");
     assert_eq!(open_names(&node, realm_id).await, [""; 0]);
 }
 

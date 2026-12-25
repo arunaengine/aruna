@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::crate_ids::encode_document;
 use aruna_core::id_mint::IdMint;
 use aruna_core::metadata::api::CreateDocumentPayload;
 
@@ -225,11 +226,13 @@ impl CreateDocumentOperation {
         &self.config
     }
 
-    /// Reads the root of the crate once. A crate that names no Profile needs no verdict.
+    /// Encodes the ids of the crate and reads its root, once. A crate that names no Profile needs no
+    /// verdict.
     pub(super) fn read_content(&mut self) {
-        if let CreateDocumentPayload::RoCrate { jsonld } = &self.config.payload
+        if let CreateDocumentPayload::RoCrate { jsonld } = &mut self.config.payload
             && self.root.is_none()
         {
+            encode_document(jsonld);
             self.root = CrateRoot::read(jsonld).ok();
             let untagged = self.root.as_ref().is_some_and(|root| root.tags.is_empty());
             if untagged && self.route_profile_status.is_none() {
@@ -784,7 +787,16 @@ pub fn accepted_create_matches(config: &CreateDocumentConfig, event: &MetadataEv
         && event.record.establishing_event_id == event.event_id
         && event.record.last_event_id == event.event_id
         && event.user_id == config.actor.user_id
-        && event.payload == CreateDocumentOperation::create_event_payload(config)
+        && encoded(event.payload.clone())
+            == encoded(CreateDocumentOperation::create_event_payload(config))
+}
+
+// The accepted text can be from before ids were encoded, the repeated one is as its author sent it.
+fn encoded(mut payload: MetadataEventPayload) -> MetadataEventPayload {
+    if let MetadataEventPayload::RoCrate { jsonld } = &mut payload {
+        encode_document(jsonld);
+    }
+    payload
 }
 
 pub fn resolve_metadata_id(
