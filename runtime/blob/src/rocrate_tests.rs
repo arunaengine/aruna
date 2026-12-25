@@ -432,6 +432,34 @@ async fn removes_unlinked_files() {
     assert_eq!(git(path, &["show", &file]).await, client.trim_end());
 }
 
+// A main nobody edited keeps a file the dataset still names, and drops one it no longer names.
+#[tokio::test]
+async fn untouched_main_keeps() {
+    let file = json!({"@id": "data/c.csv", "@type": "File", "name": "c.csv"});
+    let imported = document(json!([{"@id": "data/c.csv"}]), vec![file]);
+    let (live, linked) = stored();
+    let empty = document(json!([]), Vec::new());
+    for (next, kept) in [(&imported, true), (&live, true), (&empty, false)] {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path();
+        git(path, &["init", "-q", "--initial-branch=main"]).await;
+        let mut refs = Refs::new();
+        for (document, objects) in [(&live, vec![linked.clone()]), (next, Vec::new())] {
+            let mut source = snapshot(document.to_string());
+            source.objects = objects;
+            let made = crate::arc::generate(path, source, &refs).await;
+            let (aruna, main) = made.expect("generate runs").expect("plain snapshot");
+            refs.insert("refs/heads/aruna".into(), aruna);
+            if let Some(main) = main {
+                refs.insert("refs/heads/main".into(), main);
+            }
+        }
+        let listing = tree(path, &refs["refs/heads/main"]).await;
+        let held = listing.iter().any(|name| name == "data/c.csv");
+        assert_eq!(held, kept, "{next}: {listing:?}");
+    }
+}
+
 // A linked LICENSE is a file like any other here, and a file a client made executable stays so.
 #[cfg(unix)]
 #[tokio::test]

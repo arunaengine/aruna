@@ -136,7 +136,12 @@ pub(crate) async fn snapshot_commit(
     let commit = commit_tree(directory, &tree, &parents, message, source.occurred_at_ms).await?;
     let main = match main.as_deref() {
         None => Some(commit.clone()),
-        Some(main) if previous.as_deref() == Some(main) => Some(commit.clone()),
+        Some(main)
+            if previous.as_deref() == Some(main)
+                && !loses_file(directory, main, &files).await? =>
+        {
+            Some(commit.clone())
+        }
         Some(main) => match reconcile(directory, main, previous.as_deref(), &files, &pointers)
             .await?
         {
@@ -462,6 +467,25 @@ fn names_object(entity: &Value) -> bool {
     let locations = text_values(entity.get("contentUrl"));
     let names = |id: &str| DataIdentity::read(id, &locations).is_aruna();
     is_file(entity) && entity["@id"].as_str().is_some_and(names)
+}
+
+/// Whether `files` lack a file of the `previous` snapshot that their dataset may still name: by
+/// its path alone, or by an object nobody could read now.
+async fn loses_file(directory: &Path, previous: &str, files: &Files) -> std::io::Result<bool> {
+    let Some((_, dataset)) = files.get(CRATE_FILE) else {
+        return Ok(false);
+    };
+    let dataset: Value = serde_json::from_slice(dataset)?;
+    let entities = dataset["@graph"].as_array().into_iter().flatten();
+    let missed = |entity: &Value| {
+        let held = |path| files.contains_key::<String>(&path);
+        names_object(entity) || is_file(entity) && !entity_path(entity).is_none_or(held)
+    };
+    if files.contains_key(INVESTIGATION) || !entities.into_iter().any(missed) {
+        return Ok(false);
+    }
+    let written = crate::rocrate::pointer_files(directory, previous).await?;
+    Ok(written.keys().any(|path| !files.contains_key(path)))
 }
 
 /// Brings graph changes onto a client-edited main without replacing equivalent client files.
