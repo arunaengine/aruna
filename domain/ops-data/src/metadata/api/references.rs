@@ -168,12 +168,6 @@ impl Operation for ReferenceEntriesOperation {
     }
 }
 
-/// A place right behind `id` for a cursor that must not name a hidden document. Only an id of the
-/// same millisecond, the same shard and the same first half of its random part could be passed over.
-fn behind(id: Ulid) -> Ulid {
-    Ulid(id.0 | 0xff_ffff)
-}
-
 #[derive(Debug, PartialEq)]
 enum ReferencesStage {
     Backlinks,
@@ -182,8 +176,8 @@ enum ReferencesStage {
 }
 
 /// Reads one local page of the live and readable documents that name the request's IRI, by id after
-/// `after`. It goes on past hidden ones, and its cursor never names one of them. An empty first
-/// page for a known graph IRI, or `resolve`, returns one predicate-less summary.
+/// `after`. It goes on past hidden ones, and its cursor names one of those only if a whole budget
+/// went into them. An empty first page for a known graph IRI, or `resolve`, returns one summary.
 #[derive(Debug, PartialEq)]
 pub struct ReferencesOperation {
     realm_id: RealmId,
@@ -264,16 +258,25 @@ impl ReferencesOperation {
     ) -> Result<Next<MetadataReferencesExecution>, MetadataApiError> {
         if self.found.len() < self.limit && next_after.is_some() {
             self.passed = next_after;
-            return self.backlinks((next_after, REFERENCES_MAX_LIMIT));
+            // Each predicate takes this many rows, so without one the steps stay small.
+            let step = match self.request.predicate {
+                Some(_) => REFERENCES_MAX_LIMIT,
+                None => self.limit,
+            };
+            return self.backlinks((next_after, step));
         }
         if self.found.is_empty() && self.request.after.is_none() {
             return self.graph();
         }
         let more = next_after.is_some() || self.found.len() > self.limit;
         self.found.truncate(self.limit);
-        let last = (self.found.last()).and_then(|entries| entries.first());
-        let last = last.and_then(|entry| Ulid::from_string(&entry.document_id).ok());
-        Ok(Next::Done(self.done(last.filter(|_| more))))
+        let last = self.last_found().filter(|_| more);
+        Ok(Next::Done(self.done(last)))
+    }
+
+    fn last_found(&self) -> Option<Ulid> {
+        let entry = self.found.last()?.first()?;
+        Ulid::from_string(&entry.document_id).ok()
     }
 
     fn done(&mut self, next_after: Option<Ulid>) -> MetadataReferencesExecution {
@@ -318,9 +321,10 @@ impl Operation for ReferencesOperation {
             ReferencesStage::Backlinks => {
                 let (page, budget) = match result.child::<(BacklinkPage, LinkBudget), _>()? {
                     Ok(read) => read,
-                    // The next page goes on from here with a new budget.
+                    // The next page goes on after the last document found, or behind the hidden
+                    // ones that took the whole budget, with a new one.
                     Err(BacklinkError::BudgetExhausted) if self.passed.is_some() => {
-                        let next_after = self.passed.map(behind);
+                        let next_after = self.last_found().or(self.passed);
                         return Ok(Next::Done(self.done(next_after)));
                     }
                     Err(_) => return Err(MetadataApiError::ServiceUnavailable),
