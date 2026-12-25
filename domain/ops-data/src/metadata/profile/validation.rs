@@ -329,7 +329,7 @@ impl ProfileAssessOperation {
             return self.evaluate(profile);
         }
         let Some(profile_id) = profile_from_iri(&requested_iri) else {
-            return Err(profile_not_registered(&requested_iri));
+            return Err(profile_refused("profile_iri_invalid", &requested_iri));
         };
         self.requested_iri = requested_iri;
         self.stage = AssessStage::Registry;
@@ -1208,8 +1208,12 @@ fn mark_stale(status: &mut ProfileValidationStatus, reason: &str) {
 }
 
 fn profile_not_registered(iri: &str) -> MetadataError {
+    profile_refused("profile_not_registered", iri)
+}
+
+fn profile_refused(code: &str, iri: &str) -> MetadataError {
     MetadataError::ProfileValidation(vec![ProfileValidationFinding {
-        code: "profile_not_registered".to_string(),
+        code: code.to_string(),
         severity: ProfileValidationSeverity::Violation,
         focus_node: None,
         path: Some(DCTERMS_CONFORMS_TO.to_string()),

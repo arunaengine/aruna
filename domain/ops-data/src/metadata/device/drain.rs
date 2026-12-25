@@ -1118,7 +1118,11 @@ mod tests {
             MetadataWriteError::from(CreateDocumentError::MetadataError(findings))
         });
         assert!(permanent(&validation));
+        let address = MetadataError::ProfileValidation(vec![finding("profile_iri_invalid")]);
         assert!(permanent(&profile));
+        assert!(permanent(
+            &CreateDocumentError::MetadataError(address).into()
+        ));
         assert!(!waiting.iter().any(permanent));
 
         let mut draft = entry();
