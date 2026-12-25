@@ -396,8 +396,10 @@ async fn random_changes_match() -> TestResult<()> {
                     None,
                 )
                 .await;
-                // A holder that did not hear of the create yet refuses, and nothing changes.
-                if let Ok(record) = updated {
+                // A holder that did not hear of the create yet refuses, and nothing changes. A
+                // change of a part can close a document, but only a whole save opens one.
+                if let Ok(mut record) = updated {
+                    record.public &= model.documents[&id].record.public;
                     model.learn(record);
                 }
             }
