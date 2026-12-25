@@ -39,7 +39,8 @@ pub struct WipeDeviceResponse {
     /// that leaves paths behind exits with 80 instead.
     pub exit_code: i32,
     /// Why this wipe cannot erase everything this node stores, when it cannot.
-    /// It names the configured backends whose bytes stay where they are.
+    /// It names the configured backends whose bytes stay where they are and the
+    /// container jobs that still run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub incomplete_reason: Option<String>,
 }
@@ -66,6 +67,9 @@ for.
 - Every configured node-local filesystem backend is erased, including one relocated outside the
   store root. A backend this process cannot erase, such as object storage, is known before the wipe
   runs: the answer carries `incomplete_reason` and `exit_code` 80.
+- A container job or session that runs on this device is never stopped by a wipe. While one runs,
+  nothing is erased: `incomplete_reason` names it and `exit_code` is 80. Cancel it, or let it end,
+  and send the request again once the node is back.
 - The storage roots themselves are kept, so a mounted volume stays mounted.
 - Everything local is lost, including queued drafts, blobs and credentials. Re-enrolling mints a new
   node id.
@@ -89,7 +93,7 @@ for.
     ),
     security(("bearer_auth" = []))
 )]
-async fn wipe_device(
+pub(super) async fn wipe_device(
     State(state): State<Arc<ServerState>>,
     _: OwnerAuth,
     JsonBody(request): JsonBody<WipeDeviceRequest>,
@@ -108,14 +112,24 @@ async fn wipe_device(
         other => ServerError::InternalError(other.into()),
     })?;
     wipe.arm();
-    // A backend this process cannot erase is known before the wipe runs, so the
-    // owner is told now rather than left to read a successful status.
-    let incomplete_reason = (!wipe.unsupported().is_empty()).then(|| {
-        format!(
+    // A backend this process cannot erase and a container job that outlives the stop are known
+    // before the wipe runs, so the owner is told now rather than left to read a successful status.
+    let mut reasons = Vec::new();
+    if !wipe.unsupported().is_empty() {
+        reasons.push(format!(
             "this device stores data on backends it cannot erase: {}",
             wipe.unsupported().join(", ")
-        )
-    });
+        ));
+    }
+    let running = state.jobs_runtime().external_jobs();
+    if !running.is_empty() {
+        let jobs: Vec<String> = running.iter().map(ToString::to_string).collect();
+        reasons.push(format!(
+            "nothing is erased while container jobs run on this device: {}",
+            jobs.join(", ")
+        ));
+    }
+    let incomplete_reason = (!reasons.is_empty()).then(|| reasons.join("; "));
     let exit_code = match incomplete_reason {
         Some(_) => INCOMPLETE_EXIT_CODE,
         None => WIPED_EXIT_CODE,

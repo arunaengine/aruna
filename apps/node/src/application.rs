@@ -386,6 +386,12 @@ async fn run_node_owned(
     // the owner's wipe erases the roots here, and only a completed sequence may
     // reach the destructive purge.
     if let Some(wipe) = device_wipe.filter(|wipe| wipe.is_armed()) {
+        if !shutdown_outcome.running_jobs.is_empty() {
+            tracing::error!(
+                jobs = ?shutdown_outcome.running_jobs,
+                "Container jobs still run on this device, so its wipe erases nothing"
+            );
+        }
         return Ok(decide_wipe(
             &wipe,
             shutdown_complete,

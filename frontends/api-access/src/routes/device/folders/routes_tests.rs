@@ -1079,3 +1079,36 @@ async fn owner_keeps_faults() {
     let status = send_json(route, mgmt.state.clone(), auth, post(valid)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+// A container job goes on through the stop of a wipe, so nothing is erased. The answer names
+// that job instead of promising an erased device.
+#[tokio::test]
+async fn wipe_names_jobs() {
+    use crate::routes::device::wipe::{WipeDeviceRequest, wipe_device};
+    use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobId};
+    let fixture = setup().await;
+    let auth = owner_auth(&fixture);
+    let state = Arc::into_inner(fixture.state).expect("the only holder of the state");
+    let wipe = aruna_core::device_wipe::DeviceWipe::new(Vec::new(), Vec::new());
+    let state = Arc::new(state.with_device_wipe(Arc::new(wipe)));
+    let ask = async || {
+        let request = WipeDeviceRequest {
+            confirm_node_id: state.get_node_id().to_string(),
+        };
+        let (auth, body) = (OwnerAuth(auth.clone()), JsonBody(request));
+        let answer = wipe_device(State(state.clone()), auth, body).await;
+        answer.unwrap().1.0
+    };
+    let runtime = state.jobs_runtime();
+    let [import, container] = [[1; 16], [2; 16]].map(JobId::from_bytes);
+
+    runtime.register_test_execution(import, JobExecutionClass::InProcess);
+    let answer = ask().await;
+    assert_eq!((answer.exit_code, answer.incomplete_reason), (79, None));
+    runtime.register_test_execution(container, JobExecutionClass::ExternalAttempt);
+    let answer = ask().await;
+    assert_eq!(answer.exit_code, 80);
+    let reason = answer.incomplete_reason.expect("the reason");
+    assert!(reason.contains(&container.to_string()), "{reason}");
+    assert!(!reason.contains(&import.to_string()), "{reason}");
+}
