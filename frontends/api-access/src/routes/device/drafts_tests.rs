@@ -153,7 +153,7 @@ async fn invalid_values_refused() {
                 {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
                  "about": {"@id": "./"}, "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}},
                 {"@id": "./", "@type": "Dataset", "description": "Draft",
-                 "name": {"@value": "Draft", "@language": language},
+                 "name": "Draft", "keywords": {"@value": "Draft", "@language": language},
                  "license": {"@id": "https://creativecommons.org/publicdomain/zero/1.0/"},
                  "datePublished": "2026-09-08"}
             ]
