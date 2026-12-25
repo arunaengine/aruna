@@ -61,7 +61,7 @@ enum PageStage {
     Index,
     /// The records of these places of a time index.
     Records(Vec<ListPosition>),
-    Markers,
+    Markers(Vec<(Ulid, Ulid)>),
     /// The events and the records of these waiting changes.
     Waiting(Vec<(Ulid, Ulid)>),
     Live(LiveRecordsOperation),
@@ -89,7 +89,7 @@ impl Operation for RecordPageOperation {
         match std::mem::replace(&mut self.stage, PageStage::Index) {
             PageStage::Index => self.indexed(result),
             PageStage::Records(places) => self.named(places, result),
-            PageStage::Markers => self.marked(result),
+            PageStage::Markers(targets) => self.marked(targets, result),
             PageStage::Waiting(targets) => self.waiting(targets, result),
             PageStage::Live(mut live) => {
                 let turn = live.next(result)?;
@@ -185,7 +185,7 @@ impl RecordPageOperation {
         if !self.walk.pending {
             return self.live();
         }
-        self.stage = PageStage::Markers;
+        self.stage = PageStage::Markers(Vec::new());
         let start = match self.walk.order {
             MetadataListOrder::Created => (self.walk.after)
                 .map(|(_, id)| IterStart::After(pending_projection_key(id, LAST_DOCUMENT))),
@@ -203,18 +203,34 @@ impl RecordPageOperation {
         )))
     }
 
-    fn marked(&mut self, result: IoResult) -> PageTurn {
+    fn marked(&mut self, mut targets: Vec<(Ulid, Ulid)>, result: IoResult) -> PageTurn {
         let (rows, more) = result.page()?;
-        let mut targets: Vec<_> = (rows.iter())
-            .filter_map(|(key, _)| pending_projection_target(key))
-            .collect();
+        targets.extend(
+            rows.iter()
+                .filter_map(|(key, _)| pending_projection_target(key)),
+        );
         if self.walk.order == MetadataListOrder::Created {
-            // Behind the last marker read there may be more, so the step ends there.
-            if let Some((id, _)) = more.and(targets.last()).copied()
-                && self.page.end.is_none_or(|(_, end)| id < end)
+            if let Some((last_id, last_event)) = more.and(targets.last()).copied()
+                && self.page.end.is_none_or(|(_, end)| last_id <= end)
             {
-                self.page.end = Some((0, id));
-                self.page.records.retain(|record| record.document_id <= id);
+                // Stop before a cut document, or finish its markers if it filled the page.
+                let cut = targets.iter().rposition(|(id, _)| *id < last_id);
+                let end = cut.map_or(last_id, |cut| targets[cut].0);
+                self.page.end = Some((0, end));
+                self.page.records.retain(|record| record.document_id <= end);
+                if let Some(cut) = cut {
+                    targets.truncate(cut + 1);
+                } else {
+                    let start = IterStart::After(pending_projection_key(last_id, last_event));
+                    let prefix = Some(last_id.to_bytes().to_vec().into());
+                    self.stage = PageStage::Markers(targets);
+                    return Ok(Next::Call(scan(
+                        PENDING_PROJECTION_KEYSPACE,
+                        prefix,
+                        Some(start),
+                        PENDING_BUDGET,
+                    )));
+                }
             }
             if let Some((_, end)) = self.page.end {
                 targets.retain(|(id, _)| *id <= end);

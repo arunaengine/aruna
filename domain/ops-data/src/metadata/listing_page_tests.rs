@@ -337,6 +337,67 @@ async fn many_waiting_creates() {
     assert_eq!(store.walk(walk(Created, None), 100).await, expected);
 }
 
+// Pending markers of one document split across the budget must all apply before it is listed.
+#[tokio::test]
+async fn split_markers_complete() {
+    let store = Store::new(&[]).await;
+    let boundary = PENDING_BUDGET as u64;
+    let mut entries = Vec::new();
+    for doc in 1..boundary {
+        let waiting = event(&record(group(1), doc, doc), crate_payload());
+        entries.extend(create_projection_entries(&waiting).unwrap());
+    }
+    let split = record(group(1), boundary, boundary);
+    entries.extend(create_projection_entries(&event(&split, crate_payload())).unwrap());
+    let mut closed = update(&split, 9_000);
+    closed.payload = batch_payload(MetadataBatchSource::ReplaceRoCrate {
+        jsonld: "{}".to_string(),
+    });
+    closed.record.public = false;
+    entries.extend(aruna_core::storage_entries::logged_event_entries(&closed).unwrap());
+    entries.push(pending_projection_entry(&closed));
+    store.write(entries).await;
+
+    let mut listed = Vec::new();
+    let mut state = walk(Created, None);
+    loop {
+        let page = store.page(state.clone(), 600).await;
+        listed.extend(page.records);
+        let Some(end) = page.end else { break };
+        state.after = Some(end);
+    }
+    assert_eq!(times(&listed), (1..=boundary).collect::<Vec<_>>());
+    let last = listed.last().expect("the boundary document is listed");
+    assert_eq!(last.updated_at_ms, 9_000);
+    assert!(!last.public);
+
+    // One document with more waiting markers than one budget still gets its final state, and
+    // waiting documents behind it are not skipped.
+    let single = Store::new(&[]).await;
+    let first = record(group(1), 1, 1);
+    let mut rows = create_projection_entries(&event(&first, crate_payload())).unwrap();
+    let final_ms = boundary + 2;
+    for at in 2..=final_ms {
+        let step = update(&first, at);
+        rows.extend(aruna_core::storage_entries::logged_event_entries(&step).unwrap());
+        rows.push(pending_projection_entry(&step));
+    }
+    let behind = event(&record(group(1), 2, 10), crate_payload());
+    rows.extend(create_projection_entries(&behind).unwrap());
+    single.write(rows).await;
+
+    let mut found = Vec::new();
+    let mut state = walk(Created, None);
+    loop {
+        let page = single.page(state.clone(), 100).await;
+        found.extend(page.records);
+        let Some(end) = page.end else { break };
+        state.after = Some(end);
+    }
+    assert_eq!(times(&found), vec![1, 2]);
+    assert_eq!(found[0].updated_at_ms, final_ms);
+}
+
 // An update that is not in the registry yet changes a listed document as its row will do: it
 // closes the document at once, but opens it only with its graph.
 #[test]
