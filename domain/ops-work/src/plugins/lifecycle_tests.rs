@@ -533,6 +533,8 @@ mod operations {
         let mut commit = CommitChange {
             caller: fixtures::caller(),
             expected: install.revision,
+            dropped: None,
+            retiring: false,
             next: Some(install.clone()),
             action: AdminAuditAction::PluginUpdated,
             ids: aruna_core::id_mint::IdMint::default(),
