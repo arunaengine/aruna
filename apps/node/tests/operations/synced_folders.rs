@@ -399,6 +399,48 @@ async fn syncs_both_directions() -> TestResult<()> {
     Ok(())
 }
 
+/// Another person puts a new file where the owner's was deleted, before the owner keeps theirs. The
+/// new file stays in the realm, and the owner is asked again instead of losing the kept one.
+#[tokio::test]
+async fn keep_spares_newer() -> TestResult<()> {
+    let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
+    let group_id = realm.seed_group().await?;
+    let device = realm.user_node();
+    let server = &realm.node(0).context;
+    create_bucket(server, group_id, realm.user_id).await?;
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("note.txt");
+    std::fs::write(&file, b"from the device")?;
+    realm.hold_tasks(device.node_id()).await;
+    let folder = bind(&realm, root.path(), group_id).await?;
+    reconcile_folder(&device.context, &folder).await?;
+    await_uploads(&realm).await?;
+    delete_object(&realm, server, group_id, "note.txt").await?;
+    reconcile_folder(&device.context, &folder).await?;
+
+    let newer = b"from a colleague";
+    put_object(&realm, server, group_id, "note.txt", newer).await?;
+    let keep = ApplyActionInput {
+        folder_id: folder.folder_id,
+        kind: ActionKind::KeepLocal,
+        scope: ActionScope::Entry {
+            relative: "note.txt".to_string(),
+        },
+        expected: None,
+        actor: realm.user_id,
+    };
+    let keep = apply_action(device.context.node_and_realm(), keep);
+    drive(keep, &device.context).await?;
+    await_uploads(&realm).await?;
+    let published = read_object(&realm, server, group_id, "note.txt").await?;
+    assert_eq!(published, newer);
+    reconcile_folder(&device.context, &folder).await?;
+    assert_eq!(std::fs::read(&file)?, b"from the device");
+    let entry = entry_of(&device.context, folder.folder_id, "note.txt").await?;
+    assert!(matches!(entry.entry, EntryState::PendingReplace { .. }));
+    Ok(())
+}
+
 /// A folder marker is no file: the files below it arrive, and the marker stays in the realm.
 #[tokio::test]
 async fn skips_folder_markers() -> TestResult<()> {

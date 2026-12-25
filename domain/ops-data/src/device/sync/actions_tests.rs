@@ -7,7 +7,7 @@ use byteview::ByteView;
 
 use super::super::reconcile::pure_tests::folder;
 use super::*;
-use aruna_core::structs::synced_folder::{EntrySide, SyncedBytes};
+use aruna_core::structs::synced_folder::{EntrySide, PendingMark, SyncedBytes};
 
 fn input(kind: ActionKind) -> ApplyActionInput {
     ApplyActionInput {
@@ -131,8 +131,13 @@ fn keep_renews_version() {
         blake3: Some([7; 32]),
         version_id: Some(Ulid::from_bytes([3; 16])),
     };
+    let marker = Some(Ulid::from_bytes([5; 16]));
     let deleted = SyncBase {
         local: Some(local),
+        pending_at: Some(PendingMark {
+            fingerprint: Some("4-1".to_string()),
+            remote_version: marker,
+        }),
         ..base(EntryState::RemoteDeleted {
             remote_version: Ulid::from_bytes([4; 16]),
         })
@@ -149,7 +154,9 @@ fn keep_renews_version() {
     assert!(written.is_ok() && keep.step == EntryStep::Kept);
     let mut renewed = deleted;
     renewed.local.as_mut().unwrap().version_id = Some(version);
-    let upload = queued_upload(folder().folder_id, "a.txt", &renewed, 0).unwrap();
+    // Only over the deletion that the owner saw, never over a newer file of another person.
+    let mut upload = queued_upload(folder().folder_id, "a.txt", &renewed, 0).unwrap();
+    upload.remote_version = marker;
     let row = upload_entry(&upload).unwrap();
     assert!(format!("{written:?}").contains(&format!("{:?}", row.2)));
 }
