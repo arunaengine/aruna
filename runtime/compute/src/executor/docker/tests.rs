@@ -1046,6 +1046,30 @@ fn lists_matched_directory() {
 }
 
 #[test]
+fn lists_hard_links() {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, kind) in [
+        ("out/a.txt", tar::EntryType::Regular),
+        ("out/hard.txt", tar::EntryType::Link),
+        ("out/soft.txt", tar::EntryType::Symlink),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(0);
+        if kind != tar::EntryType::Regular {
+            header.set_link_name("out/a.txt").unwrap();
+        }
+        builder.append_data(&mut header, path, io::empty()).unwrap();
+    }
+    let archive = io::Cursor::new(builder.into_inner().unwrap());
+    let glob = OutputMatcher::new(["/out/**"]).unwrap();
+
+    let matched = list_archive(archive, Path::new("/"), &glob).unwrap();
+
+    assert_eq!(matched, vec!["/out/a.txt", "/out/hard.txt"]);
+}
+
+#[test]
 fn skips_invalid_listing() {
     // A file whose name is not UTF-8 cannot be addressed as an output, but
     // it must not fail the capture of the files that can be.

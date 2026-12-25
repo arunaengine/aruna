@@ -202,7 +202,9 @@ pub(super) fn list_archive(
     let mut matched = Vec::new();
     for entry in archive.entries().map_err(archive_error)? {
         let entry = entry.map_err(archive_error)?;
-        if !entry.header().entry_type().is_file() {
+        // Docker names a file once and each further hard link to it as a link entry.
+        let kind = entry.header().entry_type();
+        if !kind.is_file() && !kind.is_hard_link() {
             continue;
         }
         let path = entry.path().map_err(archive_api)?;

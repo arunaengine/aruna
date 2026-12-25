@@ -96,6 +96,8 @@ belong to that group. Basic authentication takes the group from the credential a
   stripped from each match before it is appended to the destination url. Such outputs may share
   one url. A pattern that matches a directory captures every file below it, and a staged input it
   matches is never captured. A `DIRECTORY` output captures every file below its path under its url.
+  Neither follows or reports a symbolic link: a file that is only linked there is left out, so
+  the task has to copy it. A hard link is captured like any other file.
   A task that leaves more than 1024 output files is not refused here: when its program ends with
   exit code 0, it keeps the first 1024 in sorted order and then ends as `SYSTEM_ERROR`, and its
   system log names the real number.
