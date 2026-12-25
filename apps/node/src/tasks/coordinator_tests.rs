@@ -292,20 +292,29 @@ struct DuplexHost {
     outbound: mpsc::Sender<HostToCoordinator>,
 }
 
+impl DuplexHost {
+    async fn send(&self, message: HostToCoordinator) {
+        let _ = self.outbound.send(message).await;
+    }
+}
+
 #[async_trait::async_trait]
 impl WorkflowHost for DuplexHost {
     async fn serve(&self, effect: WorkflowEffect) -> WorkflowAnswer {
         match effect {
             WorkflowEffect::Open { .. } => WorkflowAnswer::Opened(Ok(())),
             WorkflowEffect::Send { message, .. } => {
-                let _ = self.outbound.send(message).await;
+                self.send(message).await;
                 WorkflowAnswer::Sent(Ok(()))
             }
             WorkflowEffect::Receive { .. } => {
                 let frame = self.inbound.lock().await.recv().await;
                 WorkflowAnswer::Received(Ok(frame))
             }
-            WorkflowEffect::Close { .. } => WorkflowAnswer::Closed(Ok(())),
+            WorkflowEffect::Close { .. } => {
+                self.send(HostToCoordinator::Shutdown).await;
+                WorkflowAnswer::Closed(Ok(()))
+            }
             WorkflowEffect::WakeRun { .. } => WorkflowAnswer::RunWoken,
             other => other.unavailable(),
         }
@@ -1051,5 +1060,29 @@ async fn waits_for_earlier() {
     assert!(
         matches!(begun, Ok(Some(HostToCoordinator::RunStart(_)))),
         "{begun:?}"
+    );
+}
+
+// Another node took the run over: the start is dropped where it stands, and its coordinator is
+// told to stop.
+#[tokio::test]
+async fn lost_start_closes() {
+    let mut session = upload_session(None).await;
+    let request = HostRpcRequest::StorageStat {
+        address: "aruna-staging://none".into(),
+    };
+    let request = CoordinatorToHost::RpcRequest {
+        call_id: 1,
+        request,
+    };
+    session.to_host.send(request).await.unwrap();
+    // Once a call is answered, the start has begun its session.
+    next_rpc(&mut session.from_host).await;
+    session.driver.abort();
+    assert!(session.driver.await.unwrap_err().is_cancelled());
+    let closed = tokio::time::timeout(HANG_LIMIT, session.from_host.recv()).await;
+    assert!(
+        matches!(closed, Ok(Some(HostToCoordinator::Shutdown))),
+        "{closed:?}"
     );
 }

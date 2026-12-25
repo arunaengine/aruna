@@ -36,6 +36,7 @@ use futures_util::StreamExt;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
 use ulid::Ulid;
 
@@ -225,6 +226,26 @@ struct Session<'a> {
     replicate_gate: Arc<Mutex<()>>,
     /// The coordinator reported the end of the run.
     reported: bool,
+    /// The start came to its own end, which closed the session.
+    over: bool,
+}
+
+/// A start that lost its claim is dropped where it stands, and its coordinator ends with it.
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        if self.over {
+            return;
+        }
+        let (driver, session) = (self.ctx.driver.clone(), session_name(&self.run));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let close = SessionOperation::close(session.clone());
+                if let Err(error) = drive(close, &driver).await {
+                    warn!(%error, session, "the session of a lost start was not closed");
+                }
+            });
+        }
+    }
 }
 
 impl<'a> Session<'a> {
@@ -244,6 +265,7 @@ impl<'a> Session<'a> {
             sent: Arc::default(),
             replicate_gate,
             reported: false,
+            over: false,
         }
     }
 
@@ -251,7 +273,8 @@ impl<'a> Session<'a> {
     async fn run(mut self) -> (JobRunOutcome, bool) {
         let (sender, mut frames) = mpsc::channel(FRAME_QUEUE);
         let driver = self.ctx.driver.clone();
-        let reader = tokio::spawn(read_frames(driver, session_name(&self.run), sender));
+        let frames_of = read_frames(driver, session_name(&self.run), sender);
+        let reader = AbortOnDropHandle::new(tokio::spawn(frames_of));
         let mut deadline: Option<tokio::time::Instant> = None;
         let mut copies = tokio::time::interval(REPLICATE_EVERY);
         let outcome = loop {
@@ -305,6 +328,7 @@ impl<'a> Session<'a> {
         };
         reader.abort();
         self.calls.abort_all();
+        self.over = true;
         (outcome, self.reported)
     }
 
