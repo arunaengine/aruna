@@ -45,7 +45,9 @@ use super::data::{
 use super::log::{AppendLogOperation, LineageLogOperation, LoadLogOperation, pages_answer};
 use super::provenance::WriteProvenanceOperation;
 use super::replica::{ReplicateLogOperation, SendReport};
-use super::tasks::{DirPageOperation, RunTaskOperation, SetAsideOperation, StopTasksOperation};
+use super::tasks::{
+    DirPageOperation, RestoreSideOperation, RunTaskOperation, SetAsideOperation, StopTasksOperation,
+};
 use super::{RunChange, change_call, changed, creator_auth};
 use crate::jobs::fence::{FENCE_RECHECK, fence_read, fence_up};
 use crate::jobs::lifecycle::submit_external::IngressNode;
@@ -1317,12 +1319,14 @@ impl Operation for FinishRunOperation {
 
 #[derive(Debug, PartialEq)]
 enum FinalizeStep {
+    Tasks,
     Provenance,
     Replicate,
     Owe,
 }
 
-/// Writes the run's provenance crate (if terminal) and replicates its final run log to holders.
+/// Restores the tasks that a continued run did not repeat, writes its provenance crate (if
+/// terminal) and replicates its final run log to holders.
 /// The holders that missed it go into the run's delivery row, which the prune pass works off.
 #[derive(Debug, PartialEq)]
 pub struct FinalizeRunOperation {
@@ -1336,7 +1340,7 @@ impl FinalizeRunOperation {
         Self {
             run_id,
             local,
-            step: FinalizeStep::Provenance,
+            step: FinalizeStep::Tasks,
         }
     }
 }
@@ -1346,13 +1350,21 @@ impl Operation for FinalizeRunOperation {
     type Error = CatalogError;
 
     fn first(&mut self) -> Result<Next<()>, CatalogError> {
-        self.step = FinalizeStep::Provenance;
-        let write = WriteProvenanceOperation::new(self.run_id, self.local);
-        Ok(Next::Call(IoCall::child(write)))
+        self.step = FinalizeStep::Tasks;
+        let restore = RestoreSideOperation::new(self.run_id);
+        Ok(Next::Call(IoCall::child(restore)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, CatalogError> {
         match std::mem::replace(&mut self.step, FinalizeStep::Replicate) {
+            FinalizeStep::Tasks => {
+                if let Err(error) = result.child::<(), CatalogError>()? {
+                    warn!(%error, run = %self.run_id, "tasks of earlier starts were not restored");
+                }
+                self.step = FinalizeStep::Provenance;
+                let write = WriteProvenanceOperation::new(self.run_id, self.local);
+                Ok(Next::Call(IoCall::child(write)))
+            }
             FinalizeStep::Provenance => {
                 if let Err(error) = result.child::<WorkflowRunRecord, CatalogError>()? {
                     warn!(%error, run = %self.run_id, "the run crate was not written");

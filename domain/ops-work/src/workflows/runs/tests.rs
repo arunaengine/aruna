@@ -4831,6 +4831,7 @@ async fn cancels_continued_run() {
         panic_at: None,
         cleanup_marker: None,
     };
+    let done_id = JobId::from_bytes([14; 16]);
     let current_id = JobId::from_bytes([11; 16]);
     let side_id = JobId::from_bytes([12; 16]);
     let legacy_id = JobId::from_bytes([13; 16]);
@@ -4852,6 +4853,11 @@ async fn cancels_continued_run() {
             vec![
                 RunChange::Task(Box::new(make(1, "k1/run-1-1", side_id))),
                 RunChange::Task(Box::new(make(2, "legacy-key", legacy_id))),
+                RunChange::Task(Box::new({
+                    let mut done = make(3, "k4/run-3-1", done_id);
+                    done.state = RunState::Succeeded;
+                    done
+                })),
             ],
         ),
         context,
@@ -4882,4 +4888,31 @@ async fn cancels_continued_run() {
         let job = drive(read_job_record(id), context).await.unwrap().unwrap();
         assert_eq!(job.state, JobState::Cancelled, "job {id} was not stopped");
     }
+
+    // What the last start did not repeat is back in the list, under a free number if needed.
+    let tasks = drive(super::RunTasksOperation::new(record.run_id), context)
+        .await
+        .unwrap();
+    let shown: Vec<_> = tasks
+        .iter()
+        .map(|task| (task.task_id, task.state, task.child_job_id))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (1, RunState::Cancelled, Some(side_id)),
+            (2, RunState::Cancelled, Some(legacy_id)),
+            (3, RunState::Running, Some(current_id)),
+            (4, RunState::Succeeded, Some(done_id)),
+        ]
+    );
+    let ended = stored_run(&runs, record.run_id).await;
+    let succeeded: u64 = ended.steps.iter().map(|step| step.succeeded).sum();
+    assert_eq!(
+        (
+            ended.steps.iter().map(|step| step.total()).sum::<u64>(),
+            succeeded
+        ),
+        (4, 1)
+    );
 }

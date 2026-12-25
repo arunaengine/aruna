@@ -6,16 +6,19 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::workflow_run::{
-    RunState, StepRecord, WorkflowRunRecord, WorkflowTaskRecord, run_key, run_prefix,
+    RunState, StepRecord, WorkflowRunRecord, WorkflowTaskRecord, run_key, run_prefix, side_prefix,
     side_task_key, side_task_prefix, task_key, work_key,
 };
 use aruna_core::types::{Key, KeySpace};
 use byteview::ByteView;
+use std::collections::BTreeSet;
 use ulid::Ulid;
 
 use super::job_identity;
 use crate::workflows::CatalogError;
-use crate::workflows::runs::{Writes, change_task, events, run_row};
+use crate::workflows::runs::{
+    RunTasksOperation, Writes, change_task, events, read_run, run_answer, run_row, tasks_answer,
+};
 
 /// Task rows moved per write transaction when a run starts again.
 const SIDE_BATCH: usize = 256;
@@ -175,6 +178,179 @@ impl TakeSideOperation {
             task_key,
             request: Box::new(request),
             step: TakeStep::Scan,
+        }
+    }
+}
+
+/// Brings the side rows that no task took over back into the tasks of a continued run that ended
+/// without success, so that people still see what its earlier starts did.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RestoreSideOperation {
+    run_id: Ulid,
+    /// The highest number that a task of the run has.
+    highest: u64,
+    step: RestoreStep,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum RestoreStep {
+    Run,
+    Tasks,
+    Batch,
+}
+
+impl Operation for RestoreSideOperation {
+    type Output = ();
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<()>, CatalogError> {
+        self.step = RestoreStep::Run;
+        Ok(Next::Call(read_run(self.run_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, CatalogError> {
+        match self.step {
+            RestoreStep::Run => {
+                let lost = run_answer(result)?.is_some_and(|run| {
+                    let states = [RunState::Failed, RunState::Cancelled, RunState::Unknown];
+                    run.attempts > 1 && states.contains(&run.state)
+                });
+                if !lost {
+                    return Ok(Next::Done(()));
+                }
+                self.step = RestoreStep::Tasks;
+                let tasks = RunTasksOperation::new(self.run_id);
+                Ok(Next::Call(IoCall::child(tasks)))
+            }
+            RestoreStep::Tasks => {
+                let tasks = tasks_answer(result)?;
+                let numbers = tasks.iter().map(|task| task.task_id);
+                self.highest = numbers.filter(|id| given_number(*id)).max().unwrap_or(0);
+                Ok(self.next_batch())
+            }
+            RestoreStep::Batch => match result.child::<Option<u64>, CatalogError>()?? {
+                Some(highest) => {
+                    self.highest = highest;
+                    Ok(self.next_batch())
+                }
+                None => Ok(Next::Done(())),
+            },
+        }
+    }
+}
+
+impl RestoreSideOperation {
+    pub(crate) fn new(run_id: Ulid) -> Self {
+        Self {
+            run_id,
+            highest: 0,
+            step: RestoreStep::Run,
+        }
+    }
+
+    fn next_batch(&mut self) -> Next<()> {
+        self.step = RestoreStep::Batch;
+        let batch = RestoreBatchOperation {
+            run_id: self.run_id,
+            highest: self.highest,
+            step: BackStep::Page,
+        };
+        Next::Call(IoCall::retry(batch, &self.run_id.to_bytes()))
+    }
+}
+
+/// Whether the engine gave this number; one from [`named_task`] has the high bit.
+fn given_number(task_id: u64) -> bool {
+    task_id < 1 << 63
+}
+
+/// Restores one page of side rows in a single write transaction. Answers the highest number then,
+/// or `None` when no row is left.
+#[derive(Clone, Debug, PartialEq)]
+struct RestoreBatchOperation {
+    run_id: Ulid,
+    highest: u64,
+    step: BackStep,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum BackStep {
+    Page,
+    Read(Vec<(Key, WorkflowTaskRecord)>),
+    Write(Vec<(KeySpace, Key)>),
+    Delete,
+}
+
+impl Operation for RestoreBatchOperation {
+    type Output = Option<u64>;
+    type Error = CatalogError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, CatalogError> {
+        self.step = BackStep::Page;
+        Ok(Next::Call(IoCall::Page {
+            space: RUN_LOG_KEYSPACE,
+            prefix: side_prefix(self.run_id),
+            after: None,
+            limit: SIDE_BATCH,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CatalogError> {
+        match std::mem::replace(&mut self.step, BackStep::Page) {
+            BackStep::Page => {
+                let (rows, _) = result.page()?;
+                if rows.is_empty() {
+                    return Ok(Next::Done(None));
+                }
+                let mut reads = vec![(WORKFLOW_RUN_KEYSPACE, run_key(self.run_id))];
+                let mut tasks = Vec::with_capacity(rows.len());
+                for (key, value) in rows {
+                    let task = WorkflowTaskRecord::from_bytes(&value)?;
+                    reads.push((WORKFLOW_TASK_KEYSPACE, task_key(self.run_id, task.task_id)));
+                    tasks.push((key, task));
+                }
+                self.step = BackStep::Read(tasks);
+                Ok(Next::Call(IoCall::Read(reads)))
+            }
+            BackStep::Read(tasks) => {
+                let mut values = result.values()?.into_iter();
+                let run = values.next().flatten().ok_or(CatalogError::NotFound)?;
+                let mut record = WorkflowRunRecord::from_bytes(&run)?;
+                let (mut writes, mut deletes) = (Vec::new(), Vec::with_capacity(tasks.len()));
+                let mut used = BTreeSet::new();
+                for ((key, mut task), row) in tasks.into_iter().zip(values) {
+                    deletes.push((RUN_LOG_KEYSPACE, key));
+                    if row.is_some() || used.contains(&task.task_id) {
+                        task.task_id = self.highest + 1;
+                    }
+                    used.insert(task.task_id);
+                    if given_number(task.task_id) {
+                        self.highest = self.highest.max(task.task_id);
+                    }
+                    // The end of the run stopped the job; of a run without a verdict nobody knows.
+                    if record.state != RunState::Unknown && !task.state.is_terminal() {
+                        task.state = RunState::Cancelled;
+                        task.finished_at_ms = record.finished_at_ms;
+                    }
+                    change_task(&mut record, None, task, &mut writes)?;
+                }
+                writes.push(run_row(&record)?);
+                self.step = BackStep::Write(deletes);
+                Ok(Next::Call(IoCall::Write(writes)))
+            }
+            BackStep::Write(deletes) => {
+                result.done()?;
+                self.step = BackStep::Delete;
+                Ok(Next::Call(IoCall::Delete(deletes)))
+            }
+            BackStep::Delete => {
+                result.done()?;
+                Ok(Next::Done(Some(self.highest)))
+            }
         }
     }
 }

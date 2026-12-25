@@ -10,7 +10,7 @@ mod spec;
 mod stop;
 
 pub use aside::SetAsideOperation;
-pub(crate) use aside::{TakeSideOperation, decode_work};
+pub(crate) use aside::{RestoreSideOperation, TakeSideOperation, decode_work};
 pub use control::{ControlFilesOperation, TAIL_BYTES};
 pub use pages::DirPageOperation;
 pub use spec::{child_key, task_key_of, task_number, task_spec};
