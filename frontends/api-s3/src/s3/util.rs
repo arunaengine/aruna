@@ -66,7 +66,7 @@ pub(crate) fn reject_lock(
     retained: bool,
     hold: Option<&ObjectLockLegalHoldStatus>,
 ) -> S3Result<()> {
-    if retained || hold.is_some_and(|hold| hold.as_str() == ObjectLockLegalHoldStatus::ON) {
+    if retained || hold.is_some_and(|hold| hold.as_str() != ObjectLockLegalHoldStatus::OFF) {
         return Err(s3_error!(NotImplemented, "Object lock is not supported"));
     }
     Ok(())
@@ -665,7 +665,13 @@ mod tests {
         );
         assert!(reject_lock(false, None).is_ok());
         assert!(reject_lock(false, Some(&off)).is_ok());
-        for (retained, hold) in [(true, None), (false, Some(&on)), (true, Some(&off))] {
+        let lower = hold("on");
+        for (retained, hold) in [
+            (true, None),
+            (false, Some(&on)),
+            (false, Some(&lower)),
+            (true, Some(&off)),
+        ] {
             let refused = reject_lock(retained, hold).unwrap_err();
             assert_eq!(refused.code().as_str(), "NotImplemented");
         }
