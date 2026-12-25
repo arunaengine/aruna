@@ -30,7 +30,7 @@ pub(super) struct ArchivePlan<'a> {
 
 impl<'a> ArchivePlan<'a> {
     pub(super) fn new(spec: &'a TaskSpec) -> Result<Self, BackendError> {
-        StageLayout::from_spec(spec)?;
+        let layout = StageLayout::from_spec(spec)?;
         let mut inputs = BTreeMap::new();
         let mut outputs = BTreeSet::new();
         let mut files = BTreeSet::new();
@@ -90,6 +90,13 @@ impl<'a> ArchivePlan<'a> {
                     .entry(path)
                     .and_modify(|mode| *mode = (*mode).max(0o777))
                     .or_insert(0o777);
+            }
+        }
+        // A task may replace the inputs of an output folder, like the script of a WDL task.
+        for (path, mode) in &mut directories {
+            let path = Path::new("/").join(path);
+            if (layout.output_parents.iter()).any(|parent| path.starts_with(parent)) {
+                *mode = 0o777;
             }
         }
 
