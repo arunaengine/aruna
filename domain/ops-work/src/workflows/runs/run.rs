@@ -341,6 +341,7 @@ impl PrepareRunOperation {
             entrypoint: version.entrypoint.clone(),
             language: version.language.contract(),
             step_settings: BTreeMap::new(),
+            step_names: BTreeMap::new(),
             images: version.images.clone(),
         };
         self.load_log(start)
@@ -403,6 +404,7 @@ impl PrepareRunOperation {
             entrypoint: WIR_ENTRY.into(),
             language: Some(WorkflowLanguage::Wir),
             step_settings: lowering.step_settings,
+            step_names: lowering.step_names,
             images: view.version.images.clone(),
         };
         self.load_log(start)
@@ -525,6 +527,7 @@ impl PrepareRunOperation {
             max_pending: Some(MAX_PENDING),
             prior_log_pages: pages,
             step_settings: start.step_settings,
+            step_names: start.step_names,
             output_prefix,
             gathers_files: true,
         })
@@ -552,6 +555,7 @@ struct Start {
     entrypoint: String,
     language: Option<WorkflowLanguage>,
     step_settings: BTreeMap<String, ArunaStepSettings>,
+    step_names: BTreeMap<String, Vec<String>>,
     images: BTreeMap<String, String>,
 }
 
