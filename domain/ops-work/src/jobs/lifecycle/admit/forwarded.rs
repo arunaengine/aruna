@@ -70,7 +70,7 @@ enum ForwardedStep {
     Screen(Box<RealmConfigDocument>),
     /// A plugin task's grants checked again on the inputs its pages brought.
     Rescreen(Box<RealmConfigDocument>),
-    /// The group of the next written bucket is confirmed before the bucket is guarded.
+    /// The group and the caller's write of the next bucket are confirmed before its guard.
     Owner(
         Box<(RealmConfigDocument, RequestIdentity)>,
         VecDeque<String>,
@@ -139,8 +139,7 @@ impl Operation for AdmitForwardedOperation {
                         Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
                     }
                     // Another group's bucket is refused as a missing one, never as what it is.
-                    Err(error @ OutputAccessError::NotFound(_)) => Err(refusal_of(error.into())),
-                    Err(_) => Err(SubmissionRefusal::Unavailable),
+                    Err(error) => Err(device_refusal(error.into())),
                 }
             }
             ForwardedStep::Guard(state, buckets) => match result.child::<(), BucketGuardError>()? {
@@ -402,7 +401,7 @@ impl AdmitForwardedOperation {
     ) -> ForwardedNext {
         if let Some(bucket) = buckets.pop_front() {
             let scope = (self.request.spec.group_id, self.node()?.local);
-            let owner = OutputAccessOperation::new(None, scope, &bucket);
+            let owner = OutputAccessOperation::new(self.writer.clone(), scope, &bucket);
             self.step = ForwardedStep::Owner(state, buckets, bucket);
             return Ok(Next::Call(IoCall::child(owner)));
         }
@@ -868,14 +867,16 @@ mod tests {
     }
 
     // When the holder is the ingress node, its workspace and outputs are its own and guarded,
-    // each once the run's group is known to own it.
+    // each once the run's group is known to own it and the caller may write it.
     #[test]
     fn holder_buckets_guarded() {
         let mut config = Family::new([4; 32]).config;
         config.seed_job_control(node(1), 0);
         let mut admit = written_on(node(1));
+        admit.writer = Some(OutputWriter::submitter(auth(user())));
         let scope = (admit.request.spec.group_id, node(1));
-        let owner = IoCall::child(OutputAccessOperation::new(None, scope, "work"));
+        let owner = OutputAccessOperation::new(admit.writer.clone(), scope, "work");
+        let owner = IoCall::child(owner);
         assert_eq!(admit.check_request(config, node(1)), Ok(Next::Call(owner)));
         let ForwardedStep::Owner(_, rest, bucket) = &admit.step else {
             panic!(
