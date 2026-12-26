@@ -7,12 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::document::{
-    DocumentChange, DocumentEvent, DocumentOutboxEvent, DocumentOutboxRecord,
+    AppliedStep, DocumentChange, DocumentEvent, DocumentOutboxEvent, DocumentOutboxRecord,
     DocumentReconcileResult, DocumentSyncRevision, DocumentTarget,
 };
 use aruna_core::document_apply::ApplyError;
 use aruna_core::document_apply::create::CreateBatchPlan;
 use aruna_core::document_apply::events::{ApplyEventPlan, ApplyOutcome};
+use aruna_core::document_apply::followups::{FollowUpNode, QueuedApply};
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
@@ -22,8 +23,9 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     DOCUMENT_IRI_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE,
     HIDDEN_RECORD_KEYSPACE, IRI_INDEX_KEYSPACE, LEFT_RECORD_KEYSPACE,
-    MATERIALIZATION_CAPTURE_KEYSPACE, NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    MATERIALIZATION_CAPTURE_KEYSPACE, NODE_STATE_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    SYNC_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::deletion::SeenDelete;
@@ -31,14 +33,15 @@ use aruna_core::metadata::{
     EventSize, MetadataEffect, MetadataError, MetadataEvent, MetadataEventRecord,
     MetadataLifecycleRecord, OpeningRule, ProfileValidationState,
 };
-use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW, SourceEvent};
+use aruna_core::operation::{HoldScope, Operation, SubOperation, TransactionMode};
+use aruna_core::plugin_runs::{DEDUP_RETENTION_MS, JOURNAL_ROW, PENDING_ROW, SourceEvent};
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::shard_records::leave_records;
 use aruna_core::storage_entries::{
     document_lifecycle_key, iri_reference_key, lifecycle_revision_change,
     pending_projection_target, shard_revision_read, shard_revision_value,
 };
+use aruna_core::structs::execution::notification::NotificationOutboxRecord;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{
@@ -49,7 +52,7 @@ use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::structured_id::PlacementHandle;
 use aruna_core::time::unix_timestamp_millis;
-use aruna_core::types::Key;
+use aruna_core::types::{Effects, Key};
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::shard::records::ShardRecordsOperation;
 use aruna_rdf_graph::{GraphHandle, GraphOptions};
@@ -80,8 +83,9 @@ use super::revision_read::{RawStateOperation, RawViewOperation};
 use super::update_document::{UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation};
 use super::update_entry::{ReadyBaseOperation, UpdateEntryOperation};
 
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Longer than every retry of a failed job.
-const LATER_MS: u64 = 24 * 60 * 60 * 1000;
+const LATER_MS: u64 = DAY_MS;
 const DOCUMENTS: usize = 4;
 const TURNS: usize = 40;
 
@@ -91,7 +95,7 @@ struct History {
     create: Option<MetadataEventRecord>,
     later: BTreeMap<Ulid, MetadataEventRecord>,
     revision: Option<DocumentSyncRevision>,
-    /// What the deletions that reached the holder had seen together.
+    /// The deletions that reached the holder, with what each had seen.
     deleted: Option<SeenDelete>,
 }
 
@@ -108,11 +112,30 @@ impl History {
         newest.expect("an accepted document has a create")
     }
 
-    /// Whether the deletions leave no change out, so that nobody sees the document.
+    /// Whether nobody sees the document. It stays if each deletion had missed a change of at most
+    /// seven days before or after it, and if one change is unknown to all of them.
     fn is_hidden(&self) -> bool {
         let events = self.events();
-        (self.deleted.as_ref())
-            .is_some_and(|delete| !events.iter().any(|event| delete.seen.misses(event)))
+        let Some(delete) = &self.deleted else {
+            return false;
+        };
+        let overruled = delete.seen.iter().all(|(deletion, seen)| {
+            let near = |event: &&MetadataEventRecord| {
+                let days = event.occurred_at_ms.abs_diff(deletion.timestamp_ms());
+                days <= 7 * DAY_MS
+            };
+            events.iter().filter(near).any(|event| seen.misses(event))
+        });
+        !(overruled && self.leaves_out())
+    }
+
+    /// Whether no deletion had seen some change.
+    fn leaves_out(&self) -> bool {
+        let deletions = self.deleted.iter().flat_map(|delete| delete.seen.values());
+        let deletions: Vec<_> = deletions.collect();
+        let events = self.events();
+        let mut events = events.iter();
+        events.any(|event| deletions.iter().all(|seen| seen.misses(event)))
     }
 
     /// Whether everybody may read the document once all its events are built.
@@ -151,10 +174,12 @@ struct Holder {
     context: DriverContext,
     histories: BTreeMap<Ulid, History>,
     inbox: Vec<Message>,
+    /// How far the clock is ahead of the real one.
+    ahead_ms: u64,
     _files: tempfile::TempDir,
 }
 
-/// Runs an operation as if the clock were ahead by so many milliseconds, without its pauses and
+/// Runs an operation as if its clock were ahead by so many milliseconds, without its pauses and
 /// on a node with a Git store.
 #[derive(Debug, PartialEq)]
 struct Ahead<O>(O, u64);
@@ -163,6 +188,10 @@ impl<O: Operation> Ahead<O> {
     fn turn(&mut self, next: Next<O::Output>) -> Result<Next<O::Output>, O::Error> {
         if let Next::Call(IoCall::Delay(_)) = &next {
             return self.next(IoResult::Woke);
+        }
+        if let Next::Call(IoCall::Child(child)) = next {
+            let child = AheadChild(child, self.1);
+            return Ok(Next::Call(IoCall::Child(Box::new(child))));
         }
         if let Next::Call(IoCall::Effect(effect)) = &next
             && matches!(**effect, Effect::Git(_))
@@ -194,6 +223,69 @@ impl<O: Operation> Operation for Ahead<O> {
     fn next(&mut self, result: IoResult) -> Result<Next<O::Output>, O::Error> {
         let next = self.0.next(result)?;
         self.turn(next)
+    }
+}
+
+/// A child of an operation that runs [`Ahead`], which has the clock of its parent.
+#[derive(Debug)]
+struct AheadChild(Box<dyn SubOperation>, u64);
+
+impl AheadChild {
+    fn wrapped(&self, effect: Effect) -> Effect {
+        match effect {
+            Effect::SubOperation(child) => Effect::SubOperation(Box::new(Self(child, self.1))),
+            Effect::Group(mut group) => {
+                let members = group.members.into_iter();
+                group.members = members.map(|member| self.wrapped(member)).collect();
+                Effect::Group(group)
+            }
+            other => other,
+        }
+    }
+}
+
+impl SubOperation for AheadChild {
+    fn start(&mut self) -> Effects {
+        let effects = self.0.start().into_iter();
+        effects.map(|effect| self.wrapped(effect)).collect()
+    }
+
+    fn step(&mut self, event: Event) -> Effects {
+        let effects = self.0.step(event).into_iter();
+        effects.map(|effect| self.wrapped(effect)).collect()
+    }
+
+    fn is_complete(&self) -> bool {
+        self.0.is_complete()
+    }
+
+    fn finalize(self: Box<Self>) -> Event {
+        self.0.finalize()
+    }
+
+    fn abort(&mut self) -> Effects {
+        self.0.abort()
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.0.stamp(now_ms + self.1);
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.0.seed(entropy);
+    }
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        self.0.hold_scope()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn eq_dyn(&self, other: &dyn SubOperation) -> bool {
+        let other = other.as_any().downcast_ref::<Self>();
+        other.is_some_and(|other| *self.0 == *other.0)
     }
 }
 
@@ -255,6 +347,7 @@ impl Holder {
             context,
             histories: BTreeMap::new(),
             inbox: Vec::new(),
+            ahead_ms: 0,
             _files: files,
         };
         let target = DocumentTarget::RealmConfig {
@@ -311,6 +404,7 @@ impl Holder {
             payload,
         });
         let entry = CreateEntryOperation::new(create, Some(self.node_id));
+        let entry = Ahead(entry, self.ahead_ms);
         drive(entry, &self.context).await.expect("a create");
     }
 
@@ -336,7 +430,7 @@ impl Holder {
             expected_revision: None,
         });
         let entry = UpdateEntryOperation::new(update, Some(self.node_id));
-        match drive(Ahead(entry, 0), &self.context).await {
+        match drive(Ahead(entry, self.ahead_ms), &self.context).await {
             Ok(_) => true,
             Err(
                 UpdateDocumentError::GraphPending { .. }
@@ -350,7 +444,7 @@ impl Holder {
     async fn delete(&self, document_id: Ulid) {
         loop {
             let delete = DeleteDocumentOperation::new(self.actor(), group_id(), document_id);
-            match drive(delete, &self.context).await {
+            match drive(Ahead(delete, self.ahead_ms), &self.context).await {
                 // The caller runs a delete that lost a conflict again.
                 Err(DeleteDocumentError::StorageError(StorageError::TransactionConflict)) => {}
                 deleted => break deleted.expect("a delete"),
@@ -361,6 +455,7 @@ impl Holder {
     async fn project(&self) {
         loop {
             let drain = DrainProjectionOperation::new(Some(self.node_id));
+            let drain = Ahead(drain, self.ahead_ms);
             let drained = drive(drain, &self.context).await.expect("a projection");
             if !drained.has_more {
                 return;
@@ -372,11 +467,12 @@ impl Holder {
     async fn work(&self) -> usize {
         self.project().await;
         let build = MaterializationBatchOperation::new(GitNode::default(), 4, false);
-        let built = drive(Ahead(build, LATER_MS), &self.context)
+        let later_ms = self.ahead_ms + LATER_MS;
+        let built = drive(Ahead(build, later_ms), &self.context)
             .await
             .expect("a pass");
         let prune = PruneBatchOperation::new(self.context.node_scope());
-        drive(Ahead(prune, LATER_MS), &self.context)
+        drive(Ahead(prune, later_ms), &self.context)
             .await
             .expect("a prune");
         built.processed
@@ -445,7 +541,10 @@ impl Holder {
             .await;
         for message in &messages {
             self.accept(message);
-            while unix_timestamp_millis() <= message.change.current.generation {
+            let generation = message.change.current.generation;
+            // Only the next milliseconds are waited for, not a time that lies days ahead.
+            let is_next = |now: u64| now <= generation && generation - now < 1_000;
+            while is_next(unix_timestamp_millis() + self.ahead_ms) {
                 tokio::task::yield_now().await;
             }
         }
@@ -507,6 +606,16 @@ impl Holder {
             identity,
             event: event.clone(),
         };
+        let node = FollowUpNode {
+            node_id: self.node_id,
+            realm_id: realm_id(),
+            from: AppliedStep::Metadata,
+        };
+        let plan = QueuedApply {
+            plan,
+            node,
+            identity,
+        };
         let mut result = DocumentReconcileResult::default();
         let applied = drive(PlanOperation::new(plan), &self.context).await;
         match applied.unwrap() {
@@ -541,6 +650,7 @@ impl Holder {
         }
         if follow_up || !result.metadata_graph_tombstones.is_empty() {
             let after = AfterSyncOperation::new(Some(self.node_id), result);
+            let after = Ahead(after, self.ahead_ms);
             drive(after, &self.context).await.expect("the follow-ups");
         }
         Received::Accepted
@@ -715,24 +825,24 @@ impl Holder {
         }
         for kind in [JOURNAL_ROW, PENDING_ROW] {
             let rows = self.rows(EVENT_JOURNAL_KEYSPACE, &[kind]).await.into_iter();
-            let mut sources: Vec<String> = rows
+            let sources: Vec<String> = rows
                 .map(|(_, value)| SourceEvent::from_bytes(&value).unwrap())
                 .filter(|event| event.resource == document_id.to_string())
                 .map(|event| event.source)
                 .collect();
-            sources.sort();
-            let events = history.events().into_iter();
-            let mut expected: Vec<String> = events
-                .filter(|event| event.node_id == self.node_id || !deleted_first)
-                .filter_map(|event| SourceEvent::from_metadata(&event, 0))
-                .map(|event| event.source)
-                .collect();
-            expected.sort();
             let unique: BTreeSet<_> = sources.iter().collect();
             assert_eq!(unique.len(), sources.len(), "an event is journaled twice");
-            assert!(expected.iter().all(|source| sources.contains(source)));
+            let now_ms = unix_timestamp_millis() + self.ahead_ms;
+            let events = history.events().into_iter();
+            // An event that arrives after the time of the journal is not entered any more.
+            let (due, late): (Vec<_>, Vec<_>) = events
+                .filter(|event| event.node_id == self.node_id || !deleted_first)
+                .filter_map(|event| SourceEvent::from_metadata(&event, 0))
+                .partition(|event| now_ms <= event.anchor_ms + DEDUP_RETENTION_MS);
+            assert!(due.iter().all(|event| sources.contains(&event.source)));
             if !deleted_first {
-                assert_eq!(sources, expected);
+                let known: Vec<_> = due.iter().chain(&late).map(|event| &event.source).collect();
+                assert!(sources.iter().all(|source| known.contains(&source)));
             }
         }
     }
@@ -806,14 +916,17 @@ fn below(random: &mut u64, bound: usize) -> usize {
     (*random >> 33) as usize % bound
 }
 
-/// Lets two holders create, change, show, hide and delete documents while their events reach
-/// each other in any order, and checks both once nothing is on its way. Answers for each document
-/// with a deletion whether it is hidden in the end.
-async fn follow(seed: u64) -> Vec<bool> {
+/// Lets two holders create, change, show, hide and delete documents over days, while their events
+/// arrive in any order, and checks both in the end. Answers for each document with a deletion
+/// whether it is hidden, and whether a change was unknown to all its deletions.
+async fn follow(seed: u64) -> Vec<(bool, bool)> {
     let mut random = seed;
     let mut holders = [Holder::new(1).await, Holder::new(2).await];
     let mut created = 0;
     for turn in 0..TURNS {
+        if below(&mut random, 4) == 0 {
+            pass_days(&mut holders, below(&mut random, 9) as u64);
+        }
         let at = below(&mut random, 2);
         let live = holders[at].live();
         let mut picked = (!live.is_empty()).then(|| live[below(&mut random, live.len())]);
@@ -843,6 +956,10 @@ async fn follow(seed: u64) -> Vec<bool> {
                 let picked = below(&mut random, holders[at].inbox.len());
                 let message = holders[at].inbox.swap_remove(picked);
                 let follow_up = below(&mut random, 2) == 0;
+                // A node projects in the order of acceptance, so what waits goes first.
+                if follow_up {
+                    holders[at].project().await;
+                }
                 if holders[at].take(&message, follow_up).await {
                     holders[at].inbox.push(message);
                 }
@@ -863,7 +980,14 @@ async fn follow(seed: u64) -> Vec<bool> {
     assert!(listed > 0, "the documents refer to nothing");
     let known = holders[0].histories.values();
     let deleted = known.filter(|history| history.deleted.is_some());
-    deleted.map(History::is_hidden).collect()
+    let end = |history: &History| (history.is_hidden(), history.leaves_out());
+    deleted.map(end).collect()
+}
+
+fn pass_days(holders: &mut [Holder; 2], days: u64) {
+    for holder in holders {
+        holder.ahead_ms += days * DAY_MS;
+    }
 }
 
 /// Delivers every event and empties the queues, then checks both holders and answers how many
@@ -1291,6 +1415,100 @@ async fn readers_follow_history() {
         println!("seed {seed}");
         ends.extend(follow(seed).await);
     }
-    // Some of the deleted documents stay hidden, and some outlive their deletion.
-    assert!(ends.contains(&true) && ends.contains(&false), "{ends:?}");
+    // Some deleted documents stay hidden, also without a change that came too late, and some outlive
+    // their deletion.
+    for end in [(true, false), (true, true), (false, true)] {
+        assert!(ends.contains(&end), "{end:?} is not in {ends:?}");
+    }
+}
+
+// A server whose clock is two days ahead deletes the document, which outlives that with a change of
+// the other server. The next edit there keeps its own time, so both build it at once, and it moves
+// the revision that they compare on neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edit_outlives_ahead() {
+    let (mut holders, document_id) = sharing().await;
+    holders[1].work().await;
+    assert!(holders[1].update(document_id, None, 4).await);
+    let change = holders[1].published().await.remove(0);
+    holders[0].ahead_ms = 2 * DAY_MS;
+    holders[0].delete(document_id).await;
+    let deletion = holders[0].published().await.remove(0);
+    holders[0].ahead_ms = 0;
+    assert!(!holders[0].take(&change, true).await);
+    assert!(!holders[1].take(&deletion, true).await);
+    for holder in &holders {
+        while holder.work().await > 0 {}
+        assert_eq!(holder.live(), [document_id]);
+    }
+
+    assert!(holders[1].update(document_id, None, 5).await);
+    let edit = holders[1].published().await.remove(0);
+    let stamped_ms = edit.record.upsert().unwrap().occurred_at_ms;
+    let is_past = stamped_ms <= unix_timestamp_millis();
+    assert!(is_past, "every server holds the edit back until then");
+    assert!(!holders[0].take(&edit, true).await);
+    for holder in &holders {
+        while holder.work().await > 0 {}
+        let waiting = holder.rows(PENDING_PROJECTION_KEYSPACE, &[]).await;
+        assert_eq!(waiting, [], "the edit is not built");
+        holder.check().await;
+    }
+}
+
+// A server without a connection takes a change, and the document is deleted on another one days
+// later. After three days the change brings it back, and the user who deleted it is told. After ten
+// days it stays hidden everywhere, and the author of the change is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_change_limited() {
+    for (days, is_back) in [(3, true), (10, false)] {
+        let (mut holders, document_id) = sharing().await;
+        holders[1].work().await;
+        assert!(holders[1].update(document_id, None, 4).await);
+        let change = holders[1].published().await.remove(0);
+        pass_days(&mut holders, days);
+        holders[0].delete(document_id).await;
+        let deletion = holders[0].published().await.remove(0);
+        assert!(!holders[0].take(&change, true).await);
+        assert!(!holders[1].take(&deletion, true).await);
+        settle(&mut holders).await;
+
+        let [deleter, offline] = &holders;
+        let expected = Vec::from_iter(is_back.then_some(document_id));
+        for holder in [deleter, offline] {
+            assert_eq!(holder.live(), expected, "{days} days");
+        }
+        let told = async |holder: &Holder| {
+            let rows = holder.rows(NOTIFICATION_OUTBOX_KEYSPACE, &[]).await;
+            let rows = rows.iter();
+            let kinds = rows.map(|(_, row)| {
+                let notice = NotificationOutboxRecord::from_bytes(row).unwrap();
+                notice.record.kind.name()
+            });
+            kinds.collect::<Vec<_>>()
+        };
+        let (kept, dropped): (&[&str], &[&str]) = match is_back {
+            true => (&["dataset_kept"], &[]),
+            false => (&[], &["change_dropped"]),
+        };
+        assert_eq!(told(deleter).await, kept, "{days} days");
+        assert_eq!(told(offline).await, dropped, "{days} days");
+
+        // A third server did neither. It ends alike in both orders and tells nobody.
+        let create = deleter.histories[&document_id].create.clone().unwrap();
+        let placement = create.record.placement;
+        let created = MetadataLifecycleRecord::for_event(create, None);
+        let create = message_of(created, node(1), placement);
+        for order in [[&change, &deletion], [&deletion, &change]] {
+            let mut third = Holder::new(1).await;
+            third.ahead_ms = deleter.ahead_ms;
+            for message in [&create].into_iter().chain(order) {
+                assert!(!third.take(message, true).await);
+                third.work().await;
+            }
+            assert_eq!(third.live(), expected, "{days} days");
+            assert!(told(&third).await.is_empty(), "{days} days");
+            third.check().await;
+        }
+    }
 }
