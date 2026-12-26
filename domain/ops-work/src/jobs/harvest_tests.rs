@@ -519,7 +519,7 @@ fn resumed_date_kept() {
     let stored = provenance(HarvestRecordState::PendingCreate, 50);
     let mut operation = apply(false);
     let written = operation.next(read_answer(Some(&stored)));
-    assert!(matches!(written, Ok(Next::Call(IoCall::Effect(_)))));
+    assert!(matches!(written, Ok(Next::Call(IoCall::Child(_)))));
     assert_eq!(operation.step, ApplyStep::MintPending(document()));
     let kept = operation.row.as_ref().unwrap();
     assert_eq!(kept.source_datestamp_ms, 100);
@@ -556,7 +556,7 @@ fn existing_document_updated() {
     let mut operation = apply(false);
     let pending = provenance(HarvestRecordState::PendingCreate, 50);
     operation.next(read_answer(Some(&pending))).unwrap();
-    operation.next(written()).unwrap();
+    operation.next(row_kept(true)).unwrap();
     operation.next(allowed()).unwrap();
     let exists = child::<CreateDocumentResult, MetadataWriteError>(Err(
         MetadataWriteError::Create(CreateDocumentError::DocumentAlreadyExists),

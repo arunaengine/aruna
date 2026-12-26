@@ -463,8 +463,8 @@ async fn hides_private_cursor() {
     assert!(first.documents.is_empty());
     assert!(first.next_after.is_none());
     assert!(first.hidden_references_exist);
-    // Without a network only the look for other nodes fails; the page itself is not cut.
-    assert_eq!((first.nodes_failed, first.pending_materializations), (1, 0));
+    // This node holds every shard, so it asks no other one, and the page is not cut.
+    assert_eq!((first.nodes_failed, first.pending_materializations), (0, 0));
 
     let visible = describe(&test, "datasets/public", true, &raw).await;
     let second = data_links(
