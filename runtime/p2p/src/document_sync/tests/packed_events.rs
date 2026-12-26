@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::shard_manifest::own_position;
 use ::irokle::PeerId;
 use ::irokle::sync::SyncMessage;
 use aruna_core::effects::StorageEffect;
@@ -11,6 +12,7 @@ use aruna_core::events::StorageEvent;
 use aruna_core::handle::StoragePort;
 use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload};
 use aruna_core::storage_entries::logged_event_key;
+use aruna_core::structs::placement::transition::DrainLimit;
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::testing::batch_payload;
 use aruna_core::types::Value;
@@ -775,17 +777,7 @@ async fn restored_writer_converges() {
     writer.shutdown().await;
 
     publish(&restored, &after).await;
-    // The peer accepts no publisher any more that it does not know.
-    let known = BTreeSet::from([topic]);
-    peer.reconcile_shard_membership(
-        &[topic],
-        nodes.to_vec(),
-        nodes.to_vec(),
-        &BTreeSet::new(),
-        &known,
-    )
-    .await
-    .unwrap();
+    install_set(&peer, topic, (&nodes, &nodes), &[]).await;
     exchange(&restored, &peer, &[topic], || false);
     exchange(&peer, &restored, &[topic], || false);
     for service in [&peer, &restored] {
@@ -906,18 +898,128 @@ async fn largest_document_arrives() {
     }
 }
 
-// Installs the holder set of a topic whose history was compared with the other holders.
+// Installs the holder set of a topic with what former holders reported.
 async fn install_set(
     service: &DocumentSyncService,
     topic: ::irokle::TopicId,
     (members, publishers): (&[NodeId], &[NodeId]),
+    limits: &[(NodeId, DrainLimit)],
 ) {
-    let (none, topics) = (BTreeSet::new(), BTreeSet::from([topic]));
-    let (members, publishers) = (members.to_vec(), publishers.to_vec());
+    let limits = BTreeMap::from([(topic, limits.iter().cloned().collect())]);
+    let (none, members, publishers) = (BTreeSet::new(), members.to_vec(), publishers.to_vec());
     let set = service
-        .reconcile_shard_membership(&[topic], members, publishers, &none, &topics)
+        .reconcile_shard_membership(&[topic], members, publishers, &none, &limits)
         .await;
     set.expect("the holder set installs");
+}
+
+/// When the receiver of a former holder's changes is restarted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Restart {
+    Never,
+    /// Before it gets them, with its set installed.
+    Before,
+    /// After it got them and before it used them.
+    Between,
+}
+
+/// Node 91 gave the shard to node 92 and reported. Node 93 was away meanwhile, gets what 91 wrote
+/// before and after the report from 92, and uses it with the `limits` that `told` makes of the
+/// report. Answers which of the three changes count there and which numbers it refused.
+async fn former_changes(
+    restored: bool,
+    restart: Restart,
+    told: impl Fn(DrainLimit) -> Option<DrainLimit>,
+) -> ([bool; 3], Vec<(u64, u32)>) {
+    let topic = packed_topic(SHARDS[0]);
+    let nodes = [91, 92, 93].map(node);
+    let (relay, _) = packed_node(92, &[nodes[0], nodes[2]]).await;
+    let others = vec![nodes[0], nodes[2]];
+    relay.ensure_sync_topics(&[topic], others).unwrap();
+    let (mut away, rows) = packed_node(93, &nodes[..2]).await;
+    exchange(&relay, &away, &[topic], || false);
+
+    let creates = [1, 2, 3].map(|number| created(SHARDS[0], number));
+    let publish = async |former: &DocumentSyncService, create: &MetadataEventRecord| {
+        let documents = vec![publishable(lifecycle_event(create))];
+        let event = former.publish_documents(documents, Vec::new()).await;
+        assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
+        exchange(former, &relay, &[topic], || false);
+    };
+    let (mut former, _) = packed_node(91, &nodes[1..]).await;
+    exchange(&relay, &former, &[topic], || false);
+    publish(&former, &creates[0]).await;
+    if restored {
+        // Its peer gives back what the backup lacks, and it goes on in a series of its own.
+        former.shutdown().await;
+        former = restored_node(91, &nodes[1..]).await.0;
+        exchange(&relay, &former, &[topic], || false);
+    }
+    publish(&former, &creates[1]).await;
+    let limit = own_position(&former.node(), topic).unwrap().unwrap();
+    assert_eq!(limit.last.iter().count(), 1 + usize::from(restored));
+    publish(&former, &creates[2]).await;
+
+    let limits: Vec<_> = (told(limit).into_iter())
+        .map(|limit| (nodes[0], limit))
+        .collect();
+    let holders = &nodes[1..];
+    if restart != Restart::Between {
+        install_set(&away, topic, (holders, holders), &limits).await;
+    }
+    for moment in [Restart::Before, Restart::Between] {
+        if restart == moment {
+            away.shutdown().await;
+            away = packed_on(rows.clone(), 93, &nodes[..2]).await.0;
+            install_set(&away, topic, (holders, holders), &limits).await;
+        }
+        if moment == Restart::Before {
+            exchange(&relay, &away, &[topic], || false);
+        }
+    }
+    away.reconcile_document_topics([topic]).await.unwrap();
+    let mut counted = [false; 3];
+    for (counts, create) in counted.iter_mut().zip(&creates) {
+        *counts = row_of(&rows, &logged(create)).await.is_some();
+    }
+    for service in [former, relay, away] {
+        service.shutdown().await;
+    }
+    (counted, refused(&rows).await)
+}
+
+// A server that was away while the shard moved takes exactly what the former holder reported,
+// however late it comes, and refuses the next change. It makes no difference when it restarts.
+#[tokio::test]
+async fn reported_limit_decides() {
+    for restart in [Restart::Never, Restart::Before, Restart::Between] {
+        for restored in [false, true] {
+            let number = if restored { 2 } else { 3 };
+            assert_eq!(
+                former_changes(restored, restart, Some).await,
+                ([true, true, false], vec![(number, 0)]),
+                "{restart:?}, restored {restored}"
+            );
+        }
+    }
+}
+
+// Earlier releases reported no number. Nobody knows where such a history ends, so all of it counts.
+#[tokio::test]
+async fn unnumbered_report_counts() {
+    let outcome = former_changes(false, Restart::Between, |_| None).await;
+    assert_eq!(outcome, ([true; 3], Vec::new()));
+}
+
+// The numbers of a report say nothing about the topic once it began anew with another first event.
+#[tokio::test]
+async fn foreign_lineage_refused() {
+    let elsewhere = |limit| {
+        let genesis = ::irokle::OpId::from_bytes([9; 32]);
+        Some(DrainLimit { genesis, ..limit })
+    };
+    let outcome = former_changes(false, Restart::Never, elsewhere).await;
+    assert_eq!(outcome, ([false; 3], vec![(1, 0), (2, 0), (3, 0)]));
 }
 
 // A target of a moving shard learns first that it became a holder, and publishes. A node that still
@@ -942,7 +1044,7 @@ async fn early_holder_waits() {
         assert!(matches!(event, DocumentNetEvent::DocumentsPublished { .. }));
         // The same set installed again must not let the document in as history either.
         for _ in 0..2 {
-            install_set(&service, topic, (&nodes, &nodes[1..])).await;
+            install_set(&service, topic, (&nodes, &nodes[1..]), &[]).await;
             exchange(&early, &service, &[topic], || false);
             service.reconcile_document_topics([topic]).await.unwrap();
             assert!(refused(&storage).await.is_empty(), "refused for good");
@@ -950,7 +1052,7 @@ async fn early_holder_waits() {
             assert!(!present, "let in too early");
         }
 
-        install_set(&service, topic, (&nodes, &nodes)).await;
+        install_set(&service, topic, (&nodes, &nodes), &[]).await;
         service.reconcile_document_topics([topic]).await.unwrap();
         let present = row_of(&storage, &logged(&create)).await.is_some();
         early.shutdown().await;
@@ -970,7 +1072,7 @@ async fn member_change_passes() {
     let peers = vec![nodes[0]];
     service.ensure_sync_topics(&[topic], peers).unwrap();
     exchange(&service, &early, &[topic], || false);
-    install_set(&service, topic, (&nodes, &nodes[1..])).await;
+    install_set(&service, topic, (&nodes, &nodes[1..]), &[]).await;
     early.allow_topic_peers(&[topic], vec![node(93)]).unwrap();
     exchange(&early, &service, &[topic], || false);
     let clock = service.node().storage().actor_clock(&topic).unwrap();

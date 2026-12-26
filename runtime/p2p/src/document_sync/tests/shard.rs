@@ -13,8 +13,9 @@ use aruna_core::document::DocumentEvent;
 use aruna_core::effects::StorageEffect;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+use aruna_core::structs::placement::transition::DrainLimit;
 use byteview::ByteView;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Only a correctly placed, structurally consistent, publisher-bound mapping
@@ -347,7 +348,7 @@ async fn shard_membership_exact() {
             vec![local_node, current_node],
             vec![local_node, current_node],
             &BTreeSet::new(),
-            &BTreeSet::new(),
+            &BTreeMap::new(),
         )
         .await
         .expect("shard membership reconciles");
@@ -726,7 +727,7 @@ fn reconcile_survives_cancel() {
                         members.clone(),
                         members,
                         &BTreeSet::new(),
-                        &BTreeSet::new(),
+                        &BTreeMap::new(),
                     )
                     .await
             }
@@ -979,13 +980,18 @@ async fn stale_publisher_rejected() {
     ));
     let publisher_ops = ::irokle::oplog::topological(publisher.node().storage(), &topic_id)
         .expect("publisher history reads");
+    // The publisher reported before it wrote this, so its history ended without a change.
+    let left = DrainLimit {
+        genesis: receiver.topic_genesis(topic_id).unwrap().unwrap(),
+        last: Default::default(),
+    };
     receiver
         .reconcile_shard_membership(
             &[topic_id],
             vec![receiver_node],
             vec![receiver_node],
             &BTreeSet::new(),
-            &BTreeSet::from([topic_id]),
+            &BTreeMap::from([(topic_id, BTreeMap::from([(publisher_node, left)]))]),
         )
         .await
         .expect("former holder is removed");
@@ -1058,70 +1064,4 @@ async fn stale_publisher_rejected() {
 
     publisher.shutdown().await;
     receiver.shutdown().await;
-}
-
-#[tokio::test]
-async fn verification_gates_cutoff() {
-    // An unverified shard freezes no former-holder cutoff; a verified shard does:
-    // the local clock is a trustworthy cutover boundary only once verified.
-    let (_dir, storage) = test_storage();
-    let realm_id = restart_realm();
-    let service = DocumentSyncService::open_with_policy(
-        test_endpoint(85).await,
-        storage,
-        &[node(86)],
-        sync_options(),
-        realm_id,
-    )
-    .expect("service opens");
-    let local_node = service.local_node_id().expect("local node id");
-    let co_holder = node(86);
-    let topic = restart_topic();
-    service
-        .ensure_sync_topics(&[topic], vec![co_holder])
-        .expect("shard topic exists");
-
-    service
-        .reconcile_shard_membership(
-            &[topic],
-            vec![local_node, co_holder],
-            vec![local_node, co_holder],
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-        )
-        .await
-        .expect("membership reconciles");
-    assert!(
-        service
-            .shard_publishers
-            .read()
-            .get(&topic)
-            .expect("publisher policy installed")
-            .history_cutoff
-            .is_none(),
-        "an unverified shard must not freeze a history cutoff"
-    );
-
-    service
-        .reconcile_shard_membership(
-            &[topic],
-            vec![local_node, co_holder],
-            vec![local_node, co_holder],
-            &BTreeSet::new(),
-            &BTreeSet::from([topic]),
-        )
-        .await
-        .expect("membership reconciles");
-    assert!(
-        service
-            .shard_publishers
-            .read()
-            .get(&topic)
-            .expect("publisher policy installed")
-            .history_cutoff
-            .is_some(),
-        "a verified shard must freeze a history cutoff"
-    );
-
-    service.shutdown().await;
 }
