@@ -15,7 +15,8 @@ use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use thiserror::Error;
 
 use crate::notifications::checks::{
-    batch_realm, peer_config, validate_inbound_batch, verify_batch_holder, verify_node_origin,
+    batch_realm, peer_config, validate_inbound_batch, validate_moved_batch, verify_batch_holder,
+    verify_node_origin,
 };
 use crate::notifications::enqueue::{EnqueueDeliveriesOperation, EnqueueError};
 use crate::notifications::inbox::{InboxError, UpsertInboxOperation};
@@ -64,6 +65,7 @@ enum DeliverState {
 pub struct DeliverBatchOperation {
     input: DeliverInput,
     records: Vec<NotificationRecord>,
+    moved: bool,
     state: DeliverState,
 }
 
@@ -72,6 +74,17 @@ impl DeliverBatchOperation {
         Self {
             input,
             records,
+            moved: false,
+            state: DeliverState::Config,
+        }
+    }
+
+    /// Stores inbox records moved from a former holder without queuing mail or webhooks.
+    pub fn moved(input: DeliverInput, records: Vec<NotificationRecord>) -> Self {
+        Self {
+            input,
+            records,
+            moved: true,
             state: DeliverState::Config,
         }
     }
@@ -82,12 +95,25 @@ impl DeliverBatchOperation {
             Ok(config) => config,
             Err(reason) => return reject(reason),
         };
-        let records = std::mem::take(&mut self.records);
-        let checks = validate_inbound_batch(&records, self.input.now_ms)
-            .and_then(|()| verify_node_origin(&records, self.input.peer))
-            .and_then(|()| verify_batch_holder(&records, &config, self.input.local));
+        let mut records = std::mem::take(&mut self.records);
+        let checks = if self.moved {
+            validate_moved_batch(&records, self.input.now_ms)
+                .and_then(|()| verify_batch_holder(&records, &config, self.input.local))
+        } else {
+            validate_inbound_batch(&records, self.input.now_ms)
+                .and_then(|()| verify_node_origin(&records, self.input.peer))
+                .and_then(|()| verify_batch_holder(&records, &config, self.input.local))
+        };
         if let Err(reason) = checks {
             return reject(reason);
+        }
+        if self.moved {
+            records.retain(|record| record.expires_at_ms() > self.input.now_ms);
+            if records.is_empty() {
+                return Ok(Next::Done(NotificationTransportMessage::DeliverAck {
+                    written: 0,
+                }));
+            }
         }
         self.state = DeliverState::Upsert(Box::new(config));
         let build = move || UpsertInboxOperation::new(records.clone());
@@ -100,6 +126,11 @@ impl DeliverBatchOperation {
         held: &[NotificationRecord],
         written: usize,
     ) -> AnswerTurn {
+        if self.moved {
+            return Ok(Next::Done(NotificationTransportMessage::DeliverAck {
+                written: written as u32,
+            }));
+        }
         let input = self.input;
         let enqueue =
             EnqueueDeliveriesOperation::new(input.local, Some(config), held, input.now_ms);
