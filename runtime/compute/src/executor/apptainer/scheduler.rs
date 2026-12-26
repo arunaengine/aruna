@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Output;
 
-use aruna_core::compute::{AttemptPhase, BackendError, NetworkAccess, TaskSpec};
+use aruna_core::compute::{AttemptPhase, BackendError, NetworkAccess, OOM_KILLED, TaskSpec};
 use chrono::{Local, NaiveDateTime, TimeZone};
 use tokio::process::Command;
 
@@ -225,7 +225,7 @@ pub(super) fn job_phase(job: &JobState, cancel_requested: bool) -> AttemptPhase 
             },
         },
         "OUT_OF_MEMORY" => AttemptPhase::Failed {
-            reason: "the task exceeded its memory limit".to_string(),
+            reason: OOM_KILLED.to_string(),
         },
         "TIMEOUT" => AttemptPhase::Failed {
             reason: "the task exceeded its walltime".to_string(),
@@ -372,6 +372,11 @@ mod tests {
             job_phase(&job("TIMEOUT", Some(0)), false),
             AttemptPhase::Failed { .. }
         ));
+        // A step may then try again with more memory.
+        let memory = AttemptPhase::Failed {
+            reason: OOM_KILLED.to_string(),
+        };
+        assert_eq!(job_phase(&job("OUT_OF_MEMORY", Some(0)), false), memory);
         assert_eq!(
             job_phase(&job("CANCELLED", Some(0)), true),
             AttemptPhase::Cancelled

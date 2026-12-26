@@ -20,7 +20,7 @@ use aruna_scheduler::{InboundTaskHandler, TaskHandle};
 use async_trait::async_trait;
 use tracing::{error, warn};
 
-use crate::tasks::runner::{claim_producer, reconcile_lost_attempt, spawn_job};
+use crate::tasks::runner::{claim_producer, end_run, reconcile_lost_attempt, spawn_job};
 use aruna_core::structs::storage::encryption::{BucketKeyRef, KeyTicket};
 use aruna_ops_data::metadata::materialization_queue::UNKNOWN_CORES;
 use aruna_ops_data::metadata::prune_queue::PruneTimerOperation as GraphPruneTimerOperation;
@@ -253,7 +253,13 @@ impl OperationsTaskHandler {
             TimerHandoff::StartJobs {
                 claimed,
                 lost_attempts,
-            } => self.start_jobs(claimed, lost_attempts).await,
+                given_up,
+            } => {
+                for record in given_up {
+                    end_run(&self.context, &record).await;
+                }
+                self.start_jobs(claimed, lost_attempts).await
+            }
         }
     }
 

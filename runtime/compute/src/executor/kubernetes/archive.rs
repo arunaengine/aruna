@@ -230,7 +230,7 @@ fn build_archive(
     for entry in plan.entries {
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(tar::EntryType::Regular);
-        header.set_mode(0o440);
+        header.set_mode(0o550);
         header.set_size(entry.size);
         header.set_cksum();
         let stream = entry

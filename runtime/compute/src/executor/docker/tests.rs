@@ -763,7 +763,7 @@ async fn staging_archive() {
     let found = read_entries(bytes);
     assert!(!found.contains_key(Path::new("data")));
     assert_eq!(found[Path::new("results")].1 & 0o777, 0o777);
-    assert_eq!(found[Path::new("data/input.txt")].1 & 0o777, 0o444);
+    assert_eq!(found[Path::new("data/input.txt")].1 & 0o777, 0o555);
     assert_eq!(found[Path::new("data/input.txt")].2, b"hello");
     assert!(found[Path::new("data/input.txt")].0.is_file());
 }

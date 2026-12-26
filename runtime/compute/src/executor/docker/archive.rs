@@ -373,7 +373,8 @@ fn write_entries(
     for (path, size, stream) in files {
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(tar::EntryType::Regular);
-        header.set_mode(0o444);
+        // The input may be a program, which nothing in the job says.
+        header.set_mode(0o555);
         header.set_uid(0);
         header.set_gid(0);
         header.set_mtime(0);

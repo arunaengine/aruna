@@ -14,7 +14,10 @@ use aruna_workflow_contract::{
 use serde_json::{Map, Value, json};
 
 use crate::host::{FakeHost, MockNode, TaskMode, drive_run};
-use crate::workflows::{COMPOSED, EQUAL_FILES, REVERSE_TOOL, SHOUT_TOOL, SNAKEMAKE, source};
+use crate::workflows::{
+    COMPOSED, COMPOSED_NEXTFLOW, EQUAL_FILES, REVERSE_TOOL, SHOUT_PROCESS, SHOUT_TOOL, SNAKEMAKE,
+    source,
+};
 
 pub fn snakemake_start() -> RunStartPayload {
     RunStartPayload {
@@ -77,6 +80,12 @@ async fn continues_interrupted_run() {
     };
     // Another run may continue the broken one as well.
     next("run-other", log_pages(&node)).await;
+    // One with saved results of its own, as a repeated run has them, starts from the beginning.
+    let mut start = snakemake_start();
+    start.resume_lineage = Some("run-broken".into());
+    start.prior_log_pages = log_pages(&node);
+    start.cache_namespace = Some("run:run-other".into());
+    finished_run("run-other", start, MockNode::new(TaskMode::Succeed)).await;
     // A further start that was stopped at once, which the report below must not show instead.
     let logged = node.log.len();
     node.log.push(node.log[0].clone());
@@ -287,7 +296,7 @@ fn composed_start(composed: &str) -> RunStartPayload {
 
 const INPUT: &str = "aruna://object/input-text";
 
-fn input_node() -> MockNode {
+pub fn input_node() -> MockNode {
     let mut node = MockNode::new(TaskMode::Succeed);
     node.files
         .insert(INPUT.into(), b"first line\nsecond line\n".to_vec());
@@ -446,6 +455,100 @@ outputs:
     assert_eq!(codes.collect::<Vec<_>>(), [Some(1)]);
     assert!(host.receive().await.is_none());
     host.finished().await.expect("a clean end");
+}
+
+const GROWING: &str = r#"process GROW {
+    container 'debian:stable-slim'
+    memory { 1.GB * task.attempt }
+    errorStrategy { task.exitStatus == 137 ? 'retry' : 'terminate' }
+    maxRetries 1
+
+    output:
+    path 'grown.txt'
+
+    script:
+    'touch grown.txt'
+}
+
+workflow {
+    GROW()
+}
+"#;
+
+// A step that the cluster killed for lack of memory follows the rules of its workflow: this one
+// tries again with more, once. The run then ends with the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retries_killed_step() {
+    for (killed, success) in [(1, true), (2, false)] {
+        let mut start = snakemake_start();
+        start.source = source(&[("main.nf", GROWING)]);
+        start.entrypoint = "main.nf".into();
+        start.language = Some(WorkflowLanguage::Nextflow);
+        let (mut host, _) = FakeHost::greeted(CoordinatorMode::Run, "run-killed").await;
+        let mut node = MockNode::new(TaskMode::Succeed);
+        node.killed = killed;
+        host.send(&HostToCoordinator::RunStart(start)).await;
+        let finished = drive_run(&mut host, &mut node, None).await;
+        assert_eq!(finished.success, success, "{:?}", finished.error);
+        let memory = (node.tasks.iter()).map(|task| task.resources.memory_bytes);
+        assert_eq!(memory.collect::<Vec<_>>(), [Some(1 << 30), Some(2 << 30)]);
+        if !success {
+            let error = finished.error.expect("the reason");
+            assert!(error.contains("exit status (137)"), "{error}");
+        }
+        host.finished().await.expect("a clean end");
+    }
+}
+
+const PRINTING: &str = r#"process SAY {
+    container 'debian:stable-slim'
+
+    output:
+    stdout
+
+    script:
+    'seq 20000'
+}
+
+process COUNT {
+    container 'debian:stable-slim'
+
+    input:
+    val said
+
+    output:
+    path 'count.txt'
+
+    script:
+    "echo said ${said.size()} from ${said.take(3).trim()} > count.txt"
+}
+
+workflow {
+    COUNT(SAY())
+}
+"#;
+
+// A Nextflow step gets the whole text that another one printed, also when it is longer than the
+// end of it that a node answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passes_long_stdout() {
+    for lines in [3, 20_000] {
+        let mut start = snakemake_start();
+        start.source = source(&[("main.nf", PRINTING)]);
+        start.entrypoint = "main.nf".into();
+        start.language = Some(WorkflowLanguage::Nextflow);
+        let printed: String = (1..=lines).map(|line| format!("{line}\n")).collect();
+        let told = format!("echo said {} from 1", printed.len());
+        let mut node = MockNode::new(TaskMode::Succeed);
+        node.printed = Some(printed);
+        let node = finished_run("run-printing", start, node).await;
+        let scripts = (node.files.values()).map(|bytes| String::from_utf8_lossy(bytes));
+        let scripts: Vec<_> = scripts.filter(|text| text.contains("echo said")).collect();
+        assert!(
+            matches!(&scripts[..], [one] if one.contains(&told)),
+            "{told}: {scripts:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -846,22 +949,18 @@ outputs:
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lowered_step_settings() {
+/// The start of a composed workflow in the form that a node stores it in.
+pub async fn lowered_start(uwe_yaml: &str, tool_files: &[(&str, &str)]) -> RunStartPayload {
     use aruna_workflow_contract::{PreflightKind, PreflightResult};
 
-    let tool_files = [
-        ("tools/reverse.yaml", REVERSE_TOOL),
-        ("tools/shout.yaml", SHOUT_TOOL),
-    ];
     let (mut host, _) = FakeHost::greeted(CoordinatorMode::Preflight, "pre-lower-run").await;
     let mut catalog_tools = Vec::new();
-    for entry in ["tools/reverse.yaml", "tools/shout.yaml"] {
+    for (entry, _) in tool_files {
         let extracted = host
             .preflight(PreflightKind::ExtractTools {
-                source: source(&tool_files),
+                source: source(tool_files),
                 language: None,
-                entrypoint: entry.into(),
+                entrypoint: (*entry).into(),
             })
             .await
             .expect("tool extracts");
@@ -872,9 +971,9 @@ async fn lowered_step_settings() {
     }
     let lowered = host
         .preflight(PreflightKind::LowerComposed {
-            uwe_yaml: COMPOSED.into(),
+            uwe_yaml: uwe_yaml.into(),
             catalog_tools,
-            tool_files: source(&tool_files),
+            tool_files: source(tool_files),
         })
         .await
         .expect("composed lowers");
@@ -885,7 +984,7 @@ async fn lowered_step_settings() {
 
     let wir = lowering.wir_json.expect("a wir document").to_string();
     let mut files = vec![("workflow.wir.json", wir.as_str())];
-    files.extend(tool_files);
+    files.extend(tool_files.iter().copied());
     let mut workflow = source(&files);
     workflow.files.extend(lowering.files);
     let mut start = snakemake_start();
@@ -896,7 +995,28 @@ async fn lowered_step_settings() {
     start.inputs = json!({"text": INPUT});
     start.step_settings = lowering.step_settings;
     start.step_names = lowering.step_names;
+    start
+}
 
+// The settings of a step also reach a tool that is a Nextflow process, for which uwe writes a
+// workflow of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nextflow_step_settings() {
+    let files = [("tools/shout.nf", SHOUT_PROCESS)];
+    let start = lowered_start(COMPOSED_NEXTFLOW, &files).await;
+    let node = finished_run("run-process", start, input_node()).await;
+    let cpus = (node.tasks.iter()).map(|task| (task.step_id.as_str(), task.resources.cpus));
+    let cpus: Vec<_> = cpus.collect();
+    assert_eq!(cpus, [("node_SHOUT", 2)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lowered_step_settings() {
+    let tool_files = [
+        ("tools/reverse.yaml", REVERSE_TOOL),
+        ("tools/shout.yaml", SHOUT_TOOL),
+    ];
+    let start = lowered_start(COMPOSED, &tool_files).await;
     let node = finished_run("run-lowered", start, input_node()).await;
     let first = node
         .tasks

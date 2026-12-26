@@ -313,3 +313,39 @@ async fn cancel_ends_worker() {
     assert!(node.tasks.is_empty(), "{:?}", node.tasks);
     host.shutdown().await.expect("a clean end");
 }
+
+/// Returns its input as it is and in a folder that the run puts together.
+const RETURNED: &str = r#"cwlVersion: v1.2
+class: ExpressionTool
+requirements:
+  InlineJavascriptRequirement: {}
+inputs:
+  text: File
+outputs:
+  single: File
+  folder: Directory
+expression: |
+  ${
+    var folder = { class: "Directory", basename: "folder", listing: [inputs.text] };
+    return { single: inputs.text, folder: folder };
+  }
+"#;
+
+// An input that a run returns unchanged is delivered as the object itself, whose placement
+// policies an upload would lose, also inside a folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returns_input_unchanged() {
+    let address = "aruna://object/input.txt?version=v7";
+    let mut start = start("returned.cwl", RETURNED);
+    start.inputs = json!({ "text": { "class": "File", "location": address } });
+    let mut node = MockNode::new(TaskMode::Succeed);
+    node.files.insert(address.into(), b"text\n".to_vec());
+    let (mut host, _) = FakeHost::program(CoordinatorMode::Run, "run-returned").await;
+    host.send(&HostToCoordinator::RunStart(start)).await;
+    let finished = drive_run(&mut host, &mut node, None).await;
+    assert!(finished.success, "{:?}", finished.error);
+    let from: Vec<&str> = (node.delivered.iter())
+        .map(|(from, _)| from.as_str())
+        .collect();
+    assert_eq!(from, [address, address], "{:?}", node.delivered);
+}

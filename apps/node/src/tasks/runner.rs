@@ -633,9 +633,9 @@ async fn recover_runs(context: &DriverContext, before_ms: u64, stopped: &impl Fn
     }
 }
 
-/// Ends the run of a workflow job given up at a restart, as its coordinator does on the last
-/// attempt; nothing else ends it once the job is settled.
-async fn end_run(context: &DriverContext, record: &JobRecord) {
+/// Ends the run of a workflow job that was given up, as its coordinator does on the last attempt;
+/// nothing else ends it once the job is settled.
+pub(crate) async fn end_run(context: &DriverContext, record: &JobRecord) {
     let JobPayload::WorkflowRun(spec) = &record.payload else {
         return;
     };

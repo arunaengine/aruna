@@ -13,11 +13,15 @@ use aruna_core::keyspaces::FAMILY_RECORD_KEYSPACE;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::placement::holds_placement;
-use aruna_core::structs::execution::job::family::{JobFamilyId, SubmissionId};
+use aruna_core::structs::execution::job::family::{
+    JobFamilyId, JobFamilyRecord, JobRecordEnvelope, SubmissionId,
+};
+use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::ExecutionSpec;
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::job::pages::PageManifest;
 use aruna_core::structs::execution::job::record_keys::submission_prefix;
+use aruna_core::structs::execution::job::record_rows::from_bytes;
 use aruna_core::structs::execution::workflow_run::PrecapturedInput;
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, SessionRef};
 use aruna_core::structs::identity::features::{Feature, resolve};
@@ -38,6 +42,7 @@ use super::submission_rules::{
     caller_of, family_view, is_device, pin_outputs, reference_shape, written_buckets,
 };
 use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
+use crate::jobs::records::RECORD_PAGE_SIZE;
 use crate::jobs::records::pages::{PageReadError, StoreEntriesOperation};
 use crate::jobs::records::verify::FamilyView;
 use crate::jobs::submit::execution::validate_execution;
@@ -392,7 +397,7 @@ impl SubmitExternalOperation {
             && (self.local_family || restricted)
         {
             let named = |n| match self.local_family {
-                true => format!("{key}/{n}"),
+                true => task_variant(key, n),
                 // A caller may name `key/1` itself, but nothing in the reserved namespace.
                 false => format!("{WORKFLOW_KEY_PREFIX}token/{n}/{key}"),
             };
@@ -553,6 +558,72 @@ impl SubmitExternalOperation {
     }
 }
 
+/// Finds the job that a workflow task submitted under `key` with a family held here, for a task
+/// that did not keep the job's id.
+#[derive(Debug, PartialEq)]
+pub(crate) struct KeyedJobOperation {
+    realm_id: RealmId,
+    created_by: UserId,
+    key: String,
+    /// The submissions still to look for; `None` before the realm config is read.
+    variants: Option<VecDeque<SubmissionId>>,
+}
+
+impl KeyedJobOperation {
+    pub(crate) fn new(realm_id: RealmId, created_by: UserId, key: String) -> Self {
+        Self {
+            realm_id,
+            created_by,
+            key,
+            variants: None,
+        }
+    }
+
+    fn look(&mut self) -> Result<Next<Option<JobId>>, SubmitJobError> {
+        let next = self.variants.as_mut().and_then(VecDeque::pop_front);
+        Ok(next.map_or(Next::Done(None), |submission_id| {
+            Next::Call(IoCall::Page {
+                space: FAMILY_RECORD_KEYSPACE,
+                prefix: submission_prefix(submission_id),
+                after: None,
+                limit: RECORD_PAGE_SIZE,
+            })
+        }))
+    }
+}
+
+impl Operation for KeyedJobOperation {
+    type Output = Option<JobId>;
+    type Error = SubmitJobError;
+
+    fn first(&mut self) -> Result<Next<Option<JobId>>, SubmitJobError> {
+        let read = GetConfigOperation::new(self.realm_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<JobId>>, SubmitJobError> {
+        if self.variants.is_none() {
+            let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+            let config = config.map_err(|_| unavailable("realm config unavailable"))?;
+            let named = |n| task_variant(&self.key, n);
+            let variants = key_variants(&config, self.created_by, &self.key, named);
+            self.variants = Some(variants.into_iter().map(|(_, id)| id).collect());
+            return self.look();
+        }
+        let (rows, _) = result.page().map_err(SubmitJobError::from)?;
+        let claims = rows.iter().filter_map(|(_, value)| {
+            match from_bytes::<JobRecordEnvelope>(value).ok()?.record {
+                JobFamilyRecord::Claim(claim) => Some((claim.order_key(), claim.job_id)),
+                _ => None,
+            }
+        });
+        match claims.min() {
+            Some((_, job_id)) => Ok(Next::Done(Some(job_id))),
+            None => self.look(),
+        }
+    }
+}
+
 fn unavailable(reason: &str) -> SubmitJobError {
     SubmitJobError::PlacementUnavailable(reason.to_string())
 }
@@ -573,6 +644,11 @@ pub(super) fn check_namespace(scope: &SubmissionScope) -> Result<(), SubmitJobEr
 /// Key variants tried per family shard: with one shard held here, all of them miss with a chance
 /// below e^-64.
 const KEY_ROUNDS: u64 = 64;
+
+/// The variant `n` of the key of a workflow task's own submission.
+fn task_variant(key: &str, n: u64) -> String {
+    format!("{key}/{n}")
+}
 
 /// The variants of `key` a family choice can take, at most one per job family shard: `key`
 /// itself, then as `named` for 1, 2 and on, each where it falls into a shard no earlier one did.

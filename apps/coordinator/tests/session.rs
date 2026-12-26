@@ -8,6 +8,7 @@ mod javascript;
 mod lifecycle;
 mod preflight;
 mod reports;
+mod secrets;
 mod workflows;
 
 use aruna_coordinator::{CAPABILITIES, ServeError, ServeOptions};

@@ -726,6 +726,42 @@ fn reads_long_list() {
     assert_eq!(limits, expected);
 }
 
+// An empty output has no last part to read. It is empty all the same, so the logs of the container
+// never stand in for it.
+#[test]
+fn keeps_empty_output() {
+    use aruna_core::bucket_read::GetBucketError;
+    use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectResult};
+
+    let run = sample_run();
+    let mut read = ControlFilesOperation::new(&run, "results".into(), "control/".into());
+    read.first().unwrap();
+    let bucket = BucketInfo {
+        group_id: run.group_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: run.created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    let mut next = read.next(child(Ok::<_, GetBucketError>(bucket))).unwrap();
+    // The two streams come last.
+    for name in [
+        "exit", "start", "end", "manifest", "usage", "stdout", "stderr",
+    ] {
+        let error = match name {
+            "stdout" => GetObjectError::InvalidRange,
+            _ => GetObjectError::NoSuchKey,
+        };
+        next = read.next(child(Err::<GetObjectResult, _>(error))).unwrap();
+    }
+    let empty = BTreeMap::from([("stdout".to_owned(), Vec::new())]);
+    assert_eq!(next, Next::Done(empty));
+}
+
 // A list of results above the limit ends the task with an error, never as an empty success.
 #[test]
 fn refuses_long_list() {
@@ -787,6 +823,54 @@ fn failed_child_logs() {
             vec![RunChange::Task(Box::new(expected))],
         );
         assert_eq!(change, Ok(Next::Call(stored)), "secret: {secret}");
+    }
+}
+
+// What a step printed cannot be told when its file was stored but not read. A task whose text a
+// later one may read is then tried again, and another one shows the log of its container.
+#[test]
+fn retries_unread_output() {
+    use aruna_workflow_contract::host::ExpectedOutput;
+
+    let fixture = Family::new([1; 32]);
+    let executor = node(2);
+    let mut printed = work_output(executor, "results", "control/stdout");
+    printed.container_path = "/uwe/control/stdout".into();
+    let ran = projection(&fixture, executor, vec![printed]);
+    for asks in [true, false] {
+        let mut start = start_task();
+        if asks {
+            let pattern = STDOUT_FILE.to_owned();
+            start.expected_outputs.push(ExpectedOutput { pattern });
+        }
+        let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start));
+        let files = BTreeMap::from([("exit".to_owned(), b"0\n".to_vec())]);
+        let _ = task
+            .collected(ChildSummary::from_projection(&ran), files)
+            .unwrap();
+        let again = matches!(&task.step, TaskStep::Finished(finished) if finished.retryable);
+        assert_eq!(again, asks, "{:?}", task.step);
+    }
+}
+
+// The code of a child that was killed reaches the engine, whatever its wrapper still wrote.
+#[test]
+fn killed_child_code() {
+    let fixture = Family::new([1; 32]);
+    let mut ran = projection(&fixture, node(2), Vec::new());
+    ran.state = LogicalJobState::Failed;
+    for exit in [None, Some("0"), Some("137")] {
+        let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
+        let mut summary = ChildSummary::from_projection(&ran);
+        summary.exit_code = Some(137);
+        let files = exit.map(|code| ("exit".to_owned(), code.as_bytes().to_vec()));
+        task.collected(summary, files.into_iter().collect())
+            .unwrap();
+        let code = match &task.step {
+            TaskStep::Finished(finished) => finished.exit_code,
+            _ => None,
+        };
+        assert_eq!(code, Some(137), "{exit:?}: {:?}", task.step);
     }
 }
 
@@ -1782,7 +1866,8 @@ fn keeps_normal_run() {
 fn stops_large_scatter() {
     let run = sample_run();
     let key = task_key_of(&start_task().task_key_seed);
-    let waiting = task_record(&run, &start_task(), &key, RunState::Cancelled);
+    let mut waiting = task_record(&run, &start_task(), &key, RunState::Cancelled);
+    waiting.task_key = key;
     let mut stop = StopTasksOperation::new(run.clone(), (run.node_id, run.realm_id), None);
     let thread = std::thread::Builder::new().stack_size(256 * 1024);
     let stopped = thread.spawn(move || {
@@ -2073,6 +2158,69 @@ fn retries_run_again() {
     assert_eq!(task.key_origin, None);
 }
 
+// A result saved without the whole standard output that its task asks for is no answer: the task
+// runs again. Other tasks take a result as it is.
+#[test]
+fn skips_cut_stdout() {
+    use aruna_core::structs::execution::workflow_run::WorkflowCacheRecord;
+    use aruna_workflow_contract::host::ExpectedOutput;
+
+    let run = sample_run();
+    let output = |name: &str| RunFile {
+        name: name.into(),
+        ..RunFile::default()
+    };
+    let long = |length: u64| vec![b'x'; length as usize];
+    // What stood in for an empty output before.
+    let log = format!("{WRAPPER_ENDED}\n").into_bytes();
+    for (asks, tail, kept, reused) in [
+        (true, long(TAIL_BYTES), false, false),
+        (true, long(TAIL_BYTES), true, true),
+        (true, long(TAIL_BYTES - 1), false, true),
+        (false, long(TAIL_BYTES), false, true),
+        (true, log.clone(), false, true),
+        (false, log.clone(), false, true),
+    ] {
+        let mut start = start_task();
+        if asks {
+            let pattern = STDOUT_FILE.to_owned();
+            start.expected_outputs.push(ExpectedOutput { pattern });
+        }
+        let record = WorkflowCacheRecord {
+            task_key: task_key_of(&start.task_key_seed),
+            scope_namespace: format!("run:{}", run.run_id),
+            exit_code: 0,
+            outputs: match kept {
+                true => vec![output("out.txt"), output(STDOUT_FILE)],
+                false => vec![output("out.txt")],
+            },
+            stdout_tail: tail.clone(),
+            stderr_tail: Vec::new(),
+            created_at_ms: 5,
+            producer_group_id: run.group_id,
+            producer_run_id: run.run_id,
+            deterministic: true,
+            has_secrets: false,
+        };
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start));
+        task.step = TaskStep::Lookup;
+        let foreign = false;
+        let hit = Ok::<_, CatalogError>(Some(CacheHit { record, foreign }));
+        task.next(child(hit)).expect("goes on");
+        let case = (asks, tail.len(), kept);
+        assert_eq!(
+            matches!(task.step, TaskStep::Finished(_)),
+            reused,
+            "{case:?}"
+        );
+        assert_eq!(task.step == TaskStep::Queued, !reused, "{case:?}");
+        if let TaskStep::Finished(finished) = &task.step {
+            let expected = if tail == log { Vec::new() } else { tail };
+            assert!(finished.stdout_tail == expected, "{case:?}");
+        }
+    }
+}
+
 // A finished side row not stored in the cache (an accepted non-zero exit code or a directory
 // output) is still adopted directly from its child job and keeps its times.
 #[test]
@@ -2188,17 +2336,23 @@ fn adopts_uncached_finished() {
     );
 }
 
-// A pruned child job (realm Pruned or local Ok(None) on a continued run) checks the cache once:
-// a hit replaces the pruned row; a miss replaces it with a fresh restart name and records the
-// new child job id so it can be stopped.
+// A job whose record is gone checks the cache once: a hit replaces its row; a miss replaces it
+// with a fresh restart name and records the new job, so that it can be stopped.
 #[test]
 fn recovers_pruned_job() {
     use aruna_core::structs::execution::workflow_run::WorkflowCacheRecord;
 
-    for local_only in [false, true] {
+    // The coordinator that waited for the last job was gone when it ended.
+    for (local_only, gone, ended) in [
+        (false, false, Some(5)),
+        (true, false, Some(5)),
+        (false, true, Some(5)),
+        (false, true, None),
+    ] {
         let mut run = sample_run();
         run.attempts = 2;
         run.local_only = local_only;
+        run.created_at_ms = 5;
         let mut start = start_task();
         start.task_id = Some(1);
         start.name = "run-1-1".into();
@@ -2210,14 +2364,18 @@ fn recovers_pruned_job() {
         side.task_id = 7;
         side.task_key = format!("{key}/run-7-1");
         side.child_job_id = Some(old_job);
+        side.finished_at_ms = ended;
 
-        let pruned_result = || match local_only {
-            false => child(Err::<Option<FamilyView>, _>(JobRouteError::Pruned)),
-            true => child(Ok::<Option<JobRecord>, JobMutationError>(None)),
+        let pruned_result = || match (local_only, gone) {
+            (false, false) => child(Err::<Option<FamilyView>, _>(JobRouteError::Pruned)),
+            (false, true) => child(Ok::<Option<FamilyView>, JobRouteError>(None)),
+            (true, _) => child(Ok::<Option<JobRecord>, JobMutationError>(None)),
         };
+        let now_ms = 6 + RETENTION_MS;
 
         // Path A: cache hit replaces the pruned task row and finishes.
         let mut hit_op = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+        hit_op.stamp(now_ms);
         hit_op.first().expect("reads stored");
         hit_op
             .next(IoResult::Values(vec![None]))
@@ -2254,6 +2412,7 @@ fn recovers_pruned_job() {
 
         // Path B: cache miss replaces the pruned row with a fresh restart job and records its id.
         let mut miss_op = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
+        miss_op.stamp(now_ms);
         miss_op.first().expect("reads stored");
         miss_op
             .next(IoResult::Values(vec![None]))
@@ -2280,6 +2439,9 @@ fn recovers_pruned_job() {
         );
 
         // Path C: a second removal refuses retryably instead of looping.
+        if gone {
+            continue;
+        }
         miss_op.step = TaskStep::Poll(old_job);
         miss_op.next(pruned_result()).expect("ends retryably");
         let TaskStep::Finished(finished) = &miss_op.step else {

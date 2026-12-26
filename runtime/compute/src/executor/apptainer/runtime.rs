@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use aruna_core::compute::{AttemptPhase, BackendError};
+use aruna_core::compute::{AttemptPhase, BackendError, OOM_KILLED};
 use nix::unistd::{Pid as NixPid, setpgid, setsid};
 use rustix::fs::{FallocateFlags, fallocate};
 use rustix::io::{Errno, retry_on_intr};
@@ -129,9 +129,9 @@ pub fn supervisor(attempt_dir: &Path) -> Result<(), BackendError> {
     }
     let oom_killed = !cancelled && !timed_out && cgroup_oom(&launch.cgroup);
     let phase = log_failure.unwrap_or_else(|| {
-        if oom_killed && status.code() == Some(0) {
+        if oom_killed && matches!(status.code(), None | Some(0)) {
             AttemptPhase::Failed {
-                reason: "oom-killed".to_string(),
+                reason: OOM_KILLED.to_string(),
             }
         } else {
             exit_phase(status, cancelled, timed_out)

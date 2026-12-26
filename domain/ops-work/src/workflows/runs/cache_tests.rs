@@ -27,7 +27,8 @@ use super::super::log::AppendLogOperation;
 use super::super::reads::GetTaskOperation;
 use super::super::run::{FinishRunOperation, Prepared};
 use super::super::tasks::{RunTaskOperation, task_key_of};
-use super::super::tests::{Runs, runs, sample_run, start_task};
+use super::super::tests::{Runs, changed_task, runs, sample_run, start_task};
+use super::super::{ChangeRunOperation, RunChange};
 use super::{
     CacheEntry, CacheHit, LookupCacheOperation, StoreCacheOperation, deterministic, namespaces,
     task_scope,
@@ -232,7 +233,8 @@ async fn reuses_group_results() {
 }
 
 // A realm hit of another group is copied into the run's area: the task is answered as cached
-// without a child, and nothing the run stores or streams names the producer.
+// without a child and stays so when the engine reports its end, and nothing the run stores or
+// streams names the producer.
 #[tokio::test]
 async fn hides_foreign_producer() {
     let runs = runs().await;
@@ -281,6 +283,10 @@ async fn hides_foreign_producer() {
     assert!(address.contains(&run.run_id.to_string()), "{address}");
     assert!(!address.contains("elsewhere"), "{address}");
 
+    let mut ended = changed_task(&run, RunState::Queued);
+    ended.state = RunState::Succeeded;
+    let report = ChangeRunOperation::new(run.run_id, vec![RunChange::Task(Box::new(ended))]);
+    drive(report, context).await.unwrap();
     let read = GetTaskOperation::new(&runs.fixture.alice, run.run_id, 7);
     let stored = drive(read, context).await.unwrap();
     assert!(stored.cached && stored.child_job_id.is_none());

@@ -248,6 +248,23 @@ fn failed_exit_fails() {
     );
 }
 
+// A kill for lack of memory ends a job as code 137 does, also when its container ended with 0, so
+// that a workflow step may try again with more memory.
+#[test]
+fn memory_kill_coded() {
+    let phase = AttemptPhase::Failed {
+        reason: OOM_KILLED.to_string(),
+    };
+    let (mut finalize, next) = judged(Ok(status(phase)));
+    assert_eq!(next, read_control());
+    assert_eq!(finalize.next(control_read()), Ok(collect()));
+    assert_eq!(finalize.next(outputs_found()), Ok(fetch_logs()));
+    assert_eq!(
+        finalize.next(logs_read()),
+        Ok(failed("backend failure: oom-killed", Some(137)))
+    );
+}
+
 // A backend failure keeps only the logs.
 #[test]
 fn backend_failure_fails() {

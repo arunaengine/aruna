@@ -148,7 +148,7 @@ fn stage_archive(
                     return Err(io::Error::other("archive entry size mismatch"));
                 }
                 file.sync_all()?;
-                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o440))?;
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o550))?;
                 sync_parent(&target)?;
             }
             _ => return Err(io::Error::other("archive entry type is not allowed")),
@@ -561,10 +561,10 @@ mod tests {
             archive.finish().unwrap();
         }
         stage_archive(&bytes[..], &workspace, &sentinel, br#"{"epoch":1}"#).unwrap();
-        assert_eq!(
-            std::fs::read(workspace.join("input/data")).unwrap(),
-            b"data"
-        );
+        let input = workspace.join("input/data");
+        assert_eq!(std::fs::read(&input).unwrap(), b"data");
+        let mode = std::fs::metadata(&input).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o550, "an input may be a program");
         assert_eq!(std::fs::read(sentinel).unwrap(), br#"{"epoch":1}"#);
     }
 

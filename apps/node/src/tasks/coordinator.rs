@@ -102,22 +102,33 @@ async fn replicate(
     }
 }
 
-/// Reads the session's frames into a queue, so a frame is never lost to a cancelled read.
+/// Reads the session's frames into a queue, so a frame is never lost to a cancelled read. A start
+/// that lost its claim is dropped with the queue, and its coordinator ends then.
 async fn read_frames(
     driver: Arc<DriverContext>,
     session: String,
     frames: mpsc::Sender<Result<CoordinatorToHost, String>>,
 ) {
     loop {
-        let read = match drive(SessionOperation::receive(session.clone()), &driver).await {
+        let read = tokio::select! {
+            read = drive(SessionOperation::receive(session.clone()), &driver) => read,
+            () = frames.closed() => break,
+        };
+        let read = match read {
             Ok(Some(frame)) => Ok(frame),
             Ok(None) => Err("the coordinator ended its channel".to_owned()),
             Err(error) => Err(error.to_string()),
         };
         let last = read.is_err();
-        if frames.send(read).await.is_err() || last {
+        if frames.send(read).await.is_err() {
+            break;
+        }
+        if last {
             return;
         }
+    }
+    if let Err(error) = drive(SessionOperation::close(session.clone()), &driver).await {
+        warn!(%error, session, "the session of a lost start was not closed");
     }
 }
 

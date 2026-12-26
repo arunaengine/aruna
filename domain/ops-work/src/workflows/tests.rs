@@ -1092,14 +1092,23 @@ async fn tool_companions_kept() {
             "rule plot:\n    script: \"../scripts/plot.py\"",
         ),
         file("rules/main.nf", "include { twice } from './lib'"),
-        file("rules/lib.nf", "def twice(x) { x * 2 }"),
+        file(
+            "rules/lib.nf",
+            "include { by } from './times'\ndef twice(x) { by(x, 2) }",
+        ),
+        file("rules/times/main.nf", "def by(x, y) { x * y }"),
         file("rules/nextflow.config", "process.container = 'debian'"),
         file("scripts/plot.py", "from colors import red"),
         file("scripts/colors.py", "red = 1"),
         file("README.md", "Plots."),
     ];
     let snakemake = ["rules/Snakefile", "scripts/plot.py", "scripts/colors.py"];
-    let nextflow = ["rules/main.nf", "rules/nextflow.config", "rules/lib.nf"];
+    let nextflow = [
+        "rules/main.nf",
+        "rules/nextflow.config",
+        "rules/lib.nf",
+        "rules/times/main.nf",
+    ];
     for (language, kept) in [
         (StoredWorkflowLanguage::Snakemake, &snakemake[..]),
         (StoredWorkflowLanguage::Nextflow, &nextflow[..]),
