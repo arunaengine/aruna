@@ -11,7 +11,9 @@ use aruna_core::effects::{JobRecordFrame, ReceiptFrame};
 use aruna_core::events::LaunchDecline;
 use aruna_core::keyspaces::{FAMILY_RECORD_KEYSPACE, JOB_RESERVATION_KEYSPACE};
 use aruna_core::operation::Operation;
-use aruna_core::structs::execution::job::family::{JobFamilyRecord, JobRecordKind, LaunchIntent};
+use aruna_core::structs::execution::job::family::{
+    JobFamilyRecord, JobRecordBody, JobRecordKind, LaunchIntent, PhysicalExecutionState,
+};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::JobRecord;
@@ -25,7 +27,7 @@ use crate::jobs::lifecycle::LifecycleError;
 use crate::jobs::lifecycle::launch_admit::{
     CommitReceiptOperation, CommitVerdict, SettleLaunchOperation, classify, existing_receipt,
 };
-use crate::jobs::lifecycle::reservation::ReserveExecutionConfig;
+use crate::jobs::lifecycle::reservation::{ReleaseExecutionOperation, ReserveExecutionConfig};
 use crate::jobs::records::append::{AppendRecordConfig, AppendRecordOperation, RecordOrigin};
 use crate::jobs::records::family::LoadFamilyOperation;
 use crate::tests::records::{Family, REALM, context};
@@ -283,9 +285,44 @@ async fn admits_launch_once() {
 
 #[tokio::test]
 async fn admits_both_launches() {
-    // Two different launches race the same commit, but the loser has no receipt
-    // of its own to find, so it retries and is admitted on its own capacity.
-    let family = Family::new([2u8; 32]);
+    // Two launches of different families race the same commit; the loser retries
+    // and is admitted on its own capacity.
+    let first_family = Family::new([2u8; 32]);
+    let second_family = Family::new([22u8; 32]);
+    let (_dir, ctx) = context(&first_family.config, first_family.holder.public()).await;
+    let ctx = Arc::new(ctx);
+    let (first_launch, _) = seed(&ctx, &first_family).await;
+    let (second_launch, _) = seed(&ctx, &second_family).await;
+    let barrier = Barrier::new(2);
+
+    let (first, second) = tokio::join!(
+        admit(
+            &ctx,
+            &barrier,
+            config(&first_family, &first_launch, 1, envelope(4)),
+            &first_launch
+        ),
+        admit(
+            &ctx,
+            &barrier,
+            config(&second_family, &second_launch, 2, envelope(4)),
+            &second_launch
+        ),
+    );
+
+    assert!(first.expect("first offer is decided").is_ok());
+    assert!(second.expect("second offer is decided").is_ok());
+    assert_eq!(rows(&ctx, JOB_RESERVATION_KEYSPACE, None).await, 2);
+    assert_eq!(receipts(&ctx, &first_family).await, 1);
+    assert_eq!(receipts(&ctx, &second_family).await, 1);
+    assert_eq!(minted(&ctx).await, 2);
+}
+
+// Two offers of the same family at once commit only one execution here; a second offer of the
+// same launch returns the winning receipt even without an overlapping transaction conflict.
+#[tokio::test]
+async fn declines_concurrent_family() {
+    let family = Family::new([23u8; 32]);
     let (_dir, ctx) = context(&family.config, family.holder.public()).await;
     let ctx = Arc::new(ctx);
     let (first_launch, second_launch) = seed(&ctx, &family).await;
@@ -306,11 +343,97 @@ async fn admits_both_launches() {
         ),
     );
 
-    assert!(first.expect("first offer is decided").is_ok());
-    assert!(second.expect("second offer is decided").is_ok());
-    assert_eq!(rows(&ctx, JOB_RESERVATION_KEYSPACE, None).await, 2);
+    let decided = [
+        first.expect("first offer is decided"),
+        second.expect("second offer is decided"),
+    ];
+    assert_eq!(decided.iter().filter(|result| result.is_ok()).count(), 1);
+    assert!(
+        decided
+            .iter()
+            .any(|result| matches!(result, Err(LaunchDecline::AlreadyRunning)))
+    );
+    assert_eq!(rows(&ctx, JOB_RESERVATION_KEYSPACE, None).await, 1);
+    assert_eq!(receipts(&ctx, &family).await, 1);
+    assert_eq!(minted(&ctx).await, 1);
+
+    let family = Family::new([24u8; 32]);
+    let (_dir, ctx) = context(&family.config, family.holder.public()).await;
+    let ctx = Arc::new(ctx);
+    let (launch, _) = seed(&ctx, &family).await;
+    let winner = commit_receipt(&ctx, config(&family, &launch, 1, envelope(4)), &launch)
+        .await
+        .expect("first decides")
+        .expect("first commits");
+    let late = commit_receipt(&ctx, config(&family, &launch, 2, envelope(4)), &launch)
+        .await
+        .expect("late decides")
+        .expect("late returns winner");
+    assert_eq!(winner.envelope().digest(), late.envelope().digest());
+    assert_eq!(rows(&ctx, JOB_RESERVATION_KEYSPACE, None).await, 1);
+    assert_eq!(receipts(&ctx, &family).await, 1);
+    assert_eq!(minted(&ctx).await, 1);
+}
+
+// After a prior execution on this node ended with a retryable error and released its hold,
+// another launch of the same family is still admitted here.
+#[tokio::test]
+async fn retries_after_error() {
+    let family = Family::new([25u8; 32]);
+    let (_dir, ctx) = context(&family.config, family.holder.public()).await;
+    let ctx = Arc::new(ctx);
+    let (first_launch, second_launch) = seed(&ctx, &family).await;
+    let first = commit_receipt(
+        &ctx,
+        config(&family, &first_launch, 1, envelope(4)),
+        &first_launch,
+    )
+    .await
+    .expect("first decides")
+    .expect("first commits");
+    let JobFamilyRecord::Receipt(receipt) = &first.envelope().record else {
+        panic!("expected receipt");
+    };
+    let update = family.update(
+        receipt,
+        0,
+        receipt.digest().expect("receipt digest"),
+        PhysicalExecutionState::Error,
+        None,
+    );
+    let frame =
+        JobRecordFrame::new(family.sign(&family.target, JobFamilyRecord::Update(Box::new(update))))
+            .expect("bounded update");
+    drive(
+        AppendRecordOperation::new(AppendRecordConfig {
+            realm_id: REALM,
+            local_node_id: family.target.public(),
+            record: frame,
+            local: None,
+            origin: RecordOrigin::Local,
+            now_ms: 4_100,
+        }),
+        ctx.as_ref(),
+    )
+    .await
+    .expect("error update commits");
+    drive(
+        ReleaseExecutionOperation::new(receipt.execution_id),
+        ctx.as_ref(),
+    )
+    .await
+    .expect("reservation releases");
+
+    let second = commit_receipt(
+        &ctx,
+        config(&family, &second_launch, 2, envelope(4)),
+        &second_launch,
+    )
+    .await
+    .expect("second decides");
+    assert!(second.is_ok());
+    assert_eq!(rows(&ctx, JOB_RESERVATION_KEYSPACE, None).await, 1);
     assert_eq!(receipts(&ctx, &family).await, 2);
-    assert_eq!(minted(&ctx).await, 2);
 }
 
 #[tokio::test]
