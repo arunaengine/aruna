@@ -96,6 +96,16 @@ fn approval_goes_live() {
     assert_eq!((applet.lifecycle, applet.live), (Lifecycle::Live, Some(1)));
 }
 
+// Nobody can answer a request for a version that was taken down, so none stays open.
+#[test]
+fn takedown_ends_request() {
+    let mut applet = applet();
+    applet.request_approval(request(1)).unwrap();
+    applet.take_down(Some(1)).unwrap();
+    assert_eq!(applet.pending, None);
+    assert_eq!(applet.lifecycle, Lifecycle::Private);
+}
+
 // The feature switch pauses only a live applet and never touches an owner's pause.
 #[test]
 fn feature_pause_separate() {
