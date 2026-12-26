@@ -68,9 +68,9 @@ async fn run_effect(effect: ShardNetEffect, net: &NetHandle) -> ShardNetEvent {
             members,
             publishers,
             retained,
-            verified,
+            limits,
         }) => outcome(
-            net.reconcile_shard_membership(&topics, members, publishers, &retained, &verified)
+            net.reconcile_shard_membership(&topics, members, publishers, &retained, &limits)
                 .await,
         ),
         ShardNetEffect::Probe { topics, peers } => {

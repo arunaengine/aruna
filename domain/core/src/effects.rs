@@ -1098,8 +1098,14 @@ pub struct ShardMembership {
     pub members: Vec<NodeId>,
     pub publishers: Vec<NodeId>,
     pub retained: BTreeSet<NodeId>,
-    pub verified: BTreeSet<irokle::TopicId>,
+    pub limits: std::sync::Arc<ShardLimits>,
 }
+
+/// Where the history of the former holders of each shard topic ends, as they reported it.
+pub type ShardLimits = std::collections::BTreeMap<
+    irokle::TopicId,
+    std::collections::BTreeMap<NodeId, crate::structs::placement::transition::DrainLimit>,
+>;
 
 /// Shard topic work the network side of this node carries out.
 #[derive(Debug, Clone, PartialEq)]
@@ -1132,14 +1138,14 @@ pub enum ShardNetEffect {
     EvictionPending(PlacementRef),
     /// The topic's fingerprint and clock.
     TopicFacts(irokle::TopicId),
+    /// Where this node's own history in the topic ends.
+    OwnPosition(irokle::TopicId),
     /// The hash binding a topic's genesis and the operations at a frontier.
     FrontierRoot {
         topic: irokle::TopicId,
         frontier: irokle::ActorClock,
     },
     SignProof(ProofClaim),
-    /// Where this node's own history in the topic ends.
-    OwnPosition(irokle::TopicId),
     FetchManifest {
         peer: NodeId,
         realm_id: RealmId,

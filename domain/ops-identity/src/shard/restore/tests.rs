@@ -419,7 +419,7 @@ fn work_unit(kind: RestoreKind, peers: Vec<NodeId>, topics: Vec<TopicId>) -> Res
 }
 
 fn unit_operation(unit: RestoreUnit) -> RestoreUnitOperation {
-    RestoreUnitOperation::new(node(1), unit, BTreeSet::new())
+    RestoreUnitOperation::new(node(1), unit, Arc::default())
 }
 
 fn pull_call(topics: Vec<TopicId>, peers: Vec<NodeId>) -> IoCall {
@@ -555,7 +555,7 @@ fn restore_membership(unit: &RestoreUnit, topics: Vec<TopicId>) -> IoCall {
         unit.publishers.clone(),
         unit.retained.clone(),
     );
-    membership_call(topics, &group, node(1), &BTreeSet::new())
+    membership_call(topics, &group, node(1), &Arc::default())
 }
 
 fn pass_operation(stop: RecoveryStop) -> RestorePassOperation {
@@ -563,7 +563,7 @@ fn pass_operation(stop: RecoveryStop) -> RestorePassOperation {
     RestorePassOperation::new(node(1), RealmId([7; 32]), cursor, stop)
 }
 
-/// A pass over a two-node flat realm that has read its verified topics.
+/// A pass over a two-node flat realm that has read the limits.
 fn started_pass(stop: RecoveryStop) -> (RestorePassOperation, Result<Next<RestoredPass>, IoError>) {
     let mut pass = pass_operation(stop);
     let config = flat_config(RealmId([7; 32]), &[node(1), node(2)]);
@@ -574,7 +574,7 @@ fn started_pass(stop: RecoveryStop) -> (RestorePassOperation, Result<Next<Restor
         Next::Call(shard_call(ShardNetEffect::Existing(Vec::new())))
     );
     pass.next(existing(&[])).unwrap();
-    let turn = pass.next(child::<_, IoError>(Ok(BTreeSet::<TopicId>::new())));
+    let turn = pass.next(child::<_, IoError>(Ok(Arc::<ShardLimits>::default())));
     (pass, turn)
 }
 
@@ -717,7 +717,7 @@ fn policy_covers_present() {
     prepare
         .next(child::<_, GetConfigError>(Ok(config)))
         .unwrap();
-    let turn = prepare.next(child::<_, IoError>(Ok(BTreeSet::<TopicId>::new())));
+    let turn = prepare.next(child::<_, IoError>(Ok(Arc::<ShardLimits>::default())));
     let Ok(Next::Call(check)) = turn else {
         panic!("the first group is checked");
     };
@@ -734,4 +734,48 @@ fn policy_covers_present() {
     assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
     assert_eq!(prepare.stage, PolicyStage::Members);
     assert_eq!(prepare.prepared, 1);
+}
+
+// A node that holds a shard alone still has to know where former holders of it stopped.
+#[test]
+fn sole_shard_prepared() {
+    let realm_id = RealmId([7; 32]);
+    let mut prepare = PreparePolicyOperation::new(node(1), realm_id);
+    prepare.first().unwrap();
+    prepare.next(existing(&[])).unwrap();
+    let config = sharded_config(&[node(1)], 1);
+    prepare
+        .next(child::<_, GetConfigError>(Ok(config)))
+        .unwrap();
+    let limits = Arc::new(ShardLimits::from([(topic(1), Default::default())]));
+    prepare
+        .next(child::<_, IoError>(Ok(limits.clone())))
+        .unwrap();
+    let Ok(Next::Call(IoCall::Effect(effect))) = prepare.next(existing(&[topic(1)])) else {
+        panic!("the shard held alone gets its publishers");
+    };
+    let expected = ShardNetEffect::Membership(ShardMembership {
+        topics: vec![topic(1)],
+        members: vec![node(1)],
+        publishers: vec![node(1)],
+        retained: BTreeSet::new(),
+        limits,
+    });
+    assert_eq!(IoCall::Effect(effect), shard_call(expected));
+}
+
+// Without the limits a set would refuse for good what still counts, so none is installed.
+#[test]
+fn unread_limits_stop() {
+    let mut pass = pass_operation(RecoveryStop::default());
+    let config = flat_config(RealmId([7; 32]), &[node(1), node(2)]);
+    pass.first().unwrap();
+    pass.next(child::<_, GetConfigError>(Ok(config))).unwrap();
+    pass.next(existing(&[])).unwrap();
+    let failed = child::<Arc<ShardLimits>, _>(Err(IoError::Conflict));
+    let Ok(Next::Done((done, _))) = pass.next(failed) else {
+        panic!("no unit runs without the limits");
+    };
+    assert_eq!(done.error, Some(RecoveryError::Storage));
+    assert_eq!(done.units_processed, 0);
 }

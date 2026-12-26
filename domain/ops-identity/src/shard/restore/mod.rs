@@ -5,9 +5,10 @@
 pub mod plan;
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::effects::{ShardMembership, ShardNetEffect};
+use aruna_core::effects::{ShardLimits, ShardMembership, ShardNetEffect};
 use aruna_core::events::ShardNetEvent;
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
@@ -17,15 +18,14 @@ use tracing::{info, warn};
 
 use crate::document_repository::{GetConfigError, GetConfigOperation};
 use crate::shard::genesis::{EnsureGenesisOperation, ResolveTopicsOperation, ResolvedTopics};
+use crate::shard::limits::ShardLimitsOperation;
 use crate::shard::pull::PullTopicsOperation;
 use crate::shard::recovery::{RecoveryError, RecoveryStop};
 use crate::shard::restore::plan::{
     RestoreKind, RestoreRange, RestoreShardSummary, RestoreUnit, RestoreUnitOutcome, ShardGroup,
     ShardRestoreCursor, ShardRestorePass, bind_restore_plan, plan_shard_groups, restore_range,
 };
-use crate::shard::verify::{
-    ShardVerificationSummary, VerifiedTopicsOperation, VerifyHeldOperation,
-};
+use crate::shard::verify::{ShardVerificationSummary, VerifyHeldOperation};
 use crate::shard::{shard_answer, shard_call};
 use crate::sync::shard_placement::schedule_retry_effect;
 
@@ -98,7 +98,7 @@ pub struct RestorePassOperation {
     summary: RestoreShardSummary,
     units: Vec<RestoreUnit>,
     plan_changed: bool,
-    verified: BTreeSet<TopicId>,
+    limits: Arc<ShardLimits>,
     range: RestoreRange,
     position: usize,
     topics_completed: usize,
@@ -110,7 +110,7 @@ pub struct RestorePassOperation {
 enum PassStage {
     Config,
     Network(Box<RealmConfigDocument>),
-    Verified,
+    Limits,
     Unit,
     Retry,
     Verify,
@@ -132,8 +132,11 @@ impl Operation for RestorePassOperation {
                 ShardNetEvent::NoNetwork => self.nothing_to_restore(),
                 _ => self.plan(&config),
             },
-            PassStage::Verified => {
-                self.verified = (result.child::<BTreeSet<TopicId>, IoError>()?).unwrap_or_default();
+            PassStage::Limits => {
+                match result.child::<Arc<ShardLimits>, IoError>()? {
+                    Ok(limits) => self.limits = limits,
+                    Err(error) => return self.unreadable(&error),
+                }
                 self.range = restore_range(self.cursor, self.units.len());
                 self.position = self.range.start;
                 self.next_unit()
@@ -173,7 +176,7 @@ impl RestorePassOperation {
             summary: RestoreShardSummary::default(),
             units: Vec::new(),
             plan_changed: false,
-            verified: BTreeSet::new(),
+            limits: Arc::default(),
             range: RestoreRange {
                 start: 0,
                 end: 0,
@@ -206,16 +209,18 @@ impl RestorePassOperation {
             Err(GetConfigError::DocumentNotFound) => self.nothing_to_restore(),
             // Keep the cursor: a failed config read says nothing about the plan, and the
             // next successful load binds it again by hash.
-            Err(error) => {
-                warn!(realm_id = %self.realm_id, error = %error, "Failed to load realm config for recovery");
-                let pass = ShardRestorePass {
-                    error: Some(RecoveryError::Storage),
-                    wrapped: true,
-                    ..ShardRestorePass::default()
-                };
-                Ok(Next::Done((pass, self.cursor)))
-            }
+            Err(error) => self.unreadable(&error),
         }
+    }
+
+    fn unreadable(&self, error: &dyn std::error::Error) -> PassTurn {
+        warn!(realm_id = %self.realm_id, error = %error, "Failed to load realm config for recovery");
+        let pass = ShardRestorePass {
+            error: Some(RecoveryError::Storage),
+            wrapped: true,
+            ..ShardRestorePass::default()
+        };
+        Ok(Next::Done((pass, self.cursor)))
     }
 
     fn plan(&mut self, config: &RealmConfigDocument) -> PassTurn {
@@ -234,11 +239,9 @@ impl RestorePassOperation {
             };
             return Ok(Next::Done((pass, self.cursor)));
         }
-        // Former-holder history cutoffs are frozen only for shards a prior run durably
-        // verified; join verification happens after this restore.
-        self.stage = PassStage::Verified;
-        let verified = VerifiedTopicsOperation::new(self.realm_id);
-        Ok(Next::Call(IoCall::child(verified)))
+        self.stage = PassStage::Limits;
+        let limits = ShardLimitsOperation::new(self.realm_id);
+        Ok(Next::Call(IoCall::child(limits)))
     }
 
     fn next_unit(&mut self) -> PassTurn {
@@ -252,7 +255,7 @@ impl RestorePassOperation {
         }
         self.stage = PassStage::Unit;
         let unit = self.units[self.position].clone();
-        let restore = RestoreUnitOperation::new(self.node_id, unit, self.verified.clone());
+        let restore = RestoreUnitOperation::new(self.node_id, unit, self.limits.clone());
         Ok(Next::Call(IoCall::child(restore)))
     }
 
@@ -348,7 +351,7 @@ pub struct PreparePolicyOperation {
     summary: RestoreShardSummary,
     groups: VecDeque<(ShardGroup, Vec<TopicId>)>,
     group: Option<ShardGroup>,
-    verified: BTreeSet<TopicId>,
+    limits: Arc<ShardLimits>,
     prepared: usize,
 }
 
@@ -356,7 +359,7 @@ pub struct PreparePolicyOperation {
 enum PolicyStage {
     Network,
     Config,
-    Verified,
+    Limits,
     Present,
     Members,
 }
@@ -394,13 +397,14 @@ impl Operation for PreparePolicyOperation {
                 self.summary = plan.summary;
                 self.groups = (plan.rank0_groups.into_iter())
                     .chain(plan.join_groups)
+                    .chain(plan.sole_groups)
                     .collect();
-                self.stage = PolicyStage::Verified;
-                let verified = VerifiedTopicsOperation::new(self.realm_id);
-                Ok(Next::Call(IoCall::child(verified)))
+                self.stage = PolicyStage::Limits;
+                let limits = ShardLimitsOperation::new(self.realm_id);
+                Ok(Next::Call(IoCall::child(limits)))
             }
-            PolicyStage::Verified => {
-                self.verified = (result.child::<BTreeSet<TopicId>, IoError>()?).unwrap_or_default();
+            PolicyStage::Limits => {
+                self.limits = result.child::<Arc<ShardLimits>, IoError>()??;
                 self.next_group()
             }
             PolicyStage::Present => {
@@ -413,7 +417,7 @@ impl Operation for PreparePolicyOperation {
                 self.prepared += present.len();
                 self.stage = PolicyStage::Members;
                 let group = self.group.as_ref().ok_or(IoError::Unfinished)?;
-                let members = membership_call(present, group, self.node_id, &self.verified);
+                let members = membership_call(present, group, self.node_id, &self.limits);
                 Ok(Next::Call(members))
             }
             PolicyStage::Members => {
@@ -441,7 +445,7 @@ impl PreparePolicyOperation {
             summary: RestoreShardSummary::default(),
             groups: VecDeque::new(),
             group: None,
-            verified: BTreeSet::new(),
+            limits: Arc::default(),
             prepared: 0,
         }
     }
@@ -466,7 +470,7 @@ impl PreparePolicyOperation {
 struct RestoreUnitOperation {
     node_id: NodeId,
     unit: RestoreUnit,
-    verified: BTreeSet<TopicId>,
+    limits: Arc<ShardLimits>,
     outcome: RestoreUnitOutcome,
     stage: UnitStage,
 }
@@ -510,7 +514,7 @@ impl Operation for RestoreUnitOperation {
                     unit.publishers.clone(),
                     unit.topics.clone(),
                     unit.retained.clone(),
-                    self.verified.clone(),
+                    self.limits.clone(),
                     BTreeSet::new(),
                 );
                 (UnitStage::Genesis, IoCall::child(genesis))
@@ -599,11 +603,11 @@ impl Operation for RestoreUnitOperation {
 }
 
 impl RestoreUnitOperation {
-    fn new(node_id: NodeId, unit: RestoreUnit, verified: BTreeSet<TopicId>) -> Self {
+    fn new(node_id: NodeId, unit: RestoreUnit, limits: Arc<ShardLimits>) -> Self {
         Self {
             node_id,
             unit,
-            verified,
+            limits,
             outcome: RestoreUnitOutcome::default(),
             stage: UnitStage::Start,
         }
@@ -619,7 +623,7 @@ impl RestoreUnitOperation {
             self.unit.publishers.clone(),
             self.unit.retained.clone(),
         );
-        membership_call(topics, &group, self.node_id, &self.verified)
+        membership_call(topics, &group, self.node_id, &self.limits)
     }
 
     fn pull(&self, topics: Vec<TopicId>) -> IoCall {
@@ -701,7 +705,7 @@ fn membership_call(
     topics: Vec<TopicId>,
     (peers, publishers, retained): &ShardGroup,
     node_id: NodeId,
-    verified: &BTreeSet<TopicId>,
+    limits: &Arc<ShardLimits>,
 ) -> IoCall {
     let mut members = peers.clone();
     members.push(node_id);
@@ -711,7 +715,7 @@ fn membership_call(
         members,
         publishers: publishers.clone(),
         retained: retained.clone(),
-        verified: verified.clone(),
+        limits: limits.clone(),
     }))
 }
 

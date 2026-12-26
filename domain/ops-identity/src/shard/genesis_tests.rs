@@ -190,7 +190,7 @@ fn genesis(co_members: Vec<NodeId>) -> EnsureGenesisOperation {
         vec![node(1)],
         vec![topic(1)],
         BTreeSet::new(),
-        BTreeSet::new(),
+        Default::default(),
         BTreeSet::new(),
     );
     assert!(matches!(

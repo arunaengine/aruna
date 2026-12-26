@@ -340,11 +340,11 @@ impl NetHandle {
         members: Vec<NodeId>,
         publishers: Vec<NodeId>,
         retained: &std::collections::BTreeSet<NodeId>,
-        verified_topics: &std::collections::BTreeSet<::irokle::TopicId>,
+        limits: &aruna_core::effects::ShardLimits,
     ) -> Result<()> {
         self.inner
             .document_sync
-            .reconcile_shard_membership(topics, members, publishers, retained, verified_topics)
+            .reconcile_shard_membership(topics, members, publishers, retained, limits)
             .await
     }
 

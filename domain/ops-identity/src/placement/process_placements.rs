@@ -10,7 +10,7 @@ use std::time::Duration;
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentTarget, shard_topic_id};
-use aruna_core::effects::ShardNetEffect;
+use aruna_core::effects::{ShardLimits, ShardNetEffect};
 use aruna_core::events::{Event, ShardNetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, SYNC_PLACEMENT_KEYSPACE};
@@ -37,8 +37,9 @@ use crate::realm::ensure_config::overlay_reducer_state;
 use crate::shard::genesis::{
     EnsureGenesisOperation, existing_answer, existing_call, membership_call, outcome_answer,
 };
+use crate::shard::limits::ShardLimitsOperation;
 use crate::shard::pull::PullTopicsOperation;
-use crate::shard::verify::{VerifiedTopicsOperation, forget_verification};
+use crate::shard::verify::forget_verification;
 use crate::shard::{shard_answer, shard_call};
 use crate::sync::shard_placement::{
     PLACEMENT_RETRY_AFTER, PULL_RETRY_AFTER, decode_placement, new_placement, placement_prefix,
@@ -109,7 +110,7 @@ pub struct ReconcilePlacementsOperation {
     now_ms: u64,
     stage: ReconcileStage,
     config: Option<Arc<RealmConfigDocument>>,
-    verified: BTreeSet<TopicId>,
+    limits: Arc<ShardLimits>,
     held: HeldTopicOutcome,
     retry_needed: bool,
     /// Rows of the current page still to apply.
@@ -121,7 +122,7 @@ pub struct ReconcilePlacementsOperation {
 enum ReconcileStage {
     Config,
     Network,
-    Verified,
+    Limits,
     Held,
     Transitions,
     Armed,
@@ -169,16 +170,17 @@ impl Operation for ReconcilePlacementsOperation {
                 if matches!(shard_answer(result)?, ShardNetEvent::NoNetwork) {
                     return Ok(Next::Done(PlacementReconcileOutcome::clean()));
                 }
-                // Former-holder history cutoffs are frozen only for durably verified shards.
-                self.stage = ReconcileStage::Verified;
-                let verified = VerifiedTopicsOperation::new(realm_id);
-                Ok(Next::Call(IoCall::child(verified)))
+                self.stage = ReconcileStage::Limits;
+                let limits = ShardLimitsOperation::new(realm_id);
+                Ok(Next::Call(IoCall::child(limits)))
             }
-            ReconcileStage::Verified => {
-                match result.child::<BTreeSet<TopicId>, IoError>()? {
-                    Ok(verified) => self.verified = verified,
+            ReconcileStage::Limits => {
+                match result.child::<Arc<ShardLimits>, IoError>()? {
+                    Ok(limits) => self.limits = limits,
+                    // Without the limits a set could refuse for good what still counts.
                     Err(error) => {
-                        warn!(%realm_id, error = %error, "Failed to scan verified shards")
+                        warn!(%realm_id, error = %error, "Failed to read the limits of former holders");
+                        return Ok(Next::Done(PlacementReconcileOutcome::storage_failure()));
                     }
                 }
                 // Withheld genesis and pending pulls retry even without a placement record.
@@ -187,7 +189,7 @@ impl Operation for ReconcilePlacementsOperation {
                     realm_id,
                     self.local,
                     self.config()?,
-                    self.verified.clone(),
+                    self.limits.clone(),
                 );
                 Ok(Next::Call(IoCall::child(held)))
             }
@@ -259,7 +261,7 @@ impl ReconcilePlacementsOperation {
             now_ms: 0,
             stage: ReconcileStage::Config,
             config: None,
-            verified: BTreeSet::new(),
+            limits: Arc::default(),
             held: HeldTopicOutcome::default(),
             retry_needed: false,
             rows: Vec::new(),
@@ -343,7 +345,7 @@ impl ReconcilePlacementsOperation {
             realm_id: self.realm_id,
             local: self.local,
             config: self.config()?,
-            verified: self.verified.clone(),
+            limits: self.limits.clone(),
             key,
             value,
             now_ms: 0,
@@ -383,7 +385,7 @@ struct HeldTopicsOperation {
     realm_id: RealmId,
     local: NodeId,
     config: Arc<RealmConfigDocument>,
-    verified: BTreeSet<TopicId>,
+    limits: Arc<ShardLimits>,
     now_ms: u64,
     stage: HeldStage,
     leading: Vec<(ShardGroup, Vec<TopicId>)>,
@@ -442,13 +444,13 @@ impl HeldTopicsOperation {
         realm_id: RealmId,
         local: NodeId,
         config: Arc<RealmConfigDocument>,
-        verified: BTreeSet<TopicId>,
+        limits: Arc<ShardLimits>,
     ) -> Self {
         Self {
             realm_id,
             local,
             config,
-            verified,
+            limits,
             now_ms: 0,
             stage: HeldStage::Reopen,
             leading: Vec::new(),
@@ -473,7 +475,7 @@ impl HeldTopicsOperation {
                 publishers,
                 topics,
                 retained,
-                self.verified.clone(),
+                self.limits.clone(),
                 // Pass-scoped, so a peer that comes back is probed again next reconcile.
                 std::mem::take(&mut self.unreachable),
             );
@@ -493,7 +495,7 @@ impl HeldTopicsOperation {
                 publishers,
                 topics,
                 retained,
-                verified: self.verified.clone(),
+                limits: self.limits.clone(),
                 stage: MemberStage::Policy,
                 outcome: HeldTopicOutcome::default(),
             };
@@ -511,7 +513,7 @@ struct MemberGroupOperation {
     publishers: Vec<NodeId>,
     topics: Vec<TopicId>,
     retained: BTreeSet<NodeId>,
-    verified: BTreeSet<TopicId>,
+    limits: Arc<ShardLimits>,
     stage: MemberStage,
     outcome: HeldTopicOutcome,
 }
@@ -594,7 +596,7 @@ impl MemberGroupOperation {
             self.members.clone(),
             self.publishers.clone(),
             self.retained.clone(),
-            self.verified.clone(),
+            self.limits.clone(),
         )
     }
 
@@ -706,7 +708,7 @@ struct PlacementRecordOperation {
     realm_id: RealmId,
     local: NodeId,
     config: Arc<RealmConfigDocument>,
-    verified: BTreeSet<TopicId>,
+    limits: Arc<ShardLimits>,
     key: Key,
     value: Value,
     now_ms: u64,
@@ -804,7 +806,7 @@ impl Operation for PlacementRecordOperation {
                     bucket.members,
                     bucket.publishers,
                     retained,
-                    self.verified.clone(),
+                    self.limits.clone(),
                 )))
             }
             RecordStage::Members => match outcome_answer(result)? {
@@ -1060,7 +1062,7 @@ mod tests {
                 vec![local],
                 vec![topic],
                 BTreeSet::new(),
-                BTreeSet::new(),
+                Arc::default(),
                 BTreeSet::new(),
             );
             let (withheld, _) = aruna_runner::driver::drive(genesis, &context)
