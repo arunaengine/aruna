@@ -39,6 +39,7 @@ use aruna_core::metadata::protocol::{MetadataReadError, MetadataTransportMessage
 use aruna_core::replication_protocol::PageAnswer;
 use aruna_core::structs::storage::distribution::source_root::HandedImport;
 use aruna_ops_identity::forward::transport::reject;
+use aruna_ops_identity::groups::backends::place::AnswerPlacesOperation;
 use aruna_ops_identity::realm::promotion::{
     PromotionAnswer, PromotionRequest, ServePromotionOperation,
 };
@@ -299,6 +300,11 @@ impl Operation for ServeRequestOperation {
                 self.realm(RealmAsk::Setting, |realm_id, node| {
                     IoCall::child(ServeSecretOperation::new(realm_id, node, peer, request))
                 })
+            }
+            MetadataTransportMessage::AskPlaces { asks } => {
+                let (_, realm_id) = self.node.local.ok_or(IoError::Unfinished)?;
+                let answer = AnswerPlacesOperation::new(realm_id, peer, asks);
+                self.call(Waiting::Reply, IoCall::retry(answer, peer.as_bytes()))
             }
             _ => {
                 let unexpected = reject("unexpected metadata control message");

@@ -349,6 +349,7 @@ impl From<CreateBackendError> for ServerError {
         match error {
             CreateBackendError::NotFound => ServerError::NotFound,
             CreateBackendError::Unauthorized => ServerError::Forbidden,
+            CreateBackendError::Taken => ServerError::Conflict(error.to_string()),
             CreateBackendError::Invalid(error) => ServerError::BadRequestMessage(error.to_string()),
             CreateBackendError::Unreachable(error) => {
                 ServerError::BadRequestMessage(error.reason())

@@ -3,15 +3,17 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    CleanupPolicy, CleanupStrategy, CreateBackendRequest, backend_reclaim_status,
-    check_provider_bucket, create_group_backend, delete_group_backend, enable_group_backend,
-    list_group_backends, list_import_roots,
+    CleanupPolicy, CleanupStrategy, CreateBackendRequest, GroupBackendResponse,
+    backend_reclaim_status, check_provider_bucket, create_group_backend, delete_group_backend,
+    enable_group_backend, list_group_backends, list_import_roots,
 };
 use crate::auth::RealmAuth;
 use crate::error::{JsonBody, ServerError};
 use crate::routes::inventory::InventoryQuery;
 use crate::tests::storage_routing::setup_state;
 use aruna_core::structs::storage::backends::ImportRoot;
+use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
+use aruna_core::structs::storage::place::PlaceState;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use std::collections::{BTreeMap, HashMap};
@@ -318,4 +320,29 @@ async fn bucket_check_refuses() {
     // A fixed bucket holds every path, so there is no provider bucket to check.
     let fixed = check(test.auth.clone(), fixed.backend_id, "raw").await;
     assert!(matches!(fixed, Err(ServerError::BadRequestMessage(_))));
+}
+
+#[test]
+fn notice_replaces_entries() {
+    // People read why nothing is deleted for good, never what the servers noted about it.
+    let mut record = GroupStorage {
+        backend_id: Ulid::from_parts(1, 1),
+        group_id: Ulid::from_parts(2, 2),
+        name: "lab".to_string(),
+        kind: GroupBackendKind::S3,
+        public_config: HashMap::from([("bucket".to_string(), "lab".to_string())]),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        updated_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: Default::default(),
+        disabled: false,
+        cleanup: CleanupStrategy::Retain,
+    };
+    let mut state = PlaceState::default();
+    record.set_place("", &state);
+    let shown = GroupBackendResponse::from(record.clone());
+    assert_eq!(shown.public_config.len(), 1);
+    assert!(shown.notice.is_some());
+    state.waiting = Some(Default::default());
+    record.set_place("", &state);
+    assert_eq!(GroupBackendResponse::from(record).notice, None);
 }

@@ -995,3 +995,16 @@ fn busy_holder_refuses() {
         );
     }
 }
+
+#[test]
+fn asked_places_answered() {
+    let ask = || MetadataTransportMessage::AskPlaces { asks: Vec::new() };
+    let mut serve = ServeRequestOperation::new(node(2), local(), ask());
+    assert!(runs_child(serve.first()));
+    let result = Ok(vec![None]);
+    let answer = MetadataTransportMessage::PlacesAnswered { result };
+    let answered = serve.next(child(Ok::<_, IoError>(answer.clone())));
+    assert_eq!(reply(answered), answer);
+    let mut serve = ServeRequestOperation::new(node(2), no_realm(), ask());
+    assert!(serve.first().is_err());
+}

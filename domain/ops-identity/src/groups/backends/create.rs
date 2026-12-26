@@ -2,6 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::disable::{SetDisabledError, SetDisabledOperation};
+use super::place::AskPlacesOperation;
+use super::remove::{RemoveBackendError, RemoveBackendOperation};
 use super::validation::{GroupBackendError, check_import_root, validate_backend_input};
 use super::{RecordReadError, record_writes};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -16,6 +19,7 @@ use aruna_core::structs::storage::cleanup::CleanupStrategy;
 use aruna_core::structs::storage::group_backend::{
     GroupBackendKind, GroupStorage, GroupStorageSecret,
 };
+use aruna_core::structs::storage::place::PlaceState;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use std::collections::{BTreeMap, HashMap};
@@ -64,6 +68,9 @@ impl std::fmt::Debug for CreateBackendInput {
 enum CreateState {
     Probe,
     WriteRecords,
+    Connect,
+    Enable,
+    TakeBack,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -82,6 +89,9 @@ pub enum CreateBackendError {
     NotFound,
     #[error("caller may not manage the storages of this group")]
     Unauthorized,
+    /// It names no group, no address and no bucket, as they may belong to somebody else.
+    #[error("this bucket or folder is already connected in this realm; pick another one")]
+    Taken,
     #[error("backend is not usable: {0}")]
     Unreachable(#[from] BlobError),
     #[error("CreateGroupBackend failed")]
@@ -166,7 +176,7 @@ impl Operation for CreateBackendOperation {
 
         let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
         let backend_id = self.ids.mint(self.now_ms);
-        let record = GroupStorage {
+        let mut record = GroupStorage {
             backend_id,
             group_id: self.input.group_id,
             name: self.input.name.trim().to_string(),
@@ -178,6 +188,11 @@ impl Operation for CreateBackendOperation {
             disabled: false,
             cleanup: self.input.cleanup,
         };
+        // Nothing uses it before the other servers were asked, so it can be taken back.
+        if !record.places().is_empty() {
+            record.disabled = true;
+            record.set_place("", &PlaceState::default());
+        }
         let secret = GroupStorageSecret {
             backend_id,
             secret_config: normalized.secret,
@@ -231,7 +246,33 @@ impl Operation for CreateBackendOperation {
                 let written = result.child::<Option<()>, GroupWriteError>()??;
                 written.ok_or(CreateBackendError::Unauthorized)?;
                 let record = self.record.clone().ok_or(CreateBackendError::Failed)?;
-                Ok(Next::Done(record))
+                if !record.disabled {
+                    return Ok(Next::Done(record));
+                }
+                self.state = CreateState::Connect;
+                let ask = AskPlacesOperation::new(Some(record.backend_id));
+                Ok(Next::Call(IoCall::child(ask)))
+            }
+            CreateState::Connect => {
+                let taken = result.child::<bool, IoError>()??;
+                let record = self.record.as_ref().ok_or(CreateBackendError::Failed)?;
+                let (group_id, id) = (record.group_id, record.backend_id);
+                if taken {
+                    self.state = CreateState::TakeBack;
+                    let remove = RemoveBackendOperation::new(group_id, id);
+                    return Ok(Next::Call(IoCall::child(remove)));
+                }
+                self.state = CreateState::Enable;
+                let enable = move || SetDisabledOperation::new(group_id, id, false);
+                Ok(Next::Call(IoCall::retry_with(enable, &id.to_bytes())))
+            }
+            CreateState::Enable => (result.child::<GroupStorage, SetDisabledError>()?)
+                .map(Next::Done)
+                .map_err(|_| CreateBackendError::Failed),
+            // One that could not be removed now is disabled and empty, so the sweep removes it.
+            CreateState::TakeBack => {
+                let _ = result.child::<(), RemoveBackendError>()?;
+                Err(CreateBackendError::Taken)
             }
         }
     }
