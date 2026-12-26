@@ -115,7 +115,11 @@ pub(crate) fn strategy(strategy_id: Ulid) -> PlacementStrategy {
     }
 }
 
-fn create_event(actor: &Actor, strategy_id: Ulid, document_seed: u8) -> MetadataEventRecord {
+pub(crate) fn create_event(
+    actor: &Actor,
+    strategy_id: Ulid,
+    document_seed: u8,
+) -> MetadataEventRecord {
     let document_id = Ulid::from_bytes([document_seed; 16]);
     let event_id = Ulid::from_bytes([document_seed.wrapping_add(1); 16]);
     MetadataEventRecord {

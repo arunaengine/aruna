@@ -17,7 +17,7 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{FAMILY_OUTBOX_KEYSPACE, NODE_STATE_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::placement::fence::{fence_read, stored_generation};
+use aruna_core::placement::fence::{fence_read, stored_generation, write_generation};
 use aruna_core::placement::holds_placement;
 use aruna_core::placement::transition::{
     TransitionRequest, expansion_buckets, holders_in_map, plan_transition,
@@ -254,6 +254,7 @@ impl ProcessTransitionsOperation {
                 let mut step = DrainStepOperation::new(realm_id, &transition, &placement, local);
                 step.families = FamilyBlockerOperation::new(&self.config, &transition, &placement);
                 step.held = holds_placement(&self.config, &placement, local);
+                step.present = write_generation(&self.config, &placement);
                 Ok(Next::Call(IoCall::child(step)))
             }
             Some(BucketWork::Barrier(index, placement)) => {
@@ -353,6 +354,9 @@ struct DrainStepOperation {
     /// Whether a later cutover gave the bucket back. A holder publishes what a lost chain leaves,
     /// so its topic stays open for the winning one.
     held: bool,
+    /// The activation this node knows. It closes that one too before it names its last change, for a
+    /// write that began before the cutover and reads the settings after it.
+    present: Option<u64>,
     /// The check of a bucket that holds job families, after the one of the document outbox.
     families: Option<FamilyBlockerOperation>,
     /// The frontier this node reported as its barrier; empty if a forced cutover did without.
@@ -366,6 +370,7 @@ enum DrainStage {
     Topic,
     Forget,
     Records,
+    Seal,
     Blocker,
     Position,
 }
@@ -426,13 +431,26 @@ impl Operation for DrainStepOperation {
                 result.done()?;
                 // An accepted create is queued only once it is entered, so it is looked for first.
                 self.stage = DrainStage::Records;
-                let records = ShardRecordsOperation::leaving(self.realm_id, self.placement);
+                let records =
+                    ShardRecordsOperation::leaving(self.realm_id, self.placement, self.local);
                 Ok(Next::Call(IoCall::child(records)))
             }
             DrainStage::Records => match result.child::<bool, IoError>()? {
-                Ok(true) => Ok(self.blocker()),
+                Ok(true) => {
+                    self.stage = DrainStage::Seal;
+                    let last = self.present.max(self.closed).unwrap_or_default();
+                    let seal = CloseFenceOperation::new(self.realm_id, self.placement, last);
+                    Ok(Next::Call(IoCall::child(seal)))
+                }
                 waits => {
                     debug!(?waits, "Transition drain waits for an accepted document");
+                    Ok(Next::Done(StepPlan::Pending))
+                }
+            },
+            DrainStage::Seal => match result.child::<(), IoError>()? {
+                Ok(()) => Ok(self.blocker()),
+                Err(error) => {
+                    debug!(%error, "Transition drain could not close the present activation");
                     Ok(Next::Done(StepPlan::Pending))
                 }
             },
@@ -491,6 +509,7 @@ impl DrainStepOperation {
             local,
             closed: bucket.map(|bucket| bucket.predecessor_epoch),
             held: false,
+            present: None,
             families: None,
             barrier: (transition.barriers.iter())
                 .find(|barrier| barrier.bucket == placement.shard && barrier.reported_by == local)
@@ -523,9 +542,12 @@ impl DrainStepOperation {
 
     fn blocker(&mut self) -> Next<StepPlan> {
         self.stage = DrainStage::Blocker;
-        // What was accepted before the cutover and queued after it has the next activation, under
-        // which this node writes nothing else unless it holds the bucket.
-        let closed = self.closed.unwrap_or_default() + u64::from(!self.held);
+        // What was accepted before the cutover may be queued after it, or after a second one. This
+        // node writes nothing else there unless it holds the bucket again.
+        let closed = match self.held {
+            true => self.closed.unwrap_or_default(),
+            false => u64::MAX,
+        };
         Next::Call(IoCall::child(DrainBlockerOperation::new(
             &self.placement,
             closed,

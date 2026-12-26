@@ -6,18 +6,23 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document_apply::ApplyError;
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{LEFT_RECORD_KEYSPACE, PENDING_PROJECTION_KEYSPACE};
-use aruna_core::metadata::{MetadataEffect, MetadataEvent};
+use aruna_core::metadata::{MetadataEffect, MetadataEvent, MetadataEventRecord};
 use aruna_core::operation::Operation;
 use aruna_core::placement::cover::document_shard;
 use aruna_core::placement::shard_subject_bytes;
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::rows::{PrefixPages, decode};
 use aruna_core::shard_records::{EnterRecordsPlan, left_record_prefix};
-use aruna_core::storage_entries::pending_projection_target;
+use aruna_core::storage_entries::{
+    logged_event_reads, logged_event_value, pending_projection_target,
+};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+
+use ulid::Ulid;
 
 use crate::document_repository::{GetConfigError, GetConfigOperation};
 
@@ -37,9 +42,11 @@ pub struct ShardRecordsOperation {
     placement: PlacementRef,
     now_ms: u64,
     generation: Option<u64>,
-    /// Whether records moved aside come back, which they do not on a node that leaves the shard.
-    enters: bool,
+    /// This node, if it left the shard: then nothing comes back, and only its own events count.
+    leaving: Option<NodeId>,
     markers: PrefixPages,
+    /// The waiting events whose authors are read.
+    found: Vec<(Ulid, Ulid)>,
     config: Option<RealmConfigDocument>,
     stage: RecordsStage,
 }
@@ -52,6 +59,7 @@ enum RecordsStage {
     Cached,
     Config,
     Markers,
+    Authors,
 }
 
 impl ShardRecordsOperation {
@@ -62,17 +70,18 @@ impl ShardRecordsOperation {
             placement,
             now_ms: 0,
             generation: None,
-            enters: true,
+            leaving: None,
             markers: PrefixPages::new(space, Vec::new(), RECORD_PAGE),
+            found: Vec::new(),
             config: None,
             stage: RecordsStage::Generation,
         }
     }
 
-    /// Only answers whether a document still waits, for a node that left the shard.
-    pub fn leaving(realm_id: RealmId, placement: PlacementRef) -> Self {
+    /// Only answers whether no event that `node_id` accepted itself waits, once it left the shard.
+    pub fn leaving(realm_id: RealmId, placement: PlacementRef, node_id: NodeId) -> Self {
         Self {
-            enters: false,
+            leaving: Some(node_id),
             ..Self::new(realm_id, placement)
         }
     }
@@ -94,16 +103,25 @@ impl ShardRecordsOperation {
         self.call(RecordsStage::Left, pages.call())
     }
 
-    fn waiting(&self, keys: &[aruna_core::types::Key]) -> bool {
-        let Some(config) = &self.config else {
-            return true;
+    fn waiting(
+        &self,
+        keys: &[aruna_core::types::Key],
+        config: &RealmConfigDocument,
+    ) -> Vec<(Ulid, Ulid)> {
+        let waits = |(document_id, event_id): &(Ulid, Ulid)| {
+            (self.leaving.is_some()
+                || event_id.timestamp_ms().saturating_add(ENTRY_DELAY_MS) < self.now_ms)
+                && document_shard(config, *document_id) == Some(self.placement)
         };
-        keys.iter().any(|key| {
-            pending_projection_target(key).is_some_and(|(document_id, event_id)| {
-                event_id.timestamp_ms().saturating_add(ENTRY_DELAY_MS) < self.now_ms
-                    && document_shard(config, document_id) == Some(self.placement)
-            })
-        })
+        let targets = keys.iter().filter_map(|key| pending_projection_target(key));
+        targets.filter(waits).collect()
+    }
+
+    fn next_markers(&self) -> RecordsTurn {
+        match self.markers.done() {
+            true => Ok(Next::Done(true)),
+            false => Ok(Next::Call(self.markers.call())),
+        }
     }
 }
 
@@ -120,7 +138,7 @@ impl Operation for ShardRecordsOperation {
     }
 
     fn first(&mut self) -> RecordsTurn {
-        if !self.enters {
+        if self.leaving.is_some() {
             return self.read_config();
         }
         let generation = metadata_call(MetadataEffect::CacheGeneration);
@@ -176,13 +194,37 @@ impl Operation for ShardRecordsOperation {
             RecordsStage::Markers => {
                 let rows = self.markers.take(result)?;
                 let keys: Vec<_> = rows.into_iter().map(|(key, _)| key).collect();
-                if self.waiting(&keys) {
+                let Some(config) = &self.config else {
+                    return match keys.is_empty() {
+                        true => self.next_markers(),
+                        false => Ok(Next::Done(false)),
+                    };
+                };
+                self.found = self.waiting(&keys, config);
+                if self.found.is_empty() {
+                    return self.next_markers();
+                }
+                if self.leaving.is_none() {
                     return Ok(Next::Done(false));
                 }
-                match self.markers.done() {
-                    true => Ok(Next::Done(true)),
-                    false => Ok(Next::Call(self.markers.call())),
+                let reads = self.found.iter();
+                let reads =
+                    reads.flat_map(|(document, event)| logged_event_reads(*document, *event));
+                let reads = IoCall::Read(reads.collect());
+                self.call(RecordsStage::Authors, reads)
+            }
+            RecordsStage::Authors => {
+                let mut values = result.values()?.into_iter();
+                for (_, event_id) in std::mem::take(&mut self.found) {
+                    let event = logged_event_value(event_id, &mut values);
+                    let event = event.map(|event| decode::<MetadataEventRecord>(&event));
+                    if (event.transpose()?).is_some_and(|event| Some(event.node_id) == self.leaving)
+                    {
+                        return Ok(Next::Done(false));
+                    }
                 }
+                self.stage = RecordsStage::Markers;
+                self.next_markers()
             }
         }
     }
@@ -191,13 +233,15 @@ impl Operation for ShardRecordsOperation {
 #[cfg(test)]
 mod call_tests {
     use super::*;
+    use crate::realm::mutate_placement::tests::create_event;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::storage_entries::pending_projection_key;
+    use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::realm::RealmNodeKind;
     use aruna_core::structs::placement::record::METADATA_HANDLE;
     use aruna_core::structured_id::{BucketId, MetaResourceId, PlacementHandle, StructuredId};
     use aruna_core::types::{Key, Value};
-    use ulid::Ulid;
+    use aruna_core::user::id::UserId;
 
     fn realm() -> RealmId {
         RealmId::from_bytes([1; 32])
@@ -228,14 +272,10 @@ mod call_tests {
     fn whole(shard: u16, now_ms: u64) -> bool {
         let placement = document_shard(&config(), document(3)).unwrap();
         let mut records = ShardRecordsOperation::new(realm(), placement);
+        records.stamp(now_ms);
         records.first().unwrap();
         records.next(IoResult::Done).unwrap();
         records.next(page(Vec::new())).unwrap();
-        entered(records, shard, now_ms)
-    }
-
-    fn entered(mut records: ShardRecordsOperation, shard: u16, now_ms: u64) -> bool {
-        records.stamp(now_ms);
         let read = Ok::<_, GetConfigError>(config());
         records
             .next(IoResult::Child(ChildOutcome::new(read)))
@@ -256,15 +296,37 @@ mod call_tests {
         assert!(whole(3, 1_500));
     }
 
-    // A node that left the shard brings nothing back, and only asks what still waits.
+    // A node that left the shard brings nothing back. It waits for each event that it accepted
+    // itself, however young, and not for what the new holders still send it.
     #[test]
-    fn leaving_enters_nothing() {
+    fn leaving_awaits_own() {
         let placement = document_shard(&config(), document(3)).unwrap();
-        for (shard, is_clear) in [(3, false), (4, true)] {
-            let mut records = ShardRecordsOperation::leaving(realm(), placement);
+        let node = |seed| iroh::SecretKey::from_bytes(&[seed; 32]).public();
+        let markers = |shard| {
+            let mut records = ShardRecordsOperation::leaving(realm(), placement, node(1));
+            records.stamp(1_500);
             records.first().unwrap();
             assert_eq!(records.stage, RecordsStage::Config);
-            assert_eq!(entered(records, shard, 60_000), is_clear);
+            let read = Ok::<_, GetConfigError>(config());
+            let read = IoResult::Child(ChildOutcome::new(read));
+            records.next(read).unwrap();
+            let marker = pending_projection_key(document(shard), Ulid::from_parts(1_000, 1));
+            let turn = records.next(page(vec![(marker, Vec::new().into())]));
+            (records, turn)
+        };
+        assert_eq!(markers(4).1, Ok(Next::Done(true)));
+        for (author, is_clear) in [(1, false), (2, true)] {
+            let (mut records, turn) = markers(3);
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 2));
+            let actor = Actor {
+                node_id: node(author),
+                user_id: UserId::local(Ulid::from_parts(1, 1), realm()),
+                realm_id: realm(),
+            };
+            let event = create_event(&actor, placement.strategy_id, 5);
+            let event = postcard::to_allocvec(&event).unwrap().into();
+            let turn = records.next(IoResult::Values(vec![Some(event), None]));
+            assert_eq!(turn, Ok(Next::Done(is_clear)));
         }
     }
 }
