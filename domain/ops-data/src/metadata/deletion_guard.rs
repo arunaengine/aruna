@@ -6,7 +6,7 @@
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
-use aruna_core::metadata::{MetadataEffect, MetadataError, MetadataEvent};
+use aruna_core::metadata::{GraphLifecycleStatus, MetadataEffect, MetadataError, MetadataEvent};
 use aruna_core::operation::{HoldScope, Operation, TransactionMode, boxed_suboperation};
 use tracing::{debug_span, field};
 
@@ -18,7 +18,8 @@ use crate::metadata::span_timing::ReadTiming;
 const FENCE_SHARDS: u64 = 32;
 
 /// Checks whether the graph of one effect is deleted, from the deletion cache or else its
-/// lifecycle row, then answers as a deleted graph does or runs the effect.
+/// lifecycle row, then answers as a deleted graph does or runs the effect. A hidden graph still
+/// takes its changes, so that it is whole when it returns.
 #[derive(Debug, PartialEq)]
 pub struct DeletionGuardOperation {
     graph_iri: String,
@@ -31,7 +32,7 @@ pub struct DeletionGuardOperation {
 enum GuardStage {
     Mark,
     Lifecycle,
-    Store(bool),
+    Store(Option<GraphLifecycleStatus>),
     Run,
 }
 
@@ -68,33 +69,39 @@ impl Operation for DeletionGuardOperation {
     fn next(&mut self, result: IoResult) -> Turn {
         match std::mem::replace(&mut self.stage, GuardStage::Run) {
             GuardStage::Mark => match cache_answer(result)? {
-                MetadataEvent::DeletionMark { deleted: true } => self.decided(true),
+                MetadataEvent::DeletionMark { deleted: true } => {
+                    self.decided(Some(GraphLifecycleStatus::Deleted))
+                }
                 _ => {
                     self.stage = GuardStage::Lifecycle;
                     let read = GraphDeletedOperation::new(&self.graph_iri);
                     Ok(Next::Call(IoCall::child(read)))
                 }
             },
-            GuardStage::Lifecycle => match result.child::<bool, GraphDeletedError>()? {
-                Ok(deleted) => {
-                    self.stage = GuardStage::Store(deleted);
-                    let graph_iri = self.graph_iri.clone();
-                    Ok(Next::Call(graph_call(MetadataEffect::MarkDeletion {
-                        graph_iri,
-                        deleted,
-                    })))
+            GuardStage::Lifecycle => {
+                match result.child::<Option<GraphLifecycleStatus>, GraphDeletedError>()? {
+                    Ok(status) => {
+                        self.stage = GuardStage::Store(status);
+                        let graph_iri = self.graph_iri.clone();
+                        // The cache keeps a deletion for good, and a hidden graph may come back.
+                        let deleted = status == Some(GraphLifecycleStatus::Deleted);
+                        Ok(Next::Call(graph_call(MetadataEffect::MarkDeletion {
+                            graph_iri,
+                            deleted,
+                        })))
+                    }
+                    Err(error) => {
+                        let error = MetadataError::from(error);
+                        self.timing.finish(Some(&error));
+                        Ok(Next::Done(MetadataEvent::Error {
+                            graph_iri: Some(self.graph_iri.clone()),
+                            error,
+                        }))
+                    }
                 }
-                Err(error) => {
-                    let error = MetadataError::from(error);
-                    self.timing.finish(Some(&error));
-                    Ok(Next::Done(MetadataEvent::Error {
-                        graph_iri: Some(self.graph_iri.clone()),
-                        error,
-                    }))
-                }
-            },
+            }
             // A mark the cache did not take only leaves the next check to read the row again.
-            GuardStage::Store(deleted) => self.decided(deleted),
+            GuardStage::Store(status) => self.decided(status),
             GuardStage::Run => match result.event()? {
                 Event::Metadata(answer) => Ok(Next::Done(answer)),
                 other => Err(MetadataError::Backend(format!(
@@ -116,12 +123,18 @@ impl DeletionGuardOperation {
         }
     }
 
-    fn decided(&mut self, deleted: bool) -> Turn {
-        self.timing.note("deleted", deleted);
+    fn decided(&mut self, status: Option<GraphLifecycleStatus>) -> Turn {
+        self.timing.note("deleted", status.is_some());
         self.timing.finish(None);
         let effect = (self.effect.take())
             .ok_or_else(|| MetadataError::Backend("guarded effect already ran".to_string()))?;
-        if deleted && let Some(answer) = deleted_answer(&effect, &self.graph_iri) {
+        let builds = effect.mutates_graph() || matches!(effect, MetadataEffect::ContainsDot { .. });
+        let refused = match status {
+            None => false,
+            Some(GraphLifecycleStatus::Hidden) => !builds,
+            Some(GraphLifecycleStatus::Deleted) => true,
+        };
+        if refused && let Some(answer) = deleted_answer(&effect, &self.graph_iri) {
             return Ok(Next::Done(answer));
         }
         self.stage = GuardStage::Run;
@@ -212,8 +225,8 @@ impl PruneGraphsOperation {
     }
 }
 
-/// Removes the local copy of one graph whose lifecycle row marks it deleted, under the graph's
-/// fence; answers whether the graph was deleted. A deletion is for good, so the row is read once.
+/// Removes the local copy of one graph whose lifecycle row marks it deleted for good, under the
+/// graph's fence; answers whether it was. Such a graph never comes back, so the row is read once.
 #[derive(Debug, PartialEq)]
 pub struct PruneGraphOperation {
     graph_iri: String,
@@ -251,13 +264,15 @@ impl Operation for PruneGraphOperation {
     fn next(&mut self, result: IoResult) -> PruneTurn {
         let graph_iri = self.graph_iri.clone();
         match std::mem::replace(&mut self.stage, PruneStage::Forget) {
-            PruneStage::Lifecycle => match result.child::<bool, GraphDeletedError>()?? {
-                false => Ok(Next::Done(false)),
-                true => self.graph_effect(
-                    PruneStage::Contains,
-                    MetadataEffect::ContainsGraph { graph_iri },
-                ),
-            },
+            PruneStage::Lifecycle => {
+                match result.child::<Option<GraphLifecycleStatus>, GraphDeletedError>()?? {
+                    None | Some(GraphLifecycleStatus::Hidden) => Ok(Next::Done(false)),
+                    Some(GraphLifecycleStatus::Deleted) => self.graph_effect(
+                        PruneStage::Contains,
+                        MetadataEffect::ContainsGraph { graph_iri },
+                    ),
+                }
+            }
             PruneStage::Contains => match graph_answer(result)? {
                 MetadataEvent::ContainsGraphResult { exists: true, .. } => {
                     let stage = MetadataEffect::StageGraphs {

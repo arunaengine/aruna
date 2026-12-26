@@ -21,14 +21,17 @@ fn guard(effect: MetadataEffect) -> DeletionGuardOperation {
 }
 
 // Walks a guard past an unmarked cache to the lifecycle read's answer.
-fn read_lifecycle(guard: &mut DeletionGuardOperation, deleted: bool) -> Turn {
+fn read_lifecycle(
+    guard: &mut DeletionGuardOperation,
+    status: Option<GraphLifecycleStatus>,
+) -> Turn {
     let mark = graph_call(MetadataEffect::DeletionMark {
         graph_iri: GRAPH.to_string(),
     });
     assert_eq!(guard.first(), Ok(Next::Call(mark)));
     let unmarked = guard.next(metadata(MetadataEvent::DeletionMark { deleted: false }));
     assert!(runs_child(unmarked));
-    guard.next(child(Ok::<_, GraphDeletedError>(deleted)))
+    guard.next(child(Ok::<_, GraphDeletedError>(status)))
 }
 
 #[test]
@@ -84,7 +87,10 @@ fn tombstone_answers_absent() {
         graph_iri: GRAPH.to_string(),
         deleted: true,
     });
-    assert_eq!(read_lifecycle(&mut check, true), Ok(Next::Call(store)));
+    assert_eq!(
+        read_lifecycle(&mut check, Some(GraphLifecycleStatus::Deleted)),
+        Ok(Next::Call(store))
+    );
     let absent = MetadataEvent::ContainsGraphResult {
         graph_iri: GRAPH.to_string(),
         exists: false,
@@ -93,10 +99,56 @@ fn tombstone_answers_absent() {
     assert_eq!(marked, Ok(Next::Done(absent)));
 }
 
+// A hidden graph is closed like a deleted one, but its changes and the check for one still run, and
+// the cache does not take it for gone.
+#[test]
+fn hidden_graph_builds() {
+    let asked = |effect: MetadataEffect| {
+        let mut check = guard(effect);
+        let store = graph_call(MetadataEffect::MarkDeletion {
+            graph_iri: GRAPH.to_string(),
+            deleted: false,
+        });
+        let hidden = Some(GraphLifecycleStatus::Hidden);
+        assert_eq!(read_lifecycle(&mut check, hidden), Ok(Next::Call(store)));
+        check.next(metadata(MetadataEvent::DeletionMarked))
+    };
+    let absent = MetadataEvent::ContainsGraphResult {
+        graph_iri: GRAPH.to_string(),
+        exists: false,
+    };
+    assert_eq!(asked(contains()), Ok(Next::Done(absent)));
+    let export = asked(MetadataEffect::ExportRoCrate {
+        graph_iri: GRAPH.to_string(),
+    });
+    assert!(matches!(
+        export,
+        Ok(Next::Done(MetadataEvent::Error {
+            error: MetadataError::GraphNotFound,
+            ..
+        }))
+    ));
+    let policy = MetadataEffect::SetGraphPolicy {
+        graph_iri: GRAPH.to_string(),
+        policy: aruna_core::metadata::MetadataGraphPolicy {
+            public: false,
+            permission_paths: Vec::new(),
+        },
+    };
+    let dot = MetadataEffect::ContainsDot {
+        graph_iri: GRAPH.to_string(),
+        actor: [1; 32],
+        counter: 1,
+    };
+    for runs in [policy, dot] {
+        assert_eq!(asked(runs.clone()), Ok(Next::Call(graph_call(runs))));
+    }
+}
+
 #[test]
 fn live_graph_runs() {
     let mut check = guard(contains());
-    read_lifecycle(&mut check, false).unwrap();
+    read_lifecycle(&mut check, None).unwrap();
     let run = check.next(metadata(MetadataEvent::DeletionMarked));
     assert_eq!(run, Ok(Next::Call(graph_call(contains()))));
     let present = MetadataEvent::ContainsGraphResult {
@@ -115,7 +167,7 @@ fn lifecycle_failure_answers() {
         .next(metadata(MetadataEvent::DeletionMark { deleted: false }))
         .unwrap();
     let failed = GraphDeletedError::Storage(StorageError::Timeout);
-    let answered = check.next(child(Err::<bool, _>(failed)));
+    let answered = check.next(child(Err::<Option<GraphLifecycleStatus>, _>(failed)));
     let expected = MetadataEvent::Error {
         graph_iri: Some(GRAPH.to_string()),
         error: MetadataError::Storage(StorageError::Timeout),

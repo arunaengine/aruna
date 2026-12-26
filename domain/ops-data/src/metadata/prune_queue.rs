@@ -11,7 +11,9 @@ use aruna_core::events::Event;
 use aruna_core::keyspaces::{
     DATA_LINK_KEYSPACE, DOCUMENT_IRI_KEYSPACE, DOCUMENT_LINK_KEYSPACE, IRI_INDEX_KEYSPACE,
 };
-use aruna_core::metadata::{GraphLifecycleRecord, GraphPruneRecord, MetadataEffect, MetadataError};
+use aruna_core::metadata::{
+    GraphLifecycleRecord, GraphLifecycleStatus, GraphPruneRecord, MetadataEffect, MetadataError,
+};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::repository::link::{link_change_entry, schedule_drain};
 use aruna_core::repository::remote::NodeScope;
@@ -319,6 +321,10 @@ impl Operation for TombstonesOperation {
             TombstoneStage::Uncache => {
                 // A node without the cache has nothing to drop.
                 let _ = result.event();
+                // A hidden graph keeps its copy and its postings.
+                if !(self.current.as_ref()).is_some_and(GraphLifecycleRecord::is_final) {
+                    return self.next_tombstone();
+                }
                 self.stage = TombstoneStage::Enqueue;
                 Ok(Next::Call(IoCall::child(EnqueuePruneOperation::new(
                     &graph_iri,
@@ -386,7 +392,9 @@ impl TombstonesOperation {
                 documents,
             ))));
         };
-        self.deleted_documents.insert(tombstone.document_id);
+        if tombstone.is_final() {
+            self.deleted_documents.insert(tombstone.document_id);
+        }
         let uncache = MetadataEffect::UncacheRecord {
             document_id: tombstone.document_id,
         };
@@ -457,10 +465,10 @@ impl Operation for PruneBatchOperation {
         match self.stage {
             BatchStage::Due => self.due_read(result),
             BatchStage::Lifecycle => {
-                let deleted = result
-                    .child::<bool, GraphDeletedError>()?
+                let status = result
+                    .child::<Option<GraphLifecycleStatus>, GraphDeletedError>()?
                     .map_err(GraphDeletedError::into_error::<MetadataGraphError>)?;
-                if !deleted {
+                if status != Some(GraphLifecycleStatus::Deleted) {
                     return self.complete();
                 }
                 self.processed = self.processed.saturating_add(1);
