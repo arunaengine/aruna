@@ -121,10 +121,6 @@ pub(super) struct OldOutboxRecord {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a row is read whole, so that nothing follows it")
-)]
 pub(super) enum OldOutboxEvent {
     Upsert {
         bytes: Vec<u8>,

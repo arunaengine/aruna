@@ -7,6 +7,8 @@ use super::admin_events::{OldOutboxEvent, OldOutboxRecord, OpenCause};
 use super::compare::OpenShards;
 use super::earlier_rows::read_facts;
 use super::events::EventReader;
+use super::registers::{REGISTER_SPACES, RegisterWrite, counting_writes, writer_view};
+use super::release::Release;
 use super::rows::{Fate, NewRows, OldNode, RowError, Run, decode};
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::document::{
@@ -17,17 +19,18 @@ use aruna_core::git::{GitPackRecord, GitRecord, record_change};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     COMMIT_MESSAGE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
-    DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE, NODE_INFO_KEYSPACE,
-    NODE_STATE_KEY, NODE_STATE_KEYSPACE, NODE_STATS_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    REALM_CONFIG_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
-    VAULT_RETIRED_KEYSPACE, WATCH_INTEREST_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE,
+    DOCUMENT_LIFECYCLE_KEYSPACE, DOCUMENT_STATE_KEYSPACE, EVENT_LOG_KEYSPACE,
+    GRAPH_LIFECYCLE_KEYSPACE, NODE_INFO_KEYSPACE, NODE_STATE_KEY, NODE_STATE_KEYSPACE,
+    NODE_STATS_KEYSPACE, PENDING_PROJECTION_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE, VAULT_RETIRED_KEYSPACE,
+    WATCH_INTEREST_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE,
 };
 use aruna_core::metadata::{MetadataEventRecord, MetadataLifecycleRecord, RAW_BYTES_LIMIT};
 use aruna_core::placement::try_resolve_holders;
 use aruna_core::repository::link::RepositoryLink;
 use aruna_core::storage_entries::{
     document_event_key, document_lifecycle_key, lifecycle_revision_change, metadata_document_key,
-    shard_manifest_key, sync_revision_key,
+    reducer_state_key, shard_manifest_key, sync_revision_key,
 };
 use aruna_core::structs::execution::notification_watch::{interest_node_id, parse_watch_key};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
@@ -104,6 +107,7 @@ pub(super) fn announce_documents(run: &mut Run<'_>) -> Result<(), BackupError> {
             announcer.announce_own(new, (name, key), value)
         })?;
     }
+    announcer.announce_registers(run)?;
     announcer.report(run);
     Ok(())
 }
@@ -128,6 +132,14 @@ pub(super) fn renew_outbox(run: &mut Run<'_>, name: &str) -> Result<(), BackupEr
                     &mut lost
                 };
                 changes.push(event.open(OpenCause::Unsent));
+            }
+            OldOutboxEvent::Upsert { bytes, change } if is_register(&record.target) => {
+                let (space, key) = (
+                    record.target.storage_keyspace(),
+                    record.target.storage_key(),
+                );
+                let is_whole = old.get(space, &key)?.as_deref() == Some(&bytes[..]);
+                strays += u64::from(!is_whole || !is_stored(old, &record.target, change)?);
             }
             OldOutboxEvent::Upsert { change, .. } | OldOutboxEvent::Delete { change } => {
                 strays += u64::from(!is_stored(old, &record.target, change)?);
@@ -606,6 +618,48 @@ impl<'a> Announcer<'a> {
         self.write(new, ("facts about this node", event_id), target, event)
     }
 
+    /// Announces the writes of secrets and notification settings that this node made and that count.
+    /// An older one stays here: a node that joins later would show it until the newer one arrives.
+    fn announce_registers(&mut self, run: &mut Run<'_>) -> Result<(), BackupError> {
+        if self.old.release == Release::Alpha159 {
+            return Ok(());
+        }
+        let mut writes = Vec::new();
+        for space in REGISTER_SPACES {
+            self.read_rows(run, space, |announcer, _, _, value| {
+                let old = announcer.old;
+                let write = RegisterWrite::read(announcer.realm, (space, value), |key| {
+                    let row = old.get(SYNC_REVISION_KEYSPACE, key)?;
+                    Ok(row.map(|row| row.to_vec()))
+                });
+                writes.push(write?);
+                Ok(())
+            })?;
+        }
+        let state = reducer_state_key(&AdminDocumentTarget::RealmConfig {
+            realm_id: self.realm,
+        });
+        let state = self.old.get(DOCUMENT_STATE_KEYSPACE, &state)?;
+        // Its own step tells an unreadable state.
+        let state = state.and_then(|state| decode(&state).ok());
+        let view = state.as_ref().map(writer_view).unwrap_or_default();
+        for write in counting_writes(&writes, &view).into_values().flatten() {
+            let (target, change) = (&write.target, write.change);
+            let own = change.filter(|change| change.current.actor == self.node);
+            let bytes = self
+                .old
+                .get(target.storage_keyspace(), &target.storage_key())?;
+            if let (Some(change), Some(bytes)) = (own, bytes) {
+                let bytes = bytes.to_vec();
+                let event = DocumentOutboxEvent::Upsert { bytes, change };
+                let told = ("secrets and settings", change.current.event_id);
+                self.write(&mut run.new, told, target.clone(), event)
+                    .map_err(std::io::Error::other)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The stored lifecycle of a deleted document. That of a live one still has its old form.
     fn deletion(&self, document_id: Ulid) -> Result<Option<Vec<u8>>, RowError> {
         let key = document_lifecycle_key(document_id);
@@ -856,6 +910,11 @@ fn is_retired(old: &OldNode, target: &DocumentTarget) -> Result<bool, BackupErro
     Ok(is_gone && old.get(VAULT_RETIRED_KEYSPACE, &key)?.is_some())
 }
 
+/// Whether `target` is a write of a secret or of a notification setting.
+fn is_register(target: &DocumentTarget) -> bool {
+    REGISTER_SPACES.contains(&target.storage_keyspace())
+}
+
 /// Whether the announcements tell what the old outbox row of `change` wanted to tell.
 fn is_stored(
     old: &OldNode,
@@ -872,9 +931,10 @@ fn is_stored(
         DocumentTarget::MetadataGraphLifecycle { .. } => {
             (GRAPH_LIFECYCLE_KEYSPACE, target.storage_key())
         }
-        DocumentTarget::WatchSubscription { .. } => {
-            (SYNC_REVISION_KEYSPACE, sync_revision_key(target))
-        }
+        DocumentTarget::WatchSubscription { .. }
+        | DocumentTarget::EmailPreference { .. }
+        | DocumentTarget::WebhookSubscription { .. }
+        | DocumentTarget::OwnerSecret { .. } => (SYNC_REVISION_KEYSPACE, sync_revision_key(target)),
         DocumentTarget::MetadataDocumentLifecycle { document_id }
         | DocumentTarget::MetadataCreateEvent { document_id, .. }
             if change.kind == DocumentChangeKind::Upsert =>

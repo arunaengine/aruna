@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::decide::{RealmCut, whole_config};
-use super::export::NodeStates;
+use super::export::{NodeFile, NodeStates};
 use super::join::holds;
 use super::rows::decode;
 use crate::error::CliError;
@@ -58,7 +58,8 @@ async fn take(request: &TakeRequest) -> Result<usize, BackupError> {
     let cut = RealmCut::open(&request.cut)?;
     let folder = &request.database_path;
     let database = open_stopped(folder, OpenOptions::new().read_only(true))?;
-    let node = NodeStates::read(&database)?;
+    let file = NodeFile::read(&database)?;
+    let node = &file.states;
     let mut deletes = replaced_rows(&database, &cut.replaced_saves)?;
     deletes.push((NODE_STATE_KEYSPACE, Key::from(MIGRATION_ROW)));
     let kind = database.kind();
@@ -72,14 +73,14 @@ async fn take(request: &TakeRequest) -> Result<usize, BackupError> {
         .find(|(node_id, _)| *node_id == node.node_id);
     match part {
         None => return Err(refused("this node had no part in the decision".to_string())),
-        Some((_, sum)) if *sum != node.sum()? => {
+        Some((_, sum)) if *sum != file.sum()? => {
             return Err(refused(
                 "this node changed after its export, so the realm has to decide again".to_string(),
             ));
         }
         Some(_) => {}
     }
-    let events = held_events(&cut, &node)?;
+    let events = held_events(&cut, node)?;
     let writes = (events.iter()).map(|event| {
         // The node looks for its peers and the shard when it publishes the event.
         let record = new_identified_record(

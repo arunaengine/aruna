@@ -2,8 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::export::{NodeStates, read_checked, write_checked};
+use super::export::{NodeFile, NodeStates, read_checked, write_checked};
 use super::join::{Differences, Values, assignment, document_name, holds, new_values, old_values};
+use super::registers::{check_agreed, writer_view};
+use super::release::Release;
 use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
 use crate::migrate::refused;
@@ -98,11 +100,14 @@ fn decide(request: &DecideRequest) -> Result<usize, BackupError> {
     check_target_path(&[&request.database_path], &request.output)?;
     let database = open_stopped(&request.database_path, OpenOptions::new().read_only(true))?;
     let (key, decider) = realm_key(&database)?;
-    let nodes = read_nodes(&request.files)?;
-    let decision = Decision::new(&nodes, decider)?;
+    let files = read_nodes(&request.files)?;
+    let release = common_release(&files)?;
+    let sum = |file: &NodeFile| Ok((file.states.node_id, file.sum()?));
+    let members: Vec<_> = files.iter().map(sum).collect::<Result<_, BackupError>>()?;
+    let nodes: Vec<NodeStates> = files.iter().map(|file| file.states.clone()).collect();
+    let decision = Decision::of_release(&nodes, decider, release)?;
+    check_writes(&files, &decision.states)?;
     let events = decision.sign(&key, nodes[0].realm_id)?;
-    let sum = |node: &NodeStates| Ok((node.node_id, node.sum()?));
-    let members: Vec<_> = nodes.iter().map(sum).collect::<Result<_, BackupError>>()?;
     if !decision.differences.is_empty() {
         let list = decision.differences.to_string();
         print!("{list}");
@@ -164,14 +169,15 @@ pub(super) fn realm_key(node: &Database) -> Result<(NodeCapabilities, NodeId), B
     Ok((key, node_id))
 }
 
-fn read_nodes(files: &[PathBuf]) -> Result<Vec<NodeStates>, BackupError> {
+fn read_nodes(files: &[PathBuf]) -> Result<Vec<NodeFile>, BackupError> {
     let mut nodes = Vec::new();
     for file in files {
-        nodes.push(NodeStates::open(file)?);
+        nodes.push(NodeFile::open(file)?);
     }
     // The order of the files must not matter, not even for the code of the list.
-    nodes.sort_by_key(|node| node.node_id);
+    nodes.sort_by_key(|node| node.states.node_id);
     for pair in nodes.windows(2) {
+        let pair = [&pair[0].states, &pair[1].states];
         if pair[0].realm_id != pair[1].realm_id {
             return Err(refused("the files are of different realms".to_string()));
         }
@@ -186,9 +192,55 @@ fn read_nodes(files: &[PathBuf]) -> Result<Vec<NodeStates>, BackupError> {
     }
 }
 
+/// The release that all nodes come from. Its rights and settings mean the same on each of them.
+fn common_release(files: &[NodeFile]) -> Result<Release, BackupError> {
+    let release = |file: &NodeFile| {
+        let later = file.later.as_ref();
+        later.map_or(Release::Alpha159, |later| later.release)
+    };
+    let first = files.first().map_or(Release::Alpha159, release);
+    match files.iter().find(|file| release(file) != first) {
+        None => Ok(first),
+        Some(other) => Err(refused(format!(
+            "node {} comes from release {} and node {} from release {}. Migrate each of them again \
+             and name its release",
+            files[0].states.node_id,
+            first,
+            other.states.node_id,
+            release(other)
+        ))),
+    }
+}
+
+/// Refuses nodes that do not agree about secrets and notification settings.
+fn check_writes(files: &[NodeFile], joined: &[AdminDocumentState]) -> Result<(), BackupError> {
+    let view = |states: &[AdminDocumentState]| {
+        let is_config = |state: &&AdminDocumentState| {
+            matches!(state.target, AdminDocumentTarget::RealmConfig { .. })
+        };
+        states.iter().find(is_config).map(writer_view)
+    };
+    let servers = files.iter().filter_map(|file| {
+        let writes = file.later.as_ref()?.writes.as_slice();
+        let own = view(&file.states.states).unwrap_or_default();
+        Some((file.states.node_id, own, writes))
+    });
+    let servers: Vec<_> = servers.collect();
+    check_agreed(&servers, &view(joined).unwrap_or_default())
+}
+
 impl Decision {
-    /// Joins what the `nodes` hold, as a decision of the node `decider`.
+    #[cfg(test)]
     fn new(nodes: &[NodeStates], decider: NodeId) -> Result<Self, BackupError> {
+        Self::of_release(nodes, decider, Release::Alpha159)
+    }
+
+    /// Joins what the `nodes` of `release` hold, as a decision of the node `decider`.
+    fn of_release(
+        nodes: &[NodeStates],
+        decider: NodeId,
+        release: Release,
+    ) -> Result<Self, BackupError> {
         if !nodes.iter().any(|node| node.node_id == decider) {
             return Err(refused("the file of this node is missing".to_string()));
         }
@@ -231,7 +283,11 @@ impl Decision {
         let before = before.collect::<Result<Vec<_>, _>>()?;
         for state in &mut states {
             let joined = state.clone();
-            complete(state, nodes, decider, &mut differences.added)?;
+            complete(state, nodes, &mut differences.added);
+            // For the later release a hidden compute page meant a realm without runs already.
+            if release == Release::Alpha159 {
+                keep_runs(state, decider, &mut differences.added)?;
+            }
             differences.compare(&joined, state, nodes, &config)?;
             check_administrators(state, &off, nodes.iter().zip(&before))?;
         }
@@ -278,12 +334,7 @@ fn check_nodes(config: &RealmConfigDocument, nodes: &[NodeStates]) -> Result<(),
 }
 
 /// Gives a joined document what the old release left out, each time with a line about it.
-fn complete(
-    joined: &mut AdminDocumentState,
-    nodes: &[NodeStates],
-    decider: NodeId,
-    added: &mut Vec<String>,
-) -> Result<(), BackupError> {
+fn complete(joined: &mut AdminDocumentState, nodes: &[NodeStates], added: &mut Vec<String>) {
     let roles = nodes.iter().flat_map(|node| &node.roles);
     let roles = roles.filter(|(target, _)| *target == joined.target);
     let roles: Vec<&Role> = roles.flat_map(|(_, roles)| roles).collect();
@@ -304,10 +355,18 @@ fn complete(
             ));
         }
     }
+}
+
+/// Keeps the runs of a realm on whose portal hides the compute page, which this release would read
+/// as a realm without runs.
+fn keep_runs(
+    joined: &mut AdminDocumentState,
+    decider: NodeId,
+    added: &mut Vec<String>,
+) -> Result<(), BackupError> {
     let Some(config) = whole_config(joined) else {
         return Ok(());
     };
-    // This release would read a hidden compute page as a realm without runs.
     if hides_compute(&config) && !config.features.contains_key(&Feature::Runs) {
         let mut features = config.features;
         features.insert(Feature::Runs, KEPT_RUNS);
