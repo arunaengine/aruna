@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
@@ -37,9 +37,10 @@ use aruna_core::metadata::api::UpdateDocumentMutation;
 
 /// Pending projection markers read per page while looking for an unapplied event.
 const MARKER_PAGE: usize = 100;
-/// How often a change waits for the graph here, 2.5 s in all, before its caller has to retry.
-const GRAPH_WAITS: u32 = 8;
+/// How long a change waits for its turn and for the graph here, before its caller has to retry.
+const TURN_LIMIT_MS: u64 = 10_000;
 const FIRST_WAIT: Duration = Duration::from_millis(10);
+const LONGEST_WAIT: Duration = Duration::from_millis(160);
 
 type BaseTurn = Result<Next<()>, UpdateDocumentError>;
 
@@ -49,17 +50,81 @@ type EntryTurn = Result<Next<MetadataRegistryRecord>, UpdateDocumentError>;
 /// until that holds every revision this node knows: it could not take back what is missing there.
 #[derive(Debug, PartialEq)]
 pub struct UpdateEntryOperation {
-    operation: UpdateDocumentOperation,
-    local_node: Option<NodeId>,
-    waits: u32,
+    turn: Option<TurnOperation>,
 }
 
 impl Operation for UpdateEntryOperation {
     type Output = MetadataRegistryRecord;
     type Error = UpdateDocumentError;
 
+    fn stamp(&mut self, now_ms: u64) {
+        if let Some(turn) = &mut self.turn {
+            turn.until_ms = now_ms.saturating_add(TURN_LIMIT_MS);
+        }
+    }
+
     fn first(&mut self) -> EntryTurn {
-        // The wait is outside of the hold, which the work on the graph may need too.
+        let turn = self.turn.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Call(IoCall::child(turn)))
+    }
+
+    fn next(&mut self, result: IoResult) -> EntryTurn {
+        result
+            .child::<MetadataRegistryRecord, UpdateDocumentError>()?
+            .map(Next::Done)
+    }
+}
+
+impl UpdateEntryOperation {
+    /// `local_node` is this node on the network, which a Profile fetch needs.
+    pub fn new(operation: UpdateDocumentOperation, local_node: Option<NodeId>) -> Self {
+        Self {
+            turn: Some(TurnOperation {
+                operation,
+                local_node,
+                until_ms: 0,
+                now_ms: 0,
+                pause: FIRST_WAIT,
+            }),
+        }
+    }
+
+    /// The change without its patience: a graph that is behind refuses it at once.
+    #[cfg(test)]
+    pub(super) fn impatient(self) -> TurnOperation {
+        self.turn.expect("the change has not started")
+    }
+}
+
+/// One change in the line of its document. Only the first in line looks for the graph, so no
+/// change is overtaken and none of the others asks in vain.
+#[derive(Debug, PartialEq)]
+pub(super) struct TurnOperation {
+    operation: UpdateDocumentOperation,
+    local_node: Option<NodeId>,
+    until_ms: u64,
+    now_ms: u64,
+    pause: Duration,
+}
+
+impl Operation for TurnOperation {
+    type Output = MetadataRegistryRecord;
+    type Error = UpdateDocumentError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    /// Only for a change that waits for the graph. A checkpoint runs within a build, which the first
+    /// in line may be waiting for, and a planned batch would pass its check for a second copy early.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        let config = &self.operation.config;
+        let queued = plans_on_graph(&config.mutation);
+        queued.then_some(HoldScope::DocumentTurn(config.document_id))
+    }
+
+    fn first(&mut self) -> EntryTurn {
+        // The wait is outside of the write hold, which the work on the graph may need too.
         let update = HeldUpdateOperation::new(self.operation.fresh_copy(), self.local_node);
         Ok(Next::Call(IoCall::child(update)))
     }
@@ -69,29 +134,14 @@ impl Operation for UpdateEntryOperation {
             return self.first();
         }
         let updated = result.child::<MetadataRegistryRecord, UpdateDocumentError>()?;
-        // A caller that names its base retries on its own. A checkpoint runs within a build, which
-        // its wait would hold up; the next build checks the window again.
-        let config = &self.operation.config;
-        let waits = config.expected_revision.is_none()
-            && !matches!(config.mutation, UpdateDocumentMutation::Checkpoint)
-            && self.waits < GRAPH_WAITS;
+        // A checkpoint would hold up the build it runs in; the next one checks the window again.
+        let waits = self.hold_scope().is_some() && self.now_ms < self.until_ms;
         if waits && matches!(updated, Err(UpdateDocumentError::GraphPending { .. })) {
-            let wait = FIRST_WAIT * 2u32.pow(self.waits);
-            self.waits += 1;
-            return Ok(Next::Call(IoCall::Delay(wait)));
+            let pause = self.pause;
+            self.pause = (pause * 2).min(LONGEST_WAIT);
+            return Ok(Next::Call(IoCall::Delay(pause)));
         }
         updated.map(Next::Done)
-    }
-}
-
-impl UpdateEntryOperation {
-    /// `local_node` is this node on the network, which a Profile fetch needs.
-    pub fn new(operation: UpdateDocumentOperation, local_node: Option<NodeId>) -> Self {
-        Self {
-            operation,
-            local_node,
-            waits: 0,
-        }
     }
 }
 
@@ -704,6 +754,7 @@ mod tests {
         );
     }
 
+    // Each change waits in the line of its document, and the first one for the graph.
     #[test]
     fn update_awaits_graph() {
         let pending = || UpdateDocumentError::GraphPending {
@@ -711,24 +762,40 @@ mod tests {
         };
         let refused = || child(Err::<MetadataRegistryRecord, _>(pending()));
         let removal = || UpdateDocumentMutation::RemoveDataEntity { id: "a".into() };
-        let (operation, node) = (planned(removal(), None), None);
-        let mut entry = UpdateEntryOperation::new(operation, node);
-        assert_eq!(entry.hold_scope(), None, "the queue may need the hold");
-        entry.first().unwrap();
-        for wait in 0..GRAPH_WAITS {
-            let wait = FIRST_WAIT * 2u32.pow(wait);
-            assert_eq!(entry.next(refused()), Ok(Next::Call(IoCall::Delay(wait))));
-            let again = entry.next(IoResult::Woke);
-            assert!(matches!(again, Ok(Next::Call(IoCall::Child(_)))));
+        for base in [None, Some(expected())] {
+            let mut entry = UpdateEntryOperation::new(planned(removal(), base), None);
+            assert_eq!(
+                entry.hold_scope(),
+                None,
+                "the arrival is noted before the line"
+            );
+            entry.stamp(5);
+            let started = entry.first();
+            assert!(matches!(started, Ok(Next::Call(IoCall::Child(_)))));
+            let entry = UpdateEntryOperation::new(planned(removal(), base), None);
+            let mut turn = entry.impatient();
+            turn.until_ms = 5 + TURN_LIMIT_MS;
+            let line = Some(HoldScope::DocumentTurn(document()));
+            assert_eq!(turn.hold_scope(), line);
+            turn.stamp(4 + TURN_LIMIT_MS);
+            turn.first().unwrap();
+            let waits = [1, 2, 4, 8, 16, 16].map(|factor| FIRST_WAIT * factor);
+            for wait in waits {
+                assert_eq!(turn.next(refused()), Ok(Next::Call(IoCall::Delay(wait))));
+                let again = turn.next(IoResult::Woke);
+                assert!(matches!(again, Ok(Next::Call(IoCall::Child(_)))));
+            }
+            // Who came too long ago gives up at once, so that the line behind moves on.
+            turn.stamp(5 + TURN_LIMIT_MS);
+            assert_eq!(turn.next(refused()), Err(pending()));
         }
-        assert_eq!(entry.next(refused()), Err(pending()));
-
-        let named = planned(removal(), Some(expected()));
-        for unwaited in [named, planned(UpdateDocumentMutation::Checkpoint, None)] {
-            let mut entry = UpdateEntryOperation::new(unwaited, node);
-            entry.first().unwrap();
-            assert_eq!(entry.next(refused()), Err(pending()));
-        }
+        // A build waits for its checkpoint, so that one neither queues nor waits.
+        let checkpoint = planned(UpdateDocumentMutation::Checkpoint, None);
+        let mut turn = UpdateEntryOperation::new(checkpoint, None).impatient();
+        turn.until_ms = TURN_LIMIT_MS;
+        assert_eq!(turn.hold_scope(), None);
+        turn.first().unwrap();
+        assert_eq!(turn.next(refused()), Err(pending()));
     }
 
     fn update(
