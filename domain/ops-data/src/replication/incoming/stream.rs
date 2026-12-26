@@ -665,12 +665,11 @@ impl Operation for AnswerLookupOperation {
     fn next(&mut self, result: IoResult) -> StreamTurn {
         match self.step {
             LookupStep::Find => match self.lookup {
-                SetLookup::Key { .. } => {
-                    let key = (result.child::<Option<String>, ResolveError>()?)
-                        .ok()
-                        .flatten();
-                    self.send(VersionReplicationMessage::VersionKeyResponse(key))
-                }
+                // A failed read is no answer, as the asker takes a miss for sure.
+                SetLookup::Key { .. } => match result.child::<Option<String>, ResolveError>()? {
+                    Ok(key) => self.send(VersionReplicationMessage::VersionKeyResponse(key)),
+                    Err(_) => self.close(),
+                },
                 SetLookup::Content { .. } => match result.child::<ContentPage, ResolveError>()? {
                     Ok((versions, more)) => {
                         self.send(VersionReplicationMessage::ContentResponse { versions, more })

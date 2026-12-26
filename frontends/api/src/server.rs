@@ -566,9 +566,9 @@ mod tests {
         }
     }
 
-    /// A text of the documented size passes the transport and reaches its route.
+    /// A text and a Git push of the documented size pass the transport and reach their routes.
     #[tokio::test]
-    async fn takes_full_text() {
+    async fn takes_full_bodies() {
         use crate::rate_limit::ApiRateLimits;
         use aruna_core::structs::identity::auth::{Actor, SessionKind};
         use aruna_core::user::id::UserId;
@@ -621,8 +621,17 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(text_body))
             .unwrap();
-        let text_response = router.oneshot(text_request).await.unwrap();
+        let text_response = router.clone().oneshot(text_request).await.unwrap();
         assert_eq!(text_response.status(), StatusCode::NOT_FOUND);
+        let push_uri = format!("/api/v1/metadata/{}/git/push", ulid::Ulid::nil());
+        let push_request = Request::builder()
+            .method(Method::POST)
+            .uri(push_uri)
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::from(vec![0u8; 4 * 1024 * 1024]))
+            .unwrap();
+        let push_response = router.oneshot(push_request).await.unwrap();
+        assert_eq!(push_response.status(), StatusCode::BAD_REQUEST);
     }
 
     /// The composed router of a fresh in-memory node, a management node when `management` is set.

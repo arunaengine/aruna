@@ -690,6 +690,31 @@ async fn forwarded_policy_stops() {
     let deleted = server.delete_dataset(parts(), input).await;
     let refused = denied_body(deleted, "no holder has answered");
     assert_eq!(refused["code"], "Service unavailable");
+    // A device knows the dataset only by its own copy.
+    use aruna_ops_data::device::{replica, replica_store::store_replica};
+    let owner = fixture.auth.user_id;
+    config.ensure_node(node_id, RealmNodeKind::User { owner });
+    let row = config.to_bytes(&actor).unwrap();
+    let key = (*realm_id.as_bytes()).into();
+    write_doc(&context, REALM_CONFIG_KEYSPACE, key, row.into()).await;
+    // Without the rights of its group the holder decides, which nobody answers for here.
+    let foreign = Ulid::from_parts(8, 8);
+    for (step, group_id, code) in [
+        (1, fixture.group_id, "Forbidden"),
+        (2, foreign, "Service unavailable"),
+    ] {
+        let copied = Ulid(id.0 + (step << 80));
+        let origin = replica::ReplicaOrigin::Realm;
+        let path = "datasets/copied".to_string();
+        let copy = replica::ReplicaRecord::new(copied, group_id, path, origin);
+        drive(store_replica(&copy), &context).await.unwrap();
+        let input = Parameters(IdInput {
+            id: copied.to_string(),
+        });
+        let deleted = server.delete_dataset(parts(), input).await;
+        let refused = denied_body(deleted, "nothing is deleted here");
+        assert_eq!(refused["code"], code);
+    }
 }
 
 // The policies of a group reach the tools that name a job of the caller in it.

@@ -320,6 +320,10 @@ mod tests {
         let seal = SealPublishedOperation::new(realm_id, node_id, published.clone());
         let again = drive(seal, &context).await;
         assert_eq!(again, Ok(Vec::new()));
+        // A second key of a holder gets a copy of its own.
+        let second = SealPublishedOperation::new(realm_id, node_id, key_record(admin, 9, node_id));
+        let sealed = drive(second, &context).await;
+        assert_eq!(sealed, Ok(vec!["sealed".to_string()]));
     }
 
     fn operation() -> SealPublishedOperation {

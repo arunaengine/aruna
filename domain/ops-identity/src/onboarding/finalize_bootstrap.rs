@@ -51,7 +51,9 @@ use crate::placement::process_placements::{
     PlacementReconcileOutcome, ReconcilePlacementsOperation,
 };
 use crate::realm::ensure_config::{EnsureConfigError, EnsureConfigOperation, EnsureConfigParams};
-use crate::realm::mutate_placement::{MutatePlacementError, RealmPlacementMutation};
+use crate::realm::mutate_placement::{
+    MutatePlacementError, RealmPlacementMutation, ensure_subject,
+};
 use crate::realm::read_authorization::{ReadAuthorizationError, ReadAuthorizationOperation};
 use crate::sync::notification_outbox::{
     EmitNotificationsError, EmitNotificationsInput, EmitNotificationsOperation,
@@ -109,6 +111,8 @@ pub enum BootstrapFinalizeError {
     PeerAdmission(String),
     #[error("placement labels must not set the derived label `{0}`")]
     ReservedNodeLabel(String),
+    #[error("the node cannot join with these labels: {0}")]
+    InvalidNodeLabels(String),
     #[error("placement location must be at most 64 characters")]
     LongNodeLocation,
     #[error("ticketed user {0} has no placement")]
@@ -346,7 +350,8 @@ impl FinalizeBootstrapOperation {
                 realm_id: input.realm_id,
                 node_id: input.node_id,
                 issuer_node_id: input.local_node_id,
-                now: input.now,
+                // Its lifetime starts here, as the steps before can take long.
+                now: input.now.max(self.now_ms / 1_000),
                 ttl_secs: TICKET_TTL_SECS,
             },
         ))))
@@ -589,14 +594,18 @@ fn build_joiner_entry(
         normalize_placement_input(input.node_location.as_deref(), input.node_weight)
             .map_err(|_| BootstrapFinalizeError::LongNodeLocation)?;
 
-    Ok(NodePlacementEntry {
+    let entry = NodePlacementEntry {
         node_id: input.node_id,
         location,
         weight,
         full: false,
         draining: false,
         labels: input.node_labels.clone(),
-    })
+    };
+    // Checked before the secret is bound to the node and the node becomes a member.
+    ensure_subject(&entry)
+        .map_err(|error| BootstrapFinalizeError::InvalidNodeLabels(error.to_string()))?;
+    Ok(entry)
 }
 
 fn realm_actor(input: &BootstrapFinalizeInput) -> Actor {

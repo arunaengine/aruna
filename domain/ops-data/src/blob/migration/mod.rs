@@ -722,15 +722,9 @@ impl MigrateVersionOperation {
         };
         location.hashes = old.hashes.clone();
         location.format.layout = StoredLayout::Plain(location.ulid);
-        // An adopted file whose backend version a release deleted is no copy to take.
-        self.adopt_claim = match version
-            .as_deref()
-            .map(|version| claim_key(&location, version))
-        {
-            Some(Ok(claim)) => Some(claim),
-            Some(Err(error)) => return Err(error.into()),
-            None => None,
-        };
+        // An adopted file that a release deletes is no copy to take, versioned or not.
+        let claimed = version.as_deref().unwrap_or_default();
+        self.adopt_claim = Some(claim_key(&location, claimed)?);
         self.refusal = None;
         self.backend_version = version;
         self.new = Some(location);

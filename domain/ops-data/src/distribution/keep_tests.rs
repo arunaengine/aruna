@@ -285,3 +285,24 @@ async fn departed_keeps_nothing() {
     let row = get(&handle, ATTACHMENT_KEYSPACE, attachment_key(set_id, id(3))).await;
     assert_eq!(row, None);
 }
+
+// A slow copy that ends after its member began to leave is not kept.
+#[tokio::test]
+async fn leaving_rejects_attachment() {
+    use crate::distribution::test_record::{member, realm, record, secret};
+    use aruna_core::structs::storage::distribution::snapshot::SignedSnapshot;
+
+    let (_dir, handle) = open();
+    let copy = attached(&handle, 2).await;
+    let (mut snapshot, _) = record(true);
+    snapshot.config.ranges[1].coordinator = member(1);
+    snapshot.config.members[1].state = MemberState::Leaving;
+    let view = DistributionView {
+        head: SignedSnapshot::sign(snapshot, realm(), &secret(1)).unwrap(),
+        conflict: None,
+    };
+    let key = copy.set_id.to_bytes().to_vec();
+    let row = view.to_bytes().unwrap();
+    aruna_runner::testing::write_value(&handle, DISTRIBUTION_KEYSPACE, key, row).await;
+    assert_eq!(publish(&handle, copy).await, Published::Unkept);
+}

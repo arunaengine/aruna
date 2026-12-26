@@ -372,7 +372,13 @@ impl SetWalkOperation {
     fn bucket_read(&mut self, info: Result<BucketInfo, GetBucketError>) -> Turn<Walked> {
         let scope = self.scope.as_ref().ok_or(IoError::Unfinished)?;
         let local = &scope.local;
-        let bound = (info.ok().and_then(|info| info.distribution)).is_some_and(|binding| {
+        let info = match info {
+            Ok(info) => Some(info),
+            Err(GetBucketError::NotFound) => None,
+            // A bucket that could not be read says nothing, so the set stays for the next drain.
+            Err(error) => return Err(failed(error)),
+        };
+        let bound = (info.and_then(|info| info.distribution)).is_some_and(|binding| {
             binding.member_id == local.member_id && local.incarnation == Some(binding.incarnation)
         });
         if !bound {
@@ -986,6 +992,25 @@ mod tests {
     fn outcomes_combine() {
         assert_eq!(Outcome::Settled.and(Outcome::Stated), Outcome::Stated);
         assert_eq!(Outcome::Stated.and(Outcome::Waiting), Outcome::Waiting);
+    }
+
+    // A bucket that is gone ends the walk, one that could not be read is tried again.
+    #[test]
+    fn unread_bucket_retried() {
+        use crate::distribution::test_record::member;
+        let snapshot = catching_up();
+        let scope = scope(&snapshot, member(1));
+        let walked = |error| {
+            let turns = HashMap::new();
+            let mut run = SetWalkOperation::new(scope.walk, scope.serving, PAGE_BUDGET, turns);
+            run.scope = Some(scope.clone());
+            run.bucket_read(Err(error))
+        };
+        assert!(matches!(
+            walked(GetBucketError::NotFound),
+            Ok(Next::Call(_))
+        ));
+        assert!(walked(GetBucketError::Incomplete).is_err());
     }
 
     #[tokio::test]

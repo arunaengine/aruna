@@ -690,8 +690,9 @@ backup that you will restore on another host. If you run your own identity provi
 well (see [Identity provider (OIDC) setup](#identity-provider-oidc-setup)).
 
 While the node is running, `aruna-doctor backup` connects to `<DATABASE_DIR>/backup.sock` (Unix
-only), writes an atomic snapshot of the node database and the Git repos, verifies its BLAKE3
-checksum, and refuses to overwrite an existing destination file:
+only), writes one atomic snapshot of the node database and then the Git repos one after another,
+verifies the BLAKE3 checksum, and refuses to overwrite an existing destination file. Of two pushes
+that arrive meanwhile, the backup can hold only the later one; a bundle holds one instant of all:
 
 > [!IMPORTANT]
 > Neither a backup nor a bundle holds `ARUNA_VFS_STAGE_DIR`. Both commands refuse to publish a file
@@ -734,6 +735,9 @@ deleted only after the backend's `reclaim_after_secs` (default 24 hours), or nev
 3. Let step 2 finish within `reclaim_after_secs` of step 1. If your S3 backup runs less often or
    takes longer, raise `reclaim_after_secs`, or turn on versioning for those buckets: a delete by
    Aruna then only hides the object, and the S3 backup keeps it.
+
+The parts of a multipart upload are deleted without that delay when its client replaces a part, or
+completes or aborts the upload. After a restore, clients start unfinished uploads again.
 
 The same order applies to `CONTENT_DIR`, as in the script above. After a restore, the node checks
 every bucket, and `GET /api/v1/data/buckets/{bucket}/storage/check` lists versions whose object is
@@ -1016,7 +1020,9 @@ the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
 3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until
    verified) and start the node with `docker compose up -d`.
 4. On boot, Aruna runs a backing-file check across every bucket. Call
-   `GET /api/v1/data/buckets/{bucket}/storage/check` to confirm nothing is missing.
+   `GET /api/v1/data/buckets/{bucket}/storage/check` once it has finished. Page by page (`next`, then
+   `after`), it lists the current versions that you may read and whose object is missing. It does not
+   look at older versions, and `progress.failed` counts those that it could not check.
 5. A restored node launches and resubmits no compute: it keeps its start fence, advertises compute
    as draining and logs a warning at each start. An executor may have run a job after the backup,
    so its submitters first cancel each job that must not run again with
@@ -1256,11 +1262,14 @@ with an explicit file or folder grant continue to work, whereas plain S3 clients
 cross-bucket copies, and moves require an unlocked bucket and otherwise fail with `403 AccessDenied`
 and header `x-aruna-bucket-locked: true`.
 
-A key holder can also mint an S3 credential scoped to currently unlocked buckets by passing
-`encrypted_buckets` to `POST /access/credentials`. Store the returned `session_token` immediately as
-`aws_session_token` (`~/.aws/credentials`): it is never stored on the node, only works with signed
-requests (not presigned URLs), and stops working if revoked, rotated, or the issuer loses key-holder
-status. Existing token grants can be listed via `GET /data/buckets/{bucket}/storage/encryption/tokens`.
+An S3 credential can read encrypted buckets while they are locked. The client makes an X25519 key,
+keeps the private half as its token and passes the public one as `token_public_key` with
+`encrypted_buckets` to `POST /access/credentials`. S3 clients send the lowercase hex of the token
+with each signed request, as `aws_session_token` (`~/.aws/credentials`); it does not work in
+presigned URLs, and the node stores only its public half. An unlocked or node managed bucket issues
+the keys for the token at once, and for a locked one a key holder issues what `key_requests` lists.
+Revoking the credential or a key rotation ends them.
+`GET /data/buckets/{bucket}/storage/encryption/tokens` lists the issued ones.
 
 Over S3, encrypted buckets report `AES256`, and `PutBucketEncryption` with `AES256` enables
 `node_managed` encryption; disabling encryption is REST-only, and KMS or SSE-C headers are rejected.

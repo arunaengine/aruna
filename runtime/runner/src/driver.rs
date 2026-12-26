@@ -869,10 +869,14 @@ async fn drive_effects(
                 && deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now())
                 && !managed_effect(&effect)
             {
-                // Suppress aborts after commit. Dropping `state.holds` releases
-                // backend reservations.
-                expire(executable, &mut queue, &mut state);
-                continue;
+                if !executable.is_complete() {
+                    // Suppress aborts after commit. Dropping `state.holds` releases
+                    // backend reservations.
+                    expire(executable, &mut queue, &mut state);
+                    continue;
+                }
+                // A failed run left only its cleanup in the queue.
+                state.mark_expired();
             }
             if let Effect::Group(group) = effect {
                 let dispatch = match group.form {
@@ -1013,6 +1017,10 @@ pub(crate) fn drive_suboperation<'a>(
             let mut state = holding(scope, effects).await;
 
             let record = run.1;
+            // A deadline after the commit leaves the run open, which has its answer already.
+            if deadline.is_some() && !operation.is_complete() {
+                let _ = operation.abort();
+            }
             abort_leaked_transaction(&mut state.tracker, context, depth, state.cleanup_deadline)
                 .await;
             trace!(

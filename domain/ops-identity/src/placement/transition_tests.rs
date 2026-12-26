@@ -130,10 +130,10 @@ fn drain_checked() -> DrainStepOperation {
         shard_effect(operation.next(fence_closed())),
         ShardNetEffect::Close(topic)
     );
+    // The comparison with another holder is forgotten, so a return of the bucket makes a new one.
     let closed = shard_event(ShardNetEvent::Closed(Ok(false)));
-    // A later return to the shard compares it anew.
-    let forget = forget_verification(realm(), &placement());
-    assert_eq!(called(operation.next(closed)), forget);
+    let forget = crate::shard::verify::forget_verification(realm(), &placement());
+    assert_eq!(operation.next(closed), Ok(Next::Call(forget)));
     assert!(runs_child(operation.next(IoResult::Done)));
     operation
 }
@@ -1123,4 +1123,26 @@ fn handover_wakes_outbox() {
     });
     let (_, next) = kicked(late, 1_000);
     assert_eq!(called(next), IoCall::child(step));
+}
+
+// A second new node waits behind the first; the record of the first is gone after its grace.
+#[test]
+fn released_predecessor_expands() {
+    let mut config = config(&[node(1)], RealmNodeKind::Management);
+    config.ensure_node(node(2), RealmNodeKind::Server);
+    config.candidate_maps.push(config.freeze_map(2));
+    // One shard moved on, and it need not be the first.
+    config.strategies[0].shard_count = 2;
+    let mut moved = config.placement_activations[0];
+    (
+        moved.shard,
+        moved.activation_epoch,
+        moved.candidate_map_epoch,
+    ) = (1, 2, 2);
+    config.placement_activations.push(moved);
+    config.ensure_node(node(3), RealmNodeKind::Server);
+    config.candidate_maps.push(config.freeze_map(3));
+    assert!(config.placement_transitions.is_empty());
+    let mut operation = ExpansionsOperation::new(realm(), node(1), Arc::new(config));
+    assert!(runs_child(operation.first()));
 }

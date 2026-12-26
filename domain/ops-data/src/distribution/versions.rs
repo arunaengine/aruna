@@ -194,8 +194,10 @@ impl InventoryVersionsOperation {
             return Ok(Next::Call(read_row(VERSION_INDEX_KEYSPACE, marker)));
         }
         if let Some(marker) = marker {
-            let delimited = (self.input.delimiter.as_deref())
-                .is_some_and(|delimiter| !delimiter.is_empty() && marker.ends_with(delimiter));
+            // The listed folder may have an object of its own name, which is no common prefix.
+            let delimited = self.input.prefix.as_ref() != Some(&marker)
+                && (self.input.delimiter.as_deref())
+                    .is_some_and(|delimiter| !delimiter.is_empty() && marker.ends_with(delimiter));
             let past = match delimited {
                 true => {
                     let group = bound_position(self.input.set_id, &marker);

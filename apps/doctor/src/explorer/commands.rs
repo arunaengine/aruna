@@ -4,8 +4,8 @@
 
 use aruna_core::document::PendingShardPlacement;
 use aruna_core::keyspaces::{
-    BLOB_LOCATIONS_KEYSPACE, KEYSPACE_CATALOG, NODE_STATE_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
-    SYNC_PLACEMENT_KEYSPACE,
+    BLOB_LOCATIONS_KEYSPACE, KEYSPACE_CATALOG, NODE_STATE_KEYSPACE, PENDING_LOCATION_KEYSPACE,
+    STORAGE_BACKEND_KEYSPACE, SYNC_PLACEMENT_KEYSPACE,
 };
 use aruna_core::structs::placement::policy::attachment::{
     BULK_INTENT_KEYSPACE, BULK_RUN_KEYSPACE, POLICY_MUTATION_KEYSPACE,
@@ -215,7 +215,11 @@ fn location_scan(
 
     let mut scanned = 0;
     let mut unresolved = Vec::new();
-    if let Some(keyspace) = db.existing_keyspace(BLOB_LOCATIONS_KEYSPACE)? {
+    // An encrypted upload that nobody read yet has its archive in the second one.
+    for name in [BLOB_LOCATIONS_KEYSPACE, PENDING_LOCATION_KEYSPACE] {
+        let Some(keyspace) = db.existing_keyspace(name)? else {
+            continue;
+        };
         for entry in db.snapshot().iter(&keyspace) {
             let (_, value) = entry.into_inner()?;
             let location = BackendLocation::from_bytes(value.as_ref())
@@ -323,11 +327,12 @@ fn load_pending_placements(
 #[cfg(test)]
 mod tests {
     use super::super::present::{DecodedField, DecodedValue};
+    use super::load_pending_placements;
     use super::{list_entries, list_keyspaces, location_scan};
     use crate::tests::fixtures::open_database;
     use aruna_core::keyspaces::{
         BLOB_LOCATIONS_KEYSPACE, GROUP_KEYSPACE, KEYSPACE_CATALOG, NODE_STATE_KEYSPACE,
-        STORAGE_BACKEND_KEYSPACE,
+        PENDING_LOCATION_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
     };
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::group::Group;
@@ -408,6 +413,12 @@ mod tests {
                     .to_bytes()
                     .unwrap(),
             );
+            // The archive of an encrypted upload before its first read.
+            let pending = db
+                .keyspace(PENDING_LOCATION_KEYSPACE, KeyspaceOptions::default())
+                .unwrap();
+            let archive = scan_location(BackendRef::Node("lost".to_string()));
+            txn.insert(pending, vec![5_u8; 32], archive.to_bytes().unwrap());
             txn.insert(group_backends, group_id.to_bytes().to_vec(), vec![0_u8]);
             txn.commit().unwrap();
         }
@@ -418,15 +429,25 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(output.scanned, 4);
+        assert_eq!(output.scanned, 5);
         let named = output
             .unresolved
             .into_iter()
             .map(|entry| entry.backend)
             .collect::<Vec<_>>();
-        assert_eq!(named.len(), 2);
-        assert!(named.iter().any(|name| name == "node:gone"));
+        assert_eq!(named.len(), 3);
+        for gone in ["node:gone", "node:lost"] {
+            assert!(named.iter().any(|name| name == gone), "{gone}");
+        }
     }
+    #[test]
+    fn creates_no_database() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().to_str().unwrap();
+        assert!(list_keyspaces(path).is_err() && load_pending_placements(path).is_err());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn lists_sorted_keyspaces() {
         let temp = tempdir().unwrap();

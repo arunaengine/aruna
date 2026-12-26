@@ -295,8 +295,12 @@ impl Operation for StagingSpecOperation {
                 Ok(Next::Call(IoCall::child(bucket)))
             }
             SpecStep::Bucket => {
-                let bucket = (result.child::<BucketInfo, GetBucketError>()?)
-                    .map_err(|_| MetadataReadError::NotFound)?;
+                let bucket = result.child::<BucketInfo, GetBucketError>()?;
+                let bucket = bucket.map_err(|error| match error {
+                    GetBucketError::NotFound => MetadataReadError::NotFound,
+                    // Only a sure answer ends the handover of the job.
+                    _ => MetadataReadError::Unavailable,
+                })?;
                 let binding = bucket.distribution.ok_or(MetadataReadError::Forbidden)?;
                 self.step = SpecStep::Record;
                 Ok(Next::Call(record_read(binding.set_id)))
@@ -534,12 +538,15 @@ impl FetchImportsOperation {
     fn listed(&mut self, connectors: Vec<SourceConnector>) -> Fetching {
         let handed = self.handed.as_ref().ok_or(IoError::Unfinished)?;
         let root = &handed.root;
-        let matched = connectors.into_iter().find(|connector| {
+        let wanted = handed.spec.connector_id;
+        let matched = connectors.into_iter().filter(|connector| {
             let config: BTreeMap<String, String> = connector.source_config().into_iter().collect();
             connector.kind == root.kind
                 && config == root.public_config
                 && connector.namespace == root.namespace
         });
+        // Rights name a connector by its id, so the one of the job goes before another like it.
+        let matched = matched.min_by_key(|connector| connector.connector_id != wanted);
         if let Some(connector) = matched {
             return self.bound(Some(connector.connector_id));
         }
@@ -599,6 +606,8 @@ pub struct ContinueImportsOperation {
     record: Option<Value>,
     kept: Option<Kept>,
     starts: Vec<KeptStart>,
+    /// Where the next page of handover rows starts.
+    more: Option<Key>,
 }
 
 /// What the pending call of looking at handed imports answers.
@@ -615,20 +624,14 @@ impl Operation for ContinueImportsOperation {
     type Error = ImportError;
 
     fn first(&mut self) -> Continuing {
-        let page = IoCall::Page {
-            space: NODE_STATE_KEYSPACE,
-            prefix: HANDOVER_PREFIX.to_vec().into(),
-            after: None,
-            limit: JOB_PAGE,
-        };
-        Ok(Next::Call(page))
+        self.page(None)
     }
 
     fn next(&mut self, result: IoResult) -> Continuing {
         match self.step {
             ContinueStep::Page => {
-                let (rows, _) = result.page()?;
-                self.rows = rows.into();
+                let (rows, more) = result.page()?;
+                (self.rows, self.more) = (rows.into(), more);
                 self.next_row()
             }
             ContinueStep::Record => {
@@ -665,7 +668,18 @@ impl ContinueImportsOperation {
             record: None,
             kept: None,
             starts: Vec::new(),
+            more: None,
         }
+    }
+
+    fn page(&mut self, after: Option<Key>) -> Continuing {
+        self.step = ContinueStep::Page;
+        Ok(Next::Call(IoCall::Page {
+            space: NODE_STATE_KEYSPACE,
+            prefix: HANDOVER_PREFIX.to_vec().into(),
+            after,
+            limit: JOB_PAGE,
+        }))
     }
 
     fn next_row(&mut self) -> Continuing {
@@ -677,7 +691,10 @@ impl ContinueImportsOperation {
             self.step = ContinueStep::Record;
             return Ok(Next::Call(record_read(set_id)));
         }
-        Ok(Next::Done(std::mem::take(&mut self.starts)))
+        match self.more.take() {
+            Some(more) => self.page(Some(more)),
+            None => Ok(Next::Done(std::mem::take(&mut self.starts))),
+        }
     }
 
     /// Drops the row unless a new transfer kept imports for the range or changed the set since.
@@ -703,12 +720,16 @@ impl ContinueImportsOperation {
         let range_id = *range_id;
         let local = self.local;
         let member = (snapshot.config.members.iter()).find(|member| member.node_id == local);
-        let range = (snapshot.config.ranges.iter()).find(|range| range.range_id == range_id);
+        // A range that arrived may be split before its jobs start.
+        let here = (snapshot.config.ranges.iter()).any(|range| {
+            member.is_some_and(|member| range.coordinator == member.member_id)
+                && snapshot.descends(range, range_id)
+        });
         let arriving = (snapshot.lifecycle.transfers.iter()).any(|open| {
             open.range_id == range_id && member.is_some_and(|m| open.to == m.member_id)
         });
-        match (member, range) {
-            (Some(member), Some(range)) if range.coordinator == member.member_id => {
+        match here {
+            true => {
                 self.kept = Some(postcard::from_bytes(value)?);
                 let bucket = GetBucketOperation::new(snapshot.config.bucket.clone());
                 self.step = ContinueStep::Bucket;

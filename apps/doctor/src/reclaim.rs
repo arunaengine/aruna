@@ -15,8 +15,8 @@ use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKe
 use chrono::{DateTime, Utc};
 use commonstorage::{Durability, KeyspaceOptions, OpenOptions, Readable};
 use serde::Serialize;
-use std::collections::BTreeMap;
-use std::time::SystemTime;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ulid::Ulid;
 
 #[derive(Debug, Serialize)]
@@ -140,22 +140,32 @@ fn status_output(database_path: &str) -> Result<ReclaimStatusOutput, ExplorerErr
     let cleanups = db.keyspace(BLOB_CLEANUP_KEYSPACE, KeyspaceOptions::default())?;
     for entry in db.snapshot().iter(&cleanups) {
         let (key, value) = entry.into_inner()?;
-        if let Ok(
-            BlobCleanupWork::DeleteBlob { location }
-            | BlobCleanupWork::ReconcileWrite { location, .. }
-            | BlobCleanupWork::ReconcileReservation { location }
-            | BlobCleanupWork::ReleaseRenamed { location, .. },
-        ) = BlobCleanupWork::from_bytes(value.as_ref())
-        {
-            let row = backends.entry(location.backend.to_string()).or_default();
+        let Ok(work) = BlobCleanupWork::from_bytes(value.as_ref()) else {
+            continue;
+        };
+        // A move to settle names its storages by the writes it left.
+        let named: BTreeSet<_> = match &work {
+            BlobCleanupWork::SettleMove { intents, .. } => {
+                intents.iter().map(|(_, intent)| &intent.backend).collect()
+            }
+            _ => (work.location().iter().map(|location| &location.backend)).collect(),
+        };
+        // The key of an upload to settle keeps the time of the old file.
+        let queued = match &work {
+            BlobCleanupWork::SettleUpload { since_ms, .. } => {
+                UNIX_EPOCH.checked_add(Duration::from_millis(*since_ms))
+            }
+            _ => {
+                (<[u8; 16]>::try_from(key.as_ref()).ok()).map(|id| Ulid::from_bytes(id).datetime())
+            }
+        };
+        for backend in named {
+            let row = backends.entry(backend.to_string()).or_default();
             row.queued_cleanups += 1;
             // Cleanup keys are generated ULIDs, so a stalled physical delete
             // dates itself even after its candidate row is gone.
-            if let Ok(bytes) = <[u8; 16]>::try_from(key.as_ref()) {
-                fold_oldest(
-                    &mut row.oldest_enqueued_at,
-                    Ulid::from_bytes(bytes).datetime(),
-                );
+            if let Some(queued) = queued {
+                fold_oldest(&mut row.oldest_enqueued_at, queued);
             }
         }
     }
@@ -172,10 +182,13 @@ mod tests {
     use crate::explorer::ExplorerError;
     use crate::tests::fixtures::open_database;
     use aruna_core::keyspaces::{
-        BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE, NODE_STATE_KEYSPACE,
+        BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE, NODE_STATE_KEYSPACE,
     };
     use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
-    use aruna_core::structs::storage::blob::{BackendLocation, BackendRef, BlobLocationKey};
+    use aruna_core::structs::storage::backend_import::WriteIntent;
+    use aruna_core::structs::storage::blob::{
+        BackendLocation, BackendRef, BlobCleanupWork, BlobLocationKey, VersionKey,
+    };
     use aruna_core::structs::storage::format::EncodingClass;
     use aruna_core::structs::storage::format::StoredFormat;
     use commonstorage::{KeyspaceOptions, Readable};
@@ -248,6 +261,51 @@ mod tests {
             .keyspace(BLOB_RECLAIM_KEYSPACE, KeyspaceOptions::default())
             .unwrap();
         assert_eq!(db.snapshot().iter(&candidates).count(), 1);
+    }
+
+    // A planned release and an unfinished upload wait at their storage like every other cleanup.
+    #[test]
+    fn counts_every_cleanup() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        let location = location(BackendRef::node_default(), false);
+        let intent = WriteIntent {
+            key: "key".to_string(),
+            version_id: Ulid::nil(),
+            backend: BackendRef::Node("cold".to_string()),
+            created_by: Default::default(),
+            written: None,
+            mover: Some(1),
+            condition: Default::default(),
+            refused: false,
+        };
+        let work = [
+            BlobCleanupWork::DeleteBlob {
+                location: location.clone(),
+            },
+            BlobCleanupWork::SettleUpload {
+                attempt: Ulid::nil(),
+                location,
+                upload_id: "upload".to_string(),
+                since_ms: 5_000,
+            },
+            BlobCleanupWork::SettleMove {
+                version: VersionKey::new("bucket", "key", Ulid::nil()),
+                intents: vec![(vec![1], intent.clone()), (vec![2], intent)],
+            },
+        ];
+        {
+            let db = open_database(&path);
+            let rows = db.keyspace(BLOB_CLEANUP_KEYSPACE, KeyspaceOptions::default());
+            let rows = rows.unwrap();
+            for (seed, work) in work.iter().enumerate() {
+                rows.insert([seed as u8; 16], work.to_bytes().unwrap())
+                    .unwrap();
+            }
+        }
+        let status = status_output(path.to_str().unwrap()).unwrap();
+        assert_eq!(status.backends["node:default"].queued_cleanups, 2);
+        assert_eq!(status.backends["node:cold"].queued_cleanups, 1);
     }
 
     #[test]

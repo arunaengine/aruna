@@ -1247,7 +1247,7 @@ fn attributes_entry(
 
 /// Refuses attributes whose derived storage subject the node could never
 /// advance to. The generation is not part of that validation.
-fn ensure_subject(entry: &NodePlacementEntry) -> Result<(), MutatePlacementError> {
+pub(crate) fn ensure_subject(entry: &NodePlacementEntry) -> Result<(), MutatePlacementError> {
     storage_subject(entry, 1)
         .validate()
         .map_err(|error| MutatePlacementError::InvalidInput(error.to_string()))

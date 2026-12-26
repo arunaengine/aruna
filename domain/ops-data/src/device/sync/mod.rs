@@ -516,6 +516,15 @@ impl RemoteHeadsOperation {
     }
 
     fn close(&mut self, next: Option<SyncListCursor>) -> HeadsTurn {
+        let bound = self.view.boundary.as_deref();
+        let next = next.map(|next| match (next.version_id, bound) {
+            // Such a cursor starts at its key, but a pass judges only the names after its cursor.
+            (Some(version_id), Some(bound)) if version_id.is_nil() => SyncListCursor {
+                key: self.remote.remote_key(bound),
+                version_id: None,
+            },
+            _ => next,
+        });
         close_window(&mut self.view, next);
         Ok(Next::Done(std::mem::take(&mut self.view)))
     }
@@ -702,6 +711,33 @@ mod pure_tests {
         RemoteView {
             boundary: Some(boundary.to_string()),
             ..RemoteView::default()
+        }
+    }
+
+    #[test]
+    fn covers_range_boundary() {
+        // A page may end between two ranges of a distributed bucket. The next pass judges all
+        // names after the last file of this one.
+        let mut folder = reconcile::pure_tests::folder();
+        let auth = AuthContext {
+            user_id: folder.created_by,
+            realm_id: folder.created_by.realm_id,
+            path_restrictions: None,
+            session: None,
+        };
+        let mut first = RemoteHeadsOperation::new(&folder, auth.clone());
+        first.view = view("a99999");
+        let cursor = SyncListCursor {
+            key: folder.remote.remote_key("m"),
+            version_id: Some(ulid::Ulid::nil()),
+        };
+        let Next::Done(listed) = first.close(Some(cursor)).unwrap() else {
+            panic!("expected a closed window");
+        };
+        folder.list_cursor = listed.next_cursor;
+        let resumed = RemoteHeadsOperation::new(&folder, auth);
+        for (name, covered) in [("a99999", false), ("b", true), ("m", true)] {
+            assert_eq!(resumed.view.covers(name), covered, "{name}");
         }
     }
 

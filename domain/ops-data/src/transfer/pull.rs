@@ -729,9 +729,12 @@ impl PullMemberOperation {
             .ok_or(GetObjectError::HoldersUnavailable)?;
         let ready = |strategies: &'static [DataStrategy]| {
             range.replicas.iter().filter(move |replica| {
-                snapshot.member(**replica).is_some_and(|replica| {
-                    strategies.contains(&replica.strategy) && replica.state == MemberState::Ready
-                })
+                // A copy that is still filling may not have the bytes yet.
+                !snapshot.filling(range.range_id, **replica)
+                    && snapshot.member(**replica).is_some_and(|replica| {
+                        strategies.contains(&replica.strategy)
+                            && replica.state == MemberState::Ready
+                    })
             })
         };
         let copies: Vec<&Ulid> = (ready(&[DataStrategy::Copy]))

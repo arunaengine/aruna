@@ -298,7 +298,15 @@ impl DocumentSyncService {
                         short_display_id(peer),
                         duration_ms(elapsed)
                     ));
-                    warn!(%peer, context = %context, error = %error, "Document sync peer sync failed; deferring to resync scheduler");
+                    match error {
+                        // A peer that is passed over was reported when it fell silent.
+                        NetError::Connection(_) => {
+                            debug!(%peer, context = %context, "Passed over a silent peer")
+                        }
+                        _ => {
+                            warn!(%peer, context = %context, error = %error, "Document sync peer sync failed; deferring to resync scheduler")
+                        }
+                    }
                     if first_error.is_none() {
                         first_error = Some(error.to_string());
                     }
@@ -474,17 +482,22 @@ impl DocumentSyncService {
         push: bool,
     ) -> Result<()> {
         let peer_addr = peer_endpoint_addr(peer)?;
-        let exchange = async {
-            match push {
+        // Irokle bounds each exchange, but not the wait for an outbound slot.
+        let sync = async {
+            let results = match push {
                 true => self.net.push_topics_now(peer_addr, &topic_ids).await,
                 false => self.net.sync_topics_now(peer_addr, &topic_ids).await,
-            }
+            };
+            finish_batch_sync(peer, &results)
         };
-        // Irokle bounds each exchange, but not the wait for an outbound slot.
-        let results = timeout(PEER_SYNC_TIMEOUT, exchange)
-            .await
-            .map_err(|_| NetError::Timeout(PEER_SYNC_TIMEOUT))?;
-        finish_batch_sync(peer, &results)
+        let synced = self.away.exchange(peer, sync).await;
+        if let Err(NetError::Timeout(_) | NetError::Connection(_)) = &synced {
+            // Irokle tries on in the background, so a peer that was only slow does not wait.
+            for topic_id in &topic_ids {
+                self.net.schedule_resync(peer, *topic_id);
+            }
+        }
+        synced
     }
 
     pub(in crate::document_sync) async fn bootstrap_from_peers(
@@ -605,6 +618,7 @@ impl DocumentSyncService {
             .await
             .map_err(|_| NetError::Timeout(PEER_SYNC_TIMEOUT))?
             .map_err(NetError::from)?;
+            self.away.heard(&peer);
             probe.merge(classify_probe_responses(&wanted, responses.messages()));
         }
         Ok(probe)
@@ -622,6 +636,7 @@ impl DocumentSyncService {
         .await
         .map_err(|_| NetError::Timeout(PEER_SYNC_TIMEOUT))?
         .map_err(NetError::from)?;
+        self.away.heard(&peer);
         let summary = responses
             .messages()
             .iter()

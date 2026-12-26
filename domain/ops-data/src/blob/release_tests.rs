@@ -180,7 +180,11 @@ fn tombstone_ends_release() {
     let mut release = ReleaseRenamedOperation::new(file());
     assert!(matches!(release.first(), Ok(Next::Call(IoCall::Read(_)))));
     let answer = IoResult::Values(vec![Some(Value::from(TOMBSTONE.to_vec()))]);
-    assert_eq!(release.next(answer), Ok(Next::Done(true)));
+    // The file is gone; only what a stop left of its path is still looked for.
+    let claim = file().claim().unwrap();
+    let forget = IoCall::child(ForgetDeletedOperation::new(file(), claim));
+    assert_eq!(release.next(answer), Ok(Next::Call(forget)));
+    assert_eq!(release.step, ReleaseStep::Tail);
 }
 
 // A claim another release completed since it was read keeps its tombstone.
@@ -268,7 +272,8 @@ fn purged_row_waits() {
         }
     }
     // Under the deleted version of a purged or renamed file may lie the empty reservation of
-    // its write, which goes too. A purged file waits for that, a renamed one does not.
+    // its write, which goes too. The row of a purged file waits for that, that of a renamed one
+    // does not, but its release comes again.
     let reservation = || {
         IoCall::from(Effect::blob(BlobEffect::DropReservation {
             backend: old().backend,
@@ -292,13 +297,36 @@ fn purged_row_waits() {
     assert_eq!(renamed.first(), Ok(Next::Call(reservation())));
     let turn = renamed.next(answer(failed()));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let dropped = ChildOutcome::new(Ok::<_, MigrationError>(true));
+    assert_eq!(
+        renamed.next(IoResult::Child(dropped)),
+        Ok(Next::Done(false))
+    );
     // A file without a row, as in a write folder of its own, leaves no reservation either.
     let mut bare = ReleaseClaimedOperation::new(purged.clone(), purged.claim().unwrap());
     bare.step = ClaimedStep::TombstoneSynced;
     let turn = bare.next(IoResult::Done);
     assert_eq!(turn, Ok(Next::Call(reservation())));
     let turn = bare.next(answer(failed()));
-    assert_eq!(turn, Ok(Next::Done(Released::Deleted)));
+    assert_eq!(turn, Ok(Next::Done(Released::Retry)));
+    // After a stop the tombstone is there, and the reservation still goes, of a renamed one too.
+    for deleted in [&purged, &file()] {
+        for (event, freed) in [(BlobEvent::DeleteFinished, true), (failed(), false)] {
+            let mut again = ReleaseRenamedOperation::new(deleted.clone());
+            again.first().unwrap();
+            let tombstone = Some(TOMBSTONE.to_vec().into());
+            let turn = again.next(IoResult::Values(vec![tombstone]));
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+            let claim = deleted.claim().unwrap();
+            let mut forget = ForgetDeletedOperation::new(deleted.clone(), claim);
+            forget.first().unwrap();
+            forget.next(IoResult::Values(vec![None, None])).unwrap();
+            let pinned = ChildOutcome::new(Ok::<_, MigrationError>(Some(false)));
+            let turn = forget.next(IoResult::Child(pinned));
+            assert_eq!(turn, Ok(Next::Call(reservation())));
+            assert_eq!(forget.next(answer(event)), Ok(Next::Done(freed)));
+        }
+    }
     // The row of a folder goes without a look at its path.
     let mut folder = purged;
     folder.location.backend_path = "raw/".to_string();
@@ -762,7 +790,9 @@ async fn keeps_tombstones() {
     assert!(claimed(&context, (&claim, &index), Some(TOMBSTONE)).await);
     alias_version(&context, old().format.encoding()).await;
     renamed_row(&context, IMPORT).await;
-    assert!(release(&context).await);
+    // Without blob storage nothing tells whether the path is free, so only the row goes.
+    assert!(!release(&context).await);
+    assert!(row(&context, IMPORT).await.is_none());
     let stored = read_value(&context, DELETE_CLAIM_KEYSPACE, claim)
         .await
         .unwrap();

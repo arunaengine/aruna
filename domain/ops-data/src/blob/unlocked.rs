@@ -72,10 +72,15 @@ impl Operation for PromoteUnlockedOperation {
             PromoteStep::Promote(archive) => {
                 self.promoted(archive, result.child::<Promotion, PromoteError>()?)
             }
-            PromoteStep::Drop => {
-                result.child::<usize, PromoteError>()??;
-                self.next_row()
-            }
+            PromoteStep::Drop => match result.child::<usize, PromoteError>()? {
+                // A damaged archive that nobody sent has nothing to drop, and holds no later one
+                // back.
+                Err(error @ (PromoteError::Blob(_) | PromoteError::Dropped(_))) => {
+                    self.failed.get_or_insert(error);
+                    self.next_row()
+                }
+                dropped => dropped.and_then(|_| self.next_row()),
+            },
         }
     }
 }
@@ -535,6 +540,25 @@ mod tests {
         let turn = operation.next(IoResult::Child(ChildOutcome::new(promoted)));
         assert_eq!(turn, Err(missing()));
         assert_eq!(operation.promoted, 1);
+    }
+
+    #[test]
+    fn damaged_archive_skipped() {
+        // Its drop fails as well when nobody sent it, and the next page is still read.
+        let key = BucketKeyRef::new(ulid::Ulid::from_bytes([4; 16]), 1);
+        let limits = RoCrateLimits::default();
+        let mut operation = PromoteUnlockedOperation::new(key, origin(), &limits);
+        operation.first().unwrap();
+        operation.step = PromoteStep::Drop;
+        operation.rows = VecDeque::new();
+        let damaged = PromoteError::Blob(BlobError::IntegrityCheckFailed("hash".to_string()));
+        let failed = Err::<usize, _>(damaged);
+        let turn = operation.next(IoResult::Child(ChildOutcome::new(failed)));
+        assert!(
+            matches!(turn, Ok(Next::Call(IoCall::Page { .. }))),
+            "{turn:?}"
+        );
+        assert!(operation.failed.is_some());
     }
 
     // Only an active unlock of exactly this key counts; a missing blob handle holds none.

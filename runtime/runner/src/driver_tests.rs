@@ -794,8 +794,13 @@ impl Operation for NestedDeadline {
         Ok(Next::Call(IoCall::child(child)))
     }
 
-    fn next(&mut self, _: IoResult) -> Result<Next<()>, IoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        result.child::<bool, IoError>()??;
         Ok(Next::Done(()))
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        vec![IoCall::Write(vec![row(b"parent-cleanup", b"ran")])]
     }
 }
 
@@ -811,11 +816,11 @@ async fn subop_error_cleanup() {
     assert!(transaction_reopens(&context).await);
 }
 
-/// The row the cleanup of `PendingTxn` writes.
-async fn cleanup_row(context: &DriverContext) -> Option<ByteView> {
+/// The row the cleanup of `PendingTxn` writes, or that of its parent.
+async fn cleanup_row(context: &DriverContext, key: &'static [u8]) -> Option<ByteView> {
     let read = StorageEffect::Read {
         key_space: "default",
-        key: ByteView::from(*b"nested-cleanup"),
+        key: ByteView::from(key),
         txn_id: None,
     };
     match context.storage_handle.send_storage_effect(read).await {
@@ -853,10 +858,13 @@ async fn nested_deadline_cleanup() {
     // Real time again: auto-advance would fire the cleanup deadline while the storage
     // worker threads still answer the child's cleanup.
     tokio::time::resume();
-    // The child applies the deadline, runs its cleanup, and the parent ends on its answer.
-    assert_eq!(task.await.unwrap(), Ok(()));
+    // The child applies the deadline and runs its cleanup, and then the parent runs its own.
+    assert_eq!(task.await.unwrap(), Err(IoError::Aborted));
     assert!(aborted.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(cleanup_row(&context).await, Some(ByteView::from(*b"ran")));
+    for key in [&b"nested-cleanup"[..], b"parent-cleanup"] {
+        let row = cleanup_row(&context, key).await;
+        assert_eq!(row, Some(ByteView::from(*b"ran")), "{key:?}");
+    }
 
     let ids = started.lock().unwrap().clone();
     assert!(!ids.is_empty());
@@ -936,7 +944,10 @@ async fn group_child_cleanup() {
     // The member past the run deadline is unfinished, so the run itself expires.
     assert_eq!(task.await.unwrap(), Err(IoError::Aborted));
     assert!(aborted.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(cleanup_row(&context).await, Some(ByteView::from(*b"ran")));
+    assert_eq!(
+        cleanup_row(&context, b"nested-cleanup").await,
+        Some(ByteView::from(*b"ran"))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -970,7 +981,7 @@ async fn nested_commit_survives() {
     // storage roundtrips below before the worker thread can answer.
     tokio::time::resume();
     assert!(!aborted.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(cleanup_row(&context).await, None);
+    assert_eq!(cleanup_row(&context, b"nested-cleanup").await, None);
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {

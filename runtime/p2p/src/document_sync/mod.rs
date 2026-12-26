@@ -26,6 +26,7 @@ use tracing::warn;
 use crate::error::{NetError, Result};
 use crate::streams::PeerKinds;
 
+mod away;
 mod commit;
 pub(crate) mod cursor;
 mod eviction;
@@ -39,6 +40,7 @@ mod sync;
 mod topics;
 pub mod undelivered;
 
+use self::away::AwayPeers;
 use self::published::*;
 
 const PEER_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -100,6 +102,7 @@ pub struct DocumentSyncService {
     // their own, so their topic derivation reads it from here.
     realm_id: RealmId,
     inbound_budget: Arc<InboundSyncBudget>,
+    away: Arc<AwayPeers>,
     // Peers configured at open; they admit inbound sync only during bootstrap,
     // after which only the current sync-eligible set is authoritative.
     configured_peers: BTreeSet<PeerId>,
@@ -218,6 +221,7 @@ impl DocumentSyncService {
             eviction_buckets: Arc::new(RwLock::new(eviction_buckets)),
             realm_id,
             inbound_budget: Arc::new(InboundSyncBudget::default()),
+            away: Arc::default(),
             configured_peers: default_peers,
             realm_config_materialized: Arc::new(AtomicBool::new(false)),
             peer_kinds: PeerKinds::default(),

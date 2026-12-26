@@ -556,8 +556,11 @@ async fn many_outputs_told() {
             })
             .collect::<Vec<_>>()
     };
-    let change = ChangeRunOperation::new(run.run_id, (1..=41).map(delivered).collect());
-    drive(change, context).await.unwrap();
+    // A coordinator that starts again delivers the files of its first start again.
+    for range in [1..=32, 1..=32, 33..=41] {
+        let change = ChangeRunOperation::new(run.run_id, range.map(delivered).collect());
+        drive(change, context).await.unwrap();
+    }
     let mut expected: Vec<usize> = (1..=16).collect();
     expected.extend([18, 20, 22, 24, 26, 28, 30, 32, 36, 40]);
     assert_eq!(told().await, expected);

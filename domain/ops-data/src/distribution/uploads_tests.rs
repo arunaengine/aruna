@@ -139,3 +139,16 @@ async fn nil_includes_key() {
     assert_eq!(listed(&page), [("d/x".into(), id(5))]);
     assert_eq!(page.next_key_marker.as_deref(), Some("d/x"));
 }
+
+#[tokio::test]
+async fn prefix_marker_resumes() {
+    let (_dir, handle) = fixture().await;
+    let mut next = input("d/m", None, 10);
+    next.prefix = Some("d/".into());
+    next.delimiter = Some("/".into());
+    next.key_marker = Some("d/".into());
+    assert_eq!(
+        listed(&list(&handle, next).await),
+        vec![("d/x".into(), id(5)), ("d/y".into(), id(6))]
+    );
+}

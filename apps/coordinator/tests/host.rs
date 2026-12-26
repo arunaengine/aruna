@@ -171,7 +171,9 @@ impl FakeHost {
 
     /// Shuts the session down and waits until it ended.
     pub async fn shutdown(mut self) -> Result<(), ServeError> {
-        self.send(&HostToCoordinator::Shutdown).await;
+        // After its run the program may have ended already, which a node takes no notice of either.
+        let frame = encode_message(&HostToCoordinator::Shutdown).expect("encodes");
+        let _ = self.writer.write_all(&frame).await;
         // The program ends only after its input is closed.
         self.writer = Box::pin(tokio::io::sink());
         while self.receive().await.is_some() {}
