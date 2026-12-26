@@ -248,7 +248,8 @@ fn purged_row_waits() {
         }
     }
     // Under the deleted version of a purged or renamed file may lie the empty reservation of
-    // its write, which goes too. A purged file waits for that, a renamed one does not.
+    // its write, which goes too. The row of a purged file waits for that, that of a renamed one
+    // does not, but its release comes again.
     let reservation = || {
         IoCall::from(Effect::blob(BlobEffect::DropReservation {
             backend: old().backend,
@@ -272,6 +273,11 @@ fn purged_row_waits() {
     assert_eq!(renamed.first(), Ok(Next::Call(reservation())));
     let turn = renamed.next(answer(failed()));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let dropped = ChildOutcome::new(Ok::<_, MigrationError>(true));
+    assert_eq!(
+        renamed.next(IoResult::Child(dropped)),
+        Ok(Next::Done(false))
+    );
     // A file without a row, as in a write folder of its own, leaves no reservation either.
     let mut bare = ReleaseClaimedOperation::new(purged.clone(), purged.claim().unwrap());
     bare.step = ClaimedStep::TombstoneSynced;
@@ -280,8 +286,8 @@ fn purged_row_waits() {
     let turn = bare.next(answer(failed()));
     assert_eq!(turn, Ok(Next::Done(Released::Retry)));
     // After a stop the tombstone is there, and the reservation still goes, of a renamed one too.
-    for (deleted, waits) in [(&purged, true), (&file(), false)] {
-        for (event, freed) in [(BlobEvent::DeleteFinished, true), (failed(), !waits)] {
+    for deleted in [&purged, &file()] {
+        for (event, freed) in [(BlobEvent::DeleteFinished, true), (failed(), false)] {
             let mut again = ReleaseRenamedOperation::new(deleted.clone());
             again.first().unwrap();
             let tombstone = Some(TOMBSTONE.to_vec().into());
@@ -674,7 +680,9 @@ async fn keeps_tombstones() {
     assert!(claimed(&context, (&claim, &index), Some(TOMBSTONE)).await);
     alias_version(&context, old().format.encoding()).await;
     renamed_row(&context, IMPORT).await;
-    assert!(release(&context).await);
+    // Without blob storage nothing tells whether the path is free, so only the row goes.
+    assert!(!release(&context).await);
+    assert!(row(&context, IMPORT).await.is_none());
     let stored = read_value(&context, DELETE_CLAIM_KEYSPACE, claim)
         .await
         .unwrap();

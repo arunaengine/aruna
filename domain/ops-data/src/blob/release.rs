@@ -112,12 +112,6 @@ impl ReleaseFile {
             older: true,
         })
     }
-
-    /// Whether the release goes on after `event` answered the reservation: only that of a purged
-    /// file comes again, so only that one waits for the provider.
-    fn freed(&self, event: Event) -> bool {
-        !self.purged || matches!(event.into_blob(), Ok(BlobEvent::DeleteFinished))
-    }
 }
 
 /// Deletes the old file of a rename at its recorded backend version, then the import row naming
@@ -524,7 +518,7 @@ impl Operation for ForgetDeletedOperation {
                 true => self.after_row(),
                 false => Ok(Next::Done(false)),
             },
-            ForgetStep::Freed => match self.file.freed(result.event()?) {
+            ForgetStep::Freed => match path_freed(result.event()?) {
                 true => self.after_row(),
                 false => Ok(Next::Done(false)),
             },
@@ -663,7 +657,7 @@ impl Operation for ReleaseClaimedOperation {
                 true => self.clear_claim(),
                 false => Ok(Next::Done(Released::Retry)),
             },
-            ClaimedStep::Freed => match self.file.freed(result.event()?) {
+            ClaimedStep::Freed => match path_freed(result.event()?) {
                 true => self.clear_claim(),
                 false => Ok(Next::Done(Released::Retry)),
             },
@@ -1102,6 +1096,8 @@ struct SettleRowOperation {
     reservation: Option<BlobEffect>,
     purged: bool,
     drop: Option<DropRowOperation>,
+    /// The reservation is still there, so the release has to come again.
+    again: bool,
 }
 
 impl Operation for SettleRowOperation {
@@ -1117,7 +1113,8 @@ impl Operation for SettleRowOperation {
 
     fn next(&mut self, result: IoResult) -> Turn<bool> {
         if self.drop.is_none() {
-            return Ok(Next::Done(result.child::<bool, MigrationError>()??));
+            let dropped = result.child::<bool, MigrationError>()??;
+            return Ok(Next::Done(dropped && !self.again));
         }
         match result.event()?.into_blob() {
             Ok(BlobEvent::ExternalStat {
@@ -1126,10 +1123,13 @@ impl Operation for SettleRowOperation {
             }) => self.drop_row(Some(left.blob_size)),
             Ok(BlobEvent::ExternalStat { .. }) => self.free_path(),
             Ok(BlobEvent::DeleteFinished) => self.drop_row(None),
-            // Without an answer the release of a purged file looks again later. That of a renamed
-            // one does not come again, so its row goes.
+            // Without an answer the release looks again later. The row of a renamed file goes at
+            // once, as it names a version whose file lies elsewhere now.
             _ if self.purged => Ok(Next::Done(false)),
-            _ => self.drop_row(None),
+            _ => {
+                self.again = true;
+                self.drop_row(None)
+            }
         }
     }
 }
@@ -1149,6 +1149,7 @@ impl SettleRowOperation {
             reservation: file.reservation(),
             purged: file.purged,
             drop: Some(DropRowOperation::new(file, observed, counted)),
+            again: false,
         }
     }
 
@@ -1270,6 +1271,11 @@ fn imported_row(value: &Option<Value>) -> Result<Option<ImportedObject>, Migrati
         .as_deref()
         .map(ImportedObject::from_bytes)
         .transpose()?)
+}
+
+/// Whether the reservation of a path is gone; without a sure answer the release comes again.
+fn path_freed(event: Event) -> bool {
+    matches!(event.into_blob(), Ok(BlobEvent::DeleteFinished))
 }
 
 fn same_path(left: &BackendLocation, right: &BackendLocation) -> bool {
