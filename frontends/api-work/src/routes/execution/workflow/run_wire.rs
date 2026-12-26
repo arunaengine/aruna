@@ -206,6 +206,9 @@ pub struct RunSnapshotBody {
     pub values: Option<Value>,
     pub inputs: Option<BTreeMap<String, PinnedInputs>>,
     pub outputs: Vec<RunFileBody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub result_values: Option<Value>,
     pub output: Option<RunOutputBody>,
     pub provenance: Option<RunProvenanceBody>,
     /// The last event of the run's stream the snapshot includes.
@@ -492,6 +495,7 @@ impl From<RunSnapshot> for RunSnapshotBody {
             inputs: (record.inputs_json.as_deref())
                 .and_then(|text| serde_json::from_str(text).ok()),
             outputs: record.outputs.iter().map(RunFileBody::from).collect(),
+            result_values: snapshot.result_values.map(Value::Object),
             output,
             provenance,
             last_event_id: record.last_event_seq,

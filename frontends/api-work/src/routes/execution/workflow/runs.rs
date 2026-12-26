@@ -402,6 +402,8 @@ pub async fn list_runs(
 - Each step counts its tasks by state; a step with at most 25 tasks lists them.
 - `last_event_id` is the newest event the snapshot includes; the event stream continues after
   it.
+- `result_values` holds the non-file results of an ended run by name, and is omitted when there are
+  none.
 - A run the caller cannot read is not found."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(

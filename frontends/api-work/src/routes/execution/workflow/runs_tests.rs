@@ -5,12 +5,19 @@
 
 use std::sync::Arc;
 
-use aruna_core::keyspaces::{REALM_CONFIG_KEYSPACE, TABLE_BUCKET_KEYSPACE};
-use aruna_core::structs::execution::workflow_run::RunState;
+use aruna_core::keyspaces::{
+    REALM_CONFIG_KEYSPACE, RUN_LOG_KEYSPACE, TABLE_BUCKET_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
+};
+use aruna_core::structs::execution::workflow_run::{
+    LogHead, RunState, encode_page, head_key, page_key, run_key,
+};
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
 use aruna_ops_work::workflows::runs::events::{run_json, state_json, step_json, task_json};
+use aruna_ops_work::workflows::runs::reads::RunSnapshotOperation;
+use aruna_runner::driver::drive;
+use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
 use axum::Extension;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
@@ -1126,4 +1133,147 @@ async fn reports_real_runs() {
     let (status, html) = send(&node, &owner, (&method, &uri), &[], None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains("<html"), "{}", &html[..html.len().min(200)]);
+}
+
+async fn write_log(node: &Node, run_id: Ulid, pages: &[RunLogPage]) {
+    let ctx = node.state.get_ctx();
+    for (index, page) in pages.iter().enumerate() {
+        let bytes = encode_page(page).unwrap();
+        write_doc(
+            &ctx,
+            RUN_LOG_KEYSPACE,
+            page_key(run_id, index as u32),
+            bytes.into(),
+        )
+        .await;
+    }
+    let head = LogHead {
+        pages: pages.len() as u32,
+        entries: pages.last().map_or(0, |page| page.entries.len() as u32),
+        begun: true,
+        last_seq: Some(pages.len() as u64),
+    };
+    write_doc(
+        &ctx,
+        RUN_LOG_KEYSPACE,
+        head_key(run_id),
+        head.to_bytes().unwrap().into(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn serves_result_values() {
+    let node = node(Some(Arc::new(Scripted))).await;
+    let workflow_id = workflow(&node).await;
+    let owner = node.owner.clone();
+    let (status, text) = send(
+        &node,
+        &owner,
+        ("POST", "/compute/workflow-runs"),
+        &[],
+        Some(run_body(&node, &workflow_id, "Hola")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{text}");
+    let run_id = json_of(&text)["run_id"].as_str().unwrap().to_owned();
+    let run_ulid = Ulid::from_string(&run_id).unwrap();
+    let ctx = node.state.get_ctx();
+
+    let begin = RunLogPage {
+        entries: vec![RunLogEntry::Begin {
+            run_start_json: json!({"id": run_id}),
+        }],
+    };
+    let step = |seq: u64| RunLogPage {
+        entries: vec![RunLogEntry::Change {
+            seq,
+            change_json: json!({"change": "started"}),
+        }],
+    };
+    let values = json!({"code": 1, "label": "ok"});
+    let with_values = RunLogPage {
+        entries: vec![
+            RunLogEntry::Change {
+                seq: 2,
+                change_json: json!({"change": "ended", "error": null, "stopped": false}),
+            },
+            RunLogEntry::Change {
+                seq: 3,
+                change_json: json!({"change": "results", "values": values}),
+            },
+        ],
+    };
+    write_log(
+        &node,
+        run_ulid,
+        &[begin.clone(), step(1), with_values, step(4)],
+    )
+    .await;
+
+    let mut record = drive(RunSnapshotOperation::new(&owner, run_ulid), &ctx)
+        .await
+        .unwrap()
+        .record;
+    record.state = RunState::Running;
+    write_doc(
+        &ctx,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(run_ulid),
+        record.to_bytes().unwrap().into(),
+    )
+    .await;
+
+    let path = format!("/compute/workflow-runs/{run_id}");
+    let (status, body) = send(&node, &owner, ("GET", &path), &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(json_of(&body).get("result_values").is_none(), "{body}");
+
+    record.state = RunState::Succeeded;
+    write_doc(
+        &ctx,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(run_ulid),
+        record.to_bytes().unwrap().into(),
+    )
+    .await;
+
+    let (status, body) = send(&node, &owner, ("GET", &path), &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(json_of(&body)["result_values"], values);
+
+    let (status, list) = send(&node, &owner, ("GET", "/compute/workflow-runs"), &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(json_of(&list)["items"][0].get("result_values").is_none());
+
+    let (status, _) = send(&node, &node.stranger, ("GET", &path), &[], None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // An entry buried before the last two pages is not read.
+    let buried = RunLogPage {
+        entries: vec![
+            RunLogEntry::Begin {
+                run_start_json: json!({"id": run_id}),
+            },
+            RunLogEntry::Change {
+                seq: 1,
+                change_json: json!({"change": "results", "values": {"old": 9}}),
+            },
+        ],
+    };
+    write_log(&node, run_ulid, &[buried, step(2), step(3), step(4)]).await;
+    let (status, body) = send(&node, &owner, ("GET", &path), &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(json_of(&body).get("result_values").is_none(), "{body}");
+
+    let last = RunLogPage {
+        entries: vec![RunLogEntry::Change {
+            seq: 2,
+            change_json: json!({"change": "results", "values": {"code": 7}}),
+        }],
+    };
+    write_log(&node, run_ulid, &[begin, last]).await;
+    let (status, body) = send(&node, &owner, ("GET", &path), &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(json_of(&body)["result_values"], json!({"code": 7}));
 }

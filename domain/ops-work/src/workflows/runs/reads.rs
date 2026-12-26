@@ -7,14 +7,17 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::keyspaces::{WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
+use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow_run::{
-    RunOrigin, RunState, WorkflowRunRecord, WorkflowTaskRecord, task_key,
+    LogHead, RunOrigin, RunState, WorkflowRunRecord, WorkflowTaskRecord, decode_page, head_key,
+    page_key, task_key,
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::types::{GroupId, Key};
 use aruna_workflow_contract::message::LogStream;
+use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
+use serde_json::{Map, Value};
 use ulid::Ulid;
 
 use super::events::LISTED_TASKS;
@@ -166,8 +169,17 @@ impl Operation for ListRunsOperation {
 pub struct RunSnapshot {
     pub record: WorkflowRunRecord,
     pub listed: BTreeMap<String, Vec<WorkflowTaskRecord>>,
+    pub result_values: Option<Map<String, Value>>,
     /// The caller may change the run: cancel, delete, resume or repeat it.
     pub writable: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum SnapshotStep {
+    Access,
+    Tasks,
+    LogHead,
+    LogPage(u32, bool),
 }
 
 /// Reads a run for its page: the record with its step counts, and the tasks of small steps.
@@ -175,7 +187,9 @@ pub struct RunSnapshot {
 pub struct RunSnapshotOperation {
     auth: AuthContext,
     run_id: Ulid,
+    step: SnapshotStep,
     record: Option<WorkflowRunRecord>,
+    listed: BTreeMap<String, Vec<WorkflowTaskRecord>>,
     writable: bool,
 }
 
@@ -184,7 +198,9 @@ impl RunSnapshotOperation {
         Self {
             auth: auth.clone(),
             run_id,
+            step: SnapshotStep::Access,
             record: None,
+            listed: BTreeMap::new(),
             writable: false,
         }
     }
@@ -200,17 +216,17 @@ impl Operation for RunSnapshotOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<RunSnapshot>, CatalogError> {
+        if matches!(self.step, SnapshotStep::LogHead | SnapshotStep::LogPage(..)) {
+            return self.log_result(result);
+        }
         let Some(record) = self.record.take() else {
             let (record, access) = access_of(result)?;
             self.writable = access.write;
             let small = record.steps.iter().any(|step| step.total() <= LISTED_TASKS);
             if !small {
-                return Ok(Next::Done(RunSnapshot {
-                    record,
-                    listed: BTreeMap::new(),
-                    writable: self.writable,
-                }));
+                return self.after_tasks(record, BTreeMap::new());
             }
+            self.step = SnapshotStep::Tasks;
             self.record = Some(record);
             return Ok(Next::Call(IoCall::child(RunTasksOperation::new(
                 self.run_id,
@@ -226,16 +242,86 @@ impl Operation for RunSnapshotOperation {
                 listed.entry(task.step.clone()).or_default().push(task);
             }
         }
-        let writable = self.writable;
-        Ok(Next::Done(RunSnapshot {
-            record,
-            listed,
-            writable,
-        }))
+        self.after_tasks(record, listed)
     }
 
     fn expected_error(error: &CatalogError) -> bool {
         matches!(error, CatalogError::NotFound)
+    }
+}
+
+impl RunSnapshotOperation {
+    fn after_tasks(
+        &mut self,
+        record: WorkflowRunRecord,
+        listed: BTreeMap<String, Vec<WorkflowTaskRecord>>,
+    ) -> Result<Next<RunSnapshot>, CatalogError> {
+        if record.state != RunState::Succeeded {
+            return Ok(Next::Done(RunSnapshot {
+                record,
+                listed,
+                result_values: None,
+                writable: self.writable,
+            }));
+        }
+        self.record = Some(record);
+        self.listed = listed;
+        self.step = SnapshotStep::LogHead;
+        Ok(Next::Call(IoCall::Read(vec![(
+            RUN_LOG_KEYSPACE,
+            head_key(self.run_id),
+        )])))
+    }
+
+    fn log_result(&mut self, result: IoResult) -> Result<Next<RunSnapshot>, CatalogError> {
+        match std::mem::replace(&mut self.step, SnapshotStep::Access) {
+            SnapshotStep::LogHead => {
+                let head = result
+                    .value()?
+                    .map(|value| LogHead::from_bytes(&value))
+                    .transpose()?;
+                let Some(pages) = head.map(|head| head.pages).filter(|pages| *pages > 0) else {
+                    return self.finish(None);
+                };
+                let last = pages - 1;
+                self.step = SnapshotStep::LogPage(last, last > 0);
+                Ok(Next::Call(IoCall::Read(vec![(
+                    RUN_LOG_KEYSPACE,
+                    page_key(self.run_id, last),
+                )])))
+            }
+            SnapshotStep::LogPage(page, more) => {
+                let Some(bytes) = result.value()? else {
+                    return self.finish(None);
+                };
+                match page_results(&decode_page(&bytes)?) {
+                    PageResults::Found(values) => self.finish(Some(values)),
+                    PageResults::Stopped => self.finish(None),
+                    PageResults::Missing if more => {
+                        self.step = SnapshotStep::LogPage(page - 1, false);
+                        Ok(Next::Call(IoCall::Read(vec![(
+                            RUN_LOG_KEYSPACE,
+                            page_key(self.run_id, page - 1),
+                        )])))
+                    }
+                    PageResults::Missing => self.finish(None),
+                }
+            }
+            _ => self.finish(None),
+        }
+    }
+
+    fn finish(
+        &mut self,
+        result_values: Option<Map<String, Value>>,
+    ) -> Result<Next<RunSnapshot>, CatalogError> {
+        let record = self.record.take().ok_or(CatalogError::NotFound)?;
+        Ok(Next::Done(RunSnapshot {
+            record,
+            listed: std::mem::take(&mut self.listed),
+            result_values,
+            writable: self.writable,
+        }))
     }
 }
 
@@ -467,4 +553,26 @@ impl Operation for RunOriginOperation {
     fn expected_error(error: &CatalogError) -> bool {
         matches!(error, CatalogError::NotFound)
     }
+}
+
+enum PageResults {
+    Found(Map<String, Value>),
+    Stopped,
+    Missing,
+}
+
+fn page_results(page: &RunLogPage) -> PageResults {
+    for entry in page.entries.iter().rev() {
+        match entry {
+            RunLogEntry::Begin { .. } => return PageResults::Stopped,
+            RunLogEntry::Change { change_json, .. } if change_json["change"] == "results" => {
+                return match change_json.get("values").and_then(Value::as_object) {
+                    Some(values) if !values.is_empty() => PageResults::Found(values.clone()),
+                    _ => PageResults::Stopped,
+                };
+            }
+            RunLogEntry::Change { .. } => {}
+        }
+    }
+    PageResults::Missing
 }
