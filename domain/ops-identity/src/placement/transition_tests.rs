@@ -164,6 +164,8 @@ fn drain_forgotten() -> DrainStepOperation {
 fn drain_checked() -> DrainStepOperation {
     let mut operation = drain_forgotten();
     assert!(runs_child(operation.next(child(Ok::<_, IoError>(true)))));
+    assert_eq!(operation.stage, DrainStage::Seal);
+    assert!(runs_child(operation.next(child(Ok::<(), IoError>(())))));
     operation
 }
 
@@ -1193,6 +1195,7 @@ fn handover_wakes_outbox() {
     let mut late = departed();
     late.plan.limits.grace_ms = 10;
     let mut step = DrainStepOperation::new(realm(), &late, &placement(), node(1));
+    step.present = Some(1);
     step.families = Some(FamilyBlockerOperation {
         shard_count: 1,
         ..family_blocker()

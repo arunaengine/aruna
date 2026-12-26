@@ -617,37 +617,36 @@ async fn write_outbox_row(
 #[tokio::test]
 async fn drain_fences_first() {
     // The close comes first. A predecessor-generation row blocks the report, and so does one
-    // queued after the cutover; a row of a later return never does.
+    // queued after the cutover or after a second one. Before the report no write is admitted any
+    // more, also not under the present activation.
     let (context, _net_handle) = net_context().await;
     let realm_id = RealmId::from_bytes([64; 32]);
     let (document, placement) = departing_config(realm_id);
     let transition = &document.placement_transitions[0];
     store_config(&context, &document).await;
-    write_outbox_row(&context, placement, 3, 23).await;
-    for (generation, seed) in [(1, 21), (2, 22)] {
+    let step = || {
+        let mut step = DrainStepOperation::new(realm_id, transition, &placement, node(1));
+        step.present = Some(3);
+        step
+    };
+    for (generation, seed) in [(1, 21), (2, 22), (3, 23)] {
         let row = write_outbox_row(&context, placement, generation, seed).await;
-        let blocked = drive(
-            DrainStepOperation::new(realm_id, transition, &placement, node(1)),
-            &context,
-        )
-        .await
-        .unwrap();
+        let blocked = drive(step(), &context).await.unwrap();
         assert!(
             matches!(blocked, StepPlan::Pending),
             "an undrained row of generation {generation} blocks the report"
         );
-        assert_eq!(closed_generation(&context, realm_id, &placement).await, 1);
+        assert_eq!(closed_generation(&context, realm_id, &placement).await, 3);
         let delete = crate::sync::document_outbox::DeleteOutboxPlan { keys: vec![row] };
         drive(aruna_core::row_plan::PlanOperation::new(delete), &context)
             .await
             .expect("the row is deleted");
     }
-    let reported = drive(
-        DrainStepOperation::new(realm_id, transition, &placement, node(1)),
-        &context,
-    )
-    .await
-    .unwrap();
+    write_outbox_row(&context, placement, 4, 24).await;
+    // It holds the bucket again, and writes there all the time.
+    let mut returned = step();
+    returned.held = true;
+    let reported = drive(returned, &context).await.unwrap();
     assert!(
         matches!(
             reported,
