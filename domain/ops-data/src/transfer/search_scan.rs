@@ -494,12 +494,16 @@ impl HitCheck {
         result: IoResult,
     ) -> Result<Checked, SearchObjectsError> {
         match std::mem::take(&mut self.wait) {
-            // A failed collection denies this hit as a failed check did; the next hit reads again.
+            // Without rules for the hit nothing is allowed. A failed read tells nothing, though, and
+            // a page without the hit would look complete.
             CheckWait::Rules => match result.child::<PermissionRules, AuthorizationError>()? {
                 Ok(rules) => {
                     let allowed = rules.allows(&self.path, &Permission::READ);
                     self.rules.insert(hit.hit.group_id, rules);
                     self.permitted(input, hit, allowed)
+                }
+                Err(AuthorizationError::StorageError(error)) => {
+                    Err(SearchObjectsError::Storage(error.to_string()))
                 }
                 Err(_) => Ok(Checked::Decided(false)),
             },

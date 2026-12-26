@@ -614,8 +614,8 @@ restrictions and request policies before it can be returned.
   matches in its key indexes, so a rare match is on the first page.
 - A search without `bucket` reaches a distributed bucket through its key indexes: the page whose
   scan reaches it adds one bucket-scoped page of its hits, so that page may hold more than `limit`
-  hits. More hits of it than one page, a failed search of it, or more than 8 such buckets on one
-  page count in `coverage.incomplete_ranges`; search the bucket by name for all its hits.
+  hits. More hits of it than one page, and more than 8 such buckets, follow on the next pages of
+  the cursor. Only a failed search of it counts in `coverage.incomplete_ranges`.
 - A cursor that continues after keys the caller may not see carries them sealed; a restart of
   the node that sealed it makes such a cursor invalid."#,
     params(
