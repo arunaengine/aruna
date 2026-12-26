@@ -42,6 +42,7 @@ use aruna_ops_identity::auth::enforcement::{compiled_policies, policy_reads, rea
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::secrets::node::{record_key, value_entry};
 use aruna_ops_identity::secrets::owner::{EntryReader, sealed_value};
+use aruna_ops_identity::users::install_account::{read_user_call, read_user_result};
 use ulid::Ulid;
 
 use super::credential::RunIdentity;
@@ -86,6 +87,7 @@ impl Operation for ReleaseVaultSecrets {
             Step::Idle => Err(JobError::retryable(IoError::Unfinished.to_string())),
             Step::VerifyRun => self.run_record_read(result),
             Step::RunConfig => self.run_config_read(result),
+            Step::Account => self.account_read(result),
             Step::Creator => self.creator_checked(result),
             Step::PeerRun {
                 peer,
@@ -203,6 +205,15 @@ impl ReleaseVaultSecrets {
 
     /// The creator of the run may have left the group since, so each job asks for the right again.
     fn check_creator(&mut self) -> SecretNext {
+        self.step = Step::Account;
+        Ok(Next::Call(read_user_call(self.run.user_id)))
+    }
+
+    fn account_read(&mut self, result: IoResult) -> SecretNext {
+        let user = read_user_result(result).map_err(|e| JobError::retryable(e.to_string()))?;
+        if user.is_some_and(|user| user.stops_work()) {
+            return self.refuse_creator("the account of the creator of the run is switched off");
+        }
         self.step = Step::Creator;
         let path = workflow_permission_path(self.run.realm_id, self.run.group_id);
         Ok(Next::Call(IoCall::child(self.run.write_check(path))))
@@ -213,11 +224,17 @@ impl ReleaseVaultSecrets {
         let allowed = result
             .child::<bool, AuthorizationError>()?
             .map_err(|error| JobError::retryable(error.to_string()))?;
-        let refused = self.pending.last().filter(|_| !allowed);
-        let Some((_, binding)) = refused.cloned() else {
+        match allowed {
+            true => self.next_secret(),
+            false => self
+                .refuse_creator("the creator of the run may no longer run workflows in the group"),
+        }
+    }
+
+    fn refuse_creator(&mut self, reason: &str) -> SecretNext {
+        let Some((_, binding)) = self.pending.last().cloned() else {
             return self.next_secret();
         };
-        let reason = "the creator of the run may no longer run workflows in the group";
         let message = format!("secret `{}` refused: {reason}", binding.name);
         self.refuse(&binding, None, "creator", message)
     }
@@ -664,6 +681,7 @@ enum Step {
     Idle,
     VerifyRun,
     RunConfig,
+    Account,
     Creator,
     PeerRun {
         peer: NodeId,
