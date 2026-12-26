@@ -572,9 +572,12 @@ caller's own token.
 **Behavior**
 - Any holder of the document applies the delete. It covers every change that this holder had
   accepted.
-- If another holder had accepted a create or edit that no delete covers, the document comes back
-  with that change on every holder. The user who deleted it gets a `dataset.kept` notification.
-- Until then the document answers like a deleted one in reads, listings, search and queries, and
+- If another holder had accepted a create or edit that no delete covers, at most 7 days before or
+  after the delete, the document comes back with all its changes on every holder. The user who
+  deleted it gets a `dataset.kept` notification. After several deletes, each needs such a change.
+- Otherwise a change that no delete covers goes with the document, and its author gets a
+  `change.dropped` notification.
+- Until it comes back the document answers like a deleted one in reads, listings, search and queries, and
   its persistent identifier answers 404.
 - Acceptance is durable but asynchronous: the other holders follow, so the document can still
   answer reads for a short window.
