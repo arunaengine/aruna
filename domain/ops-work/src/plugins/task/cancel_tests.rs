@@ -1,5 +1,5 @@
-//! Tests the task cancels as calls and results: the holders asked in order, a cancel published
-//! here, an accepted cancel pulled here, the removal proof, and an orphan pass over an empty node.
+//! Tests the task cancels as calls and results: the holders asked in order, a cancel published or
+//! pulled here, the removal proof, and the pass over orphans and over switched-off accounts.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -9,9 +9,16 @@ use aruna_core::structs::execution::job::local::JobRecord;
 
 use super::*;
 use crate::jobs::lifecycle::screen::tests::install;
+use crate::jobs::records::reduce::reduce_family;
 use crate::plugins::fixtures::is_child;
 use crate::plugins::rows::tests::child_result;
-use crate::tests::records::{Family, REALM, node, user};
+use crate::tests::records::{Family, REALM, account_row, node, user};
+use aruna_core::structs::execution::job::record_keys::family_prefix;
+use aruna_core::structs::execution::job::record_rows::to_bytes;
+use aruna_core::user::validation::{
+    DEACTIVATED_ATTRIBUTE, MERGED_INTO_ATTRIBUTE, SERVICE_GROUP_ATTRIBUTE, STOPPED_BY_INSTALL,
+};
+use ulid::Ulid;
 
 fn cancel(family: &Family, local: NodeId) -> CancelTask {
     let task = (user(), family.job_id, family.family());
@@ -130,4 +137,101 @@ fn empty_orphan_pass() {
         next: None,
     };
     assert_eq!(orphans.next(empty), Ok(Next::Done(0)));
+}
+
+/// A pass that found the open `family` twice and reads the account of its first one.
+fn account_read(family: &Family) -> CancelOrphans {
+    let config = Arc::new(family.config.clone());
+    let mut orphans = CancelOrphans::new(config, family.holder.public());
+    orphans.stamp(5);
+    orphans.first().unwrap();
+    let claim = JobFamilyRecord::Claim(family.claim(&family.spec()));
+    let claim = family.sign(&family.holder, claim);
+    let projection = reduce_family(family.family(), &[claim]).unwrap();
+    let cache = ProjectionCache::invalidated(None).updated(projection);
+    let row = to_bytes(&cache).unwrap();
+    let row = (family_prefix(&family.family()), Value::from(row));
+    let open = IoResult::Page {
+        rows: vec![row.clone(), row],
+        next: None,
+    };
+    assert!(matches!(
+        orphans.next(open),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
+    let read = read_user_call(user());
+    assert_eq!(orphans.next(spec_page(family)), Ok(Next::Call(read)));
+    orphans
+}
+
+fn spec_page(family: &Family) -> IoResult {
+    let spec = JobFamilyRecord::Spec(Box::new(family.spec()));
+    let envelope = family.sign(&family.holder, spec);
+    let row = to_bytes(&envelope).unwrap();
+    IoResult::Page {
+        rows: vec![(Key::from(Vec::new()), Value::from(row))],
+        next: None,
+    }
+}
+
+fn account(marks: &[(&str, &str)]) -> IoResult {
+    IoResult::Values(vec![Some(account_row(user(), marks).into())])
+}
+
+// A family ends in the name of its creator once that account was switched off, and a cancel that
+// failed does not hold up the family after it.
+#[test]
+fn switched_off_cancelled() {
+    let family = Family::new([4; 32]);
+    let mut orphans = account_read(&family);
+    let auth = account_auth(user());
+    let cancel = || {
+        let token = Some(AuthToken::internal(auth.clone()));
+        let serving = Some((family.holder.public(), REALM));
+        IoCall::child(CancelFamilyOperation::new(
+            &auth,
+            family.job_id,
+            token,
+            serving,
+            5,
+        ))
+    };
+    let off = [(DEACTIVATED_ATTRIBUTE, "true")];
+    assert_eq!(orphans.next(account(&off)), Ok(Next::Call(cancel())));
+    let failed = JobRouteError::Unavailable("down".to_string());
+    let failed = child_result(Err::<Option<()>, _>(failed));
+    assert!(matches!(
+        orphans.next(failed),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
+    orphans.next(spec_page(&family)).unwrap();
+    assert_eq!(orphans.next(account(&off)), Ok(Next::Call(cancel())));
+    let cancelled = child_result(Ok::<_, JobRouteError>(Some(())));
+    assert_eq!(orphans.next(cancelled), Ok(Next::Done(1)));
+}
+
+// The families of every other account go on, also of one that this node cannot read or lacks.
+#[test]
+fn other_accounts_continue() {
+    let family = Family::new([4; 32]);
+    let other = UserId::new(Ulid::from_bytes([6; 16]), REALM).to_string();
+    let group = Ulid::nil().to_string();
+    let off = (DEACTIVATED_ATTRIBUTE, "true");
+    let paused = (DEACTIVATED_ATTRIBUTE, STOPPED_BY_INSTALL);
+    let service = (SERVICE_GROUP_ATTRIBUTE, group.as_str());
+    for answer in [
+        account(&[]),
+        account(&[off, (MERGED_INTO_ATTRIBUTE, other.as_str())]),
+        account(&[paused, service]),
+        IoResult::Values(vec![None]),
+        IoResult::Values(vec![Some(Value::from(&b"x"[..]))]),
+    ] {
+        let shown = format!("{answer:?}");
+        let mut orphans = account_read(&family);
+        let next = orphans.next(answer);
+        assert!(
+            matches!(next, Ok(Next::Call(IoCall::Page { .. }))),
+            "{shown}"
+        );
+    }
 }
