@@ -196,3 +196,38 @@ fn close_drops_dependents() {
     assert!(table.get(&open.other).is_none());
     assert_eq!(table.purge_client(1).len(), 0);
 }
+
+#[test]
+fn locks_per_open() {
+    let fixture = fixture();
+    let mut table = StateTable::new(3);
+    let file = object(&fixture.export, 5);
+    let first = table.record_open(
+        owner(1, b"ro"),
+        file,
+        caller(&fixture, &fixture.export),
+        (1, 0),
+    );
+    let second = table.record_open(
+        owner(1, b"rw"),
+        file,
+        caller(&fixture, &fixture.export),
+        (3, 0),
+    );
+    let lock_one = table.lock_state(
+        first.other,
+        owner(1, b"l"),
+        file,
+        caller(&fixture, &fixture.export),
+    );
+    let lock_two = table.lock_state(
+        second.other,
+        owner(1, b"l"),
+        file,
+        caller(&fixture, &fixture.export),
+    );
+    assert_ne!(lock_one, lock_two);
+    table.mark_lock(&lock_two, true).expect("mark second");
+    assert!(!table.has_locks(&first.other));
+    assert!(table.has_locks(&second.other));
+}

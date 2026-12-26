@@ -1526,3 +1526,78 @@ async fn operations_counted() {
         ]
     );
 }
+
+// A refused LOCK allocates no lock stateid, and a lock stays bound to the open it used.
+#[tokio::test]
+async fn refused_lock_clean() {
+    let mut harness = Harness::new().await;
+    let file = harness
+        .backend
+        .add_file(harness.fixture.export.mount_id, "data", b"0123456789");
+    let handle = harness.handle(&harness.fixture.export, file);
+    let ops = harness.ops().putfh(&harness.root()).op(NfsOp4::Open, |w| {
+        w.put_u32(0);
+        w.put_u32(share::READ);
+        w.put_u32(0);
+        w.put_u64(0);
+        w.put_opaque(b"ro");
+        no_create(w);
+        w.put_u32(0);
+        w.put_string("data");
+    });
+    let mut result = harness.run(ops).await;
+    assert_eq!(result.status, 0);
+    result.sequence();
+    assert_eq!(result.next(NfsOp4::Putfh), 0);
+    assert_eq!(result.next(NfsOp4::Open), 0);
+    let read_open = result.open_result();
+
+    let ops = harness
+        .ops()
+        .putfh(&harness.root())
+        .open(b"rw", "data", no_create);
+    let mut result = harness.run(ops).await;
+    assert_eq!(result.status, 0);
+    result.sequence();
+    assert_eq!(result.next(NfsOp4::Putfh), 0);
+    assert_eq!(result.next(NfsOp4::Open), 0);
+    let write_open = result.open_result();
+
+    // A write lock on the read-only open is refused and leaves no ghost lock stateid.
+    let ops = harness
+        .ops()
+        .putfh(&handle)
+        .lock(false, 5, &read_open, Some(b"l"));
+    assert_eq!(harness.run(ops).await.status, NfsStat4::OpenMode.code());
+
+    // The same lock owner now locks through the read-write open and gets the next id (3).
+    let ops = harness
+        .ops()
+        .putfh(&handle)
+        .lock(false, 5, &write_open, Some(b"l"));
+    let mut result = harness.run(ops).await;
+    assert_eq!(result.status, 0);
+    result.sequence();
+    assert_eq!(result.next(NfsOp4::Putfh), 0);
+    assert_eq!(result.next(NfsOp4::Lock), 0);
+    let lock = result.stateid();
+    assert_eq!(u64::from_be_bytes(lock.other[4..12].try_into().unwrap()), 3);
+
+    // A conflicting lock from another owner is refused and leaves no stateid behind.
+    let ops = harness
+        .ops()
+        .putfh(&handle)
+        .lock(false, 5, &write_open, Some(b"waiter"));
+    assert_eq!(harness.run(ops).await.status, NfsStat4::Denied.code());
+    let mut ghost = lock.other;
+    ghost[4..12].copy_from_slice(&4u64.to_be_bytes());
+    assert!(harness.engine.tables.lock().states.get(&ghost).is_none());
+
+    // LOCK(Existing) sees the read-write open, CLOSE(read_open) succeeds, CLOSE(write_open) fails.
+    let ops = harness.ops().putfh(&handle).lock(false, 5, &lock, None);
+    assert_eq!(harness.run(ops).await.status, 0);
+    let ops = harness.ops().putfh(&handle).close(&read_open);
+    assert_eq!(harness.run(ops).await.status, 0);
+    let ops = harness.ops().putfh(&handle).close(&write_open);
+    assert_eq!(harness.run(ops).await.status, NfsStat4::LocksHeld.code());
+}

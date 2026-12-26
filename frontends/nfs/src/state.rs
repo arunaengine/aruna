@@ -66,7 +66,7 @@ pub struct StateTable {
     next: u64,
     entries: HashMap<[u8; 12], StateEntry>,
     opens: HashMap<(OwnerKey, ObjectRef), [u8; 12]>,
-    locks: HashMap<(OwnerKey, ObjectRef), [u8; 12]>,
+    locks: HashMap<(OwnerKey, ObjectRef, [u8; 12]), [u8; 12]>,
     by_client: HashMap<u64, HashSet<[u8; 12]>>,
 }
 
@@ -107,13 +107,19 @@ impl StateTable {
                 self.by_client.remove(&entry.client_id);
             }
         }
-        let key = (entry.owner.clone(), entry.object);
-        let index = match entry.kind {
-            StateKind::Open { .. } => &mut self.opens,
-            StateKind::Lock { .. } => &mut self.locks,
-        };
-        if index.get(&key) == Some(other) {
-            index.remove(&key);
+        match entry.kind {
+            StateKind::Open { .. } => {
+                let key = (entry.owner.clone(), entry.object);
+                if self.opens.get(&key) == Some(other) {
+                    self.opens.remove(&key);
+                }
+            }
+            StateKind::Lock { open, .. } => {
+                let key = (entry.owner.clone(), entry.object, open);
+                if self.locks.get(&key) == Some(other) {
+                    self.locks.remove(&key);
+                }
+            }
         }
         Some(entry)
     }
@@ -244,7 +250,7 @@ impl StateTable {
         object: ObjectRef,
         caller: Caller,
     ) -> [u8; 12] {
-        let key = (owner.clone(), object);
+        let key = (owner.clone(), object, open);
         if let Some(other) = self.locks.get(&key) {
             return *other;
         }
