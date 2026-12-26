@@ -61,7 +61,7 @@ pub struct WorkflowRunRecord {
     /// The run this run repeats from the same sources, values and images.
     pub repeats_run_id: Option<Ulid>,
     pub cache_scope: CacheScope,
-    /// The site the request placed the run's tasks at; a task names no other site.
+    /// Default site for tasks without their own step site.
     #[serde(default)]
     pub placement_site: Option<String>,
     /// An input or the output bucket encrypts: the run reuses no other run's tasks, keeps its task

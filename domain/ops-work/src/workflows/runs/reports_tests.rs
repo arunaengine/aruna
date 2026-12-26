@@ -5,7 +5,7 @@
 
 use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
 use aruna_core::structs::execution::workflow_run::{
-    RunFile, RunOutput, RunState, WorkflowRunRecord, WorkflowTaskRecord, run_key,
+    RunFile, RunOutput, RunState, StepRecord, WorkflowRunRecord, WorkflowTaskRecord, run_key,
 };
 use aruna_core::structs::storage::data::identity::content_id;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
@@ -18,6 +18,7 @@ use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use super::super::admit::PinnedInput;
 use super::super::events::{ReadEventsOperation, time_text};
 use super::super::log::AppendLogOperation;
 use super::super::provenance::{
@@ -25,7 +26,7 @@ use super::super::provenance::{
     WriteProvenanceOperation, action_id, crate_json, status,
 };
 use super::super::run::{ApplyEventOperation, FinishRunOperation};
-use super::super::tests::{Runs, encrypt, runs, task};
+use super::super::tests::{Runs, encrypt, runs, seed_object, task};
 use super::super::{ChangeRunOperation, RunChange, RunTasksOperation};
 use super::{
     CompareRunsOperation, RunChangesOperation, RunReportOperation, RunTimeOperation,
@@ -357,6 +358,121 @@ async fn failed_storing_told() {
     }
 }
 
+// A terminal run without a logged end is answered from its records, not replayed as running.
+#[tokio::test]
+async fn unended_terminal_report() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.clone();
+    for state in [RunState::Cancelled, RunState::Failed] {
+        let request = runs.request(None, json!({"message": "Hola"}));
+        let run = runs.start(&alice, request).await.unwrap().record;
+        let finished = task(TaskState::Finished, Some(0));
+        drive(ApplyEventOperation::new(run.run_id, &finished), context)
+            .await
+            .unwrap();
+        let begin = RunLogEntry::Begin {
+            run_start_json: json!({"run": run.run_id.to_string()}),
+        };
+        let started = RunLogEntry::Change {
+            seq: 1,
+            change_json: json!({"change": "started"}),
+        };
+        for entry in [begin, started] {
+            drive(AppendLogOperation::new(run.run_id, entry), context)
+                .await
+                .unwrap();
+        }
+        let finish = FinishRunOperation::new(&run, state, Some("stopped".into()));
+        let run = drive(finish, context).await.unwrap();
+        runs.host.script(vec![answer(PreflightResult::BuildReport {
+            html: "<html>still-running</html>".into(),
+        })]);
+        let html = drive(RunReportOperation::new(&alice, run.run_id), context)
+            .await
+            .unwrap();
+        assert!(
+            html.contains(&format!("State: {}", state.as_str())),
+            "{html}"
+        );
+        assert!(runs.host.sessions().0.is_empty());
+    }
+}
+
+// Node cache hits recorded on steps raise uwe's reused count without altering durations.
+#[tokio::test]
+async fn counts_cached_reused() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.clone();
+    let mut run = ended(&runs, json!({"message": "Hola"}), true).await;
+    run.steps = vec![
+        StepRecord {
+            step: "prep".into(),
+            succeeded: 2,
+            cached: 2,
+            ..StepRecord::default()
+        },
+        StepRecord {
+            step: "align".into(),
+            succeeded: 1,
+            cached: 1,
+            ..StepRecord::default()
+        },
+    ];
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(run.run_id).to_vec(),
+        run.to_bytes().unwrap(),
+    )
+    .await;
+
+    let report = |reused: u64| {
+        json!({
+            "run": run.run_id.to_string(),
+            "started": 1,
+            "ended": 50,
+            "tasks": 3,
+            "reused": reused,
+            "ran": 40,
+            "waited": 5,
+            "busy": 40,
+            "before": 2,
+            "after": 1,
+            "critical_path": [],
+            "steps": [],
+        })
+    };
+    runs.host.script(vec![
+        answer(PreflightResult::ComputeTime {
+            time_json: Some(report(0)),
+        }),
+        answer(PreflightResult::ComputeTime {
+            time_json: Some(report(5)),
+        }),
+    ]);
+
+    let first = drive(RunTimeOperation::new(&alice, run.run_id), context)
+        .await
+        .unwrap();
+    assert_eq!(first["reused"], 3, "{first}");
+    assert_eq!(first["source"], "uwe");
+    assert_eq!(
+        (
+            first["ran"].as_u64(),
+            first["waited"].as_u64(),
+            first["busy"].as_u64()
+        ),
+        (Some(40), Some(5), Some(40))
+    );
+
+    let second = drive(RunTimeOperation::new(&alice, run.run_id), context)
+        .await
+        .unwrap();
+    assert_eq!(second["reused"], 5, "{second}");
+}
+
 // A replica copy's pinned input held on this node is checked locally under this node's rights.
 #[tokio::test]
 async fn checks_here_pin() {
@@ -423,6 +539,100 @@ async fn checks_here_pin() {
     assert_eq!(
         denied["changes"][0]["summary"], "the input is no longer readable",
         "{denied}"
+    );
+}
+
+// Versioned file addresses in values are checked once, after inputs_json, leaving other nodes out.
+#[tokio::test]
+async fn checks_value_pins() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.clone();
+    let here = runs.fixture.node;
+    let origin = aruna_ops_identity::testing::node(9);
+    let reads_old = Ulid::from_bytes([11; 16]);
+    let reads_new = Ulid::from_bytes([12; 16]);
+    let extra_old = Ulid::from_bytes([13; 16]);
+    let extra_new = Ulid::from_bytes([14; 16]);
+    let shared_old = Ulid::from_bytes([15; 16]);
+    let shared_new = Ulid::from_bytes([16; 16]);
+    let dir_ver = Ulid::from_bytes([17; 16]);
+    let remote_ver = Ulid::from_bytes([18; 16]);
+    seed_object(&runs, "results", "reads.txt", reads_old).await;
+    seed_object(&runs, "results", "extra.txt", extra_old).await;
+    seed_object(&runs, "results", "shared.txt", shared_old).await;
+    seed_object(&runs, "results", "unused.txt", extra_old).await;
+    seed_object(&runs, "results", "dir/a.txt", dir_ver).await;
+
+    let mut request = runs.request(
+        None,
+        json!({
+            "dir": "aruna://results/dir/",
+            "nested": {"extra": "s3://results/extra.txt"},
+            "reads": "aruna://results/reads.txt",
+            "same": "aruna://results/shared.txt",
+            // The input of this name replaces the value.
+            "shared": "aruna://results/unused.txt",
+            "second": "s3://results/reads.txt",
+        }),
+    );
+    request.inputs = vec![PinnedInput {
+        name: "shared".into(),
+        bucket: "results".into(),
+        key: "shared.txt".into(),
+        version_id: shared_old,
+        source_node_id: None,
+    }];
+    request.inputs_json = Some(
+        json!({
+            "shared": {
+                "bucket": "results",
+                "key": "shared.txt",
+                "version_id": shared_old.to_string(),
+            }
+        })
+        .to_string(),
+    );
+    let mut run = runs.start(&alice, request).await.unwrap().record;
+    let mut values: Value = serde_json::from_str(&run.values_json).unwrap();
+    values["remote"] = json!(format!(
+        "aruna://results/remote.txt?version={remote_ver}&node={origin}"
+    ));
+    run.values_json = values.to_string();
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(run.run_id).to_vec(),
+        run.to_bytes().unwrap(),
+    )
+    .await;
+
+    seed_object(&runs, "results", "reads.txt", reads_new).await;
+    seed_object(&runs, "results", "extra.txt", extra_new).await;
+    seed_object(&runs, "results", "shared.txt", shared_new).await;
+    seed_object(&runs, "results", "unused.txt", extra_new).await;
+
+    let changes = drive(RunChangesOperation::new(&alice, here, run.run_id), context)
+        .await
+        .unwrap();
+    assert_eq!(changes["changed"], true, "{changes}");
+    let list = changes["changes"].as_array().unwrap();
+    let fields: Vec<&str> = list
+        .iter()
+        .filter_map(|item| item["field"].as_str())
+        .collect();
+    assert_eq!(
+        fields,
+        vec!["inputs.shared", "values.nested.extra", "values.reads"],
+        "{changes}"
+    );
+    assert_eq!(
+        list[2]["before"],
+        format!("s3://results/reads.txt@{reads_old}")
+    );
+    assert_eq!(
+        list[2]["after"],
+        format!("s3://results/reads.txt@{reads_new}")
     );
 }
 

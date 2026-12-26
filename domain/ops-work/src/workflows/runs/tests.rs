@@ -2528,7 +2528,7 @@ fn merges_pointer_lists() {
     }
 }
 
-async fn seed_object(runs: &Runs, bucket: &str, key: &str, version_id: Ulid) {
+pub(super) async fn seed_object(runs: &Runs, bucket: &str, key: &str, version_id: Ulid) {
     seed_version(runs, (bucket, key, version_id), None).await;
 }
 
