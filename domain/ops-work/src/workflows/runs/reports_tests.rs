@@ -5,7 +5,7 @@
 
 use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
 use aruna_core::structs::execution::workflow_run::{
-    RunFile, RunOutput, RunState, WorkflowRunRecord, WorkflowTaskRecord, run_key,
+    RunFile, RunOutput, RunState, StepRecord, WorkflowRunRecord, WorkflowTaskRecord, run_key,
 };
 use aruna_core::structs::storage::data::identity::content_id;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
@@ -397,6 +397,80 @@ async fn unended_terminal_report() {
         );
         assert!(runs.host.sessions().0.is_empty());
     }
+}
+
+// Node cache hits recorded on steps raise uwe's reused count without altering durations.
+#[tokio::test]
+async fn counts_cached_reused() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.clone();
+    let mut run = ended(&runs, json!({"message": "Hola"}), true).await;
+    run.steps = vec![
+        StepRecord {
+            step: "prep".into(),
+            succeeded: 2,
+            cached: 2,
+            ..StepRecord::default()
+        },
+        StepRecord {
+            step: "align".into(),
+            succeeded: 1,
+            cached: 1,
+            ..StepRecord::default()
+        },
+    ];
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(run.run_id).to_vec(),
+        run.to_bytes().unwrap(),
+    )
+    .await;
+
+    let report = |reused: u64| {
+        json!({
+            "run": run.run_id.to_string(),
+            "started": 1,
+            "ended": 50,
+            "tasks": 3,
+            "reused": reused,
+            "ran": 40,
+            "waited": 5,
+            "busy": 40,
+            "before": 2,
+            "after": 1,
+            "critical_path": [],
+            "steps": [],
+        })
+    };
+    runs.host.script(vec![
+        answer(PreflightResult::ComputeTime {
+            time_json: Some(report(0)),
+        }),
+        answer(PreflightResult::ComputeTime {
+            time_json: Some(report(5)),
+        }),
+    ]);
+
+    let first = drive(RunTimeOperation::new(&alice, run.run_id), context)
+        .await
+        .unwrap();
+    assert_eq!(first["reused"], 3, "{first}");
+    assert_eq!(first["source"], "uwe");
+    assert_eq!(
+        (
+            first["ran"].as_u64(),
+            first["waited"].as_u64(),
+            first["busy"].as_u64()
+        ),
+        (Some(40), Some(5), Some(40))
+    );
+
+    let second = drive(RunTimeOperation::new(&alice, run.run_id), context)
+        .await
+        .unwrap();
+    assert_eq!(second["reused"], 5, "{second}");
 }
 
 // A replica copy's pinned input held on this node is checked locally under this node's rights.

@@ -573,6 +573,9 @@ impl Operation for RunTimeOperation {
                 Some(PreflightResult::ComputeTime {
                     time_json: Some(mut time),
                 }) => {
+                    let cached: u64 = record.steps.iter().map(|step| step.cached).sum();
+                    let reused = time["reused"].as_u64().unwrap_or(0).max(cached);
+                    time["reused"] = json!(reused);
                     time["run_id"] = json!(self.run_id.to_string());
                     time["source"] = json!("uwe");
                     Ok(Next::Done(time))
