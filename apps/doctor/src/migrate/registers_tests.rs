@@ -413,3 +413,212 @@ async fn joined_server_learns() {
     assert!(!held.iter().flatten().any(old_value));
 }
 
+/// What `decide` answers when the servers hold these writes. It stops before anybody has to agree.
+async fn refusal(servers: Servers, writes: [&[Written]; 3]) -> Option<String> {
+    for (number, writes) in writes.iter().enumerate() {
+        servers.store(number, writes);
+    }
+    let nodes = servers.exported();
+    let request = DecideRequest {
+        database_path: nodes[0].0.to.clone(),
+        files: nodes.iter().map(|(_, file)| file.clone()).collect(),
+        output: nodes[0].0.to.with_file_name("cut"),
+        confirm: None,
+    };
+    let error = decide_realm(request).await.unwrap_err();
+    let error = crate::error::error_text(&error);
+    (!error.contains("--confirm")).then_some(error)
+}
+
+#[tokio::test]
+async fn servers_must_agree() {
+    let at = |ms| Ulid::from_parts(ms, 1);
+    let servers = Servers::new();
+    let mut whole = servers.create(0, 1, FIRST);
+    let created = whole.clone();
+    whole.push(servers.delete(0, 2, at(30)));
+    let mail = [servers.mail(1, 1, at(1), true)];
+    let quiet = [mail[0].clone(), servers.mail(1, 2, at(2), false)];
+    let secret = "the secret \"catalog-key\" of group";
+    let setting = "the e-mail setting of user";
+
+    // All hold the same, also a delete.
+    assert_eq!(refusal(servers, [&whole; 3]).await, None);
+    // A server was restored to a time before its own delete. It would announce the old create.
+    let refused = refusal(Servers::new(), [&created, &whole, &whole])
+        .await
+        .unwrap();
+    assert!(refused.contains(secret), "{refused}");
+    // The delete reached only its author.
+    let refused = refusal(Servers::new(), [&whole, &created, &created])
+        .await
+        .unwrap();
+    assert!(refused.contains(secret), "{refused}");
+    // Each server knows something else, and one nothing at all.
+    let refused = refusal(Servers::new(), [&created, &whole, &[]])
+        .await
+        .unwrap();
+    assert!(refused.contains(secret), "{refused}");
+    // An author that lacks its last word about e-mails, and another that never got the first one.
+    let refused = refusal(Servers::new(), [&quiet, &mail, &quiet])
+        .await
+        .unwrap();
+    assert!(
+        refused.contains(setting) && !refused.contains(secret),
+        "{refused}"
+    );
+    let refused = refusal(Servers::new(), [&[], &mail, &mail]).await.unwrap();
+    assert!(refused.contains(setting), "{refused}");
+}
+
+/// Only the author of a write can announce it, with its revision.
+#[test]
+fn authors_are_needed() {
+    let servers = Servers::new();
+    let mut writes = servers.create(0, 1, FIRST);
+    writes.push(servers.delete(1, 2, Ulid::from_parts(30, 1)));
+    let known = read_all(&servers, &writes);
+    let view = &servers.view;
+    let of = |nodes: &[usize], writes| -> Result<(), BackupError> {
+        let nodes = nodes
+            .iter()
+            .map(|node| (servers.nodes[*node], view.clone(), writes));
+        check_agreed(&nodes.collect::<Vec<_>>(), view)
+    };
+    assert!(of(&[0, 1, 2], &known[..]).is_ok());
+    // The first server wrote only what does not count any more.
+    assert!(of(&[1, 2], &known[..]).is_ok());
+    let gone = of(&[0, 2], &known[..]).unwrap_err().to_string();
+    assert!(gone.contains(&servers.nodes[1].to_string()), "{gone}");
+    let mut bare = known.clone();
+    bare.last_mut().unwrap().change = None;
+    assert!(of(&[0, 1, 2], &bare[..]).is_err());
+    // The joined settings must not change the choice.
+    let nodes = servers.nodes.map(|node| (node, view.clone(), &known[..]));
+    let other = WriterView::default();
+    assert!(check_agreed(&nodes, &other).is_err());
+}
+
+/// The whole way: the realm decides, and every server still finds the secret with its rules.
+#[tokio::test]
+async fn secrets_outlive_decision() {
+    let at = |ms| Ulid::from_parts(ms, 1);
+    let servers = Servers::new();
+    let writes = [
+        servers.create(1, 1, FIRST),
+        vec![servers.mail(2, 1, at(1), true)],
+    ]
+    .concat();
+    (0..3).for_each(|number| servers.store(number, &writes));
+    let (realm, expected) = (servers.realm, [at(1), FIRST, at(11), at(12)]);
+    // The portal hides the compute page, which left this realm without runs already.
+    servers.folders.iter().for_each(hide_compute);
+    let (nodes, cut) = decided_by(servers.exported());
+    let of = |folder: &OldFolder| TakeRequest {
+        database_path: folder.to.clone(),
+        cut: cut.clone(),
+    };
+    // A server whose secret changed since its export is not the one that the realm decided about.
+    let (target, bytes, _) = &writes[2];
+    let (space, key) = (target.storage_keyspace(), target.storage_key());
+    let folder = &nodes[0].0;
+    insert(&open_database(&folder.to), space, &key, &writes[0].1);
+    let refused = take_decision(of(folder)).await.unwrap_err();
+    let refused = crate::error::error_text(&refused);
+    assert!(refused.contains("changed after its export"), "{refused}");
+    insert(&open_database(&folder.to), space, &key, bytes);
+    for (folder, file) in &nodes {
+        let before = NodeFile::open(file).unwrap().later.unwrap();
+        assert_eq!(before.release, Release::Alpha232);
+        assert_eq!(before.writes.len(), writes.len());
+        take_decision(of(folder)).await.unwrap();
+        let rows = node_rows(&folder.to);
+        let config = &rows[&(REALM_CONFIG_KEYSPACE.to_string(), realm.as_bytes().to_vec())];
+        let config: RealmConfigDocument = decode(config).unwrap();
+        assert!(
+            !config.features.contains_key(&Feature::Runs),
+            "runs were switched on"
+        );
+        // The settings are joined and signed now, and each write still counts by them.
+        let state = &rows[&(DOCUMENT_STATE_KEYSPACE.to_string(), config_key(realm))];
+        let view = writer_view(&decode(state).unwrap());
+        assert_eq!(counted(&before.writes, &view), expected);
+        for (target, bytes, _) in &writes {
+            let key = target.storage_key().to_vec();
+            assert_eq!(rows[&(target.storage_keyspace().to_string(), key)], *bytes);
+        }
+    }
+}
+
+#[tokio::test]
+async fn releases_never_mix() {
+    let folders = [1, 2, 3].map(|number| OldFolder::new(named_kind(), number));
+    mark_later(&folders[1]);
+    let nodes = folders.map(|folder| {
+        assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
+        states_of(folder)
+    });
+    let request = DecideRequest {
+        database_path: nodes[0].0.to.clone(),
+        files: nodes.iter().map(|(_, file)| file.clone()).collect(),
+        output: nodes[0].0.to.with_file_name("cut"),
+        confirm: None,
+    };
+    let error = decide_realm(request).await.unwrap_err();
+    let error = crate::error::error_text(&error);
+    let names = [Release::Alpha159, Release::Alpha232].map(|release| release.to_string());
+    assert!(names.iter().all(|name| error.contains(name)), "{error}");
+}
+
+/// The old outbox goes, so what it still wanted to send has to be stored here as it was sent.
+#[test]
+fn unsent_writes_checked() {
+    let servers = Servers::new();
+    let folder = &servers.folders[0];
+    let (target, bytes, change) = servers.create(0, 1, FIRST).remove(0);
+    let main = open_database(&folder.from);
+    let outbox = main.keyspace(SYNC_OUTBOX_KEYSPACE, Default::default());
+    outbox.unwrap().clear().unwrap();
+    drop(main);
+    let event = DocumentOutboxEvent::Upsert {
+        bytes: bytes.clone(),
+        change,
+    };
+    let (peers, nil) = (Vec::new(), PlacementRef::NIL);
+    let open = (target.clone(), peers, event);
+    let open = new_identified_record(FIRST, servers.nodes[0], open.0, open.1, open.2, nil, false);
+    let (space, key, value) = outbox_write_entry(&open).unwrap();
+    insert(&open_database(&folder.from), space, &key, &value);
+    let problems = || {
+        let old = open_later(folder);
+        let mut run = Run::new(&old, NewRows::counted());
+        renew_outbox(&mut run, SYNC_OUTBOX_KEYSPACE).unwrap();
+        run.problems.len()
+    };
+    assert_eq!(problems(), 1, "the write is not stored");
+    servers.store(0, &[(target.clone(), bytes, change)]);
+    assert_eq!(problems(), 0);
+    let (space, key) = (target.storage_keyspace(), target.storage_key());
+    insert(&open_database(&folder.from), space, &key, b"other");
+    assert_eq!(problems(), 1, "the stored write is another one");
+}
+
+/// The files of `check` show a disagreement before anything was changed.
+#[test]
+fn compare_names_secrets() {
+    let servers = Servers::new();
+    let created = servers.create(0, 1, FIRST);
+    let mut whole = created.clone();
+    whole.push(servers.delete(0, 2, Ulid::from_parts(30, 1)));
+    servers.store(0, &created);
+    servers.store(1, &whole);
+    servers.store(2, &whole);
+    let files = servers
+        .folders
+        .each_ref()
+        .map(|folder| check_folder(&folder.from));
+    let found = Comparison::read(&files).unwrap();
+    let mut told = found.differences.iter();
+    let lacks = |text: &&String| text.contains("catalog-key") && text.contains("missing on");
+    assert!(told.any(|text| lacks(&text)), "{found}");
+}
