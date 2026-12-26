@@ -244,6 +244,10 @@ impl Operation for ReconcilePlacementsOperation {
                 Event::Task(TaskEvent::Error { key: None, .. }) => {
                     PlacementReconcileOutcome::clean()
                 }
+                // A refused timer runs nothing, so the caller plans the next run itself.
+                Event::Task(TaskEvent::Error { .. }) => {
+                    PlacementReconcileOutcome::storage_failure()
+                }
                 _ => PlacementReconcileOutcome::retry_scheduled(self.held.pull_pending),
             })),
         }

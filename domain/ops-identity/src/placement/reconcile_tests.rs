@@ -274,6 +274,25 @@ fn withheld_pass_retries() {
 }
 
 #[test]
+fn refused_retry_reported() {
+    // Nothing runs a retry that was not stored, so the caller has to plan one.
+    let mut operation = after_held(false, withheld());
+    called(operation.next(empty_page()));
+    let key = TaskKey::SyncPlacements {
+        realm_id: realm(),
+        node_id: node(1),
+    };
+    let refused = Event::Task(TaskEvent::Error {
+        key: Some(key),
+        message: "timer write failed".to_string(),
+    });
+    assert_eq!(
+        operation.next(IoResult::Event(Box::new(refused))),
+        Ok(Next::Done(PlacementReconcileOutcome::storage_failure()))
+    );
+}
+
+#[test]
 fn pull_retries_soon() {
     let held = HeldTopicOutcome {
         withheld: false,
