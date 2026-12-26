@@ -329,19 +329,30 @@ impl Operation for RestoreBatchOperation {
                     reads.push((WORKFLOW_TASK_KEYSPACE, task_key(self.run_id, task.task_id)));
                     tasks.push((key, task));
                 }
+                // The numbers for tasks whose own one is taken, one for each.
+                let new = (1..=tasks.len() as u64).map(|step| self.highest + step);
+                reads.extend(new.map(|id| (WORKFLOW_TASK_KEYSPACE, task_key(self.run_id, id))));
                 self.step = BackStep::Read(tasks);
                 Ok(Next::Call(IoCall::Read(reads)))
             }
             BackStep::Read(tasks) => {
                 let mut values = result.values()?.into_iter();
                 let run = values.next().flatten().ok_or(CatalogError::NotFound)?;
+                let own: Vec<_> = values.by_ref().take(tasks.len()).collect();
+                // Another restore of the run gave numbers since: look further up.
+                if let Some(taken) = values.collect::<Vec<_>>().iter().rposition(Option::is_some) {
+                    self.highest += taken as u64 + 1;
+                    return self.first();
+                }
                 let mut record = WorkflowRunRecord::from_bytes(&run)?;
                 let (mut writes, mut deletes) = (Vec::new(), Vec::with_capacity(tasks.len()));
+                let mut new = self.highest + 1..;
                 let mut used = BTreeSet::new();
-                for ((key, mut task), row) in tasks.into_iter().zip(values) {
+                for ((key, mut task), row) in tasks.into_iter().zip(own) {
                     deletes.push((RUN_LOG_KEYSPACE, key));
                     if row.is_some() || used.contains(&task.task_id) {
-                        task.task_id = self.highest + 1;
+                        let free = new.find(|id| !used.contains(id));
+                        task.task_id = free.ok_or(CatalogError::NotFound)?;
                     }
                     used.insert(task.task_id);
                     if given_number(task.task_id) {
@@ -582,4 +593,39 @@ fn adopted_record(
     task.stdout_tail.clone_from(&side.stdout_tail);
     task.stderr_tail.clone_from(&side.stderr_tail);
     task
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflows::runs::tests::{changed_task, sample_run};
+
+    // Two restores of one run may meet, so a new number is looked up before it is given.
+    #[test]
+    fn taken_number_skipped() {
+        let run = sample_run();
+        let row = Some(run.to_bytes().unwrap().into());
+        let side = changed_task(&run, RunState::Succeeded);
+        let page = || IoResult::Page {
+            rows: vec![(Vec::new().into(), side.to_bytes().unwrap().into())],
+            next: None,
+        };
+        let taken = || Some(Vec::new().into());
+        let mut batch = RestoreBatchOperation {
+            run_id: run.run_id,
+            highest: 8,
+            step: BackStep::Page,
+        };
+        let first = batch.first().unwrap();
+        batch.next(page()).unwrap();
+        let read = IoResult::Values(vec![row.clone(), taken(), taken()]);
+        assert_eq!(batch.next(read), Ok(first));
+        batch.next(page()).unwrap();
+        let read = IoResult::Values(vec![row, taken(), None]);
+        let Ok(Next::Call(IoCall::Write(writes))) = batch.next(read) else {
+            panic!("expected the restored task");
+        };
+        let key = task_key(run.run_id, 10);
+        assert!(writes.iter().any(|(_, written, _)| *written == key));
+    }
 }

@@ -233,3 +233,21 @@ async fn database_identifiers_read() {
         );
     }
 }
+
+// An encrypted upload that nobody read yet has its size in the rows of its archive.
+#[test]
+fn pending_location_read() {
+    use aruna_core::keyspaces::PENDING_LOCATION_KEYSPACE;
+    use aruna_core::structs::storage::blob::ArchiveKey;
+
+    let actor = actor();
+    let id = Ulid::from_parts(1, 1);
+    let archive = ArchiveKey::new(id, BackendRef::node_default());
+    let created = SystemTime::UNIX_EPOCH;
+    let version = BlobVersion::pending(archive.clone(), created, actor.user_id, None);
+    let mut read = ReadOriginOperation::new(actor.realm_id, BUCKET, KEY, Some(id));
+    read.info = Some(aruna_test_harness::s3::bucket_info(id, actor.user_id));
+    read.version = Some((id, version));
+    let row = read_row(PENDING_LOCATION_KEYSPACE, archive.to_bytes());
+    assert_eq!(read.read_size(), Ok(Next::Call(row)));
+}

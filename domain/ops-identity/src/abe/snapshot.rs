@@ -234,7 +234,14 @@ impl KeyOperation {
                     .map(|r| (r.pattern.clone(), r.permission.clone())),
             );
         }
+        // A path may name every node of the group's data, and this one is one of them.
+        let every = format!(
+            "/g/{}/data/*/",
+            self.info.as_ref().ok_or(KeyError::Missing)?.group_id
+        );
+        let here = every.replace('*', &self.node.to_string());
         for (pattern, permission) in patterns {
+            let pattern = pattern.replacen(&every, &here, 1);
             let scope = match pattern.strip_suffix("**") {
                 _ if permission == Permission::DENY => continue,
                 Some(base) if !glob(base) && inner.starts_with(base) => {

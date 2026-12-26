@@ -10,7 +10,7 @@ use aruna_core::events::BlobEvent;
 use aruna_core::events::Event;
 use aruna_core::keyspaces::{
     BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BROKEN_VERSION_KEYSPACE,
-    STORAGE_BACKEND_KEYSPACE,
+    PENDING_LOCATION_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
@@ -121,24 +121,30 @@ impl CheckVersionOperation {
 
     fn handle_version(&mut self, value: Option<&[u8]>) -> Step {
         let version = value.map(BlobVersion::from_bytes).transpose()?;
-        let key = version.as_ref().and_then(|version| match &version.state {
-            BlobVersionState::Materialized { .. } => version.location_key(),
+        let read = version.as_ref().and_then(|version| match &version.state {
+            BlobVersionState::Materialized { .. } => {
+                let key = version.location_key()?.to_bytes();
+                Some(read_row(BLOB_LOCATIONS_KEYSPACE, key))
+            }
+            // An encrypted upload that nobody read yet has its archive in rows of its own.
+            BlobVersionState::PendingContent { archive, .. } => {
+                Some(read_row(PENDING_LOCATION_KEYSPACE, archive.to_bytes()))
+            }
             _ => None,
         });
         self.version = version;
-        let Some(key) = key else {
+        let Some(read) = read else {
             return self.record(CheckOutcome::Skipped);
         };
         self.state = CheckState::ReadLocation;
-        Ok(Next::Call(read_row(
-            BLOB_LOCATIONS_KEYSPACE,
-            key.to_bytes(),
-        )))
+        Ok(Next::Call(read))
     }
 
     fn handle_location(&mut self, value: Option<&[u8]>) -> Step {
         let Some(location) = value.map(BackendLocation::from_bytes).transpose()? else {
-            let outcome = match self.device {
+            let pending = (self.version.as_ref())
+                .is_some_and(|version| version.state.pending_archive().is_some());
+            let outcome = match self.device || pending {
                 true => CheckOutcome::Skipped,
                 false => CheckOutcome::Broken(BrokenReason::MissingRecord),
             };
@@ -214,6 +220,7 @@ impl Operation for CheckVersionOperation {
 mod tests {
     use super::*;
     use aruna_core::structs::checksum::HASH_BLAKE3;
+    use aruna_core::structs::storage::blob::ArchiveKey;
     use aruna_core::structs::storage::cleanup::CleanupStrategy;
     use aruna_core::structs::storage::format::{EncodingClass, StoredFormat};
     use aruna_core::structs::storage::group_backend::GroupBackendKind;
@@ -313,6 +320,34 @@ mod tests {
             outcome,
             (CheckOutcome::Broken(BrokenReason::MissingBlob), true)
         );
+    }
+
+    // The archive of an encrypted upload that nobody read yet is asked for like any other copy.
+    #[test]
+    fn pending_archive_checked() {
+        let copy = location(BackendRef::node_default());
+        let archive = ArchiveKey::of(&copy);
+        let created = SystemTime::UNIX_EPOCH;
+        let version = BlobVersion::pending(archive.clone(), created, Default::default(), None);
+        let start = || {
+            let key = VersionKey::new("b", "k", Ulid::from_bytes([2; 16]));
+            let mut operation = CheckVersionOperation::new(key, 9);
+            let _ = operation.first();
+            let turn = operation.next(read(Some(version.to_bytes().unwrap())));
+            let row = read_row(PENDING_LOCATION_KEYSPACE, archive.to_bytes());
+            assert_eq!(turn, Ok(Next::Call(row)));
+            operation
+        };
+        let mut operation = start();
+        let _ = operation.next(read(Some(copy.to_bytes().unwrap())));
+        let turn = operation.next(stat(false));
+        let broken = CheckOutcome::Broken(BrokenReason::MissingBlob);
+        assert_eq!(recorded(operation, turn), (broken, true));
+
+        // Its first read may have moved the row meanwhile.
+        let mut operation = start();
+        let turn = operation.next(read(None));
+        assert_eq!(recorded(operation, turn), (CheckOutcome::Skipped, false));
     }
 
     #[test]

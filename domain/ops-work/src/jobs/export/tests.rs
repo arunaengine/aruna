@@ -708,11 +708,17 @@ fn recognizes_identifiers() {
             file_entity(&foreign.to_w3id(), None),
             {"@id": foreign.to_string(), "@type": "File"},
             {"@id": "https://example.org/external", "@type": "File"},
+            {"@id": "#shapes", "@type": "File", "text": "<urn:a> a sh:NodeShape ."},
+            {"@id": "#linked", "@type": "File", "text": {"@id": "#shapes"}},
         ]
     });
 
     let entities = recognized_entities(&document, realm_id).unwrap();
 
+    // The content of one file is in the document, so the export has nothing to fetch for it.
+    assert_eq!(entities.len(), 5);
+    assert_eq!(entities[4].entity_id, "#linked");
+    assert_eq!(entities[4].omission, Some(ReasonCode::External));
     assert_eq!(entities[0].exact.as_ref(), Some(&arn));
     assert_eq!(entities[0].hash, Some([0x11; 32]));
     assert_eq!(entities[1].omission, None);

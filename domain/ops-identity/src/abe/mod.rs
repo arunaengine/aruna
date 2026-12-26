@@ -125,6 +125,8 @@ pub struct KeyOperation {
     groups: Vec<u64>,
     group_epoch: Option<u64>,
     listed: Vec<(String, Ulid)>,
+    /// The prefix whose current objects are scanned.
+    heads: Key,
     opened: Vec<Ulid>,
     reused: bool,
     more: bool,
@@ -252,7 +254,7 @@ impl Operation for KeyOperation {
                 result.done()?;
                 self.flush()
             }
-            State::Heads => self.heads_read(outside_answer(result)?.page()?.0),
+            State::Heads => self.heads_read(outside_answer(result)?.page()?),
             State::Writes => self.writes_read(outside_answer(result)?.values()?),
             State::Envelopes => self.envelopes_read(outside_answer(result)?.values()?),
         }
@@ -285,6 +287,7 @@ impl KeyOperation {
             groups: Vec::new(),
             group_epoch: None,
             listed: Vec::new(),
+            heads: Key::from(Vec::new()),
             opened: Vec::new(),
             reused: false,
             more: false,

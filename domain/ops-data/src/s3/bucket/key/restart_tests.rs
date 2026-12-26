@@ -124,6 +124,20 @@ impl Log {
     }
 }
 
+// An unlock ends in the millisecond in which it began, and its outcome sorts before its intent.
+#[test]
+fn outcome_precedes_intent() {
+    let mut log = Log::default();
+    let at = (1, session(1));
+    let intent = log.intent(AuditAction::Unlock, at, None);
+    let applied = (AuditOutcome::Applied, intent);
+    log.outcome(AuditAction::Unlock, at, applied, None);
+    log.records[1].event_id = Ulid::from_parts(AT, 1);
+    log.records[1].sequence = Some(intent);
+    log.applied(AuditAction::Lock, at, None);
+    assert!(log.open().is_empty());
+}
+
 /// Starts a scan of the bucket settings `buckets` and answers the settings page.
 fn scanned(buckets: Vec<(Vec<u8>, Vec<u8>)>) -> (RestartScanOperation, Step) {
     let mut operation = RestartScanOperation::new(NOW, RealmId::from_bytes([1; 32]));

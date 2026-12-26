@@ -15,11 +15,16 @@ pub(crate) const FJALL_MARKER: &str = "version";
 
 /// The layout number of the stopped node's database at `database_path`, without creating one.
 pub(crate) fn read_layout(database_path: &str) -> Result<Option<u32>, ExplorerError> {
-    if !Path::new(database_path).join(FJALL_MARKER).is_file() {
+    stored_layout(&open_database(database_path)?)
+}
+
+/// Opens the stopped node's database at `database_path`. Fjall would create a missing one.
+pub(crate) fn open_database(database_path: &str) -> Result<OptimisticTxDatabase, ExplorerError> {
+    let path = Path::new(database_path);
+    if !path.join(FJALL_MARKER).is_file() {
         return Err(ExplorerError::MissingDatabase(database_path.to_string()));
     }
-    let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
-    stored_layout(&db)
+    Ok(OptimisticTxDatabase::builder(path).open()?)
 }
 
 /// The stored layout number, or `None` when the database holds none yet.
