@@ -98,14 +98,20 @@ fn moved_dataset_fails() {
 // One that was edited after it took the update keeps the files of the pull.
 #[test]
 fn edited_dataset_finishes() {
-    let mut update = updating(UpdateStep::Current);
-    let file = entry_location(&update.run.spec, &entry("a")).to_url();
-    let edited = format!(r#"{{"@id": "ni:///1", "https://schema.org/contentUrl": "{file}"}}"#);
-    let answer = child(Ok::<_, TransferError>((edited, Ulid::from_parts(2, 2))));
-    let Ok(Next::Done(checkpoint)) = update.next(answer) else {
-        panic!("a rollback would delete the files");
-    };
-    assert!(checkpoint.created && !rollback_required(&checkpoint));
+    let file = entry_location(&run().spec, &entry("a")).to_url();
+    let address = format!(r#"{{"@id": "ni:///1", "https://schema.org/contentUrl": "{file}"}}"#);
+    let version = format!(
+        r#"{{"@id": "https://w3id.org/{}", "https://schema.org/name": "A"}}"#,
+        entry("a").version_id
+    );
+    for edited in [address, version] {
+        let mut update = updating(UpdateStep::Current);
+        let answer = child(Ok::<_, TransferError>((edited, Ulid::from_parts(2, 2))));
+        let Ok(Next::Done(checkpoint)) = update.next(answer) else {
+            panic!("a rollback would delete the files");
+        };
+        assert!(checkpoint.created && !rollback_required(&checkpoint));
+    }
 }
 
 // A holder that refuses the base revision reports the conflict in plain words.

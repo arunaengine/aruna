@@ -335,7 +335,7 @@ enum UpdateStep {
 pub(super) struct UpdateDatasetOperation {
     run: ImportRun,
     checkpoint: ImportCheckpoint,
-    /// The addresses of the files this pull wrote. No file was there before.
+    /// The addresses and versions of the files this pull wrote. No file was there before.
     written: Vec<String>,
     base: Option<Ulid>,
     step: UpdateStep,
@@ -344,7 +344,13 @@ pub(super) struct UpdateDatasetOperation {
 impl UpdateDatasetOperation {
     pub(super) fn new(run: ImportRun, checkpoint: ImportCheckpoint, plan: &ImportPlan) -> Self {
         let written = (plan.entries.iter())
-            .map(|entry| serde_json::json!(entry_location(&run.spec, entry).to_url()).to_string())
+            .flat_map(|entry| {
+                let address = entry_location(&run.spec, entry).to_url();
+                [
+                    serde_json::json!(address).to_string(),
+                    entry.version_id.to_string(),
+                ]
+            })
             .collect();
         Self {
             run,
