@@ -21,7 +21,8 @@ use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     DOCUMENT_IRI_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE,
-    IRI_INDEX_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+    HIDDEN_RECORD_KEYSPACE, IRI_INDEX_KEYSPACE, LEFT_RECORD_KEYSPACE,
+    MATERIALIZATION_CAPTURE_KEYSPACE, NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
     SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
@@ -33,24 +34,29 @@ use aruna_core::metadata::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW, SourceEvent};
 use aruna_core::row_plan::PlanOperation;
+use aruna_core::shard_records::leave_records;
 use aruna_core::storage_entries::{
-    document_lifecycle_key, iri_reference_key, pending_projection_target, shard_revision_read,
-    shard_revision_value,
+    document_lifecycle_key, iri_reference_key, lifecycle_revision_change,
+    pending_projection_target, shard_revision_read, shard_revision_value,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{
     DocumentClass, FIRST_GRANTABLE_HANDLE, HANDLE_RANGE_SIZE, HandleRange, PlacementBinding,
-    PlacementScope,
+    PlacementRef, PlacementScope,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::structured_id::PlacementHandle;
 use aruna_core::time::unix_timestamp_millis;
+use aruna_core::types::Key;
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::shard::records::ShardRecordsOperation;
 use aruna_rdf_graph::{GraphHandle, GraphOptions};
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::{run_between, scan_prefix, send_metadata_effect, test_context};
+use aruna_runner::testing::{
+    run_between, scan_prefix, send_metadata_effect, test_context, write_entries,
+};
 use aruna_storage::storage::memory::MemoryStorage;
 use ulid::Ulid;
 
@@ -69,6 +75,7 @@ use super::projection::DrainProjectionOperation;
 use super::prune_queue::PruneBatchOperation;
 use super::raw_events::{RawEventsOperation, RawLoadBudget};
 use super::raw_revision::created_raw_state;
+use super::record_reads::DocumentRecordOperation;
 use super::revision_read::{RawStateOperation, RawViewOperation};
 use super::update_document::{UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation};
 use super::update_entry::{ReadyBaseOperation, UpdateEntryOperation};
@@ -730,6 +737,32 @@ impl Holder {
         }
     }
 
+    /// Moves the registry record aside, as a node does that left the shard of the document.
+    async fn leave_shard(&self, document_id: Ulid) {
+        let read = DocumentRecordOperation::new(document_id);
+        let Some(record) = drive(read, &self.context).await.unwrap() else {
+            return;
+        };
+        let bytes = postcard::to_allocvec(&record).unwrap().into();
+        let held = (NODE_STATE_KEYSPACE, Key::default(), None);
+        let left = leave_records(held, &[(record, bytes)]);
+        let deletes = StorageEffect::BatchDelete {
+            deletes: left.deletes,
+            txn_id: None,
+        };
+        let storage = &self.context.storage_handle;
+        storage.send_storage_effect(deletes).await;
+        write_entries(storage, left.writes).await;
+    }
+
+    /// Enters what lies aside of the shard, as a node does that holds it again.
+    async fn enter_shard(&self, placement: PlacementRef) {
+        let enter = ShardRecordsOperation::new(realm_id(), placement);
+        drive(enter, &self.context)
+            .await
+            .expect("the shard is entered");
+    }
+
     async fn check_deleted(&self, document_id: Ulid) {
         let view = drive(RawViewOperation::revision(document_id), &self.context).await;
         assert_eq!(view, Ok((None, None)));
@@ -774,8 +807,9 @@ fn below(random: &mut u64, bound: usize) -> usize {
 }
 
 /// Lets two holders create, change, show, hide and delete documents while their events reach
-/// each other in any order, and checks both once nothing is on its way.
-async fn follow(seed: u64) {
+/// each other in any order, and checks both once nothing is on its way. Answers for each document
+/// with a deletion whether it is hidden in the end.
+async fn follow(seed: u64) -> Vec<bool> {
     let mut random = seed;
     let mut holders = [Holder::new(1).await, Holder::new(2).await];
     let mut created = 0;
@@ -827,6 +861,9 @@ async fn follow(seed: u64) {
     }
     let listed = settle(&mut holders).await;
     assert!(listed > 0, "the documents refer to nothing");
+    let known = holders[0].histories.values();
+    let deleted = known.filter(|history| history.deleted.is_some());
+    deleted.map(History::is_hidden).collect()
 }
 
 /// Delivers every event and empties the queues, then checks both holders and answers how many
@@ -1128,12 +1165,132 @@ async fn one_create_wins() {
     assert!(at > 0, "a received create makes no storage call");
 }
 
+// A user saves and deletes at once, so the edit is stored but not built. The deletion had seen it all
+// the same, and the document stays hidden on both holders, whichever event comes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unbuilt_edit_seen() {
+    for deletion_first in [false, true] {
+        let (mut holders, document_id) = sharing().await;
+        holders[1].work().await;
+        assert!(holders[0].update(document_id, None, 4).await);
+        holders[0].delete(document_id).await;
+        let mut messages = holders[0].published().await;
+        assert_eq!(messages.len(), 2);
+        if deletion_first {
+            messages.reverse();
+        }
+        for message in &messages {
+            assert!(!holders[1].take(message, true).await);
+        }
+        settle(&mut holders).await;
+        for holder in &holders {
+            assert!(holder.live().is_empty(), "the own edit brought it back");
+        }
+    }
+}
+
+/// What happens to a holder whose shard comes and goes around a deletion and a change that it had
+/// not seen.
+#[derive(Clone, Copy, Debug)]
+enum Move {
+    Delete,
+    Change,
+    Leave,
+    Enter,
+}
+
+// A document is hidden and its shard is away, both at once and in any order. The return of the
+// shard shows nothing of it, and the change that nobody had seen brings it back whole, also when it
+// arrives while the shard is away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hidden_outlasts_moves() {
+    use Move::{Change, Delete, Enter, Leave};
+    let orders: [&[Move]; 4] = [
+        &[Delete, Leave, Enter, Change],
+        &[Delete, Leave, Change, Leave, Enter],
+        &[Leave, Delete, Enter, Change],
+        &[Leave, Delete, Change, Leave, Enter],
+    ];
+    // The change is a public one of a part, or a private save of the whole. In the last case the
+    // document was closed before, which the author of the public change of a part did not know.
+    let cases = [(false, false), (true, false), (false, true)];
+    let cases = cases
+        .into_iter()
+        .flat_map(|case| orders.map(|order| (order, case)));
+    for (order, (private, was_closed)) in cases {
+        let ([mut deleter, mut holder], document_id) = sharing().await;
+        holder.work().await;
+        let mut author = Holder::new(1).await;
+        let create = holder.histories[&document_id].create.clone().unwrap();
+        let placement = create.record.placement;
+        let created = MetadataLifecycleRecord::for_event(create, None);
+        author
+            .take(&message_of(created, node(1), placement), true)
+            .await;
+        author.work().await;
+        author.published().await;
+        let (public, number) = match private {
+            true => (Some(false), 3),
+            false => (None, 4),
+        };
+        assert!(author.update(document_id, public, number).await);
+        let change = author.published().await.remove(0);
+        if was_closed {
+            assert!(deleter.update(document_id, Some(false), 3).await);
+            let closing = deleter.published().await.remove(0);
+            assert!(!holder.take(&closing, true).await);
+            holder.work().await;
+        }
+        deleter.delete(document_id).await;
+        let deletion = deleter.published().await.remove(0);
+
+        for step in order {
+            match step {
+                Delete => assert!(!holder.take(&deletion, true).await, "{order:?}"),
+                Change => assert!(!holder.take(&change, true).await, "{order:?}"),
+                Leave => holder.leave_shard(document_id).await,
+                Enter => holder.enter_shard(placement).await,
+            }
+            holder.work().await;
+            if holder.histories[&document_id].is_hidden() {
+                holder.check().await;
+            }
+        }
+        for space in [LEFT_RECORD_KEYSPACE, HIDDEN_RECORD_KEYSPACE] {
+            assert!(holder.rows(space, &[]).await.is_empty(), "{order:?}");
+        }
+        assert_eq!(holder.live(), [document_id], "{order:?}");
+        holder.check().await;
+    }
+}
+
+/// `record` as the node `author` publishes it.
+fn message_of(record: MetadataLifecycleRecord, author: NodeId, placement: PlacementRef) -> Message {
+    let change = lifecycle_revision_change(&record, author, placement);
+    let event = DocumentEvent::Upsert {
+        event_id: record.event_id(),
+        target: DocumentTarget::MetadataDocumentLifecycle {
+            document_id: record.document_id(),
+        },
+        bytes: postcard::to_allocvec(&record).unwrap(),
+        change,
+    };
+    Message {
+        record,
+        change,
+        events: vec![event],
+    }
+}
+
 // Random creates, changes, visibility changes and deletes on two holders, whose events arrive in
 // any order, leave every reader with the answer the history gives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn readers_follow_history() {
+    let mut ends = Vec::new();
     for seed in 1..=16 {
         println!("seed {seed}");
-        follow(seed).await;
+        ends.extend(follow(seed).await);
     }
+    // Some of the deleted documents stay hidden, and some outlive their deletion.
+    assert!(ends.contains(&true) && ends.contains(&false), "{ends:?}");
 }

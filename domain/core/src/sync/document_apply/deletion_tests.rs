@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 
+use craqle::{ActorId, GraphId, GraphReplicaSnapshot, VectorClock};
 use ulid::Ulid;
 
 use super::create::{CreateBatchPlan, PendingCreateApply};
@@ -462,4 +463,49 @@ fn deletion_told_once() {
     holder.receive(&upsert(unseen[1].clone()));
     assert!(!holder.is_deleted());
     assert_eq!(told(&holder).len(), 1);
+}
+
+/// A checkpoint of what `clock` holds, by a node itself unless a user stated the graph anew.
+fn checkpoint(at: u64, user_id: UserId, clock: VectorClock) -> MetadataEventRecord {
+    let snapshot = GraphReplicaSnapshot {
+        graph: GraphId::new(&create().record.graph_iri),
+        clock,
+        quads: Vec::new(),
+    };
+    MetadataEventRecord {
+        user_id,
+        payload: MetadataEventPayload::Checkpoint {
+            snapshot: Some(Box::new(snapshot)),
+        },
+        ..edit(7, at)
+    }
+}
+
+// A checkpoint that a node writes itself is no change of its own, so it brings nothing back. The
+// graph that the migration states for an old edit is one, and a public checkpoint shows the edits
+// it holds to whoever deletes, also when they never arrived alone.
+#[test]
+fn checkpoints_revive_nothing() {
+    let held = edit(3, 25);
+    let clock = VectorClock([(ActorId::from_bytes([3; 32]), 1)].into());
+    let automatic = checkpoint(50, UserId::nil(realm()), clock.clone());
+    let delete = deletion(40, [&create()]);
+    agree(
+        &[upsert(create()), delete.clone(), upsert(automatic.clone())],
+        false,
+    );
+
+    let user_id = UserId::local(Ulid::from_parts(3, 3), realm());
+    let restated = checkpoint(50, user_id, clock.clone());
+    agree(&[upsert(create()), delete, upsert(restated.clone())], true);
+    let seen = deletion(60, [&create(), &restated]);
+    agree(&[upsert(create()), upsert(restated), seen], false);
+
+    let seen = deletion(60, [&create(), &automatic]);
+    agree(&[upsert(create()), upsert(held.clone()), seen], false);
+    // The graph of a private one is not joined, so nobody saw what it holds.
+    let mut private = automatic;
+    private.record.public = false;
+    let unseen = deletion(60, [&create(), &private]);
+    agree(&[upsert(create()), upsert(held), unseen], true);
 }
