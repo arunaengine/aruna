@@ -177,3 +177,19 @@ fn spent_deadline_stops() {
     assert!(matches!(ask(9), Ok(Next::Call(IoCall::Child(_)))));
     assert_eq!(ask(10), Ok(Next::Done((SetAnswer::Unknown, 0))));
 }
+
+// A copy that is still filling answers for no file and serves none.
+#[test]
+fn filling_copy_excluded() {
+    use aruna_core::structs::storage::distribution::snapshot::RangeFill;
+
+    let mut snapshot = ready_set();
+    snapshot.lifecycle.fills.push(RangeFill {
+        fill_id: member(9),
+        range_id: snapshot.config.ranges[0].range_id,
+        member_id: member(2),
+        admitted: false,
+    });
+    assert!(!super::holds_every_range(&snapshot, secret(2).public()));
+    assert_eq!(range_holders(&snapshot, "a"), vec![secret(1).public()]);
+}
