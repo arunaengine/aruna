@@ -17,6 +17,7 @@ use aruna_core::types::{GroupId, Key};
 use aruna_workflow_contract::message::LogStream;
 use ulid::Ulid;
 
+use super::control::may_follow;
 use super::events::LISTED_TASKS;
 use super::{RunAccessOperation, RunTasksOperation, access_of, creator_auth, tasks_answer};
 use crate::workflows::inspect::{Facet, FacetValue, InspectOperation};
@@ -168,6 +169,8 @@ pub struct RunSnapshot {
     pub listed: BTreeMap<String, Vec<WorkflowTaskRecord>>,
     /// The caller may change the run: cancel, delete, resume or repeat it.
     pub writable: bool,
+    /// The caller may resume the run once it has ended.
+    pub resumable: bool,
 }
 
 /// Reads a run for its page: the record with its step counts, and the tasks of small steps.
@@ -177,6 +180,7 @@ pub struct RunSnapshotOperation {
     run_id: Ulid,
     record: Option<WorkflowRunRecord>,
     writable: bool,
+    resumable: bool,
 }
 
 impl RunSnapshotOperation {
@@ -186,6 +190,7 @@ impl RunSnapshotOperation {
             run_id,
             record: None,
             writable: false,
+            resumable: false,
         }
     }
 }
@@ -203,12 +208,14 @@ impl Operation for RunSnapshotOperation {
         let Some(record) = self.record.take() else {
             let (record, access) = access_of(result)?;
             self.writable = access.write;
+            self.resumable = access.write && may_follow(&record, &self.auth);
             let small = record.steps.iter().any(|step| step.total() <= LISTED_TASKS);
             if !small {
                 return Ok(Next::Done(RunSnapshot {
                     record,
                     listed: BTreeMap::new(),
                     writable: self.writable,
+                    resumable: self.resumable,
                 }));
             }
             self.record = Some(record);
@@ -226,11 +233,11 @@ impl Operation for RunSnapshotOperation {
                 listed.entry(task.step.clone()).or_default().push(task);
             }
         }
-        let writable = self.writable;
         Ok(Next::Done(RunSnapshot {
             record,
             listed,
-            writable,
+            writable: self.writable,
+            resumable: self.resumable,
         }))
     }
 

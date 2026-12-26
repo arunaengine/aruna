@@ -201,6 +201,9 @@ pub struct RunProvenanceBody {
 pub struct RunSnapshotBody {
     #[serde(flatten)]
     pub run: WorkflowRunBody,
+    /// The caller may resume the run once it has ended. The resume checks its inputs, its output
+    /// bucket and this node again.
+    pub resumable: bool,
     pub steps: Vec<StepSummaryBody>,
     #[schema(value_type = Option<Object>)]
     pub values: Option<Value>,
@@ -487,6 +490,7 @@ impl From<RunSnapshot> for RunSnapshotBody {
                 writable: Some(snapshot.writable),
                 ..WorkflowRunBody::from(record)
             },
+            resumable: snapshot.resumable,
             steps,
             values: serde_json::from_str(&record.values_json).ok(),
             inputs: (record.inputs_json.as_deref())

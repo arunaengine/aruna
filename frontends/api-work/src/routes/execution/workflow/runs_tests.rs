@@ -552,6 +552,72 @@ async fn fetch(
     (status, headers, body)
 }
 
+// The snapshot says of each caller what a resume answers: a run with personal secrets goes on
+// only for its creator, any other run for everyone who may change it.
+#[tokio::test]
+async fn snapshot_names_resume() {
+    use aruna_core::keyspaces::{AUTH_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
+    use aruna_core::structs::execution::workflow_run::{
+        WorkflowSecretBinding, WorkflowSecretScope, run_key,
+    };
+    use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+    use aruna_ops_work::workflows::runs::reads::RunSnapshotOperation;
+    let node = node(Some(Arc::new(Scripted))).await;
+    let workflow_id = workflow(&node).await;
+    let (owner, member) = (node.owner.clone(), node.stranger.clone());
+    let context = node.state.get_ctx();
+    let actor = Actor {
+        node_id: node.state.get_node_id(),
+        user_id: owner.user_id,
+        realm_id: owner.realm_id,
+    };
+    let mut group =
+        GroupAuthorizationDocument::default_group_doc(owner.user_id, owner.realm_id, node.group_id);
+    for role in group.roles.values_mut() {
+        role.assigned_users.insert(member.user_id);
+    }
+    let (key, row) = (node.group_id.to_bytes(), group.to_bytes(&actor).unwrap());
+    write_doc(&context, AUTH_KEYSPACE, key.into(), row.into()).await;
+
+    for (scope, shared) in [
+        (WorkflowSecretScope::Group, true),
+        (WorkflowSecretScope::User, false),
+    ] {
+        let start = ("POST", "/compute/workflow-runs");
+        let body = Some(run_body(&node, &workflow_id, "Hola"));
+        let (_, text) = send(&node, &owner, start, &[], body).await;
+        let run_id = json_of(&text)["run_id"].as_str().unwrap().to_owned();
+        let path = format!("/compute/workflow-runs/{run_id}");
+        let cancel = format!("{path}/cancel");
+        let (status, _) = send(&node, &owner, ("POST", &cancel), &[], None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let read = RunSnapshotOperation::new(&owner, run_id.parse().unwrap());
+        let mut record = aruna_runner::driver::drive(read, &context)
+            .await
+            .unwrap()
+            .record;
+        let binding = WorkflowSecretBinding {
+            scope,
+            name: "deploy-key".to_owned().try_into().unwrap(),
+            field: None,
+        };
+        record.secrets.insert("KEY".into(), binding);
+        let (key, row) = (run_key(record.run_id), record.to_bytes().unwrap());
+        write_doc(&context, WORKFLOW_RUN_KEYSPACE, key, row.into()).await;
+
+        for (caller, resumable) in [(&member, shared), (&owner, true)] {
+            let (_, snapshot) = send(&node, caller, ("GET", &path), &[], None).await;
+            let snapshot = json_of(&snapshot);
+            let resume = format!("{path}/resume");
+            let (status, answer) = send(&node, caller, ("POST", &resume), &[], None).await;
+            assert_eq!(status != StatusCode::FORBIDDEN, resumable, "{answer}");
+            assert_eq!(snapshot["writable"], true);
+            assert_eq!(snapshot["resumable"], resumable, "{scope:?} secret");
+            assert!(!snapshot.to_string().contains("deploy-key"));
+        }
+    }
+}
+
 // Resume, repeat and the crate wait for the end of a run; every report answers from the run's
 // records without a coordinator, `compare` is its own route, and the report is a file to save.
 #[tokio::test]
