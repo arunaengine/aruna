@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use aruna_api::routes::info::{RealmQuotaConfig, RealmQuotaOverride};
 use aruna_core::keyspaces::{BLOB_CLEANUP_KEYSPACE, NFS_STATE_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::AuthContext;
@@ -14,27 +15,29 @@ use aruna_core::structs::storage::vfs::{
     StageBase, VfsBootState, VfsKey, VfsRecord,
 };
 use aruna_core::vfs_effects::{ShareMode, VfsEffect, VfsEvent, VfsProtocol};
-use aruna_nfs::{NfsBackend, ObjectRef};
+use aruna_nfs::{NfsBackend, NfsStat4, ObjectRef};
 use aruna_ops_data::s3::object::put::{PreparePutInput, PreparePutOperation, PutObjectConfig};
 use aruna_ops_data::vfs::io::{OpenInput, OpenResult, StageChange, WriteInput, WriteStable};
 use aruna_ops_data::vfs::mutate::RenameInput;
 use aruna_ops_data::vfs::publish::PublishInput;
 use aruna_ops_data::vfs::{
-    BucketScopeOperation, InstanceTarget, LookupInstanceOperation, VfsAccessContext, VfsError,
-    VfsOpenOperation, VfsPublishOperation, VfsRenameOperation, VfsWriteOperation, stage_scope,
+    BucketScopeOperation, DrainClosesOperation, InstanceTarget, LookupInstanceOperation,
+    SweepVfsOperation, VfsAccessContext, VfsError, VfsOpenOperation, VfsPublishOperation,
+    VfsRenameOperation, VfsWriteOperation, stage_scope,
 };
 use aruna_runner::driver::{chunked_body, drive, node_routing};
 use aruna_runner::testing::{read_value, scan_prefix, write_value};
 use aruna_smb::{ArunaSmbBackend, Disposition, ObjectKind, OpenRequest, Scope, SmbBackend};
 use aruna_smb::{BackendError, WriteMode, WriteRequest};
 use futures_util::FutureExt;
+use reqwest::StatusCode;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use ulid::Ulid;
 
 use super::shared_mounts::{checkpoints, cold_start, kept_stages, nfs_writer, smb_edit};
 use super::smb_client::WRITER;
-use super::{BUCKET, HostKey, Mounts, drop_publishing};
+use super::{BUCKET, HostKey, Mounts, answered, drop_publishing};
 use crate::shared::{TestResult, WAIT_CAP, wait_until};
 
 /// A mounted bucket, a write whose bytes wait until the test lets them go, and another person
@@ -776,4 +779,140 @@ async fn dropped_open_steps(mounts: &Mounts) -> TestResult<()> {
         saved.is_ok_and(|saved| saved == b"EDIT! version") && slow.settled().await
     })
     .await
+}
+
+pub(super) async fn set_group_quota(mounts: &Mounts, quota_bytes: Option<u64>) -> TestResult<()> {
+    let quota = RealmQuotaConfig {
+        default_quota_bytes: None,
+        grace_factor_percent: 100,
+        warn_threshold_percent: 85,
+        group_overrides: vec![RealmQuotaOverride {
+            group_id: mounts.group_id.clone(),
+            quota_bytes,
+            grace_factor_percent: quota_bytes.map(|_| 100),
+            count_replicas: None,
+        }],
+        groups_per_user: Some(3),
+        group_cap_overrides: Vec::new(),
+        devices_per_user: None,
+        device_request_rate: None,
+        device_concurrent_pulls: None,
+        count_replicas: false,
+    };
+    let route = format!("{}/api/v1/system/realm/quota", mounts.seed.base_url);
+    let request = reqwest::Client::new()
+        .put(route)
+        .bearer_auth(&mounts.token)
+        .json(&quota);
+    answered(request, StatusCode::OK).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn quota_close_survives() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = quota_close_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// A full group quota refuses the last dirty SMB close with DiskFull while keeping the written
+/// bytes in a durable checkpoint that publishes once quota is freed.
+async fn quota_close_steps(mounts: &Mounts) -> TestResult<()> {
+    let slow = SlowCopy::new(mounts).await?;
+    let file = slow.create("draft.bin", b"saved").await?;
+    set_group_quota(mounts, Some(1)).await?;
+    let (smb, scope) = &slow.other;
+    assert_eq!(smb.close(scope, file).await, Err(BackendError::DiskFull));
+    let dir = mounts.seed.vfs_stage.as_ref().ok_or("no stage folder")?;
+    let (context, report) = cold_start(mounts, dir).await?;
+    assert!(report.corrupt.is_empty(), "{report:?}");
+    let kept = checkpoints(dir)?
+        .into_iter()
+        .any(|(path, _)| std::fs::read(path).is_ok_and(|bytes| bytes == b"saved"));
+    assert!(kept, "the full-quota close left no checkpoint");
+    set_group_quota(mounts, None).await?;
+    let serving = (mounts.seed.net.node_id(), mounts.seed.realm_id);
+    let routing = node_routing(&context);
+    wait_until("the queued close publishes", WAIT_CAP, || async {
+        let now_ms = aruna_clock::unix_timestamp_millis();
+        let drain =
+            DrainClosesOperation::for_scope(slow.scope.clone(), now_ms, serving, routing.clone());
+        let _ = drive(drain, &context).await;
+        mounts.exists("draft.bin").await
+    })
+    .await?;
+    assert_eq!(mounts.get("draft.bin").await?, b"saved");
+    Ok(())
+}
+
+#[tokio::test]
+async fn quota_edit_survives() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = quota_edit_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// An SMB edit over an existing NFS checkpoint whose close hits full group quota seals the newer
+/// bytes before rescheduling, so a restart before the retry is due keeps and publishes them.
+async fn quota_edit_steps(mounts: &Mounts) -> TestResult<()> {
+    let dir = mounts.seed.vfs_stage.as_ref().ok_or("no stage folder")?;
+    mounts.put("shared.txt", b"first version").await?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let context = mounts.seed.context.clone();
+    let (nfs, caller, object, owner) =
+        nfs_writer(mounts, context.clone(), &mount, Some(b"saved")).await?;
+    set_group_quota(mounts, Some(1)).await?;
+    assert_eq!(
+        nfs.close(&caller, object, &owner).await,
+        Err(NfsStat4::QuotaExceeded)
+    );
+    let (smb, scope) = mounts.smb_caller(context).await?;
+    let handle = smb_edit(&smb, &scope, "shared.txt", (6, b"EDIT")).await?;
+    assert_eq!(smb.close(&scope, handle).await, Err(BackendError::DiskFull));
+    let (fresh, report) = cold_start(mounts, dir).await?;
+    assert_eq!(
+        (report.corrupt.is_empty(), report.restored),
+        (true, 1),
+        "{report:?}"
+    );
+    let kept = checkpoints(dir)?
+        .into_iter()
+        .any(|(path, _)| std::fs::read(path).is_ok_and(|bytes| bytes == b"saved EDITion"));
+    assert!(kept, "the restart lost the newer quota-blocked edit");
+    set_group_quota(mounts, None).await?;
+    let serving = (mounts.seed.net.node_id(), mounts.seed.realm_id);
+    let now_ms = aruna_clock::unix_timestamp_millis();
+    let sweep = SweepVfsOperation::new(
+        now_ms + 60 * 60 * 1000,
+        None,
+        Some(serving),
+        node_routing(&fresh),
+    );
+    drive(sweep, &fresh).await?;
+    assert_eq!(mounts.get("shared.txt").await?, b"saved EDITion");
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_close_survives() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result: TestResult<_> = async {
+        let slow = SlowCopy::new(&mounts).await?;
+        let file = slow.create("draft.bin", b"saved").await?;
+        mounts.revoke_key().await?;
+        let (smb, scope) = &slow.other;
+        let refused = smb.close(scope, file).await.is_err();
+        let dir = mounts.seed.vfs_stage.as_ref().ok_or("no stage folder")?;
+        let _ = cold_start(&mounts, dir).await?;
+        let kept = checkpoints(dir)?
+            .into_iter()
+            .any(|(file, _)| std::fs::read(file).is_ok_and(|bytes| bytes == b"saved"));
+        Ok((refused, kept))
+    }
+    .await;
+    mounts.shutdown().await;
+    assert_eq!(result?, (true, true));
+    Ok(())
 }
