@@ -91,6 +91,7 @@ impl ArunaSmbBackend {
             read_only: true,
             capacity: total,
             available: 0,
+            incarnation: None,
         })
     }
 
@@ -178,6 +179,10 @@ impl ArunaSmbBackend {
         open: &ViewOpen,
     ) -> Result<FileInfo, BackendError> {
         let view = self.view(&scope.credential, open.job).await?;
+        let node = view.node(&open.path).ok_or(BackendError::NotFound)?;
+        if !self.node_shows(&view, node).await? {
+            return Err(BackendError::NotFound);
+        }
         self.entry_info(&view, open)
     }
 
@@ -195,6 +200,9 @@ impl ArunaSmbBackend {
         }
         let view = self.view(&scope.credential, open.job).await?;
         let entry = view.entry(&open.path).ok_or(BackendError::NotFound)?;
+        if !self.shows(&view, entry).await? {
+            return Err(BackendError::NotFound);
+        }
         let size = entry.captured.bytes;
         let end = offset.saturating_add(u64::from(length)).min(size);
         if offset >= end {

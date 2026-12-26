@@ -389,7 +389,12 @@ impl<B: SmbBackend> Connection<B> {
             .state
             .lock()
             .tree(context.session_id, context.tree_id)?;
-        Ok((Scope { credential, share }, grant))
+        let scope = Scope {
+            credential,
+            share,
+            incarnation: grant.incarnation,
+        };
+        Ok((scope, grant))
     }
 
     async fn create(self: &Arc<Self>, element: &Element, context: Context) -> Outcome {

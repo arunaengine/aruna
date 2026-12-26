@@ -618,7 +618,11 @@ impl ArunaSmbBackend {
             Resolution::Missing(key) => (key, false),
         };
         if to == open.key {
-            let delete = VfsRequest::new(VfsAccess::Delete, &open.bucket, Some(&open.key));
+            let target = match open.kind {
+                HandleKind::File => open.key.clone(),
+                HandleKind::Directory => marker_key(&open.key),
+            };
+            let delete = VfsRequest::new(VfsAccess::Delete, &open.bucket, Some(&target));
             return match self.allows(&context, delete).await? {
                 true => Ok(()),
                 false => Err(BackendError::Denied),
