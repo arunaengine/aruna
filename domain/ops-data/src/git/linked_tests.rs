@@ -239,11 +239,12 @@ fn links_readable_files() {
 fn version_leaves_path() {
     let document = dataset();
     let place = DatasetLocation::default_for(document.group_id, document.document_id);
-    let name = format!("s3://{}/{}", place.bucket, place.key("data/c.csv"));
+    let name = format!("s3://{}/{}", place.bucket, place.key("c.csv"));
     let version = |index: u128| format!("{name}?versionId={}", Ulid::from(index));
     for (ids_named, plain) in [
         (vec![version(3), version(4)], 0),
         (vec![version(3), name.clone(), version(4)], 1),
+        (vec![version(3), "s3://other/run/c.csv".to_string()], 1),
     ] {
         let files: Vec<_> = (ids_named.iter())
             .map(|id| serde_json::json!({"@id": id, "@type": "File"}))
@@ -252,8 +253,13 @@ fn version_leaves_path() {
         let mut links = linked(ids(), &document, &graph.to_string(), &auth());
         links.first().unwrap();
         links.next(location_answer()).unwrap();
+        // The key gives a file outside the dataset its name.
+        let stored = StoredObject {
+            key: "run/c.csv".to_string(),
+            ..object(node(1))
+        };
         let results = (ids_named.iter())
-            .map(|_| ChildOutcome::new(Ok::<_, GitError>(object(node(1)))))
+            .map(|_| ChildOutcome::new(Ok::<_, GitError>(stored.clone())))
             .map(|outcome| GroupResult::Done(Box::new(Event::Child(outcome))))
             .collect();
         let finished = IoResult::Group(GroupEvent::Finished { results });
@@ -264,7 +270,7 @@ fn version_leaves_path() {
             .iter()
             .map(|file| file.path.clone().unwrap())
             .collect();
-        assert_eq!(paths[plain], "data/c.csv");
+        assert_eq!(paths[plain], "c.csv");
         let distinct: std::collections::BTreeSet<_> = paths.iter().collect();
         assert_eq!(distinct.len(), ids_named.len());
     }

@@ -217,13 +217,6 @@ impl LinkedOperation {
                 object,
             });
         }
-        // A named version takes the plain name only while no other file has it.
-        let mut taken: HashSet<_> = linked.iter().filter_map(|file| file.path.clone()).collect();
-        for (at, path) in versioned {
-            if taken.insert(path.clone()) {
-                linked[at].path = Some(path);
-            }
-        }
         let storage_key = |linked: &LinkedObject| aruna_core::archive_path::StorageKey {
             bucket: linked.object.bucket.clone(),
             key: linked.object.key.clone(),
@@ -240,6 +233,13 @@ impl LinkedOperation {
                     .path(&source)
                     .unwrap_or_else(|| synthesized_path(linked.object.blake3, &linked.entity)),
             );
+        }
+        // A named version takes the plain name only while no other file has it.
+        let mut taken: HashSet<_> = linked.iter().filter_map(|file| file.path.clone()).collect();
+        for (at, path) in versioned {
+            if taken.insert(path.clone()) {
+                linked[at].path = Some(path);
+            }
         }
         Ok(Next::Done(linked))
     }
