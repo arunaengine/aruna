@@ -4,13 +4,15 @@
 
 use crate::compute::SecretBytes;
 use crate::errors::ConversionError;
+use crate::id::NodeId;
 use crate::node::vault::{VaultEntry, VaultPurpose};
 use crate::structs::storage::cleanup::CleanupStrategy;
 use crate::structs::storage::overflow::BucketLimits;
+use crate::structs::storage::place::{PlaceState, StoragePlace};
 use crate::types::GroupId;
 use crate::user::id::UserId;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::str::FromStr;
 use std::time::SystemTime;
@@ -77,6 +79,10 @@ pub const BUCKET_STATE: &str = "bucket:";
 
 /// Bucket state while Aruna removes a provider bucket it created; no new rule may use it.
 pub const BUCKET_DELETING: &str = "deleting";
+
+/// Public config key prefix Aruna sets per place at the provider: how far the realm confirmed it.
+/// A storage with a fixed bucket has one place, without a name.
+pub const PLACE_STATE: &str = "place:";
 
 /// Public config key prefix Aruna sets per bucket that ever held the default rule; Aruna's
 /// own files may still live there.
@@ -262,6 +268,7 @@ impl GroupStorage {
                 named.contains(&key.as_str())
                     || key.starts_with(BUCKET_STATE)
                     || key.starts_with(LAYOUT_BUCKET)
+                    || key.starts_with(PLACE_STATE)
             })
             .map(|(key, value)| (key.clone(), value.clone()))
     }
@@ -271,6 +278,87 @@ impl GroupStorage {
         self.public_config
             .keys()
             .filter_map(|key| key.strip_prefix(BUCKET_STATE))
+    }
+
+    /// Where this storage keeps files at the provider and how far that is confirmed, by the name
+    /// of the bucket, empty for a fixed one. A local folder belongs to one server and has none.
+    pub fn places(&self) -> BTreeMap<String, (StoragePlace, PlaceState)> {
+        let setting = |key: &str| self.public_config.get(key).map_or("", String::as_str);
+        let address = match (self.kind, setting("endpoint")) {
+            (GroupBackendKind::Fs, _) => return BTreeMap::new(),
+            (GroupBackendKind::Gcs, "") => "https://storage.googleapis.com",
+            (_, address) => address.trim_end_matches('/'),
+        };
+        let folder = setting("root").split('/');
+        let folder = folder.filter(|name| !matches!(*name, "" | "."));
+        let place = |bucket: &str| StoragePlace {
+            kind: self.kind,
+            address: address.to_string(),
+            account: setting("account_name").to_string(),
+            bucket: self.container().unwrap_or(bucket).to_string(),
+            folder: folder.clone().map(str::to_string).collect(),
+        };
+        let buckets = match self.splits() {
+            true => self.checked_buckets().collect(),
+            false => vec![""],
+        };
+        let places = buckets.into_iter();
+        places
+            .map(|name| (name.to_string(), (place(name), self.place_state(name))))
+            .collect()
+    }
+
+    /// How far the place of `bucket` is confirmed. One without an entry is older than this check.
+    fn place_state(&self, bucket: &str) -> PlaceState {
+        let entry = self.public_config.get(&format!("{PLACE_STATE}{bucket}"));
+        let state = entry.and_then(|text| serde_json::from_str(text).ok());
+        state.unwrap_or(PlaceState {
+            kept: true,
+            ..PlaceState::default()
+        })
+    }
+
+    pub fn set_place(&mut self, bucket: &str, state: &PlaceState) {
+        // An entry nobody can read counts as not confirmed.
+        let text = serde_json::to_string(state).unwrap_or_default();
+        let key = format!("{PLACE_STATE}{bucket}");
+        self.public_config.insert(key, text);
+    }
+
+    /// Whether the file at `path` may be deleted for good at the provider; `None` when it stays
+    /// there, as another connection has the place and this one is switched off.
+    pub fn may_delete(&self, path: &str) -> Option<bool> {
+        let bucket = path_bucket(path).filter(|_| self.splits());
+        let state = self.place_state(bucket.unwrap_or_default());
+        let gone = state.taken.is_some() && self.disabled;
+        (!gone).then(|| self.kind == GroupBackendKind::Fs || state.confirmed())
+    }
+
+    /// Why files are not deleted for good at the provider for now, in words for the group.
+    pub fn place_notice(&self) -> Option<String> {
+        let open = self.places().into_values().map(|(_, state)| state);
+        let open: Vec<PlaceState> = open.filter(|state| !state.confirmed()).collect();
+        let taken = open.iter().any(|state| state.taken.is_some());
+        let nodes = open.iter().flat_map(|state| state.waiting.iter().flatten());
+        let nodes: BTreeSet<String> = nodes.map(NodeId::to_string).collect();
+        let nodes = match nodes.is_empty() {
+            true => "all of them".to_string(),
+            false => Vec::from_iter(nodes).join(", "),
+        };
+        Some(match (taken, self.disabled) {
+            _ if open.is_empty() => return None,
+            (true, true) => "This storage is switched off, because another connection in this \
+                             realm uses the same folder at the provider. Please remove it."
+                .to_string(),
+            (true, false) => "Another connection in this realm uses the same folder at the \
+                              provider. Files here are not deleted for good at the provider until \
+                              one of the two is removed."
+                .to_string(),
+            (false, _) => format!(
+                "Files are deleted for good at the provider only after every server of the realm \
+                 has said that no other connection uses the same folder. Still missing: {nodes}."
+            ),
+        })
     }
 
     /// Buckets that hold or held the default rule, so Aruna's own files may live there.
@@ -358,7 +446,7 @@ impl GroupStorageSecret {
 
 #[cfg(test)]
 mod tests {
-    use super::{GroupBackendKind, GroupStorage, GroupStorageSecret};
+    use super::{BTreeSet, GroupBackendKind, GroupStorage, GroupStorageSecret, PlaceState};
     use crate::structs::identity::realm::RealmId;
     use crate::structs::storage::cleanup::CleanupStrategy;
     use crate::structs::storage::overflow::BucketLimits;
@@ -563,5 +651,98 @@ mod tests {
         ] {
             assert!(!super::valid_bucket(name), "{name}");
         }
+    }
+
+    fn storage(kind: GroupBackendKind, settings: &[(&str, &str)]) -> GroupStorage {
+        let settings = settings.iter();
+        GroupStorage {
+            backend_id: Ulid::from_bytes([1u8; 16]),
+            group_id: Ulid::from_bytes([2u8; 16]),
+            name: "lab".to_string(),
+            kind,
+            public_config: settings
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            created_at: SystemTime::UNIX_EPOCH,
+            updated_at: SystemTime::UNIX_EPOCH,
+            created_by: UserId::default(),
+            disabled: false,
+            cleanup: CleanupStrategy::Retain,
+        }
+    }
+
+    #[test]
+    fn compares_whole_folders() {
+        let place = |kind, settings: &[(&str, &str)]| {
+            storage(kind, settings)
+                .places()
+                .remove("")
+                .map(|(place, _)| place)
+        };
+        let s3 = |address, bucket, root| {
+            let settings = [("endpoint", address), ("bucket", bucket), ("root", root)];
+            place(GroupBackendKind::S3, &settings).unwrap()
+        };
+        let own = s3("https://a.example", "lab", "/raw/2026/");
+        for (root, overlaps) in [
+            ("raw//2026", true),
+            ("raw", true),
+            ("raw/2026/may", true),
+            ("", true),
+            ("raw/20260", false),
+            ("raw/202", false),
+            ("other", false),
+        ] {
+            let other = s3("https://a.example/", "lab", root);
+            assert_eq!(own.overlaps(&other), overlaps, "{root}");
+            assert_eq!(other.overlaps(&own), overlaps, "{root}");
+        }
+        assert!(!own.overlaps(&s3("https://b.example", "lab", "raw/2026")));
+        assert!(!own.overlaps(&s3("https://a.example", "lab-2", "raw/2026")));
+        // One address holds the containers of several accounts.
+        let azure = |account| {
+            let address = ("endpoint", "https://azure.example");
+            let settings = [address, ("container", "lab"), ("account_name", account)];
+            place(GroupBackendKind::Azblob, &settings).unwrap()
+        };
+        assert!(azure("one").overlaps(&azure("one")) && !azure("one").overlaps(&azure("two")));
+        // Google's own address needs no setting.
+        let google = place(GroupBackendKind::Gcs, &[("bucket", "lab")]).unwrap();
+        let named = [
+            ("endpoint", "https://storage.googleapis.com"),
+            ("bucket", "lab"),
+        ];
+        assert!(google.overlaps(&place(GroupBackendKind::Gcs, &named).unwrap()));
+        // A folder of this server has no place in the realm and deletes as before.
+        let folder = storage(GroupBackendKind::Fs, &[("root", "lab")]);
+        assert!(folder.places().is_empty() && folder.place_notice().is_none());
+        assert_eq!(folder.may_delete("raw/a.csv"), Some(true));
+    }
+
+    #[test]
+    fn confirms_each_bucket() {
+        let settings = [
+            ("endpoint", "https://a.example"),
+            ("bucket:lab-raw", "found"),
+            ("bucket:lab-new", "created"),
+            ("place:lab-new", "not readable"),
+        ];
+        let mut record = storage(GroupBackendKind::S3, &settings);
+        // Without an entry, or with one nobody can read, nothing is confirmed.
+        for path in ["lab-raw/a.csv", "lab-new/a.csv", "lab-unknown/a.csv"] {
+            assert_eq!(record.may_delete(path), Some(false), "{path}");
+        }
+        let confirmed = PlaceState {
+            waiting: Some(BTreeSet::new()),
+            ..PlaceState::default()
+        };
+        record.set_place("lab-raw", &confirmed);
+        assert_eq!(record.may_delete("lab-raw/a.csv"), Some(true));
+        assert_eq!(record.may_delete("lab-new/a.csv"), Some(false));
+        assert!(record.place_notice().is_some());
+        record.set_place("lab-new", &confirmed);
+        assert_eq!(record.place_notice(), None);
+        // A change of the credentials keeps what the servers answered.
+        assert_eq!(record.managed_config().count(), 4);
     }
 }
