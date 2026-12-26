@@ -17,10 +17,10 @@ use commonstorage::{DatabaseKind, KeyspaceOptions};
 use std::path::{Path, PathBuf};
 use tracing::{error, info};
 
-/// What a refusal of older data names, as only one release can be brought to this build's layout.
-const NO_UPGRADE: &str = "Only data of release 3.0.0-alpha.159 can be brought here, with \
-     `aruna-doctor migrate`. For any other, start the release that wrote the data, or start a new \
-     node on an empty folder.";
+/// What a refusal of older data names, as only these releases can be brought to this build's layout.
+const NO_UPGRADE: &str = "Only data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and \
+     3.0.0-alpha.232 can be brought here, with `aruna-doctor migrate`. For any other, start the \
+     release that wrote the data, or start a new node on an empty folder.";
 
 /// Refuses a node whose folder holds another database than `ARUNA_DATABASE` names. It opens and
 /// creates nothing, so a refused start leaves every folder as it was.

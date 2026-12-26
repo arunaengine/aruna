@@ -115,8 +115,10 @@ in databases of their own: the sync rows in `<DATABASE_DIR>/document-sync` or wh
 `DOCUMENT_SYNC_STORAGE_PATH` named it, the graphs in `store` below `CRAQLE_STORAGE_PATH`. A node that
 finds such a database does not serve: it stays up, `/healthz` answers 503, and the log names the
 folder. If its own database holds rows of an earlier release too, it ends with status 81 before that,
-and the log tells why. Only data of release 3.0.0-alpha.159 can be brought to this release, with
-`aruna-doctor migrate`. For any other, start the release that wrote the data.
+and the log tells why. Only data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and
+3.0.0-alpha.232 can be brought to this release, with `aruna-doctor migrate`. For any other, start the
+release that wrote the data. The command cannot recognize the data of every other build. If it asks
+for the release, a wrong name can lose data.
 Without a sync database, remove `DOCUMENT_SYNC_STORAGE_PATH`; the node refuses to start while it is
 set. `CRAQLE_STORAGE_PATH` still names the folder of the full text index.
 
@@ -1014,8 +1016,8 @@ the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
    heartbeats and announcements.
 
    A backup or bundle of an earlier release that kept three databases is refused. Restore it with
-   that release. Data of release 3.0.0-alpha.159 can then be brought here with
-   `aruna-doctor migrate`.
+   that release. Data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and 3.0.0-alpha.232 can then
+   be brought here with `aruna-doctor migrate`.
 
 3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until
    verified) and start the node with `docker compose up -d`.
@@ -1060,9 +1062,10 @@ configuration and before any background work starts. If the number is missing or
 release expects, the node does not start. It exits with code 81 and a message like this one:
 
 ```text
-The database at /data holds storage layout 2, and this release expects layout 3. Only data of
-release 3.0.0-alpha.159 can be brought here, with `aruna-doctor migrate`. For any other, start the
-release that wrote the data, or start a new node on an empty folder.
+The database at /data holds storage layout 2, and this release expects layout 3. Only data of the
+releases 3.0.0-alpha.159, 3.0.0-alpha.231 and 3.0.0-alpha.232 can be brought here, with
+`aruna-doctor migrate`. For any other, start the release that wrote the data, or start a new node on
+an empty folder.
 ```
 
 For data of a release from before layout numbers the message says that the database has no

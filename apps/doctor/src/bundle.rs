@@ -28,9 +28,10 @@ const BACKENDS_FILE: &str = "backends.toml";
 /// The configuration files a bundle may carry; `.env` is required.
 pub(crate) const CONFIG_FILES: [&[u8]; 2] = [ENV_FILE.as_bytes(), BACKENDS_FILE.as_bytes()];
 
-/// What a refusal of older data names, as only one release can be brought to the rows of this one.
-pub(crate) const NO_UPGRADE: &str = "only data of release 3.0.0-alpha.159 can be brought here, with \
-     `aruna-doctor migrate`; for any other, use the release that wrote the data";
+/// What a refusal of older data names, as only these releases can be brought to the rows of this one.
+pub(crate) const NO_UPGRADE: &str = "only data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and \
+     3.0.0-alpha.232 can be brought here, with `aruna-doctor migrate`; for any other, use the \
+     release that wrote the data";
 
 /// The files of one stopped node that a bundle covers.
 pub struct BundleSources {
