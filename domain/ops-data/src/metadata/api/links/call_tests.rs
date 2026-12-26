@@ -99,7 +99,7 @@ fn part_asks_links() {
         Ok(Next::Call(IoCall::Child(_)))
     ));
     let page = LinkPage {
-        next_after: Some(Ulid::from_parts(5, 5)),
+        next_after: Some(Ulid::from_parts(5, 5).to_string()),
         complete: true,
         ..LinkPage::default()
     };
@@ -143,12 +143,21 @@ fn links_merge_pages() {
         limit: 5,
         confirm: None,
     };
-    let mut links = links_distributed((realm(), node(1)), None, None, request);
-    assert!(matches!(links.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let links = || links_distributed((realm(), node(1)), None, None, request.clone());
+    // The nodes that did not answer include the discovery that failed.
     let stats = MetadataFanoutStats {
         nodes_failed: 1,
+        discovery_failed: true,
         ..MetadataFanoutStats::default()
     };
+    let mut unanswered = links();
+    unanswered.first().unwrap();
+    let none: Result<FanoutParts<LinkNodePage>, MetadataApiError> = Ok((vec![], stats.clone()));
+    let refused = unanswered.next(IoResult::Child(ChildOutcome::new(none)));
+    assert_eq!(refused, Err(MetadataApiError::ServiceUnavailable));
+
+    let mut links = links();
+    assert!(matches!(links.first(), Ok(Next::Call(IoCall::Child(_)))));
     let parts = vec![(node(1), LinkNodePage::default())];
     let answer: Result<FanoutParts<LinkNodePage>, MetadataApiError> = Ok((parts, stats));
     let Ok(Next::Done(page)) = links.next(IoResult::Child(ChildOutcome::new(answer))) else {
@@ -190,4 +199,64 @@ fn preview_keeps_limit() {
     };
     assert_eq!(merged.documents.len(), 2);
     assert!(merged.more && !merged.complete());
+}
+
+#[test]
+fn seals_hidden_cursor() {
+    // A continuation cursor naming a hidden document is sealed before leaving the coordinator
+    // and opened again on the next request; invalid cursors are rejected.
+    let hidden_id = Ulid::from_bytes([7; 16]);
+    let request = LinkNodeRequest {
+        queries: Vec::new(),
+        parts_only: false,
+        after: None,
+        limit: 5,
+        confirm: None,
+    };
+    let mut links = links_distributed((realm(), node(1)), None, None, request.clone());
+    assert!(matches!(links.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let node_page = LinkNodePage {
+        hidden: true,
+        next: Some(hidden_id),
+        ..LinkNodePage::default()
+    };
+    let parts = vec![(node(1), node_page)];
+    let answer: Result<FanoutParts<LinkNodePage>, MetadataApiError> =
+        Ok((parts, MetadataFanoutStats::default()));
+    let expected_seal = IoCall::from(Effect::Net(NetEffect::SealPosition(
+        hidden_id.to_bytes().to_vec(),
+    )));
+    assert_eq!(
+        links.next(IoResult::Child(ChildOutcome::new(answer))),
+        Ok(Next::Call(expected_seal))
+    );
+    let sealed = vec![aruna_core::cursor::SEALED_POSITION, 1, 2, 3];
+    let sealed_event = IoResult::Event(Box::new(Event::Net(NetEvent::PositionSealed(Some(
+        sealed.clone(),
+    )))));
+    let Ok(Next::Done(page)) = links.next(sealed_event) else {
+        panic!("expected the sealed page");
+    };
+    let cursor = page.next_after.expect("sealed cursor");
+    assert_eq!(cursor, position_text(&sealed));
+    assert!(!cursor.contains(&hidden_id.to_string()));
+
+    let mut next_links =
+        links_distributed((realm(), node(1)), None, None, request.clone()).with_after(Some(cursor));
+    let expected_open = IoCall::from(Effect::Net(NetEffect::OpenPosition(sealed)));
+    assert_eq!(next_links.first(), Ok(Next::Call(expected_open)));
+    let opened = IoResult::Event(Box::new(Event::Net(NetEvent::PositionOpened(Some(
+        hidden_id.to_bytes().to_vec(),
+    )))));
+    assert!(matches!(
+        next_links.next(opened),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+
+    let mut bad =
+        links_distributed((realm(), node(1)), None, None, request).with_after(Some("bad".into()));
+    assert!(matches!(
+        bad.first(),
+        Err(MetadataApiError::InvalidCursor(_))
+    ));
 }

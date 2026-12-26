@@ -468,6 +468,25 @@ fn pull_check_backoff() {
 }
 
 #[test]
+fn unavailable_stops_auto() {
+    let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+    let mut link = pulling(true);
+    assert!(link.checked(&found("v2", 1, 20), now));
+    assert!(!link.checked(&PullCheck::Unavailable, now));
+    assert!(!link.auto_pulls());
+    // A later successful check on the unchanged dataset allows auto_update again.
+    assert!(link.checked(&found("v2", 1, 20), now));
+    assert!(link.auto_pulls());
+    link.begin(job(1), now).unwrap();
+    assert!(!link.local_changed(job(2), now));
+    assert!(link.local_changed(job(1), now));
+    assert_eq!(link.active_job, None);
+    assert_eq!(link.status, LinkStatus::Enabled);
+    assert_eq!(link.pull_reason(), Some("local_changed"));
+    assert!(!link.auto_pulls());
+}
+
+#[test]
 fn pull_records_version() {
     let now = SystemTime::now();
     let mut link = pulling(false);

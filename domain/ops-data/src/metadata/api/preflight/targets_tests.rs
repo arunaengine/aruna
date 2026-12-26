@@ -59,6 +59,26 @@ fn content_targets_dedup() {
 }
 
 #[test]
+fn encoded_names_queried() {
+    // A saved dataset names `a b[1].csv` as `a%20b%5B1%5D.csv`; both forms are looked up.
+    let mut iris = Vec::new();
+    super::super::add_location_iris(
+        &mut iris,
+        Some("https://s3.example/"),
+        "genes",
+        "a b[1].csv",
+    );
+    for id in ["s3://genes/", "https://s3.example/genes/"] {
+        for name in ["a b[1].csv", "a%20b%5B1%5D.csv"] {
+            assert!(
+                iris.contains(&format!("{id}{name}")),
+                "{id}{name}: {iris:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn empty_bucket_refused() {
     let target = ReferenceTarget::BucketPrefix {
         bucket: " ".to_string(),

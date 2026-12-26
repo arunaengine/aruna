@@ -84,6 +84,7 @@ impl From<SetComputeError> for ServerError {
             SetComputeError::Unauthorized | SetComputeError::NotManagementNode => {
                 ServerError::Forbidden
             }
+            SetComputeError::ComputeChanged => ServerError::Conflict(error.to_string()),
             SetComputeError::InvalidCompute { reason } => ServerError::BadRequestReason(reason),
             SetComputeError::StorageError(StorageError::TransactionConflict) => {
                 ServerError::config_conflict()

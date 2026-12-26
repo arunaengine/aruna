@@ -32,9 +32,9 @@ use aruna_ops_identity::realm::get_nodes::{
     GetNodesError, GetNodesOperation, REALM_DISCOVERY_TIMEOUT, RealmPresence,
 };
 
-/// The sync nodes of the realm that announce presence, this node always included, sorted by id.
-/// An unreadable config, a failed or late presence lookup, or invalid node ids leave this node
-/// alone and mark the discovery as failed.
+/// The sync nodes of the realm that announce presence and this node, sorted by id. An unreadable
+/// config, a failed presence lookup or invalid node ids leave this node alone and mark the
+/// discovery as failed, as does a silent server, which may hold what the others lack.
 #[derive(Debug, PartialEq)]
 pub struct DiscoveryOperation {
     realm_id: RealmId,
@@ -128,7 +128,12 @@ impl DiscoveryOperation {
             // Bounded-stale candidates are allowed; an unreachable one is reported through the
             // partial-result fields.
             Some(presence) => match authorized_realm_nodes(config, presence.into_nodes()) {
-                Ok(nodes) => (nodes, false),
+                Ok(nodes) => {
+                    let present = |node: &NodeId| *node == self.local_node || nodes.contains(node);
+                    let servers = config.sync_eligible_nodes().unwrap_or_default();
+                    let silent = !servers.iter().all(present);
+                    (nodes, silent)
+                }
                 Err(error) => {
                     warn!(error = %error, "realm config contains invalid node ids; using local-only metadata results");
                     return self.local_only();

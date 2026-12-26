@@ -157,17 +157,19 @@ fn copies_full_term() {
 #[test]
 fn conflict_names() {
     let id = Ulid::from(7);
-    let parsed = parse_conflict(&format!("refs/conflicts/heads/draft/x/{id}"), "abc");
+    let name = format!("refs/conflicts/heads/draft/x/{id}");
+    let parsed = parse_conflict(&name, "abc");
     assert_eq!(
         parsed,
         Some(Conflict {
-            id,
+            id: conflict_id(&name),
             branch: Some("draft/x".into()),
             tag: None,
             version: "abc".into(),
         })
     );
     let tag = parse_conflict(&format!("refs/conflicts/tags/v1/{id}"), "abc").expect("tag");
+    assert_ne!(tag.id, conflict_id(&name));
     assert_eq!((tag.branch, tag.tag), (None, Some("v1".into())));
     assert_eq!(parse_conflict("refs/conflicts/tags/v1/x", "abc"), None);
     assert_eq!(parse_conflict("refs/conflicts/notes/x/y", "abc"), None);
@@ -470,7 +472,7 @@ fn conflicts_list_versions() {
     let Ok(Next::Done(found)) = run.next(child(Ok::<_, GitError>(infos))) else {
         panic!("expected the conflicts");
     };
-    assert_eq!(found[0].0.id, kept);
+    assert_eq!(found[0].0.id, conflict_id(&name));
 }
 
 #[test]
@@ -484,6 +486,25 @@ fn conflict_ref_found() {
     let mut unknown = conflict_ref(&git_node(), &auth(), id(), kept);
     unknown.first().unwrap();
     assert_eq!(unknown.next(projected(&[])), Err(GitError::NotFound));
+}
+
+// Conflicts from one push get distinct ids; the shared record id is ambiguous.
+#[test]
+fn shared_record_conflicts() {
+    let record = Ulid::from(7);
+    let first = format!("refs/conflicts/heads/alpha/{record}");
+    let second = format!("refs/conflicts/heads/beta/{record}");
+    let first_id = parse_conflict(&first, "a").expect("first").id;
+    let second_id = parse_conflict(&second, "b").expect("second").id;
+    assert_ne!(first_id, second_id);
+    assert_ne!(first_id, record);
+    let refs = [(first.as_str(), "a"), (second.as_str(), "b")];
+    let mut run = conflict_ref(&git_node(), &auth(), id(), second_id);
+    run.first().unwrap();
+    assert_eq!(run.next(projected(&refs)), Ok(Next::Done(second.clone())));
+    let mut legacy = conflict_ref(&git_node(), &auth(), id(), record);
+    legacy.first().unwrap();
+    assert_eq!(legacy.next(projected(&refs)), Err(GitError::NotFound));
 }
 
 #[test]

@@ -32,7 +32,7 @@ use aruna_core::structs::storage::distribution::on_use::kept_copy;
 use aruna_core::structs::storage::encryption::{BucketKeyRef, SealPlan};
 use aruna_core::structs::storage::format::{Compression, FrameLayout, StoredFormat, StoredLayout};
 use aruna_core::structs::storage::group_backend::GroupBackendKind;
-use aruna_core::structs::storage::multipart::MultipartPartKey;
+use aruna_core::structs::storage::multipart::{MultipartPart, MultipartPartKey};
 use aruna_core::user::id::UserId;
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -1189,6 +1189,8 @@ impl BlobHandler {
         let compose_result: Result<(u64, Option<FrameLayout>), BlobError> = async {
             let mut bytes_written = 0u64;
             for (part, range) in parts {
+                let wanted = range.end.saturating_sub(range.start);
+                let mut part_hasher = (range == (0..part.blob_size)).then(blake3::Hasher::new);
                 // A framed part is read as its original bytes, never as stored frames.
                 let mut reader = match &part.format.layout {
                     StoredLayout::Frames(layout) => {
@@ -1211,6 +1213,9 @@ impl BlobHandler {
                     };
                     let bytes = next.map_err(|err| BlobError::ReadError(err.to_string()))?;
                     hasher.update(&bytes);
+                    if let Some(part_hasher) = part_hasher.as_mut() {
+                        part_hasher.update(&bytes);
+                    }
                     part_size += bytes.len() as u64;
                     if let Some(encoder) = encoder.as_mut() {
                         let pieces = encoder.push(&bytes).await?;
@@ -1225,6 +1230,8 @@ impl BlobHandler {
                             .await?;
                     }
                 }
+                // The parts are deleted afterwards, so other bytes than the uploaded ones end it.
+                check_part(&part, (part_size, wanted), part_hasher.as_ref())?;
                 if !part_chunks.is_empty() {
                     self.compose_write(&mut writer, part_chunks, &mut abandoned)
                         .await?;
@@ -2419,6 +2426,52 @@ fn hidden_timestamp(path: &str) -> Option<SystemTime> {
     let suffix = Path::new(path).file_name()?.to_str()?.rsplit_once('_')?.1;
     let ulid = Ulid::from_string(suffix).ok()?;
     UNIX_EPOCH.checked_add(Duration::from_millis(ulid.timestamp_ms()))
+}
+
+/// Refuses bytes read of `part` that are not the wanted number or not the ones it was stored with.
+pub(super) fn check_part(
+    part: &BackendLocation,
+    (read, wanted): (u64, u64),
+    hasher: Option<&blake3::Hasher>,
+) -> Result<(), BlobError> {
+    let stored = part.get_blake3().zip(hasher);
+    let same = stored.is_none_or(|(stored, hasher)| stored == hasher.finalize().as_bytes());
+    match read == wanted && same {
+        true => Ok(()),
+        false => Err(BlobError::IntegrityCheckFailed(
+            "a staged part is not what was uploaded".to_string(),
+        )),
+    }
+}
+
+/// Compares the bytes of an assembled object with its parts, one after the other.
+#[derive(Default)]
+pub(super) struct PartCheck {
+    read: u64,
+    hasher: blake3::Hasher,
+}
+
+impl PartCheck {
+    /// Takes the next bytes and drops each part of `parts` that ended with its uploaded bytes.
+    pub(super) fn update(
+        &mut self,
+        parts: &mut &[MultipartPart],
+        mut bytes: &[u8],
+    ) -> Result<(), BlobError> {
+        while let Some((part, rest)) = parts.split_first().filter(|_| !bytes.is_empty()) {
+            let size = part.location.blob_size;
+            let taken = bytes.len().min((size - self.read) as usize);
+            self.hasher.update(&bytes[..taken]);
+            self.read += taken as u64;
+            bytes = &bytes[taken..];
+            if self.read == size {
+                check_part(&part.location, (size, size), Some(&self.hasher))?;
+                *self = Self::default();
+                *parts = rest;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

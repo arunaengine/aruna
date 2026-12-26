@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
-use aruna_core::structs::storage::vfs::{BucketScope, HandleIdentity, HandleKind, StageOwner};
+use aruna_core::structs::storage::vfs::{
+    BucketScope, FileIdentity, HandleIdentity, HandleKind, StageOwner,
+};
 use aruna_core::vfs_effects::{
     ByteLock, InstanceSummary, ReadLockCheck, ShareMode, VfsFailure, VfsProtocol,
 };
@@ -242,8 +244,12 @@ impl ArunaSmbBackend {
             };
             match drive(VfsOpenOperation::new(input), &self.driver).await {
                 Ok(opened) => {
-                    // Another client may have made the file since it was looked up.
-                    let existed = existed || (file && !opened.created);
+                    // Another client may have made or saved the file since it was looked up.
+                    let saved = matches!(
+                        opened.identity,
+                        HandleIdentity::File(FileIdentity::Committed { .. })
+                    );
+                    let existed = existed || (file && (saved || !opened.created));
                     let truncate = file && existed && request.disposition.truncates();
                     break (
                         key, kind, version_id, existed, open_id, write, truncate, opened,

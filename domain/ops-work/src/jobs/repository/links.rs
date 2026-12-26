@@ -71,6 +71,10 @@ pub enum LinkChange {
         record: Box<RepositoryRecord>,
         revision: Ulid,
     },
+    /// Ends a running automatic pull that found a local edit, keeping the link enabled.
+    LocalChanged {
+        job_id: JobId,
+    },
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -371,6 +375,10 @@ impl ChangeLinkOperation {
                 Some(mut link),
             ) => {
                 link.pulled(job_id, &record, revision, self.now);
+                Some(link)
+            }
+            (LinkChange::LocalChanged { job_id }, Some(mut link)) => {
+                link.local_changed(job_id, self.now);
                 Some(link)
             }
             (LinkChange::Fail(reason), Some(mut link)) => {

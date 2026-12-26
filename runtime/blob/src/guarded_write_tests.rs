@@ -751,6 +751,24 @@ async fn spares_fresh_spool() {
     assert!(!spool.join("leftover").exists());
 }
 
+// A write that goes on while a sweep runs dates its file after the start of the sweep.
+#[tokio::test]
+async fn spares_later_write() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_string_lossy().to_string();
+    let spool = root.path().join(SPOOL_DIR);
+    tokio::fs::create_dir_all(&spool).await.unwrap();
+    let live = spool.join("live");
+    age_spool(&live).await;
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    let file = std::fs::File::options().write(true).open(&live).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(later))
+        .unwrap();
+
+    assert_eq!(sweep_spool(&path).await, 0);
+    assert!(live.exists());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn refuses_linked_spool() {

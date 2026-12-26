@@ -279,3 +279,54 @@ fn walks_past_limit() {
     assert!(execution.targets[0].hidden_references_exist);
     assert!(execution.saturated);
 }
+
+#[test]
+fn readable_failure_propagates() {
+    let document_id = Ulid::from_parts(6, 6);
+    let at_readable = || {
+        let mut preflight = preflight(Some(auth()), 5);
+        preflight.first().unwrap();
+        let backlinks: Result<Backlinks, BacklinkError> = Ok((page(document_id), PREFLIGHT_BUDGET));
+        preflight.next(child(backlinks)).unwrap();
+        let found: Result<_, LiveRecordsError> = Ok(Some(record(document_id)));
+        let records = IoResult::Group(aruna_core::events::GroupEvent::Finished {
+            results: vec![aruna_core::events::GroupResult::Done(Box::new(
+                aruna_core::events::Event::Child(ChildOutcome::new(found)),
+            ))],
+        });
+        assert!(matches!(
+            preflight.next(records),
+            Ok(Next::Call(IoCall::Group(_)))
+        ));
+        preflight
+    };
+    let answer = |results| {
+        at_readable().next(IoResult::Group(aruna_core::events::GroupEvent::Finished {
+            results,
+        }))
+    };
+    let done = |result: Result<(), MetadataApiError>| {
+        aruna_core::events::GroupResult::Done(Box::new(aruna_core::events::Event::Child(
+            ChildOutcome::new(result),
+        )))
+    };
+
+    assert_eq!(
+        answer(vec![done(Err(MetadataApiError::ServiceUnavailable))]),
+        Err(MetadataApiError::ServiceUnavailable)
+    );
+    assert_eq!(
+        answer(vec![done(Err(MetadataApiError::Internal(
+            "boom".to_string()
+        )))]),
+        Err(MetadataApiError::Internal("boom".to_string()))
+    );
+    assert_eq!(
+        answer(vec![aruna_core::events::GroupResult::Unfinished]),
+        Err(MetadataApiError::ServiceUnavailable)
+    );
+    assert_eq!(
+        answer(Vec::new()),
+        Err(MetadataApiError::ServiceUnavailable)
+    );
+}

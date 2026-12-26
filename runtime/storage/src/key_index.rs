@@ -17,8 +17,10 @@ use aruna_core::keyspaces::prefix_upper_bound;
 use aruna_core::structs::execution::table::PREFIX_CHARS;
 use tantivy::directory::MmapDirectory;
 use tantivy::query::{BooleanQuery, EnableScoring, Occur, Query, RangeQuery, TermQuery, Weight};
-use tantivy::schema::{FAST, Field, IndexRecordOption, STORED, STRING, Schema, TEXT};
-use tantivy::tokenizer::{TextAnalyzer, TokenStream};
+use tantivy::schema::{
+    FAST, Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions,
+};
+use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer, TokenStream};
 use tantivy::{
     DocSet, Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TERMINATED, TantivyDocument,
     TantivyError, Term,
@@ -37,6 +39,9 @@ const META_KEY_FIELD: &str = "meta_key";
 const META_FIELD: &str = "meta";
 /// The `column=value` terms of a searchable version, one indexed term each.
 const EXACT_FIELD: &str = "exact";
+/// The analyzer of the name field: lowercase name parts of any length, as the default one of
+/// tantivy drops the long ones.
+const NAME_ANALYZER: &str = "name_parts";
 /// Writer memory per batch; the smallest budget tantivy accepts for one thread.
 const WRITER_BYTES: usize = 15_000_000;
 /// Open indexes kept for queries and writes; a full cache drops the indexes without a writer.
@@ -78,7 +83,11 @@ struct Fields {
 fn schema() -> Schema {
     let mut builder = Schema::builder();
     builder.add_text_field(KEY_FIELD, STRING | FAST | STORED);
-    builder.add_text_field(NAME_FIELD, TEXT);
+    let names = TextFieldIndexing::default()
+        .set_tokenizer(NAME_ANALYZER)
+        .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+    let names = TextOptions::default().set_indexing_options(names);
+    builder.add_text_field(NAME_FIELD, names);
     builder.add_u64_field(SIZE_FIELD, STORED);
     builder.add_text_field(VERSION_FIELD, STORED);
     builder.add_text_field(META_KEY_FIELD, STRING);
@@ -480,6 +489,8 @@ fn load_existing(dir: &Path) -> Result<OpenIndex, KeyIndexError> {
 }
 
 fn build_open(index: Index) -> Result<OpenIndex, KeyIndexError> {
+    let names = TextAnalyzer::builder(SimpleTokenizer::default()).filter(LowerCaser);
+    index.tokenizers().register(NAME_ANALYZER, names.build());
     let reader = index
         .reader_builder()
         .reload_policy(ReloadPolicy::Manual)

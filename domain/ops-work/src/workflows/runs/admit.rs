@@ -86,7 +86,7 @@ pub struct RunRequest {
     pub output: Option<RunOutput>,
     pub provenance_crate: bool,
     pub idempotency_key: Option<String>,
-    /// The site every task of the run must run at; `None` lets each task go where it fits.
+    /// Default site for tasks without their own step site; `None` lets each task go where it fits.
     pub placement_site: Option<String>,
     /// Vault secret bindings of the run, by workflow secret name; carries only references.
     pub secrets: BTreeMap<String, WorkflowSecretBinding>,

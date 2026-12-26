@@ -27,6 +27,7 @@ use crate::auth::check_permissions::{
 };
 use crate::auth::checked_write::CheckedWrite;
 use crate::realm::mutate_placement::is_management;
+use crate::realm::set_portal::policy_revision;
 use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
@@ -42,6 +43,8 @@ pub struct SetComputeConfig {
     pub auth_context: AuthContext,
     /// The complete compute configuration; it replaces the stored one.
     pub compute: RealmComputeConfig,
+    /// The `policy_revision` of the configuration the caller read; `None` replaces any.
+    pub expected_revision: Option<String>,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -58,6 +61,8 @@ pub enum SetComputeError {
     Unauthorized,
     #[error("this node is not a realm management node")]
     NotManagementNode,
+    #[error("the compute configuration changed; reload it before saving")]
+    ComputeChanged,
     #[error("invalid compute configuration: {reason}")]
     InvalidCompute { reason: String },
     #[error("operation did not finish")]
@@ -233,6 +238,11 @@ impl ComputeWrite {
         if !is_management(&document, self.config.actor.node_id) {
             return Err(SetComputeError::NotManagementNode);
         }
+        if let Some(expected) = &self.config.expected_revision
+            && *expected != policy_revision(&document.compute)?
+        {
+            return Err(SetComputeError::ComputeChanged);
+        }
 
         let target = self.admin_target();
         let previous_reducer_state = reducer_state_value
@@ -344,6 +354,7 @@ mod tests {
             actor: actor.clone(),
             auth_context: auth(actor),
             compute,
+            expected_revision: None,
         }
     }
 

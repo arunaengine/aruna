@@ -288,7 +288,9 @@ pub(crate) async fn read_reference(
     if !matches_observation(&response, &metadata, range.as_ref()) {
         return Err(StagingSourceError::SourceUnstable);
     }
-    Ok((metadata, BackendStream::new(response.bytes_stream())))
+    let length = range.map_or(metadata.content_length, |range| range.end - range.start);
+    let body = BackendStream::new(response.bytes_stream()).exactly(length);
+    Ok((metadata, body))
 }
 
 /// Whether the body answers the observed file: same size and, when both carry one, same ETag.
@@ -305,13 +307,15 @@ fn matches_observation(
             .and_then(|value| value.to_str().ok())
     };
     let expected = range.map_or(metadata.content_length, |range| range.end - range.start);
-    let total = header("content-range")
-        .and_then(|value| value.rsplit_once('/'))
-        .map(|(_, total)| total.parse::<u64>().ok());
+    let total = metadata.content_length;
+    // Another range of the same file would have the right length and total, and a whole file
+    // comes without a range.
+    let wanted = range.map(|range| format!("bytes {}-{}/{total}", range.start, range.end - 1));
+    let served = header("content-range") == wanted.as_deref();
     response
         .content_length()
         .is_none_or(|length| length == expected)
-        && total.is_none_or(|total| total == Some(metadata.content_length))
+        && served
         && header("etag")
             .zip(metadata.etag.as_deref())
             .is_none_or(|(served, observed)| served == observed)

@@ -398,8 +398,9 @@ async fn in_flight(entry: &tokio::fs::DirEntry, now: std::time::SystemTime) -> b
         return true;
     };
     metadata.modified().ok().is_none_or(|modified| {
+        // A file written after the sweep began is younger than `now`.
         now.duration_since(modified)
-            .is_ok_and(|age| age < SPOOL_GRACE)
+            .map_or(true, |age| age < SPOOL_GRACE)
     })
 }
 
@@ -837,10 +838,17 @@ fn place_new(source: &Path, target: &Path) -> Result<(), PlaceError> {
 #[cfg(not(windows))]
 fn link_new(source: &Path, target: &Path) -> Result<(), PlaceError> {
     match std::fs::hard_link(source, target) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(source);
-            Ok(())
-        }
+        Ok(()) => match std::fs::remove_file(source) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                // A source that stays would be found again under its old name, so nothing moved
+                // then. The new name goes only while the old one is surely there.
+                if source.try_exists().is_ok_and(|exists| exists) {
+                    let _ = std::fs::remove_file(target);
+                }
+                Err(PlaceError::Failed(error.to_string()))
+            }
+            _ => Ok(()),
+        },
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(PlaceError::Refused(LocalFileRefusal::Exists))
         }

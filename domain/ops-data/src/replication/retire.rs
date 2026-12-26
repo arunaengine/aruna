@@ -11,6 +11,7 @@ use aruna_core::keyspaces::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{SourceEvent, SourceKind, journal_entries};
 use aruna_core::rows::read_row;
+use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_core::structs::storage::encryption::BucketKeyRef;
 use aruna_core::structs::storage::replication_queue::{
@@ -34,6 +35,8 @@ pub enum BlobJobOutcome {
     AwaitingKey(Vec<BucketKeyRef>),
     /// The run saved its place at its budget; the job stays queued and due.
     Continues,
+    /// The target took no advance, so the version goes again as an ordinary one of this writer.
+    Ordinary(AuthContext),
 }
 
 #[derive(Debug, PartialEq)]
@@ -67,7 +70,8 @@ impl RetireJobOperation {
             BlobJobOutcome::Failed => Some(SourceKind::SyncFailed),
             BlobJobOutcome::Retired
             | BlobJobOutcome::AwaitingKey(_)
-            | BlobJobOutcome::Continues => None,
+            | BlobJobOutcome::Continues
+            | BlobJobOutcome::Ordinary(_) => None,
         };
         Self {
             key,

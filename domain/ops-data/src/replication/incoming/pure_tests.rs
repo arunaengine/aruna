@@ -46,7 +46,7 @@ use aruna_core::structs::storage::blob::{
 use aruna_core::structs::storage::cleanup::ReclaimCandidateKey;
 use aruna_core::structs::storage::multipart::MultipartObjectKey;
 use aruna_core::structs::storage::replication::{
-    ReplicationItemKind, ReplicationNegotiationResult,
+    ReplicationFailure, ReplicationItemError, ReplicationItemKind, ReplicationNegotiationResult,
 };
 use aruna_core::structs::storage::replication_queue::LiveObligationRecord;
 use aruna_core::structs::storage::replication_queue::{ReferenceAdvance, SyncOrigin};
@@ -812,6 +812,64 @@ fn existing_version_skips() {
 }
 
 #[test]
+fn reference_keeps_copy() {
+    // A copy stays when its sync changed to references. Only a missing one becomes a reference,
+    // and a storage that does not answer decides nothing.
+    let silent = || BlobError::ReadError("timed out".to_string());
+    let answers = [
+        (
+            BlobEvent::CopyStat { exists: true },
+            ReplicationNegotiationResult::AlreadyReplicatedVersion,
+        ),
+        (
+            BlobEvent::CopyStat { exists: false },
+            ReplicationNegotiationResult::NeedVersionOnly,
+        ),
+        (
+            BlobEvent::Error(silent()),
+            ReplicationNegotiationResult::Rejected(silent().to_string()),
+        ),
+    ];
+    for (answer, expected) in answers {
+        let manifest = make_reference_manifest();
+        let (created, writer) = (manifest.created_at, manifest.created_by);
+        let mut op = IncomingVersionOperation::new(
+            Ulid::from_parts(6, 8),
+            iroh::SecretKey::from_bytes(&[65; 32]).public(),
+            test_realm_id(),
+            manifest,
+        );
+        let _effects = advance_version_lookup(&mut op, test_group_id());
+        let (backend, raw) = (BackendRef::node_default(), EncodingClass::Raw);
+        let version = BlobVersion::materialized([1; 32], backend, raw, created, writer, None);
+        op.next(row(Some(version.to_bytes().unwrap().into())))
+            .unwrap();
+        let effects = op.next(row(Some(make_location().to_bytes().unwrap().into())));
+        assert!(matches!(
+            asked(&effects).as_blob(),
+            Some(BlobEffect::StatCopy { .. })
+        ));
+        op.next(blob(answer)).unwrap();
+        assert_eq!(op.negotiation_result, Some(expected));
+    }
+}
+
+#[test]
+fn copied_predecessor_refused() {
+    // The sender learns that the version before is a copy, and sends an ordinary version.
+    let (manifest, previous, publisher) = advance_fixture();
+    let (backend, raw) = (BackendRef::node_default(), EncodingClass::Raw);
+    let (created, writer) = (previous.created_at, previous.created_by);
+    let copy = BlobVersion::materialized([1; 32], backend, raw, created, writer, None)
+        .with_publisher(publisher);
+    let op = advance_operation(manifest, publisher);
+    let refused = op.validate_advance(&copy).unwrap_err();
+    assert_eq!(refused, IncomingVersionError::OrdinaryNeeded);
+    let told = ReplicationItemError::from_peer_reason(&refused.to_string());
+    assert_eq!(told.failure, ReplicationFailure::OrdinaryNeeded);
+}
+
+#[test]
 fn pending_copy_confirmed() {
     // A pending replica with the claimed hash is delivered only while its archive is there; a
     // missing one is replaced, and a stat without an answer is refused for a later retry.
@@ -1408,10 +1466,7 @@ fn advance_requires_predecessor() {
         let turn = op.next(head_row(
             pointer.map(|pointer| pointer.to_bytes().unwrap().into()),
         ));
-        assert!(matches!(
-            turn,
-            Err(IncomingVersionError::InvalidReferenceAdvance)
-        ));
+        assert!(matches!(turn, Err(IncomingVersionError::OrdinaryNeeded)));
     }
 
     let mut op = advance_operation(manifest, publisher);

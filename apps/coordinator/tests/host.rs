@@ -209,6 +209,10 @@ pub struct MockNode {
     pub content: Option<&'static str>,
     /// How many tasks the cluster kills first, as they need more memory.
     pub killed: usize,
+    /// How many tasks end well first without their output files.
+    pub forgetful: usize,
+    /// How many tasks the node loses first, which are no failures of the workflow.
+    pub lost: usize,
     /// What every Nextflow task prints, of which the node answers only the end.
     pub printed: Option<String>,
     pub files: HashMap<String, Vec<u8>>,
@@ -238,6 +242,8 @@ impl MockNode {
             away: false,
             content: None,
             killed: 0,
+            forgetful: 0,
+            lost: 0,
             printed: None,
             files: HashMap::new(),
             uploads: HashMap::new(),
@@ -475,13 +481,26 @@ impl MockNode {
                 ..TaskFinished::default()
             };
         }
+        if self.lost > 0 {
+            self.lost -= 1;
+            return TaskFinished {
+                error: Some("the node that ran the task left the realm".into()),
+                retryable: true,
+                ..TaskFinished::default()
+            };
+        }
         let mut outputs = Vec::new();
         let mut stdout_tail = format!("ran {}\n", task.name).into_bytes();
         if let Some(printed) = &self.printed {
             let start = printed.len().saturating_sub(TAIL_BYTES as usize);
             stdout_tail = printed.as_bytes()[start..].to_vec();
         }
+        let forgets = self.forgetful > 0;
+        self.forgetful = self.forgetful.saturating_sub(1);
         for (index, expected) in task.expected_outputs.iter().enumerate() {
+            if forgets {
+                break;
+            }
             let whole = expected.pattern == STDOUT_FILE;
             if expected.pattern == "cwl.output.json" || (whole && self.printed.is_none()) {
                 continue;
