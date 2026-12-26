@@ -12,6 +12,7 @@ use aruna_clock::unix_timestamp_millis;
 use aruna_core::alpn::Alpn;
 use aruna_core::document::{AppliedStep, DocumentEvictedDocument, DocumentTarget};
 use aruna_core::document_apply::reconcile::ReconcileTopicsOperation;
+use aruna_core::effects::Effect;
 use aruna_core::events::Event;
 use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
@@ -19,7 +20,7 @@ use aruna_core::metadata::protocol::INBOUND_FRAME_BYTES;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::task::{TaskEvent, TaskKey};
+use aruna_core::task::{TaskEffect, TaskEvent, TaskKey};
 use aruna_core::telemetry::{QUEUE_LAG_INTERVAL, duration_ms, record_elapsed_ms};
 use aruna_ops_data::metadata::deletion_guard::PruneGraphsOperation;
 use aruna_ops_data::replication::catch_up::WakeBootstrapOperation;
@@ -586,6 +587,16 @@ async fn reconcile_inbound_topics(
             && let Event::Task(TaskEvent::Error { message, .. }) = tasks.send_effect(check).await
         {
             warn!(%message, "The check of this node's own placement was not planned");
+        }
+        // A node change can move an inbox holder; sweep local inboxes right away.
+        let sweep = Effect::Task(TaskEffect::ShortenTimer {
+            key: TaskKey::MoveInboxes,
+            after: Duration::ZERO,
+        });
+        if let Some(tasks) = &context.task_handle
+            && let Event::Task(TaskEvent::Error { message, .. }) = tasks.send_effect(sweep).await
+        {
+            warn!(%message, "The sweep of moved inboxes was not planned");
         }
         let soon =
             aruna_ops_work::federation::publish::PublishSoonOperation::new(realm_id, node_id);
