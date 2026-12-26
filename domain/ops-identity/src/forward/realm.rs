@@ -13,6 +13,7 @@ use crate::sync::outbox::record::{
 use aruna_core::admin_documents::AdminDocumentEvent;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
+use aruna_core::entropy::shuffle;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::metadata::protocol::{
@@ -90,8 +91,7 @@ impl Operation for RelayAdminOperation {
     fn first(&mut self) -> Result<Next<()>, ForwardError> {
         // The last holder asked differs from try to try, so any one that is up is reached in time.
         if let Some(spare) = self.peers.len().checked_sub(RELAY_PEER_LIMIT) {
-            let last = spare - (self.entropy % (spare as u128 + 1)) as usize;
-            self.peers.swap(last, spare);
+            shuffle(&mut self.peers[..=spare], self.entropy);
             self.peers.drain(..spare);
         }
         self.ask()
@@ -302,10 +302,12 @@ mod tests {
     use crate::tests::peers::{failed_answer, peer_answer};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::events::PeerRequestError;
+    use aruna_core::id_mint::run_entropy;
     use aruna_core::placement::resolve_shard_holders;
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::realm::RealmNodeKind;
     use aruna_core::user::id::UserId;
+    use std::collections::BTreeSet;
     use ulid::Ulid;
 
     fn node(seed: u8) -> NodeId {
@@ -477,10 +479,10 @@ mod tests {
         let holders: Vec<_> = (1..=5).map(node).collect();
         let mut operation = relay(None, &holders);
         let mut turn = operation.first();
-        for seed in 1..=RELAY_PEER_LIMIT as u8 {
-            assert_eq!(asked(turn).0, node(seed));
+        for _ in 0..RELAY_PEER_LIMIT {
+            let peer = asked(turn).0;
             let answer = MetadataTransportMessage::ForwardedWriteUnavailable;
-            turn = operation.next(peer_answer(node(seed), &answer));
+            turn = operation.next(peer_answer(peer, &answer));
         }
         assert_eq!(turn, Err(ForwardError::Unavailable));
     }
@@ -489,19 +491,20 @@ mod tests {
     #[test]
     fn relay_reaches_all() {
         let holders: Vec<_> = (1..=5).map(node).collect();
-        let mut last = Vec::new();
-        for entropy in 0..3 {
+        let mut last = BTreeSet::new();
+        // The seeds as the runner gives them, whose low bits are zero.
+        for slot in 0..40 {
             let mut operation = relay(None, &holders);
-            operation.seed(entropy);
+            operation.seed(run_entropy(7, slot));
             let mut turn = operation.first();
             for peer in &holders[..2] {
                 let (peer, down) = (*peer, PeerRequestError::TimedOut);
                 assert_eq!(asked(turn).0, peer);
                 turn = operation.next(failed_answer(peer, down));
             }
-            last.push(asked(turn).0);
+            last.insert(asked(turn).0);
         }
-        assert_eq!(last, holders[2..]);
+        assert_eq!(last, holders[2..].iter().copied().collect());
     }
 
     #[test]
