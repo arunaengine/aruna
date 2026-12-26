@@ -28,7 +28,7 @@ use aruna_core::structs::storage::vfs::{
 };
 use aruna_core::types::Key;
 use aruna_core::vfs_effects::{
-    InstanceSummary, OpenRequest, RebindRequest, ShareMode, VfsEffect, VfsEvent,
+    InstanceSummary, OpenRequest, RebindRequest, ShareMode, VfsEffect, VfsEvent, VfsProtocol,
 };
 use ulid::Ulid;
 
@@ -488,7 +488,13 @@ impl VfsOpenOperation {
                 _ => None,
             });
         self.base_version = base_version;
-        let owner = (self.input.write || self.input.delete_on_close).then(|| StageOwner {
+        // A writable NFS file open may upgrade to write in place later, so it carries its owner.
+        let may_write = self.input.write
+            || (self.input.context.protocol == VfsProtocol::Nfs
+                && self.input.kind == HandleKind::File
+                && !self.input.context.read_only
+                && !self.input.mount_id.is_nil());
+        let owner = (may_write || self.input.delete_on_close).then(|| StageOwner {
             user: grant.owner,
             access_key: self.input.context.access_key.clone(),
             mount_id: self.input.mount_id,

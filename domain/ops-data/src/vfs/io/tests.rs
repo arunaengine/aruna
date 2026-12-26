@@ -1039,3 +1039,70 @@ fn dir_open_admitted() {
         Ok(Next::Call(authorize_call(&context(), delete)))
     );
 }
+
+#[test]
+fn nfs_read_owner() {
+    // A read-only NFS file open on a writable mount keeps its stage owner for an in-place
+    // upgrade; read-only mounts and SMB read opens leave no owner.
+    let open = |ctx, mount_id| {
+        let mut operation = VfsOpenOperation::new(OpenInput {
+            context: ctx,
+            key: "p/only".to_string(),
+            kind: HandleKind::File,
+            create: false,
+            exclusive: false,
+            write: false,
+            share: ShareMode::default(),
+            delete_on_close: false,
+            open_id: id(22),
+            stable: false,
+            mode: 0,
+            mount_id,
+            stage_scope: StageScope::User,
+        });
+        operation.first().unwrap();
+        operation.next(granted()).unwrap();
+        operation
+            .next(vfs(VfsEvent::PermitAcquired { permit_id: id(9) }))
+            .unwrap();
+        operation
+            .next(IoResult::Values(vec![Some(head(2, Some(4))), None, None]))
+            .unwrap();
+        operation
+            .next(IoResult::Page {
+                rows: Vec::new(),
+                next: None,
+            })
+            .unwrap();
+        operation
+            .next(vfs(VfsEvent::StagedList {
+                entries: Vec::new(),
+                sequence: 1,
+                truncated: false,
+            }))
+            .unwrap();
+        let existing = InstanceSummary {
+            key: "p/only".to_string(),
+            ..instance()
+        };
+        let turn = operation.next(vfs(VfsEvent::Instance(Some(existing))));
+        let VfsEffect::OpenInstance(request) = asked(&turn) else {
+            panic!("expected instance open");
+        };
+        request.owner
+    };
+
+    let owner = open(context(), id(13)).expect("writable NFS read open keeps its owner");
+    assert_eq!(
+        (owner.access_key.as_str(), owner.mount_id),
+        ("KEY1", id(13))
+    );
+
+    let mut read_only = context();
+    read_only.read_only = true;
+    assert_eq!(open(read_only, id(13)), None);
+
+    let mut smb = context();
+    smb.protocol = aruna_core::vfs_effects::VfsProtocol::Smb;
+    assert_eq!(open(smb, Ulid::nil()), None);
+}
