@@ -462,33 +462,41 @@ fn checksum_keeps_mirrors() {
     use aruna_core::structs::checksum::ChecksumAlgorithm;
     use aruna_core::structs::execution::source_access::{DigestOrigin, DigestScope, SourceDigest};
     use aruna_core::structs::storage::blob::{BlobVersion, BlobVersionState};
-    let mut file = entry("a");
-    let held = reference(&file.source_path, file.observation.clone(), true).unwrap();
-    let mut held = BlobVersion::from_bytes(&held).unwrap();
-    let BlobVersionState::Reference { source, .. } = &mut held.state else {
-        panic!("expected a linked file");
-    };
-    let further = SourceMirror {
-        descriptor: source.descriptor.clone(),
-        connector_id: Some(Ulid::from_bytes([9; 16])),
-    };
-    source.mirrors = vec![further.clone()];
-    let digest = SourceDigest {
-        digest: vec![1; 32],
-        scope: DigestScope::FullObject,
-        origin: DigestOrigin::Manifest,
-    };
-    (file.observation.digests).insert(ChecksumAlgorithm::Sha256, digest);
-    let mut operation = PageImportOperation::new(input(vec![file]));
-    let heads = vec![head(Ulid::from_parts(JOB_CREATED_MS - 1, 1))];
-    let held = value(held.to_bytes().unwrap());
-    let writes = run_to_writes(&mut operation, heads, Some(vec![held]));
-    let written = writes.iter().find(|row| row.0 == BLOB_VERSIONS_KEYSPACE);
-    let written = BlobVersion::from_bytes(&written.unwrap().2).unwrap();
-    let BlobVersionState::Reference { source, .. } = written.state else {
-        panic!("expected a linked file");
-    };
-    assert_eq!(source.mirrors, [further]);
+    // A file from a table may have a size alone. One of another size is another file.
+    for (etag, size, kept) in [(true, 3, true), (false, 3, true), (false, 4, false)] {
+        let mut file = entry("a");
+        if !etag {
+            (file.observation.etag, file.observation.last_modified) = (None, None);
+        }
+        let held = reference(&file.source_path, file.observation.clone(), true).unwrap();
+        let mut held = BlobVersion::from_bytes(&held).unwrap();
+        let BlobVersionState::Reference { source, .. } = &mut held.state else {
+            panic!("expected a linked file");
+        };
+        let further = SourceMirror {
+            descriptor: source.descriptor.clone(),
+            connector_id: Some(Ulid::from_bytes([9; 16])),
+        };
+        source.mirrors = vec![further.clone()];
+        let digest = SourceDigest {
+            digest: vec![1; 32],
+            scope: DigestScope::FullObject,
+            origin: DigestOrigin::Manifest,
+        };
+        (file.observation.digests).insert(ChecksumAlgorithm::Sha256, digest);
+        file.observation.content_length = size;
+        let mut operation = PageImportOperation::new(input(vec![file]));
+        let heads = vec![head(Ulid::from_parts(JOB_CREATED_MS - 1, 1))];
+        let held = value(held.to_bytes().unwrap());
+        let writes = run_to_writes(&mut operation, heads, Some(vec![held]));
+        let written = writes.iter().find(|row| row.0 == BLOB_VERSIONS_KEYSPACE);
+        let written = BlobVersion::from_bytes(&written.unwrap().2).unwrap();
+        let BlobVersionState::Reference { source, .. } = written.state else {
+            panic!("expected a linked file");
+        };
+        let expected = Vec::from_iter(kept.then_some(further));
+        assert_eq!(source.mirrors, expected, "{etag} {size}");
+    }
 }
 
 /// Prepares the rows of `entries` in a read snapshot where no key has a head yet.

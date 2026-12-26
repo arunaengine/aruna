@@ -559,6 +559,17 @@ fn same_observation(
         && first.is_some_and(|first| RootEntry::same_source(&first, &binding))
 }
 
+/// Whether two looks saw the same file: equal validators, or nothing else but new checksums.
+fn same_file(stored: &SourceMetadata, seen: &SourceMetadata) -> bool {
+    let mut plain = seen.clone();
+    plain.digests = stored.digests.clone();
+    match stored.compare(seen) {
+        ObservationMatch::Same => true,
+        ObservationMatch::Changed => false,
+        ObservationMatch::Unknown => *stored == plain,
+    }
+}
+
 /// The further sources of an entry. An unchanged file keeps its own when the import names none.
 fn mirrors_of(
     input: &PageImportInput,
@@ -573,7 +584,7 @@ fn mirrors_of(
         }) = version.map(|version| &version.state)
         && source.connector_id == Some(input.connector.connector_id)
         && source.descriptor.source_path == entry.source_path
-        && cached_metadata.compare(&entry.observation) == ObservationMatch::Same
+        && same_file(cached_metadata, &entry.observation)
     {
         return source.mirrors.clone();
     }
