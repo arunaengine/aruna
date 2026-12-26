@@ -140,7 +140,13 @@ impl Operation for ReserveReplicaOperation {
         }
         let current = (result.value()?).and_then(|bytes| ReplicaRecord::from_bytes(&bytes).ok());
         if self.release {
-            if current.as_ref() != Some(&self.provisional) {
+            // A refused refresh notes its failure in the reservation.
+            let reserved = current.map(|row| ReplicaRecord {
+                state: self.provisional.state.clone(),
+                last_error: self.provisional.last_error.clone(),
+                ..row
+            });
+            if reserved.as_ref() != Some(&self.provisional) {
                 return Ok(Next::Done(false));
             }
             self.changed = Some(true);
@@ -243,7 +249,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::device::replica::{ReplicaOrigin, replica_key, replica_size};
+    use crate::device::replica::{ReplicaOrigin, ReplicaState, replica_key, replica_size};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::effects::StorageEffect;
     use aruna_core::keyspaces::DEVICE_GRAPH_KEYSPACE;
@@ -330,6 +336,23 @@ mod tests {
         );
         kept.selected = true;
         assert_eq!(drive(read_replica(id), &context).await, Ok(Some(kept)));
+    }
+
+    // The holder's refusal is noted in the reservation, which still goes again with it.
+    #[tokio::test]
+    async fn refused_reservation_goes() {
+        let (_dir, context) = crate::tests::device::context().await;
+        let provisional = replica();
+        let reserve = reserve_replica(&provisional);
+        assert_eq!(drive(reserve, &context).await, Ok(true));
+        let mut refused = provisional.clone();
+        refused.state = ReplicaState::Failed;
+        refused.last_error = Some("Forbidden".to_string());
+        drive(store_replica(&refused), &context).await.unwrap();
+        let release = release_replica(&provisional);
+        assert_eq!(drive(release, &context).await, Ok(true));
+        let left = drive(read_replica(provisional.document_id), &context).await;
+        assert_eq!(left, Ok(None));
     }
 
     // A selection and an edit at the same time end like one after the other.
