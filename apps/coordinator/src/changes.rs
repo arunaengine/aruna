@@ -10,7 +10,7 @@ use aruna_workflow_contract::ContractError;
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
 use run_database::{Change, MemoryStore, RemoteFile, RunReader, RunStart, Source, SourceKind, now};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use workflow_graph::{Edge, Language, Outcome, Task, TaskId};
 
 /// The key of a record's time, beside the fields of the start or the change.
@@ -98,9 +98,6 @@ pub enum LoggedChange {
     Ended {
         error: Option<String>,
         stopped: bool,
-    },
-    Results {
-        values: Map<String, Value>,
     },
 }
 
@@ -300,7 +297,6 @@ impl LoggedChange {
                 error: error.as_deref(),
                 stopped: *stopped,
             },
-            LoggedChange::Results { .. } => return Ok(()),
         };
         store.apply_at(run, change, time).map_err(replay_error)
     }

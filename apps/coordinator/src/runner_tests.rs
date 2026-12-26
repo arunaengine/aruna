@@ -791,6 +791,8 @@ fn filters_result_values() {
     let mixed = json!({
         "code": 1,
         "label": "ok",
+        "text": "/work/outputs/a.txt",
+        "texts": ["ok", "/work/outputs/b.txt"],
         "nums": [1, 2],
         "meta": {"ok": true},
         "file": {"class": "File", "location": "aruna://delivered/a.txt"},
@@ -798,7 +800,10 @@ fn filters_result_values() {
         "nested_rec": {"count": 3, "inner": {"class": "File", "location": "aruna://delivered/b.txt"}},
         "nested_arr": [{"nested": {"class": "Directory", "location": "aruna://delivered/c/"}}],
     });
-    let kept = result_values(&mixed).expect("values");
+    let delivered = ["/work/outputs/a.txt", "/work/outputs/b.txt"]
+        .map(str::to_owned)
+        .into();
+    let kept = result_values(&mixed, &delivered).expect("values");
     assert_eq!(
         Value::Object(kept),
         json!({"code": 1, "label": "ok", "nums": [1, 2], "meta": {"ok": true}})
@@ -807,6 +812,6 @@ fn filters_result_values() {
         "a": {"class": "File", "location": "aruna://delivered/a.txt"},
         "b": [{"class": "Directory", "location": "aruna://delivered/b/"}],
     });
-    assert!(result_values(&only_files).is_none());
-    assert!(result_values(&json!({})).is_none());
+    assert!(result_values(&only_files, &delivered).is_none());
+    assert!(result_values(&json!({}), &delivered).is_none());
 }

@@ -624,6 +624,9 @@ async fn judges_started_attempts() {
         let mut node = input_node();
         node.lost = lost;
         let node = finished_run(&format!("run-{}", fixture.name), start, node).await;
+        // WDL and Galaxy write the files of their results as text.
+        let values = logged_results(&node);
+        assert!(values.is_empty(), "{}: {values:?}", fixture.name);
         let started = (node.tasks.iter()).map(|task| (task.task_id, u64::from(task.attempt)));
         let started: Vec<_> = started.collect();
         let again = again.unwrap_or((started[0].0, 2));
@@ -1270,8 +1273,8 @@ outputs:
 fn logged_results(node: &MockNode) -> Vec<Value> {
     (node.log.iter())
         .filter_map(|entry| match entry {
-            RunLogEntry::Change { change_json, .. } if change_json["change"] == "results" => {
-                Some(change_json["values"].clone())
+            RunLogEntry::Change { change_json, .. } if change_json["change"] == "outputs" => {
+                change_json.get("values").cloned()
             }
             _ => None,
         })

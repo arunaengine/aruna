@@ -164,6 +164,11 @@ async fn prepare_and_run(
         .map_err(|failure| ContractError::workflow(failure.to_string()))?;
     let mut outputs = run.outputs;
     if run.execution.error.is_none() && !rpc.cancel_token().is_cancelled() {
+        let delivered = (store.deliveries(&run.id))
+            .map_err(|error| ContractError::internal(format!("read deliveries: {error}")))?;
+        let delivered = delivered.into_iter().map(|item| item.target).collect();
+        // The delivery gives the files in the outputs their new addresses.
+        let values = (outputs.as_ref()).and_then(|all| result_values(all, &delivered));
         deliver_outputs(
             rpc,
             workspace.path(),
@@ -175,8 +180,8 @@ async fn prepare_and_run(
         )
         .await?;
         if !rpc.cancel_token().is_cancelled()
-            && let Some(values) = outputs.as_ref().and_then(result_values)
-            && let Err(error) = store.append_results(values).await
+            && let Some(values) = values
+            && let Err(error) = store.append_results(&run.id, values).await
         {
             tracing::warn!(%error, "the host did not keep the result values of the run");
         }
@@ -791,26 +796,28 @@ fn is_empty_dir(path: &Path) -> bool {
         .is_none()
 }
 
-/// Non-file workflow results by name, leaving out every entry that is or contains a file or folder.
-fn result_values(outputs: &Value) -> Option<Map<String, Value>> {
+/// Non-file workflow results by name, leaving out every entry that is or contains a file or folder:
+/// an object of its class or, as WDL and Galaxy write it, the text of a target in `delivered`.
+fn result_values(outputs: &Value, delivered: &HashSet<String>) -> Option<Map<String, Value>> {
     let values: Map<String, Value> = outputs
         .as_object()?
         .iter()
-        .filter(|(_, value)| !contains_file(value))
+        .filter(|(_, value)| !contains_file(value, delivered))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     (!values.is_empty()).then_some(values)
 }
 
-fn contains_file(value: &Value) -> bool {
+fn contains_file(value: &Value, delivered: &HashSet<String>) -> bool {
     match value {
         Value::Object(map) => {
             matches!(
                 map.get("class").and_then(Value::as_str),
                 Some("File" | "Directory")
-            ) || map.values().any(contains_file)
+            ) || (map.values()).any(|value| contains_file(value, delivered))
         }
-        Value::Array(items) => items.iter().any(contains_file),
+        Value::Array(items) => (items.iter()).any(|value| contains_file(value, delivered)),
+        Value::String(text) => delivered.contains(text),
         _ => false,
     }
 }

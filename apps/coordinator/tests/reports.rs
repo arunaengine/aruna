@@ -293,12 +293,9 @@ async fn replays_logged_results() {
     node.accepted_code = Some(1);
     let first = finished_run("run-val-first", code_start(), node).await;
     let with_results = log_pages(&first);
-    let has_results = with_results
-        .iter()
-        .flat_map(|page| &page.entries)
-        .any(|entry| {
-            matches!(entry, RunLogEntry::Change { change_json, .. } if change_json["change"] == "results")
-        });
+    let has_results = with_results.iter().flat_map(|page| &page.entries).any(
+        |entry| matches!(entry, RunLogEntry::Change { change_json, .. } if is_results(change_json)),
+    );
     assert!(has_results, "first run log holds results");
 
     let without_results: Vec<RunLogPage> = with_results
@@ -308,7 +305,7 @@ async fn replays_logged_results() {
                 .entries
                 .iter()
                 .filter(|entry| {
-                    !matches!(entry, RunLogEntry::Change { change_json, .. } if change_json["change"] == "results")
+                    !matches!(entry, RunLogEntry::Change { change_json, .. } if is_results(change_json))
                 })
                 .cloned()
                 .collect(),
@@ -383,4 +380,9 @@ async fn replays_logged_results() {
     let mut second_node = MockNode::new(TaskMode::Succeed);
     second_node.accepted_code = Some(1);
     let _second = finished_run("run-val-second", start, second_node).await;
+}
+
+/// Whether a change of the run log holds the result values of the run.
+fn is_results(change: &Value) -> bool {
+    change["change"] == "outputs" && change["values"].is_object()
 }

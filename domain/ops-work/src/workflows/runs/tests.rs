@@ -5484,7 +5484,7 @@ fn snapshot_bounds_pages() {
     };
     let results = |seq, values| RunLogEntry::Change {
         seq,
-        change_json: json!({"change": "results", "values": values}),
+        change_json: json!({"change": "outputs", "schema": {}, "values": values}),
     };
 
     // A running run does not touch the run log.

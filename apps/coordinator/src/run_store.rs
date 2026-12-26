@@ -80,11 +80,21 @@ impl CoordinatorRunStore {
         *self.sequence.lock().unwrap_or_else(PoisonError::into_inner) = last;
     }
 
-    /// Appends the non-file result values of a completed run to the host's run log.
-    pub async fn append_results(&self, values: Map<String, Value>) -> Result<(), ContractError> {
-        let logged = LoggedChange::Results { values };
-        let change_json = serde_json::to_value(&logged)
+    /// Appends the non-file result values of the completed `run` to the host's run log. They go
+    /// with the description of its outputs, a change that older versions read, too.
+    pub async fn append_results(
+        &self,
+        run: &str,
+        values: Map<String, Value>,
+    ) -> Result<(), ContractError> {
+        let schema = (self.inner.lock().output_schema(run))
+            .map_err(|error| ContractError::internal(format!("read the outputs: {error}")))?;
+        let Some(schema) = schema else {
+            return Ok(());
+        };
+        let mut change_json = serde_json::to_value(LoggedChange::Outputs { schema })
             .map_err(|error| ContractError::internal(format!("encode results: {error}")))?;
+        change_json["values"] = Value::Object(values);
         let change_json = timed(change_json, now());
         let seq = *self.sequence.lock().unwrap_or_else(PoisonError::into_inner) + 1;
         let request = HostRpcRequest::RunLogAppend {

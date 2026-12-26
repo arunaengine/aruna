@@ -573,11 +573,11 @@ fn page_results(page: &RunLogPage) -> PageResults {
     for entry in page.entries.iter().rev() {
         match entry {
             RunLogEntry::Begin { .. } => return PageResults::Stopped,
-            RunLogEntry::Change { change_json, .. } if change_json["change"] == "results" => {
-                return match change_json.get("values").and_then(Value::as_object) {
-                    Some(values) if !values.is_empty() => PageResults::Found(values.clone()),
-                    _ => PageResults::Stopped,
-                };
+            // The description of the outputs, once more with their values.
+            RunLogEntry::Change { change_json, .. } if change_json["change"] == "outputs" => {
+                if let Some(values) = change_json["values"].as_object() {
+                    return PageResults::Found(values.clone());
+                }
             }
             RunLogEntry::Change { .. } => {}
         }

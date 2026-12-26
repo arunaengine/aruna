@@ -1266,7 +1266,7 @@ async fn serves_result_values() {
             },
             RunLogEntry::Change {
                 seq: 3,
-                change_json: json!({"change": "results", "values": values}),
+                change_json: json!({"change": "outputs", "values": values}),
             },
         ],
     };
@@ -1323,7 +1323,7 @@ async fn serves_result_values() {
             },
             RunLogEntry::Change {
                 seq: 1,
-                change_json: json!({"change": "results", "values": {"old": 9}}),
+                change_json: json!({"change": "outputs", "values": {"old": 9}}),
             },
         ],
     };
@@ -1335,7 +1335,7 @@ async fn serves_result_values() {
     let last = RunLogPage {
         entries: vec![RunLogEntry::Change {
             seq: 2,
-            change_json: json!({"change": "results", "values": {"code": 7}}),
+            change_json: json!({"change": "outputs", "values": {"code": 7}}),
         }],
     };
     write_log(&node, run_ulid, &[begin, last]).await;
@@ -1370,7 +1370,7 @@ async fn serves_wes_values() {
             RunLogEntry::Change {
                 seq: 1,
                 change_json: json!({
-                    "change": "results",
+                    "change": "outputs",
                     "values": {"code": 1, "label": "ok", "said.txt": 999}
                 }),
             },
