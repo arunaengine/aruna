@@ -381,8 +381,11 @@ impl MergeUsersOperation {
         let (survivor, merged) = (self.survivor_id(), self.merged_id());
         let actor = self.acting(merged);
         let mut groups = std::mem::take(&mut self.groups);
-        outcome.groups = groups.len();
         for ((group, state), (handed, held)) in groups.iter_mut().zip(states).zip(plans) {
+            if held.is_empty() {
+                continue;
+            }
+            outcome.groups += 1;
             let group_id: GroupId = group.group_id;
             let mut change = Change::new(state.as_ref(), AdminDocumentTarget::Group { group_id })?;
             let mint = (&mut self.ids, self.now_ms);

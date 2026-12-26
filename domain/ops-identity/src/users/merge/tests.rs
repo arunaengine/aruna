@@ -309,6 +309,12 @@ fn unrelated_deny_stays() {
     let documents = roles(vec![other, late]);
     let plans = plan::hand_over(&[&documents], &[], survivor, merged).unwrap();
     assert_eq!(plans[0], (expected.clone(), expected));
+    // One that would only limit what the survivor has already goes, so a repeat finds nothing late.
+    let own = paths("own", &[("/r/g/3/**", Permission::READ)], &[survivor]);
+    let deny = paths("no-raw", &[("/r/g/3/raw/**", Permission::DENY)], &[merged]);
+    let documents = roles(vec![own, deny.clone()]);
+    let plans = plan::hand_over(&[&documents], &[], survivor, merged).unwrap();
+    assert_eq!(plans[0], (Vec::new(), vec![deny.role_id]));
 }
 
 #[test]

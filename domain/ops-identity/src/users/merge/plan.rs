@@ -33,7 +33,7 @@ pub(super) fn check_accounts(survivor: &User, merged: &User) -> Result<bool, Mer
 }
 
 /// Per document: the roles handed to the survivor, then the roles `merged` loses there. It keeps a
-/// deny that limits nothing yet, as the grant for it may still arrive.
+/// deny that limits neither account yet, as the grant for it may still arrive.
 type Handover = (Vec<RoleId>, Vec<RoleId>);
 
 /// The roles of `merged` per document and those handed to `survivor`, realm first: grants above
@@ -84,6 +84,10 @@ pub(super) fn hand_over(
         .flat_map(|(roles, (handed, _))| handed.iter().map(|role_id| &roles[role_id]))
         .flat_map(|role| grant_paths(role))
         .collect();
+    let own_grants = held_grants(documents, others, survivor);
+    let limits_own = |role: &Role| {
+        (deny_paths(role).iter()).any(|deny| own_grants.iter().any(|grant| overlaps(deny, grant)))
+    };
     for (roles, (handed, held)) in documents.iter().zip(plans.iter_mut()) {
         for role_id in held.iter() {
             let denies = deny_paths(&roles[role_id]);
@@ -96,16 +100,14 @@ pub(super) fn hand_over(
             }
         }
         handed.sort();
-        let grants = |role_id: &RoleId| !grant_paths(&roles[role_id]).is_empty();
-        held.retain(|role_id| handed.contains(role_id) || grants(role_id));
+        held.retain(|role_id| {
+            let role = &roles[role_id];
+            handed.contains(role_id) || !grant_paths(role).is_empty() || limits_own(role)
+        });
     }
-    let own_grants = held_grants(documents, others, survivor);
     for (roles, (handed, _)) in documents.iter().zip(&plans) {
         for role in handed.iter().map(|role_id| &roles[role_id]) {
-            if deny_paths(role)
-                .iter()
-                .any(|deny| own_grants.iter().any(|grant| overlaps(deny, grant)))
-            {
+            if limits_own(role) {
                 return Err(MergeError::RoleConflict(role.name.clone()));
             }
         }
