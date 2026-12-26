@@ -881,6 +881,57 @@ fn faulty_create_listed() {
 }
 
 #[test]
+fn create_asks_group() {
+    // The computer of a person creates only what the interfaces of a server would let that person
+    // create, with a right on the group's metadata. A server node vouches for its own jobs.
+    use super::writes::WriteServeOperation;
+    use aruna_core::metadata::api::CreateDocumentPayload;
+    use aruna_core::request_policy::PolicyRequestExtras;
+    use aruna_ops_identity::forward::authorize::{
+        AuthorizeCreateOperation, CreateScope, ForwardAuthError,
+    };
+    let realm_id = RealmId([1u8; 32]);
+    let caller = caller_of(realm_id);
+    let (group_id, id) = (ulid::Ulid::from_parts(2, 2), ulid::Ulid::from_parts(3, 3));
+    let device = RealmNodeKind::User {
+        owner: caller.user_id,
+    };
+    let bearer = || AuthToken::bearer("token").unwrap();
+    let internal = || AuthToken::internal(caller.clone());
+    for (kind, token, scope) in [
+        (device.clone(), bearer(), CreateScope::Group),
+        (device, internal(), CreateScope::Group),
+        (RealmNodeKind::Server, bearer(), CreateScope::Group),
+        (RealmNodeKind::Server, internal(), CreateScope::Document),
+    ] {
+        let mut config = holding(&[1]);
+        config.ensure_node(node(3), kind.clone());
+        let digest = config.digest().unwrap();
+        let request = MetadataTransportMessage::ForwardCreateDocument {
+            auth_token: Some(token),
+            config_digest: digest,
+            group_id,
+            document_id: id,
+            document_path: "datasets/new".to_string(),
+            public: false,
+            payload: CreateDocumentPayload::RoCrate {
+                jsonld: "{}".to_string(),
+            },
+            commit_message: None,
+        };
+        let mut write = WriteServeOperation::new((node(3), local()), digest, request);
+        write.first().unwrap();
+        write.next(child(Ok::<_, GetConfigError>(config))).unwrap();
+        let asked = write.next(child(Ok::<_, ForwardAuthError>(caller.clone())));
+        let extras = PolicyRequestExtras::rest();
+        let path = "datasets/new";
+        let expected =
+            AuthorizeCreateOperation::new(realm_id, &caller, extras, group_id, path, id, scope);
+        assert_eq!(asked, Ok(Next::Call(IoCall::child(expected))), "{kind:?}");
+    }
+}
+
+#[test]
 fn busy_holder_refuses() {
     // A busy holder refuses the create of a request and stores nothing of it, but none of a job.
     use super::writes::WriteServeOperation;
