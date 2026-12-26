@@ -147,6 +147,23 @@ async fn reference_change_fails() {
     }
 }
 
+// Another range of the file and a body that ends early have fitting headers or none.
+#[tokio::test]
+async fn wrong_body_fails() {
+    let other = answer(
+        "206 Partial Content",
+        "Content-Length: 3\r\nContent-Range: bytes 0-2/5\r\n",
+        "hel",
+    );
+    let origin = Origin::spawn(observed(), other).await;
+    assert!(read(&origin, Some(1..4)).await.is_err());
+
+    let chunked = "Transfer-Encoding: chunked\r\n";
+    let short = answer("200 OK", chunked, "2\r\nhe\r\n0\r\n\r\n");
+    let origin = Origin::spawn(observed(), short).await;
+    assert!(read(&origin, None).await.is_err());
+}
+
 #[tokio::test]
 async fn reference_gone_fails() {
     // A missing, refused or failing origin is an error, never an empty success.

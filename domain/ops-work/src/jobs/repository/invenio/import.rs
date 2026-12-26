@@ -391,6 +391,11 @@ impl HistoryOperation {
         let list = files["entries"]
             .as_array()
             .ok_or_else(|| invalid("missing file entries"))?;
+        // A record names the number of its files, so a shorter list is not all of them.
+        let count = record["files"]["count"].as_u64();
+        if count.is_some_and(|count| count != list.len() as u64) {
+            return Err(invalid("the file listing is not complete"));
+        }
         self.entries = self
             .entries
             .checked_add(list.len() as u64 + 1)

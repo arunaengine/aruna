@@ -63,6 +63,21 @@ fn single_version_files() {
     );
 }
 
+// A record that names a file is not imported from a list without it.
+#[test]
+fn missing_files_refused() {
+    for (count, whole) in [(0, true), (1, false)] {
+        let mut operation = history(false, ImportMode::Copy);
+        let mut published = record("7", 1);
+        published["files"] = json!({"enabled": true, "count": count});
+        operation.first().unwrap();
+        operation.next(body(published.clone())).unwrap();
+        operation.next(body(published)).unwrap();
+        let listed = operation.next(body(json!({"entries": []})));
+        assert_eq!(listed.is_ok(), whole, "{count}");
+    }
+}
+
 #[test]
 fn metadata_skips_files() {
     let mut operation = history(false, ImportMode::Metadata);
