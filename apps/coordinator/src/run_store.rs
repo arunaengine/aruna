@@ -15,6 +15,7 @@ use run_database::{
     MarkerRow, MemoryStore, Owner, RemoteFile, Reusable, Run, RunInputs, RunReader, RunStart,
     RunStore, Source, TaskDetail, TaskRow, TimeSpent, Why, now,
 };
+use serde_json::{Map, Value};
 use workflow_graph::ExecutionGraph;
 
 use crate::changes::{LoggedChange, LoggedStart, Relocation, end_runs, replay_pages, timed};
@@ -77,6 +78,29 @@ impl CoordinatorRunStore {
     /// Goes on with the log of a run that started before: its changes follow number `last`.
     pub fn follow_changes(&self, last: u64) {
         *self.sequence.lock().unwrap_or_else(PoisonError::into_inner) = last;
+    }
+
+    /// Appends the non-file result values of a completed run to the host's run log.
+    pub async fn append_results(&self, values: Map<String, Value>) -> Result<(), ContractError> {
+        let logged = LoggedChange::Results { values };
+        let change_json = serde_json::to_value(&logged)
+            .map_err(|error| ContractError::internal(format!("encode results: {error}")))?;
+        let change_json = timed(change_json, now());
+        let seq = *self.sequence.lock().unwrap_or_else(PoisonError::into_inner) + 1;
+        let request = HostRpcRequest::RunLogAppend {
+            seq,
+            change_json,
+            is_event: false,
+        };
+        match self.rpc.call(request).await? {
+            HostRpcResult::RunLogAck { seq: ack } if ack == seq => {
+                *self.sequence.lock().unwrap_or_else(PoisonError::into_inner) = seq;
+                Ok(())
+            }
+            other => Err(ContractError::internal(format!(
+                "the host did not keep the run log: unexpected run log answer {other:?}"
+            ))),
+        }
     }
 
     fn forward(&self, request: HostRpcRequest) -> Result<(), DatabaseError> {
