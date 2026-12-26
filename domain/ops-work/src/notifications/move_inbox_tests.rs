@@ -416,6 +416,33 @@ async fn lost_answer_idempotent() {
 }
 
 #[tokio::test]
+async fn returned_inbox_stays() {
+    // The inbox came back before the other holder's answer, which may have sent its copy back.
+    let realm_id = RealmId([8; 32]);
+    let (old_node, new_node) = (node_id(1), node_id(2));
+    let storage = MemoryStorage::open();
+    let server = |node| (node, RealmNodeKind::Server);
+    let both = realm_config(realm_id, &[server(new_node), server(old_node)]);
+    let recipient = pick_user(realm_id, &both, new_node);
+    let notice = record(recipient, NotificationClass::Direct, NOW_MS - 1_000);
+    seed(&storage, std::slice::from_ref(&notice)).await;
+    let mut rows = scan_prefix(&storage, NOTIFICATION_INBOX_KEYSPACE, &[]).await;
+    let moved = MovedRow {
+        record: notice,
+        raw: rows.remove(0).1,
+    };
+    for (config, stays) in [
+        (realm_config(realm_id, &[server(old_node)]), true),
+        (both, false),
+    ] {
+        store_config(&storage, &config, old_node).await;
+        let delete = DeleteMovedOperation::new(new_node, vec![moved.clone()]);
+        assert_eq!(drive(delete, &context(&storage)).await.unwrap(), stays);
+        assert_eq!(read_inbox(&storage).await.len(), usize::from(stays));
+    }
+}
+
+#[tokio::test]
 async fn offline_holder_keeps() {
     let realm_id = RealmId([3; 32]);
     let (old_node, new_node) = (node_id(1), node_id(2));

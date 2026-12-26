@@ -215,24 +215,32 @@ impl MoveInboxOperation {
             return self.finish();
         };
         let mut remote: BTreeMap<(NodeId, RealmId), Vec<MovedRow>> = BTreeMap::new();
+        // The rows of a person follow each other, so one look at the nodes serves them all.
+        let mut known = None;
         for row in std::mem::take(&mut self.page.rows) {
-            let realm_id = row.record.recipient.realm_id;
+            let recipient = row.record.recipient;
+            let realm_id = recipient.realm_id;
             let Some(config) = self.configs.get(&realm_id).and_then(Option::as_ref) else {
                 self.retry = true;
                 continue;
             };
-            let holder = match resolve_inbox_holder(&row.record.recipient, config) {
+            let found = match known {
+                Some((person, holder)) if person == recipient => Ok(Some(holder)),
+                _ => resolve_inbox_holder(&recipient, config),
+            };
+            let holder = match found {
                 Ok(Some(holder)) => holder,
                 Ok(None) => {
                     self.retry = true;
                     continue;
                 }
                 Err(error) => {
-                    warn!(recipient = %row.record.recipient, %error, "Failed to resolve inbox holder");
+                    warn!(%recipient, %error, "Failed to resolve inbox holder");
                     self.retry = true;
                     continue;
                 }
             };
+            known = Some((recipient, holder));
             if holder == local {
                 continue;
             }
@@ -277,7 +285,7 @@ impl MoveInboxOperation {
         let error = match answer.map(|answer| *answer) {
             Ok(NotificationTransportMessage::DeliverAck { .. }) => {
                 self.state = MoveState::Delete;
-                let build = move || DeleteMovedOperation::new(sent.clone());
+                let build = move || DeleteMovedOperation::new(holder, sent.clone());
                 return Ok(Next::Call(IoCall::retry_with(build, b"move-inbox")));
             }
             Ok(NotificationTransportMessage::Reject(reason))
@@ -302,9 +310,11 @@ impl MoveInboxOperation {
 }
 
 /// Deletes moved inbox rows only while each row still holds the exact bytes sent to the new
-/// holder, so a concurrent mark-read stays and moves on the next pass.
+/// holder, so a concurrent mark-read stays and moves on the next pass. They also stay when `holder`
+/// lost the inbox before its answer came, as it may have sent them back.
 #[derive(Clone, Debug, PartialEq)]
 struct DeleteMovedOperation {
+    holder: NodeId,
     rows: Vec<MovedRow>,
     deleting: bool,
     changed: bool,
@@ -315,20 +325,22 @@ impl Operation for DeleteMovedOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<bool>, IoError> {
-        if self.rows.is_empty() {
+        let Some(first) = self.rows.first() else {
             return Ok(Next::Done(false));
-        }
-        let reads = (self.rows.iter())
-            .map(|row| {
-                let key = notification_inbox_key(
-                    row.record.recipient,
-                    row.record.created_at_ms,
-                    row.record.notification_id,
-                );
-                (NOTIFICATION_INBOX_KEYSPACE, key)
-            })
-            .collect();
-        Ok(Next::Call(IoCall::Read(reads)))
+        };
+        // All rows of one message belong to one realm.
+        let realm_id = first.record.recipient.realm_id;
+        let config = Key::from(realm_id.as_bytes().to_vec());
+        let rows = (self.rows.iter()).map(|row| {
+            let key = notification_inbox_key(
+                row.record.recipient,
+                row.record.created_at_ms,
+                row.record.notification_id,
+            );
+            (NOTIFICATION_INBOX_KEYSPACE, key)
+        });
+        let reads = [(REALM_CONFIG_KEYSPACE, config)].into_iter().chain(rows);
+        Ok(Next::Call(IoCall::Read(reads.collect())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
@@ -336,11 +348,19 @@ impl Operation for DeleteMovedOperation {
             result.done()?;
             return Ok(Next::Done(self.changed));
         }
-        let current = result.values()?;
+        let mut current = result.values()?.into_iter();
+        let config = current.next().flatten();
+        let config = config.and_then(|value| RealmConfigDocument::from_bytes(&value).ok());
+        let holds = |person| {
+            let holder = config
+                .as_ref()
+                .map(|config| resolve_inbox_holder(person, config));
+            matches!(holder, Some(Ok(Some(holder))) if holder == self.holder)
+        };
         let mut deletes: Vec<(KeySpace, Key)> = Vec::new();
         for (row, stored) in self.rows.iter().zip(current) {
             match stored {
-                Some(bytes) if bytes == row.raw => {
+                Some(bytes) if bytes == row.raw && holds(&row.record.recipient) => {
                     deletes.extend(inbox_delete_entries(&row.record));
                 }
                 Some(_) => self.changed = true,
@@ -360,8 +380,9 @@ impl Operation for DeleteMovedOperation {
 }
 
 impl DeleteMovedOperation {
-    fn new(rows: Vec<MovedRow>) -> Self {
+    fn new(holder: NodeId, rows: Vec<MovedRow>) -> Self {
         Self {
+            holder,
             rows,
             deleting: false,
             changed: false,
