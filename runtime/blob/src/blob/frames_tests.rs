@@ -4,12 +4,13 @@
 
 use super::{read_back, setup_two_backends, stream_from_bytes, test_user_id};
 use crate::blob::BlobHandler;
+use crate::blob::io::PartCheck;
 use crate::codec::FRAME_SIZE;
 use aruna_core::errors::BlobError;
 use aruna_core::events::BlobEvent;
 use aruna_core::structs::storage::blob::{BackendLocation, ResolvedBackend};
 use aruna_core::structs::storage::format::{Compression, StoredLayout};
-use aruna_core::structs::storage::multipart::MultipartPartKey;
+use aruna_core::structs::storage::multipart::{MultipartPart, MultipartPartKey};
 use futures::TryStreamExt;
 
 /// Text frames, then seeded random frames that do not compress.
@@ -209,6 +210,39 @@ async fn compose_refuses_changed() {
         let event = event.await;
         let refused = matches!(event, BlobEvent::Error(BlobError::IntegrityCheckFailed(_)));
         assert!(refused, "{event:?}");
+    }
+}
+
+// The object of a provider is read again after the completion and compared part by part.
+#[tokio::test]
+async fn reread_compares_parts() {
+    let context = setup_two_backends().await;
+    let handler = context.blob_handle.handler.clone();
+    let mut parts = Vec::new();
+    for (part_number, bytes) in [(1, b"first".as_slice()), (2, b"second")] {
+        let key = MultipartPartKey::new(ulid::Ulid::generate(), part_number);
+        let backend = ResolvedBackend::node_default();
+        let bytes = stream_from_bytes(bytes);
+        let event = handler.write_blob_part(key, backend, test_user_id(), bytes);
+        let BlobEvent::WriteFinished { location } = event.await else {
+            panic!("part write failed")
+        };
+        parts.push(MultipartPart {
+            part_number,
+            location,
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            backend_etag: None,
+            piece: None,
+        });
+    }
+    for (object, same) in [(b"firstsecond", true), (b"firstsecoNd", false)] {
+        for size in [1, 7, 11] {
+            let (mut check, mut left) = (PartCheck::default(), parts.as_slice());
+            let mut chunks = object.chunks(size);
+            let compared = chunks.try_for_each(|chunk| check.update(&mut left, chunk));
+            assert_eq!(compared.is_ok(), same, "{size}");
+            assert_eq!(left.is_empty(), same, "{size}");
+        }
     }
 }
 

@@ -32,7 +32,7 @@ use aruna_core::structs::storage::distribution::on_use::kept_copy;
 use aruna_core::structs::storage::encryption::{BucketKeyRef, SealPlan};
 use aruna_core::structs::storage::format::{Compression, FrameLayout, StoredFormat, StoredLayout};
 use aruna_core::structs::storage::group_backend::GroupBackendKind;
-use aruna_core::structs::storage::multipart::MultipartPartKey;
+use aruna_core::structs::storage::multipart::{MultipartPart, MultipartPartKey};
 use aruna_core::user::id::UserId;
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -2444,9 +2444,39 @@ pub(super) fn check_part(
     }
 }
 
+/// Compares the bytes of an assembled object with its parts, one after the other.
+#[derive(Default)]
+pub(super) struct PartCheck {
+    read: u64,
+    hasher: blake3::Hasher,
+}
+
+impl PartCheck {
+    /// Takes the next bytes and drops each part of `parts` that ended with its uploaded bytes.
+    pub(super) fn update(
+        &mut self,
+        parts: &mut &[MultipartPart],
+        mut bytes: &[u8],
+    ) -> Result<(), BlobError> {
+        while let Some((part, rest)) = parts.split_first().filter(|_| !bytes.is_empty()) {
+            let size = part.location.blob_size;
+            let taken = bytes.len().min((size - self.read) as usize);
+            self.hasher.update(&bytes[..taken]);
+            self.read += taken as u64;
+            bytes = &bytes[taken..];
+            if self.read == size {
+                check_part(&part.location, (size, size), Some(&self.hasher))?;
+                *self = Self::default();
+                *parts = rest;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HIDDEN_LIST_PAGE, backend_version, next_chunk, reader_at, take_page};
+    use super::{HIDDEN_LIST_PAGE, PartCheck, backend_version, next_chunk, reader_at, take_page};
     use aruna_core::errors::BlobError;
     use aruna_core::stream::BackendStream;
     use bytes::Bytes;
