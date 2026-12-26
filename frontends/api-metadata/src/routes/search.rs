@@ -9,6 +9,7 @@ use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::metadata::model::{MetadataQueryMode, SearchHitResponse};
 use crate::metadata::{map_query_mode, map_search_hit};
 use crate::server::state::ServerState;
+use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::search::ObjectKeyMatch;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::user::id::UserId;
@@ -21,6 +22,8 @@ use aruna_ops_data::metadata::api::search_types::{
     ObjectExecution, ObjectQueryMode, SearchQueryRequest,
 };
 use aruna_ops_data::metadata::forward::read::DatasetSummaryOperation;
+use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
+use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::groups::search_groups::{SearchGroupsInput, SearchGroupsOperation};
 use aruna_ops_identity::users::search_users::{SearchUsersInput, SearchUsersOperation};
 use aruna_runner::driver::drive;
@@ -1019,32 +1022,46 @@ async fn run_groups(
         .await
         .map_err(|err| ServerError::InternalError(err.into()))?;
         let raw_next = output.next_start_after;
-        let total = output.groups.len();
-        for (index, group) in output.groups.into_iter().enumerate() {
+        for group in output.groups {
             // Per-result visibility: only disclose a group the caller can read,
             // mirroring document search (READ on the group's data root).
             let path = format!("/{realm_id}/g/{}/data/**", group.group_id);
-            if crate::auth::permission_granted(state, auth, path, Permission::READ).await? {
-                let group_id = group.group_id.to_string();
-                hits.push(GroupHit {
-                    group_id: group_id.clone(),
-                    display_name: group.display_name,
-                });
-                if hits.len() >= limit {
-                    let more = index + 1 < total || raw_next.is_some();
-                    next_cursor = more.then_some(group_id);
-                    break 'fill;
+            let read = Permission::READ;
+            let extras = PolicyRequestExtras::rest();
+            let check = AuthorizeOperation::new(realm_id, auth, &path, &read, extras);
+            match drive(check, &state.get_ctx()).await {
+                Ok(()) => {}
+                Err(
+                    AuthorizeError::PermissionDenied
+                    | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }),
+                ) => continue,
+                // Rules that cannot be read show nothing, but the page is no longer whole.
+                Err(AuthorizeError::Policy(PolicyEnforcementError::Unavailable(_))) => {
+                    truncated = true;
+                    continue;
                 }
+                Err(error) => return Err(error.into()),
             }
+            if hits.len() >= limit {
+                next_cursor = hits.last().map(|hit| hit.group_id.clone());
+                break 'fill;
+            }
+            hits.push(GroupHit {
+                group_id: group.group_id.to_string(),
+                display_name: group.display_name,
+            });
         }
         match raw_next {
             Some(key) => scan_cursor = Some(key),
             None => break 'fill,
         }
-        // The round cap stopped the scan while raw matches remain and the page
-        // is not yet full: report truncation instead of a false completion.
+        // The round cap stopped before deciding whether another visible group follows, so a full
+        // page can be continued.
         if round + 1 == MAX_GROUP_ROUNDS {
             truncated = true;
+            if hits.len() >= limit {
+                next_cursor = hits.last().map(|hit| hit.group_id.clone());
+            }
         }
     }
     Ok(Some(GroupsSection {

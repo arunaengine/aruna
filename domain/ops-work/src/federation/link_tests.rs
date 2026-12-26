@@ -199,7 +199,7 @@ fn stale_logins_refused() {
 
 #[test]
 fn unlink_needs_admin() {
-    // Another caller unlinks only with write access to the account; a refusal ends the run.
+    // Another caller is authorized before reading the target account; a refusal ends the run.
     let now = 10_000;
     let unlink = || {
         UnlinkLoginOperation::new(UnlinkLoginConfig {
@@ -210,21 +210,68 @@ fn unlink_needs_admin() {
             now,
         })
     };
-    let answer = |allowed: Result<bool, AuthorizationError>| {
-        let mut operation = unlink();
-        operation.phase = UnlinkPhase::Authorize;
-        operation.next(IoResult::Child(ChildOutcome::new(allowed)))
-    };
-    assert_eq!(answer(Ok(false)), Err(LinkLoginError::Unauthorized));
-    let allowed = answer(Ok(true));
-    assert!(matches!(allowed, Ok(Next::Call(IoCall::Child(_)))));
-    let mut unread = unlink();
+    let mut refused = unlink();
+    assert!(matches!(refused.first(), Ok(Next::Call(IoCall::Child(_)))));
     assert_eq!(
-        unread.first(),
+        refused.next(IoResult::Child(ChildOutcome::new(Ok::<
+            _,
+            AuthorizationError,
+        >(false)))),
+        Err(LinkLoginError::Unauthorized)
+    );
+    let mut allowed = unlink();
+    assert!(matches!(allowed.first(), Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(
+        allowed.next(IoResult::Child(ChildOutcome::new(Ok::<
+            _,
+            AuthorizationError,
+        >(true)))),
         Ok(Next::Call(IoCall::Read(vec![user_read(&local(2))])))
     );
     assert_eq!(
-        unread.next(IoResult::Values(vec![None])),
+        allowed.next(IoResult::Values(vec![None])),
+        Err(LinkLoginError::NotLinked)
+    );
+}
+
+#[tokio::test]
+async fn unlinked_outsider_refused() {
+    // An ordinary caller gets Unauthorized, never NotLinked, for an account without the link.
+    use aruna_core::keyspaces::AUTH_KEYSPACE;
+    use aruna_core::structs::identity::realm::RealmAuthorizationDocument;
+    let (_dir, context) = context().await;
+    let realm_doc = RealmAuthorizationDocument::default_realm_doc(realm());
+    let bytes = realm_doc.to_bytes(&actor(local(2))).unwrap();
+    put(&context, AUTH_KEYSPACE, realm().as_bytes().to_vec(), bytes).await;
+    let operation = UnlinkLoginOperation::new(UnlinkLoginConfig {
+        actor: actor(local(3)),
+        auth_context: session(local(3), SessionKind::Portal),
+        user_id: local(2),
+        alias: foreign(),
+        now: unix_timestamp_secs(),
+    });
+    assert_eq!(
+        drive(operation, &context).await,
+        Err(LinkLoginError::Unauthorized)
+    );
+}
+
+#[test]
+fn owner_skips_admin() {
+    // The account owner reads their own record directly without a realm admin check.
+    let mut owned = UnlinkLoginOperation::new(UnlinkLoginConfig {
+        actor: actor(local(2)),
+        auth_context: session(local(2), SessionKind::Portal),
+        user_id: local(2),
+        alias: foreign(),
+        now: 10_000,
+    });
+    assert_eq!(
+        owned.first(),
+        Ok(Next::Call(IoCall::Read(vec![user_read(&local(2))])))
+    );
+    assert_eq!(
+        owned.next(IoResult::Values(vec![None])),
         Err(LinkLoginError::NotLinked)
     );
 }

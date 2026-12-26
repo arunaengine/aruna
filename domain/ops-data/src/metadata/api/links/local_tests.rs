@@ -270,3 +270,131 @@ fn denied_document_hidden() {
     )));
     assert_eq!(describe.next(denied), Ok(Next::Done(Described::Hidden)));
 }
+
+fn posting_row(link: &DataLink, document: Ulid) -> (Key, Value) {
+    (
+        Key::from(posting_key(&link.key(), document)),
+        Value::from(LinkPosting::default().to_bytes().unwrap()),
+    )
+}
+
+fn described_group(items: Vec<Described>) -> IoResult {
+    let results = items
+        .into_iter()
+        .map(|item| {
+            GroupResult::Done(Box::new(Event::Child(ChildOutcome::new(Ok::<
+                _,
+                MetadataApiError,
+            >(
+                item
+            )))))
+        })
+        .collect();
+    IoResult::Group(GroupEvent::Finished { results })
+}
+
+fn empty_status() -> IoResult {
+    let empty = || {
+        GroupResult::Done(Box::new(Event::Storage(StorageEvent::IterResult {
+            values: Vec::new(),
+            next_start_after: None,
+        })))
+    };
+    IoResult::Group(GroupEvent::Finished {
+        results: vec![empty(), empty(), empty()],
+    })
+}
+
+#[test]
+fn skips_hidden_rows() {
+    // Hidden postings are skipped across rounds until a visible match or end of postings.
+    let link = scope().link("raw/");
+    let req = LinkNodeRequest {
+        limit: 1,
+        ..request(vec![LinkQuery::Exact(link.clone())])
+    };
+    let mut links = LinksLocalOperation::new(realm(), None, req);
+    assert!(matches!(links.first(), Ok(Next::Call(IoCall::Effect(_)))));
+    let (h1, h2, v3) = (
+        Ulid::from_bytes([1; 16]),
+        Ulid::from_bytes([2; 16]),
+        Ulid::from_bytes([3; 16]),
+    );
+    let rows = vec![posting_row(&link, h1), posting_row(&link, h2)];
+    assert!(matches!(
+        links.next(page(rows, true)),
+        Ok(Next::Call(IoCall::Group(_)))
+    ));
+    let turn = links.next(described_group(vec![Described::Hidden, Described::Hidden]));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
+    let rows = vec![posting_row(&link, v3)];
+    assert!(matches!(
+        links.next(page(rows, false)),
+        Ok(Next::Call(IoCall::Group(_)))
+    ));
+    let shown = LinkDocument {
+        document_id: v3,
+        group_id: Ulid::from_bytes([2; 16]).to_string(),
+        document_path: "datasets/v3".to_string(),
+        graph_iri: MetadataRegistryRecord::graph_iri_for(v3),
+        title: None,
+        links: Vec::new(),
+    };
+    assert!(matches!(
+        links.next(described_group(vec![Described::Shown(shown.clone())])),
+        Ok(Next::Call(IoCall::Group(_)))
+    ));
+    let Ok(Next::Done(done)) = links.next(empty_status()) else {
+        panic!("expected the completed page");
+    };
+    assert_eq!(done.documents, vec![shown]);
+    assert_eq!(done.next, None);
+    assert!(done.hidden && !done.cut);
+}
+
+#[test]
+fn rows_reach_all() {
+    // The first identifiers leave a row for each one behind them.
+    let queries = ["a/", "b/", "c/"].map(|prefix| LinkQuery::Exact(scope().link(prefix)));
+    let mut links = LinksLocalOperation::new(realm(), None, request(queries.to_vec()));
+    links.budget = LinkBudget { seeks: 10, rows: 4 };
+    let mut turn = links.first();
+    for (index, prefix) in ["a/", "b/", "c/"].into_iter().enumerate() {
+        let link = scope().link(prefix);
+        let limit = [2, 1, 1][index];
+        assert_eq!(turn, Ok(Next::Call(iter_call(link.key(), None, limit))));
+        let id = |low: usize| Ulid::from_bytes([(index * 4 + low) as u8 + 1; 16]);
+        let rows = (0..limit).map(|low| posting_row(&link, id(low))).collect();
+        turn = links.next(page(rows, true));
+    }
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Group(_)))));
+}
+
+#[test]
+fn budget_stops_hidden() {
+    // Exhausting the row budget on hidden rows marks cut and returns the examined boundary.
+    let link = scope().link("raw/");
+    let req = LinkNodeRequest {
+        limit: 1,
+        ..request(vec![LinkQuery::Exact(link.clone())])
+    };
+    let mut links = LinksLocalOperation::new(realm(), None, req);
+    links.budget = LinkBudget { seeks: 10, rows: 2 };
+    links.first().unwrap();
+    let (h1, h2) = (Ulid::from_bytes([1; 16]), Ulid::from_bytes([2; 16]));
+    let rows = vec![posting_row(&link, h1), posting_row(&link, h2)];
+    assert!(matches!(
+        links.next(page(rows, true)),
+        Ok(Next::Call(IoCall::Group(_)))
+    ));
+    assert!(matches!(
+        links.next(described_group(vec![Described::Hidden, Described::Hidden])),
+        Ok(Next::Call(IoCall::Group(_)))
+    ));
+    let Ok(Next::Done(done)) = links.next(empty_status()) else {
+        panic!("expected the cut page");
+    };
+    assert!(done.documents.is_empty());
+    assert_eq!(done.next, Some(h2));
+    assert!(done.hidden && done.cut);
+}

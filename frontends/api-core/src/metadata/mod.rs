@@ -377,7 +377,9 @@ pub async fn ensure_readable_files(
         return Ok(());
     }
     let context = state.get_ctx();
-    match drive(unreadable_file(context.node_id(), auth, entities), &context).await {
+    let realm_id = state.get_realm_id();
+    let ids = Some((state.get_node_id(), realm_id));
+    match drive(unreadable_file(ids, realm_id, auth, entities), &context).await {
         Ok(None) => Ok(()),
         Ok(Some(_)) => Err(ServerError::Forbidden),
         Err(_) => Err(ServerError::ServiceUnavailable),

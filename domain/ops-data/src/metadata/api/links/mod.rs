@@ -18,7 +18,9 @@ use self::types::{
     merge_previews,
 };
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
-use aruna_core::effects::Effect;
+use aruna_core::cursor::{position_bytes, position_text};
+use aruna_core::effects::{Effect, NetEffect};
+use aruna_core::events::NetEvent;
 use aruna_core::keyspaces::DISTRIBUTION_KEYSPACE;
 use aruna_core::metadata::AuthToken;
 use aruna_core::metadata::api::{LinkNodePage, LinkNodeRequest, LinkQuery, SetPreviewPage};
@@ -104,6 +106,15 @@ pub struct LinksFanout {
     local_node: NodeId,
     limit: usize,
     calls: Option<LinkCalls>,
+    after: Option<String>,
+    stage: LinksStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum LinksStage {
+    Open,
+    Fanout,
+    Seal(Box<LinkPage>),
 }
 
 /// Asks every metadata node and merges their pages by document id.
@@ -125,6 +136,8 @@ pub fn links_distributed(
         local_node,
         limit,
         calls: Some(calls),
+        after: None,
+        stage: LinksStage::Fanout,
     }
 }
 
@@ -133,6 +146,77 @@ impl Operation for LinksFanout {
     type Error = MetadataApiError;
 
     fn first(&mut self) -> Result<Next<LinkPage>, MetadataApiError> {
+        if let Some(after) = self.after.take() {
+            if let Some(sealed) = position_bytes(&after) {
+                self.stage = LinksStage::Open;
+                return Ok(Next::Call(
+                    Effect::Net(NetEffect::OpenPosition(sealed)).into(),
+                ));
+            }
+            let id = Ulid::from_string(&after)
+                .map_err(|_| MetadataApiError::InvalidCursor("invalid after cursor".into()))?;
+            if let Some(calls) = &mut self.calls {
+                calls.request.after = Some(id);
+            }
+        }
+        self.start_fanout()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<LinkPage>, MetadataApiError> {
+        let invalid = || MetadataApiError::InvalidCursor("invalid after cursor".into());
+        match std::mem::replace(&mut self.stage, LinksStage::Fanout) {
+            LinksStage::Open => {
+                let Event::Net(NetEvent::PositionOpened(Some(bytes))) = result.event()? else {
+                    return Err(invalid());
+                };
+                let bytes: [u8; 16] = bytes.try_into().map_err(|_| invalid())?;
+                if let Some(calls) = &mut self.calls {
+                    calls.request.after = Some(Ulid::from_bytes(bytes));
+                }
+                self.start_fanout()
+            }
+            LinksStage::Fanout => {
+                let (parts, stats) =
+                    result.child::<FanoutParts<LinkNodePage>, MetadataApiError>()??;
+                if parts.is_empty() {
+                    return Err(MetadataApiError::ServiceUnavailable);
+                }
+                let pages = parts.into_iter().map(|(_, page)| page);
+                let page = merge_pages(pages, self.limit, stats.nodes_failed);
+                let hide = page.next_after.as_deref().and_then(|after| {
+                    let shown = page.documents.last().map(|doc| doc.document_id.to_string());
+                    (shown.as_deref() != Some(after))
+                        .then(|| Ulid::from_string(after).ok())
+                        .flatten()
+                });
+                if let Some(id) = hide {
+                    self.stage = LinksStage::Seal(Box::new(page));
+                    let bytes = id.to_bytes().to_vec();
+                    return Ok(Next::Call(
+                        Effect::Net(NetEffect::SealPosition(bytes)).into(),
+                    ));
+                }
+                Ok(Next::Done(page))
+            }
+            LinksStage::Seal(mut page) => match result.event()? {
+                Event::Net(NetEvent::PositionSealed(Some(sealed))) => {
+                    page.next_after = Some(position_text(&sealed));
+                    Ok(Next::Done(*page))
+                }
+                _ => Err(MetadataApiError::ServiceUnavailable),
+            },
+        }
+    }
+}
+
+impl LinksFanout {
+    /// Continues after a plain document id or a sealed position from a previous page.
+    pub fn with_after(mut self, after: Option<String>) -> Self {
+        self.after = after;
+        self
+    }
+
+    fn start_fanout(&mut self) -> Result<Next<LinkPage>, MetadataApiError> {
         let calls = (self.calls.take())
             .ok_or_else(|| MetadataApiError::Internal("links already started".to_string()))?;
         let fanout = NodeFanoutOperation::new(
@@ -141,20 +225,8 @@ impl Operation for LinksFanout {
             MetadataFanoutOperation::IdentifierLookup,
             calls,
         );
+        self.stage = LinksStage::Fanout;
         Ok(Next::Call(IoCall::child(fanout)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<LinkPage>, MetadataApiError> {
-        let (parts, stats) = result.child::<FanoutParts<LinkNodePage>, MetadataApiError>()??;
-        if parts.is_empty() {
-            return Err(MetadataApiError::ServiceUnavailable);
-        }
-        let pages = parts.into_iter().map(|(_, page)| page);
-        Ok(Next::Done(merge_pages(
-            pages,
-            self.limit,
-            stats.nodes_failed,
-        )))
     }
 }
 

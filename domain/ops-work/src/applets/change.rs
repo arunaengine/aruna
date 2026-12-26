@@ -13,6 +13,7 @@ use aruna_core::applet::record::{
     Lifecycle, PinnedObject, TransitionError, VersionRef, VersionState, applet_key,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::errors::AuthorizationError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{APPLET_HOSTS_KEYSPACE, APPLETS_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -21,6 +22,7 @@ use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::types::{Key, KeySpace, RoleId, Value};
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::groups::admin_check::AdminCheckOperation;
 use ulid::Ulid;
 
 use super::identity::{SyncIdentityOperation, identity_ids};
@@ -186,6 +188,8 @@ pub struct ChangeAppletOperation {
 enum ChangeStep {
     Access,
     Feature(Box<Applet>),
+    /// Whether the caller administers the group, required when approving grants.
+    Admin,
     /// Whether this approver of a paused applet stays, or the caller takes over.
     Approver(UserId),
     Write,
@@ -226,7 +230,19 @@ impl Operation for ChangeAppletOperation {
             }
             ChangeStep::Feature(applet) => {
                 feature_answer(result)?;
+                if matches!(self.change, Some(AppletChange::Approve { .. })) {
+                    return self.check_approval(&applet);
+                }
                 self.choose_approver(&applet)
+            }
+            ChangeStep::Admin => {
+                let is_admin = result
+                    .child::<bool, AuthorizationError>()?
+                    .map_err(|error| AppletError::Storage(error.to_string()))?;
+                if !is_admin {
+                    return Err(AppletError::Forbidden);
+                }
+                self.write_call()
             }
             ChangeStep::Approver(stored) => {
                 let chosen = result.child::<Option<UserId>, AccountError>()?;
@@ -278,6 +294,20 @@ impl ChangeAppletOperation {
     pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
         self.disabled_features = disabled;
         self
+    }
+
+    /// An approval holds only for the pending request that was looked at; non-empty grants
+    /// require a group administrator because approving them creates the applet's account.
+    fn check_approval(&mut self, applet: &Applet) -> Result<Next<Applet>, AppletError> {
+        if *self.expected.get_or_insert(applet.revision) != applet.revision {
+            return Err(changed_meanwhile());
+        }
+        if (applet.pending.as_ref()).is_some_and(|pending| !pending.grants.is_empty()) {
+            self.step = ChangeStep::Admin;
+            let check = AdminCheckOperation::new(self.auth.clone(), applet.group_id);
+            return Ok(Next::Call(IoCall::child(check)));
+        }
+        self.write_call()
     }
 
     /// A paused applet with an account of its own needs an approver who still stands for it. The

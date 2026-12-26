@@ -138,6 +138,9 @@ pub async fn signin_info(
     let id = applet_id(&id)?;
     let load = drive(LoadAppletOperation::new(id), &state.get_ctx()).await;
     let applet = load.map_err(applet_error)?.ok_or(ServerError::NotFound)?;
+    if !can_confirm(&state, &auth, &applet).await {
+        return Err(ServerError::NotFound);
+    }
     if applet.host_node != state.get_node_id() {
         return Err(applet_error(AppletError::Elsewhere(applet.host_node)));
     }
@@ -145,9 +148,6 @@ pub async fn signin_info(
         return Err(ServerError::BadRequestReason(
             "not the applet's own host".to_string(),
         ));
-    }
-    if !can_confirm(&state, &auth, &applet).await {
-        return Err(ServerError::NotFound);
     }
     match super::serving(&state, &applet).await? {
         Serving::Live { .. } => {}
@@ -235,7 +235,8 @@ signed-in user.
         (status = 200, description = "The one-use code", body = CodeResponse),
         (status = 400, description = "Malformed body, or the host is not the applet's own host", body = ErrorResponse),
         (status = 403, description = "A preview for someone who is neither creator nor approver", body = ErrorResponse),
-        (status = 404, description = "No such applet", body = ErrorResponse),
+        (status = 404, description = "No such applet, or the caller may not see it", body = ErrorResponse),
+        (status = 409, description = "This node is not the applet's host node", body = ErrorResponse),
         (status = 503, description = "This node hosts no applets", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -250,20 +251,23 @@ pub async fn signin_code(
     let id = applet_id(&id)?;
     let load = drive(LoadAppletOperation::new(id), &state.get_ctx()).await;
     let applet = load.map_err(applet_error)?.ok_or(ServerError::NotFound)?;
+    let may_preview = if body.preview {
+        previewer(&state, &applet, Some(&auth)).await
+    } else {
+        false
+    };
+    if !may_preview && !can_confirm(&state, &auth, &applet).await {
+        return Err(ServerError::NotFound);
+    }
     if applet.host_node != state.get_node_id() {
         return Err(applet_error(AppletError::Elsewhere(applet.host_node)));
-    }
-    if !body.preview && !can_confirm(&state, &auth, &applet).await {
-        return Err(ServerError::NotFound);
     }
     if normalize_host(&body.host).ok().as_deref() != Some(applet.host.as_str()) {
         return Err(ServerError::BadRequestReason(
             "not the applet's own host".to_string(),
         ));
     }
-    if body.preview
-        && (settings.portal_origin.is_none() || !previewer(&state, &applet, Some(&auth)).await)
-    {
+    if body.preview && (settings.portal_origin.is_none() || !may_preview) {
         return Err(ServerError::Forbidden);
     }
     let code = hex::encode(rand::random::<[u8; 32]>());
@@ -404,5 +408,203 @@ mod tests {
         );
         assert!(codes.take("stale").is_none());
         assert!(codes.take("unknown").is_none());
+    }
+
+    async fn signin_state() -> (
+        tempfile::TempDir,
+        Arc<ServerState>,
+        aruna_core::user::id::UserId,
+    ) {
+        use crate::tests::realms::admin_state;
+        use aruna_core::applet::settings::{AppletSettings, DEFAULT_ORIGINS, HostingSettings};
+        use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+        use aruna_core::structs::identity::auth::Actor;
+        use aruna_core::structs::identity::features::{Feature, FeatureMode};
+        use aruna_runner::testing::write_value;
+
+        let (dir, base, admin) = admin_state().await;
+        let state = Arc::new((*base).clone().with_applets(AppletSettings {
+            hosting: Some(HostingSettings {
+                applet_domain: "apps.example.net".into(),
+                edge_key_sha256: [1; 32],
+                custom_domains: true,
+                guests: false,
+                embedding: false,
+                max_origins: DEFAULT_ORIGINS,
+                portal_origin: Some("https://portal.example.org".into()),
+                protected_hosts: Vec::new(),
+            }),
+            building: None,
+        }));
+        let mut config = super::super::realm_config(&state).await.unwrap();
+        config.features.insert(
+            Feature::Applets,
+            FeatureMode::Scoped {
+                default: true,
+                groups: Default::default(),
+            },
+        );
+        let actor = Actor {
+            node_id: state.get_node_id(),
+            user_id: admin,
+            realm_id: state.get_realm_id(),
+        };
+        write_value(
+            &state.get_ctx().storage_handle,
+            REALM_CONFIG_KEYSPACE,
+            state.get_realm_id().as_bytes().to_vec(),
+            config.to_bytes(&actor).unwrap(),
+        )
+        .await;
+        (dir, state, admin)
+    }
+
+    async fn store_applet(
+        state: &ServerState,
+        owner: aruna_core::user::id::UserId,
+        host_node: aruna_core::id::NodeId,
+        access: Access,
+    ) -> Applet {
+        use aruna_core::applet::record::{Embedding, Grants, Lifecycle, applet_key};
+        use aruna_core::keyspaces::APPLETS_KEYSPACE;
+        use aruna_runner::testing::write_value;
+
+        let applet = Applet {
+            applet_id: Ulid::generate(),
+            group_id: Ulid::generate(),
+            name: "Bakta".into(),
+            slug: "bakta".into(),
+            host: "bakta.apps.example.net".into(),
+            repository: None,
+            host_node,
+            lifecycle: Lifecycle::Live,
+            access,
+            live: Some(1),
+            versions: Vec::new(),
+            drafts: Vec::new(),
+            grants: Grants::default(),
+            embedding: Embedding::default(),
+            guests: None,
+            domains: Vec::new(),
+            pending: None,
+            account: None,
+            role_id: None,
+            visitor_salt: [0; 32],
+            created_by: owner,
+            created_at_ms: 0,
+            revision: 1,
+            automations: Vec::new(),
+        };
+        write_value(
+            &state.get_ctx().storage_handle,
+            APPLETS_KEYSPACE,
+            applet_key(applet.applet_id),
+            applet.to_bytes().unwrap(),
+        )
+        .await;
+        applet
+    }
+
+    #[tokio::test]
+    async fn outsider_gets_missing() {
+        // Outsiders get 404 before host_node (409), host (400) or preview (403) checks.
+        let (_dir, state, admin) = signin_state().await;
+        let remote = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let stranger = AuthContext::new(
+            aruna_core::user::id::UserId::local(Ulid::generate(), state.get_realm_id()),
+            state.get_realm_id(),
+        );
+        for access in [Access::Private, Access::GroupMembers] {
+            let elsewhere = store_applet(&state, admin, remote, access).await;
+            let here = store_applet(&state, admin, state.get_node_id(), access).await;
+            for applet in [elsewhere, here] {
+                let info = signin_info(
+                    State(state.clone()),
+                    UnrestrictedAuth(stranger.clone()),
+                    Path(applet.applet_id.to_string()),
+                    Query(SigninInfoQuery {
+                        host: "wrong.example.net".into(),
+                    }),
+                )
+                .await;
+                assert!(matches!(info, Err(ServerError::NotFound)), "{info:?}");
+                for preview in [false, true] {
+                    let code = signin_code(
+                        State(state.clone()),
+                        UnrestrictedAuth(stranger.clone()),
+                        Path(applet.applet_id.to_string()),
+                        JsonBody(CodeRequest {
+                            host: "wrong.example.net".into(),
+                            preview,
+                        }),
+                    )
+                    .await;
+                    assert!(matches!(code, Err(ServerError::NotFound)), "{code:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn creator_gets_errors() {
+        // Authorized callers still receive 409 for another host node, 400 for wrong host,
+        // and 403 for an unauthorized preview on a public applet.
+        let (_dir, state, admin) = signin_state().await;
+        let remote = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let owner = AuthContext::new(admin, state.get_realm_id());
+        let elsewhere = store_applet(&state, admin, remote, Access::Private).await;
+        let info = signin_info(
+            State(state.clone()),
+            UnrestrictedAuth(owner.clone()),
+            Path(elsewhere.applet_id.to_string()),
+            Query(SigninInfoQuery {
+                host: elsewhere.host.clone(),
+            }),
+        )
+        .await;
+        assert!(
+            matches!(info, Err(ServerError::Conflict(ref text)) if text.contains(&remote.to_string())),
+            "{info:?}"
+        );
+        let here = store_applet(&state, admin, state.get_node_id(), Access::Private).await;
+        let bad_host = signin_code(
+            State(state.clone()),
+            UnrestrictedAuth(owner.clone()),
+            Path(here.applet_id.to_string()),
+            JsonBody(CodeRequest {
+                host: "wrong.example.net".into(),
+                preview: true,
+            }),
+        )
+        .await;
+        assert!(matches!(bad_host, Err(ServerError::BadRequestReason(_))));
+        let minted = signin_code(
+            State(state.clone()),
+            UnrestrictedAuth(owner),
+            Path(here.applet_id.to_string()),
+            JsonBody(CodeRequest {
+                host: here.host.clone(),
+                preview: true,
+            }),
+        )
+        .await;
+        assert!(minted.is_ok(), "{minted:?}");
+
+        let public = store_applet(&state, admin, state.get_node_id(), Access::Public).await;
+        let stranger = AuthContext::new(
+            aruna_core::user::id::UserId::local(Ulid::generate(), state.get_realm_id()),
+            state.get_realm_id(),
+        );
+        let denied = signin_code(
+            State(state.clone()),
+            UnrestrictedAuth(stranger),
+            Path(public.applet_id.to_string()),
+            JsonBody(CodeRequest {
+                host: public.host,
+                preview: true,
+            }),
+        )
+        .await;
+        assert!(matches!(denied, Err(ServerError::Forbidden)));
     }
 }
