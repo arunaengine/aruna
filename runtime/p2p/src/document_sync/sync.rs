@@ -331,22 +331,20 @@ impl DocumentSyncService {
         topic_id: ::irokle::TopicId,
         selection: PeerSelection,
     ) -> Result<()> {
-        let service = self.clone();
+        let net = self.net.clone();
         Self::sync_peer_fanout(
             selection,
             format!("document sync topic {topic_id}"),
             move |peer| {
-                let service = service.clone();
+                let net = net.clone();
                 async move {
-                    let sync = async {
-                        match service.net.sync_peer_now(peer, topic_id).await {
-                            Ok(()) => Ok(()),
-                            // Irokle schedules the pages left after its budget.
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
-                            Err(error) => Err(NetError::Bootstrap(error.to_string())),
-                        }
-                    };
-                    service.away.exchange(peer, sync).await
+                    match timeout(PEER_SYNC_TIMEOUT, net.sync_peer_now(peer, topic_id)).await {
+                        Ok(Ok(())) => Ok(()),
+                        // Irokle schedules the pages left after its budget.
+                        Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+                        Ok(Err(error)) => Err(NetError::Bootstrap(error.to_string())),
+                        Err(_) => Err(NetError::Timeout(PEER_SYNC_TIMEOUT)),
+                    }
                 }
             },
         )
@@ -426,7 +424,14 @@ impl DocumentSyncService {
             let results = self.net.sync_topics_now(peer_addr, &topic_ids).await;
             finish_batch_sync(peer, &results)
         };
-        self.away.exchange(peer, sync).await
+        let synced = self.away.exchange(peer, sync).await;
+        if let Err(NetError::Timeout(_) | NetError::Connection(_)) = &synced {
+            // Irokle tries on in the background, so a peer that was only slow does not wait.
+            for topic_id in &topic_ids {
+                self.net.schedule_resync(peer, *topic_id);
+            }
+        }
+        synced
     }
 
     pub(in crate::document_sync) async fn bootstrap_from_peers(
@@ -546,6 +551,7 @@ impl DocumentSyncService {
             .await
             .map_err(|_| NetError::Timeout(PEER_SYNC_TIMEOUT))?
             .map_err(NetError::from)?;
+            self.away.heard(&peer);
             probe.merge(classify_probe_responses(&wanted, responses.messages()));
         }
         Ok(probe)
@@ -563,6 +569,7 @@ impl DocumentSyncService {
         .await
         .map_err(|_| NetError::Timeout(PEER_SYNC_TIMEOUT))?
         .map_err(NetError::from)?;
+        self.away.heard(&peer);
         let summary = responses
             .messages()
             .iter()
