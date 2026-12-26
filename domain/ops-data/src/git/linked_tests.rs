@@ -233,6 +233,28 @@ fn links_readable_files() {
     assert_eq!(found[0].path.as_deref(), Some("data/a.csv"));
 }
 
+// The version behind an object name is no part of the file name in the repository.
+#[test]
+fn version_leaves_path() {
+    let document = dataset();
+    let place = DatasetLocation::default_for(document.group_id, document.document_id);
+    let (key, version) = (place.key("data/c.csv"), Ulid::from(3));
+    let id = format!("s3://{}/{key}?versionId={version}", place.bucket);
+    let graph = serde_json::json!({"@graph": [{"@id": id, "@type": "File"}]});
+    let mut links = linked(ids(), &document, &graph.to_string(), &auth());
+    links.first().unwrap();
+    links.next(location_answer()).unwrap();
+    let object = Box::new(Event::Child(ChildOutcome::new(Ok::<_, GitError>(object(
+        node(1),
+    )))));
+    let results = vec![GroupResult::Done(object)];
+    let Ok(Next::Done(found)) = links.next(IoResult::Group(GroupEvent::Finished { results }))
+    else {
+        panic!("expected the link");
+    };
+    assert_eq!(found[0].path.as_deref(), Some("data/c.csv"));
+}
+
 // No file is left out without a word: the snapshot refuses a dataset that is too large.
 #[test]
 fn keeps_every_file() {

@@ -201,8 +201,9 @@ impl LinkedOperation {
             let stored = file.identity.location.as_ref().zip(self.location.as_ref());
             let path = file.path.or_else(|| {
                 let (source, location) = stored?;
+                let (key, _) = split_version(&source.key)?;
                 location
-                    .path(&source.bucket, &source.key)
+                    .path(&source.bucket, key)
                     .and_then(|path| data_path(&path_id(path)))
             });
             linked.push(LinkedObject {
