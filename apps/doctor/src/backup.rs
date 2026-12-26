@@ -15,7 +15,9 @@ use crate::storage::{
 };
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::keyspaces::NFS_STATE_KEYSPACE;
-use aruna_core::keyspaces::{CHECK_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE};
+use aruna_core::keyspaces::{
+    CHECK_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, SHARD_VERIFICATION_KEYSPACE, STORAGE_CHECK_KEYSPACE,
+};
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor, restored_row};
 use aruna_core::structs::storage::broken::StorageCheck;
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, STAGE_TAG, VfsRecord};
@@ -251,6 +253,7 @@ fn restore_into(
     queue_checks(&databases[0])?;
     mark_restored(&databases[0])?;
     raise_floor(&databases[0])?;
+    compare_again(&databases[0])?;
     for database in &databases {
         database.persist(PersistMode::SyncAll)?;
     }
@@ -334,6 +337,17 @@ fn raise_floor(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
     Ok(())
 }
 
+/// Forgets which shards were compared with another holder. That was before the backup, and what a
+/// holder wrote after it and before it left would be refused for good.
+fn compare_again(main: &OptimisticTxDatabase) -> Result<(), SnapshotError> {
+    let db = main.inner();
+    let rows = db.keyspace(SHARD_VERIFICATION_KEYSPACE, KeyspaceCreateOptions::default)?;
+    for entry in db.snapshot().iter(&rows) {
+        rows.remove(entry.key()?)?;
+    }
+    Ok(())
+}
+
 enum Section {
     Store(usize, ImportKeyspaceState),
     /// Files below the root: Git repositories or local blobs.
@@ -370,7 +384,12 @@ fn open_section(
     match name {
         MANIFEST_KEYSPACE => return Ok((Section::Manifest, MANIFEST_KEYSPACE)),
         GIT_KEYSPACE => return Ok((Section::Files(target.join("git")), GIT_KEYSPACE)),
-        CONTENT_KEYSPACE => return Ok((Section::Files(content_root(target)), CONTENT_KEYSPACE)),
+        CONTENT_KEYSPACE => {
+            // A node without files of its own has an empty folder, which it needs as well.
+            let content = content_root(target);
+            std::fs::create_dir_all(&content)?;
+            return Ok((Section::Files(content), CONTENT_KEYSPACE));
+        }
         CONFIG_KEYSPACE => return Ok((Section::Config(config_root(target)), CONFIG_KEYSPACE)),
         _ => {}
     }
@@ -434,7 +453,8 @@ fn git_file(root: &Path, key: &[u8]) -> Result<Option<GitValue>, SnapshotError> 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    Ok(Some(GitValue::File(File::create(path)?)))
+    // Two names may be one file where the file system ignores their case.
+    Ok(Some(GitValue::File(File::create_new(path)?)))
 }
 
 /// Whether an `nfs_state` row references a stage file, as node startup recovery reads it: every
@@ -455,7 +475,10 @@ mod tests {
         COMPUTE_DEPARTURE_KEYSPACE, HEARTBEAT_FLOOR_KEY, clock_floor, decode_floor, encode_floor,
     };
     use aruna::backup::{BackupSources, write_backup};
-    use aruna_core::keyspaces::{CHECK_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE};
+    use aruna_core::keyspaces::{
+        CHECK_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, SHARD_VERIFICATION_KEYSPACE,
+        STORAGE_CHECK_KEYSPACE,
+    };
     use aruna_storage::snapshot::GIT_KEYSPACE;
     use aruna_storage::snapshot::SnapshotWriter;
     use craqle::CraqleNode;
@@ -485,11 +508,13 @@ mod tests {
                 .unwrap();
             keyspace.insert("key", value).unwrap();
         }
-        main.inner()
-            .keyspace(S3_BUCKET_KEYSPACE, KeyspaceCreateOptions::default)
-            .unwrap()
-            .insert("photos", "info")
-            .unwrap();
+        for (space, key) in [
+            (S3_BUCKET_KEYSPACE, "photos"),
+            (SHARD_VERIFICATION_KEYSPACE, "shard"),
+        ] {
+            let rows = main.inner().keyspace(space, KeyspaceCreateOptions::default);
+            rows.unwrap().insert(key, "info").unwrap();
+        }
         let repo = root.join("git/one.git");
         std::fs::create_dir_all(repo.join("objects")).unwrap();
         std::fs::create_dir_all(repo.join("refs/heads")).unwrap();
@@ -547,6 +572,9 @@ mod tests {
         let queued = read_value(main.inner(), CHECK_QUEUE_KEYSPACE, "photos");
         assert_eq!(queued.as_deref(), Some(&b""[..]));
         assert!(read_value(main.inner(), STORAGE_CHECK_KEYSPACE, "photos").is_some());
+        // The node compares its shards again, as a holder may have left after the backup.
+        let compared = read_value(main.inner(), SHARD_VERIFICATION_KEYSPACE, "shard");
+        assert_eq!(compared, None);
         // The node keeps its start fence while this mark exists.
         let (space, key) = aruna_core::node::state::restored_row();
         let mark = read_value(main.inner(), space, std::str::from_utf8(&key).unwrap());
@@ -574,6 +602,14 @@ mod tests {
         );
         assert!(repo.join("objects").is_dir());
         assert!(!repo.join("index.lock").exists());
+    }
+
+    // Where the case of a name does not count, two branches would end in one file.
+    #[test]
+    fn keeps_both_names() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(super::git_file(dir.path(), b"refs/heads/release").is_ok());
+        assert!(super::git_file(dir.path(), b"refs/heads/release").is_err());
     }
 
     // Peers hold heartbeats sent after the backup, so a restore raises the floor at least to the

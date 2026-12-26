@@ -759,7 +759,7 @@ fn outbox_row(_key: &[u8], value: &[u8]) -> PlainRow {
         shown(record.map(|record| record.target.storage_keyspace())),
         shown(record.map(|record| hex::encode(record.target.storage_key()))),
         count(record.map(|record| record.peers.len() as u64)),
-        millis(record.map(|record| record.updated_at)),
+        millis(record.map(|record| record.updated_at.saturating_mul(1000))),
     ];
     row(&decoded, cells)
 }
