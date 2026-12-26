@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use aruna_workflow_contract::message::{RunStartPayload, TaskState};
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage, WorkflowLanguage};
 use aruna_workflow_contract::{
-    ContractError, CoordinatorMode, HostToCoordinator, LiveWorkflowEvent, PreflightKind,
-    PreflightResult,
+    ContractError, CoordinatorMode, CoordinatorToHost, HostRpcRequest, HostToCoordinator,
+    LiveWorkflowEvent, PreflightKind, PreflightResult,
 };
 use serde_json::{Map, Value, json};
 
@@ -498,6 +498,66 @@ async fn retries_killed_step() {
         }
         host.finished().await.expect("a clean end");
     }
+}
+
+const FORGETFUL: &str = r#"process WRITE {
+    container 'debian:stable-slim'
+    errorStrategy 'retry'
+    maxRetries 1
+
+    output:
+    path 'written.txt'
+
+    script:
+    'touch written.txt'
+}
+
+workflow {
+    WRITE()
+}
+"#;
+
+// A task that ends with 0 but writes no output file counts as failed. The node hears that before
+// the task is tried again, so its saved result is gone by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reports_missing_output() {
+    let mut start = snakemake_start();
+    start.source = source(&[("main.nf", FORGETFUL)]);
+    start.entrypoint = "main.nf".into();
+    start.language = Some(WorkflowLanguage::Nextflow);
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Run, "run-forgetful").await;
+    let mut node = MockNode::new(TaskMode::Succeed);
+    node.forgetful = 1;
+    host.send(&HostToCoordinator::RunStart(start)).await;
+    let mut failed = false;
+    let finished = loop {
+        match host.receive().await.expect("an open channel") {
+            CoordinatorToHost::RpcRequest { call_id, request } => {
+                if let HostRpcRequest::StartTask(task) = &request {
+                    assert_eq!(failed, task.attempt == 2, "{}", task.name);
+                }
+                let result = node.answer(request).expect("an answer");
+                let answer = HostToCoordinator::RpcResponse { call_id, result };
+                host.send(&answer).await;
+            }
+            CoordinatorToHost::LiveEvent { event, .. } => {
+                if let LiveWorkflowEvent::TaskChanged(change) = event {
+                    failed |= change.state == TaskState::Failed && change.attempt == Some(1);
+                }
+            }
+            CoordinatorToHost::RunFinished(finished) => break finished,
+            other => panic!("unexpected frame {other:?}"),
+        }
+    };
+    assert!(finished.success, "{:?}", finished.error);
+    let seeds: Vec<_> = (node.tasks.iter())
+        .map(|task| &task.task_key_seed)
+        .collect();
+    assert!(
+        matches!(&seeds[..], [first, second] if first == second),
+        "both tries have one key"
+    );
+    host.finished().await.expect("a clean end");
 }
 
 const PRINTING: &str = r#"process SAY {
