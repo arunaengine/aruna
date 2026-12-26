@@ -55,6 +55,8 @@ pub struct VfsReadOperation {
     size: u64,
     /// The exact committed version that served the read.
     version_id: Option<Ulid>,
+    /// True once staged slices are captured and only re-authorized for a newer base version.
+    staged: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +108,7 @@ impl VfsReadOperation {
             parts: Vec::new(),
             pending: Vec::new(),
             size: u64::MAX,
+            staged: false,
         }
     }
 
@@ -146,6 +149,10 @@ impl VfsReadOperation {
     }
 
     fn read_stage(&mut self) -> ReadTurn {
+        if self.staged {
+            let slices = std::mem::take(&mut self.slices);
+            return self.plan(slices);
+        }
         let (offset, length) = (self.input.offset, self.input.length);
         let Some(instance_id) = self.input.instance_id else {
             let base = StageSlice::Base {
@@ -174,9 +181,21 @@ impl VfsReadOperation {
             VfsEvent::StageRead {
                 slices,
                 logical_size,
+                base_version,
                 ..
             } => {
                 self.size = logical_size;
+                let needs_base = slices
+                    .iter()
+                    .any(|slice| matches!(slice, StageSlice::Base { .. }));
+                if needs_base && base_version != self.input.version_id {
+                    let version_id = base_version.ok_or(VfsError::StaleHandle)?;
+                    self.input.version_id = Some(version_id);
+                    self.version_id = Some(version_id);
+                    self.slices = slices;
+                    self.staged = true;
+                    return self.first();
+                }
                 self.plan(slices)
             }
             other => Err(unexpected(&other)),

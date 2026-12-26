@@ -299,6 +299,7 @@ pub enum VfsEvent {
         slices: Vec<StageSlice>,
         logical_size: u64,
         base_limit: u64,
+        base_version: Option<Ulid>,
     },
     StageWritten {
         offset: u64,

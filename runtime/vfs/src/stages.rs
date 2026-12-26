@@ -272,7 +272,7 @@ impl VfsHandle {
         length: u32,
         lock_check: ReadLockCheck,
     ) -> Answer {
-        let (plan, logical_size, base_limit) = {
+        let (plan, logical_size, base_limit, base_version) = {
             let mut state = self.shared.state.lock();
             let instance = instance_mut(&mut state, scope, instance_id)?;
             let asked = offset.saturating_add(u64::from(length));
@@ -297,7 +297,12 @@ impl VfsHandle {
                 true => stage.plan(offset, end),
                 false => Vec::new(),
             };
-            (plan, stage.logical_size, stage.base_limit)
+            (
+                plan,
+                stage.logical_size,
+                stage.base_limit,
+                instance.base_version,
+            )
         };
         let volatile = self.path(&volatile_name(instance_id));
         let root = self.shared.root.clone();
@@ -306,6 +311,7 @@ impl VfsHandle {
             slices,
             logical_size,
             base_limit,
+            base_version,
         })
     }
 
