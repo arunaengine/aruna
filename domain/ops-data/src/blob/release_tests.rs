@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use aruna_core::calls::ChildOutcome;
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, PATHS_INDEX_KEYSPACE, RENAMED_ROW_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
 };
@@ -178,7 +179,11 @@ fn tombstone_ends_release() {
     let mut release = ReleaseRenamedOperation::new(file());
     assert!(matches!(release.first(), Ok(Next::Call(IoCall::Read(_)))));
     let answer = IoResult::Values(vec![Some(Value::from(TOMBSTONE.to_vec()))]);
-    assert_eq!(release.next(answer), Ok(Next::Done(true)));
+    // The file is gone; only what a stop left of its path is still looked for.
+    let claim = file().claim().unwrap();
+    let forget = IoCall::child(ForgetDeletedOperation::new(file(), claim));
+    assert_eq!(release.next(answer), Ok(Next::Call(forget)));
+    assert_eq!(release.step, ReleaseStep::Tail);
 }
 
 #[test]
@@ -273,7 +278,25 @@ fn purged_row_waits() {
     let turn = bare.next(IoResult::Done);
     assert_eq!(turn, Ok(Next::Call(reservation())));
     let turn = bare.next(answer(failed()));
-    assert_eq!(turn, Ok(Next::Done(Released::Deleted)));
+    assert_eq!(turn, Ok(Next::Done(Released::Retry)));
+    // After a stop the tombstone is there, and the reservation still goes, of a renamed one too.
+    for (deleted, waits) in [(&purged, true), (&file(), false)] {
+        for (event, freed) in [(BlobEvent::DeleteFinished, true), (failed(), !waits)] {
+            let mut again = ReleaseRenamedOperation::new(deleted.clone());
+            again.first().unwrap();
+            let tombstone = Some(TOMBSTONE.to_vec().into());
+            let turn = again.next(IoResult::Values(vec![tombstone]));
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+            let claim = deleted.claim().unwrap();
+            let mut forget = ForgetDeletedOperation::new(deleted.clone(), claim);
+            forget.first().unwrap();
+            forget.next(IoResult::Values(vec![None, None])).unwrap();
+            let pinned = ChildOutcome::new(Ok::<_, MigrationError>(Some(false)));
+            let turn = forget.next(IoResult::Child(pinned));
+            assert_eq!(turn, Ok(Next::Call(reservation())));
+            assert_eq!(forget.next(answer(event)), Ok(Next::Done(freed)));
+        }
+    }
     // The row of a folder goes without a look at its path.
     let mut folder = purged;
     folder.location.backend_path = "raw/".to_string();

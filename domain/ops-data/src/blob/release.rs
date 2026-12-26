@@ -112,6 +112,12 @@ impl ReleaseFile {
             older: true,
         })
     }
+
+    /// Whether the release goes on after `event` answered the reservation: only that of a purged
+    /// file comes again, so only that one waits for the provider.
+    fn freed(&self, event: Event) -> bool {
+        !self.purged || matches!(event.into_blob(), Ok(BlobEvent::DeleteFinished))
+    }
 }
 
 /// Deletes the old file of a rename at its recorded backend version, then the import row naming
@@ -235,15 +241,12 @@ impl ReleaseRenamedOperation {
         let claim = self.claim()?.clone();
         // A completed tombstone is never written over or cleared: those bytes are gone.
         match value.as_deref() {
-            // An unversioned tombstone lasts only until the row of the deleted file is gone, and
-            // the row of a purged file may still wait for a look at its path.
-            Some(value)
-                if value == TOMBSTONE && (self.file.version.is_empty() || self.file.purged) =>
-            {
+            // An unversioned tombstone lasts only until the row of the deleted file is gone. After
+            // a stop, the row and the reservation of the path may still be there.
+            Some(value) if value == TOMBSTONE => {
                 let forget = ForgetDeletedOperation::new(self.file.clone(), claim);
                 self.tail(IoCall::child(forget))
             }
-            Some(value) if value == TOMBSTONE => Ok(Next::Done(true)),
             // A delete was sent without a known outcome: only that delete is finished, never
             // undone.
             Some(value) if value == DELETING => {
@@ -472,6 +475,7 @@ enum ForgetStep {
     /// The row, and whether the file is counted.
     Pinned(Option<Value>, bool),
     Dropped,
+    Freed,
     Cleared,
 }
 
@@ -498,16 +502,29 @@ impl Operation for ForgetDeletedOperation {
                 let row = observed.as_deref().map(ImportedObject::from_bytes);
                 let version_id = self.file.version_id;
                 let named = matches!(row, Some(Ok(row)) if row.version_id == version_id);
+                // A path in use keeps it: the release of that file takes all older ones along.
+                let unused = observed.is_none() && !shared;
+                let reservation = self.file.reservation().filter(|_| unused);
                 match observed.filter(|_| named && !shared) {
                     Some(observed) => {
                         let drop = SettleRowOperation::new(&self.file, observed.to_vec(), counted);
                         self.step = ForgetStep::Dropped;
                         Ok(Next::Call(IoCall::child(drop)))
                     }
-                    None => self.after_row(),
+                    None => match reservation {
+                        Some(reservation) => {
+                            self.step = ForgetStep::Freed;
+                            Ok(Next::Call(Effect::blob(reservation).into()))
+                        }
+                        None => self.after_row(),
+                    },
                 }
             }
             ForgetStep::Dropped => match result.child::<bool, MigrationError>()?? {
+                true => self.after_row(),
+                false => Ok(Next::Done(false)),
+            },
+            ForgetStep::Freed => match self.file.freed(result.event()?) {
                 true => self.after_row(),
                 false => Ok(Next::Done(false)),
             },
@@ -646,10 +663,10 @@ impl Operation for ReleaseClaimedOperation {
                 true => self.clear_claim(),
                 false => Ok(Next::Done(Released::Retry)),
             },
-            ClaimedStep::Freed => {
-                result.event()?;
-                self.clear_claim()
-            }
+            ClaimedStep::Freed => match self.file.freed(result.event()?) {
+                true => self.clear_claim(),
+                false => Ok(Next::Done(Released::Retry)),
+            },
             ClaimedStep::Cleared => {
                 result.done()?;
                 Ok(Next::Done(Released::Deleted))
