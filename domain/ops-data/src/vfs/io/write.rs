@@ -36,6 +36,11 @@ pub enum StageChange {
         data: Vec<u8>,
         append: bool,
     },
+    /// Appends at an explicit offset only when it lies at or behind the guarded end of file.
+    Append {
+        offset: u64,
+        data: Vec<u8>,
+    },
     Truncate {
         size: u64,
     },
@@ -154,6 +159,11 @@ impl VfsWriteOperation {
         if summary.instance_id != self.input.instance_id || summary.delete_pending {
             return Err(VfsError::DeletePending);
         }
+        if let StageChange::Append { offset, .. } = &self.input.change
+            && *offset < summary.logical_size
+        {
+            return Err(VfsError::Denied);
+        }
         if self.is_empty() {
             self.result = Some(WriteResult {
                 written: 0,
@@ -165,13 +175,19 @@ impl VfsWriteOperation {
             });
         }
         let length = match &self.input.change {
-            StageChange::Write { data, .. } if data.is_empty() => Some(summary.logical_size),
+            StageChange::Write { data, .. } | StageChange::Append { data, .. }
+                if data.is_empty() =>
+            {
+                Some(summary.logical_size)
+            }
             StageChange::Write {
                 data, append: true, ..
             } => summary.logical_size.checked_add(data.len() as u64),
-            StageChange::Write { offset, data, .. } => offset
-                .checked_add(data.len() as u64)
-                .map(|end| end.max(summary.logical_size)),
+            StageChange::Write { offset, data, .. } | StageChange::Append { offset, data } => {
+                offset
+                    .checked_add(data.len() as u64)
+                    .map(|end| end.max(summary.logical_size))
+            }
             StageChange::Truncate { size } => Some(*size),
         };
         let length = length.ok_or(VfsError::Vfs(aruna_core::vfs_effects::VfsFailure::Overflow))?;
@@ -219,20 +235,19 @@ impl VfsWriteOperation {
             .ok_or(VfsError::Denied)?
             .bucket
             .group_id;
+        let append = matches!(self.input.change, StageChange::Write { append: true, .. });
         let effect = match self.input.change.clone() {
-            StageChange::Write {
-                offset,
-                data,
-                append,
-            } => VfsEffect::WriteStage {
-                scope,
-                instance_id,
-                owner_id,
-                offset,
-                data,
-                append,
-                group_id,
-            },
+            StageChange::Write { offset, data, .. } | StageChange::Append { offset, data } => {
+                VfsEffect::WriteStage {
+                    scope,
+                    instance_id,
+                    owner_id,
+                    offset,
+                    data,
+                    append,
+                    group_id,
+                }
+            }
             StageChange::Truncate { size } => VfsEffect::TruncateStage {
                 scope,
                 instance_id,
@@ -290,7 +305,10 @@ impl VfsWriteOperation {
     }
 
     fn is_empty(&self) -> bool {
-        matches!(&self.input.change, StageChange::Write { data, .. } if data.is_empty())
+        matches!(
+            &self.input.change,
+            StageChange::Write { data, .. } | StageChange::Append { data, .. } if data.is_empty()
+        )
     }
 
     fn finish(&mut self, verifier: [u8; 8], committed: bool) -> WriteTurn {

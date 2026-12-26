@@ -9,6 +9,7 @@ use super::super::handles_tests::{
     asked, context, denied, granted, head, id, instance, scope, vfs,
 };
 use super::super::mutate::tests::dirty_stage;
+use super::super::policy::{VfsAccess, VfsRequest, authorize_call};
 use super::*;
 use aruna_core::calls::ChildOutcome;
 use aruna_core::structs::storage::vfs::{
@@ -900,4 +901,141 @@ fn detach_missing_none() {
     ));
     let missing = vfs(VfsEvent::Failed(VfsFailure::NotFound));
     assert_eq!(operation.next(missing), Ok(Next::Done(None)));
+}
+
+#[test]
+fn append_offset_guarded() {
+    // An append-only write at or past the guarded EOF checks the full end length and writes at
+    // that offset; an offset below the guarded EOF is refused and releases the file guard.
+    let mut past = VfsWriteOperation::new(WriteInput {
+        context: context(),
+        key: "p/a".to_string(),
+        instance_id: 1,
+        owner_id: 1,
+        change: StageChange::Append {
+            offset: 10,
+            data: b"abc".to_vec(),
+        },
+        stable: WriteStable::Unstable,
+        anonymous: false,
+        checkpoint: None,
+    });
+    assert!(matches!(
+        asked(&past.first()),
+        VfsEffect::AcquireGuards { .. }
+    ));
+    past.next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }))
+        .unwrap();
+    let turn = past.next(vfs(VfsEvent::Instance(Some(instance()))));
+    let mut expected = VfsRequest::new(VfsAccess::Put, "bucket", Some("p/a"));
+    expected.length = Some(13);
+    assert_eq!(turn, Ok(Next::Call(authorize_call(&context(), expected))));
+    let turn = past.next(granted());
+    assert!(matches!(
+        asked(&turn),
+        VfsEffect::WriteStage {
+            offset: 10,
+            append: false,
+            ..
+        }
+    ));
+
+    let mut below = VfsWriteOperation::new(WriteInput {
+        context: context(),
+        key: "p/a".to_string(),
+        instance_id: 1,
+        owner_id: 1,
+        change: StageChange::Append {
+            offset: 4,
+            data: b"abc".to_vec(),
+        },
+        stable: WriteStable::Unstable,
+        anonymous: false,
+        checkpoint: None,
+    });
+    below.first().unwrap();
+    below
+        .next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }))
+        .unwrap();
+    assert_eq!(
+        below.next(vfs(VfsEvent::Instance(Some(instance())))),
+        Err(VfsError::Denied)
+    );
+    assert_eq!(below.abort(), vec![release()]);
+}
+
+#[test]
+fn dir_open_admitted() {
+    // Read-only directory opens admit via List on `d/` and check the marker or a child;
+    // directory delete-pending admits Delete on `d/`.
+    let open_dir = || {
+        let mut op = VfsOpenOperation::new(OpenInput {
+            context: context(),
+            key: "d".to_string(),
+            kind: HandleKind::Directory,
+            create: false,
+            exclusive: false,
+            write: false,
+            share: ShareMode::default(),
+            delete_on_close: false,
+            open_id: id(20),
+            stable: false,
+            mode: 0,
+            mount_id: Ulid::nil(),
+            stage_scope: StageScope::User,
+        });
+        let mut list = VfsRequest::new(VfsAccess::List, "bucket", None);
+        list.prefix = Some("d/".to_string());
+        assert_eq!(op.first(), Ok(Next::Call(authorize_call(&context(), list))));
+        op.next(granted()).unwrap();
+        op.next(vfs(VfsEvent::PermitAcquired { permit_id: id(9) }))
+            .unwrap();
+        op.next(IoResult::Values(vec![None, None, Some(head(2, Some(4)))]))
+            .unwrap();
+        let rows = vec![(
+            super::super::head_key("bucket", "d/a").unwrap(),
+            head(6, Some(7)),
+        )];
+        op.next(IoResult::Page { rows, next: None }).unwrap();
+        let staged = VfsEvent::StagedList {
+            entries: Vec::new(),
+            sequence: 1,
+            truncated: false,
+        };
+        let turn = op.next(vfs(staged));
+        let marker = VfsRequest::new(VfsAccess::Head, "bucket", Some("d/"));
+        assert_eq!(turn, Ok(Next::Call(authorize_call(&context(), marker))));
+        op
+    };
+    let expected = HandleIdentity::Directory(DirectoryWitness::Marker { life_id: id(4) });
+    let mut allowed = open_dir();
+    let turn = allowed.next(granted());
+    let VfsEffect::OpenInstance(request) = asked(&turn) else {
+        panic!("expected directory open");
+    };
+    assert_eq!(request.identity, expected);
+
+    // Opposite case: a denied marker with only denied children stays hidden.
+    let mut hidden = open_dir();
+    assert!(matches!(
+        hidden.next(denied()),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert_eq!(hidden.next(denied()), Err(VfsError::NotFound));
+
+    // Directory disposition admits Delete on the marker key `d/`.
+    let mut dispose = VfsDispositionOperation::new(DispositionInput {
+        context: context(),
+        key: "d".to_string(),
+        kind: HandleKind::Directory,
+        instance_id: 1,
+        open_id: id(20),
+        pending: true,
+        owner: None,
+    });
+    let delete = VfsRequest::new(VfsAccess::Delete, "bucket", Some("d/"));
+    assert_eq!(
+        dispose.first(),
+        Ok(Next::Call(authorize_call(&context(), delete)))
+    );
 }

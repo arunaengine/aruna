@@ -292,7 +292,11 @@ impl Operation for VfsDispositionOperation {
         let bucket = (self.input.context.bucket_scope())
             .ok_or(VfsError::Denied)?
             .0;
-        let request = VfsRequest::new(VfsAccess::Delete, bucket, Some(&self.input.key));
+        let key = match self.input.kind {
+            HandleKind::File => self.input.key.clone(),
+            HandleKind::Directory => marker_key(&self.input.key),
+        };
+        let request = VfsRequest::new(VfsAccess::Delete, bucket, Some(&key));
         Ok(Next::Call(authorize_call(&self.input.context, request)))
     }
 

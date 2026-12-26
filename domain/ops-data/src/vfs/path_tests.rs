@@ -61,9 +61,9 @@ fn smb_extra_rules() {
     for plain in ["COM0", "COM10", "LPT", "console", "nullable"] {
         assert!(!device_name(plain), "{plain}");
     }
-    // A trailing dot or space is refused only for a new name.
+    // A trailing dot or space is refused on SMB for both lookup and creation.
     for name in ["draft.", "draft "] {
-        assert!(lookup(name, Smb));
+        assert!(!lookup(name, Smb));
         let create = check_component(name, Smb, NameUse::Create, false);
         assert_eq!(create, Err(VfsError::InvalidName));
     }
@@ -193,4 +193,20 @@ fn job_tree_ambiguity() {
         JobTree::build(&[entry("in/..", "s/a@1")]),
         Err(VfsError::InvalidName)
     );
+}
+
+#[test]
+fn smb_list_openable() {
+    // SMB listings skip names SMB open rejects; NFS still accepts them.
+    for name in [
+        "draft.",
+        "draft ",
+        "CONIN$",
+        "CONOUT$",
+        "CLOCK$",
+        "conin$.txt",
+    ] {
+        assert!(!representable(name, Smb, false), "{name} hidden on SMB");
+        assert!(representable(name, Nfs, false), "{name} stays valid on NFS");
+    }
 }
