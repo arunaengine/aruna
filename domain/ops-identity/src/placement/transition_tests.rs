@@ -1111,7 +1111,7 @@ fn released_predecessor_expands() {
     config.candidate_maps.push(config.freeze_map(2));
     // One shard moved on, and it need not be the first.
     config.strategies[0].shard_count = 2;
-    let mut moved = config.placement_activations[0].clone();
+    let mut moved = config.placement_activations[0];
     (
         moved.shard,
         moved.activation_epoch,
