@@ -69,7 +69,11 @@ impl MergeUsersOperation {
             .chain(self.groups.iter().map(|group| &group.roles))
             .collect();
         let others: Vec<_> = self.survivor_groups.iter().collect();
-        let mut plans = plan::hand_over(&all_roles, &others, self.survivor_id(), self.merged_id())?;
+        let (survivor, merged) = (self.survivor_id(), self.merged_id());
+        if self.repeated {
+            plan::refuse_late(&all_roles, &others, survivor, merged)?;
+        }
+        let mut plans = plan::hand_over(&all_roles, &others, survivor, merged)?;
         let realm_plan = plans.remove(0);
         if !self.repeated {
             let subjects = documents.merged.subject_ids.clone();

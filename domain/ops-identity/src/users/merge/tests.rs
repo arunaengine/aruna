@@ -279,6 +279,22 @@ fn foreign_deny_refused() {
 }
 
 #[test]
+fn late_deny_refused() {
+    // The grant was handed over before; its deny arrived only now and must not vanish.
+    let (survivor, merged) = (id(1), id(2));
+    let all = paths("all", &[("/r/g/1/**", Permission::WRITE)], &[survivor]);
+    let deny = |path| paths("no-secret", &[(path, Permission::DENY)], &[merged]);
+    let late = roles(vec![all.clone(), deny("/r/g/1/secret/**")]);
+    assert_eq!(
+        plan::refuse_late(&[&late], &[], survivor, merged),
+        Err(MergeError::RoleConflict("no-secret".to_string()))
+    );
+    let elsewhere = roles(vec![all, deny("/r/g/2/**")]);
+    let unrelated = plan::refuse_late(&[&elsewhere], &[], survivor, merged);
+    assert_eq!(unrelated, Ok(()));
+}
+
+#[test]
 fn unrelated_deny_stays() {
     let (survivor, merged) = (id(1), id(2));
     let data = paths("data", &[("/r/g/1/data/**", Permission::READ)], &[merged]);
