@@ -1,0 +1,380 @@
+//! Tests that open work of release 3.0.0-alpha.232 stops the migration by name, that plugins find
+//! their open work again, and that each loss is told before the first step already.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use super::super::check::{Check, CheckRequest};
+use super::super::forms::read_row;
+use super::super::kinds::{Kind, kind_in};
+use super::super::release::tests::{cut_off, mark_later, open_later};
+use super::super::rows::NewRows;
+use super::super::tests::OldFolder;
+use super::*;
+use crate::bundle::tests::insert;
+use crate::copy::tests::{NodeRows, database_rows, node_rows};
+use crate::tests::fixtures::{named_kind, open_database};
+use aruna_core::auth::user_cutoff_expiry;
+use aruna_core::automation::firing::TriggerPayload;
+use aruna_core::automation::keys::{firing_key, record_key};
+use aruna_core::automation::record::{Lifecycle, PendingChange, Stage};
+use aruna_core::install_work::{Binding, Identity, row_key};
+use aruna_core::plugin_installs::{InstallState, PluginInstall};
+use aruna_core::plugin_runs::{JOURNAL_ROW, SourceEvent, journal_entries, journal_key};
+use aruna_core::structs::execution::job::input::ExecutionSpec;
+use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
+use aruna_core::structs::execution::workflow_run::{CacheScope, WorkflowRunRecord};
+use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
+use aruna_core::structs::identity::realm::TokenRevocation;
+use aruna_core::structs::storage::format::Compression;
+use aruna_core::structs::storage::transition::{TransitionKind, TransitionTarget};
+use aruna_core::structs::storage::vfs::STAGE_TAG;
+use aruna_core::user::id::UserId;
+use aruna_ops_work::plugins::replay::CoverageRow;
+use commonstorage::Database;
+
+const GROUP: GroupId = Ulid::from_parts(1, 1);
+
+fn user() -> UserId {
+    UserId::local(Ulid::from_parts(2, 2), RealmId([3; 32]))
+}
+
+fn node(seed: u8) -> NodeId {
+    iroh::SecretKey::from_bytes(&[seed; 32]).public()
+}
+
+fn workflow_run(node_id: NodeId, state: RunState) -> WorkflowRunRecord {
+    WorkflowRunRecord {
+        run_id: Ulid::from_parts(7, 7),
+        realm_id: RealmId([3; 32]),
+        group_id: GROUP,
+        workflow_id: Ulid::from_parts(8, 8),
+        workflow_name: "count reads".to_string(),
+        version: 1,
+        lineage: Ulid::from_parts(7, 7),
+        state,
+        node_id,
+        created_by: user(),
+        created_at_ms: 1,
+        finished_at_ms: None,
+        error: None,
+        values_json: "{}".to_string(),
+        inputs_json: None,
+        output: None,
+        outputs: Vec::new(),
+        provenance_crate: false,
+        provenance_document_id: None,
+        provenance_status: None,
+        last_event_seq: 0,
+        local_only: false,
+        origin: None,
+        parent_job_id: None,
+        claim_token_digest: None,
+        attempts: 0,
+        steps: Vec::new(),
+        resumes_run_id: None,
+        repeats_run_id: None,
+        cache_scope: CacheScope::Group,
+        placement_site: None,
+        protected: false,
+        started_at_ms: None,
+        secrets: Default::default(),
+        path_restrictions: None,
+        captured_remote: Vec::new(),
+        directory_pins: Vec::new(),
+        directory_roots: Vec::new(),
+        used_tools: Vec::new(),
+        limits: None,
+        automation: None,
+        applet: None,
+        session: None,
+    }
+}
+
+/// What the row tells, by its text.
+fn told(old: &OldNode, name: &str, key: &[u8], value: &[u8]) -> Vec<(&'static str, bool)> {
+    let told = tell_row(old, name, key, value).unwrap().into_iter();
+    told.map(|told| (told.what, told.stops)).collect()
+}
+
+/// Runs the step of the keyspace `name` for a node of the later release.
+fn step(folder: &OldFolder, name: &str) -> NodeRows {
+    let old = open_later(folder);
+    let database = Database::memory();
+    let mut run = Run::new(&old, NewRows::stored(database.clone()));
+    let Some(Kind::Step(step)) = kind_in(Release::Alpha232, name) else {
+        panic!("{name} has no step");
+    };
+    step(&mut run, name).unwrap();
+    let odd: Vec<_> = run
+        .counts
+        .iter()
+        .filter_map(|count| count.problem())
+        .collect();
+    assert_eq!(odd, Vec::<String>::new());
+    run.new.finish().unwrap();
+    database_rows(&database)
+}
+
+#[test]
+fn open_runs_stop() {
+    let folder = OldFolder::new(named_kind(), 1);
+    let old = open_later(&folder);
+    let name = names::WORKFLOW_RUN_KEYSPACE;
+    for state in RunState::ALL {
+        let is_open = matches!(
+            state,
+            RunState::Queued | RunState::Planning | RunState::Running | RunState::Cancelling
+        );
+        let mut own = workflow_run(old.node, state).to_bytes().unwrap();
+        let expected = is_open.then_some((OPEN_RUNS, true));
+        assert_eq!(told(&old, name, b"", &own), Vec::from_iter(expected));
+        // Before the first step the record lacks its last field.
+        own.pop();
+        assert_eq!(told(&old, name, b"", &own), Vec::from_iter(expected));
+        // The node of a copied run stops itself.
+        let other = workflow_run(node(8), state).to_bytes().unwrap();
+        assert_eq!(told(&old, name, b"", &other), []);
+    }
+    assert!(tell_row(&old, name, b"", b"odd").is_err());
+}
+
+#[test]
+fn stops_are_named() {
+    let folder = OldFolder::new(named_kind(), 1);
+    mark_later(&folder);
+    let run = workflow_run(folder.open().node, RunState::Running);
+    let main = open_database(&folder.from);
+    let (id, bytes) = (run.run_id.to_bytes(), run.to_bytes().unwrap());
+    insert(&main, names::WORKFLOW_RUN_KEYSPACE, &id, &bytes);
+    insert(&main, names::APPLIED_SYNC_KEYSPACE, &[1; 16], b"any form");
+    insert(&main, names::NFS_STATE_KEYSPACE, &[STAGE_TAG, 1], b"");
+    drop(main);
+
+    for dry_run in [true, false] {
+        let problems = folder.run(dry_run).unwrap().problems;
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        for (what, id) in [
+            (OPEN_RUNS, run.run_id.to_string()),
+            (OPEN_FOLLOWS, hex::encode([1; 16])),
+            (OPEN_WRITES, hex::encode([STAGE_TAG, 1])),
+        ] {
+            let mut problems = problems.iter();
+            let named = |problem: &&String| problem.starts_with(&format!("1 {what}: {id}."));
+            assert!(problems.any(|problem| named(&problem)), "{what}");
+        }
+        assert!(!folder.to.exists());
+    }
+}
+
+/// The matcher of this release skips and deletes a finished run without its companion row.
+#[test]
+fn unseen_runs_stop() {
+    let folder = OldFolder::new(named_kind(), 1);
+    let ids = (Ulid::from_parts(8, 8), Ulid::from_parts(7, 7));
+    let path = "g/one/workflows".to_string();
+    let event = SourceEvent::run_finished((GROUP, path), ids, "succeeded", user(), 5);
+    let name = names::EVENT_JOURNAL_KEYSPACE;
+    let rows = journal_entries(&event).unwrap();
+    let pending = rows.iter().find(|(_, key, _)| key[0] == AUTO_PENDING_ROW);
+    let (_, key, value) = pending.unwrap();
+    let old = open_later(&folder);
+    let found = tell_row(&old, name, key, value).unwrap();
+    assert_eq!(
+        (found[0].what, &found[0].id),
+        (UNSEEN_RUNS, &ids.1.to_string())
+    );
+    // Nobody waits for the kept row of the same event, or for another kind of event.
+    let kept = journal_key(JOURNAL_ROW, 5, Ulid::from_parts(5, 5));
+    assert_eq!(told(&old, name, &kept, value), []);
+    let kind = SourceKind::DataUploaded;
+    let upload = SourceEvent { kind, ..event }.to_bytes().unwrap();
+    assert_eq!(told(&old, name, key, &upload), []);
+    drop(old);
+    insert(
+        &open_database(&folder.from),
+        name,
+        &finished_run_key(key),
+        b"",
+    );
+    assert_eq!(told(&open_later(&folder), name, key, value), []);
+}
+
+#[test]
+fn lone_ends_stop() {
+    let folder = OldFolder::new(named_kind(), 1);
+    let old = open_later(&folder);
+    let mut config = old.config().unwrap().clone();
+    let name = names::REALM_CONFIG_KEYSPACE;
+    let told_of = |config: &RealmConfigDocument| {
+        told(&old, name, b"", &postcard::to_allocvec(config).unwrap())
+    };
+    assert!(!config.revoked_tokens.is_empty());
+    assert_eq!(told_of(&config), []);
+    // An end that is over already says nothing.
+    config.revoked_tokens.push(TokenRevocation {
+        token_hash: "f".repeat(64),
+        expires_at: config.revocation_floor - 1,
+    });
+    assert_eq!(told_of(&config), []);
+    config.revoked_tokens.last_mut().unwrap().expires_at += 100;
+    assert_eq!(told_of(&config), [(LONE_ENDS, true)]);
+    config.revoked_tokens.pop();
+    config.revoked_tokens[0].expires_at += 1;
+    assert_eq!(told_of(&config), [(LONE_ENDS, true)]);
+}
+
+fn work(kind: WorkKind, state: WorkState, notified: bool, cancel: bool) -> WorkRow {
+    WorkRow {
+        account: user(),
+        work_id: Ulid::from_parts(9, u128::from(notified) + 2 * u128::from(cancel)),
+        kind,
+        source: None,
+        target: None,
+        digest: [1; 32],
+        binding: Binding {
+            digest: "digest".to_string(),
+            revision: 1,
+            recipe: None,
+        },
+        context: None,
+        run_id: Ulid::from_parts(3, 3),
+        version_id: None,
+        job: None,
+        state,
+        boundary: None,
+        summary: None,
+        notified,
+        cancel,
+        created_ms: 1,
+        settled_ms: None,
+    }
+}
+
+/// Every pass over the work of plugins reads these marks alone.
+#[test]
+fn open_work_marked() {
+    let folder = OldFolder::new(named_kind(), 1);
+    let install = Ulid::from_parts(4, 4);
+    let main = open_database(&folder.from);
+    let mut expected = NodeRows::new();
+    let name = names::PLUGIN_WORK_KEYSPACE;
+    for (number, state, notified, cancel, is_open) in [
+        (1, WorkState::Dispatched, false, false, true),
+        (2, WorkState::Settled, false, false, true),
+        (3, WorkState::Settled, true, true, true),
+        (4, WorkState::Settled, true, false, false),
+    ] {
+        let mut row = work(WorkKind::Copy, state, notified, cancel);
+        row.work_id = Ulid::from_parts(9, number);
+        let identity = Identity::Call {
+            run_id: row.run_id,
+            ordinal: number as u32,
+        };
+        let key = row_key(install, &identity).unwrap();
+        let value = postcard::to_allocvec(&row).unwrap();
+        insert(&main, name, &key, &value);
+        if is_open {
+            let mark = open_key(install, row.work_id);
+            expected.insert((name.to_string(), mark), key.clone());
+        }
+        expected.insert((name.to_string(), key), value);
+    }
+    // A row of another kind is no work.
+    insert(&main, name, b"tother", b"facts");
+    expected.insert((name.to_string(), b"tother".to_vec()), b"facts".to_vec());
+    drop(main);
+    assert_eq!(step(&folder, name), expected);
+}
+
+fn dataset_spec(public: bool) -> Spec {
+    let kind = StageKind::Dataset {
+        from_stage: "count".to_string(),
+        metadata_path: "results".to_string(),
+        name_template: "Results".to_string(),
+        description: String::new(),
+        license: None,
+        public,
+    };
+    Spec {
+        stages: vec![Stage {
+            name: "publish".to_string(),
+            needs: None,
+            when: Default::default(),
+            kind,
+        }],
+        ..Spec::default()
+    }
+}
+
+/// The old release stored the wish for a public dataset and made a private one.
+#[test]
+fn datasets_stay_private() {
+    let automation = |public, pending: Option<bool>| Automation {
+        automation_id: Ulid::from_parts(5, 5),
+        group_id: GROUP,
+        name: "publish".to_string(),
+        description: String::new(),
+        host_node: node(1),
+        lifecycle: Lifecycle::Active,
+        pause_reason: None,
+        spec: dataset_spec(public),
+        pending: pending.map(|public| PendingChange {
+            spec: dataset_spec(public),
+            requested_by: user(),
+            requested_at_ms: 1,
+        }),
+        account: None,
+        role_id: None,
+        approved_by: None,
+        approved_at_ms: None,
+        created_by: user(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        revision: 3,
+        identity_synced_revision: 3,
+        workflow_id: None,
+    };
+    let firing = |public| {
+        let ids = (Ulid::from_parts(6, 6), Ulid::from_parts(5, 5));
+        let trigger = TriggerPayload::Schedule { at_ms: 1 };
+        Firing::new(ids.0, ids.1, GROUP, 3, &dataset_spec(public), trigger, 1)
+    };
+    let id = Ulid::from_parts(5, 5);
+    let (records, runs) = (names::AUTOMATIONS_KEYSPACE, names::AUTOMATION_RUNS_KEYSPACE);
+    let firing_row = firing_key(id, Ulid::from_parts(6, 6));
+    for (name, key, value, private) in [
+        (
+            records,
+            record_key(id),
+            automation(true, None),
+            automation(false, None),
+        ),
+        (
+            records,
+            record_key(id),
+            automation(false, Some(true)),
+            automation(false, Some(false)),
+        ),
+    ]
+    .map(|(name, key, one, other)| (name, key, one.to_bytes(), other.to_bytes()))
+    .into_iter()
+    .chain([(
+        runs,
+        firing_row,
+        firing(true).to_bytes(),
+        firing(false).to_bytes(),
+    )]) {
+        let folder = OldFolder::new(named_kind(), 1);
+        let (value, private) = (value.unwrap(), private.unwrap());
+        insert(&open_database(&folder.from), name, &key, &value);
+        let row = (name.to_string(), key.to_vec());
+        assert_eq!(
+            step(&folder, name),
+            NodeRows::from([(row.clone(), private.clone())])
+        );
+        let old = open_later(&folder);
+        assert_eq!(told(&old, name, &key, &value), [(HIDDEN_DATASETS, false)]);
+        assert_eq!(told(&old, name, &key, &private), []);
+    }
+}
+
