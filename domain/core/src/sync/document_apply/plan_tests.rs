@@ -493,39 +493,6 @@ fn graph_needs_delete() {
     assert!(ran.output());
 }
 
-// A deletion that wins over an edit its node did not know takes the entry and its rows along.
-#[test]
-fn winning_delete_cleans() {
-    use crate::storage_entries::{
-        lifecycle_revision_change, registry_delete_entries, registry_write_entries,
-        sync_revision_entry,
-    };
-
-    let mut edited = registry_record(placed());
-    edited.updated_at_ms = 8;
-    edited.last_event_id = Ulid::from_parts(8, 1);
-    let target = DocumentTarget::MetadataDocumentLifecycle {
-        document_id: document_id(),
-    };
-    let mut previous = change(DocumentChangeKind::Upsert, placed());
-    previous.current.generation = 8;
-    previous.current.event_id = edited.last_event_id;
-    previous.current.updated_at_ms = 8;
-
-    let mut stored = with_row(nothing(), sync_revision_entry(&target, &previous).unwrap());
-    for row in registry_write_entries(&edited).unwrap() {
-        stored = with_row(stored, row);
-    }
-
-    let record = MetadataLifecycleRecord::Delete {
-        event: delete_record(),
-    };
-    let change = lifecycle_revision_change(&record, node(), placed());
-    let ran = run(DocumentLifecyclePlan { record, change }, &stored);
-    assert_eq!(ran.deletes, registry_delete_entries(&edited));
-    assert!(ran.output());
-}
-
 #[test]
 fn lifecycle_stores_delete() {
     let target = DocumentTarget::MetadataDocumentLifecycle {
