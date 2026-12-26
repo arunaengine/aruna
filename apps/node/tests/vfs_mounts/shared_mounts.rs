@@ -1102,7 +1102,8 @@ async fn other_user(
     let (smb, mut scope) = mounts.smb_caller(context).await?;
     let keys = create_s3_credentials(route, token, &mounts.group_id).await?;
     scope.credential.access_key = keys.access_key_id.clone();
-    smb.connect_tree(&scope.credential, &scope.share).await?;
+    let grant = smb.connect_tree(&scope.credential, &scope.share).await?;
+    scope.incarnation = grant.incarnation;
     Ok((smb, scope, keys))
 }
 

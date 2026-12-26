@@ -1165,3 +1165,315 @@ async fn scoped_bucket_mounts() {
         .await;
     assert!(mounted.is_ok(), "mount failed to admit: {mounted:?}");
 }
+
+#[tokio::test]
+async fn scoped_dir_admitted() {
+    use std::time::SystemTime;
+
+    use aruna_core::credential_encryption::{CredentialEncryptionKey, EncryptedS3Secret};
+    use aruna_core::document::DocumentTarget;
+    use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, USER_ACCESS_KEYSPACE};
+    use aruna_core::structs::identity::auth::{Actor, PathRestriction, Permission};
+    use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
+    use aruna_core::structs::identity::realm::{
+        RealmAuthorizationDocument, RealmConfigDocument, RealmNodeKind,
+    };
+    use aruna_core::structs::storage::blob::{
+        BucketInfo, UserAccess, bucket_permission_path, never_expiry,
+    };
+    use aruna_core::structs::storage::vfs::DirectoryWitness;
+
+    let backend = backend();
+    let storage = &backend.context.storage_handle;
+    let group_id = Ulid::from_parts(4, 1);
+    let actor = Actor {
+        node_id: backend.node_id,
+        user_id: owner(),
+        realm_id: backend.realm_id,
+    };
+    let mut config = RealmConfigDocument::new(backend.realm_id, Vec::new(), 1);
+    config.ensure_node(backend.node_id, RealmNodeKind::Management);
+    let target = DocumentTarget::RealmConfig {
+        realm_id: backend.realm_id,
+    };
+    write_value(
+        storage,
+        target.storage_keyspace(),
+        target.storage_key().to_vec(),
+        config.to_bytes(&actor).expect("config encodes"),
+    )
+    .await;
+    let realm_auth = RealmAuthorizationDocument::default_realm_doc(backend.realm_id);
+    write_value(
+        storage,
+        AUTH_KEYSPACE,
+        backend.realm_id.as_bytes().to_vec(),
+        realm_auth.to_bytes(&actor).expect("realm auth encodes"),
+    )
+    .await;
+    let group = Group {
+        display_name: "team".to_string(),
+        group_id,
+        realm_id: backend.realm_id,
+        roles: Default::default(),
+        owner: owner(),
+    };
+    write_value(
+        storage,
+        GROUP_KEYSPACE,
+        group_id.to_bytes().to_vec(),
+        group.to_bytes(&actor).expect("group encodes"),
+    )
+    .await;
+    let group_auth =
+        GroupAuthorizationDocument::default_group_doc(owner(), backend.realm_id, group_id);
+    write_value(
+        storage,
+        AUTH_KEYSPACE,
+        group_id.to_bytes().to_vec(),
+        group_auth.to_bytes(&actor).expect("group auth encodes"),
+    )
+    .await;
+    let bucket = BucketInfo {
+        group_id,
+        created_at: SystemTime::UNIX_EPOCH,
+        created_by: owner(),
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    write_value(
+        storage,
+        S3_BUCKET_KEYSPACE,
+        b"study".to_vec(),
+        bucket.to_bytes().expect("bucket encodes"),
+    )
+    .await;
+    let root = bucket_permission_path(backend.realm_id, group_id, backend.node_id, "study");
+    let access_key = Ulid::from_parts(9, 2).to_string();
+    let mut access = UserAccess {
+        access_key: access_key.clone(),
+        user_identity: owner(),
+        group_id,
+        secret: EncryptedS3Secret::empty(),
+        expiry: never_expiry(),
+        path_restrictions: Some(vec![PathRestriction {
+            pattern: format!("{root}/imaging/**"),
+            permission: Permission::READ,
+        }]),
+        issued_by: *backend.node_id.as_bytes(),
+        revoked_at: None,
+        session: None,
+    };
+    let seal_key = CredentialEncryptionKey::random();
+    access
+        .encrypt_secret(&seal_key, "secret", [3u8; 24])
+        .expect("secret seals");
+    write_value(
+        storage,
+        USER_ACCESS_KEYSPACE,
+        access_key.as_bytes().to_vec(),
+        access.to_bytes().expect("access encodes"),
+    )
+    .await;
+    let mut mount = binding(NfsMountTarget::for_bucket("study", 0).expect("bucket target"));
+    mount.access_key = access_key;
+    let marker = HandleIdentity::Directory(DirectoryWitness::Marker {
+        life_id: Ulid::from_parts(5, 1),
+    });
+    assert_eq!(
+        backend
+            .admit_directory(&mount, "imaging", Some(&marker))
+            .await,
+        Ok(())
+    );
+    assert_eq!(
+        backend
+            .admit_directory(&mount, "other", Some(&marker))
+            .await,
+        Err(VfsError::Denied)
+    );
+}
+
+#[tokio::test]
+async fn zero_read_eof() {
+    use std::time::SystemTime;
+
+    use aruna_core::document::DocumentTarget;
+    use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, JOB_KEYSPACE};
+    use aruna_core::structs::execution::job::input::{
+        CapturedInput, CollisionPolicy, ComputeResources, ExecutionSpec, InputContent, InputMode,
+        InputSelection, InputSource, JobPayload,
+    };
+    use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
+    use aruna_core::structs::identity::realm::{
+        RealmAuthorizationDocument, RealmConfigDocument, RealmNodeKind,
+    };
+    use aruna_core::structs::storage::blob::BucketInfo;
+
+    let backend = backend();
+    let storage = &backend.context.storage_handle;
+    let group_id = Ulid::from_parts(4, 1);
+    let actor = Actor {
+        node_id: backend.node_id,
+        user_id: owner(),
+        realm_id: backend.realm_id,
+    };
+    let mut config = RealmConfigDocument::new(backend.realm_id, Vec::new(), 1);
+    config.ensure_node(backend.node_id, RealmNodeKind::Management);
+    let target = DocumentTarget::RealmConfig {
+        realm_id: backend.realm_id,
+    };
+    write_value(
+        storage,
+        target.storage_keyspace(),
+        target.storage_key().to_vec(),
+        config.to_bytes(&actor).expect("config encodes"),
+    )
+    .await;
+    let realm_auth = RealmAuthorizationDocument::default_realm_doc(backend.realm_id);
+    write_value(
+        storage,
+        AUTH_KEYSPACE,
+        backend.realm_id.as_bytes().to_vec(),
+        realm_auth.to_bytes(&actor).expect("realm auth encodes"),
+    )
+    .await;
+    let group = Group {
+        display_name: "team".to_string(),
+        group_id,
+        realm_id: backend.realm_id,
+        roles: Default::default(),
+        owner: owner(),
+    };
+    write_value(
+        storage,
+        GROUP_KEYSPACE,
+        group_id.to_bytes().to_vec(),
+        group.to_bytes(&actor).expect("group encodes"),
+    )
+    .await;
+    let group_auth =
+        GroupAuthorizationDocument::default_group_doc(owner(), backend.realm_id, group_id);
+    write_value(
+        storage,
+        AUTH_KEYSPACE,
+        group_id.to_bytes().to_vec(),
+        group_auth.to_bytes(&actor).expect("group auth encodes"),
+    )
+    .await;
+    let bucket = BucketInfo {
+        group_id,
+        created_at: SystemTime::UNIX_EPOCH,
+        created_by: owner(),
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    write_value(
+        storage,
+        S3_BUCKET_KEYSPACE,
+        b"src".to_vec(),
+        bucket.to_bytes().expect("bucket encodes"),
+    )
+    .await;
+
+    let job_id = JobId::from_bytes([8; 16]);
+    let input = InputSelection {
+        source: InputSource::S3 {
+            bucket: "src".to_string(),
+            key: "data.bin".to_string(),
+            version_id: None,
+        },
+        source_node_id: Some(backend.node_id),
+        dest_key: "data.bin".to_string(),
+        mode: InputMode::Mount,
+        container_path: Some("/data.bin".to_string()),
+        name: None,
+        description: None,
+    };
+    let captured = CapturedInput {
+        destination_key: "data.bin".to_string(),
+        source_node_id: backend.node_id,
+        version_id: Ulid::from_parts(2, 2),
+        content: InputContent::Blake3([1; 32]),
+        bytes: 16,
+        policies: Vec::new(),
+        source_group_id: group_id,
+        public: false,
+        link: None,
+        source_pin: None,
+        served_by: None,
+        database: None,
+        releases: Vec::new(),
+        releases_complete: false,
+        grant: None,
+    };
+    let spec = ExecutionSpec {
+        group_id,
+        name: None,
+        description: None,
+        tags: Default::default(),
+        image: "img".to_string(),
+        entrypoint: None,
+        command: Vec::new(),
+        workdir: None,
+        env: Default::default(),
+        resources: ComputeResources::default(),
+        executor_constraint: None,
+        inputs: vec![input],
+        file_outputs: Vec::new(),
+        workspace_outputs: Vec::new(),
+        output_prefixes: Vec::new(),
+        collision_policy: CollisionPolicy::default(),
+        backend: None,
+        target_node_id: None,
+        table_job: None,
+    };
+    let mut record = JobRecord::new(
+        job_id,
+        JobPayload::Execution(spec),
+        owner(),
+        backend.node_id,
+        10,
+        10,
+        None,
+    );
+    record.captured_inputs.push(captured);
+    write_value(
+        storage,
+        JOB_KEYSPACE,
+        job_record_key(job_id).to_vec(),
+        record.to_bytes().expect("job encodes"),
+    )
+    .await;
+
+    let view = binding(NfsMountTarget::JobInputView { job_id });
+    let caller = admitted(&backend, &view);
+    let root = ObjectRef {
+        mount_id: view.mount_id,
+        object_id: aruna_ops_data::vfs::path::JOB_ROOT,
+    };
+    let file = backend
+        .lookup(&caller, root, "data.bin")
+        .await
+        .expect("lookup view file");
+    let before = backend
+        .read(&caller, file, &IoState::Anonymous, 0, 0)
+        .await
+        .expect("zero read before eof");
+    assert_eq!((before.data.len(), before.eof), (0, false));
+    let at_end = backend
+        .read(&caller, file, &IoState::Anonymous, 16, 0)
+        .await
+        .expect("zero read at eof");
+    assert_eq!((at_end.data.len(), at_end.eof), (0, true));
+}

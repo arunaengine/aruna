@@ -2,15 +2,17 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
-use aruna_core::effects::Effect;
-use aruna_core::events::Event;
+use aruna_core::calls::{CallRun, ChildOutcome, IoCall, IoResult, Next};
+use aruna_core::effects::{Effect, StorageEffect};
+use aruna_core::errors::StorageError;
+use aruna_core::events::{Event, StorageEvent};
 use aruna_core::operation::Operation;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::storage::vfs::{
     DetachReason, NfsStageRecord, StageBase, StageDisposition, StageOwner, StageScope,
 };
+use aruna_core::types::Key;
 use aruna_core::user::id::UserId;
 use aruna_core::vfs_effects::{VfsEffect, VfsEvent};
 
@@ -106,6 +108,22 @@ fn stage_admin_fenced() {
     );
 }
 
+fn prepared_target() -> PreparedPut {
+    PreparedPut {
+        user_id: user(),
+        group_id: id(3),
+        realm_id: context().realm_id,
+        node_id: context().node_id,
+        bucket: "bucket".to_string(),
+        key: "recovered/a".to_string(),
+        content_length: 5,
+        exists: false,
+        preassigned_version_id: None,
+        quota_ceiling: None,
+        routing: NodeRouting::default().snapshot(id(3)),
+    }
+}
+
 #[test]
 fn publish_stage_completes() {
     let mut op = PublishStageOperation::new(PublishStageInput {
@@ -130,20 +148,9 @@ fn publish_stage_completes() {
         op.next(granted()),
         Ok(Next::Call(IoCall::Child(_)))
     ));
-    let prepared = PreparedPut {
-        user_id: user(),
-        group_id: id(3),
-        realm_id: context().realm_id,
-        node_id: context().node_id,
-        bucket: "bucket".to_string(),
-        key: "recovered/a".to_string(),
-        content_length: 5,
-        exists: false,
-        preassigned_version_id: None,
-        quota_ceiling: None,
-        routing: NodeRouting::default().snapshot(id(3)),
-    };
-    let prep_res = IoResult::Child(ChildOutcome::new(Ok::<_, PreparePutError>(prepared)));
+    let prep_res = IoResult::Child(ChildOutcome::new(Ok::<_, PreparePutError>(
+        prepared_target(),
+    )));
     let Ok(Next::Call(IoCall::Effect(effect))) = op.next(prep_res) else {
         panic!("expected OpenCheckpoint effect");
     };
@@ -167,15 +174,72 @@ fn publish_stage_completes() {
             ..stored()
         },
     )));
-    let Ok(Next::Then { output, calls }) = op.next(put_res) else {
-        panic!("expected post-put sync, checkpoint removal and completion");
+    assert_eq!(op.next(put_res), Ok(Next::Call(IoCall::Sync)));
+    let Ok(Next::Then { output, calls }) = op.next(IoResult::Done) else {
+        panic!("expected post-sync checkpoint removal and completion");
     };
     assert_eq!(output.version_id, id(14));
     assert_eq!(output.key, "recovered/a");
-    assert_eq!(calls.len(), 3);
-    assert!(matches!(calls[0], IoCall::Sync));
-    assert!(matches!(calls[1], IoCall::Effect(_)));
-    assert!(matches!(calls[2], IoCall::Child(_)));
+    assert_eq!(calls.len(), 2);
+    assert!(matches!(calls[0], IoCall::Effect(_)));
+    assert!(matches!(calls[1], IoCall::Child(_)));
+}
+
+#[test]
+fn sync_failure_keeps() {
+    let op = PublishStageOperation::new(PublishStageInput {
+        admin: admin(),
+        stage_id: id(12),
+        generation: 2,
+        expected_head: None,
+        expected_life: None,
+        destination: Some("recovered/a".to_string()),
+        routing: NodeRouting::default(),
+    });
+    let mut run = CallRun::new(op);
+    assert_eq!(run.start().len(), 1);
+    let allow = || Event::Child(ChildOutcome::new(Ok::<_, VfsError>(grant())));
+    assert_eq!(run.step(allow()).len(), 1);
+    let info = aruna_test_harness::s3::bucket_info(id(3), stranger());
+    let authority = Event::Storage(StorageEvent::BatchReadResult {
+        values: authority_rows(&info, None, &[user()]),
+    });
+    assert_eq!(run.step(authority).len(), 1);
+    let stage = Event::Storage(StorageEvent::BatchReadResult {
+        values: vec![(Key::from(Vec::new()), row(&retained(2)))],
+    });
+    assert_eq!(run.step(stage).len(), 1);
+    assert_eq!(run.step(allow()).len(), 1);
+    let prep = Event::Child(ChildOutcome::new(Ok::<_, PreparePutError>(
+        prepared_target(),
+    )));
+    assert_eq!(run.step(prep).len(), 1);
+    let stream = Event::Vfs(Box::new(VfsEvent::CheckpointStream(BackendStream::empty())));
+    assert_eq!(run.step(stream).len(), 1);
+    let put = Event::Child(ChildOutcome::new(Ok::<_, PutObjectError>(
+        PutObjectResult {
+            version_id: id(14),
+            ..stored()
+        },
+    )));
+    let sync = run.step(put);
+    assert!(matches!(
+        sync.as_slice(),
+        [Effect::Storage(StorageEffect::SyncAll)]
+    ));
+    let failed = Event::Storage(StorageEvent::Error {
+        error: StorageError::PersistError("disk".into()),
+    });
+    let after = run.step(failed);
+    assert!(
+        after.iter().all(|effect| !matches!(
+            effect,
+            Effect::Vfs(vfs) if matches!(**vfs, VfsEffect::RemoveCheckpoint { .. })
+        )),
+        "failed sync must not remove checkpoint: {after:?}"
+    );
+    assert!(run.is_complete());
+    assert!(matches!(run.finalize(), Err(VfsError::Storage(_))));
 }
 
 /// A stage older than the head it replaces gets a version minted at publication, so removing
