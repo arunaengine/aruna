@@ -295,6 +295,12 @@ impl StoreCacheOperation {
         }
     }
 
+    /// Pins the outputs and saves no result.
+    pub fn unsaved(mut self) -> Self {
+        self.namespaces.clear();
+        self
+    }
+
     fn next_head(&mut self) -> Result<Next<Vec<RunFile>>, CatalogError> {
         let Some(file) = self.pending.pop() else {
             return self.write();

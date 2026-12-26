@@ -34,7 +34,8 @@ use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowError, WorkflowHost};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_workflow_contract::host::{
-    DirectInput, HostRpcRequest, HostRpcResult, StagedFile, StartTask, TaskFolders, TaskResources,
+    DirectInput, HostRpcRequest, HostRpcResult, SavedResults, StagedFile, StartTask, TaskFolders,
+    TaskResources,
 };
 use aruna_workflow_contract::message::{
     CoordinatorToHost, HostToCoordinator, LiveWorkflowEvent, RunFinishedPayload, TaskChange,
@@ -1701,6 +1702,7 @@ pub(super) fn start_task() -> StartTask {
         expected_outputs: Vec::new(),
         secret_placeholders: Vec::new(),
         step_settings: None,
+        saved_results: SavedResults::Use,
     }
 }
 

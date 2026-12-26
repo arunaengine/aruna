@@ -72,7 +72,7 @@ use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::Key;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_workflow_contract::host::{
-    DirectoryFile, STDOUT_FILE, StartTask, TaskFinished, TaskOutput, WRAPPER_ENDED,
+    DirectoryFile, STDOUT_FILE, SavedResults, StartTask, TaskFinished, TaskOutput, WRAPPER_ENDED,
 };
 use aruna_workflow_contract::{ContractError, HostRpcResult};
 use byteview::ByteView;
@@ -393,6 +393,9 @@ impl RunTaskOperation {
     }
 
     fn lookup(&mut self) -> TaskNext {
+        if self.request.saved_results != SavedResults::Use {
+            return self.queue();
+        }
         let lookup = LookupCacheOperation::new(&self.run, self.scope, &self.task_key);
         self.step = TaskStep::Lookup;
         Ok(Next::Call(IoCall::child(lookup)))
@@ -583,7 +586,10 @@ impl RunTaskOperation {
             deterministic: deterministic(&self.request),
             has_secrets: !self.request.secret_placeholders.is_empty(),
         };
-        let store = StoreCacheOperation::new(&self.run, self.scope, entry);
+        let mut store = StoreCacheOperation::new(&self.run, self.scope, entry);
+        if self.request.saved_results == SavedResults::Ignore {
+            store = store.unsaved();
+        }
         self.step = TaskStep::Pin(Box::new((task, finished)));
         Ok(Next::Call(IoCall::child(store)))
     }
