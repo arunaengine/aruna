@@ -34,7 +34,8 @@ use super::task::cancel::CancelTask;
 use super::unavailable;
 use super::work::calls::JobRow;
 use super::work::{
-    WorkChange, dedup_key, install_at, open_works, summary_of, update_work, work_scan, work_state,
+    WorkChange, dedup_key, drop_reserved, install_at, open_works, summary_of, update_work,
+    work_scan, work_state,
 };
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
 use crate::jobs::records::pages::ServingNode;
@@ -204,10 +205,14 @@ pub(crate) struct ReconcileWork {
 
 impl ReconcileWork {
     pub(crate) fn new(install_id: Ulid, row: &WorkRow) -> Self {
+        Self::for_work(install_id, row.work_id, row.account)
+    }
+
+    pub(crate) fn for_work(install_id: Ulid, work_id: Ulid, account: UserId) -> Self {
         Self {
             install_id,
-            work_id: row.work_id,
-            account: row.account,
+            work_id,
+            account,
             found: None,
         }
     }
@@ -657,13 +662,14 @@ fn kind_name(kind: WorkKind) -> &'static str {
 enum StartPhase {
     Prepare,
     Mint(UserId, Box<PluginWorkSpec>),
-    Queue(Ulid, Ulid),
+    Queue(UserId, Ulid, Ulid),
     Record(Ulid),
+    Check(Ulid, Ulid, CallError),
+    Drop(CallError),
 }
 
-/// Starts or finds the work of a request and answers its work id. The dedup key is the work id,
-/// so a repeated submission with the same payload answers the same job. The work's row stays
-/// reserved after any refusal, so the same call submits again later.
+/// Starts or finds the work of a request and answers its work id. A refusal before a job exists
+/// drops the reserved row, so refused work never stays queued.
 #[derive(Debug, PartialEq)]
 pub(crate) struct StartWork {
     scope: RunScope,
@@ -705,6 +711,17 @@ impl StartWork {
         };
         QueueJobOperation::new(submitted, job_id, self.serving)
     }
+
+    fn check_drop(
+        &mut self,
+        account: UserId,
+        (install_id, work_id): (Ulid, Ulid),
+        error: SubmitJobError,
+    ) -> Next<Ulid> {
+        let check = ReconcileWork::for_work(install_id, work_id, account);
+        self.phase = StartPhase::Check(install_id, work_id, submit_error(error));
+        Next::Call(IoCall::child(check))
+    }
 }
 
 fn submit_error(error: SubmitJobError) -> CallError {
@@ -741,15 +758,24 @@ impl Operation for StartWork {
                 }
             },
             StartPhase::Mint(account, spec) => {
-                let job_id = result.child::<JobId, SubmitJobError>()?;
-                let job_id = job_id.map_err(submit_error)?;
-                self.phase = StartPhase::Queue(spec.install_id, spec.work_id);
+                let job_id = match result.child::<JobId, SubmitJobError>()? {
+                    Ok(job_id) => job_id,
+                    Err(error) => {
+                        let ids = (spec.install_id, spec.work_id);
+                        return Ok(self.check_drop(account, ids, error));
+                    }
+                };
+                self.phase = StartPhase::Queue(account, spec.install_id, spec.work_id);
                 let queue = self.queue(account, *spec, job_id);
                 Ok(Next::Call(IoCall::child(queue)))
             }
-            StartPhase::Queue(install_id, work_id) => {
-                let queued = result.child::<SubmitJobResult, SubmitJobError>()?;
-                let queued = queued.map_err(submit_error)?;
+            StartPhase::Queue(account, install_id, work_id) => {
+                let queued = match result.child::<SubmitJobResult, SubmitJobError>()? {
+                    Ok(queued) => queued,
+                    Err(error) => {
+                        return Ok(self.check_drop(account, (install_id, work_id), error));
+                    }
+                };
                 self.phase = StartPhase::Record(work_id);
                 let change = WorkChange::Dispatched(queued.job_id);
                 let update = update_work((install_id, work_id), change);
@@ -759,6 +785,21 @@ impl Operation for StartWork {
                 let recorded = result.child::<Option<WorkRow>, StoreError>()?;
                 recorded.map_err(|error| call_unavailable(error.detail()))?;
                 Ok(Next::Done(work_id))
+            }
+            StartPhase::Check(install_id, work_id, refused) => match reconcile_answer(result)? {
+                Ok(Some(_)) => Ok(Next::Done(work_id)),
+                Ok(None) => {
+                    self.phase = StartPhase::Drop(refused);
+                    let drop = drop_reserved((install_id, work_id));
+                    Ok(Next::Call(IoCall::child(drop)))
+                }
+                Err(_) => Err(refused),
+            },
+            StartPhase::Drop(refused) => {
+                if let Err(error) = result.child::<bool, StoreError>()? {
+                    warn!(%error, "A refused plugin work kept its row");
+                }
+                Err(refused)
             }
         }
     }

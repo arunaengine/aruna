@@ -136,6 +136,47 @@ fn write_failures_classified() {
     assert!(matches!(refused, TransferEnd::Permanent(_)));
 }
 
+#[test]
+fn transient_write_retries() {
+    let retries = [
+        PutObjectError::BlobWriteFailed(BlobError::WriteError("disk full".into())),
+        PutObjectError::BlobWriteFailed(BlobError::ConnectionFailed("timeout".into())),
+        PutObjectError::BlobWriteFailed(BlobError::SpoolBudgetExhausted { limit: 10 }),
+        PutObjectError::WriteFailed("io".into()),
+        PutObjectError::UsageRebuilding,
+        PutObjectError::HeadChanged,
+        PutObjectError::PurgeFence(PurgeFenceError::Suspended),
+        PutObjectError::UsageUpdateError(UsageUpdateError::Io(IoError::Conflict)),
+        PutObjectError::QuotaGateError(QuotaGateError::Io(IoError::Conflict)),
+    ];
+    for error in &retries {
+        assert!(
+            matches!(
+                write_failure(error, (false, false), None),
+                TransferEnd::Retry(_)
+            ),
+            "{error:?}"
+        );
+    }
+    let permanent = [
+        PutObjectError::QuotaExceeded {
+            limit: 10,
+            usage: 12,
+        },
+        PutObjectError::ChecksumMismatch("sha256"),
+        PutObjectError::BlobWriteFailed(BlobError::KeyTooLong),
+    ];
+    for error in &permanent {
+        assert!(
+            matches!(
+                write_failure(error, (false, false), None),
+                TransferEnd::Permanent(_)
+            ),
+            "{error:?}"
+        );
+    }
+}
+
 fn upload(parts: &Parts) -> PrepareUpload {
     let mut prepare = PrepareUpload::new(parts.work(), "out/a", None);
     assert!(is_child(&prepare.first()));

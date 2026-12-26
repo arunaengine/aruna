@@ -529,6 +529,49 @@ impl Operation for UpdateWork {
     }
 }
 
+/// Deletes a reserved work row and its index rows while still reserved.
+pub(crate) fn drop_reserved(ids: (Ulid, Ulid)) -> DropReserved {
+    DropReserved {
+        ids,
+        lookup: WorkLookup::new(ids.0, ids.1),
+        deleting: false,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct DropReserved {
+    ids: (Ulid, Ulid),
+    lookup: WorkLookup,
+    deleting: bool,
+}
+
+impl Operation for DropReserved {
+    type Output = bool;
+    type Error = StoreError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<bool>, StoreError> {
+        Ok(Next::Call(self.lookup.ask()))
+    }
+
+    fn next(&mut self, answer: IoResult) -> Result<Next<bool>, StoreError> {
+        if self.deleting {
+            return done(answer).map(|()| Next::Done(true));
+        }
+        let (key, _) = match self.lookup.take(answer)? {
+            Found::Ask(ask) => return Ok(Next::Call(ask)),
+            Found::Row(Some(found)) if found.1.state == WorkState::Reserved => found,
+            Found::Row(_) => return Ok(Next::Done(false)),
+        };
+        let keys = work_keys(self.ids.0, self.ids.1, key).map(|key| (PLUGIN_WORK_KEYSPACE, key));
+        self.deleting = true;
+        Ok(Next::Call(delete_call(keys.into())))
+    }
+}
+
 /// Moves the send boundary of work `work_id` before an attempt sends, in one transaction, unless
 /// the boundary earlier attempts left decides already.
 pub fn begin_send(ids: (Ulid, Ulid), again: bool) -> BeginSend {

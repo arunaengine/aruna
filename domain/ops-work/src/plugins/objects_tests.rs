@@ -45,9 +45,8 @@ where
 fn resolves_local_object() {
     let mut local = object(&data_path("bucket/dir/key"));
     assert!(matches!(local.first(), Ok(Next::Call(IoCall::Child(_)))));
-    let found = IoResult::Child(ChildOutcome::new(Ok::<bool, ()>(true)));
     let expected = ("bucket".to_string(), "dir/key".to_string());
-    assert_eq!(local.next(found), Ok(Next::Done(expected)));
+    assert_eq!(local.next(child(true)), Ok(Next::Done(expected)));
 }
 
 #[test]
@@ -59,8 +58,28 @@ fn refuses_foreign_paths() {
     assert_eq!(kind_of(object(&path).first()), ErrorKind::Unavailable);
     let mut local = object(&data_path("bucket/key"));
     local.first().unwrap();
-    let foreign = IoResult::Child(ChildOutcome::new(Ok::<bool, ()>(false)));
-    assert_eq!(kind_of(local.next(foreign)), ErrorKind::NotFound);
+    assert_eq!(kind_of(local.next(child(false))), ErrorKind::NotFound);
+    let mut failed = object(&data_path("bucket/key"));
+    failed.first().unwrap();
+    let down = IoResult::Child(ChildOutcome::new(Err::<bool, _>("down".to_string())));
+    assert_eq!(kind_of(failed.next(down)), ErrorKind::Unavailable);
+}
+
+#[tokio::test]
+async fn bucket_read_error() {
+    use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
+    use aruna_runner::driver::drive;
+    use aruna_test_harness::plugins::{node_context, rows::Txn};
+    let ctx = node_context(|storage| storage);
+    let bad = vec![(b"broken".to_vec(), vec![0xff, 0x00, 0x01])];
+    Txn::direct(&ctx)
+        .write(S3_BUCKET_KEYSPACE, bad)
+        .await
+        .unwrap();
+    let broken = drive(object(&data_path("broken/key")), &ctx).await;
+    assert_eq!(kind_of(broken), ErrorKind::Unavailable);
+    let absent = drive(object(&data_path("absent/key")), &ctx).await;
+    assert_eq!(kind_of(absent), ErrorKind::NotFound);
 }
 
 #[test]
