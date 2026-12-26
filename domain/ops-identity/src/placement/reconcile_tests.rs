@@ -273,11 +273,7 @@ fn withheld_pass_retries() {
     );
 }
 
-#[test]
-fn refused_retry_reported() {
-    // Nothing runs a retry that was not stored, so the caller has to plan one.
-    let mut operation = after_held(false, withheld());
-    called(operation.next(empty_page()));
+fn timer_failed() -> IoResult {
     let key = TaskKey::SyncPlacements {
         realm_id: realm(),
         node_id: node(1),
@@ -286,10 +282,32 @@ fn refused_retry_reported() {
         key: Some(key),
         message: "timer write failed".to_string(),
     });
+    IoResult::Event(Box::new(refused))
+}
+
+#[test]
+fn refused_retry_reported() {
+    // Nothing runs a retry that was not stored, so the caller has to plan one.
+    let mut operation = after_held(false, withheld());
+    called(operation.next(empty_page()));
     assert_eq!(
-        operation.next(IoResult::Event(Box::new(refused))),
+        operation.next(timer_failed()),
         Ok(Next::Done(PlacementReconcileOutcome::storage_failure()))
     );
+}
+
+#[test]
+fn refused_timers_retry() {
+    // A refused timer of a transition or its deadline leaves the pass with work to repeat.
+    let answers: [(fn() -> IoResult, bool); 2] = [(timer_failed, true), (timer_set, false)];
+    for (answer, retries) in answers {
+        for stage in [ReconcileStage::Armed, ReconcileStage::Deadline] {
+            let mut operation = after_held(false, HeldTopicOutcome::default());
+            operation.stage = stage;
+            operation.next(answer()).unwrap();
+            assert_eq!(operation.retry_needed, retries);
+        }
+    }
 }
 
 #[test]
