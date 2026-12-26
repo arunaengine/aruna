@@ -103,7 +103,8 @@ fn with_primary(merged: KeyLookup, primary: KeyLookup) -> KeyLookup {
             keys.extend(merged);
             KeyLookup::Keys(keys)
         }
-        (merged, KeyLookup::Missing) => merged,
+        // Its keys still open what is sealed now, also while the primary cannot be asked.
+        (merged @ KeyLookup::Keys(_), _) | (merged, KeyLookup::Missing) => merged,
         (_, primary) => primary,
     }
 }
@@ -282,6 +283,15 @@ mod tests {
             let expected = KeyLookup::Merged(primary, Box::new(answer));
             assert_eq!(lookups.get(&older), Some(&expected));
         }
+    }
+
+    #[test]
+    fn silent_primary_keeps() {
+        // The keys of the merged account count also while its primary cannot be asked.
+        let known = with_primary(keys(user(2)), KeyLookup::Unavailable);
+        assert_eq!(known, keys(user(2)));
+        let unknown = with_primary(KeyLookup::Missing, KeyLookup::Unavailable);
+        assert_eq!(unknown, KeyLookup::Unavailable);
     }
 
     #[test]
