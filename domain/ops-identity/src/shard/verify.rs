@@ -2,8 +2,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeSet;
-
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::document::manifest_entry_digest;
 use aruna_core::document::{DocumentTarget, ManifestHeader, ShardManifest, shard_topic_id};
@@ -12,8 +10,9 @@ use aruna_core::events::{Event, GroupEvent, GroupResult, ShardNetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::SHARD_VERIFICATION_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
+use aruna_core::placement::fence::write_generation;
 use aruna_core::placement::resolve_shard_holders;
-use aruna_core::rows::{PrefixPages, encoded_row, read_row};
+use aruna_core::rows::{encoded_row, read_row};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::types::Key;
@@ -27,10 +26,7 @@ use super::{
 use crate::document_repository::{GetConfigError, GetConfigOperation};
 use crate::shard::pull::PullTopicsOperation;
 use crate::shard::recovery::RecoveryStop;
-use crate::sync::shard_placement::{placement_key, placement_prefix};
-
-/// Page size for scanning persisted shard verification markers.
-const SHARD_PAGE_SIZE: usize = 256;
+use crate::sync::shard_placement::placement_key;
 
 /// A new holder retries digest reconciliation this many times against the first
 /// reachable co-holder before leaving it unverified for the next pass.
@@ -41,14 +37,16 @@ pub const VERIFICATION_MAX_ATTEMPTS: usize = 3;
 const VERIFICATION_CONCURRENCY_LIMIT: usize = 8;
 
 /// Persisted proof that the local node reconciled a shard against a co-holder.
-/// Presence of the row (keyed like a pending placement) means verified, so a
-/// restart resumes only shards without one. One-shot signal, not a guarantee.
+/// A row of the current activation means verified, so a restart resumes only
+/// shards without one. One-shot signal, not a guarantee and no right to publish.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardVerificationRecord {
     pub placement: PlacementRef,
     pub verified_against: Option<NodeId>,
     pub digest: [u8; 32],
     pub verified_at_ms: u64,
+    /// The activation the shard had then. A row without it, or of another one, counts for nothing.
+    pub activation_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -141,7 +139,8 @@ impl VerifyHeldOperation {
         let members = (shards.into_iter())
             .map(|(placement, co_holders)| {
                 let ids = (self.node_id, self.realm_id);
-                let verify = VerifyShardOperation::new(ids, placement, co_holders)
+                let epoch = activation_epoch(config, &placement);
+                let verify = VerifyShardOperation::new(ids, (placement, epoch), co_holders)
                     .stopped_by(self.stop.clone());
                 Effect::SubOperation(boxed_suboperation(verify, |result| {
                     Event::Child(ChildOutcome::new(result))
@@ -325,49 +324,6 @@ impl ConvergeOperation {
     }
 }
 
-/// Topic ids of every shard the local node has durably verified in `realm_id`.
-/// Reconciliation installs a former-holder history cutoff only for these: an
-/// unverified shard's clock is not a trustworthy cutover boundary until proven.
-#[derive(Debug, PartialEq)]
-pub struct VerifiedTopicsOperation {
-    realm_id: RealmId,
-    pages: PrefixPages,
-    topics: BTreeSet<irokle::TopicId>,
-}
-
-impl Operation for VerifiedTopicsOperation {
-    type Output = BTreeSet<irokle::TopicId>;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<BTreeSet<irokle::TopicId>>, IoError> {
-        Ok(Next::Call(self.pages.call()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<BTreeSet<irokle::TopicId>>, IoError> {
-        for (_, row) in self.pages.take(result)? {
-            if let Ok(record) = postcard::from_bytes::<ShardVerificationRecord>(&row) {
-                let topic = shard_topic_id(self.realm_id, &record.placement);
-                self.topics.insert(topic);
-            }
-        }
-        Ok(match self.pages.done() {
-            true => Next::Done(std::mem::take(&mut self.topics)),
-            false => Next::Call(self.pages.call()),
-        })
-    }
-}
-
-impl VerifiedTopicsOperation {
-    pub fn new(realm_id: RealmId) -> Self {
-        let prefix = placement_prefix(realm_id);
-        Self {
-            realm_id,
-            pages: PrefixPages::new(SHARD_VERIFICATION_KEYSPACE, prefix, SHARD_PAGE_SIZE),
-            topics: BTreeSet::new(),
-        }
-    }
-}
-
 /// Whether the local node has a persisted verification marker for a shard.
 #[derive(Debug, PartialEq)]
 pub struct ShardVerifiedOperation {
@@ -405,12 +361,13 @@ pub fn forget_verification(realm_id: RealmId, placement: &PlacementRef) -> IoCal
     )])
 }
 
-/// Verifies one shard unless a marker says it already was.
+/// Verifies one shard unless a marker says it already was under this activation.
 #[derive(Debug, PartialEq)]
 struct VerifyShardOperation {
     node_id: NodeId,
     realm_id: RealmId,
     placement: PlacementRef,
+    activation_epoch: u64,
     co_holders: Vec<NodeId>,
     now_ms: u64,
     stop: RecoveryStop,
@@ -445,7 +402,9 @@ impl Operation for VerifyShardOperation {
     fn next(&mut self, result: IoResult) -> VerifyTurn {
         match self.stage {
             VerifyStage::Known => {
-                if result.value()?.is_some() {
+                let marker = (result.value()?)
+                    .and_then(|row| postcard::from_bytes::<ShardVerificationRecord>(&row).ok());
+                if marker.is_some_and(|row| row.activation_epoch == self.activation_epoch) {
                     return Ok(Next::Done(ShardVerdict::Known));
                 }
                 // A sole holder converges only after its genesis exists: a genesis-less
@@ -509,13 +468,14 @@ impl Operation for VerifyShardOperation {
 impl VerifyShardOperation {
     fn new(
         (node_id, realm_id): (NodeId, RealmId),
-        placement: PlacementRef,
+        (placement, activation_epoch): (PlacementRef, u64),
         co_holders: Vec<NodeId>,
     ) -> Self {
         Self {
             node_id,
             realm_id,
             placement,
+            activation_epoch,
             co_holders,
             now_ms: 0,
             stop: RecoveryStop::default(),
@@ -538,6 +498,7 @@ impl VerifyShardOperation {
             verified_against: self.against,
             digest,
             verified_at_ms: self.now_ms,
+            activation_epoch: self.activation_epoch,
         };
         self.stage = VerifyStage::Mark;
         let mark = MarkVerifiedOperation {
@@ -567,8 +528,8 @@ impl VerifyShardOperation {
     }
 }
 
-/// Writes one verification marker while the stored config still names this node as a holder, so
-/// leaving the shard meanwhile leaves no marker behind. Outputs whether it wrote it.
+/// Writes one verification marker while the stored config still names this node as a holder under
+/// the same activation, so a move meanwhile leaves no marker behind. Outputs whether it wrote it.
 #[derive(Debug, PartialEq)]
 struct MarkVerifiedOperation {
     node_id: NodeId,
@@ -599,8 +560,11 @@ impl Operation for MarkVerifiedOperation {
             return Ok(Next::Done(true));
         }
         let config = (result.value()?).and_then(|row| RealmConfigDocument::from_bytes(&row).ok());
-        let holders = config.map(|config| resolve_shard_holders(&config, &self.record.placement));
-        if !holders.is_some_and(|holders| holders.contains(&self.node_id)) {
+        let placement = &self.record.placement;
+        if !config.is_some_and(|config| {
+            resolve_shard_holders(&config, placement).contains(&self.node_id)
+                && activation_epoch(&config, placement) == self.record.activation_epoch
+        }) {
             return Ok(Next::Done(false));
         }
         self.marked = true;
@@ -635,6 +599,11 @@ fn held_shards(config: &RealmConfigDocument, node_id: NodeId) -> Vec<(PlacementR
             })
         })
         .collect()
+}
+
+/// The activation a marker is made for, 0 before the first candidate map of a realm.
+fn activation_epoch(config: &RealmConfigDocument, placement: &PlacementRef) -> u64 {
+    write_generation(config, placement).unwrap_or_default()
 }
 
 /// Whether the local cursor covers the required barrier join. Vacuous without

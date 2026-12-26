@@ -7,6 +7,7 @@ use crate::tests::calls::{
     bucket_realm, called, child, node, runs_child, shard_effect, shard_event,
 };
 use aruna_core::types::Value;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use ulid::Ulid;
@@ -211,7 +212,7 @@ fn attempts_are_bounded() {
 }
 
 fn verifying(co_holders: Vec<NodeId>) -> VerifyShardOperation {
-    let mut operation = VerifyShardOperation::new((node(1), realm()), placement(), co_holders);
+    let mut operation = VerifyShardOperation::new((node(1), realm()), (placement(), 3), co_holders);
     operation.stamp(5);
     assert!(matches!(called(operation.first()), IoCall::Read(_)));
     operation
@@ -221,8 +222,34 @@ fn no_marker() -> IoResult {
     IoResult::Values(vec![None])
 }
 
+fn marker(activation_epoch: u64) -> ShardVerificationRecord {
+    ShardVerificationRecord {
+        placement: placement(),
+        verified_against: Some(node(2)),
+        digest: [1; 32],
+        verified_at_ms: 5,
+        activation_epoch,
+    }
+}
+
 fn marked() -> IoResult {
-    IoResult::Values(vec![Some(Value::from(vec![1]))])
+    let row = postcard::to_allocvec(&marker(3)).unwrap();
+    IoResult::Values(vec![Some(Value::from(row))])
+}
+
+// Two moves can end at the holders of before. The marker of the first time says nothing about what
+// was written meanwhile, and neither does one from before markers named their activation.
+#[test]
+fn earlier_marker_misses() {
+    let row = |epoch| postcard::to_allocvec(&marker(epoch)).unwrap();
+    let mut unnamed = row(3);
+    unnamed.pop();
+    for old in [row(1), unnamed] {
+        let read = IoResult::Values(vec![Some(Value::from(old))]);
+        assert!(runs_child(verifying(vec![node(2)]).next(read)));
+    }
+    let known = verifying(vec![node(2)]).next(marked());
+    assert_eq!(known, Ok(Next::Done(ShardVerdict::Known)));
 }
 
 fn marker_written() -> IoResult {
@@ -343,14 +370,9 @@ fn unconverged_stays_open() {
 
 #[test]
 fn marker_row_written() {
-    let record = ShardVerificationRecord {
-        placement: placement(),
-        verified_against: Some(node(2)),
-        digest: [1; 32],
-        verified_at_ms: 5,
-    };
+    let record = marker(1);
     let key = verification_key(realm(), &placement());
-    let marking = |nodes: &[NodeId]| {
+    let marking = |nodes: &[NodeId], epoch| {
         let mut operation = MarkVerifiedOperation {
             node_id: node(1),
             realm_id: realm(),
@@ -359,13 +381,20 @@ fn marker_row_written() {
         };
         assert_eq!(operation.transaction(), TransactionMode::Write);
         operation.first().unwrap();
-        let config = postcard::to_allocvec(&config(nodes)).unwrap();
+        let mut config = config(nodes);
+        for activation in &mut config.placement_activations {
+            activation.activation_epoch = epoch;
+        }
+        let config = postcard::to_allocvec(&config).unwrap();
         let turn = operation.next(IoResult::Values(vec![Some(config.into())]));
         (operation, turn)
     };
     // This node left the shard while it was verified, so no marker stays behind.
-    assert_eq!(marking(&[node(2)]).1, Ok(Next::Done(false)));
-    let (mut operation, turn) = marking(&[node(1), node(2)]);
+    assert_eq!(marking(&[node(2)], 1).1, Ok(Next::Done(false)));
+    // It moved away and came back while it was verified.
+    let returned = marking(&[node(1), node(2)], 3).1;
+    assert_eq!(returned, Ok(Next::Done(false)));
+    let (mut operation, turn) = marking(&[node(1), node(2)], 1);
     let IoCall::Write(rows) = called(turn) else {
         panic!("expected the marker write");
     };
@@ -449,47 +478,6 @@ fn verdicts_are_counted() {
             newly_verified: 1,
             unverified: 2,
         }))
-    );
-}
-
-fn marker_row(placement: PlacementRef) -> (Key, Value) {
-    let record = ShardVerificationRecord {
-        placement,
-        verified_against: None,
-        digest: [1; 32],
-        verified_at_ms: 1,
-    };
-    let value = postcard::to_allocvec(&record).unwrap().into();
-    (verification_key(realm(), &placement), value)
-}
-
-#[test]
-fn verified_topics_paged() {
-    let second = PlacementRef {
-        strategy_id: strategy_id(),
-        shard: 1,
-    };
-    let mut operation = VerifiedTopicsOperation::new(realm());
-    assert!(matches!(called(operation.first()), IoCall::Page { .. }));
-    let garbage = (Key::from(vec![1]), Value::from(vec![0xff]));
-    let first_page = IoResult::Page {
-        rows: vec![marker_row(placement()), garbage],
-        next: Some(Key::from(vec![2])),
-    };
-    assert!(matches!(
-        called(operation.next(first_page)),
-        IoCall::Page { .. }
-    ));
-    let last_page = IoResult::Page {
-        rows: vec![marker_row(second)],
-        next: None,
-    };
-    assert_eq!(
-        operation.next(last_page),
-        Ok(Next::Done(BTreeSet::from([
-            topic(),
-            shard_topic_id(realm(), &second),
-        ])))
     );
 }
 
