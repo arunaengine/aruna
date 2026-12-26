@@ -461,3 +461,275 @@ async fn offline_holder_keeps() {
     assert_eq!(read_inbox(&new_storage).await, vec![notice]);
 }
 
+#[tokio::test]
+async fn read_mark_kept() {
+    let realm_id = RealmId([4; 32]);
+    let (old_node, new_node) = (node_id(1), node_id(2));
+    let (old_storage, new_storage) = (MemoryStorage::open(), MemoryStorage::open());
+    let config = realm_config(
+        realm_id,
+        &[
+            (new_node, RealmNodeKind::Server),
+            (old_node, RealmNodeKind::Server),
+        ],
+    );
+    store_config(&old_storage, &config, old_node).await;
+    store_config(&new_storage, &config, new_node).await;
+
+    let recipient = pick_user(realm_id, &config, new_node);
+    let mut read_old = record(recipient, NotificationClass::Direct, NOW_MS - 3_000);
+    read_old.read_at_ms = Some(NOW_MS - 2_000);
+    let mut read_dup = record(recipient, NotificationClass::Direct, NOW_MS - 2_500);
+    let unread_copy = read_dup.clone();
+    read_dup.read_at_ms = Some(NOW_MS - 1_500);
+    let unread_old = record(recipient, NotificationClass::Direct, NOW_MS - 1_000);
+    seed(
+        &old_storage,
+        &[read_old.clone(), read_dup.clone(), unread_old.clone()],
+    )
+    .await;
+    // An unread copy already on the new holder adopts the read mark from the moved copy.
+    seed(&new_storage, &[unread_copy]).await;
+
+    let after = run_move(
+        &old_storage,
+        old_node,
+        &new_storage,
+        new_node,
+        realm_id,
+        NOW_MS,
+        RouteMode::Live,
+    )
+    .await;
+    assert_eq!(after, MOVE_POLL_AFTER);
+    assert!(read_inbox(&old_storage).await.is_empty());
+
+    let stored = read_inbox(&new_storage).await;
+    assert_eq!(stored.len(), 3);
+    assert!(stored.contains(&read_old));
+    assert!(stored.contains(&read_dup));
+    assert!(stored.contains(&unread_old));
+    assert_eq!(unread_of(&new_storage, recipient).await, 1);
+}
+
+#[tokio::test]
+async fn deleted_stays_gone() {
+    let realm_id = RealmId([5; 32]);
+    let (old_node, new_node) = (node_id(1), node_id(2));
+    let (old_storage, new_storage) = (MemoryStorage::open(), MemoryStorage::open());
+    let config = realm_config(
+        realm_id,
+        &[
+            (new_node, RealmNodeKind::Server),
+            (old_node, RealmNodeKind::Server),
+        ],
+    );
+    store_config(&old_storage, &config, old_node).await;
+    store_config(&new_storage, &config, new_node).await;
+
+    let recipient = pick_user(realm_id, &config, new_node);
+    let gone = share_notice(recipient, "raw", NOW_MS - 5_000);
+    let kept = record(recipient, NotificationClass::Direct, NOW_MS - 1_000);
+    seed(&old_storage, &[gone.clone(), kept.clone()]).await;
+
+    // A bucket deletion already ran at the new holder, recording its cutoff.
+    let purge = NotificationRecord::new(
+        Ulid::generate(),
+        recipient,
+        NotificationClass::Direct,
+        NotificationKind::BucketDeleted {
+            bucket: "raw".to_string(),
+            node_id: node_id(9),
+            group_id: Ulid::from_parts(2, 2),
+        },
+        NOW_MS - 2_000,
+    );
+    let outcome = drive(
+        UpsertInboxOperation::new(vec![purge]),
+        &context(&new_storage),
+    )
+    .await
+    .expect("cutoff writes");
+    assert_eq!(outcome.cutoffs, 1);
+
+    let after = run_move(
+        &old_storage,
+        old_node,
+        &new_storage,
+        new_node,
+        realm_id,
+        NOW_MS,
+        RouteMode::Live,
+    )
+    .await;
+    assert_eq!(after, MOVE_POLL_AFTER);
+    assert!(read_inbox(&old_storage).await.is_empty());
+    assert_eq!(read_inbox(&new_storage).await, vec![kept]);
+
+    // An expired notice sent directly to the receiver is dropped without returning.
+    let expired = record(
+        recipient,
+        NotificationClass::Direct,
+        NOW_MS - DIRECT_TTL_MS - 1,
+    );
+    let input = DeliverInput {
+        peer: old_node,
+        local: new_node,
+        local_realm: realm_id,
+        now_ms: NOW_MS,
+    };
+    let reply = drive(
+        LocalDeliver(DeliverBatchOperation::moved(input, vec![expired])),
+        &context(&new_storage),
+    )
+    .await
+    .expect("receiver runs");
+    assert_eq!(
+        reply,
+        NotificationTransportMessage::DeliverAck { written: 0 }
+    );
+    assert_eq!(read_inbox(&new_storage).await.len(), 1);
+}
+
+#[tokio::test]
+async fn cap_keeps_newer() {
+    let realm_id = RealmId([6; 32]);
+    let (old_node, new_node) = (node_id(1), node_id(2));
+    let (old_storage, new_storage) = (MemoryStorage::open(), MemoryStorage::open());
+    let config = realm_config(
+        realm_id,
+        &[
+            (new_node, RealmNodeKind::Server),
+            (old_node, RealmNodeKind::Server),
+        ],
+    );
+    store_config(&old_storage, &config, old_node).await;
+    store_config(&new_storage, &config, new_node).await;
+
+    let recipient = pick_user(realm_id, &config, new_node);
+    let newer: Vec<_> = (0..TRANSIENT_USER_CAP as u64)
+        .map(|at| watch_notice(recipient, NOW_MS - 1_000 + at))
+        .collect();
+    seed(&new_storage, &newer).await;
+    let older = watch_notice(recipient, NOW_MS - 50_000);
+    seed(&old_storage, std::slice::from_ref(&older)).await;
+
+    let after = run_move(
+        &old_storage,
+        old_node,
+        &new_storage,
+        new_node,
+        realm_id,
+        NOW_MS,
+        RouteMode::Live,
+    )
+    .await;
+    assert_eq!(after, MOVE_POLL_AFTER);
+    assert!(read_inbox(&old_storage).await.is_empty());
+    let stored = read_inbox(&new_storage).await;
+    assert_eq!(stored.len(), TRANSIENT_USER_CAP);
+    assert!(!stored.contains(&older));
+}
+
+#[tokio::test]
+async fn receiver_checks_peer() {
+    let realm_id = RealmId([7; 32]);
+    let (old_node, new_node, device, outsider) = (node_id(1), node_id(2), node_id(3), node_id(4));
+    let new_storage = MemoryStorage::open();
+    let config = realm_config(
+        realm_id,
+        &[
+            (new_node, RealmNodeKind::Server),
+            (old_node, RealmNodeKind::Server),
+            (
+                device,
+                RealmNodeKind::User {
+                    owner: UserId::nil(realm_id),
+                },
+            ),
+        ],
+    );
+    store_config(&new_storage, &config, new_node).await;
+
+    let for_new = pick_user(realm_id, &config, new_node);
+    let for_old = pick_user(realm_id, &config, old_node);
+    let valid = record(for_new, NotificationClass::Direct, NOW_MS - 100);
+
+    for bad_peer in [device, outsider] {
+        let input = DeliverInput {
+            peer: bad_peer,
+            local: new_node,
+            local_realm: realm_id,
+            now_ms: NOW_MS,
+        };
+        let reply = drive(
+            LocalDeliver(DeliverBatchOperation::moved(input, vec![valid.clone()])),
+            &context(&new_storage),
+        )
+        .await
+        .expect("receiver runs");
+        assert!(matches!(reply, NotificationTransportMessage::Reject(_)));
+    }
+
+    // A valid peer cannot push notices of a recipient whose holder is another node.
+    let wrong_holder = DeliverInput {
+        peer: old_node,
+        local: new_node,
+        local_realm: realm_id,
+        now_ms: NOW_MS,
+    };
+    let wrong_user = record(for_old, NotificationClass::Direct, NOW_MS - 100);
+    let reply = drive(
+        LocalDeliver(DeliverBatchOperation::moved(wrong_holder, vec![wrong_user])),
+        &context(&new_storage),
+    )
+    .await
+    .expect("receiver runs");
+    assert!(matches!(reply, NotificationTransportMessage::Reject(_)));
+
+    // Bucket deletion notices cannot bypass origin checks through MoveInbox.
+    let purge = NotificationRecord::new(
+        Ulid::generate(),
+        for_new,
+        NotificationClass::Direct,
+        NotificationKind::BucketDeleted {
+            bucket: "raw".to_string(),
+            node_id: node_id(9),
+            group_id: Ulid::from_parts(2, 2),
+        },
+        NOW_MS - 100,
+    );
+    let reply = drive(
+        LocalDeliver(DeliverBatchOperation::moved(wrong_holder, vec![purge])),
+        &context(&new_storage),
+    )
+    .await
+    .expect("receiver runs");
+    assert!(matches!(reply, NotificationTransportMessage::Reject(_)));
+    assert!(read_inbox(&new_storage).await.is_empty());
+}
+
+#[test]
+fn triggers_name_move() {
+    let input = TimerInput::new(NOW_MS, Some(node_id(1)));
+    let timer = timer_operation(&TaskKey::MoveInboxes, &input);
+    assert!(matches!(timer, Some(TimerOperation::MoveInboxes(_))));
+
+    let frame = postcard::to_allocvec(&NotificationTransportMessage::MoveInbox {
+        records: Vec::new(),
+    })
+    .expect("frame encodes");
+    let peer = PeerInput {
+        alpn: Alpn::Notification,
+        peer: node_id(2),
+        local_node: node_id(1),
+        local_realm: RealmId([1; 32]),
+        now_ms: NOW_MS,
+        request: PeerRequest::Frame(frame),
+        metadata: MetadataNode::default(),
+    };
+    assert!(matches!(
+        peer_operation(&peer),
+        Some(PeerOperation::DeliverNotifications(_))
+    ));
+}
