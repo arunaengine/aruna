@@ -12,7 +12,7 @@ use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, QUARANTINE_USAGE_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_QUARANTINE_KEYSPACE,
 };
 use aruna_core::structs::sync_quarantine::QUARANTINE_USAGE_KEY;
-use fjall::{KeyspaceCreateOptions, PersistMode};
+use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, PersistMode};
 use irokle::{FjallStorage, Storage, TopicId};
 use serde::Serialize;
 use std::path::Path;
@@ -65,16 +65,7 @@ fn purge_output(
     refuse_newer(stored_layout(&db)?)?;
     let realm_id = topic_rows::node_realm(&db)?
         .ok_or_else(|| ExplorerError::Refused("node has no realm".to_string()))?;
-    // Irokle would create an empty store there, which holds no topic.
-    if !sync_path.join(FJALL_MARKER).is_file() {
-        return Err(ExplorerError::Refused(format!(
-            "no document sync store at {}; name it with --sync-path",
-            sync_path.display()
-        )));
-    }
-    let held = FjallStorage::open(sync_path)?
-        .topic_state(&topic)?
-        .is_some();
+    let held = sync_store(sync_path)?.topic_state(&topic)?.is_some();
     let applied = db.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceCreateOptions::default)?;
     let quarantine = db.keyspace(SYNC_QUARANTINE_KEYSPACE, KeyspaceCreateOptions::default)?;
     let usage = db.keyspace(QUARANTINE_USAGE_KEYSPACE, KeyspaceCreateOptions::default)?;
@@ -136,6 +127,21 @@ fn purge_output(
     Ok(output)
 }
 
+/// The document sync store at `path`. Irokle would make an empty one in any other folder or
+/// database, and that holds no topic.
+fn sync_store(path: &Path) -> Result<FjallStorage, ExplorerError> {
+    if path.join(FJALL_MARKER).is_file() {
+        let db = OptimisticTxDatabase::builder(path).open()?;
+        if db.keyspace_exists("records") {
+            return Ok(FjallStorage::from_database(db)?);
+        }
+    }
+    Err(ExplorerError::Refused(format!(
+        "no document sync store at {}; name it with --sync-path",
+        path.display()
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{node_state, read, write};
@@ -152,7 +158,6 @@ mod tests {
     use aruna_core::structs::sync_quarantine::SyncQuarantineUsage;
     use aruna_core::user::id::UserId;
     use aruna_ops_identity::sync::outbox::record::new_identified_record;
-    use fjall::OptimisticTxDatabase;
     use tempfile::tempdir;
     use ulid::Ulid;
 
@@ -368,6 +373,10 @@ mod tests {
 
         assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
         assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
+        // Another database holds no topic either.
+        let other = empty.path().join("other");
+        drop(OptimisticTxDatabase::builder(&other).open().unwrap());
+        assert!(purge_output(path, &other, &store.purged.to_string(), true).is_err());
         assert!(topic_exists(&store, &store.purged));
         assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE).len(), 2);
         assert_eq!(read(&store.path, APPLIED_OPS_KEYSPACE).len(), 2);
