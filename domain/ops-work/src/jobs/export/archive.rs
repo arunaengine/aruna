@@ -200,7 +200,7 @@ pub fn recognize_entities(
                     local_paths.entry(subject).or_default().push(value);
                 }
             }
-            text if SCHEMA_TEXT_IRIS.contains(&text) => {
+            text if SCHEMA_TEXT_IRIS.contains(&text) && matches!(quad.object, Term::Literal(_)) => {
                 texts.insert(subject);
             }
             _ => {}

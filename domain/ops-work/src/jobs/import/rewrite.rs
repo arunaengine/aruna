@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 use aruna_core::crate_ids::encode_document;
 use aruna_core::metadata::MetadataValidationViolation;
 use aruna_core::rocrate_jsonld::{JsonLdKeywords, RDF_TYPE_IRI, is_file_type};
-use aruna_core::structs::storage::data::identity::{LOCAL_PATH_IRI, ensure_local_term};
+use aruna_core::structs::storage::data::identity::{
+    DataIdentity, LOCAL_PATH_IRI, ensure_local_term,
+};
 use craqle::{RoCrateError, UpdateError};
 use oxrdf::{NamedOrBlankNode, Term};
 use oxttl::NQuadsParser;
@@ -113,17 +115,20 @@ pub fn rewrite_document(
     Ok(RewriteOutcome { jsonld, warnings })
 }
 
-/// The subjects that are files, and those whose content is given as text.
+/// The subjects that are files, and those whose content is only given as text.
 fn file_subjects(nquads: &str) -> Result<(HashSet<String>, HashSet<String>), CrateValidationError> {
-    let (mut files, mut texts) = (HashSet::new(), HashSet::new());
+    let (mut files, mut texts, mut stored) = (HashSet::new(), HashSet::new(), HashSet::new());
     for quad in NQuadsParser::new().for_slice(nquads) {
         let quad = quad.map_err(|error| CrateValidationError::Invalid(error.to_string()))?;
-        let file = quad.predicate.as_str() == RDF_TYPE_IRI
-            && matches!(&quad.object, Term::NamedNode(node) if is_file_type(node.as_str()));
-        let subjects = match SCHEMA_TEXT_IRIS.contains(&quad.predicate.as_str()) {
-            true => &mut texts,
-            false if file => &mut files,
-            false => continue,
+        let predicate = quad.predicate.as_str();
+        let content = [SCHEMA_CONTENT_IRI, "https://schema.org/contentUrl"].contains(&predicate);
+        let subjects = match &quad.object {
+            Term::NamedNode(node) if predicate == RDF_TYPE_IRI && is_file_type(node.as_str()) => {
+                &mut files
+            }
+            Term::Literal(_) if SCHEMA_TEXT_IRIS.contains(&predicate) => &mut texts,
+            object if content && names_object(object) => &mut stored,
+            _ => continue,
         };
         if let NamedOrBlankNode::NamedNode(subject) = quad.subject {
             let subject = subject.as_str();
@@ -134,7 +139,18 @@ fn file_subjects(nquads: &str) -> Result<(HashSet<String>, HashSet<String>), Cra
             );
         }
     }
+    texts.retain(|subject| !stored.contains(subject));
     Ok((files, texts))
+}
+
+/// Whether a content URL names an Aruna object, which an export puts into the archive.
+fn names_object(url: &Term) -> bool {
+    let url = match url {
+        Term::NamedNode(node) => node.as_str(),
+        Term::Literal(value) => value.value(),
+        _ => return false,
+    };
+    DataIdentity::read(url, &[]).is_aruna()
 }
 
 fn collect_file_ids(

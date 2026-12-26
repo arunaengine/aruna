@@ -105,9 +105,16 @@ fn inline_file_planned() {
     let mut file = serde_json::json!({"@id": "#shapes", "@type": "File", "name": "Shapes",
         "encodingFormat": "text/turtle", "text": "<urn:a> a sh:NodeShape ."});
     assert_eq!(planned(file.clone()), Ok((0, true)));
-    file.as_object_mut().unwrap().remove("text");
     let missing = "File entity `#shapes` has no archive payload".to_string();
-    assert_eq!(planned(file), Err(ImportFailure::Permanent(missing)));
+    let missing = Err(ImportFailure::Permanent(missing));
+    // An object that the file names belongs into the archive, and a reference is no content.
+    file["contentUrl"] = "s3://bucket/shapes.ttl".into();
+    assert_eq!(planned(file.clone()), missing);
+    file.as_object_mut().unwrap().remove("contentUrl");
+    file["text"] = serde_json::json!({"@id": "./"});
+    assert_eq!(planned(file.clone()), missing);
+    file.as_object_mut().unwrap().remove("text");
+    assert_eq!(planned(file), missing);
 }
 
 // An import names the property names that it does not keep in its report before the plan is
