@@ -616,33 +616,32 @@ async fn write_outbox_row(
 
 #[tokio::test]
 async fn drain_fences_first() {
-    // The close comes first, a predecessor-generation row blocks the
-    // report, and a successor-generation row never does.
+    // The close comes first. A predecessor-generation row blocks the report, and so does one
+    // queued after the cutover; a row of a later return never does.
     let (context, _net_handle) = net_context().await;
     let realm_id = RealmId::from_bytes([64; 32]);
     let (document, placement) = departing_config(realm_id);
     let transition = &document.placement_transitions[0];
-    let predecessor = write_outbox_row(&context, placement, 1, 21).await;
-    write_outbox_row(&context, placement, 2, 22).await;
-
-    let blocked = drive(
-        DrainStepOperation::new(realm_id, transition, &placement, node(1)),
-        &context,
-    )
-    .await
-    .unwrap();
-    assert!(
-        matches!(blocked, StepPlan::Pending),
-        "an undrained predecessor row blocks the report"
-    );
-    assert_eq!(closed_generation(&context, realm_id, &placement).await, 1);
-
-    let delete = crate::sync::document_outbox::DeleteOutboxPlan {
-        keys: vec![predecessor],
-    };
-    drive(aruna_core::row_plan::PlanOperation::new(delete), &context)
+    store_config(&context, &document).await;
+    write_outbox_row(&context, placement, 3, 23).await;
+    for (generation, seed) in [(1, 21), (2, 22)] {
+        let row = write_outbox_row(&context, placement, generation, seed).await;
+        let blocked = drive(
+            DrainStepOperation::new(realm_id, transition, &placement, node(1)),
+            &context,
+        )
         .await
-        .expect("the row is deleted");
+        .unwrap();
+        assert!(
+            matches!(blocked, StepPlan::Pending),
+            "an undrained row of generation {generation} blocks the report"
+        );
+        assert_eq!(closed_generation(&context, realm_id, &placement).await, 1);
+        let delete = crate::sync::document_outbox::DeleteOutboxPlan { keys: vec![row] };
+        drive(aruna_core::row_plan::PlanOperation::new(delete), &context)
+            .await
+            .expect("the row is deleted");
+    }
     let reported = drive(
         DrainStepOperation::new(realm_id, transition, &placement, node(1)),
         &context,
@@ -654,7 +653,7 @@ async fn drain_fences_first() {
             reported,
             StepPlan::Ready(RealmPlacementMutation::ReportDrained { bucket: 0, .. })
         ),
-        "a successor-generation row must not block the report"
+        "a row of a later return must not block the report"
     );
 }
 

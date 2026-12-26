@@ -146,7 +146,7 @@ fn fence_closed() -> IoResult {
 }
 
 /// Runs up to the check for what still blocks the drain.
-fn drain_checked() -> DrainStepOperation {
+fn drain_forgotten() -> DrainStepOperation {
     let mut operation = draining();
     let topic = shard_topic_id(realm(), &placement());
     assert_eq!(
@@ -159,6 +159,21 @@ fn drain_checked() -> DrainStepOperation {
     assert_eq!(operation.next(closed), Ok(Next::Call(forget)));
     assert!(runs_child(operation.next(IoResult::Done)));
     operation
+}
+
+fn drain_checked() -> DrainStepOperation {
+    let mut operation = drain_forgotten();
+    assert!(runs_child(operation.next(child(Ok::<_, IoError>(true)))));
+    operation
+}
+
+// An accepted create that is not queued yet would get a number after the reported one.
+#[test]
+fn waiting_create_pending() {
+    for answer in [Ok(false), Err(IoError::Conflict)] {
+        let turn = drain_forgotten().next(child(answer));
+        assert_eq!(turn, Ok(Next::Done(StepPlan::Pending)));
+    }
 }
 
 #[test]

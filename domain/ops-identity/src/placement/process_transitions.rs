@@ -340,9 +340,9 @@ impl CloseFenceOperation {
     }
 }
 
-/// Closes the bucket's write fence, then reports it drained once no journalled eviction, no
-/// closed-generation record and no job family record to hand over remains. The durable close
-/// comes first: an empty scan alone proves nothing about a pre-cutover writer.
+/// Closes the bucket's write fence, then reports it drained once no accepted document waits, and
+/// no journalled eviction, no queued record and no job family record to hand over remains. The
+/// durable close comes first: an empty scan alone proves nothing about a pre-cutover writer.
 #[derive(Debug, PartialEq)]
 struct DrainStepOperation {
     realm_id: RealmId,
@@ -365,6 +365,7 @@ enum DrainStage {
     Close,
     Topic,
     Forget,
+    Records,
     Blocker,
     Position,
 }
@@ -423,8 +424,18 @@ impl Operation for DrainStepOperation {
             }
             DrainStage::Forget => {
                 result.done()?;
-                Ok(self.blocker())
+                // An accepted create is queued only once it is entered, so it is looked for first.
+                self.stage = DrainStage::Records;
+                let records = ShardRecordsOperation::leaving(self.realm_id, self.placement);
+                Ok(Next::Call(IoCall::child(records)))
             }
+            DrainStage::Records => match result.child::<bool, IoError>()? {
+                Ok(true) => Ok(self.blocker()),
+                waits => {
+                    debug!(?waits, "Transition drain waits for an accepted document");
+                    Ok(Next::Done(StepPlan::Pending))
+                }
+            },
             DrainStage::Blocker => {
                 let blocker = match result.child::<Option<DrainBlocker>, IoError>()? {
                     Ok(None) => {
@@ -512,7 +523,9 @@ impl DrainStepOperation {
 
     fn blocker(&mut self) -> Next<StepPlan> {
         self.stage = DrainStage::Blocker;
-        let closed = self.closed.unwrap_or_default();
+        // What was accepted before the cutover and queued after it has the next activation, under
+        // which this node writes nothing else unless it holds the bucket.
+        let closed = self.closed.unwrap_or_default() + u64::from(!self.held);
         Next::Call(IoCall::child(DrainBlockerOperation::new(
             &self.placement,
             closed,
