@@ -176,8 +176,9 @@ async fn prepare_and_run(
         .await?;
         if !rpc.cancel_token().is_cancelled()
             && let Some(values) = outputs.as_ref().and_then(result_values)
+            && let Err(error) = store.append_results(values).await
         {
-            store.append_results(values).await?;
+            tracing::warn!(%error, "the host did not keep the result values of the run");
         }
     }
     let nodes = &run.execution.graph.nodes;
