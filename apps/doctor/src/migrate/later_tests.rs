@@ -636,6 +636,27 @@ fn check_tells_beforehand() {
     assert!(refused.contains(names::WORKFLOW_RUN_KEYSPACE), "{refused}");
 }
 
+/// The notes about what the node has sent point into the old history, and only the later release
+/// has them.
+#[test]
+fn sent_notes_left() {
+    let folder = OldFolder::new(named_kind(), 1);
+    let note = |key: &[u8], value: &[u8]| {
+        let sync = open_database(folder.from.join("document-sync"));
+        insert(&sync, "document-sync-published", key, value);
+    };
+    note(&[1; 64], &[2; 32]);
+    note(&[1; 32], &[2; 40]);
+    let refused = "2 rows of the keyspace sync/document-sync-published have an unknown form";
+    assert!(folder.run(true).unwrap().problems[0].starts_with(refused));
+    mark_later(&folder);
+    assert_eq!(folder.run(true).unwrap().problems, Vec::<String>::new());
+    // The form of this release has the place of the change too.
+    note(&[1; 64], &[2; 36]);
+    let refused = refused.replace('2', "1");
+    assert!(folder.run(true).unwrap().problems[0].starts_with(&refused));
+}
+
 /// The rows that only the later release has arrive as they are.
 #[test]
 fn later_rows_arrive() {

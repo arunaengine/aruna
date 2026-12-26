@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::admin_events::{OldAdminEvent, OldDocumentEvent, OpenCause};
+use super::release::Release;
 use super::rows::{Fate, OldNode, RowError, Run, decode};
 use crate::repair::cursor_repair::decode_cursor;
 use crate::repair::topic_rows::cursor_key;
@@ -25,6 +26,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const RECORDS: &str = "sync/records";
 const FANOUT: &str = "sync/document-sync-fanout";
+/// Which operation of the old history each own change became, of release 3.0.0-alpha.232 alone.
+const PUBLISHED: &str = "sync/document-sync-published";
 /// The form of the records that release alpha.159 writes.
 const SCHEMA: u32 = 2;
 const CURSOR_PREFIX: &[u8] = b"topic-cursor/";
@@ -35,13 +38,17 @@ const GRAPH_EVENTS: &str = "craqle.graph.v1";
 /// Drops the old history and how far the node had read it, and names the changes in it that the
 /// documents of this node do not show or that no other node has.
 pub(super) fn leave_history(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
-    let mut history = History::default();
+    let (mut history, release) = (History::default(), run.old.release);
     run.each_row(name, |_, key, value| {
         let is_known = match name {
             RECORDS => return history.read(key, value).map(|()| Fate::Dropped),
             APPLIED_OPS_KEYSPACE if key == DEFERRED_KEY => true,
             APPLIED_OPS_KEYSPACE | FANOUT => {
                 (key.strip_prefix(CURSOR_PREFIX)).is_some_and(|topic| topic.len() == TopicId::LEN)
+            }
+            // A change of a topic and its operation, or a topic with the last number and operation.
+            PUBLISHED if release == Release::Alpha232 => {
+                matches!((key.len(), value.len()), (64, 32) | (32, 40))
             }
             _ => is_record(key),
         };
