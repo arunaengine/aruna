@@ -95,9 +95,8 @@ fn edited_since(
     edited
 }
 
-/// Applies `base` to `new` changes onto `graph`, matching ids, `./`, or stored paths via
-/// `localPath` or `contentUrl` in `location`. Without `base`, new values replace the graph's.
-/// What the graph changed since `base` stays, also where the commit removed the entity.
+/// Applies `base` to `new` changes onto `graph`, matching ids, `./`, or stored paths in `location`.
+/// Without `base`, new values replace the graph's; what the graph changed since `base` stays.
 /// Returns merged JSON-LD, or `None` if unchanged.
 pub fn merge(
     graph: &str,
