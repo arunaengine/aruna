@@ -845,16 +845,14 @@ impl Check {
         let copy = short_name(key);
         self.copies.push(copy);
         let is_local = matches!(location.backend, BackendRef::Node(_));
-        if !is_local || !Path::new(&location.root).is_absolute() {
+        let is_default = location.backend == BackendRef::node_default();
+        let given = (self.request.files_at.clone()).filter(|_| is_default);
+        if !is_local || (given.is_none() && !Path::new(&location.root).is_absolute()) {
             let what = "stored copies in a remote storage, whose files were not checked";
             self.find(Weight::Unchecked, what, &storage, &location.to_string());
             return Ok(());
         }
-        let is_default = location.backend == BackendRef::node_default();
-        let root = match &self.request.files_at {
-            Some(folder) if is_default => folder.clone(),
-            _ => PathBuf::from(&location.root),
-        };
+        let root = given.unwrap_or_else(|| PathBuf::from(&location.root));
         let folder = self.folders.entry(root.clone());
         if !*folder.or_insert_with(|| root.is_dir()) {
             let at = root.display().to_string();

@@ -489,6 +489,26 @@ fn tells_lost_files() {
     assert_eq!(moved[NO_FOLDER], copies.len() as u64);
 }
 
+// The old node may have stored its folder relative to its own place.
+#[test]
+fn checks_relative_root() {
+    let node = Checked::new(named_kind(), 1);
+    let rows = node_rows(&node.old.from);
+    let mut rows = rows.iter();
+    let copy = rows.find(|((space, _), _)| space == names::BLOB_LOCATIONS_KEYSPACE);
+    let ((_, key), value) = copy.unwrap();
+    let mut location: BackendLocation = decode(value).unwrap();
+    location.backend = BackendRef::node_default();
+    location.root = "blobstore".to_string();
+    let request = CheckRequest {
+        files_at: Some(node.dir.path().join("elsewhere")),
+        ..node.request(&node.old.from)
+    };
+    let mut check = Check::open(request).unwrap();
+    check.add_copy(key, &location).unwrap();
+    assert!(check.findings().iter().any(|found| found.what == NO_FOLDER));
+}
+
 /// Every file below `folder` with its content and the time of its last change.
 fn all_files(folder: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
     let mut files = BTreeMap::new();

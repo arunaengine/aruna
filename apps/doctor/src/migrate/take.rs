@@ -115,7 +115,11 @@ async fn take(request: &TakeRequest) -> Result<usize, BackupError> {
     let written = drive(PlanOperation::new(plan), &context).await;
     drop(context);
     storage.close().await;
-    written.map_err(|error| refused(format!("nothing was written: {error}")))?;
+    written.map_err(|error| {
+        refused(format!(
+            "it is not sure that the decision was written, so take it again: {error}"
+        ))
+    })?;
     Ok(events.len())
 }
 
