@@ -48,6 +48,9 @@ use state::{
     write_json,
 };
 
+/// How long the installed Apptainer may take to tell its version.
+const VERSION_DEADLINE: Duration = Duration::from_secs(30);
+
 pub struct ApptainerBackend {
     config: ApptainerConfig,
     state: StateRoot,
@@ -316,10 +319,13 @@ impl ExecutorBackend for ApptainerBackend {
     }
 
     async fn health(&self) -> Result<(), BackendError> {
-        let output = TokioCommand::new("apptainer")
+        let version = TokioCommand::new("apptainer")
             .arg("version")
-            .output()
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(VERSION_DEADLINE, version)
             .await
+            .map_err(|_| BackendError::Unavailable("Apptainer does not answer".to_string()))?
             .map_err(io_error)?;
         if !output.status.success() || output.stdout.is_empty() {
             return Err(BackendError::Unavailable(
