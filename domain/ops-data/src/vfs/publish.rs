@@ -886,6 +886,8 @@ pub struct VfsCloseOperation {
     reader: bool,
     /// This close has sealed all its edits, so newer ones belong to a writer that came later.
     sealed: bool,
+    /// Carries a quota refusal through the seal check so the freshly read generation reschedules.
+    quota: bool,
     /// The definitive final delete refusal the close reports after clearing the disposition.
     failure: Option<VfsError>,
     /// The disposition owner's live mount binding, checked before its host.
@@ -984,6 +986,7 @@ impl VfsCloseOperation {
             keep_delete: false,
             reader: false,
             sealed: false,
+            quota: false,
             failure: None,
             owner_binding: None,
             checkpoint: None,
@@ -1472,7 +1475,13 @@ impl VfsCloseOperation {
     fn published(&mut self, result: IoResult) -> CloseTurn {
         match result.child::<Published, VfsError>()? {
             Ok(published) => Ok(Next::Done(CloseOutcome::Published(published))),
-            Err(VfsError::QuotaExceeded) => self.quota_blocked(),
+            Err(VfsError::QuotaExceeded) => match self.input.stage.is_some() {
+                true => {
+                    self.quota = true;
+                    self.check_seal()
+                }
+                false => Err(VfsError::QuotaExceeded),
+            },
             Err(VfsError::Denied | VfsError::ReadOnly) if self.reader => {
                 Ok(Next::Done(CloseOutcome::Closed))
             }
@@ -1507,11 +1516,18 @@ impl VfsCloseOperation {
         };
         let stage = self.input.stage.clone().ok_or(VfsError::Conflict)?;
         if matches!(seal_state(&found, &stage), Seal::Current(_)) {
-            return self.retain(DetachReason::LostLife);
+            return match self.quota {
+                true => self.quota_blocked(),
+                false => self.retain(DetachReason::LostLife),
+            };
         }
         // The live row holds all edits of this close; the later writer's close settles the file.
         if std::mem::replace(&mut self.sealed, true) {
-            return Ok(Next::Done(CloseOutcome::Retained(stage.stage_id)));
+            let outcome = match self.quota {
+                true => CloseOutcome::QuotaBlocked,
+                false => CloseOutcome::Retained(stage.stage_id),
+            };
+            return Ok(Next::Done(outcome));
         }
         let commit = VfsCommitOperation::new(CommitInput {
             context: self.input.context.clone(),
