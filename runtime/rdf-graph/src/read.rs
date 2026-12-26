@@ -21,6 +21,7 @@ use tokio::sync::Semaphore;
 use tracing::{Span, warn};
 
 use crate::GraphHandle;
+use crate::convert::transient_kind;
 use crate::run::{graph_ids, warn_slow_call};
 
 // Craqle rebuilds a describe context per hit, so search enrichment overlaps
@@ -403,6 +404,8 @@ fn query_error(error: CraqleError) -> MetadataError {
         | CraqleErrorKind::Unsupported
         | CraqleErrorKind::QueryLimit => MetadataError::InvalidInput(error.to_string()),
         CraqleErrorKind::Cancelled => MetadataError::TimedOut(error.to_string()),
+        // Such as an index that is behind: another holder or a later try may answer.
+        kind if transient_kind(kind) => MetadataError::LocalUnavailable(error.to_string()),
         _ => MetadataError::Backend(error.to_string()),
     }
 }
@@ -506,6 +509,17 @@ mod tests {
     use super::*;
     use oxrdf::Literal;
     use std::sync::Mutex;
+
+    #[test]
+    fn faults_stay_retryable() {
+        let fault = query_error(CraqleError::Io(std::io::Error::other("disk")));
+        assert!(
+            matches!(fault, MetadataError::LocalUnavailable(_)),
+            "{fault:?}"
+        );
+        let wrong = query_error(CraqleError::MultiGraphUpdateUnsupported);
+        assert!(matches!(wrong, MetadataError::InvalidInput(_)), "{wrong:?}");
+    }
 
     #[test]
     fn scope_refuses_writes() {
