@@ -1295,16 +1295,20 @@ fn same_file(
     right: (&GroupStorage, &BackendLocation),
 ) -> bool {
     let place = |(record, location): (&GroupStorage, &BackendLocation)| {
-        let container = record.container().unwrap_or_default();
-        let path = [
-            &location.root,
-            &location.storage_bucket,
-            &location.backend_path,
-        ];
-        let path = path.into_iter().flat_map(|part| part.split('/'));
-        let path = container.split('/').chain(path);
-        let path = path.filter(|part| !part.is_empty()).map(str::to_string);
-        path.collect::<Vec<_>>()
+        let names = |part: &str| -> Vec<String> {
+            let names = part.split('/').filter(|name| !name.is_empty());
+            names.map(str::to_string).collect()
+        };
+        let mut path = names(&format!(
+            "{}/{}",
+            location.storage_bucket, location.backend_path
+        ));
+        // On a storage without a bucket the first folder names it, and the root lies below it.
+        let bucket = match record.splits() && !path.is_empty() {
+            true => vec![path.remove(0)],
+            false => names(record.container().unwrap_or_default()),
+        };
+        [bucket, names(&location.root), path].concat()
     };
     // An import root of the node may lie in another one, which only the node's settings tell.
     let folders = [left.0.kind, right.0.kind] == [GroupBackendKind::Fs; 2];

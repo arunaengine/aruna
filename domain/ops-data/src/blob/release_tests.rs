@@ -509,12 +509,17 @@ async fn shared_unversioned_copy() {
     let name = format!("{VERSION}_a.csv");
     let same = format!("raw/{name}");
     let split = format!("data/raw/{name}");
+    let rooted = format!("data/{name}");
+    let whole = (GroupBackendKind::S3, None);
     for (own, other, root, path, kept) in [
         (bucket, bucket, "", &same, true),
         (bucket, bucket, "/raw/", &name, true),
-        // The first folder of a storage without a bucket names the bucket.
-        (bucket, (GroupBackendKind::S3, None), "", &split, true),
-        (bucket, (GroupBackendKind::S3, None), "", &same, false),
+        // The first folder of a storage without a bucket names the bucket, also above its root.
+        (bucket, whole, "", &split, true),
+        (bucket, whole, "raw", &rooted, true),
+        (bucket, whole, "raw", &split, false),
+        (bucket, whole, "", &same, false),
+        (whole, (GroupBackendKind::S3, Some("raw")), "", &name, true),
         // The same bytes in another folder or bucket are another file.
         (bucket, bucket, "mirror", &same, false),
         (
