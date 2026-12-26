@@ -65,21 +65,26 @@ fn refuses_foreign_paths() {
     assert_eq!(kind_of(failed.next(down)), ErrorKind::Unavailable);
 }
 
+// A storage that fails may answer later. A record nobody can read never does.
 #[tokio::test]
 async fn bucket_read_error() {
     use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
     use aruna_runner::driver::drive;
+    use aruna_test_harness::metadata::refusing;
     use aruna_test_harness::plugins::{node_context, rows::Txn};
+    let failing = node_context(|storage| refusing(storage, S3_BUCKET_KEYSPACE));
+    let down = drive(object(&data_path("lab/key")), &failing).await;
+    assert_eq!(kind_of(down), ErrorKind::Unavailable);
     let ctx = node_context(|storage| storage);
     let bad = vec![(b"broken".to_vec(), vec![0xff, 0x00, 0x01])];
     Txn::direct(&ctx)
         .write(S3_BUCKET_KEYSPACE, bad)
         .await
         .unwrap();
-    let broken = drive(object(&data_path("broken/key")), &ctx).await;
-    assert_eq!(kind_of(broken), ErrorKind::Unavailable);
-    let absent = drive(object(&data_path("absent/key")), &ctx).await;
-    assert_eq!(kind_of(absent), ErrorKind::NotFound);
+    for bucket in ["broken", "absent"] {
+        let gone = drive(object(&data_path(&format!("{bucket}/key"))), &ctx).await;
+        assert_eq!(kind_of(gone), ErrorKind::NotFound, "{bucket}");
+    }
 }
 
 #[test]
