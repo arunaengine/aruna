@@ -58,7 +58,9 @@ use aruna_core::replication_protocol::{BaoReadRefusal, BaoReadRequest, BaoReadTa
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::storage::listing::{ListVersionsItem, ListVersionsResult};
 use aruna_ops_identity::auth::error::{AuthorizeError, pull_refusal};
-use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
+use aruna_ops_identity::auth::request_authorization::{
+    AuthorizeOperation, BucketAccess, BucketAccessOperation,
+};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::forward::authorize::{ForwardAuthError, ForwardedCallerOperation};
 use aruna_ops_identity::groups::routing::{BucketRules, RoutingInputsError, SnapshotOperation};
@@ -593,6 +595,8 @@ pub struct ListHeadsOperation {
     bucket: String,
     prefix: String,
     listing: Option<SetListing>,
+    /// What the owner may read of the bucket, key by key.
+    access: Option<BucketAccess>,
     stage: HeadsStage,
 }
 
@@ -601,6 +605,7 @@ enum HeadsStage {
     Caller,
     Bucket,
     Read(BucketInfo),
+    Access(BucketInfo),
     Plain,
     Set,
 }
@@ -634,14 +639,24 @@ impl Operation for ListHeadsOperation {
             HeadsStage::Read(info) => {
                 let checked = result.child::<(), AuthorizeError>().map_err(unavailable)?;
                 checked.map_err(pull_refusal)?;
+                let auth = self.auth.as_ref().ok_or(SyncRefusal::Unavailable)?;
+                let place = (auth.realm_id, info.group_id, self.node.0);
+                let access = BucketAccessOperation::new(auth, place, &self.bucket);
+                self.stage = HeadsStage::Access(info);
+                Ok(Next::Call(IoCall::child(access)))
+            }
+            HeadsStage::Access(info) => {
+                let access = result.child::<BucketAccess, AuthorizeError>();
+                let access = access.map_err(unavailable)?.map_err(pull_refusal)?;
                 let listing = self.listing()?;
                 let auth = self.auth.take().ok_or(SyncRefusal::Unavailable)?;
                 if let Some(binding) = info.distribution {
-                    let set =
-                        SetHeadsOperation::new((self.peer, self.node), auth, binding, listing);
+                    let node = (self.peer, self.node);
+                    let set = SetHeadsOperation::new(node, (auth, access), binding, listing);
                     self.stage = HeadsStage::Set;
                     return Ok(Next::Call(IoCall::child(set)));
                 }
+                self.access = Some(access);
                 let (key_marker, version_id_marker) = match listing.cursor {
                     Some(cursor) => (Some(cursor.key), cursor.version_id),
                     None => (None, None),
@@ -661,8 +676,9 @@ impl Operation for ListHeadsOperation {
             HeadsStage::Plain => {
                 let listed = result.child::<ListVersionsResult, ListVersionsError>();
                 let listed = listed.map_err(unavailable)?.map_err(unavailable)?;
+                let access = self.access.as_ref().ok_or(SyncRefusal::Unavailable)?;
                 let heads = (listed.items.iter())
-                    .filter_map(|item| head_of(item, &self.prefix))
+                    .filter_map(|item| head_of(item, &self.prefix, access))
                     .collect();
                 let next = listed.is_truncated.then(|| SyncListCursor {
                     key: listed.next_key_marker.unwrap_or_default(),
@@ -698,6 +714,7 @@ impl ListHeadsOperation {
             bucket: listing.bucket.clone(),
             prefix: listing.prefix.clone(),
             listing: Some(listing),
+            access: None,
             stage: HeadsStage::Caller,
         }
     }
@@ -715,6 +732,7 @@ pub struct SetHeadsOperation {
     peer: NodeId,
     node: ServingNode,
     auth: AuthContext,
+    access: BucketAccess,
     binding: DistributionBinding,
     listing: SetListing,
     view: Option<DistributionView>,
@@ -781,7 +799,7 @@ impl Operation for SetHeadsOperation {
                 let heads = listed
                     .items
                     .iter()
-                    .filter_map(|item| head_of(item, &prefix));
+                    .filter_map(|item| head_of(item, &prefix, &self.access));
                 self.heads.extend(heads);
                 if listed.is_truncated {
                     let next = SyncListCursor {
@@ -814,7 +832,7 @@ impl Operation for SetHeadsOperation {
 impl SetHeadsOperation {
     pub fn new(
         (peer, node): (NodeId, ServingNode),
-        auth: AuthContext,
+        (auth, access): (AuthContext, BucketAccess),
         binding: DistributionBinding,
         listing: SetListing,
     ) -> Self {
@@ -826,6 +844,7 @@ impl SetHeadsOperation {
             peer,
             node,
             auth,
+            access,
             binding,
             listing,
             view: None,
@@ -1127,9 +1146,9 @@ fn listing_prefix(prefix: &str) -> String {
     format!("{}/", prefix.trim_end_matches('/'))
 }
 
-/// One current head, named relative to the requested prefix. Only the latest
-/// version of a key is a head; older versions are not the folder's state.
-fn head_of(item: &ListVersionsItem, prefix: &str) -> Option<RemoteHead> {
+/// One current head that the owner may read, named relative to the requested prefix. Only the
+/// latest version of a key is a head; older versions are not the folder's state.
+fn head_of(item: &ListVersionsItem, prefix: &str, access: &BucketAccess) -> Option<RemoteHead> {
     let (key, version_id, deleted, location, metadata, created_at) = match item {
         ListVersionsItem::Version {
             key,
@@ -1155,6 +1174,9 @@ fn head_of(item: &ListVersionsItem, prefix: &str) -> Option<RemoteHead> {
         } => (key, version_id, true, None, &None, created_at),
         _ => return None,
     };
+    if !access.allows(Some(key), &Permission::READ) {
+        return None;
+    }
     Some(RemoteHead {
         relative: relative_key(key, prefix)?,
         version_id: *version_id,
