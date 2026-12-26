@@ -34,10 +34,11 @@ const RELAY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 /// exact envelope and receivers still authorize the origin, never the relay.
 #[derive(Debug, PartialEq)]
 pub struct RelayAdminOperation {
-    /// Reversed, so the next holder pops off the end.
+    /// The holders to ask, at most [`RELAY_PEER_LIMIT`] of them; the next one pops off the end.
     peers: Vec<NodeId>,
     frame: Result<PeerFrame, String>,
     asked: Option<NodeId>,
+    entropy: u128,
 }
 
 impl RelayAdminOperation {
@@ -49,11 +50,9 @@ impl RelayAdminOperation {
         placement: PlacementRef,
         origin_signature: iroh::Signature,
     ) -> Self {
-        let mut peers: Vec<_> = (holders.iter().copied())
+        let peers = (holders.iter().rev().copied())
             .filter(|peer| Some(*peer) != local)
-            .take(RELAY_PEER_LIMIT)
             .collect();
-        peers.reverse();
         let frame = PeerFrame::encode(&MetadataTransportMessage::ForwardAdminEvent {
             target,
             event,
@@ -64,6 +63,7 @@ impl RelayAdminOperation {
             peers,
             frame,
             asked: None,
+            entropy: 0,
         }
     }
 
@@ -83,7 +83,17 @@ impl Operation for RelayAdminOperation {
     type Output = ();
     type Error = ForwardError;
 
+    fn seed(&mut self, entropy: u128) {
+        self.entropy = entropy;
+    }
+
     fn first(&mut self) -> Result<Next<()>, ForwardError> {
+        // The last holder asked differs from try to try, so any one that is up is reached in time.
+        if let Some(spare) = self.peers.len().checked_sub(RELAY_PEER_LIMIT) {
+            let last = spare - (self.entropy % (spare as u128 + 1)) as usize;
+            self.peers.swap(last, spare);
+            self.peers.drain(..spare);
+        }
         self.ask()
     }
 
@@ -473,6 +483,25 @@ mod tests {
             turn = operation.next(peer_answer(node(seed), &answer));
         }
         assert_eq!(turn, Err(ForwardError::Unavailable));
+    }
+
+    // The first two holders stay the same, so only the last one has to be found by later tries.
+    #[test]
+    fn relay_reaches_all() {
+        let holders: Vec<_> = (1..=5).map(node).collect();
+        let mut last = Vec::new();
+        for entropy in 0..3 {
+            let mut operation = relay(None, &holders);
+            operation.seed(entropy);
+            let mut turn = operation.first();
+            for peer in &holders[..2] {
+                let (peer, down) = (*peer, PeerRequestError::TimedOut);
+                assert_eq!(asked(turn).0, peer);
+                turn = operation.next(failed_answer(peer, down));
+            }
+            last.push(asked(turn).0);
+        }
+        assert_eq!(last, holders[2..]);
     }
 
     #[test]
