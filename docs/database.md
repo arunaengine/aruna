@@ -1,7 +1,7 @@
-<!--
-Copyright (c) 2026 The Aruna Contributors
-SPDX-License-Identifier: MIT or Apache-2.0
--->
+<!-- Guide to asking the database of a node with SQL through aruna-doctor. -->
+<!-- Copyright (c) 2026 The Aruna Contributors -->
+<!-- SPDX-License-Identifier: MIT or Apache-2.0 -->
+
 # Look into the database of a node
 
 When something goes wrong, you can ask the database of a node yourself, with SQL. This page shows
