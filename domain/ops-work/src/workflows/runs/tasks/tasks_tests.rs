@@ -2242,6 +2242,9 @@ fn skips_cut_stdout() {
         let foreign = false;
         let hit = Ok::<_, CatalogError>(Some(CacheHit { record, foreign }));
         task.next(child(hit)).expect("goes on");
+        if matches!(task.step, TaskStep::Reuse(_)) {
+            task.next(IoResult::Done).expect("answers");
+        }
         let case = (asks, tail.len(), kept);
         assert_eq!(
             matches!(task.step, TaskStep::Finished(_)),
@@ -2436,9 +2439,10 @@ fn recovers_pruned_job() {
             },
             foreign: false,
         };
-        let replaced = hit_op
+        hit_op
             .next(child(Ok::<_, CatalogError>(Some(hit))))
             .expect("reuses");
+        let replaced = hit_op.next(IoResult::Done).expect("replaces row");
         assert!(
             format!("{replaced:?}").contains("ReplaceTask"),
             "{replaced:?}"

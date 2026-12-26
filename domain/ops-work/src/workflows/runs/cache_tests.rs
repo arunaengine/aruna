@@ -363,6 +363,28 @@ async fn refusal_keeps_others() {
     assert_eq!(kept, Some(good.run_id));
 }
 
+// A refused saved result answers nobody again, but one that replaced it meanwhile stays.
+#[tokio::test]
+async fn drops_refused_hits() {
+    let runs = runs().await;
+    let request = pinned_task();
+    for (accepted, replaced) in [(true, false), (false, false), (false, true)] {
+        let maker = judged_run(&runs, &request, true).await;
+        let run = local_run(&runs).await;
+        run_task(&runs, &run, &request).await;
+        let read = GetTaskOperation::new(&runs.fixture.alice, run.run_id, 7);
+        assert!(drive(read, &runs.fixture.context).await.unwrap().cached);
+        let next = match replaced {
+            true => Some(judged_run(&runs, &request, true).await),
+            false => None,
+        };
+        judge(&runs, &run, 1, (7, 1), accepted).await;
+        let left = producer(&runs, &run, &request).await;
+        let kept = next.or(accepted.then_some(maker)).map(|run| run.run_id);
+        assert_eq!(left, kept, "accepted {accepted}, replaced {replaced}");
+    }
+}
+
 // A task that leaves no result never reaches the group; one that replaces the saved result does
 // so after its verdict.
 #[tokio::test]

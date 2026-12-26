@@ -62,6 +62,7 @@ use aruna_core::structs::execution::job::local::{
 };
 use aruna_core::structs::execution::workflow_run::{
     CacheScope, RunFile, RunState, WorkflowRunRecord, WorkflowTaskRecord, dir_page_key, task_key,
+    waiting_key,
 };
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::features::Feature;
@@ -156,6 +157,8 @@ enum TaskStep {
     Control(Box<ChildSummary>),
     Manifest(Box<(WorkflowTaskRecord, TaskFinished)>),
     Pin(Box<(WorkflowTaskRecord, TaskFinished)>),
+    /// The saved result that answers the task waits for its verdict too.
+    Reuse(Box<(WorkflowTaskRecord, TaskFinished)>),
     Finished(Box<TaskFinished>),
 }
 
@@ -252,6 +255,10 @@ impl Operation for RunTaskOperation {
             },
             TaskStep::Copy(copying, file) => self.copied(*copying, file, result),
             TaskStep::Pin(parts) => self.pinned(*parts, result),
+            TaskStep::Reuse(parts) => {
+                result.done()?;
+                self.reused(*parts)
+            }
             TaskStep::Queued => {
                 if !matches!(result, IoResult::Woke) {
                     changed(result)?;
@@ -443,14 +450,9 @@ impl RunTaskOperation {
                 && hit.record.stdout_tail.len() as u64 >= TAIL_BYTES
                 && !hit.record.outputs.iter().any(whole)
         };
-        let Some(mut hit) = hit.filter(|hit| !cut(hit)) else {
+        let Some(hit) = hit.filter(|hit| !cut(hit)) else {
             return self.queue();
         };
-        // One of a task that printed nothing has the log of the container in place of that.
-        let tail = &mut hit.record.stdout_tail;
-        if tail.trim_ascii_end().ends_with(WRAPPER_ENDED.as_bytes()) {
-            tail.clear();
-        }
         if !hit.foreign {
             let outputs = hit.record.outputs.clone();
             return self.reuse(&hit, outputs);
@@ -534,13 +536,19 @@ impl RunTaskOperation {
     /// Answers the attempt with a cached result. The task record and its events name only the
     /// outputs this run reads, never the run, group or user that made them.
     fn reuse(&mut self, hit: &CacheHit, outputs: Vec<RunFile>) -> TaskNext {
+        // One of a task that printed nothing has the log of the container in place of that.
+        let tail = &hit.record.stdout_tail;
+        let stdout_tail = match tail.trim_ascii_end().ends_with(WRAPPER_ENDED.as_bytes()) {
+            true => Vec::new(),
+            false => tail.clone(),
+        };
         let mut task = self.record(RunState::Succeeded);
         task.cached = true;
         task.exit_code = Some(hit.record.exit_code);
         let (prior_start, prior_end) = self.prior_times.unwrap_or((None, None));
         task.started_at_ms = prior_start.or(Some(self.now_ms));
         task.finished_at_ms = prior_end.or(Some(self.now_ms));
-        task.stdout_tail = hit.record.stdout_tail.clone();
+        task.stdout_tail = stdout_tail.clone();
         task.stderr_tail = hit.record.stderr_tail.clone();
         let answered = (outputs.iter())
             .filter_map(|file| {
@@ -559,10 +567,22 @@ impl RunTaskOperation {
         let finished = TaskFinished {
             exit_code: Some(hit.record.exit_code),
             outputs: answered,
-            stdout_tail: hit.record.stdout_tail.clone(),
+            stdout_tail,
             stderr_tail: hit.record.stderr_tail.clone(),
             ..TaskFinished::default()
         };
+        let (run, attempt) = (&self.run, self.request.attempt);
+        let row = waiting_key(run.run_id, run.attempts, self.task_id, attempt);
+        let value = ByteView::from(hit.record.to_bytes()?);
+        self.step = TaskStep::Reuse(Box::new((task, finished)));
+        Ok(Next::Call(IoCall::Write(vec![(
+            RUN_LOG_KEYSPACE,
+            row,
+            value,
+        )])))
+    }
+
+    fn reused(&mut self, (task, finished): (WorkflowTaskRecord, TaskFinished)) -> TaskNext {
         if self.pruned {
             self.step = TaskStep::Finished(Box::new(finished));
             let change = RunChange::ReplaceTask(Box::new(task));

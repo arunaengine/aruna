@@ -11,7 +11,7 @@ use aruna_core::structs::execution::workflow_run::{
 };
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::storage::blob::BucketInfo;
-use aruna_core::types::{Key, Value};
+use aruna_core::types::{Key, KeySpace, Value};
 use aruna_ops_data::replication::bao_read::{BaoReadError, BaoReadOutput};
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
@@ -378,12 +378,14 @@ impl Operation for StoreCacheOperation {
 #[derive(Clone, Debug, PartialEq)]
 enum VerdictStep {
     Waiting,
+    /// The saved result that answered the refused attempt, as it was read then.
+    Shared(Key, Value),
     Write,
     Delete,
 }
 
-/// Ends the wait of the result of one attempt. An accepted one is saved for its scope, and a
-/// refused one is dropped.
+/// Ends the wait of the result of one attempt. An accepted new result is saved for its scope, and
+/// a refused one that was saved before is removed, unless another run replaced it meanwhile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerdictOperation {
     run: WorkflowRunRecord,
@@ -418,9 +420,13 @@ impl Operation for VerdictOperation {
                 Some(value) => self.judge(value),
                 None => Ok(Next::Done(())),
             },
+            VerdictStep::Shared(key, read) => {
+                let same = result.value()?.is_some_and(|value| value == read);
+                self.delete(same.then_some((WORKFLOW_CACHE_KEYSPACE, key)))
+            }
             VerdictStep::Write => {
                 result.done()?;
-                self.delete()
+                self.delete(None)
             }
             VerdictStep::Delete => {
                 result.done()?;
@@ -442,9 +448,17 @@ impl VerdictOperation {
     }
 
     fn judge(&mut self, value: Value) -> VerdictNext {
-        match self.accepted {
-            true => self.share(WorkflowCacheRecord::from_bytes(&value)?),
-            false => self.delete(),
+        let record = WorkflowCacheRecord::from_bytes(&value)?;
+        // Only a result that was saved before names where.
+        match (record.scope_namespace.is_empty(), self.accepted) {
+            (true, true) => self.share(record),
+            (false, false) => {
+                let key = cache_row(&record.scope_namespace, &record.task_key);
+                let row = (WORKFLOW_CACHE_KEYSPACE, key.clone());
+                self.step = VerdictStep::Shared(key, value);
+                Ok(Next::Call(IoCall::Read(vec![row])))
+            }
+            _ => self.delete(None),
         }
     }
 
@@ -462,10 +476,13 @@ impl VerdictOperation {
         Ok(Next::Call(IoCall::Write(writes)))
     }
 
-    fn delete(&mut self) -> VerdictNext {
+    /// Deletes the waiting row, and the saved result beside it.
+    fn delete(&mut self, saved: Option<(KeySpace, Key)>) -> VerdictNext {
         let waiting = (RUN_LOG_KEYSPACE, self.row.clone());
         self.step = VerdictStep::Delete;
-        Ok(Next::Call(IoCall::Delete(vec![waiting])))
+        Ok(Next::Call(IoCall::Delete(
+            saved.into_iter().chain([waiting]).collect(),
+        )))
     }
 }
 
