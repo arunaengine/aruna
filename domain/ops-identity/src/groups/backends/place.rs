@@ -3,24 +3,29 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::create::CreateBackendError;
 use super::record_writes;
 use crate::document_repository::{config_of, realm_config};
-use crate::realm::peer_trust::is_sync_eligible;
+use crate::realm::mutate_placement::node_kind;
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
-use aruna_core::effects::{Effect, EffectGroup, GroupForm, NetEffect};
-use aruna_core::errors::ConversionError;
-use aruna_core::events::{Event, GroupEvent, GroupResult, NetEvent};
+use aruna_core::effects::{BlobEffect, Effect, EffectGroup, GroupForm, NetEffect};
+use aruna_core::errors::{BlobError, ConversionError};
+use aruna_core::events::{BlobEvent, Event, GroupEvent, GroupResult, NetEvent};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::STORAGE_BACKEND_KEYSPACE;
+use aruna_core::keyspaces::{
+    BACKEND_IMPORT_KEYSPACE, IMPORT_REMOVAL_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
+};
 use aruna_core::metadata::protocol::{
     MetadataReadError, MetadataTransportMessage as Message, encode_message, metadata_request,
     peer_reply,
 };
-use aruna_core::operation::{Operation, TransactionMode, boxed_retry};
+use aruna_core::operation::{Operation, TransactionMode, boxed_retry, boxed_suboperation};
 use aruna_core::rows::{PrefixPages, SettleRowsOperation, SettledRow};
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::backend_import::BackendImport;
+use aruna_core::structs::storage::blob::BackendRef;
 use aruna_core::structs::storage::group_backend::GroupStorage;
-use aruna_core::structs::storage::place::{PlaceAsk, PlaceFound};
+use aruna_core::structs::storage::place::{PlaceAsk, PlaceFound, PlaceState};
 use aruna_core::types::{Key, KeySpace, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -34,12 +39,15 @@ const PAGE: usize = 256;
 /// follows from the answers. Outputs whether the new connection it was started for has to go.
 #[derive(Debug, PartialEq)]
 pub struct AskPlacesOperation {
-    /// The new storage; without one every place of this server that is not confirmed.
-    connecting: Option<Ulid>,
+    /// The new storage or bucket; without one every place of this server that is not confirmed.
+    connecting: Option<(Ulid, String)>,
     step: AskStep,
     local: Option<(NodeId, RealmId)>,
     servers: BTreeSet<NodeId>,
     pages: PrefixPages,
+    rules: Vec<BackendImport>,
+    /// A link is being removed, so files of its bucket may still have to be deleted.
+    removing: bool,
     /// The stored bytes of each storage and its record with the changes of this run.
     records: BTreeMap<Ulid, (Value, GroupStorage)>,
     /// The bucket of each question beside it.
@@ -52,7 +60,8 @@ enum AskStep {
     Node,
     Realm(NodeId),
     Config,
-    Rows,
+    Rows(KeySpace),
+    Stored,
     Answers,
     Settle,
 }
@@ -88,19 +97,35 @@ impl Operation for AskPlacesOperation {
                 };
                 let servers = config.sync_eligible_nodes().map_err(codec)?;
                 self.servers = servers.into_iter().collect();
-                self.call(AskStep::Rows, self.pages.call())
+                self.read(IMPORT_REMOVAL_KEYSPACE)
             }
-            AskStep::Rows => {
+            AskStep::Rows(space) => {
                 for (_, value) in self.pages.take(result)? {
+                    if space == IMPORT_REMOVAL_KEYSPACE {
+                        self.removing = true;
+                        continue;
+                    }
+                    if space == BACKEND_IMPORT_KEYSPACE {
+                        let rule = BackendImport::from_bytes(&value).map_err(codec)?;
+                        self.rules.push(rule);
+                        continue;
+                    }
                     let record = GroupStorage::from_bytes(&value).map_err(codec)?;
-                    if self.connecting.is_none_or(|id| id == record.backend_id) {
+                    let only = self.connecting.as_ref();
+                    if only.is_none_or(|(id, _)| *id == record.backend_id) {
                         self.records.insert(record.backend_id, (value, record));
                     }
                 }
-                match self.pages.done() {
-                    true => self.ask(),
-                    false => Ok(Next::Call(self.pages.call())),
+                match (self.pages.done(), space) {
+                    (false, _) => Ok(Next::Call(self.pages.call())),
+                    (_, IMPORT_REMOVAL_KEYSPACE) => self.read(BACKEND_IMPORT_KEYSPACE),
+                    (_, BACKEND_IMPORT_KEYSPACE) => self.read(STORAGE_BACKEND_KEYSPACE),
+                    _ => self.plan(),
                 }
+            }
+            AskStep::Stored => {
+                result.child::<(), IoError>()??;
+                self.ask()
             }
             AskStep::Answers => {
                 let IoResult::Group(GroupEvent::Finished { results }) = result else {
@@ -120,15 +145,17 @@ impl Operation for AskPlacesOperation {
 }
 
 impl AskPlacesOperation {
-    /// Asks about the new storage `connecting`, which has to be stored before, or without one
-    /// again about every place that is not confirmed.
-    pub fn new(connecting: Option<Ulid>) -> Self {
+    /// Asks about `connecting` when it is new to its storage, which has to be stored before, or
+    /// without one again about every place that is not confirmed.
+    pub fn new(connecting: Option<(Ulid, String)>) -> Self {
         Self {
             connecting,
             step: AskStep::Node,
             local: None,
             servers: BTreeSet::new(),
             pages: record_pages(),
+            rules: Vec::new(),
+            removing: false,
             records: BTreeMap::new(),
             asks: BTreeMap::new(),
             refused: false,
@@ -140,9 +167,32 @@ impl AskPlacesOperation {
         Ok(Next::Call(call))
     }
 
-    fn ask(&mut self) -> AskTurn {
+    fn read(&mut self, space: KeySpace) -> AskTurn {
+        self.pages = PrefixPages::new(space, Key::from(Vec::new()), PAGE);
+        self.call(AskStep::Rows(space), self.pages.call())
+    }
+
+    /// Writes down what is asked before any question, so of two servers one sees the other.
+    fn plan(&mut self) -> AskTurn {
         for (backend_id, (_, record)) in &mut self.records {
+            if let Some((_, bucket)) = &self.connecting
+                && !record.places().contains_key(bucket)
+            {
+                record.set_place(bucket, &PlaceState::default());
+            }
             for (bucket, (place, mut state)) in record.places() {
+                let mut rules = self.rules.iter();
+                let used = !record.splits()
+                    || self.removing
+                    || record.layout_buckets().contains(&bucket.as_str())
+                    || rules.any(|rule| rule.uses_bucket(*backend_id, &bucket));
+                if self.connecting.is_none() && !used {
+                    record.forget_place(&bucket);
+                    continue;
+                }
+                if self.connecting.is_some() && state != PlaceState::default() {
+                    continue;
+                }
                 let waiting = state.waiting.get_or_insert_with(|| self.servers.clone());
                 // A server that left the realm is not asked any more.
                 waiting.retain(|node| self.servers.contains(node));
@@ -158,8 +208,12 @@ impl AskPlacesOperation {
                 record.set_place(&bucket, &state);
             }
         }
+        self.settle(AskStep::Stored)
+    }
+
+    fn ask(&mut self) -> AskTurn {
         if self.asks.is_empty() {
-            return self.settle();
+            return Ok(Next::Done(false));
         }
         let questions = self.asks.keys().map(|node| self.question(*node));
         let members = questions.collect::<Result<Vec<_>, _>>()?;
@@ -197,13 +251,17 @@ impl AskPlacesOperation {
                 self.apply(node, &bucket, &ask, found);
             }
         }
-        self.settle()
+        self.settle(AskStep::Settle)
     }
 
     fn apply(&mut self, node: NodeId, bucket: &str, ask: &PlaceAsk, found: Option<PlaceFound>) {
         // The new connection goes, so nothing may count as an answer for it.
         if ask.connecting && found.is_some() {
             self.refused = true;
+            let record = self.records.get_mut(&ask.backend_id);
+            if let Some((_, record)) = record.filter(|(_, record)| record.splits()) {
+                record.forget_place(bucket);
+            }
             return;
         }
         let Some((_, record)) = self.records.get_mut(&ask.backend_id) else {
@@ -225,21 +283,67 @@ impl AskPlacesOperation {
     }
 
     /// Stores both rows of each changed record, unless it is no longer what was read.
-    fn settle(&mut self) -> AskTurn {
+    fn settle(&mut self, step: AskStep) -> AskTurn {
         let mut rows = Vec::new();
-        for (seen, record) in std::mem::take(&mut self.records).into_values() {
-            let writes = record_writes(&record).map_err(codec)?;
-            let changed = writes.into_iter().filter(|(.., value)| *value != seen);
+        for (seen, record) in self.records.values_mut() {
+            let writes = record_writes(record).map_err(codec)?;
+            let changed = writes.into_iter().filter(|(.., value)| value != seen);
             rows.extend(changed.map(|(space, key, value)| SettledRow {
                 space,
                 key: key.clone(),
                 seen: seen.clone(),
                 write: Some((space, key, value)),
             }));
+            *seen = record.to_bytes().map_err(codec)?.into();
         }
         let settle = SettleRowsOperation::new(rows).into_call();
-        self.call(AskStep::Settle, settle)
+        self.call(step, settle)
     }
+}
+
+/// Runs an `EnsureBucket` once its bucket is connected, so a refused bucket is never created.
+/// Outputs the event of the provider, or an error in it when the realm has the bucket already.
+#[derive(Debug, PartialEq)]
+struct ConnectBucketOperation {
+    ensure: Option<BlobEffect>,
+}
+
+impl Operation for ConnectBucketOperation {
+    type Output = Event;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<Event>, IoError> {
+        let connecting = match &self.ensure {
+            Some(BlobEffect::EnsureBucket {
+                backend: BackendRef::Group(id),
+                bucket,
+                ..
+            }) => (*id, bucket.clone()),
+            _ => return Err(IoError::Unfinished),
+        };
+        let ask = AskPlacesOperation::new(Some(connecting));
+        Ok(Next::Call(IoCall::child(ask)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Event>, IoError> {
+        let Some(ensure) = self.ensure.take() else {
+            return Ok(Next::Done(result.event()?));
+        };
+        if result.child::<bool, IoError>()?? {
+            let taken = BlobError::MakeBucketError(CreateBackendError::Taken.to_string());
+            return Ok(Next::Done(Event::blob(BlobEvent::Error(taken))));
+        }
+        Ok(Next::Call(IoCall::blob(ensure)))
+    }
+}
+
+/// The call that connects and ensures a bucket. It is answered like the `EnsureBucket` alone.
+pub fn connect_bucket(ensure: BlobEffect) -> IoCall {
+    let ensure = Some(ensure);
+    IoCall::Child(boxed_suboperation(
+        ConnectBucketOperation { ensure },
+        |event| event.unwrap_or_else(|error| Event::blob(BlobEvent::Error(error.into()))),
+    ))
 }
 
 /// Answers a server of the realm which of its places overlap a connection of this server.
@@ -250,6 +354,8 @@ pub struct AnswerPlacesOperation {
     asks: Vec<PlaceAsk>,
     found: Vec<Option<PlaceFound>>,
     pages: PrefixPages,
+    /// A personal computer asks. No server asks it back, so its connections always give way.
+    device: bool,
     step: AnswerStep,
     writes: Vec<(KeySpace, Key, Value)>,
 }
@@ -276,10 +382,12 @@ impl Operation for AnswerPlacesOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<Message>, IoError> {
         match self.step {
             AnswerStep::Config => {
-                if !config_of(result)?.is_some_and(|config| is_sync_eligible(&config, self.peer)) {
+                let kind = config_of(result)?.and_then(|config| node_kind(&config, self.peer));
+                if kind.is_none() {
                     let result = Err(MetadataReadError::Forbidden);
                     return Ok(Next::Done(Message::PlacesAnswered { result }));
                 }
+                self.device = !kind.is_some_and(|kind| kind.is_sync_eligible());
                 self.step = AnswerStep::Rows;
             }
             AnswerStep::Rows => {
@@ -313,6 +421,7 @@ impl AnswerPlacesOperation {
             found: vec![None; asks.len()],
             asks,
             pages: record_pages(),
+            device: false,
             step: AnswerStep::Config,
             writes: Vec::new(),
         }
@@ -324,7 +433,7 @@ impl AnswerPlacesOperation {
         let mut changed = false;
         for (bucket, (place, mut state)) in record.places() {
             let own = PlaceFound {
-                confirmed: state.confirmed(),
+                confirmed: state.confirmed() || self.device,
                 backend_id: record.backend_id,
             };
             let mut loses = false;

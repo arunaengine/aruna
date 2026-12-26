@@ -250,7 +250,7 @@ impl Operation for CreateBackendOperation {
                     return Ok(Next::Done(record));
                 }
                 self.state = CreateState::Connect;
-                let ask = AskPlacesOperation::new(Some(record.backend_id));
+                let ask = AskPlacesOperation::new(Some((record.backend_id, String::new())));
                 Ok(Next::Call(IoCall::child(ask)))
             }
             CreateState::Connect => {

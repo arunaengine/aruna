@@ -43,6 +43,8 @@ struct Server {
 struct Realm {
     servers: Vec<Server>,
     runs: u32,
+    /// The buckets the provider was asked to find or create.
+    ensured: Vec<String>,
     /// What happens on a server while the questions of a run are on their way.
     meanwhile: Vec<(usize, GroupStorage)>,
 }
@@ -74,6 +76,13 @@ fn fresh(id: u128, folder: &str) -> GroupStorage {
     record
 }
 
+/// A storage without a fixed bucket.
+fn split(id: u128) -> GroupStorage {
+    let mut record = storage(id, "");
+    record.public_config.remove("bucket");
+    record
+}
+
 fn settings(folder: &str) -> HashMap<String, String> {
     let settings = [
         ("endpoint", "https://s3.example.com/"),
@@ -99,6 +108,7 @@ impl Realm {
         let realm = Self {
             servers: servers.collect(),
             runs: 0,
+            ensured: Vec::new(),
             meanwhile: Vec::new(),
         };
         realm.configure(&[]).await;
@@ -109,7 +119,7 @@ impl Realm {
     async fn configure(&self, left: &[usize]) {
         let mut config = RealmConfigDocument::default_for_realm(REALM, Vec::new());
         for (at, server) in self.servers.iter().enumerate() {
-            if !left.contains(&at) {
+            if !left.contains(&at) && server.node != node(99) {
                 config.ensure_node(server.node, RealmNodeKind::Server);
             }
         }
@@ -133,12 +143,7 @@ impl Realm {
 
     async fn take(&self, at: usize, record: &GroupStorage) {
         for (key_space, key) in self.rows(record) {
-            let effect = StorageEffect::Delete {
-                key_space,
-                key,
-                txn_id: None,
-            };
-            self.servers[at].storage.send_storage_effect(effect).await;
+            self.delete(at, key_space, key).await;
         }
     }
 
@@ -219,6 +224,59 @@ impl Realm {
         })
     }
 
+    /// What saving a link to `bucket` or making it the default does before anything is stored.
+    async fn link(&mut self, at: usize, to: &GroupStorage, bucket: &str) -> Result<(), String> {
+        let ensure = Some(BlobEffect::EnsureBucket {
+            backend: BackendRef::Group(to.backend_id),
+            bucket: bucket.to_string(),
+            unused: false,
+        });
+        let connect = self.run(at, ConnectBucketOperation { ensure }).await;
+        match connect.unwrap().into_blob() {
+            Ok(BlobEvent::BucketReady { created: true, .. }) => Ok(()),
+            Ok(BlobEvent::Error(error)) => Err(error.reason()),
+            other => panic!("unexpected answer: {other:?}"),
+        }
+    }
+
+    /// Stores the link itself, and its bucket among those of the storage.
+    async fn save(&self, at: usize, to: &GroupStorage, bucket: &str) -> BackendImport {
+        let rule = BackendImport {
+            import_id: Ulid::from_parts(3, 3),
+            group_id: to.group_id,
+            backend_id: to.backend_id,
+            backend_prefix: format!("{bucket}/raw/"),
+            bucket: "genes".to_string(),
+            key_prefix: String::new(),
+            schedule: None,
+            created_by: Default::default(),
+            created_at: SystemTime::UNIX_EPOCH,
+            updated_at: SystemTime::UNIX_EPOCH,
+            last_job: None,
+            last_started_ms: None,
+            write_backend_id: None,
+            write_prefix: None,
+            write_pattern: "{name}".to_string(),
+        };
+        let row = (rule.key(), rule.to_bytes().unwrap().into());
+        let store = &self.servers[at].storage;
+        write_entries(store, vec![(BACKEND_IMPORT_KEYSPACE, row.0, row.1)]).await;
+        let mut record = self.get(at, to).await.unwrap();
+        let state = (format!("bucket:{bucket}"), "created".to_string());
+        record.public_config.extend([state]);
+        self.put(at, &record).await;
+        rule
+    }
+
+    async fn delete(&self, at: usize, key_space: KeySpace, key: Key) {
+        let effect = StorageEffect::Delete {
+            key_space,
+            key,
+            txn_id: None,
+        };
+        self.servers[at].storage.send_storage_effect(effect).await;
+    }
+
     /// Runs `run` on one server like the runner, with its children and the servers it asks.
     fn finish(&mut self, at: usize, mut run: Box<dyn SubOperation>) -> Running<'_> {
         Box::pin(async move {
@@ -239,7 +297,14 @@ impl Realm {
     async fn answer(&mut self, at: usize, effect: Effect) -> Event {
         match effect {
             Effect::Storage(effect) => self.servers[at].storage.send_storage_effect(effect).await,
-            Effect::Blob(_) => Event::blob(BlobEvent::GroupBackendChecked),
+            Effect::Blob(effect) => Event::blob(match *effect {
+                BlobEffect::EnsureBucket { bucket, .. } => {
+                    self.ensured.push(bucket);
+                    let (created, used) = (true, false);
+                    BlobEvent::BucketReady { created, used }
+                }
+                _ => BlobEvent::GroupBackendChecked,
+            }),
             Effect::SubOperation(child) => self.finish(at, child).await,
             Effect::Delay(_) => Event::Delayed,
             Effect::Net(NetEffect::LocalNode) => {
@@ -286,6 +351,19 @@ impl Realm {
         let Ok(Message::AskPlaces { asks }) = decode_message(frame) else {
             panic!("only places are asked for");
         };
+        // What a server asks about is written down there before.
+        for ask in &asks {
+            let key = backend_key(ask.backend_id).to_vec();
+            let store = &self.servers[from].storage;
+            let row = read_value(store, STORAGE_BACKEND_KEYSPACE, key).await;
+            let stored = GroupStorage::from_bytes(&row.unwrap()).unwrap();
+            assert!(
+                stored
+                    .places()
+                    .into_values()
+                    .any(|(place, _)| place == ask.place)
+            );
+        }
         let from = self.servers[from].node;
         let answer = AnswerPlacesOperation::new(REALM, from, asks);
         let answer = self.run(to, answer).await.unwrap();
@@ -360,10 +438,10 @@ async fn removed_server_ignored() {
 
 #[tokio::test]
 async fn refuses_strangers() {
-    // Neither a personal computer nor a removed server gets an answer.
+    // Neither a removed server nor one of another realm gets an answer.
     let mut realm = Realm::new(2).await;
     realm.configure(&[1]).await;
-    for peer in [node(99), node(2), node(50)] {
+    for peer in [node(2), node(50)] {
         let answer = AnswerPlacesOperation::new(REALM, peer, Vec::new());
         let refused = Err(MetadataReadError::Forbidden);
         let refused = Message::PlacesAnswered { result: refused };
@@ -429,7 +507,7 @@ async fn both_connect_together() {
     realm.put(0, &left).await;
     realm.put(1, &right).await;
     for (at, record) in [(0, &left), (1, &right)] {
-        let ask = AskPlacesOperation::new(Some(record.backend_id));
+        let ask = AskPlacesOperation::new(Some((record.backend_id, String::new())));
         assert_eq!(realm.run(at, ask).await, Ok(true));
         assert!(!realm.state(at, record).await.confirmed());
     }
@@ -467,4 +545,108 @@ async fn removal_frees_place() {
     assert!(realm.connect(1, "raw").await.is_err());
     realm.take(0, &record).await;
     assert!(realm.connect(1, "raw").await.is_ok());
+}
+
+#[tokio::test]
+async fn refuses_connected_bucket() {
+    // A link or default rule never takes the bucket of another storage, on this server or
+    // another one. Nothing of the try stays, neither here nor at the provider.
+    let mut realm = Realm::new(3).await;
+    let fixed = realm.connect(0, "raw").await.unwrap();
+    let (near, far) = (split(11), split(12));
+    realm.put(0, &near).await;
+    realm.put(1, &far).await;
+    for (at, record) in [(0, &near), (1, &far)] {
+        let refused = realm.link(at, record, "data").await.unwrap_err();
+        for word in ["secret", "data", "example"] {
+            assert!(!refused.contains(word), "{refused}");
+        }
+        assert_eq!(realm.get(at, record).await.as_ref(), Some(record));
+    }
+    assert!(realm.ensured.is_empty());
+    // A free one connects, and a further link of the same storage to it is no conflict.
+    for _ in 0..2 {
+        assert_eq!(realm.link(1, &far, "lab").await, Ok(()));
+        realm.save(1, &far, "lab").await;
+    }
+    let far = realm.get(1, &far).await.unwrap();
+    assert_eq!(far.may_delete("lab/raw/a.csv"), Some(true));
+    assert!(realm.link(0, &near, "lab").await.is_err());
+    assert!(realm.state(0, &fixed).await.confirmed());
+}
+
+#[tokio::test]
+async fn silent_server_links() {
+    // The link works at once and is confirmed when the silent server is back.
+    let mut realm = Realm::new(2).await;
+    realm.servers[1].silent = true;
+    let record = split(11);
+    realm.put(0, &record).await;
+    assert_eq!(realm.link(0, &record, "lab").await, Ok(()));
+    realm.save(0, &record, "lab").await;
+    for (silent, deletes) in [(true, false), (false, true)] {
+        realm.servers[1].silent = silent;
+        realm.pass(0).await;
+        let stored = realm.get(0, &record).await.unwrap();
+        assert_eq!(stored.may_delete("lab/raw/a.csv"), Some(deletes));
+    }
+}
+
+#[tokio::test]
+async fn last_link_frees() {
+    let mut realm = Realm::new(2).await;
+    let (first, second) = (split(11), split(12));
+    realm.put(0, &first).await;
+    realm.put(1, &second).await;
+    // A bucket of the default rule holds Aruna's own files, so it stays with its storage.
+    realm.link(0, &first, "own").await.unwrap();
+    let mut record = realm.get(0, &first).await.unwrap();
+    let layout = ("layout:own".to_string(), "true".to_string());
+    record.public_config.extend([layout]);
+    realm.put(0, &record).await;
+    realm.link(0, &first, "lab").await.unwrap();
+    let rule = realm.save(0, &first, "lab").await;
+    let mark: Key = rule.import_id.to_bytes().to_vec().into();
+    // Neither a link in use nor one whose removal still runs gives its bucket away.
+    realm.pass(0).await;
+    assert!(realm.link(1, &second, "lab").await.is_err());
+    let row = (IMPORT_REMOVAL_KEYSPACE, mark.clone(), Vec::new().into());
+    write_entries(&realm.servers[0].storage, vec![row]).await;
+    realm.delete(0, BACKEND_IMPORT_KEYSPACE, rule.key()).await;
+    realm.pass(0).await;
+    assert!(realm.link(1, &second, "lab").await.is_err());
+    realm.delete(0, IMPORT_REMOVAL_KEYSPACE, mark).await;
+    realm.pass(0).await;
+    assert_eq!(realm.link(1, &second, "lab").await, Ok(()));
+    assert!(realm.link(1, &second, "own").await.is_err());
+    // A file that still waits there is no longer this storage's to delete.
+    let left = realm.get(0, &first).await.unwrap();
+    assert_eq!(left.may_delete("lab/raw/a.csv"), None);
+    assert_eq!(left.bucket_state("lab"), None);
+}
+
+#[tokio::test]
+async fn computers_ask_too() {
+    // No server asks a personal computer, so it gives way to every server, also as the older one.
+    let mut realm = Realm::new(2).await;
+    let storage_handle = MemoryStorage::open();
+    storage_handle.open_vault(NodeVaultKey::random());
+    realm.servers.push(Server {
+        node: node(99),
+        storage: storage_handle,
+        silent: false,
+    });
+    realm.configure(&[]).await;
+    let own = realm.connect(2, "own").await.unwrap();
+    assert_eq!(own.may_delete("a.csv"), Some(true));
+    let (old, younger) = (storage(1, "raw"), fresh(2, "raw"));
+    realm.put(2, &old).await;
+    realm.put(1, &younger).await;
+    realm.pass(2).await;
+    realm.pass(1).await;
+    realm.pass(2).await;
+    let old = realm.get(2, &old).await.unwrap();
+    assert!(!old.disabled && old.may_delete("a.csv") == Some(false));
+    assert!(realm.state(1, &younger).await.confirmed());
+    assert!(realm.connect(2, "raw/2026").await.is_err());
 }

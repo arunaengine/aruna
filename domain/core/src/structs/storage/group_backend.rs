@@ -299,7 +299,11 @@ impl GroupStorage {
             folder: folder.clone().map(str::to_string).collect(),
         };
         let buckets = match self.splits() {
-            true => self.checked_buckets().collect(),
+            true => {
+                let new = self.public_config.keys();
+                let new = new.filter_map(|key| key.strip_prefix(PLACE_STATE));
+                self.checked_buckets().chain(new).collect()
+            }
             false => vec![""],
         };
         let places = buckets.into_iter();
@@ -325,10 +329,20 @@ impl GroupStorage {
         self.public_config.insert(key, text);
     }
 
+    /// Leaves `bucket` to others, as nothing here uses it any more.
+    pub fn forget_place(&mut self, bucket: &str) {
+        for prefix in [PLACE_STATE, BUCKET_STATE] {
+            self.public_config.remove(&format!("{prefix}{bucket}"));
+        }
+    }
+
     /// Whether the file at `path` may be deleted for good at the provider; `None` when it stays
-    /// there, as another connection has the place and this one is switched off.
+    /// there, as another connection has the place and this one is switched off or left it.
     pub fn may_delete(&self, path: &str) -> Option<bool> {
         let bucket = path_bucket(path).filter(|_| self.splits());
+        if bucket.is_some_and(|bucket| !self.places().contains_key(bucket)) {
+            return None;
+        }
         let state = self.place_state(bucket.unwrap_or_default());
         let gone = state.taken.is_some() && self.disabled;
         (!gone).then(|| self.kind == GroupBackendKind::Fs || state.confirmed())
@@ -339,6 +353,9 @@ impl GroupStorage {
         let open = self.places().into_values().map(|(_, state)| state);
         let open: Vec<PlaceState> = open.filter(|state| !state.confirmed()).collect();
         let taken = open.iter().any(|state| state.taken.is_some());
+        let mut lost = self.places();
+        lost.retain(|name, (_, state)| !name.is_empty() && state.taken.is_some());
+        let lost = lost.into_keys().map(|name| format!(" Bucket: {name}."));
         let nodes = open.iter().flat_map(|state| state.waiting.iter().flatten());
         let nodes: BTreeSet<String> = nodes.map(NodeId::to_string).collect();
         let nodes = match nodes.is_empty() {
@@ -350,10 +367,13 @@ impl GroupStorage {
             (true, true) => "This storage is switched off, because another connection in this \
                              realm uses the same folder at the provider. Please remove it."
                 .to_string(),
-            (true, false) => "Another connection in this realm uses the same folder at the \
+            (true, false) => {
+                "Another connection in this realm uses the same folder at the \
                               provider. Files here are not deleted for good at the provider until \
                               one of the two is removed."
-                .to_string(),
+                    .to_string()
+                    + &String::from_iter(lost)
+            }
             (false, _) => format!(
                 "Files are deleted for good at the provider only after every server of the realm \
                  has said that no other connection uses the same folder. Still missing: {nodes}."
@@ -729,9 +749,19 @@ mod tests {
         ];
         let mut record = storage(GroupBackendKind::S3, &settings);
         // Without an entry, or with one nobody can read, nothing is confirmed.
-        for path in ["lab-raw/a.csv", "lab-new/a.csv", "lab-unknown/a.csv"] {
+        for path in ["lab-raw/a.csv", "lab-new/a.csv"] {
             assert_eq!(record.may_delete(path), Some(false), "{path}");
         }
+        // A bucket that nothing uses here belongs to others.
+        assert_eq!(record.may_delete("lab-left/a.csv"), None);
+        let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let taken = PlaceState {
+            taken: Some(node),
+            ..PlaceState::default()
+        };
+        record.set_place("lab-raw", &taken);
+        let notice = record.place_notice().unwrap();
+        assert!(notice.contains("Bucket: lab-raw.") && !notice.contains("lab-new"));
         let confirmed = PlaceState {
             waiting: Some(BTreeSet::new()),
             ..PlaceState::default()
