@@ -174,3 +174,80 @@ fn parses_handover_keys() {
     assert_eq!(handover_parts(&key), Some((set_id, range_id)));
     assert_eq!(handover_parts(b"other"), None);
 }
+
+// A range that arrived and was split before its jobs started keeps them.
+#[test]
+fn split_keeps_imports() {
+    let (before, _) = record(true);
+    let (_, bytes) = crate::distribution::test_record::split_lower(0, "b");
+    let range = before.config.ranges[0].range_id;
+    let mut op = ContinueImportsOperation::new(node(1));
+    op.first().unwrap();
+    op.next(handover_row(before.set_id(), range)).unwrap();
+    let kept = op.next(row(bytes));
+    assert!(matches!(kept, Ok(Next::Call(IoCall::Child(_)))), "{kept:?}");
+}
+
+// Only a bucket that is surely gone ends the handover of a job.
+#[test]
+fn bucket_timeout_retries() {
+    use aruna_core::errors::StorageError;
+
+    let mut spec = StagingSpecOperation::new(node(2), (transfer(), job(1)));
+    spec.step = SpecStep::Bucket;
+    let failed: Result<BucketInfo, GetBucketError> =
+        Err(GetBucketError::StorageError(StorageError::Timeout));
+    assert_eq!(
+        spec.next(IoResult::Child(ChildOutcome::new(failed))),
+        Err(MetadataReadError::Unavailable)
+    );
+}
+
+// Of two connectors with the same settings the one that the job names is taken.
+#[test]
+fn keeps_connector_id() {
+    use aruna_test_harness::staging::{sample_connector, test_spec};
+
+    let mut spec = test_spec();
+    let expected = sample_connector();
+    (spec.group_id, spec.connector_id) = (expected.group_id, expected.connector_id);
+    let mut other = expected.clone();
+    other.connector_id = Ulid::from_bytes([1; 16]);
+    let root = SourceRoot {
+        kind: expected.kind,
+        public_config: expected.source_config().into_iter().collect(),
+        namespace: expected.namespace.clone(),
+    };
+    let mut op = fetch(vec![job(1)]);
+    op.first().unwrap();
+    op.next(none()).unwrap();
+    op.handed = Some(HandedImport {
+        spec,
+        root,
+        resume: None,
+        shared: Some(expected.clone()),
+    });
+    op.listed(vec![other, expected.clone()]).unwrap();
+    let kept = op.kept().unwrap();
+    assert_eq!(kept.ready[0].0.connector_id, expected.connector_id);
+}
+
+#[test]
+fn continues_handover_pages() {
+    let (snapshot, _) = record(true);
+    let range = snapshot.config.ranges[0].range_id;
+    let mut op = ContinueImportsOperation::new(node(1));
+    op.first().unwrap();
+    let IoResult::Page { rows, .. } = handover_row(snapshot.set_id(), range) else {
+        unreachable!()
+    };
+    let marker = rows[0].0.clone();
+    let next = Some(marker.clone());
+    op.next(IoResult::Page { rows, next }).unwrap();
+    op.next(none()).unwrap();
+    let page = op.next(IoResult::Done);
+    assert!(matches!(
+        page,
+        Ok(Next::Call(IoCall::Page { after: Some(after), .. })) if after == marker
+    ));
+}
