@@ -334,7 +334,7 @@ impl AppendVaultOperation {
     /// Chains delete markers so each names at most `MAX_PREDECESSORS` heads.
     fn delete_heads(&mut self, planned: Box<Planned>) -> AppendTurn {
         if !self.observed_heads.is_empty() {
-            self.delete_heads.extend(self.observed_heads.drain(..));
+            self.delete_heads.append(&mut self.observed_heads);
             self.delete_live = true;
         } else if self.delete_heads.is_empty() && !self.checked_peers {
             let holders: Vec<_> = planned
