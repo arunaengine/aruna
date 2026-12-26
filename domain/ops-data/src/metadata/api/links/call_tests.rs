@@ -143,12 +143,21 @@ fn links_merge_pages() {
         limit: 5,
         confirm: None,
     };
-    let mut links = links_distributed((realm(), node(1)), None, None, request);
-    assert!(matches!(links.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let links = || links_distributed((realm(), node(1)), None, None, request.clone());
+    // The nodes that did not answer include the discovery that failed.
     let stats = MetadataFanoutStats {
         nodes_failed: 1,
+        discovery_failed: true,
         ..MetadataFanoutStats::default()
     };
+    let mut unanswered = links();
+    unanswered.first().unwrap();
+    let none: Result<FanoutParts<LinkNodePage>, MetadataApiError> = Ok((vec![], stats.clone()));
+    let refused = unanswered.next(IoResult::Child(ChildOutcome::new(none)));
+    assert_eq!(refused, Err(MetadataApiError::ServiceUnavailable));
+
+    let mut links = links();
+    assert!(matches!(links.first(), Ok(Next::Call(IoCall::Child(_)))));
     let parts = vec![(node(1), LinkNodePage::default())];
     let answer: Result<FanoutParts<LinkNodePage>, MetadataApiError> = Ok((parts, stats));
     let Ok(Next::Done(page)) = links.next(IoResult::Child(ChildOutcome::new(answer))) else {

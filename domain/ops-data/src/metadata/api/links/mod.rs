@@ -90,10 +90,7 @@ impl Operation for SetPreviewFanout {
 
     fn next(&mut self, result: IoResult) -> Result<Next<SetPreview>, MetadataApiError> {
         let (parts, stats) = result.child::<FanoutParts<SetPreviewPage>, MetadataApiError>()??;
-        let nodes = (
-            stats.nodes_queried,
-            stats.nodes_failed + usize::from(stats.discovery_failed),
-        );
+        let nodes = (stats.nodes_queried, stats.nodes_failed);
         let pages = parts.into_iter().map(|(_, page)| page);
         Ok(Next::Done(merge_previews(pages, nodes, self.limit)))
     }
@@ -149,9 +146,15 @@ impl Operation for LinksFanout {
 
     fn next(&mut self, result: IoResult) -> Result<Next<LinkPage>, MetadataApiError> {
         let (parts, stats) = result.child::<FanoutParts<LinkNodePage>, MetadataApiError>()??;
-        let failed = stats.nodes_failed + usize::from(stats.discovery_failed);
+        if parts.is_empty() {
+            return Err(MetadataApiError::ServiceUnavailable);
+        }
         let pages = parts.into_iter().map(|(_, page)| page);
-        Ok(Next::Done(merge_pages(pages, self.limit, failed)))
+        Ok(Next::Done(merge_pages(
+            pages,
+            self.limit,
+            stats.nodes_failed,
+        )))
     }
 }
 
