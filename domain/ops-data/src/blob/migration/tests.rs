@@ -2232,7 +2232,9 @@ mod moving {
     #[test]
     fn skips_deleted_version() {
         // A copy at the new name that a release deletes is not adopted, with a version or without.
-        [Some("p9"), None].map(refuses_claimed);
+        for provider in [Some("p9"), None] {
+            refuses_claimed(provider);
+        }
     }
 
     fn refuses_claimed(provider: Option<&str>) {
