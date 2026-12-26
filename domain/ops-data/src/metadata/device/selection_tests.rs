@@ -76,6 +76,20 @@ fn undoes_failed_selection() {
     }
 }
 
+// A reservation that a stop left is filled or goes, and never counts as a kept copy.
+#[test]
+fn empty_selection_filled() {
+    let mut select = select();
+    let reserved = select.provisional();
+    select.first().unwrap();
+    assert!(asks_child(select.next(child(Some(reserved)))));
+    let refused = RefreshOutcome::Refused(SyncRefusal::Forbidden);
+    assert!(asks_child(select.next(child(refused))));
+    assert_eq!(select.step, SelectStep::Undo);
+    let ended = select.next(child(true));
+    assert!(matches!(ended, Err(SelectionError::Refused(_))));
+}
+
 // A slot that cannot be stored ends the selection at once.
 #[test]
 fn reserve_failure_unavailable() {

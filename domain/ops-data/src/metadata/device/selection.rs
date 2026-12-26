@@ -119,6 +119,14 @@ impl Operation for SelectDocumentOperation {
     fn next(&mut self, result: IoResult) -> Selecting {
         match self.step {
             SelectStep::Read => match replica_of(result)? {
+                // A stop or another selection may have left a reservation that was never filled.
+                Some(replica)
+                    if replica.selected
+                        && replica.origin == ReplicaOrigin::Realm
+                        && replica.record.is_none() =>
+                {
+                    self.refresh(SelectStep::Filled)
+                }
                 Some(replica) if replica.selected => self.refresh(SelectStep::Refreshed),
                 _ => self.reserve(),
             },
