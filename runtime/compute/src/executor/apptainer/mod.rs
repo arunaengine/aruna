@@ -846,7 +846,7 @@ async fn stage_files(directory: &Path, plan: StagePlan) -> Result<Vec<BindMount>
             )));
         }
         file.sync_all().await.map_err(io_error)?;
-        tokio::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o444))
+        tokio::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o555))
             .await
             .map_err(io_error)?;
         binds.push(BindMount {

@@ -27,7 +27,7 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use crate::protocol::{Inbound, RpcClient};
 
 /// The uwe-rs revision this coordinator links, as `Cargo.toml` pins it.
-pub const UWE_REVISION: &str = "35b79ccda889143b5e0c62be1d7263ca9d70a0de";
+pub const UWE_REVISION: &str = "2132684d94ab5f43acf27c44e1131761d7d0b7fd";
 /// What this coordinator can do, as `HelloAck` lists it.
 pub const CAPABILITIES: [&str; 5] = ["preflight", "report", "run", "composed", "step_settings"];
 

@@ -59,10 +59,12 @@ pub enum TimerHandoff {
     Nothing,
     /// The reclaim sweep reached the end of its queue, so emptied backends can go.
     RemoveBackends,
-    /// The job drain claimed these jobs and found these attempts lost.
+    /// The job drain claimed these jobs, found these attempts lost and gave these jobs up, as
+    /// their last claim ran out.
     StartJobs {
         claimed: Vec<JobRecord>,
         lost_attempts: Vec<JobRecord>,
+        given_up: Vec<JobRecord>,
     },
 }
 

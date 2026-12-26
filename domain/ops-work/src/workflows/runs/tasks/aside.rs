@@ -524,7 +524,7 @@ pub(crate) fn decode_work(bytes: &[u8]) -> Option<u64> {
 }
 
 /// Side key for a task row being moved out, or `None` when the row is dropped. A row that no task
-/// may take over, but whose job may still run, has an empty task key: it is only stopped.
+/// may take over, but that may have a job which still runs, has an empty task key: it is stopped.
 fn side_key_for(run_id: Ulid, round: u32, task: &WorkflowTaskRecord) -> Option<Key> {
     use RunState::{Cancelled, Cancelling, Planning, Queued, Running, Succeeded, Unknown};
     let (key, job) = job_identity(&task.task_key);
@@ -536,7 +536,8 @@ fn side_key_for(run_id: Ulid, round: u32, task: &WorkflowTaskRecord) -> Option<K
         return Some(side_task_key(run_id, key, round, task.task_id));
     }
     let running = [Queued, Planning, Running, Cancelling, Cancelled, Unknown].contains(&task.state);
-    (task.child_job_id.is_some() && running).then(|| side_task_key(run_id, "", round, task.task_id))
+    let named = task.child_job_id.is_some() || job.is_some();
+    (named && running).then(|| side_task_key(run_id, "", round, task.task_id))
 }
 
 /// Picks the best side row among candidates for one task key: finished, then active, then queued.

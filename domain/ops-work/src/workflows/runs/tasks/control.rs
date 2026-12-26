@@ -22,8 +22,7 @@ use std::collections::BTreeMap;
 use tracing::warn;
 use ulid::Ulid;
 
-/// Bytes of each output stream a finished task keeps.
-pub const TAIL_BYTES: u64 = 64 * 1024;
+pub use aruna_workflow_contract::host::TAIL_BYTES;
 
 /// The control files the uwe wrapper writes, read back after an attempt.
 const CONTROL_FILES: [&str; 7] = [
@@ -134,11 +133,12 @@ impl Operation for ControlFilesOperation {
                     self.step = ControlStep::Collect(name, Box::new(object));
                     Ok(Next::Call(IoCall::Effect(Box::new(Effect::Job(collect)))))
                 }
-                Err(
-                    GetObjectError::NoSuchKey
-                    | GetObjectError::NoSuchVersion
-                    | GetObjectError::InvalidRange,
-                ) => self.get_next(),
+                // An empty stream has no last part, and is empty all the same.
+                Err(GetObjectError::InvalidRange) => {
+                    self.files.insert(name.to_owned(), Vec::new());
+                    self.get_next()
+                }
+                Err(GetObjectError::NoSuchKey | GetObjectError::NoSuchVersion) => self.get_next(),
                 Err(error) => {
                     warn!(%error, run = %self.run_id, file = name, "a control file was not read");
                     self.skip(name)

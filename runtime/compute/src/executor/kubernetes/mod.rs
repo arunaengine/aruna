@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use aruna_core::compute::{
-    ArtifactEvidence, AttemptPhase, AttemptStatus, BackendError, FenceContext, NOBODY,
+    ArtifactEvidence, AttemptPhase, AttemptStatus, BackendError, FenceContext, NOBODY, OOM_KILLED,
     OutputMatcher, StagingMode, TaskSpec, normalize_container_path,
 };
 use aruna_core::structs::execution::job::family::tail_str;
@@ -730,7 +730,7 @@ impl KubernetesBackend {
                         && terminated.exit_code == 0
                     {
                         AttemptPhase::Failed {
-                            reason: "oom-killed".to_string(),
+                            reason: OOM_KILLED.to_string(),
                         }
                     } else {
                         AttemptPhase::Exited {

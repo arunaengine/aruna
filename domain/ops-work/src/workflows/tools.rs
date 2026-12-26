@@ -841,9 +841,9 @@ fn named(definition: &Value) -> Result<(String, String, String), CatalogError> {
     Ok((text("id")?, text("version")?, text("title")?))
 }
 
-/// The files that the tool in `main` runs with: itself, each file that one of them names, such as
-/// a script or an import, and the `nextflow.config` beside it, which Nextflow reads unasked.
-/// Imports of Nextflow and Python leave the ending of the file out.
+/// The files that the tool in `main` runs with: itself, each script or import that one of them
+/// names, and the `nextflow.config` beside it, which Nextflow reads unasked. Imports leave the
+/// ending of a file out, and Nextflow takes the name of a folder for the `main.nf` in it.
 fn needed_files<'a>(source: &'a WorkflowSource, main: &'a SourceFile) -> Vec<&'a SourceFile> {
     let mut needed = vec![main];
     if let Some(stem) = main.path.strip_suffix(".nf") {
@@ -861,7 +861,10 @@ fn needed_files<'a>(source: &'a WorkflowSource, main: &'a SourceFile) -> Vec<&'a
             let import = [".nf", ".py"]
                 .iter()
                 .find_map(|ending| name.strip_suffix(ending));
-            let named = words.contains(name) || import.is_some_and(|name| words.contains(name));
+            let folder = file.path.strip_suffix("/main.nf");
+            let folder = folder.and_then(|path| path.rsplit('/').next());
+            let named = [Some(name), import, folder];
+            let named = named.into_iter().flatten().any(|name| words.contains(name));
             if named && needed.iter().all(|known| known.path != file.path) {
                 needed.push(file);
             }

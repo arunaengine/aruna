@@ -25,7 +25,7 @@ use tracing::warn;
 use ulid::Ulid;
 
 use super::admit::{ReconcileRunOperation, ReconciledRun};
-use super::run::{FinalizeRunOperation, Stops, cancel_job_call, wake_call};
+use super::run::{FinalizeRunOperation, cancel_job_call, wake_call};
 use super::{
     RunAccessOperation, RunChange, RunTasksOperation, access_of, change_call, changed,
     creator_auth, tasks_answer,
@@ -248,8 +248,8 @@ impl Operation for CancelRunOperation {
                 let record = Box::new(changed(result)?);
                 // The coordinator that hands the end of a started run on is gone with its job.
                 if record.attempts > 0 {
-                    let finalize =
-                        FinalizeRunOperation::new(self.run_id, self.serving).stops(Stops::None);
+                    // It also stops jobs whose id no task kept.
+                    let finalize = FinalizeRunOperation::new(self.run_id, self.serving);
                     self.step = CancelStep::Finalize(record);
                     return Ok(Next::Call(IoCall::child(finalize)));
                 }
