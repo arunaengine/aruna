@@ -209,6 +209,8 @@ pub struct MockNode {
     pub killed: usize,
     /// How many tasks end well first without their output files.
     pub forgetful: usize,
+    /// How many tasks the node loses first, which are no failures of the workflow.
+    pub lost: usize,
     /// What every Nextflow task prints, of which the node answers only the end.
     pub printed: Option<String>,
     pub files: HashMap<String, Vec<u8>>,
@@ -239,6 +241,7 @@ impl MockNode {
             content: None,
             killed: 0,
             forgetful: 0,
+            lost: 0,
             printed: None,
             files: HashMap::new(),
             uploads: HashMap::new(),
@@ -473,6 +476,14 @@ impl MockNode {
             return TaskFinished {
                 exit_code: Some(137),
                 error: Some("backend failure: oom-killed".into()),
+                ..TaskFinished::default()
+            };
+        }
+        if self.lost > 0 {
+            self.lost -= 1;
+            return TaskFinished {
+                error: Some("the node that ran the task left the realm".into()),
+                retryable: true,
                 ..TaskFinished::default()
             };
         }

@@ -15,8 +15,8 @@ use serde_json::{Map, Value, json};
 
 use crate::host::{FakeHost, MockNode, TaskMode, drive_run};
 use crate::workflows::{
-    COMPOSED, COMPOSED_NEXTFLOW, EQUAL_FILES, REVERSE_TOOL, SHOUT_PROCESS, SHOUT_TOOL, SNAKEMAKE,
-    source,
+    ARGO, COMPOSED, COMPOSED_NEXTFLOW, EQUAL_FILES, FIXTURES, REVERSE_TOOL, SHOUT_PROCESS,
+    SHOUT_TOOL, SNAKEMAKE, source,
 };
 
 pub fn snakemake_start() -> RunStartPayload {
@@ -517,8 +517,24 @@ workflow {
 }
 "#;
 
-// A task that ends with 0 but writes no output file counts as failed. The node hears that before
-// the task is tried again, so its saved result is gone by then.
+/// The task number and attempt of each verdict in the run log, and whether it accepted them, as
+/// the node reads them.
+fn verdicts(node: &MockNode) -> Vec<(Option<u64>, u64, bool)> {
+    let changes = node.log.iter().filter_map(|entry| match entry {
+        RunLogEntry::Change { change_json, .. } => Some(change_json),
+        RunLogEntry::Begin { .. } => None,
+    });
+    (changes.filter(|change| change["change"] == "validated"))
+        .map(|change| {
+            let attempt = change["attempt"].as_u64().expect("an attempt");
+            let accepted = change["accepted"].as_bool().expect("a verdict");
+            (change["task"].as_u64(), attempt, accepted)
+        })
+        .collect()
+}
+
+// A task that ends with 0 but writes no output file counts as failed. The node hears that verdict
+// before the task is tried again, so it shares only the result of the second try.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reports_missing_output() {
     let mut start = snakemake_start();
@@ -529,22 +545,18 @@ async fn reports_missing_output() {
     let mut node = MockNode::new(TaskMode::Succeed);
     node.forgetful = 1;
     host.send(&HostToCoordinator::RunStart(start)).await;
-    let mut failed = false;
     let finished = loop {
         match host.receive().await.expect("an open channel") {
             CoordinatorToHost::RpcRequest { call_id, request } => {
                 if let HostRpcRequest::StartTask(task) = &request {
-                    assert_eq!(failed, task.attempt == 2, "{}", task.name);
+                    let judged = verdicts(&node).len() as u32;
+                    assert_eq!(judged + 1, task.attempt, "{}", task.name);
                 }
                 let result = node.answer(request).expect("an answer");
                 let answer = HostToCoordinator::RpcResponse { call_id, result };
                 host.send(&answer).await;
             }
-            CoordinatorToHost::LiveEvent { event, .. } => {
-                if let LiveWorkflowEvent::TaskChanged(change) = event {
-                    failed |= change.state == TaskState::Failed && change.attempt == Some(1);
-                }
-            }
+            CoordinatorToHost::LiveEvent { .. } => {}
             CoordinatorToHost::RunFinished(finished) => break finished,
             other => panic!("unexpected frame {other:?}"),
         }
@@ -557,7 +569,57 @@ async fn reports_missing_output() {
         matches!(&seeds[..], [first, second] if first == second),
         "both tries have one key"
     );
+    let number = node.tasks[0].task_id;
+    assert!(number.is_some());
+    assert_eq!(verdicts(&node), [(number, 1, false), (number, 2, true)]);
     host.finished().await.expect("a clean end");
+}
+
+// In every language the workflow accepts each attempt that ended well by the task number and the
+// attempt it started with, also after the node lost the first attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn judges_started_attempts() {
+    for fixture in &FIXTURES {
+        let mut start = snakemake_start();
+        start.source = fixture.source();
+        start.entrypoint = fixture.entrypoint.into();
+        start.language = fixture.language;
+        let (mut lost, mut again) = (1, None);
+        match fixture.name {
+            "argo" => {
+                let rule = "retryStrategy: {retryPolicy: Always}\n    container:";
+                let text = ARGO.replace("container:", rule);
+                start.source = source(&[(fixture.entrypoint, &text)]);
+                // Argo makes every try a task of its own.
+                again = Some((Some(2), 1));
+            }
+            // Its Argo tools have no rule for another try.
+            "composed" => {
+                start.inputs = json!({"text": INPUT});
+                (lost, again) = (0, Some((Some(2), 1)));
+            }
+            "galaxy" => start.inputs = json!({"input": INPUT}),
+            _ => {}
+        }
+        let mut node = input_node();
+        node.lost = lost;
+        let node = finished_run(&format!("run-{}", fixture.name), start, node).await;
+        let started = (node.tasks.iter()).map(|task| (task.task_id, u64::from(task.attempt)));
+        let started: Vec<_> = started.collect();
+        let again = again.unwrap_or((started[0].0, 2));
+        let numbered = started.iter().all(|(task, _)| task.is_some());
+        let whole = numbered && started.contains(&again);
+        assert!(whole, "{}: {started:?}", fixture.name);
+        let mut accepted: Vec<_> = (verdicts(&node).into_iter())
+            // A task without a job, like a Snakemake target, is accepted too.
+            .filter(|(task, attempt, yes)| *yes && started.contains(&(*task, *attempt)))
+            .map(|(task, attempt, _)| (task, attempt))
+            .collect();
+        let mut expected = started[lost..].to_vec();
+        accepted.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(accepted, expected, "{}", fixture.name);
+    }
 }
 
 const PRINTING: &str = r#"process SAY {
