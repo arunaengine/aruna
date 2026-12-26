@@ -315,7 +315,7 @@ impl DeleteDocumentOperation {
                 tombstone: tombstone.hidden(),
                 deleted_after_id: record.last_event_id,
             },
-            seen: std::mem::take(&mut self.seen),
+            seen: [(event_id, std::mem::take(&mut self.seen))].into(),
         };
         if let Some(earlier) = &earlier {
             delete.merge(earlier);

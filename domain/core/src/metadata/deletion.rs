@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use craqle::{ActorId, Dot, VectorClock};
 use serde::{Deserialize, Serialize};
@@ -10,13 +10,18 @@ use ulid::Ulid;
 
 use super::{MetadataBatch, MetadataDeleteRecord, MetadataEventPayload, MetadataEventRecord};
 
-/// A deletion that ends only what its author had seen. It holds the union of all deletions its
-/// node knew, in the form that is stored and sent.
+/// How far a deletion and a change may lie apart so that the change overrules it. No setting, since
+/// servers with different values would end differently.
+pub const REVIVAL_LIMIT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// A deletion that ends only what its author had seen, with all deletions that its node knew, in the
+/// form that is stored and sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeenDelete {
     /// The newest one of the deletions.
     pub newest: MetadataDeleteRecord,
-    pub seen: SeenChanges,
+    /// What the author of each deletion had seen, by the event of the deletion, which has its time.
+    pub seen: BTreeMap<Ulid, SeenChanges>,
 }
 
 impl SeenDelete {
@@ -25,8 +30,35 @@ impl SeenDelete {
         if self.newest.order() < other.newest.order() {
             self.newest = other.newest.clone();
         }
-        self.seen.events.extend(&other.seen.events);
-        self.seen.edits.merge(&other.seen.edits);
+        for (deletion, seen) in &other.seen {
+            let known = self.seen.entry(*deletion).or_default();
+            known.events.extend(&seen.events);
+            known.edits.merge(&seen.edits);
+        }
+    }
+
+    /// Whether `event` is a change outside of what all deletions together had seen.
+    pub fn misses(&self, event: &MetadataEventRecord) -> bool {
+        self.seen.values().all(|seen| seen.misses(event))
+    }
+
+    /// Whether `changes` keep the document: each deletion is overruled by one that it had not seen
+    /// and that lies near it in time, and one lies outside of what all of them had seen. More
+    /// changes only keep and more deletions only end, so their order does not matter.
+    pub fn is_overruled<'a>(
+        &self,
+        changes: impl IntoIterator<Item = &'a MetadataEventRecord>,
+    ) -> bool {
+        let mut standing = self.seen.clone();
+        let mut outside = false;
+        for event in changes {
+            outside |= self.misses(event);
+            standing.retain(|deletion, seen| {
+                let apart = event.occurred_at_ms.abs_diff(deletion.timestamp_ms());
+                apart > REVIVAL_LIMIT_MS || !seen.misses(event)
+            });
+        }
+        outside && standing.is_empty()
     }
 }
 
@@ -63,8 +95,8 @@ impl SeenChanges {
         }
     }
 
-    /// Whether `event` is a change outside of what was seen, which keeps the document. A checkpoint
-    /// that a node writes itself only repeats changes.
+    /// Whether `event` is a change outside of what was seen. A checkpoint that a node writes itself
+    /// only repeats changes.
     pub fn misses(&self, event: &MetadataEventRecord) -> bool {
         match &event.payload {
             MetadataEventPayload::ApplyBatch { batch, .. } => !self.edits.contains(&dot(batch)),

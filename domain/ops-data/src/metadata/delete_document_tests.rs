@@ -273,9 +273,9 @@ fn delete_names_seen() {
     assert_eq!(delete.newest.deleted_after_id, stored.last_event_id);
     assert_eq!(delete.newest.event_id, fixed_id());
     assert_eq!(delete.newest.tombstone.updated_at_ms, fixed_ms());
-    assert!(events.iter().all(|event| !delete.seen.misses(event)));
-    assert!(delete.seen.misses(&edit(&stored, 2, 8)));
-    assert!(delete.seen.misses(&edit(&stored, 3, 1)));
+    assert!(events.iter().all(|event| !delete.misses(event)));
+    assert!(delete.misses(&edit(&stored, 2, 8)));
+    assert!(delete.misses(&edit(&stored, 3, 1)));
     let document = &outboxes(&rows)[0];
     assert_eq!(
         document.target,
@@ -308,14 +308,22 @@ fn delete_joins_earlier() {
         deleted_after_id: stored.last_event_id,
     };
     newest.tombstone = newest.tombstone.hidden();
-    let first = Box::new(SeenDelete { newest, seen });
-    let earlier = encoded(&MetadataLifecycleRecord::DeleteSeen { delete: first });
+    let first = newest.event_id;
+    let seen = [(first, seen)].into();
+    let first_delete = Box::new(SeenDelete { newest, seen });
+    let earlier = encoded(&MetadataLifecycleRecord::DeleteSeen {
+        delete: first_delete,
+    });
     let mut operation = operation(&actor, &stored);
     after_reads(&mut operation, &stored, None, earlier).unwrap();
     let delete = deletion(&after_log(&mut operation, &stored));
-    assert_eq!(delete.newest.event_id.timestamp_ms(), ahead_ms + 1);
-    assert!(!delete.seen.misses(&edit(&stored, 3, 4)));
-    assert!(!delete.seen.misses(&create(&stored)));
+    let second = delete.newest.event_id;
+    assert_eq!(second.timestamp_ms(), ahead_ms + 1);
+    // What each author had seen stays apart, since each deletion is judged on its own.
+    assert!(delete.seen[&second].misses(&edit(&stored, 3, 4)));
+    assert!(delete.seen[&first].misses(&create(&stored)));
+    assert!(!delete.misses(&edit(&stored, 3, 4)));
+    assert!(!delete.misses(&create(&stored)));
 }
 
 // The clock of this node is behind the last change. The delete covers that change all the same, so

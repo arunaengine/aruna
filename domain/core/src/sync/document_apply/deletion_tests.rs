@@ -34,6 +34,8 @@ use crate::testing::batch_payload;
 use crate::types::{Key, KeySpace};
 use crate::user::id::UserId;
 
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
 /// One holder of the document: its rows, and the events that wait for the create.
 struct Holder {
     stored: Stored,
@@ -153,6 +155,14 @@ impl Holder {
         assert_eq!(self.store(ran).accepted.len(), changes.len());
     }
 
+    /// The notices that wait for their users.
+    fn notices(&self) -> Vec<NotificationOutboxRecord> {
+        let rows = self.stored.iter();
+        let queued = rows.filter(|((space, _), _)| *space == NOTIFICATION_OUTBOX_KEYSPACE);
+        let queued = queued.map(|(_, row)| NotificationOutboxRecord::from_bytes(row).unwrap());
+        queued.collect()
+    }
+
     /// Whether everybody may read the document, which is listed.
     fn is_public(&self) -> bool {
         let key = metadata_document_key(create().record.document_id);
@@ -219,6 +229,7 @@ fn edit(author: u8, at: u64) -> MetadataEventRecord {
     event.event_id = Ulid::from_parts(at, u128::from(author));
     event.record.last_event_id = event.event_id;
     event.record.updated_at_ms = at;
+    event.occurred_at_ms = at;
     event.payload = batch_payload(MetadataBatchSource::UpsertContextualEntity {
         jsonld: r##"{"@id":"#person","@type":"Person"}"##.to_string(),
     });
@@ -266,6 +277,7 @@ fn deletion<'a>(
     let newest = old.deletion().expect("a deletion").clone();
     let mut seen = SeenChanges::default();
     events.into_iter().for_each(|event| seen.take(event));
+    let seen = [(newest.event_id, seen)].into();
     let delete = Box::new(SeenDelete { newest, seen });
     MetadataLifecycleRecord::DeleteSeen { delete }
 }
@@ -437,13 +449,7 @@ fn deletion_told_once() {
     holder.stored.insert((author.0, author.1), author.2);
 
     holder.receive(&upsert(unseen[0].clone()));
-    let told = |holder: &Holder| {
-        let rows = holder.stored.iter();
-        let queued = rows.filter(|((space, _), _)| *space == NOTIFICATION_OUTBOX_KEYSPACE);
-        let queued = queued.map(|(_, row)| NotificationOutboxRecord::from_bytes(row).unwrap());
-        queued.collect::<Vec<_>>()
-    };
-    let [notice] = &told(&holder)[..] else {
+    let [notice] = &holder.notices()[..] else {
         panic!("one notice waits");
     };
     assert_eq!(notice.outbox_id, own.event_id());
@@ -462,7 +468,59 @@ fn deletion_told_once() {
     assert!(holder.is_deleted());
     holder.receive(&upsert(unseen[1].clone()));
     assert!(!holder.is_deleted());
-    assert_eq!(told(&holder).len(), 1);
+    assert_eq!(holder.notices().len(), 1);
+}
+
+// A change that a deletion had not seen keeps the document up to seven days before and after it, and
+// not one millisecond longer.
+#[test]
+fn seven_days_decide() {
+    let (at, limit) = (30 * DAY, 7 * DAY);
+    for (time, is_kept) in [
+        (at - limit, true),
+        (at - limit - 1, false),
+        (at + limit, true),
+        (at + limit + 1, false),
+    ] {
+        let change = upsert(edit(1, time));
+        let events = [upsert(create()), deletion(at, [&create()]), change];
+        agree(&events, is_kept);
+    }
+}
+
+// A document that came back long ago and is edited since lies far from its first deletion. Somebody
+// deletes it again while a colleague changes it, and the change keeps it.
+#[test]
+fn long_life_stays() {
+    let first = deletion(10 * DAY, [&create()]);
+    let (back, later) = (edit(1, 11 * DAY), edit(2, 109 * DAY));
+    let second = deletion(110 * DAY, [&create(), &back, &later]);
+    let ended = [create(), back, later].map(upsert);
+    let ended = [&ended[..], &[first, second]].concat();
+    agree(&ended, false);
+    let change = upsert(edit(3, 110 * DAY + 1));
+    agree(&[&ended[..], &[change]].concat(), true);
+}
+
+// Each deletion needs a change of its own near to it. One that is near to the second deletion only
+// does not bring back what the first one had ended.
+#[test]
+fn deletions_judged_alone() {
+    let (early, late) = (edit(1, 11 * DAY), edit(2, 31 * DAY));
+    let first = deletion(10 * DAY, [&create()]);
+    let second = deletion(30 * DAY, [&create(), &early]);
+    let hidden = [upsert(create()), first, second];
+    agree(&[&hidden[..], &[upsert(late.clone())]].concat(), false);
+    let changes = [early.clone(), late.clone()].map(upsert);
+    agree(&[&hidden[..], &changes].concat(), true);
+
+    // Both changes count, also when one transaction accepts them.
+    for together in orders(&[early, late]) {
+        let mut holder = Holder::after(&hidden);
+        assert!(holder.is_deleted());
+        holder.admit_together(&together);
+        assert!(!holder.is_deleted() && holder.is_listed(), "{together:?}");
+    }
 }
 
 /// A checkpoint of what `clock` holds, by a node itself unless a user stated the graph anew.

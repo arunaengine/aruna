@@ -249,7 +249,7 @@ impl RowPlan for CreateBatchPlan {
                 rows.want(APPLIED_ORDER_KEYSPACE, counter);
             }
             // A candidate that needs rows does not stop the others, so one read serves them all.
-            let verdict = match run.check(rows, apply) {
+            let verdict = match run.check(rows, apply, &outcome.accepted) {
                 Ok(verdict) => verdict,
                 Err(PlanStop::NeedsRows) => {
                     waiting = true;
@@ -423,7 +423,13 @@ impl BatchRun {
         Ok(event)
     }
 
-    fn check(&mut self, rows: &mut PlanRows, apply: &PendingCreateApply) -> Step<Verdict> {
+    /// Decides about `apply` after the changes that the batch `accepted` before it.
+    fn check(
+        &mut self,
+        rows: &mut PlanRows,
+        apply: &PendingCreateApply,
+        accepted_before: &[(DocumentTarget, MetadataEventRecord)],
+    ) -> Step<Verdict> {
         let document_id = apply.record.record.document_id;
         want_fences(rows, &apply.record.record);
         rows.want(EVENT_LOG_KEYSPACE, create_event_key(document_id));
@@ -502,7 +508,7 @@ impl BatchRun {
                 "Rejecting replicated metadata update with mismatched accepted create",
             ));
         }
-        let returned = returned_record(rows, &apply.record)?;
+        let returned = returned_record(rows, &apply.record, accepted_before)?;
         Ok(Verdict::Accept {
             with_revision,
             is_hidden: returned.deletes.is_empty() && record_hidden(rows, &apply.record.record)?,

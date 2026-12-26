@@ -16,7 +16,7 @@ use crate::tests::fixtures::{built_kinds, named_kind, open_database};
 use aruna_core::compute::ExecutorCapability;
 use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes, seal_bytes};
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
-use aruna_core::metadata::deletion::{SeenChanges, SeenDelete};
+use aruna_core::metadata::deletion::SeenDelete;
 use aruna_core::metadata::{MetadataLifecycleRecord, MetadataMergedRevision};
 use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
 use aruna_core::structs::identity::realm::RealmId;
@@ -472,7 +472,7 @@ fn reads_seen_deletions() {
             };
             let delete = Box::new(SeenDelete {
                 newest: event,
-                seen: SeenChanges::default(),
+                seen: BTreeMap::new(),
             });
             *value = encoded(&MetadataLifecycleRecord::DeleteSeen { delete }).unwrap();
             changed += 1;

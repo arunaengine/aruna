@@ -375,8 +375,8 @@ fn lifecycle_entries(
     Ok((!entries.is_empty()).then_some(entries))
 }
 
-/// Adds a deletion to what the stored ones had seen, and hides the document once no accepted change
-/// lies outside of all of them. A final deletion stays as it is.
+/// Adds a deletion to the stored ones, and hides the document unless the accepted changes overrule
+/// them. A final deletion stays as it is.
 fn seen_delete(
     rows: &mut PlanRows,
     delete: &SeenDelete,
@@ -399,7 +399,7 @@ fn seen_delete(
         None => (!mark.as_ref().is_some_and(|mark| mark.is_final())).then(|| delete.clone()),
     };
     if let Some(merged) = merged {
-        if mark.is_some() || !is_kept(rows, document_id, &merged)? {
+        if mark.is_some() || !is_kept(rows, document_id, &merged, &[])? {
             let record = aside_record(rows, document_id, &change.placement, &mut deletes)?;
             let hidden = hide_entries(&merged, record.as_ref()).map_err(invalid)?;
             deletes.extend(hidden.deletes);
@@ -412,16 +412,22 @@ fn seen_delete(
     Ok(Planned::changes(!writes.is_empty(), deletes, writes))
 }
 
-/// Whether an accepted change lies outside of what the deletions had seen.
-fn is_kept(rows: &mut PlanRows, document_id: Ulid, delete: &SeenDelete) -> Step<bool> {
+/// Whether the accepted changes keep the document, with the `new` ones that are not in the log yet.
+fn is_kept(
+    rows: &mut PlanRows,
+    document_id: Ulid,
+    delete: &SeenDelete,
+    new: &[&MetadataEventRecord],
+) -> Step<bool> {
+    let log = accepted_events(rows, document_id)?;
+    Ok(delete.is_overruled(log.iter().chain(new.iter().copied())))
+}
+
+/// The event log of a document.
+pub fn accepted_events(rows: &mut PlanRows, document_id: Ulid) -> Step<Vec<MetadataEventRecord>> {
     let log = rows.scan(EVENT_LOG_KEYSPACE, Some(event_log_prefix(document_id)))?;
-    for (_, event) in log {
-        let event: MetadataEventRecord = postcard::from_bytes(&event).map_err(invalid)?;
-        if delete.seen.misses(&event) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let log = log.iter().map(|(_, event)| postcard::from_bytes(event));
+    Ok(log.collect::<Result<_, _>>().map_err(invalid)?)
 }
 
 /// The registry record of a document that is hidden now: its entry, or the one that lies aside since
@@ -466,19 +472,29 @@ pub struct Returned {
     pub authors: Vec<(Ulid, UserId)>,
 }
 
-/// What comes back with `event`, a change of a hidden document that no deletion had seen, and the
-/// rows that go for it. The record is closed while a change that closes it waits for its projection,
-/// as nobody new may read it until then.
+/// What comes back of a hidden document once `event`, those `accepted` before it in the same
+/// transaction and the log overrule its deletions, and the rows that go for it. The record is closed
+/// while a change that closes it waits for its projection, as nobody new may read it until then.
 pub fn returned_record(
     rows: &mut PlanRows,
     event: &MetadataEventRecord,
+    accepted: &[(DocumentTarget, MetadataEventRecord)],
 ) -> Step<Planned<Returned>> {
     let document_id = event.record.document_id;
+    let is_hidden = graph_record(rows, &event.record.graph_iri)?.is_some();
     let kept = match stored_deletion(rows, document_id)? {
-        Some(MetadataLifecycleRecord::DeleteSeen { delete }) => delete.seen.misses(event),
+        // A change that each deletion had seen decides nothing, so the log is not read for it.
+        Some(MetadataLifecycleRecord::DeleteSeen { delete })
+            if is_hidden && delete.seen.values().any(|seen| seen.misses(event)) =>
+        {
+            let accepted = accepted.iter().map(|(_, accepted)| accepted);
+            let accepted = accepted.filter(|event| event.record.document_id == document_id);
+            let new: Vec<_> = accepted.chain([event]).collect();
+            is_kept(rows, document_id, &delete, &new)?
+        }
         _ => false,
     };
-    if !kept || graph_record(rows, &event.record.graph_iri)?.is_none() {
+    if !kept {
         return Ok(Planned::output(Returned::default()));
     }
     let mark = graph_lifecycle_key(&event.record.graph_iri);
