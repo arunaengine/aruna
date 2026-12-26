@@ -103,16 +103,39 @@ fn stored() -> IoResult {
     )))
 }
 
-fn drained() -> StepPlan {
+fn drained(limit: Option<DrainLimit>) -> StepPlan {
     StepPlan::Ready(RealmPlacementMutation::ReportDrained {
         transition_id: transition_id(),
         bucket: 0,
         reported_by: node(1),
+        limit: limit.map(|limit| postcard::to_allocvec(&limit).unwrap()),
     })
 }
 
+/// The actor of `seed` in the bucket's topic, in one of its series.
+fn actor(seed: u8, series: u32) -> irokle::ActorId {
+    let topic = shard_topic_id(realm(), &placement());
+    let peer = irokle::PeerId::from_bytes(*node(seed).as_bytes());
+    irokle::actor_id_for(topic, peer).in_series(series)
+}
+
+fn clock(numbers: &[(irokle::ActorId, u64)]) -> irokle::ActorClock {
+    let mut clock = irokle::ActorClock::new();
+    for (actor, number) in numbers {
+        clock.observe(*actor, *number);
+    }
+    clock
+}
+
+/// A departing node that was restored once, with its barrier at change 5 of its first series.
 fn draining() -> DrainStepOperation {
-    let transition = transition(vec![node(1)], vec![node(2)]);
+    let mut transition = transition(vec![node(1)], vec![node(2)]);
+    let frontier = clock(&[(actor(1, 0), 5), (actor(2, 0), 9)]);
+    transition.barriers.push(BucketBarrier {
+        bucket: 0,
+        reported_by: node(1),
+        frontier: postcard::to_allocvec(&frontier).unwrap(),
+    });
     let mut operation = DrainStepOperation::new(realm(), &transition, &placement(), node(1));
     assert!(runs_child(operation.first()));
     operation
@@ -204,8 +227,43 @@ fn unrelated_close_refused() {
 
 #[test]
 fn clear_bucket_reported() {
+    // The report names the last change of both series, read once nothing is left to send.
+    let limit = DrainLimit {
+        genesis: irokle::OpId::from_bytes([6; 32]),
+        last: clock(&[(actor(1, 0), 5), (actor(1, 7), 2)]),
+    };
+    let answered = shard_event(ShardNetEvent::Position(Ok(Some(limit.clone()))));
+    let reported = Next::Done(drained(Some(limit)));
+    assert_eq!(positioned().next(answered), Ok(reported));
+    // Without the topic it wrote nothing there, and names no number.
+    for absent in [ShardNetEvent::Position(Ok(None)), ShardNetEvent::NoNetwork] {
+        let reported = positioned().next(shard_event(absent));
+        assert_eq!(reported, Ok(Next::Done(drained(None))));
+    }
+}
+
+/// Runs up to the read of the own position, which follows the last check.
+fn positioned() -> DrainStepOperation {
+    let mut operation = drain_checked();
     let clear = child(Ok::<_, IoError>(None::<DrainBlocker>));
-    assert_eq!(drain_checked().next(clear), Ok(Next::Done(drained())));
+    let topic = shard_topic_id(realm(), &placement());
+    let read = shard_effect(operation.next(clear));
+    assert_eq!(read, ShardNetEffect::OwnPosition(topic));
+    operation
+}
+
+// An unread position leaves the report open, and so does one behind the own barrier: this node was
+// restored and its peers did not give it back yet what it wrote after the backup.
+#[test]
+fn unsure_position_pending() {
+    let behind = DrainLimit {
+        genesis: irokle::OpId::from_bytes([6; 32]),
+        last: clock(&[(actor(1, 0), 4), (actor(1, 7), 9)]),
+    };
+    for answer in [Err("closed".to_string()), Ok(Some(behind))] {
+        let turn = positioned().next(shard_event(ShardNetEvent::Position(answer)));
+        assert_eq!(turn, Ok(Next::Done(StepPlan::Pending)));
+    }
 }
 
 #[test]
@@ -920,7 +978,7 @@ fn queued_bucket_pending() {
 fn ready_steps_submitted() {
     let mut operation = pass(Some(transition(vec![node(1)], vec![node(2)])));
     operation.next(no_expansion()).unwrap();
-    assert!(runs_child(operation.next(step_answer(drained()))));
+    assert!(runs_child(operation.next(step_answer(drained(None)))));
     assert_eq!(operation.stage, PassStage::Submit);
     let failed = child(Ok::<_, IoError>(true));
     assert_eq!(operation.next(failed), Ok(Next::Done(true)));
@@ -1068,7 +1126,10 @@ fn families_checked_last() {
         operation
     };
     let clear = child(Ok::<_, IoError>(None::<DrainBlocker>));
-    assert_eq!(checked().next(clear), Ok(Next::Done(drained())));
+    assert!(matches!(
+        shard_effect(checked().next(clear)),
+        ShardNetEffect::OwnPosition(_)
+    ));
     for blocker in [DrainBlocker::Handover, DrainBlocker::FamilyRow] {
         let blocked = child(Ok::<_, IoError>(Some(blocker)));
         assert_eq!(checked().next(blocked), Ok(Next::Done(StepPlan::Pending)));

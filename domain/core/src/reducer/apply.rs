@@ -47,6 +47,7 @@ impl AdminDocumentState {
                 | AdminDocumentOperation::TransitionBucketForced { .. }
                 | AdminDocumentOperation::TransitionStallReported { .. }
                 | AdminDocumentOperation::TransitionDrainReported { .. }
+                | AdminDocumentOperation::TransitionDrainCounted { .. }
         ) && operation_paths(&event.op)
             .iter()
             .all(|path| self.event_path_stale(event, path));

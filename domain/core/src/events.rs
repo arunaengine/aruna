@@ -921,6 +921,8 @@ pub enum ShardNetEvent {
         digest: [u8; 32],
         cursor: Vec<u8>,
     },
+    /// `None` without the topic's genesis here.
+    Position(Result<Option<crate::structs::placement::transition::DrainLimit>, String>),
     Root(Result<[u8; 32], String>),
     Proof(crate::structs::placement::transition::CompletionProof),
     /// A co-holder's manifest header, or why it was not fetched.

@@ -101,6 +101,7 @@ async fn run_effect(effect: ShardNetEffect, net: &NetHandle) -> ShardNetEvent {
                 cursor,
             }
         }
+        ShardNetEffect::OwnPosition(topic) => ShardNetEvent::Position(net.own_position(topic)),
         ShardNetEffect::FrontierRoot { topic, frontier } => {
             ShardNetEvent::Root(net.shard_frontier_root(topic, &frontier))
         }

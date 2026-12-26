@@ -86,6 +86,7 @@ impl AdminOperationFamily {
             | AdminDocumentOperation::TransitionBucketForced { .. }
             | AdminDocumentOperation::TransitionStallReported { .. }
             | AdminDocumentOperation::TransitionDrainReported { .. }
+            | AdminDocumentOperation::TransitionDrainCounted { .. }
             | AdminDocumentOperation::ConfigComputeSet { .. }
             | AdminDocumentOperation::ConfigFederationSet { .. }
             | AdminDocumentOperation::ConfigPortalSet { .. }
@@ -411,14 +412,19 @@ fn validate_config_shape(event: &AdminDocumentEvent, now_secs: u64) -> Result<()
         }
         AdminDocumentOperation::TransitionBarrierReported {
             reported_by,
-            frontier,
+            frontier: report,
+            ..
+        }
+        | AdminDocumentOperation::TransitionDrainCounted {
+            reported_by,
+            limit: report,
             ..
         } => {
             if *reported_by != event.origin_node_id {
                 return Err("transition report does not come from the node it names".to_string());
             }
-            if frontier.len() > crate::structs::placement::transition::MAX_FRONTIER_BYTES {
-                return Err("transition barrier frontier exceeds its size bound".to_string());
+            if report.len() > crate::structs::placement::transition::MAX_FRONTIER_BYTES {
+                return Err("transition report exceeds its size bound".to_string());
             }
         }
         AdminDocumentOperation::TransitionStallReported {
@@ -632,6 +638,7 @@ pub fn coalescible_config_op(op: &AdminDocumentOperation) -> bool {
             | AdminDocumentOperation::TransitionBucketForced { .. }
             | AdminDocumentOperation::TransitionStallReported { .. }
             | AdminDocumentOperation::TransitionDrainReported { .. }
+            | AdminDocumentOperation::TransitionDrainCounted { .. }
     )
 }
 
@@ -670,6 +677,7 @@ pub fn config_mutation_allowed(op: &AdminDocumentOperation) -> bool {
             | AdminDocumentOperation::TransitionBucketForced { .. }
             | AdminDocumentOperation::TransitionStallReported { .. }
             | AdminDocumentOperation::TransitionDrainReported { .. }
+            | AdminDocumentOperation::TransitionDrainCounted { .. }
             | AdminDocumentOperation::ConfigComputeSet { .. }
             | AdminDocumentOperation::ConfigFederationSet { .. }
             | AdminDocumentOperation::ConfigPortalSet { .. }

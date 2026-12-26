@@ -877,6 +877,27 @@ impl Turnovers {
         );
     }
 
+    /// Node `seed` reports that its history in the bucket ends with change `number`.
+    fn leave(&mut self, id: Ulid, seed: u8, number: u64) {
+        let limit = postcard::to_allocvec(&history_end(seed, number)).unwrap();
+        self.report(
+            seed,
+            AdminDocumentOperation::TransitionDrainCounted {
+                transition_id: id,
+                bucket: 0,
+                reported_by: node(seed),
+                limit,
+            },
+        );
+    }
+
+    /// The limits of the bucket, checked to be the only ones.
+    fn limits(&self) -> BTreeMap<NodeId, DrainLimit> {
+        let mut limits = self.state.drain_limits();
+        assert!(limits.iter().all(|(bucket, _)| *bucket == moved_bucket()));
+        limits.pop().map(|(_, limits)| limits).unwrap_or_default()
+    }
+
     fn config(&self) -> RealmConfigDocument {
         let mut config = RealmConfigDocument::new(realm_id(), Vec::new(), 3);
         overlay_placement(&mut config, &self.state, self.now_ms);
@@ -888,6 +909,15 @@ impl Turnovers {
         let membership = bucket_membership(&self.config(), &moved_bucket(), self.now_ms);
         assert_eq!(membership.members, membership.publishers);
         membership.members.into_iter().collect()
+    }
+}
+
+fn history_end(seed: u8, number: u64) -> DrainLimit {
+    let mut last = irokle::ActorClock::new();
+    last.observe(irokle::ActorId::from_bytes([seed; 32]), number);
+    DrainLimit {
+        genesis: irokle::OpId::from_bytes([1; 32]),
+        last,
     }
 }
 
@@ -965,4 +995,49 @@ fn earlier_id_succeeds() {
     // The departing holders close the epoch they held, which must not be the one writes use now.
     let closed = record.plan.buckets[0].predecessor_epoch;
     assert!(write_generation(&config, &moved_bucket()).is_some_and(|epoch| epoch > closed));
+}
+
+// What a leaving node reported is known after the config dropped the transition. The number of the
+// first time does not hold the node back once it has the bucket again, nor while it leaves anew.
+#[test]
+fn limits_outlast_release() {
+    let ids = [1, 2, 3].map(|id| Ulid::from_parts(9_000 + id, 0));
+    let mut turnovers = Turnovers::new(&[1, 2]);
+    turnovers.turn_over(ids[0], &[1, 2], &[2, 3]);
+    assert_eq!(turnovers.limits(), BTreeMap::new(), "nobody reported yet");
+    turnovers.leave(ids[0], 1, 5);
+    turnovers.now_ms += Turnovers::GRACE_MS;
+    assert!(turnovers.config().placement_transitions.is_empty());
+    let first = BTreeMap::from([(node(1), history_end(1, 5))]);
+    assert_eq!(turnovers.limits(), first);
+
+    turnovers.turn_over(ids[1], &[2, 3], &[1, 2]);
+    assert_eq!(turnovers.limits(), BTreeMap::new());
+    turnovers.leave(ids[1], 3, 7);
+    let third = BTreeMap::from([(node(3), history_end(3, 7))]);
+    assert_eq!(turnovers.limits(), third);
+
+    turnovers.turn_over(ids[2], &[1, 2], &[2, 3]);
+    assert_eq!(turnovers.limits(), BTreeMap::new());
+    turnovers.leave(ids[2], 1, 9);
+    let again = BTreeMap::from([(node(1), history_end(1, 9))]);
+    assert_eq!(turnovers.limits(), again);
+}
+
+// A report without a number, as earlier releases stored it, still ends the retention. It sets no
+// limit, and a report to a transition that lost against a rival of the same epoch sets none either.
+#[test]
+fn only_numbers_limit() {
+    let (won, lost) = (Ulid::from_parts(8_000, 0), Ulid::from_parts(9_000, 0));
+    let mut turnovers = Turnovers::new(&[1, 2]);
+    turnovers.turn_over(won, &[1, 2], &[2, 3]);
+    turnovers.epoch -= 1;
+    turnovers.turn_over(lost, &[1, 2], &[2, 3]);
+    turnovers.leave(lost, 1, 5);
+    assert_eq!(turnovers.limits(), BTreeMap::new());
+
+    turnovers.drain(won, 1);
+    turnovers.now_ms += Turnovers::GRACE_MS;
+    assert_eq!(turnovers.members(), nodes_of(&[2, 3]));
+    assert_eq!(turnovers.limits(), BTreeMap::new());
 }

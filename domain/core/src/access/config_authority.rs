@@ -183,6 +183,7 @@ pub fn validate_config_authority(
             AdminDocumentOperation::TransitionBarrierReported { reported_by, .. }
             | AdminDocumentOperation::TransitionStallReported { reported_by, .. }
             | AdminDocumentOperation::TransitionDrainReported { reported_by, .. }
+            | AdminDocumentOperation::TransitionDrainCounted { reported_by, .. }
                 if *reported_by == event.origin_node_id
         ) || matches!(
             &event.op,
@@ -275,6 +276,12 @@ fn report_participation(
             transition_id,
             bucket,
             reported_by,
+        }
+        | AdminDocumentOperation::TransitionDrainCounted {
+            transition_id,
+            bucket,
+            reported_by,
+            ..
         } => (*transition_id, *bucket, *reported_by, Role::Departing),
         _ => return ReportParticipation::NotReport,
     };

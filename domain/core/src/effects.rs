@@ -1138,6 +1138,8 @@ pub enum ShardNetEffect {
         frontier: irokle::ActorClock,
     },
     SignProof(ProofClaim),
+    /// Where this node's own history in the topic ends.
+    OwnPosition(irokle::TopicId),
     FetchManifest {
         peer: NodeId,
         realm_id: RealmId,

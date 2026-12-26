@@ -29,7 +29,7 @@ use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::{PlacementRef, shard_for_subject};
 use aruna_core::structs::placement::transition::{
-    PlacementTransition, ProofClaim, TransitionLimits, TransitionStatus,
+    DrainLimit, PlacementTransition, ProofClaim, TransitionLimits, TransitionStatus,
 };
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{Key, KeySpace};
@@ -355,6 +355,8 @@ struct DrainStepOperation {
     held: bool,
     /// The check of a bucket that holds job families, after the one of the document outbox.
     families: Option<FamilyBlockerOperation>,
+    /// The frontier this node reported as its barrier; empty if a forced cutover did without.
+    barrier: irokle::ActorClock,
     stage: DrainStage,
 }
 
@@ -364,6 +366,7 @@ enum DrainStage {
     Topic,
     Forget,
     Blocker,
+    Position,
 }
 
 impl Operation for DrainStepOperation {
@@ -428,13 +431,10 @@ impl Operation for DrainStepOperation {
                         if let Some(families) = self.families.take() {
                             return Ok(Next::Call(IoCall::child(families)));
                         }
-                        return Ok(Next::Done(StepPlan::Ready(
-                            RealmPlacementMutation::ReportDrained {
-                                transition_id: self.transition_id,
-                                bucket: self.placement.shard,
-                                reported_by: self.local,
-                            },
-                        )));
+                        // Read last: until here a queued change could still get a number.
+                        self.stage = DrainStage::Position;
+                        let topic = shard_topic_id(self.realm_id, &self.placement);
+                        return Ok(Next::Call(shard_call(ShardNetEffect::OwnPosition(topic))));
                     }
                     Ok(Some(blocker)) => format!("{blocker:?}"),
                     Err(error) => error.to_string(),
@@ -447,6 +447,20 @@ impl Operation for DrainStepOperation {
                 );
                 Ok(Next::Done(StepPlan::Pending))
             }
+            DrainStage::Position => Ok(Next::Done(match shard_answer(result)? {
+                ShardNetEvent::Position(Ok(Some(limit))) if self.is_complete(&limit) => {
+                    let limit = postcard::to_allocvec(&limit);
+                    self.report(Some(
+                        limit.map_err(|error| IoError::Codec(error.to_string()))?,
+                    ))
+                }
+                // A node without the topic has no history there that could end.
+                ShardNetEvent::Position(Ok(None)) | ShardNetEvent::NoNetwork => self.report(None),
+                answer => {
+                    debug!(?answer, "Transition drain cannot name its last change yet");
+                    StepPlan::Pending
+                }
+            })),
         }
     }
 }
@@ -467,8 +481,33 @@ impl DrainStepOperation {
             closed: bucket.map(|bucket| bucket.predecessor_epoch),
             held: false,
             families: None,
+            barrier: (transition.barriers.iter())
+                .find(|barrier| barrier.bucket == placement.shard && barrier.reported_by == local)
+                .and_then(|barrier| postcard::from_bytes(&barrier.frontier).ok())
+                .unwrap_or_default(),
             stage: DrainStage::Close,
         }
+    }
+
+    /// Whether `limit` covers what this node said it had written before the cutover. One restored
+    /// from an earlier backup lacks some of it until its peers gave it back.
+    fn is_complete(&self, limit: &DrainLimit) -> bool {
+        let topic = shard_topic_id(self.realm_id, &self.placement);
+        let own = irokle::PeerId::from_bytes(*self.local.as_bytes());
+        (self
+            .barrier
+            .iter()
+            .filter(|(actor, _)| actor.belongs_to(topic, own)))
+        .all(|(actor, number)| limit.last.get(actor) >= *number)
+    }
+
+    fn report(&self, limit: Option<Vec<u8>>) -> StepPlan {
+        StepPlan::Ready(RealmPlacementMutation::ReportDrained {
+            transition_id: self.transition_id,
+            bucket: self.placement.shard,
+            reported_by: self.local,
+            limit,
+        })
     }
 
     fn blocker(&mut self) -> Next<StepPlan> {

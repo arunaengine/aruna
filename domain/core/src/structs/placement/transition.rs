@@ -22,7 +22,7 @@ pub const TRANSITION_GRACE_MS: u64 = 3_600_000;
 /// A transition still incomplete after this long is surfaced to operators. It
 /// is a health signal only: nothing about the record changes.
 pub const TRANSITION_OVERDUE_MS: u64 = 86_400_000;
-/// Upper bound on a reported barrier frontier: a postcard `ActorClock` is tens
+/// Upper bound on a reported barrier frontier or drain limit: a postcard `ActorClock` is tens
 /// of bytes per actor, so this covers realms far beyond current scale.
 pub const MAX_FRONTIER_BYTES: usize = 65_536;
 /// Upper bound on a stall or force reason; reasons are diagnostics.
@@ -286,6 +286,14 @@ pub struct StallReport {
 pub struct BucketDrain {
     pub bucket: u32,
     pub reported_by: NodeId,
+}
+
+/// Where a departing holder's own history in a bucket's topic ends: its last number in each of its
+/// series, on the lineage that `genesis` starts. Everyone counts its changes up to exactly there.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct DrainLimit {
+    pub genesis: irokle::OpId,
+    pub last: irokle::ActorClock,
 }
 
 /// One transition of a strategy's buckets from their activated map to a target
