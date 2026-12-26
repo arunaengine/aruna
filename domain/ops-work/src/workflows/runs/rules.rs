@@ -7,14 +7,15 @@ use std::collections::BTreeSet;
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::BLOB_VERSIONS_KEYSPACE;
+use aruna_core::keyspaces::{BLOB_VERSIONS_KEYSPACE, S3_BUCKET_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
 use aruna_core::operation::Operation;
+use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, run_key};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::{
     MAX_POLICY_REFS, PlacementPolicyError, PlacementPolicyRef,
 };
-use aruna_core::structs::storage::blob::{BlobVersion, BlobVersionState, VersionKey};
+use aruna_core::structs::storage::blob::{BlobVersion, BlobVersionState, BucketInfo, VersionKey};
 use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::types::GroupId;
 use aruna_ops_identity::placement::policy::gate::{
@@ -25,6 +26,7 @@ use aruna_ops_identity::placement::policy::read::ReadPolicyError;
 use ulid::Ulid;
 
 use super::data::{ObjectAccessOperation, address_of, bucket_answer};
+use super::{RunChange, changed, start_call};
 use crate::workflows::CatalogError;
 
 /// What brings rules into a run, as a refusal names it, with the rules.
@@ -260,7 +262,135 @@ impl StartRulesOperation {
     }
 }
 
-/// The answer of a [`StartRulesOperation`] child.
+#[derive(Debug, PartialEq)]
+enum AddStep {
+    Stored,
+    Check,
+    Change,
+}
+
+/// Adds the rules of files to the set of a going run before the run sees any of their content, and
+/// refuses the files when this node may not keep them all. Answers the set as it is then stored.
+#[derive(Debug, PartialEq)]
+pub(crate) struct AddRulesOperation {
+    run: WorkflowRunRecord,
+    files: Vec<Carrier>,
+    /// The rules of all these files.
+    rules: Vec<PlacementPolicyRef>,
+    step: AddStep,
+}
+
+type AddNext = Result<Next<Vec<PlacementPolicyRef>>, CatalogError>;
+
+impl Operation for AddRulesOperation {
+    type Output = Vec<PlacementPolicyRef>;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> AddNext {
+        self.rules = join_carriers(&self.files)?;
+        let mut reads = vec![(WORKFLOW_RUN_KEYSPACE, run_key(self.run.run_id))];
+        if let Some(output) = self.run.output.as_ref() {
+            reads.push((S3_BUCKET_KEYSPACE, output.bucket.as_bytes().into()));
+        }
+        self.step = AddStep::Stored;
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> AddNext {
+        match std::mem::replace(&mut self.step, AddStep::Change) {
+            AddStep::Stored => {
+                let mut rows = result.values()?.into_iter();
+                let run = rows.next().flatten().ok_or(CatalogError::NotFound)?;
+                let known = WorkflowRunRecord::from_bytes(&run)?.storage_rules;
+                if self.rules.iter().all(|rule| known.contains(rule)) {
+                    return Ok(Next::Done(known));
+                }
+                let bucket = (rows.next().flatten())
+                    .map(|row| BucketInfo::from_bytes(&row))
+                    .transpose()?;
+                let mut carriers = std::mem::take(&mut self.files);
+                carriers.push(("a file that the run read before".to_owned(), known));
+                if let (Some(info), Some(output)) = (bucket, &self.run.output) {
+                    carriers.push((bucket_name(&output.bucket), info.placement_policies));
+                }
+                let node = (self.run.node_id, self.run.realm_id);
+                self.step = AddStep::Check;
+                let check = CheckRulesOperation::new(node, self.run.group_id, carriers);
+                Ok(Next::Call(IoCall::child(check)))
+            }
+            AddStep::Check => {
+                result.child::<(), CatalogError>()??;
+                let change = RunChange::Rules(std::mem::take(&mut self.rules));
+                let (run_id, attempt) = (self.run.run_id, Some(self.run.attempts));
+                Ok(Next::Call(start_call(run_id, attempt, vec![change])))
+            }
+            AddStep::Change => Ok(Next::Done(changed(result)?.storage_rules)),
+        }
+    }
+
+    fn expected_error(error: &CatalogError) -> bool {
+        CheckRulesOperation::expected_error(error)
+    }
+}
+
+impl AddRulesOperation {
+    pub(crate) fn new(run: &WorkflowRunRecord, files: Vec<Carrier>) -> Self {
+        Self {
+            run: run.clone(),
+            files,
+            rules: Vec::new(),
+            step: AddStep::Stored,
+        }
+    }
+
+    /// The check of files before their content is read; `None` when the run holds their rules.
+    pub(crate) fn before(run: &WorkflowRunRecord, files: Vec<Carrier>) -> Option<IoCall> {
+        let mut rules = files.iter().flat_map(|(_, rules)| rules);
+        let known = rules.all(|rule| run.storage_rules.contains(rule));
+        (!known).then(|| IoCall::child(Self::new(run, files)))
+    }
+}
+
+/// The reason with the file, the rule and the node, and what the caller can do about it. `name`
+/// says what brings a rule into the run, or any rule at all.
+pub(crate) fn refusal<'a>(
+    node: NodeId,
+    name: impl Fn(Option<&Ulid>) -> &'a str,
+    error: PolicyGateError,
+) -> CatalogError {
+    let carried = |rule: Option<&Ulid>| match rule {
+        Some(rule) => format!("{} has the storage rule {rule}", name(Some(rule))),
+        None => format!("{} has storage rules", name(None)),
+    };
+    let way_out = "write the results to a bucket on a node that all rules allow, or run the \
+                   workflow without that file";
+    match error {
+        PolicyGateError::Denied { policy_ids } => CatalogError::StorageRules(format!(
+            "{}, which does not allow node {node}, where the run keeps its files; {way_out}",
+            carried(policy_ids.first())
+        )),
+        PolicyGateError::ForeignPolicy { policy_id } => CatalogError::StorageRules(format!(
+            "{} of another group, which allows no files in the buckets of this group on node \
+             {node}; run the workflow in the group of the rule, or without that file",
+            carried(Some(&policy_id))
+        )),
+        PolicyGateError::NoSubject => CatalogError::StorageRules(format!(
+            "{}, and node {node} takes no files with storage rules; {way_out}",
+            carried(None)
+        )),
+        PolicyGateError::Unavailable { policy_ids } => CatalogError::Unavailable(format!(
+            "{}, which node {node} could not load; try again later",
+            carried(policy_ids.first())
+        )),
+        PolicyGateError::AdmissionStopped => CatalogError::Unavailable(format!(
+            "{}, and node {node} takes no such files right now; try again later",
+            carried(None)
+        )),
+        error => CatalogError::Storage(error.to_string()),
+    }
+}
+
+/// The answer of a [`StartRulesOperation`] or [`AddRulesOperation`] child.
 pub(crate) fn rules_answer(result: IoResult) -> Result<Vec<PlacementPolicyRef>, CatalogError> {
     result.child::<Vec<PlacementPolicyRef>, CatalogError>()?
 }
@@ -293,3 +423,7 @@ fn join_carriers(carriers: &[Carrier]) -> Result<Vec<PlacementPolicyRef>, Catalo
 fn file_name(file: &VersionKey) -> String {
     format!("the file {}", address_of(&file.bucket, &file.key, None))
 }
+
+#[cfg(test)]
+#[path = "rules_tests.rs"]
+mod tests;
