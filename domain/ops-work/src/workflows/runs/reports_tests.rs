@@ -18,6 +18,7 @@ use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use super::super::admit::PinnedInput;
 use super::super::events::{ReadEventsOperation, time_text};
 use super::super::log::AppendLogOperation;
 use super::super::provenance::{
@@ -25,7 +26,7 @@ use super::super::provenance::{
     WriteProvenanceOperation, action_id, crate_json, status,
 };
 use super::super::run::{ApplyEventOperation, FinishRunOperation};
-use super::super::tests::{Runs, encrypt, runs, task};
+use super::super::tests::{Runs, encrypt, runs, seed_object, task};
 use super::super::{ChangeRunOperation, RunChange, RunTasksOperation};
 use super::{
     CompareRunsOperation, RunChangesOperation, RunReportOperation, RunTimeOperation,
@@ -464,6 +465,96 @@ async fn checks_here_pin() {
     assert_eq!(
         denied["changes"][0]["summary"], "the input is no longer readable",
         "{denied}"
+    );
+}
+
+// Versioned file addresses in values are checked once, after inputs_json, leaving other nodes out.
+#[tokio::test]
+async fn checks_value_pins() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.clone();
+    let here = runs.fixture.node;
+    let origin = aruna_ops_identity::testing::node(9);
+    let reads_old = Ulid::from_bytes([11; 16]);
+    let reads_new = Ulid::from_bytes([12; 16]);
+    let extra_old = Ulid::from_bytes([13; 16]);
+    let extra_new = Ulid::from_bytes([14; 16]);
+    let shared_old = Ulid::from_bytes([15; 16]);
+    let shared_new = Ulid::from_bytes([16; 16]);
+    let dir_ver = Ulid::from_bytes([17; 16]);
+    let remote_ver = Ulid::from_bytes([18; 16]);
+    seed_object(&runs, "results", "reads.txt", reads_old).await;
+    seed_object(&runs, "results", "extra.txt", extra_old).await;
+    seed_object(&runs, "results", "shared.txt", shared_old).await;
+    seed_object(&runs, "results", "dir/a.txt", dir_ver).await;
+
+    let mut request = runs.request(
+        None,
+        json!({
+            "dir": "aruna://results/dir/",
+            "nested": {"extra": "s3://results/extra.txt"},
+            "reads": "aruna://results/reads.txt",
+            "same": "aruna://results/shared.txt",
+            "second": "s3://results/reads.txt",
+        }),
+    );
+    request.inputs = vec![PinnedInput {
+        name: "shared".into(),
+        bucket: "results".into(),
+        key: "shared.txt".into(),
+        version_id: shared_old,
+        source_node_id: None,
+    }];
+    request.inputs_json = Some(
+        json!({
+            "shared": {
+                "bucket": "results",
+                "key": "shared.txt",
+                "version_id": shared_old.to_string(),
+            }
+        })
+        .to_string(),
+    );
+    let mut run = runs.start(&alice, request).await.unwrap().record;
+    let mut values: Value = serde_json::from_str(&run.values_json).unwrap();
+    values["remote"] = json!(format!(
+        "aruna://results/remote.txt?version={remote_ver}&node={origin}"
+    ));
+    run.values_json = values.to_string();
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(run.run_id).to_vec(),
+        run.to_bytes().unwrap(),
+    )
+    .await;
+
+    seed_object(&runs, "results", "reads.txt", reads_new).await;
+    seed_object(&runs, "results", "extra.txt", extra_new).await;
+    seed_object(&runs, "results", "shared.txt", shared_new).await;
+
+    let changes = drive(RunChangesOperation::new(&alice, here, run.run_id), context)
+        .await
+        .unwrap();
+    assert_eq!(changes["changed"], true, "{changes}");
+    let list = changes["changes"].as_array().unwrap();
+    let fields: Vec<&str> = list
+        .iter()
+        .filter_map(|item| item["field"].as_str())
+        .collect();
+    assert_eq!(
+        fields,
+        vec!["inputs.shared", "values.nested.extra", "values.reads"],
+        "{changes}"
+    );
+    assert_eq!(
+        list[2]["before"],
+        format!("s3://results/reads.txt@{reads_old}")
+    );
+    assert_eq!(
+        list[2]["after"],
+        format!("s3://results/reads.txt@{reads_new}")
     );
 }
 

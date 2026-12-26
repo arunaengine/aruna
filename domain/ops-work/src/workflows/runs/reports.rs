@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
@@ -709,10 +709,7 @@ impl RunChangesOperation {
         record: WorkflowRunRecord,
         recorded: Option<Value>,
     ) -> Result<Next<Value>, CatalogError> {
-        let pending = match record.inputs_json.as_deref() {
-            Some(text) => pins_of(&crate::workflows::from_text(text)?)?,
-            None => Vec::new(),
-        };
+        let pending = change_pins(&record)?;
         let read = GetVersionOperation::new(&self.auth, record.workflow_id, record.version);
         let found = Found {
             record,
@@ -853,12 +850,64 @@ impl Operation for RunChangesOperation {
 }
 
 fn input_change(pin: &PinnedInput, current: Option<Ulid>, summary: &str) -> Value {
+    let field = match pin.name.is_empty() {
+        true => format!("s3://{}/{}", pin.bucket, pin.key),
+        false => pin.name.clone(),
+    };
     json!({
-        "field": format!("inputs.{}", pin.name),
+        "field": field,
         "before": format!("s3://{}/{}@{}", pin.bucket, pin.key, pin.version_id),
         "after": current.map(|version| format!("s3://{}/{}@{version}", pin.bucket, pin.key)),
         "summary": summary,
     })
+}
+
+fn change_pins(record: &WorkflowRunRecord) -> Result<Vec<PinnedInput>, CatalogError> {
+    let mut pins = Vec::new();
+    if let Some(text) = record.inputs_json.as_deref() {
+        for mut pin in pins_of(&crate::workflows::from_text(text)?)? {
+            if !pin.name.is_empty() {
+                pin.name = format!("inputs.{}", pin.name);
+            }
+            pins.push(pin);
+        }
+    }
+    if let Ok(values) = serde_json::from_str::<Value>(&record.values_json) {
+        value_pins(&values, "values", &mut pins);
+    }
+    let mut seen = BTreeSet::new();
+    pins.retain(|pin| {
+        let holder = pin.source_node_id.unwrap_or(record.node_id);
+        seen.insert((holder, pin.bucket.clone(), pin.key.clone(), pin.version_id))
+    });
+    Ok(pins)
+}
+
+fn value_pins(value: &Value, path: &str, out: &mut Vec<PinnedInput>) {
+    match value {
+        Value::String(text) if text.starts_with("aruna://") || text.starts_with("s3://") => {
+            if let Ok((bucket, key, Some(version_id), source_node_id)) =
+                super::data::parse_address(text)
+            {
+                let name = path.to_owned();
+                out.push(PinnedInput {
+                    name,
+                    bucket,
+                    key,
+                    version_id,
+                    source_node_id,
+                });
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .for_each(|(i, item)| value_pins(item, &format!("{path}.{i}"), out)),
+        Value::Object(map) => map
+            .iter()
+            .for_each(|(key, item)| value_pins(item, &format!("{path}.{key}"), out)),
+        _ => {}
+    }
 }
 
 /// A newer version of the workflow, and images that ran at another pin than the version holds.
