@@ -26,7 +26,9 @@ use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{StagingJobCheckpoint, StagingJobError};
 use aruna_core::structs::execution::job::local::job_record_key;
 use aruna_core::structs::execution::job::rows::ClaimGuard;
-use aruna_core::structs::execution::source_access::{ObservationMatch, SourceMetadata};
+use aruna_core::structs::execution::source_access::{
+    DigestOrigin, ObservationMatch, SourceMetadata,
+};
 use aruna_core::structs::execution::source_connector::SourceConnector;
 use aruna_core::structs::execution::staging::{
     SourceMirror, StagingStrategy, VersionSourceBinding,
@@ -527,7 +529,14 @@ fn same_observation(
     entry: &PageEntry,
     (source, stored): (&VersionSourceBinding, &SourceMetadata),
 ) -> bool {
-    if stored.compare(&entry.observation) == ObservationMatch::Same {
+    // A checksum that is supplied now and not stored yet has to be recorded.
+    let known = (entry.observation.digests.iter())
+        .filter(|(_, digest)| digest.origin == DigestOrigin::Manifest)
+        .all(|(algorithm, digest)| {
+            let held = stored.digests.get(algorithm);
+            held.is_some_and(|held| (held.scope, &held.digest) == (digest.scope, &digest.digest))
+        });
+    if known && stored.compare(&entry.observation) == ObservationMatch::Same {
         return true;
     }
     // A changed connector endpoint or root binds the file anew, so it is no longer unchanged.

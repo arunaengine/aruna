@@ -426,6 +426,28 @@ fn replay_counts_once() {
     assert_eq!((result.registered, result.unchanged), (0, 1));
 }
 
+// A checksum that is supplied later is recorded once, although the file is unchanged.
+#[test]
+fn manifest_updates_reference() {
+    use aruna_core::structs::checksum::ChecksumAlgorithm;
+    use aruna_core::structs::execution::source_access::{DigestOrigin, DigestScope, SourceDigest};
+    let mut file = entry("a");
+    let before = reference(&file.source_path, file.observation.clone(), true);
+    let digest = SourceDigest {
+        digest: vec![1; 32],
+        scope: DigestScope::FullObject,
+        origin: DigestOrigin::Manifest,
+    };
+    (file.observation.digests).insert(ChecksumAlgorithm::Sha256, digest);
+    let after = reference(&file.source_path, file.observation.clone(), true);
+    for (held, versions) in [(before, 1), (after, 0)] {
+        let mut operation = PageImportOperation::new(input(vec![file.clone()]));
+        let heads = vec![head(Ulid::from_parts(JOB_CREATED_MS - 1, 1))];
+        let writes = run_to_writes(&mut operation, heads, Some(vec![held]));
+        assert_eq!(rows_in(&writes, BLOB_VERSIONS_KEYSPACE), versions);
+    }
+}
+
 /// Prepares the rows of `entries` in a read snapshot where no key has a head yet.
 fn prepare(entries: Vec<PageEntry>) -> PreparedRows {
     let count = entries.len();
