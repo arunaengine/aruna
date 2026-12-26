@@ -512,6 +512,25 @@ async fn names_heads_relatively() {
     assert!(head("notes/a/b.txt", false).is_none());
     assert!(head("other/b.txt", true).is_none());
     assert!(head("notes/closed/b.txt", true).is_none());
+    // The next page starts after the last file that was named, as the device judges only up to it.
+    let after = |keys: &[&str]| {
+        let page = ListVersionsResult {
+            items: keys.iter().map(|key| version(key, true)).collect(),
+            common_prefixes: Vec::new(),
+            is_truncated: true,
+            next_key_marker: keys.last().map(ToString::to_string),
+            next_version_marker: Some(Ulid::nil()),
+        };
+        next_cursor(page, &access).map(|cursor| (cursor.key, cursor.version_id))
+    };
+    let (open, closed) = ("notes/a.txt".to_string(), "notes/closed/z".to_string());
+    let marker = Some(Ulid::nil());
+    assert_eq!(after(&[&open, "notes/b"]), Some(("notes/b".into(), marker)));
+    assert_eq!(
+        after(&[&open, "notes/closed/a", &closed]),
+        Some((open, None))
+    );
+    assert_eq!(after(&["notes/closed/a", &closed]), Some((closed, marker)));
 }
 
 #[test]

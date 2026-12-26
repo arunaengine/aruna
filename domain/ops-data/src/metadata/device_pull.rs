@@ -680,11 +680,7 @@ impl Operation for ListHeadsOperation {
                 let heads = (listed.items.iter())
                     .filter_map(|item| head_of(item, &self.prefix, access))
                     .collect();
-                let next = listed.is_truncated.then(|| SyncListCursor {
-                    key: listed.next_key_marker.unwrap_or_default(),
-                    version_id: listed.next_version_marker,
-                });
-                let page = SyncVersionPage::new(heads, next);
+                let page = SyncVersionPage::new(heads, next_cursor(listed, access));
                 Ok(Next::Done(page.map_err(|error| {
                     SyncRefusal::Invalid(error.to_string())
                 })?))
@@ -801,14 +797,10 @@ impl Operation for SetHeadsOperation {
                     .iter()
                     .filter_map(|item| head_of(item, &prefix, &self.access));
                 self.heads.extend(heads);
-                if listed.is_truncated {
-                    let next = SyncListCursor {
-                        key: listed.next_key_marker.unwrap_or_default(),
-                        version_id: listed.next_version_marker,
-                    };
-                    return self.page(Some(next));
+                match next_cursor(listed, &self.access) {
+                    Some(next) => self.page(Some(next)),
+                    None => self.range(),
                 }
-                self.range()
             }
             SetStage::Holder => {
                 let config = result
@@ -1144,6 +1136,27 @@ fn pull_fence(request: &SyncPull) -> Result<FenceRows, SyncRefusal> {
 /// directory with the same leading characters is not listed too.
 fn listing_prefix(prefix: &str) -> String {
     format!("{}/", prefix.trim_end_matches('/'))
+}
+
+/// Where the page after `listed` starts: after its last key that the owner may read, because the
+/// device judges its own files only up to the last name it got. A page without one goes on as is.
+fn next_cursor(listed: ListVersionsResult, access: &BucketAccess) -> Option<SyncListCursor> {
+    let marker = listed.is_truncated.then_some(SyncListCursor {
+        key: listed.next_key_marker.unwrap_or_default(),
+        version_id: listed.next_version_marker,
+    })?;
+    let readable = |key: &String| access.allows(Some(key), &Permission::READ);
+    if readable(&marker.key) {
+        return Some(marker);
+    }
+    let mut keys = listed.items.into_iter().rev().map(|item| match item {
+        ListVersionsItem::Version { key, .. } | ListVersionsItem::DeleteMarker { key, .. } => key,
+    });
+    let after = |key| SyncListCursor {
+        key,
+        version_id: None,
+    };
+    Some(keys.find(readable).map_or(marker, after))
 }
 
 /// One current head that the owner may read, named relative to the requested prefix. Only the
