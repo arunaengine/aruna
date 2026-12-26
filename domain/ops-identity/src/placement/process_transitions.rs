@@ -1041,9 +1041,11 @@ impl ExpansionsOperation {
             let mut own = transitions
                 .iter()
                 .filter(|t| t.plan.strategy_id == strategy_id);
-            // Onboarding owns the first expansion; requiring its record prevents
-            // duplicate issuance.
-            if own.clone().next().is_none() || own.any(|t| !t.is_terminal()) {
+            // Onboarding owns the first expansion; requiring its record prevents duplicate
+            // issuance. A finished one leaves only the higher epoch after its grace.
+            let first = (config.activation(&strategy_id, 0))
+                .is_none_or(|activation| activation.activation_epoch <= 1);
+            if own.clone().next().is_none() && first || own.any(|t| !t.is_terminal()) {
                 continue;
             }
             let Ok(buckets) = expansion_buckets(&config, strategy_id, epoch) else {
