@@ -370,7 +370,10 @@ fn change_run(
             Ok(())
         }
         RunChange::CrateId(document_id) => {
-            record.provenance_document_id.get_or_insert(document_id);
+            // A publication that ended meanwhile, as a failed one, makes no document any more.
+            if record.provenance_status.is_none() {
+                record.provenance_document_id.get_or_insert(document_id);
+            }
             Ok(())
         }
         RunChange::Provenance {

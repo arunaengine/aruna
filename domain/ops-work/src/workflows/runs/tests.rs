@@ -1612,6 +1612,18 @@ pub(super) fn changed_task(record: &WorkflowRunRecord, state: RunState) -> Workf
     )
 }
 
+// Two ends of a run may publish its crate; an id that comes after a failed one names no document.
+#[test]
+fn late_crate_unlinked() {
+    let mut run = sample_run();
+    run.state = RunState::Succeeded;
+    run.provenance_crate = true;
+    run.provenance_status = Some("failed".into());
+    let claim = RunChange::CrateId(Ulid::from_bytes([7; 16]));
+    super::change_run(&mut run, claim, 1, &mut Vec::new()).unwrap();
+    assert_eq!(run.crate_document(), None);
+}
+
 pub(super) fn sample_run() -> WorkflowRunRecord {
     WorkflowRunRecord {
         run_id: Ulid::from_bytes([3; 16]),
