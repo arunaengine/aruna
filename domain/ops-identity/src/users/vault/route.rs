@@ -417,13 +417,15 @@ enum CheckedStage {
     Retry,
 }
 
-/// Runs a local vault append; when a delete finds nothing saved here, checks peer holders
-/// before returning empty so a returning holder never drops heads a peer still serves.
+/// Runs a local vault append; a delete looks at the peer holders first, so a returning holder
+/// also deletes saves that did not reach it yet.
 #[derive(Debug, PartialEq)]
 struct CheckedAppendOperation {
     config: AppendVaultConfig,
     auth_token: Option<AuthToken>,
     stage: CheckedStage,
+    /// The heads a delete found here, and whether one of them is a save.
+    local: (Vec<Ulid>, bool),
 }
 
 impl Operation for CheckedAppendOperation {
@@ -437,8 +439,13 @@ impl Operation for CheckedAppendOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<VaultAppended>, AppendVaultError> {
         match self.stage {
             CheckedStage::Local => match result.child::<VaultAppended, AppendVaultError>()? {
-                Err(AppendVaultError::CheckPeers { holders }) => {
+                Err(AppendVaultError::CheckPeers {
+                    holders,
+                    heads,
+                    saved,
+                }) => {
                     self.stage = CheckedStage::Peers;
+                    self.local = (heads, saved);
                     let read = ReadVaultConfig {
                         node_id: self.config.node_id,
                         realm_id: self.config.realm_id,
@@ -455,15 +462,20 @@ impl Operation for CheckedAppendOperation {
                 outcome => Ok(Next::Done(outcome?)),
             },
             CheckedStage::Peers => {
-                let heads = result
-                    .child::<Vec<VaultRevision>, ReadVaultError>()?
-                    .map_err(|error| match error {
-                        ReadVaultError::Denied => AppendVaultError::PeerDenied,
-                        other => AppendVaultError::PeerUnavailable(other.to_string()),
-                    })?;
-                let saved = heads.iter().any(|head| head.payload.is_some());
-                let observed = heads.into_iter().filter(|_| saved);
-                let observed = observed.map(|head| head.revision_id).collect();
+                let (mut observed, mut saved) = std::mem::take(&mut self.local);
+                match result.child::<Vec<VaultRevision>, ReadVaultError>()? {
+                    Ok(heads) => {
+                        saved |= heads.iter().any(|head| head.payload.is_some());
+                        observed.extend(heads.iter().map(|head| head.revision_id));
+                    }
+                    // What is saved here is deleted also while another holder is off.
+                    Err(_) if saved => {}
+                    Err(ReadVaultError::Denied) => return Err(AppendVaultError::PeerDenied),
+                    Err(error) => return Err(AppendVaultError::PeerUnavailable(error.to_string())),
+                }
+                if !saved {
+                    observed.clear();
+                }
                 self.stage = CheckedStage::Retry;
                 Ok(Next::Call(retry_append(&self.config, Some(observed))))
             }
@@ -484,6 +496,7 @@ impl CheckedAppendOperation {
             config,
             auth_token,
             stage: CheckedStage::Local,
+            local: (Vec::new(), false),
         }
     }
 }

@@ -658,6 +658,44 @@ fn delete_retires_remote() {
 }
 
 #[test]
+fn delete_finds_newer() {
+    // Holder 1 returns with an older save; holder 2 replaced it meanwhile. While holder 2 is off,
+    // what lies on holder 1 is deleted alone.
+    use aruna_core::keyspaces::{REALM_CONFIG_KEYSPACE, VAULT_REVISION_KEYSPACE};
+    use aruna_core::structs::identity::user::vault::user_record_key;
+    let (config_bytes, _) = two_holders();
+    let config_key = DocumentTarget::RealmConfig { realm_id: realm() }.storage_key();
+    let config_row = ((REALM_CONFIG_KEYSPACE, config_key), config_bytes);
+    let stored = |id| {
+        let head = signed_head(2, id, Some("sealed"));
+        let key = user_record_key(user(), head.revision_id);
+        let value = head.to_bytes().unwrap().into();
+        ((VAULT_REVISION_KEYSPACE, key), value)
+    };
+    let secret_1 = iroh::SecretKey::from_bytes(&[1; 32]);
+    let store_2 = Store::from([stored(2)]);
+    for (reachable, retired) in [(true, vec![1, 2]), (false, vec![1])] {
+        let mut store_1 = Store::from([config_row.clone(), stored(1)]);
+        let deleted = run_op(
+            AppendRoutedOperation::new(append_config(), bearer()),
+            &mut store_1,
+            &secret_1,
+            &mut |req| match reachable {
+                true => Ok(serve_heads(&store_2, req)),
+                false => Err(aruna_core::events::PeerRequestError::TimedOut),
+            },
+        );
+        let Ok(VaultAppended::Heads(markers)) = deleted else {
+            panic!("expected a delete marker, got {deleted:?}");
+        };
+        let retired: Vec<_> = (retired.iter())
+            .map(|id| Ulid::from_bytes([*id; 16]))
+            .collect();
+        assert_eq!(markers[0].predecessors, retired);
+    }
+}
+
+#[test]
 fn delete_requires_peers() {
     // Unreachable peers fail DELETE instead of returning 204; empty peers return 204 unwritten.
     use aruna_core::keyspaces::{REALM_CONFIG_KEYSPACE, VAULT_REVISION_KEYSPACE};
